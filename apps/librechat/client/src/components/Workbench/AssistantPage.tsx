@@ -2,8 +2,10 @@
  * 助理 — list + detail actions (click-through WorkBuddy-class).
  */
 import { useState } from 'react';
+import type { TableColumn } from '@librechat/client';
 import { useNavigate } from 'react-router-dom';
 import { PicoIcon } from '~/components/ui/pico-icons';
+import PicoListTable from './PicoListTable';
 import WorkbenchShell from './WorkbenchShell';
 import { preferredModelForExpert, queuePendingModel, setActiveExpert } from '~/utils/picoModelPref';
 import { appendPendingPrompt } from './workbenchSession';
@@ -34,12 +36,42 @@ const ASSISTANTS = [
   },
 ];
 
+type Assistant = (typeof ASSISTANTS)[number];
+type AssistantRow = Assistant & { selected: boolean; select: () => void };
+const assistantFilters = [{ label: '档位', value: (row: AssistantRow) => row.model }];
+const columns: TableColumn<AssistantRow, unknown>[] = [
+  {
+    accessorKey: 'name', header: '助理名称', sortingFn: 'text',
+    meta: { isRowHeader: true, width: 70 },
+    cell: ({ row: { original: assistant } }) => (
+      <>
+        <button
+          type="button"
+          aria-pressed={assistant.selected}
+          className="font-medium after:absolute after:inset-0 after:cursor-pointer"
+          onClick={assistant.select}
+        >
+          {assistant.name}
+        </button>
+        <p className="truncate text-xs text-text-secondary" title={assistant.desc}>{assistant.desc}</p>
+      </>
+    ),
+  },
+  { accessorKey: 'model', header: '档位', sortingFn: 'text', meta: { width: 30 } },
+];
+
 export default function AssistantPage() {
   const navigate = useNavigate();
   const [openId, setOpenId] = useState<string | null>('pico-default');
   const open = ASSISTANTS.find((a) => a.id === openId);
 
-  const start = (a: (typeof ASSISTANTS)[0]) => {
+  const rows = ASSISTANTS.map((assistant): AssistantRow => ({
+    ...assistant,
+    selected: openId === assistant.id,
+    select: () => setOpenId(assistant.id),
+  }));
+
+  const start = (a: Assistant) => {
     try {
       if (a.expert) {
         sessionStorage.setItem('pico:pendingExpert', a.expert);
@@ -72,27 +104,10 @@ export default function AssistantPage() {
     >
       <div className="mx-auto grid w-full min-w-0 max-w-4xl gap-3 p-4 sm:p-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]">
         <div className="min-w-0 space-y-2">
-          {ASSISTANTS.map((a) => (
-            <button
-              key={a.id}
-              type="button"
-              onClick={() => setOpenId(a.id)}
-              className={
-                openId === a.id
-                  ? 'pico-card flex w-full items-center gap-3 border-[color:var(--pico-violet-line)] p-4 text-left shadow-[0_0_0_2px_var(--pico-violet-wash)]'
-                  : 'pico-card pico-card-interactive flex w-full items-center gap-3 p-4 text-left'
-              }
-            >
-              <div className="pico-icon-medallion">
-                <PicoIcon name="bot" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <p className="text-[14px] font-medium">{a.name}</p>
-                <p className="truncate text-[12px] text-[color:var(--pico-ink-2)]">{a.desc}</p>
-              </div>
-              <PicoIcon name="arrow" size="sm" className="text-[color:var(--pico-ink-3)]" />
-            </button>
-          ))}
+          <div className="[&_table]:!min-w-0 [&_table]:!table-fixed [&_tbody_tr]:relative [&_tbody_tr:has(button[aria-pressed=true])]:bg-[color:var(--pico-violet-wash)]">
+            <PicoListTable data={rows} columns={columns} filters={assistantFilters}
+              emptyState="还没有助理。" />
+          </div>
 
           <button
             type="button"

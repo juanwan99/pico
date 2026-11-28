@@ -58,10 +58,10 @@ type AccountRow = {
   soft_actions?: string[];
 };
 type UsageKind = {
-  kind?: string;
-  event_count?: number;
+  kind: string;
+  event_count: number;
   total_tokens?: number | null;
-  unknown_count?: number;
+  unknown_count: number;
 };
 type GatewayStatus = {
   ok?: boolean;
@@ -117,6 +117,18 @@ const accountFilters = [
   { label: '登录态', value: (row: AccountRow) => row.status || '—' },
   { label: '调度', value: (row: AccountRow) =>
     row.schedulable == null ? '未知' : row.schedulable ? '可调度' : '未调度' },
+];
+const usageFilters = [{ label: '类型', value: (row: UsageKind) => row.kind }];
+const usageColumns: TableColumn<UsageKind, unknown>[] = [
+  { accessorKey: 'kind', header: '类型', sortingFn: 'text', meta: { isRowHeader: true, width: 40 } },
+  { accessorKey: 'event_count', header: '次数', sortingFn: 'basic', meta: { width: 20 } },
+  {
+    id: 'total_tokens', header: 'Token', sortingFn: 'basic',
+    accessorFn: (row) => row.total_tokens ?? undefined,
+    cell: ({ getValue }) => getValue<number | undefined>() ?? '—',
+    meta: { width: 20 },
+  },
+  { accessorKey: 'unknown_count', header: '未知数', sortingFn: 'basic', meta: { width: 20 } },
 ];
 
 function ProbeRow({ title, probe, extra }: { title: string; probe?: Probe; extra?: string }) {
@@ -378,27 +390,15 @@ export default function GatewayAdminPage() {
                 emptyState={listEmpty(status?.sub2api?.accounts_http, '还没有订阅号。导入走账号台。', '账号列表要先在账号台签合规。Pico 不代签。')} />
             </section>
 
-            <div className="rounded-lg border border-[color:var(--pico-line)] bg-[color:var(--pico-surface)] p-4">
-              <p className="text-[14px] font-medium">用户消耗 · Pico usage_events</p>
-              <p className="mt-1 text-[12.5px] leading-5 text-[color:var(--pico-ink-2)]">
+            <section aria-labelledby="gateway-usage-title" className="pico-card space-y-2 p-4">
+              <h2 id="gateway-usage-title" className="text-sm font-medium">用户消耗 · Pico usage_events</h2>
+              <p className="text-[12.5px] leading-5 text-[color:var(--pico-ink-2)]">
                 {status?.usage?.note ?? '老师用量。管道成本在 New API。钱在 edu-core。'}
               </p>
-              {kinds.length === 0 ? (
-                <p className="mt-2 text-[12.5px] text-[color:var(--pico-ink-2)]">
-                  {status?.usage?.day ? `${status.usage.day} 还没有事件。` : '用量还没读到。'}
-                </p>
-              ) : (
-                <ul className="mt-2 flex flex-col gap-1 text-[12.5px] text-[color:var(--pico-ink-2)]">
-                  {kinds.map((row) => (
-                    <li key={row.kind}>
-                      {row.kind} · {row.event_count ?? 0} 次
-                      {row.total_tokens != null ? ` · ${row.total_tokens} token` : ''}
-                      {row.unknown_count ? ` · ${row.unknown_count} 未知` : ''}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+              <PicoListTable data={kinds.map((row) => ({ ...row, id: row.kind }))}
+                columns={usageColumns} filters={usageFilters}
+                emptyState={status?.usage?.day ? `${status.usage.day} 还没有事件。` : '用量还没读到。'} />
+            </section>
           </>
         )}
       </div>

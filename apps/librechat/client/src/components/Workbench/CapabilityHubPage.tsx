@@ -2,13 +2,16 @@
  * 技能与连接器 — one page, two tabs. Skills toggle in place; no prompt injection.
  */
 import { useEffect, useMemo, useState } from 'react';
+import type { TableColumn } from '@librechat/client';
+import type { TSkillSummary } from 'librechat-data-provider';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { PicoIcon } from '~/components/ui/pico-icons';
-import { useListSkillsQuery } from '~/data-provider';
+import { useSkillsInfiniteQuery } from '~/data-provider';
 import { useSkillActiveState } from '~/hooks';
 import SkillToggle from '~/components/Skills/buttons/SkillToggle';
 import { cn } from '~/utils';
 import { picoSkillDesc, picoSkillTitle } from '~/utils/picoFace';
+import PicoListTable from './PicoListTable';
 import WorkbenchShell from './WorkbenchShell';
 
 type HubTab = 'skills' | 'connectors';
@@ -33,22 +36,54 @@ const CONNECTORS = [
   },
 ];
 
+type SkillRow = { id: string; title: string; desc?: string; enabled: boolean; skill: TSkillSummary; toggle: () => void };
+type Connector = (typeof CONNECTORS)[number];
+
+const skillFilters = [
+  { label: '启用状态', value: (row: SkillRow) => row.enabled ? '已开启' : '已关闭' },
+];
+const connectorFilters = [
+  { label: '状态', value: (row: Connector) => row.status === 'connected' ? '已接通' : '未接' },
+];
+
+const skillColumns: TableColumn<SkillRow, unknown>[] = [
+  {
+    accessorKey: 'title', header: '技能名', sortingFn: 'text',
+    meta: { isRowHeader: true, width: 65 },
+    cell: ({ row: { original: { title, desc } } }) => (
+      <>
+        <span className="font-medium">{title}</span>
+        {desc && <p className="truncate text-xs text-text-secondary" title={desc}>{desc}</p>}
+      </>
+    ),
+  },
+  { id: 'enabled', header: '启用状态', accessorFn: skillFilters[0].value, sortingFn: 'text', meta: { width: 20 } },
+  {
+    id: 'actions', header: '操作', enableSorting: false, meta: { width: 15 },
+    cell: ({ row: { original: row } }) => (
+      <SkillToggle enabled={row.enabled} onChange={row.toggle}
+        ariaLabel={`${row.title} ${skillFilters[0].value(row)}`} />
+    ),
+  },
+];
+
 export default function CapabilityHubPage() {
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
-  const tabParam = params.get('tab');
-  const [tab, setTab] = useState<HubTab>(tabParam === 'connectors' ? 'connectors' : 'skills');
+  const tab = params.get('tab') === 'connectors' ? 'connectors' : 'skills';
   const [q, setQ] = useState('');
-
-  useEffect(() => {
-    setTab(tabParam === 'connectors' ? 'connectors' : 'skills');
-  }, [tabParam]);
-  const skillQuery = useListSkillsQuery({ limit: 100 });
+  const { data, isLoading, isError, isFetching, hasNextPage, fetchNextPage } =
+    useSkillsInfiniteQuery({ limit: 100 });
   const { isActive, toggle, isLoading: statesLoading } = useSkillActiveState();
 
+  useEffect(() => setQ(''), [tab]);
+  useEffect(() => {
+    if (hasNextPage && !isFetching && !isError) {
+      void fetchNextPage();
+    }
+  }, [data, hasNextPage, isFetching, isError, fetchNextPage]);
+
   const setTabNav = (id: HubTab) => {
-    setTab(id);
-    setQ('');
     const next = new URLSearchParams(params);
     if (id === 'skills') {
       next.delete('tab');
@@ -58,27 +93,44 @@ export default function CapabilityHubPage() {
     setParams(next);
   };
 
-  const skillCatalog = skillQuery.data?.skills ?? [];
-  const skills = useMemo(() => {
-    const s = q.trim().toLowerCase();
-    if (!s) {
-      return skillCatalog;
-    }
-    return skillCatalog.filter(
-      (skill) =>
-        skill.name.toLowerCase().includes(s) ||
-        (skill.displayTitle || '').toLowerCase().includes(s) ||
-        (skill.description || '').toLowerCase().includes(s),
-    );
-  }, [q, skillCatalog]);
+  const skillCatalog = useMemo(() => data?.pages.flatMap((page) =>
+    page.skills.map((skill): SkillRow => ({
+      id: skill._id, title: picoSkillTitle(skill), desc: picoSkillDesc(skill),
+      enabled: isActive(skill), skill, toggle: () => toggle(skill),
+    })),
+  ) ?? [], [data, isActive, toggle]);
+  const search = q.trim().toLowerCase();
+  const skills = skillCatalog.filter(({ skill, title, desc }) =>
+    [skill.name, skill.displayTitle, skill.description, title, desc].some(
+      (text) => text?.toLowerCase().includes(search),
+    ),
+  );
+  const connectors = CONNECTORS.filter(({ name, desc }) =>
+    name.toLowerCase().includes(search) || desc.toLowerCase().includes(search),
+  );
 
-  const connectors = useMemo(() => {
-    const s = q.trim().toLowerCase();
-    if (!s) {
-      return CONNECTORS;
-    }
-    return CONNECTORS.filter((c) => c.name.includes(s) || c.desc.includes(s));
-  }, [q]);
+  const connectorColumns: TableColumn<Connector, unknown>[] = [
+    {
+      accessorKey: 'name', header: '连接器', sortingFn: 'text',
+      meta: { isRowHeader: true, width: 65 },
+      cell: ({ row: { original: { name, desc } } }) => (
+        <>
+          <span className="font-medium">{name}</span>
+          <p className="truncate text-xs text-text-secondary" title={desc}>{desc}</p>
+        </>
+      ),
+    },
+    { id: 'status', header: '状态', accessorFn: connectorFilters[0].value, sortingFn: 'text', meta: { width: 20 } },
+    {
+      id: 'actions', header: '操作', enableSorting: false, meta: { width: 15 },
+      cell: ({ row }) => row.original.id === 'school-kb' && (
+        <button type="button" onClick={() => navigate('/more/files#school')}
+          className="rounded-md px-2 py-1 text-text-secondary hover:bg-surface-secondary">
+          查看
+        </button>
+      ),
+    },
+  ];
 
   return (
     <WorkbenchShell title="技能与连接器" subtitle="能力" backTo="/c/new">
@@ -119,95 +171,31 @@ export default function CapabilityHubPage() {
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
         {tab === 'skills' && (
           <div className="mx-auto max-w-2xl space-y-2">
-            {skillQuery.isLoading || statesLoading ? (
-              <p
-                role="status"
-                className="pico-type-aux rounded-lg border border-[color:var(--pico-line)] bg-[color:var(--pico-surface)] p-4 text-[color:var(--pico-ink-2)]"
-              >
-                正在读取技能…
-              </p>
-            ) : skillQuery.isError ? (
+            {isError ? (
               <p
                 role="alert"
                 className="pico-type-aux rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-900"
               >
                 技能目录暂时不可用，请稍后重试。
               </p>
-            ) : skills.length === 0 ? (
-              <p className="pico-type-aux rounded-lg border border-[color:var(--pico-line)] bg-[color:var(--pico-surface)] p-4 text-[color:var(--pico-ink-2)]">
-                还没有技能。
+            ) : isLoading || hasNextPage || statesLoading ? (
+              <p
+                role="status"
+                className="pico-type-aux rounded-lg border border-[color:var(--pico-line)] bg-[color:var(--pico-surface)] p-4 text-[color:var(--pico-ink-2)]"
+              >
+                正在读取技能…
               </p>
             ) : (
-              skills.map((skill) => {
-                const enabled = isActive(skill);
-                const title = picoSkillTitle(skill);
-                const desc = picoSkillDesc(skill);
-                return (
-                  <div
-                    key={skill._id}
-                    className="flex w-full items-center gap-3 rounded-lg border border-[color:var(--pico-line)] bg-[color:var(--pico-surface)] px-4 py-3"
-                    data-testid={`skill-row-${skill._id}`}
-                  >
-                    <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-[color:var(--pico-surface-2)]">
-                      <PicoIcon name="spark" />
-                    </div>
-                    <div className="min-w-0 flex-1">
-                      <p className="pico-type-sidebar pico-type-medium">{title}</p>
-                      {desc ? (
-                        <p className="pico-type-aux mt-0.5 line-clamp-2 text-[color:var(--pico-ink-2)]">
-                          {desc}
-                        </p>
-                      ) : null}
-                    </div>
-                    <SkillToggle
-                      enabled={enabled}
-                      onChange={() => toggle(skill)}
-                      ariaLabel={`${title} ${enabled ? '已开启' : '已关闭'}`}
-                    />
-                  </div>
-                );
-              })
+              <PicoListTable data={skills} columns={skillColumns} filters={skillFilters}
+                emptyState={skillCatalog.length ? '暂无符合筛选的记录' : '还没有技能。'} />
             )}
           </div>
         )}
 
         {tab === 'connectors' && (
           <div className="mx-auto max-w-2xl space-y-2">
-            {connectors.map((c) => (
-              <div
-                key={c.id}
-                className="flex items-start gap-3 rounded-lg border border-[color:var(--pico-line)] bg-[color:var(--pico-surface)] p-4"
-                data-testid={`connector-row-${c.id}`}
-              >
-                <div className="flex size-10 items-center justify-center rounded-xl bg-[color:var(--pico-surface-2)]">
-                  <PicoIcon name="plug" />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
-                    <p className="pico-type-sidebar pico-type-medium">{c.name}</p>
-                    {c.status === 'connected' ? (
-                      <span className="pico-type-aux rounded-full bg-emerald-50 px-1.5 py-0.5 text-emerald-800">
-                        已接通
-                      </span>
-                    ) : (
-                      <span className="pico-type-aux rounded-full bg-[color:var(--pico-surface-2)] px-1.5 py-0.5 text-[color:var(--pico-ink-3)]">
-                        未接
-                      </span>
-                    )}
-                  </div>
-                  <p className="pico-type-aux mt-1 text-[color:var(--pico-ink-2)]">{c.desc}</p>
-                </div>
-                {c.id === 'school-kb' ? (
-                  <button
-                    type="button"
-                    onClick={() => navigate('/more/files#school')}
-                    className="pico-type-aux shrink-0 rounded-md px-2 py-1 text-[color:var(--pico-ink-2)] hover:bg-[color:var(--pico-surface-2)]"
-                  >
-                    查看
-                  </button>
-                ) : null}
-              </div>
-            ))}
+            <PicoListTable data={connectors} columns={connectorColumns} filters={connectorFilters}
+              emptyState="暂无符合筛选的记录" />
           </div>
         )}
       </div>

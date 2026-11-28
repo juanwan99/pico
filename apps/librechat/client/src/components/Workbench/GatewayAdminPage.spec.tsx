@@ -4,6 +4,13 @@ import { MemoryRouter } from 'react-router-dom';
 import GatewayAdminPage from './GatewayAdminPage';
 
 const mockUser = { role: 'ADMIN' as string };
+const usageLabel = '用户消耗 · Pico usage_events';
+const kinds = [
+  { kind: 'llm', event_count: 12, total_tokens: 12, unknown_count: 3 },
+  { kind: 'office', event_count: 1, total_tokens: null, unknown_count: 1 },
+  { kind: 'search', event_count: 2, total_tokens: 0, unknown_count: 0 },
+  { kind: 'image', event_count: 5, total_tokens: 2, unknown_count: 20 },
+];
 
 jest.mock('~/components/ui/pico-icons', () => ({
   PicoIcon: () => <span />,
@@ -79,7 +86,7 @@ describe('GatewayAdminPage', () => {
     });
     expect(screen.getByText('管道 · New API')).toBeInTheDocument();
     expect(screen.getByText('账号 · Sub2API 登录态')).toBeInTheDocument();
-    expect(screen.getByText('用户消耗 · Pico usage_events')).toBeInTheDocument();
+    expect(screen.getByText(usageLabel)).toBeInTheDocument();
     expect(screen.getByText(/聊天脑已走 New API/)).toBeInTheDocument();
     expect(screen.getByText(/还没有渠道监控记录/)).toBeInTheDocument();
     expect(screen.getByText(/还没有订阅号/)).toBeInTheDocument();
@@ -87,7 +94,7 @@ describe('GatewayAdminPage', () => {
     expect(screen.queryByText(/打开账号管理/)).not.toBeInTheDocument();
   });
 
-  it('hides both tables on role change and never fetches for a teacher', async () => {
+  it('hides all gateway tables on role change and never fetches for a teacher', async () => {
     mockUser.role = 'USER';
     const { rerender } = render(<GatewayAdminPage />);
     expect(screen.getByText(/只给所有者/)).toBeInTheDocument();
@@ -96,7 +103,7 @@ describe('GatewayAdminPage', () => {
     mockUser.role = 'ADMIN';
     rerender(<GatewayAdminPage />);
     await screen.findByRole('link', { name: /打开账号台/ });
-    expect(screen.getAllByRole('table')).toHaveLength(2);
+    expect(screen.getAllByRole('table')).toHaveLength(3);
     mockUser.role = 'USER';
     rerender(<GatewayAdminPage />);
     expect(screen.queryByRole('table')).not.toBeInTheDocument();
@@ -227,4 +234,77 @@ describe('GatewayAdminPage', () => {
     expect(section.getByRole('button', { name: '平台：google ×' })).toBeInTheDocument();
   });
 
+  it.each([true, false])('shows the original usage empty state (day available: %s)', async (hasDay) => {
+    if (!hasDay) {
+      jest.mocked(picoAuthedGet).mockResolvedValue(jsonOk({ ...baseStatus, usage: undefined }) as Response);
+    }
+    render(<GatewayAdminPage />);
+    await screen.findByRole('link', { name: /打开账号台/ });
+    expect(screen.getByText(hasDay ? '2026-08-30 还没有事件。' : '用量还没读到。')).toBeInTheDocument();
+    expect(screen.queryByText('暂无符合筛选的记录')).not.toBeInTheDocument();
+  });
+
+  it('sorts all usage kinds, keeps missing tokens last and filters the kinds independently', async () => {
+    jest.mocked(picoAuthedGet).mockResolvedValue(jsonOk({
+      ...baseStatus, usage: { ...baseStatus.usage, kinds },
+    }) as Response);
+    const user = userEvent.setup();
+    render(<GatewayAdminPage />);
+    await screen.findByRole('link', { name: /打开账号台/ });
+    const section = within(screen.getByRole('region', { name: usageLabel }));
+    const order = () => section.getAllByRole('rowheader').map((cell) => cell.textContent);
+    const initial = ['llm', 'office', 'search', 'image'];
+    expect(order()).toEqual(initial);
+    expect(within(section.getByRole('row', { name: /office/ })).getByRole('cell', { name: '—' })).toBeInTheDocument();
+    expect(within(section.getByRole('row', { name: /search/ })).getAllByRole('cell')[1]).toHaveTextContent(/^0$/);
+    for (const [column, ascending, descending] of [
+      ['类型', ['image', 'llm', 'office', 'search'], ['search', 'office', 'llm', 'image']],
+      ['次数', ['office', 'search', 'image', 'llm'], ['llm', 'image', 'search', 'office']],
+      ['Token', ['search', 'image', 'llm', 'office'], ['llm', 'image', 'search', 'office']],
+      ['未知数', ['search', 'office', 'llm', 'image'], ['image', 'llm', 'office', 'search']],
+    ] as const) {
+      const sort = section.getByRole('button', { name: new RegExp(`^${column} column`) });
+      for (const expected of [ascending, descending, initial]) {
+        await user.click(sort);
+        expect(order()).toEqual(expected);
+      }
+    }
+    await user.click(section.getByRole('button', { name: /^Token column/ }));
+    await user.click(section.getByRole('button', { name: '筛选' }));
+    for (const kind of ['llm', 'office', 'image']) {
+      await user.click(screen.getByRole('checkbox', { name: kind }));
+    }
+    await user.keyboard('{Escape}');
+    expect(order()).toEqual(['image', 'llm', 'office']);
+    await user.click(section.getByRole('button', { name: '类型：llm ×' }));
+    expect(order()).toEqual(['image', 'office']);
+    await user.click(section.getByRole('button', { name: '清除筛选' }));
+    expect(order()).toEqual(['search', 'image', 'llm', 'office']);
+  });
+
+  it('shows a filtered-empty usage table when refreshed data no longer contains the selected kind', async () => {
+    const status = (rows: typeof kinds) => jsonOk({
+      ...baseStatus,
+      sub2api: { ...baseStatus.sub2api, accounts: [{ id: 9, name: '订阅号甲' }] },
+      usage: { ...baseStatus.usage, kinds: rows },
+    }) as Response;
+    jest.mocked(picoAuthedGet)
+      .mockResolvedValueOnce(status(kinds))
+      .mockResolvedValueOnce(status(kinds.filter(({ kind }) => kind !== 'llm')));
+    const user = userEvent.setup();
+    render(<GatewayAdminPage />);
+    await screen.findByText('订阅号甲');
+    const section = within(screen.getByRole('region', { name: usageLabel }));
+    await user.click(section.getByRole('button', { name: /^Token column/ }));
+    await user.click(section.getByRole('button', { name: '筛选' }));
+    await user.click(screen.getByRole('checkbox', { name: 'llm' }));
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: '刷新' }));
+    expect(await section.findByText('暂无符合筛选的记录')).toBeInTheDocument();
+    expect(section.queryByText('2026-08-30 还没有事件。')).not.toBeInTheDocument();
+    await user.click(section.getAllByRole('button', { name: '清除筛选' })[0]);
+    expect(section.getAllByRole('rowheader').map((cell) => cell.textContent)).toEqual([
+      'search', 'image', 'office',
+    ]);
+  });
 });
