@@ -5,14 +5,21 @@ from __future__ import annotations
 import datetime as dt
 import importlib.util
 import json
-from contextlib import nullcontext
+import sqlite3
+import sys
+from contextlib import closing, nullcontext, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.error import URLError
 
 import pytest
+from app import db
+from sqlalchemy import create_engine
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "pico_ops_watch.py"
+RUNS_CUTOFF = dt.datetime(2026, 11, 27, 21, 0, tzinfo=dt.UTC)
+RUNS_TIME_SEARCH = "SEARCH runs USING INDEX ix_runs_terminal_done_at (status=? AND <expr>>?)"
 
 
 @pytest.fixture()
@@ -62,6 +69,141 @@ def test_runs_rate_leaves_teacher_cancels_out(watch) -> None:
     ok, bad, user_cancel, causes = watch.summarize_runs(rows)
     assert (ok, bad, user_cancel) == (6, 3, 1)
     assert {k: len(v) for k, v in causes.items()} == {"上游 5xx / 连不上": 2, "系统取消": 1}
+
+
+@pytest.fixture()
+def watch_database(watch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    path = tmp_path / "pico.db"
+    plan = []
+
+    class PlannedConnection(sqlite3.Connection):
+        def execute(self, sql, params):
+            plan[:] = [
+                row[3]
+                for row in super().execute(f"EXPLAIN QUERY PLAN {sql}", params)
+                if row[3].startswith(("SEARCH", "SCAN"))
+            ]
+            return super().execute(sql, params)
+
+    def fixed_datetime(value, modifier):
+        assert (value, modifier) == ("now", "-60 minutes")
+        return RUNS_CUTOFF.strftime("%Y-%m-%d %H:%M:%S")
+
+    def run_in_container(cmd, stdin):
+        # Replace the Docker boundary and keep the production script and query intact.
+        assert cmd == ["docker", "exec", "-i", watch.API, "python3", "-", "60"]
+        conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, factory=PlannedConnection)
+        with closing(conn), monkeypatch.context() as patch, redirect_stdout(StringIO()) as stdout:
+            conn.create_function("datetime", 2, fixed_datetime)
+            patch.setattr(sqlite3, "connect", lambda *args, **kwargs: conn)
+            patch.setattr(sys, "argv", cmd[-2:])
+            exec(stdin, {})  # noqa: S102 - the repository's RUNS_SQL script
+            return stdout.getvalue()
+
+    monkeypatch.setattr(watch, "sh", run_in_container)
+    return path, plan
+
+
+@pytest.mark.parametrize("recent", [True, False], ids=["mixed", "outside-window"])
+def test_fetch_runs_terminal_time_index(
+    watch, watch_database, recent: bool, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path, plan = watch_database
+    engine = create_engine(f"sqlite:///{path}")
+    old = RUNS_CUTOFF - dt.timedelta(hours=1)
+    inside = RUNS_CUTOFF + dt.timedelta(minutes=45)
+    runs = [
+        ("task-a", "failed", None, old, 0, "old failure", "model-a"),
+        ("task-b", "succeeded", old, old, 0, None, "model-b"),
+        ("task-a", "running", None, inside, 0, None, "model-a"),
+        ("task-b", "queued", None, inside, 0, None, "model-b"),
+    ]
+    expected = []
+    if recent:
+        runs += [
+            ("task-a", "succeeded", inside, old, 0, None, "model-a"),
+            ("task-a", "failed", inside, old, 0, "Error code: 502", "model-b"),
+            ("task-b", "failed", None, RUNS_CUTOFF, 0, "Error code: 503", "model-a"),
+            ("task-b", "failed", None, RUNS_CUTOFF, 0, "Error code: 502", "model-b"),
+            ("task-a", "cancelled", inside, inside, 1, None, "model-a"),
+            ("task-b", "cancelled", inside, inside, 0, None, "model-b"),
+        ]
+        expected = [
+            ["succeeded", 0, "", "model-a"],
+            ["failed", 0, "Error code: 502", "model-b"],
+            ["failed", 0, "Error code: 502", "model-b"],
+            ["failed", 0, "Error code: 503", "model-a"],
+            ["cancelled", 1, "", "model-a"],
+            ["cancelled", 0, "", "model-b"],
+        ]
+
+    with engine.begin() as conn:
+        db.Base.metadata.create_all(conn)
+        conn.exec_driver_sql("DROP INDEX IF EXISTS ix_runs_terminal_done_at")
+        conn.execute(
+            db.TaskRow.__table__.insert(),
+            [
+                {"id": "task-a", "school_id": "school-a", "membership_id": "member-a"},
+                {"id": "task-b", "school_id": "school-b", "membership_id": "member-b"},
+            ],
+        )
+        run_columns = (
+            "task_id", "status", "ended_at", "created_at", "cancel_requested", "error", "model",
+        )
+        conn.execute(
+            db.RunRow.__table__.insert(),
+            [
+                dict(zip(run_columns, row, strict=True), id=f"run-{i}", prompt="x" * 65536)
+                for i, row in enumerate(runs)
+            ],
+        )
+        # Older terminal runs dominate the table in production.
+        conn.execute(
+            db.RunRow.__table__.insert(),
+            [
+                {"task_id": "task-a", "status": status, "created_at": old}
+                for status in (["succeeded"] * 7 + ["failed", "cancelled"]) * 64
+            ],
+        )
+
+    # Run the original unordered query against the pre-migration schema.
+    with monkeypatch.context() as patch:
+        patch.setattr(watch, "RUNS_SQL", watch.RUNS_SQL.replace("order by status, +rowid", ""))
+        before = watch.fetch_runs(60)
+    assert any("SCAN runs" in detail or "USING INDEX ix_runs_status" in detail for detail in plan)
+    assert sorted(before) == sorted(expected)
+
+    with engine.begin() as conn:
+        db._migrate_sqlite_sync(conn)
+        db._migrate_sqlite_sync(conn)
+
+    after = watch.fetch_runs(60)
+    assert plan == [RUNS_TIME_SEARCH]
+    assert after == before
+
+    with engine.begin() as conn:
+        conn.exec_driver_sql("ANALYZE runs")
+    engine.dispose()
+    after = watch.fetch_runs(60)
+    assert plan == [RUNS_TIME_SEARCH]
+    assert after == before
+
+
+async def test_fetch_runs_terminal_time_index_on_new_db(
+    watch, watch_database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path, plan = watch_database
+    monkeypatch.setattr(db, "get_settings", lambda: SimpleNamespace(
+        pico_database_url=f"sqlite+aiosqlite:///{path}",
+    ))
+    monkeypatch.setattr(db, "_engine", None)
+    monkeypatch.setattr(db, "_Session", None)
+    monkeypatch.setattr(db, "_engine_url", None)
+    await db.init_db()
+    await db._engine.dispose()
+
+    assert watch.fetch_runs(60) == []
+    assert plan == [RUNS_TIME_SEARCH]
 
 
 def test_probe_uses_egress_for_public_and_direct_for_local(

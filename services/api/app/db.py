@@ -392,6 +392,13 @@ def _migrate_sqlite_sync(conn) -> None:
     if "owner_id" not in run_columns:
         conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN owner_id VARCHAR(36)")
 
+    # Seek the time range for each terminal status in pico_ops_watch.RUNS_SQL.
+    conn.exec_driver_sql(
+        "CREATE INDEX IF NOT EXISTS ix_runs_terminal_done_at "
+        "ON runs (status, coalesce(ended_at, created_at)) "
+        "WHERE status IN ('succeeded','failed','cancelled')"
+    )
+
     try:
         rows = conn.execute(text("PRAGMA table_info(tasks)")).fetchall()
     except Exception:  # noqa: BLE001

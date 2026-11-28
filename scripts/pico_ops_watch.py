@@ -133,12 +133,16 @@ def check_probe(state: dict) -> tuple[bool, str, str]:
     return streak >= PROBE_FAILS, f"{where}连续 {streak} 轮不通", "\n".join(misses)
 
 
+# Keep the old row order for alert examples. The +rowid sort prevents SQLite
+# from preferring ix_runs_status just to get rowid order.
 RUNS_SQL = r"""
 import json, sqlite3, sys
 c = sqlite3.connect("file:/app/data/pico.db?mode=ro", uri=True)
 rows = c.execute(
     "select status, cancel_requested, coalesce(error,''), model from runs "
-    "where coalesce(ended_at, created_at) >= datetime('now', ?) and status in ('succeeded','failed','cancelled')",
+    "where coalesce(ended_at, created_at) >= datetime('now', ?) "
+    "and status in ('succeeded','failed','cancelled') "
+    "order by status, +rowid",
     (f"-{int(sys.argv[1])} minutes",)).fetchall()
 print(json.dumps(rows))
 """
