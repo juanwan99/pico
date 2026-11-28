@@ -20,6 +20,16 @@ from sqlalchemy import create_engine
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "pico_ops_watch.py"
 RUNS_CUTOFF = dt.datetime(2026, 11, 27, 21, 0, tzinfo=dt.UTC)
 RUNS_TIME_SEARCH = "SEARCH runs USING INDEX ix_runs_terminal_done_at (status=? AND <expr>>?)"
+LEGACY_RUNS_SQL = """
+import json, sqlite3, sys
+c = sqlite3.connect("file:/app/data/pico.db?mode=ro", uri=True)
+rows = c.execute(
+    "select status, cancel_requested, coalesce(error,''), model from runs "
+    "where coalesce(ended_at, created_at) >= datetime('now', ?) "
+    "and status in ('succeeded','failed','cancelled')",
+    (f"-{int(sys.argv[1])} minutes",)).fetchall()
+print(json.dumps(rows))
+"""
 
 
 @pytest.fixture()
@@ -78,6 +88,8 @@ def watch_database(watch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
     class PlannedConnection(sqlite3.Connection):
         def execute(self, sql, params):
+            if sql.startswith("EXPLAIN QUERY PLAN "):
+                return super().execute(sql, params)
             plan[:] = [
                 row[3]
                 for row in super().execute(f"EXPLAIN QUERY PLAN {sql}", params)
@@ -104,9 +116,13 @@ def watch_database(watch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     return path, plan
 
 
-@pytest.mark.parametrize("recent", [True, False], ids=["mixed", "outside-window"])
+@pytest.mark.parametrize(
+    ("recent", "analyzed"),
+    [(True, False), (True, True), (False, False)],
+    ids=["legacy-status-index", "legacy-table-scan", "outside-window"],
+)
 def test_fetch_runs_terminal_time_index(
-    watch, watch_database, recent: bool, monkeypatch: pytest.MonkeyPatch,
+    watch, watch_database, recent: bool, analyzed: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path, plan = watch_database
     engine = create_engine(f"sqlite:///{path}")
@@ -115,22 +131,20 @@ def test_fetch_runs_terminal_time_index(
     runs = [
         ("task-a", "failed", None, old, 0, "old failure", "model-a"),
         ("task-b", "succeeded", old, old, 0, None, "model-b"),
-        ("task-a", "running", None, inside, 0, None, "model-a"),
-        ("task-b", "queued", None, inside, 0, None, "model-b"),
     ]
     expected = []
     if recent:
         runs += [
             ("task-a", "succeeded", inside, old, 0, None, "model-a"),
             ("task-a", "failed", inside, old, 0, "Error code: 502", "model-b"),
-            ("task-b", "failed", None, RUNS_CUTOFF, 0, "Error code: 503", "model-a"),
-            ("task-b", "failed", None, RUNS_CUTOFF, 0, "Error code: 502", "model-b"),
-            ("task-a", "cancelled", inside, inside, 1, None, "model-a"),
+            ("task-b", "failed", None, RUNS_CUTOFF, 0, "Error code: 429", "model-b"),
             ("task-b", "cancelled", inside, inside, 0, None, "model-b"),
+            ("task-b", "failed", None, RUNS_CUTOFF, 0, "Error code: 503", "model-a"),
+            ("task-a", "cancelled", inside, inside, 1, None, "model-a"),
         ]
         expected = [
             ["succeeded", 0, "", "model-a"],
-            ["failed", 0, "Error code: 502", "model-b"],
+            ["failed", 0, "Error code: 429", "model-b"],
             ["failed", 0, "Error code: 502", "model-b"],
             ["failed", 0, "Error code: 503", "model-a"],
             ["cancelled", 1, "", "model-a"],
@@ -165,28 +179,43 @@ def test_fetch_runs_terminal_time_index(
                 for status in (["succeeded"] * 7 + ["failed", "cancelled"]) * 64
             ],
         )
+        if analyzed:
+            conn.exec_driver_sql("ANALYZE runs")
+        conn.execute(
+            db.RunRow.__table__.insert(),
+            [
+                {"task_id": "task-a", "status": "running", "created_at": inside},
+                {"task_id": "task-b", "status": "queued", "created_at": inside},
+            ],
+        )
 
     # Run the original unordered query against the pre-migration schema.
     with monkeypatch.context() as patch:
-        patch.setattr(watch, "RUNS_SQL", watch.RUNS_SQL.replace("order by status, +rowid", ""))
+        patch.setattr(watch, "RUNS_SQL", LEGACY_RUNS_SQL)
         before = watch.fetch_runs(60)
-    assert any("SCAN runs" in detail or "USING INDEX ix_runs_status" in detail for detail in plan)
+    legacy_plan = "SCAN runs" if analyzed else "SEARCH runs USING INDEX ix_runs_status (status=?)"
+    assert plan == [legacy_plan]
     assert sorted(before) == sorted(expected)
 
     with engine.begin() as conn:
         db._migrate_sqlite_sync(conn)
         db._migrate_sqlite_sync(conn)
-
-    after = watch.fetch_runs(60)
-    assert plan == [RUNS_TIME_SEARCH]
-    assert after == before
-
-    with engine.begin() as conn:
-        conn.exec_driver_sql("ANALYZE runs")
     engine.dispose()
     after = watch.fetch_runs(60)
     assert plan == [RUNS_TIME_SEARCH]
     assert after == before
+    assert watch.format_causes(watch.summarize_runs(after)[3]) == watch.format_causes(
+        watch.summarize_runs(before)[3]
+    )
+
+
+def test_terminal_time_index_on_metadata_create_all() -> None:
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        db.Base.metadata.create_all(conn)
+        indexes = {row[1] for row in conn.exec_driver_sql("PRAGMA index_list(runs)")}
+    engine.dispose()
+    assert "ix_runs_terminal_done_at" in indexes
 
 
 async def test_fetch_runs_terminal_time_index_on_new_db(

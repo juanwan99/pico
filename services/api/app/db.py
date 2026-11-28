@@ -30,6 +30,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.pool import NullPool
+from sqlalchemy.schema import CreateIndex
 
 from app.settings import get_settings
 
@@ -105,6 +106,14 @@ class RunRow(Base):
     events: Mapped[list[EventRow]] = relationship(
         back_populates="run", cascade="all, delete-orphan", order_by="EventRow.seq"
     )
+
+
+_RUNS_TERMINAL_DONE_AT = Index(
+    "ix_runs_terminal_done_at",
+    RunRow.status,
+    func.coalesce(RunRow.ended_at, RunRow.created_at),
+    sqlite_where=text("status IN ('succeeded','failed','cancelled')"),
+).ddl_if(dialect="sqlite")
 
 
 class EventRow(Base):
@@ -392,12 +401,11 @@ def _migrate_sqlite_sync(conn) -> None:
     if "owner_id" not in run_columns:
         conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN owner_id VARCHAR(36)")
 
-    # Seek the time range for each terminal status in pico_ops_watch.RUNS_SQL.
-    conn.exec_driver_sql(
-        "CREATE INDEX IF NOT EXISTS ix_runs_terminal_done_at "
-        "ON runs (status, coalesce(ended_at, created_at)) "
-        "WHERE status IN ('succeeded','failed','cancelled')"
-    )
+    run_indexes = {row[1] for row in conn.exec_driver_sql("PRAGMA index_list(runs)")}
+    if _RUNS_TERMINAL_DONE_AT.name not in run_indexes:
+        conn.execute(CreateIndex(_RUNS_TERMINAL_DONE_AT, if_not_exists=True))
+        # Keep the legacy plan probe on the existing table estimates.
+        conn.exec_driver_sql("ANALYZE ix_runs_terminal_done_at")
 
     try:
         rows = conn.execute(text("PRAGMA table_info(tasks)")).fetchall()

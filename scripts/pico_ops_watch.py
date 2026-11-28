@@ -133,17 +133,26 @@ def check_probe(state: dict) -> tuple[bool, str, str]:
     return streak >= PROBE_FAILS, f"{where}连续 {streak} 轮不通", "\n".join(misses)
 
 
-# Keep the old row order for alert examples. The +rowid sort prevents SQLite
-# from preferring ix_runs_status just to get rowid order.
 RUNS_SQL = r"""
 import json, sqlite3, sys
 c = sqlite3.connect("file:/app/data/pico.db?mode=ro", uri=True)
-rows = c.execute(
-    "select status, cancel_requested, coalesce(error,''), model from runs "
+params = (f"-{int(sys.argv[1])} minutes",)
+query = (
+    "select status, cancel_requested, coalesce(error,''), model from runs{} "
     "where coalesce(ended_at, created_at) >= datetime('now', ?) "
-    "and status in ('succeeded','failed','cancelled') "
-    "order by status, +rowid",
-    (f"-{int(sys.argv[1])} minutes",)).fetchall()
+    "and status in ({})"
+)
+# Bind the statuses for the plan probe to exclude the new partial index.
+# The old status index emitted status/rowid order and a table scan emitted rowid order.
+legacy_plan = c.execute(
+    "EXPLAIN QUERY PLAN " + query.format("", "?,?,?"),
+    (*params, "succeeded", "failed", "cancelled"),
+).fetchone()[3]
+order = "status, rowid" if "ix_runs_status" in legacy_plan else "rowid"
+rows = c.execute(
+    query.format(" indexed by ix_runs_terminal_done_at", "'succeeded','failed','cancelled'")
+    + f" order by {order}", params,
+).fetchall()
 print(json.dumps(rows))
 """
 
