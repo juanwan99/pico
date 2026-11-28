@@ -1,13 +1,14 @@
 /**
  * 技能与连接器 — one page, two tabs. Skills toggle in place; no prompt injection.
  */
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { TableColumn } from '@librechat/client';
-import type { TSkillSummary } from 'librechat-data-provider';
+import { useQueryClient } from '@tanstack/react-query';
+import { Permissions, PermissionTypes, QueryKeys, type TSkillSummary } from 'librechat-data-provider';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import { useSkillsInfiniteQuery } from '~/data-provider';
-import { useSkillActiveState } from '~/hooks';
+import { useAuthContext, useHasAccess, useSkillActiveState } from '~/hooks';
 import SkillToggle from '~/components/Skills/buttons/SkillToggle';
 import { cn } from '~/utils';
 import { picoSkillDesc, picoSkillTitle } from '~/utils/picoFace';
@@ -46,16 +47,20 @@ const connectorFilters = [
   { label: '状态', value: (row: Connector) => row.status === 'connected' ? '已接通' : '未接' },
 ];
 
+function renderName(title: string, desc?: string) {
+  return (
+    <>
+      <span className="font-medium">{title}</span>
+      {desc && <p className="truncate text-xs text-text-secondary" title={desc}>{desc}</p>}
+    </>
+  );
+}
+
 const skillColumns: TableColumn<SkillRow, unknown>[] = [
   {
     accessorKey: 'title', header: '技能名', sortingFn: 'text',
     meta: { isRowHeader: true, width: 65 },
-    cell: ({ row: { original: { title, desc } } }) => (
-      <>
-        <span className="font-medium">{title}</span>
-        {desc && <p className="truncate text-xs text-text-secondary" title={desc}>{desc}</p>}
-      </>
-    ),
+    cell: ({ row: { original: { title, desc } } }) => renderName(title, desc),
   },
   { id: 'enabled', header: '启用状态', accessorFn: skillFilters[0].value, sortingFn: 'text', meta: { width: 20 } },
   {
@@ -72,16 +77,11 @@ export default function CapabilityHubPage() {
   const [params, setParams] = useSearchParams();
   const tab = params.get('tab') === 'connectors' ? 'connectors' : 'skills';
   const [q, setQ] = useState('');
-  const { data, isLoading, isError, isFetching, hasNextPage, fetchNextPage } =
-    useSkillsInfiniteQuery({ limit: 100 });
-  const { isActive, toggle, isLoading: statesLoading } = useSkillActiveState();
+  const { user, roles } = useAuthContext();
+  const canUseSkills = useHasAccess({ permissionType: PermissionTypes.SKILLS, permission: Permissions.USE });
+  const rolesLoaded = user?.role != null && roles?.[user.role] != null;
 
   useEffect(() => setQ(''), [tab]);
-  useEffect(() => {
-    if (hasNextPage && !isFetching && !isError) {
-      void fetchNextPage();
-    }
-  }, [data, hasNextPage, isFetching, isError, fetchNextPage]);
 
   const setTabNav = (id: HubTab) => {
     const next = new URLSearchParams(params);
@@ -93,18 +93,7 @@ export default function CapabilityHubPage() {
     setParams(next);
   };
 
-  const skillCatalog = useMemo(() => data?.pages.flatMap((page) =>
-    page.skills.map((skill): SkillRow => ({
-      id: skill._id, title: picoSkillTitle(skill), desc: picoSkillDesc(skill),
-      enabled: isActive(skill), skill, toggle: () => toggle(skill),
-    })),
-  ) ?? [], [data, isActive, toggle]);
   const search = q.trim().toLowerCase();
-  const skills = skillCatalog.filter(({ skill, title, desc }) =>
-    [skill.name, skill.displayTitle, skill.description, title, desc].some(
-      (text) => text?.toLowerCase().includes(search),
-    ),
-  );
   const connectors = CONNECTORS.filter(({ name, desc }) =>
     name.toLowerCase().includes(search) || desc.toLowerCase().includes(search),
   );
@@ -113,12 +102,7 @@ export default function CapabilityHubPage() {
     {
       accessorKey: 'name', header: '连接器', sortingFn: 'text',
       meta: { isRowHeader: true, width: 65 },
-      cell: ({ row: { original: { name, desc } } }) => (
-        <>
-          <span className="font-medium">{name}</span>
-          <p className="truncate text-xs text-text-secondary" title={desc}>{desc}</p>
-        </>
-      ),
+      cell: ({ row: { original: { name, desc } } }) => renderName(name, desc),
     },
     { id: 'status', header: '状态', accessorFn: connectorFilters[0].value, sortingFn: 'text', meta: { width: 20 } },
     {
@@ -169,27 +153,13 @@ export default function CapabilityHubPage() {
       </div>
 
       <div className="min-h-0 flex-1 overflow-y-auto p-4">
-        {tab === 'skills' && (
-          <div className="mx-auto max-w-2xl space-y-2">
-            {isError ? (
-              <p
-                role="alert"
-                className="pico-type-aux rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-900"
-              >
-                技能目录暂时不可用，请稍后重试。
-              </p>
-            ) : isLoading || hasNextPage || statesLoading ? (
-              <p
-                role="status"
-                className="pico-type-aux rounded-lg border border-[color:var(--pico-line)] bg-[color:var(--pico-surface)] p-4 text-[color:var(--pico-ink-2)]"
-              >
-                正在读取技能…
-              </p>
-            ) : (
-              <PicoListTable data={skills} columns={skillColumns} filters={skillFilters}
-                emptyState={skillCatalog.length ? '暂无符合筛选的记录' : '还没有技能。'} />
-            )}
-          </div>
+        {canUseSkills && (
+          <SkillCatalog key={`${user?.id}:${user?.role}`} visible={tab === 'skills'} search={search} />
+        )}
+        {tab === 'skills' && !canUseSkills && (
+          <p role="status" className="pico-type-aux mx-auto max-w-2xl text-text-secondary">
+            {rolesLoaded ? '当前角色无权限使用技能。' : '正在读取技能…'}
+          </p>
         )}
 
         {tab === 'connectors' && (
@@ -200,5 +170,59 @@ export default function CapabilityHubPage() {
         )}
       </div>
     </WorkbenchShell>
+  );
+}
+
+function SkillCatalog({ visible, search }: { visible: boolean; search: string }) {
+  const queryClient = useQueryClient();
+  const { data, error, isError, isFetchedAfterMount, isFetching, hasNextPage, fetchNextPage, refetch } =
+    useSkillsInfiniteQuery({ limit: 100 }, { refetchOnMount: 'always' });
+  const { isActive, toggle, isLoading: statesLoading, isError: statesError } = useSkillActiveState();
+  const [pageError, setPageError] = useState<unknown>();
+  const loadNextPage = useCallback(() => {
+    void fetchNextPage().then((result) => setPageError(result.error));
+  }, [fetchNextPage]);
+
+  useEffect(() => {
+    if (hasNextPage && !isFetching && !isError && isFetchedAfterMount) {
+      loadNextPage();
+    }
+  }, [data, hasNextPage, isFetching, isError, isFetchedAfterMount, loadNextPage]);
+
+  if (!visible) {
+    return null;
+  }
+  const retryCatalog = error === pageError ? loadNextPage : refetch;
+  const retry = isError ? retryCatalog : () =>
+    queryClient.refetchQueries({ queryKey: [QueryKeys.skillStates], exact: true });
+  const skillCatalog = data?.pages.flatMap((page) =>
+    page.skills.map((skill): SkillRow => ({
+      id: skill._id, title: picoSkillTitle(skill), desc: picoSkillDesc(skill),
+      enabled: isActive(skill), skill, toggle: () => toggle(skill),
+    })),
+  ) ?? [];
+  const skills = skillCatalog.filter(({ skill, title, desc }) =>
+    [skill.name, skill.displayTitle, skill.description, title, desc].some(
+      (text) => text?.toLowerCase().includes(search),
+    ),
+  );
+  return (
+    <div className="mx-auto max-w-2xl space-y-2">
+      {isError || statesError ? (
+        <div role="alert" className="pico-type-aux rounded-lg border border-amber-200 bg-amber-50 p-4 text-amber-900">
+          {isError ? '技能目录暂时不可用，请稍后重试。' : '技能启用状态暂时不可用，请稍后重试。'}
+          <button type="button" className="ml-2 underline" disabled={isFetching} onClick={() => void retry()}>
+            重试
+          </button>
+        </div>
+      ) : !isFetchedAfterMount || isFetching || hasNextPage || statesLoading ? (
+        <p role="status" className="pico-type-aux rounded-lg border border-[color:var(--pico-line)] bg-[color:var(--pico-surface)] p-4 text-[color:var(--pico-ink-2)]">
+          正在读取技能…
+        </p>
+      ) : (
+        <PicoListTable data={skills} columns={skillColumns} filters={skillFilters}
+          emptyState={skillCatalog.length ? '暂无符合筛选的记录' : '还没有技能。'} />
+      )}
+    </div>
   );
 }
