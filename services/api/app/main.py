@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -1763,13 +1763,18 @@ async def list_conversation_artifacts(
     conversation_id: str = "",
     mine: bool = False,
     folder_id: str | None = None,
+    limit: int = Query(default=80, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     principal: Principal = Depends(require_scope("ai:read")),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
+    has_more = False
     if mine:
-        arts = await run_service.list_artifacts_for_principal(
-            session, principal, folder_id=folder_id
+        fetched = await run_service.list_artifacts_for_principal(
+            session, principal, limit=limit + 1, offset=offset, folder_id=folder_id
         )
+        has_more = len(fetched) > limit
+        arts = fetched[:limit]
     else:
         cid = str(conversation_id or "").strip()
         if not cid:
@@ -1777,6 +1782,8 @@ async def list_conversation_artifacts(
         arts = await run_service.list_artifacts_for_conversation(session, principal, cid)
     return {
         "count": len(arts),
+        "has_more": has_more,
+        "next_offset": (offset + len(arts)) if has_more else None,
         "artifacts": [
             {
                 "id": a.id,

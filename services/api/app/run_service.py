@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
@@ -1093,16 +1093,17 @@ async def list_artifacts_for_principal(
     principal: Principal,
     *,
     limit: int = 80,
+    offset: int = 0,
     folder_id: str | None = None,
 ) -> list[ArtifactRow]:
     """Membership-scoped recent artifacts (FilesHub「我的文件」). Not a second ledger."""
-    skip_titles = {"回复摘要", "summary", "run summary"}
     # Sidecar rows from /v1/files ingest — teacher cabinet shows the source file only.
-    hidden_kinds = ("edu_excerpt", "kb_text")
+    trimmed_title = func.trim(func.coalesce(ArtifactRow.title, ""), " \t\n\r")
     filters = [
         TaskRow.school_id == principal.school_id,
         TaskRow.membership_id == principal.membership_id,
-        ArtifactRow.kind.notin_(hidden_kinds),
+        ArtifactRow.kind.notin_(_HIDDEN_DELIVERABLE_KINDS),
+        trimmed_title.notin_(tuple(_SKIP_DELIVERABLE_TITLES)),
     ]
     if folder_id is not None:
         filters.append(ArtifactRow.folder_id == (folder_id or ""))
@@ -1110,11 +1111,11 @@ async def list_artifacts_for_principal(
         select(ArtifactRow)
         .join(TaskRow, ArtifactRow.task_id == TaskRow.id)
         .where(*filters)
-        .order_by(ArtifactRow.created_at.desc())
-        .limit(max(1, min(int(limit or 80), 200)))
+        .order_by(ArtifactRow.created_at.desc(), ArtifactRow.id.desc())
+        .offset(max(0, int(offset or 0)))
+        .limit(max(1, min(int(limit or 80), 501)))
     )
-    rows = list(result.scalars().all())
-    return [row for row in rows if (row.title or "").strip() not in skip_titles]
+    return list(result.scalars().all())
 
 
 async def list_artifacts_for_conversation(

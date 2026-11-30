@@ -21,6 +21,7 @@ export type PicoArtifact = {
   /** Relative download path on Pico API (proxied via /api/pico). */
   download_path?: string;
   folder_id?: string;
+  created_at?: string | null;
 };
 
 export type PicoPersonalFolder = {
@@ -740,12 +741,26 @@ export async function listEduFields() {
   );
 }
 
-export async function listMyPicoArtifacts(folderId?: string | null) {
+export async function listMyPicoArtifacts(
+  folderId?: string | null,
+  opts?: { limit?: number; offset?: number },
+) {
   const params = new URLSearchParams({ mine: 'true' });
   if (folderId !== undefined && folderId !== null) {
     params.set('folder_id', folderId);
   }
-  return picoFetch<{ count?: number; artifacts?: PicoArtifact[] }>(`/v1/artifacts?${params}`);
+  if (opts?.limit !== undefined) {
+    params.set('limit', String(opts.limit));
+  }
+  if (opts?.offset !== undefined) {
+    params.set('offset', String(opts.offset));
+  }
+  return picoFetch<{
+    count?: number;
+    has_more?: boolean;
+    next_offset?: number | null;
+    artifacts?: PicoArtifact[];
+  }>(`/v1/artifacts?${params}`);
 }
 
 export async function listMyFolders() {

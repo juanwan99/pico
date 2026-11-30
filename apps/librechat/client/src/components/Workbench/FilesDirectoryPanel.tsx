@@ -17,8 +17,54 @@ import {
 } from '~/data-provider/pico/api';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import { humanArtifactActionError } from '~/utils/picoOpenInPane';
-import { childrenOf } from '~/utils/picoPersonalFolderTree';
+import { childrenOf, folderLabelPath, folderPath } from '~/utils/picoPersonalFolderTree';
 import { cn } from '~/utils';
+import PicoListBar, { PicoFilterEmpty, sortPicoRows, usePicoListControls, type PicoListFilter, type PicoListSort } from './PicoListBar';
+
+const PAGE_LIMIT = 200;
+const MAX_PAGES = 50;
+const parseTimeMs = (v?: string | null) => (v && Number.isFinite(Date.parse(v)) ? Date.parse(v) : null);
+const fileDisplayName = (row: PicoArtifact) => row.user_label || row.title || '未命名';
+const KIND_RULES: Array<[RegExp, string]> = [
+  [/^(xlsx|xls|csv|ods)$/, '表格'],
+  [/^(docx|doc|odt|rtf|edu_office)$/, '文档'],
+  [/^(pptx|ppt|odp)$/, '演示'],
+  [/^pdf$/, 'PDF'],
+  [/^html?$/, '网页'],
+  [/^(png|jpe?g|gif|webp|svg|image)$/, '图片'],
+  [/^(zip|tar|gz|7z|rar)$/, '压缩包'],
+  [/^(md|txt|text)$/, '文本'],
+  [/^(py|js|ts|tsx|jsx|json|jsonl|sql|sh)$/, '代码/数据'],
+];
+function fileKindLabel(row: PicoArtifact): string {
+  const name = fileDisplayName(row).toLowerCase();
+  const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : '';
+  const kind = (row.kind || '').toLowerCase();
+  return KIND_RULES.find(([rx]) => rx.test(ext) || rx.test(kind))?.[1] ?? '其他';
+}
+
+const FILE_SORTS: PicoListSort<PicoArtifact>[] = [
+  { id: 'name', label: '名称', value: fileDisplayName, type: 'text' },
+  { id: 'time', label: '时间', value: (row) => parseTimeMs(row.created_at), type: 'number' },
+];
+const FOLDER_SORTS: PicoListSort<PicoPersonalFolder>[] = [
+  { id: 'name', label: '名称', value: (f) => f.name || '新建文件夹', type: 'text' },
+  { id: 'time', label: '时间', value: (f) => parseTimeMs(f.created_at), type: 'number' },
+];
+
+async function fetchAllMyArtifacts(): Promise<PicoArtifact[]> {
+  const all: PicoArtifact[] = [];
+  const seen = new Set<string>();
+  let offset = 0;
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const row = await listMyPicoArtifacts(undefined, { limit: PAGE_LIMIT, offset });
+    const batch = Array.isArray(row.artifacts) ? row.artifacts : [];
+    for (const item of batch) if (item?.id && !seen.has(item.id)) { seen.add(item.id); all.push(item); }
+    if (row.has_more !== true || typeof row.next_offset !== 'number' || row.next_offset <= offset || batch.length === 0) return all;
+    offset = row.next_offset;
+  }
+  throw new Error('我的文件超过目录拉取上限，未加载完整');
+}
 
 export default function FilesDirectoryPanel({ className }: { className?: string }) {
   const [folders, setFolders] = useState<PicoPersonalFolder[]>([]);
@@ -31,6 +77,7 @@ export default function FilesDirectoryPanel({ className }: { className?: string 
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const refreshSeqRef = useRef(0);
   const [transferOf, setTransferOf] = useState<PicoArtifact | null>(null);
   const [transferField, setTransferField] = useState('');
   const [transferMode, setTransferMode] = useState<'copy' | 'move'>('copy');
@@ -38,21 +85,20 @@ export default function FilesDirectoryPanel({ className }: { className?: string 
   const [message, setMessage] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       // Do not pull edu fields on every open — only when opening 转到学校.
-      const [mineRow, folderRow] = await Promise.all([
-        listMyPicoArtifacts().catch(() => ({ artifacts: [] as PicoArtifact[] })),
-        listMyFolders().catch(() => ({ folders: [] as PicoPersonalFolder[] })),
-      ]);
-      setMine(Array.isArray(mineRow.artifacts) ? mineRow.artifacts : []);
+      const [allMine, folderRow] = await Promise.all([fetchAllMyArtifacts(), listMyFolders()]);
+      if (seq !== refreshSeqRef.current) return;
+      setMine(allMine);
       setFolders(Array.isArray(folderRow.folders) ? folderRow.folders : []);
     } catch (fetchError) {
+      if (seq !== refreshSeqRef.current) return;
       setError(fetchError instanceof Error ? fetchError.message : '文件目录现在列不出');
-      setMine([]);
     } finally {
-      setLoading(false);
+      if (seq === refreshSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -93,6 +139,47 @@ export default function FilesDirectoryPanel({ className }: { className?: string 
     }
     return map;
   }, [mine]);
+
+  const fileFilters = useMemo<PicoListFilter<PicoArtifact>[]>(
+    () => [
+      { label: '类型', value: fileKindLabel },
+      { label: '位置', value: (row) => folderLabelPath(folders, row.folder_id || '') },
+    ],
+    [folders],
+  );
+  const fileQueryText = useCallback((r: PicoArtifact) => `${fileDisplayName(r)} ${folderLabelPath(folders, r.folder_id || '')}`, [folders]);
+  const ctrl = usePicoListControls(mine, { sorts: FILE_SORTS, filters: fileFilters, queryText: fileQueryText });
+
+  const visibleFilesByFolder = useMemo(() => {
+    const map = new Map<string, PicoArtifact[]>();
+    for (const row of ctrl.visibleRows) {
+      const key = row.folder_id || '';
+      map.set(key, [...(map.get(key) || []), row]);
+    }
+    return map;
+  }, [ctrl.visibleRows]);
+
+  useEffect(() => {
+    setExpanded((prev) => Object.fromEntries(Object.entries(prev).filter(([k, v]) => v || k === 'root')));
+  }, [ctrl.query, ctrl.selected]);
+
+  const { matchedFolderIds, autoOpenFolderIds } = useMemo(() => {
+    const matched = new Set<string>();
+    const autoOpen = new Set<string>();
+    if (!ctrl.hasActiveFilter) return { matchedFolderIds: matched, autoOpenFolderIds: autoOpen };
+    for (const row of ctrl.visibleRows) {
+      if (row.folder_id) for (const f of folderPath(folders, row.folder_id)) { matched.add(f.id); autoOpen.add(f.id); }
+    }
+    const needle = ctrl.query.trim().toLowerCase();
+    if (needle && !ctrl.hasSelectedFilter) {
+      for (const folder of folders) {
+        if ((folder.name || '新建文件夹').toLowerCase().includes(needle)) {
+          for (const f of folderPath(folders, folder.id)) { matched.add(f.id); if (f.id !== folder.id) autoOpen.add(f.id); }
+        }
+      }
+    }
+    return { matchedFolderIds: matched, autoOpenFolderIds: autoOpen };
+  }, [ctrl.hasActiveFilter, ctrl.visibleRows, ctrl.query, ctrl.hasSelectedFilter, folders]);
 
   const beginRename = (folder: PicoPersonalFolder) => {
     setRenamingId(folder.id);
@@ -236,9 +323,9 @@ export default function FilesDirectoryPanel({ className }: { className?: string 
   );
 
   const renderFiles = (parentId: string, depth: number) => {
-    const rows = filesByFolder.get(parentId) || [];
+    const rows = visibleFilesByFolder.get(parentId) || [];
     return rows.map((row) => {
-      const name = row.user_label || row.title || '未命名';
+      const name = fileDisplayName(row);
       return (
         <div
           key={row.id}
@@ -274,12 +361,22 @@ export default function FilesDirectoryPanel({ className }: { className?: string 
   };
 
   const renderTreeNodes = (parentId: string, depth: number): ReactNode => {
-    const rows = childrenOf(folders, parentId);
+    const rawRows = childrenOf(folders, parentId);
+    const filteredRows = ctrl.hasActiveFilter
+      ? rawRows.filter((folder) => matchedFolderIds.has(folder.id))
+      : rawRows;
+    const rows = sortPicoRows(filteredRows, ctrl.sort, FOLDER_SORTS);
     return rows.map((folder) => {
-      const kids = childrenOf(folders, folder.id);
-      const files = filesByFolder.get(folder.id) || [];
+      const rawKids = childrenOf(folders, folder.id);
+      const kids = ctrl.hasActiveFilter
+        ? rawKids.filter((k) => matchedFolderIds.has(k.id))
+        : rawKids;
+      const files = visibleFilesByFolder.get(folder.id) || [];
       const hasBody = kids.length > 0 || files.length > 0;
-      const isOpen = expanded[folder.id] === true;
+      const isOpen =
+        expanded[folder.id] !== undefined
+          ? expanded[folder.id] === true
+          : autoOpenFolderIds.has(folder.id);
       const empty = isFolderEmpty(folder.id);
       return (
         <div key={folder.id} data-testid={`my-files-tree-${folder.id}`}>
@@ -361,13 +458,15 @@ export default function FilesDirectoryPanel({ className }: { className?: string 
     });
   };
 
-  const rootOpen = expanded.root !== false;
+  const rootOpen = ctrl.hasActiveFilter || expanded.root !== false;
+  const filteredEmpty = ctrl.hasActiveFilter && (mine.length > 0 || folders.length > 0) && ctrl.visibleRows.length === 0 && matchedFolderIds.size === 0;
 
   return (
     <div
       className={cn('flex min-h-0 flex-1 flex-col px-2.5 py-2', className)}
       data-testid="files-directory"
     >
+      <PicoListBar sorts={FILE_SORTS} sort={ctrl.sort} onToggleSort={ctrl.toggleSort} choices={ctrl.choices} selected={ctrl.selected} onToggleFilter={ctrl.toggleFilter} onClearFilters={ctrl.clearFilters} query={ctrl.query} onQueryChange={ctrl.setQuery} searchPlaceholder="筛文件或文件夹…" searchLabel="筛选我的文件" />
       {error ? (
         <p className="pico-type-sidebar text-[#b42318]" role="alert">
           {error}
@@ -382,6 +481,8 @@ export default function FilesDirectoryPanel({ className }: { className?: string 
       <div className="min-h-0 flex-1 overflow-y-auto" data-testid="my-files-tree">
         {loading && mine.length === 0 && folders.length === 0 ? (
           <p className="pico-type-aux text-[color:var(--pico-ink-3)]">正在列出目录…</p>
+        ) : filteredEmpty ? (
+          <PicoFilterEmpty onClear={ctrl.clearFilters} />
         ) : (
           <>
             <div className="flex items-center gap-0.5 py-0.5">
