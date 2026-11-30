@@ -309,45 +309,27 @@ def test_list_my_artifacts_paginates_stably_and_isolates_members(client) -> None
     from app.db import ArtifactRow, TaskRow, session_factory
 
     headers = _headers(client)
-    tok = issue_test_token(
-        school_id="school-a", membership_id="m-other", scopes=["ai:read"], settings=get_settings()
-    )
+    tok = issue_test_token(school_id="school-a", membership_id="m-other", scopes=["ai:read"], settings=get_settings())
     other_headers = {"Authorization": f"Bearer {tok}", "X-Pico-Membership-Id": "school-a:m-other"}
-    same_ts = datetime(2026, 11, 1, 8, 0, 0, tzinfo=UTC).replace(tzinfo=None)
+    t1 = datetime(2026, 11, 1, 8, 0, tzinfo=UTC).replace(tzinfo=None)
+    t2 = datetime(2026, 11, 2, 8, 0, tzinfo=UTC).replace(tzinfo=None)
 
     async def _seed() -> None:
         async with session_factory()() as s:
             s.add_all([
-                TaskRow(id="t-mine", school_id="school-a", membership_id="m-edu", title="mine"),
-                TaskRow(id="t-other", school_id="school-a", membership_id="m-other", title="other"),
-                *[
-                    ArtifactRow(
-                        id=f"art-{i:02d}", task_id="t-mine", kind="html",
-                        title=f"文件-{i:02d}.html", created_at=same_ts,
-                    )
-                    for i in range(5)
-                ],
-                ArtifactRow(
-                    id="art-skip", task_id="t-mine", kind="doc", title=" 回复摘要 ",
-                    created_at=datetime(2026, 11, 2, 8, 0, 0, tzinfo=UTC).replace(tzinfo=None),
-                ),
-                ArtifactRow(
-                    id="art-other", task_id="t-other", kind="html", title="别人的.html",
-                    created_at=datetime(2026, 11, 3, 8, 0, 0, tzinfo=UTC).replace(tzinfo=None),
-                ),
+                TaskRow(id="t-mine", school_id="school-a", membership_id="m-edu", title="m"),
+                TaskRow(id="t-other", school_id="school-a", membership_id="m-other", title="o"),
+                *[ArtifactRow(id=f"art-{i:02d}", task_id="t-mine", kind="html", title=f"f-{i}.html", created_at=t1) for i in range(5)],
+                ArtifactRow(id="art-skip", task_id="t-mine", kind="doc", title=" 回复摘要 ", created_at=t2),
+                ArtifactRow(id="art-other", task_id="t-other", kind="html", title="o.html", created_at=t2),
             ])
             await s.commit()
 
     asyncio.run(_seed())
-
-    seen_ids: list[str] = []
-    page_sizes: list[int] = []
-    offset = 0
+    seen_ids, page_sizes, offset = [], [], 0
     for _ in range(5):
-        res = client.get("/v1/artifacts", params={"mine": True, "limit": 2, "offset": offset}, headers=headers)
-        assert res.status_code == 200, res.text
-        body = res.json()
-        ids = [row["id"] for row in body["artifacts"]]
+        body = client.get("/v1/artifacts", params={"mine": True, "limit": 2, "offset": offset}, headers=headers).json()
+        ids = [r["id"] for r in body["artifacts"]]
         page_sizes.append(len(ids))
         seen_ids.extend(ids)
         if not body.get("has_more"):
@@ -355,8 +337,6 @@ def test_list_my_artifacts_paginates_stably_and_isolates_members(client) -> None
             break
         assert body["next_offset"] == offset + len(ids)
         offset = body["next_offset"]
-
-    assert page_sizes == [2, 2, 1]
-    assert seen_ids == ["art-04", "art-03", "art-02", "art-01", "art-00"]
+    assert page_sizes == [2, 2, 1] and seen_ids == ["art-04", "art-03", "art-02", "art-01", "art-00"]
     other = client.get("/v1/artifacts", params={"mine": True, "limit": 10}, headers=other_headers)
     assert other.status_code == 200 and [r["id"] for r in other.json()["artifacts"]] == ["art-other"]

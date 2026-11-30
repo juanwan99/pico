@@ -40,7 +40,7 @@ function fileKindLabel(row: PicoArtifact): string {
   const name = fileDisplayName(row).toLowerCase();
   const ext = name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : '';
   const kind = (row.kind || '').toLowerCase();
-  return KIND_RULES.find(([rx]) => rx.test(ext) || rx.test(kind))?.[1] ?? '其他';
+  return (ext && KIND_RULES.find(([rx]) => rx.test(ext))?.[1]) || KIND_RULES.find(([rx]) => rx.test(kind))?.[1] || '其他';
 }
 
 const FILE_SORTS: PicoListSort<PicoArtifact>[] = [
@@ -60,7 +60,10 @@ async function fetchAllMyArtifacts(): Promise<PicoArtifact[]> {
     const row = await listMyPicoArtifacts(undefined, { limit: PAGE_LIMIT, offset });
     const batch = Array.isArray(row.artifacts) ? row.artifacts : [];
     for (const item of batch) if (item?.id && !seen.has(item.id)) { seen.add(item.id); all.push(item); }
-    if (row.has_more !== true || typeof row.next_offset !== 'number' || row.next_offset <= offset || batch.length === 0) return all;
+    if (row.has_more !== true) return all;
+    if (typeof row.next_offset !== 'number' || row.next_offset <= offset || batch.length === 0) {
+      throw new Error('我的文件分页异常，未加载完整');
+    }
     offset = row.next_offset;
   }
   throw new Error('我的文件超过目录拉取上限，未加载完整');
@@ -178,8 +181,15 @@ export default function FilesDirectoryPanel({ className }: { className?: string 
         }
       }
     }
+    if (renamingId) {
+      for (const f of folderPath(folders, renamingId)) {
+        matched.add(f.id);
+        if (f.id !== renamingId) autoOpen.add(f.id);
+      }
+      matched.add(renamingId);
+    }
     return { matchedFolderIds: matched, autoOpenFolderIds: autoOpen };
-  }, [ctrl.hasActiveFilter, ctrl.visibleRows, ctrl.query, ctrl.hasSelectedFilter, folders]);
+  }, [ctrl.hasActiveFilter, ctrl.visibleRows, ctrl.query, ctrl.hasSelectedFilter, folders, renamingId]);
 
   const beginRename = (folder: PicoPersonalFolder) => {
     setRenamingId(folder.id);

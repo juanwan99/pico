@@ -4,6 +4,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  PicoHttpError,
   listEduFields,
   searchEduSchoolMaterials,
   type EduSchoolField,
@@ -20,6 +21,9 @@ import PicoListBar, {
   type PicoListFilter,
 } from './PicoListBar';
 
+const isForbidden = (err: unknown) =>
+  (err instanceof PicoHttpError && err.status === 403) ||
+  /\b403\b/.test(err instanceof Error ? err.message : String(err));
 const SORTS = [{ id: 'name', label: '名称' }];
 const fieldOwnerLabel = (f: EduSchoolField) => (f.followed === true ? '关注的场' : '我的场');
 const fieldTypeLabel = (f: EduSchoolField) =>
@@ -64,8 +68,7 @@ export default function SchoolFilesDirectory({ className }: { className?: string
         }
       } catch (err) {
         if (cancelled) return;
-        const status = err instanceof Error ? err.message : String(err);
-        setError(/\b403\b/.test(status) ? '无权看这份材料' : '学校文件现在列不出');
+        setError(isForbidden(err) ? '无权看这份材料' : '学校文件现在列不出');
       } finally {
         if (!cancelled) setBusy(false);
       }
@@ -91,7 +94,7 @@ export default function SchoolFilesDirectory({ className }: { className?: string
         .catch((err) => {
           if (seq !== searchSeq.current) return;
           setSearchHits([]);
-          setError(/\b403\b/.test(err instanceof Error ? err.message : String(err)) ? '无权看这份材料' : '学校文档搜索失败');
+          setError(isForbidden(err) ? '无权看这份材料' : '学校文档搜索失败');
         })
         .finally(() => { if (seq === searchSeq.current) setSearching(false); });
     }, 120);
@@ -114,7 +117,8 @@ export default function SchoolFilesDirectory({ className }: { className?: string
         setLoadedFields((prev) => ({ ...prev, [fieldId]: true }));
         if (row.configured === false) setError('学校材料口还没接通');
       } catch (err) {
-        setError(/\b403\b/.test(err instanceof Error ? err.message : String(err)) ? '无权看这份材料' : '学校文档现在列不出');
+        setExpanded((prev) => ({ ...prev, [fieldId]: false }));
+        setError(isForbidden(err) ? '无权看这份材料' : '学校文档现在列不出');
       } finally {
         setLoadingFields((prev) => ({ ...prev, [fieldId]: false }));
         delete inflight.current[fieldId];
@@ -159,17 +163,17 @@ export default function SchoolFilesDirectory({ className }: { className?: string
       const fieldNameMatches = !needle || (group.field.name || group.field.id || '').toLowerCase().includes(needle);
       const isLoaded = !!loadedFields[fieldKey] || fieldKey === 'other';
       const hitIds = new Set(searchHits.filter((i) => (i.fieldId || 'other') === fieldKey).map((i) => i.id));
+      const docMatch = (item: EduSchoolMaterial) =>
+        hitIds.has(item.id) || (item.title || item.id || '').toLowerCase().includes(needle) || docKindLabel(item).toLowerCase().includes(needle);
       const filteredItems = group.items.filter(
-        (item) =>
-          (!pickedDocs.length || pickedDocs.includes(docKindLabel(item))) &&
-          (!needle || hitIds.has(item.id) || (item.title || item.id || '').toLowerCase().includes(needle) || docKindLabel(item).toLowerCase().includes(needle)),
+        (item) => (!pickedDocs.length || pickedDocs.includes(docKindLabel(item))) && (!needle || fieldNameMatches || docMatch(item)),
       );
       if (needle && !fieldNameMatches && filteredItems.length === 0) return [];
       if (pickedDocs.length && (isLoaded || hitIds.size > 0) && filteredItems.length === 0) return [];
       const sortedItems = sort
         ? [...filteredItems].sort((a, b) => comparePicoValues(a.title || a.id, b.title || b.id, sort.dir, 'text'))
         : filteredItems;
-      return [{ ...group, items: sortedItems, autoOpen: needle.length > 0 && filteredItems.length > 0 }];
+      return [{ ...group, items: sortedItems, autoOpen: needle.length > 0 && filteredItems.some(docMatch) }];
     });
     return sort
       ? [...next].sort((a, b) => comparePicoValues(a.field.name || a.field.id, b.field.name || b.field.id, sort.dir, 'text'))

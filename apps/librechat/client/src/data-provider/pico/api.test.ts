@@ -210,22 +210,16 @@ describe('edu school materials client', () => {
   });
 
   it('passes limit and offset when paginating my artifacts', async () => {
-    fetchMock.mockResolvedValue({
-      ok: true,
-      json: async () => ({
-        count: 1,
-        has_more: true,
-        next_offset: 200,
-        artifacts: [{ id: 'art-2', title: '成绩.xlsx', kind: 'xlsx', created_at: '2026-11-20T08:00:00' }],
-      }),
-    });
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ count: 1, has_more: true, next_offset: 200, artifacts: [{ id: 'art-2', title: '成绩.xlsx', kind: 'xlsx', created_at: '2026-11-20T08:00:00' }] }) });
     const res = await listMyPicoArtifacts(undefined, { limit: 200, offset: 0 });
     expect(res.has_more).toBe(true);
     expect(res.next_offset).toBe(200);
-    expect(fetchMock).toHaveBeenCalledWith(
-      '/api/pico/v1/artifacts?mine=true&limit=200&offset=0',
-      expect.objectContaining({ credentials: 'include' }),
-    );
+    expect(fetchMock).toHaveBeenCalledWith('/api/pico/v1/artifacts?mine=true&limit=200&offset=0', expect.objectContaining({ credentials: 'include' }));
+  });
+
+  it('preserves HTTP status on PicoHttpError when response fails with 403', async () => {
+    fetchMock.mockResolvedValue({ ok: false, status: 403, text: async () => JSON.stringify({ detail: { message: '无权限访问' } }) });
+    await expect(listEduFields()).rejects.toMatchObject({ status: 403 });
   });
 
   it('lists conversation artifacts for the result rail', async () => {

@@ -11,13 +11,11 @@ export type PicoListSort<Row> = { id: string; label: string; value: (row: Row) =
 
 export const cyclePicoSort = (cur: PicoSortState, id: string): PicoSortState =>
   !cur || cur.id !== id ? { id, dir: 'asc' } : cur.dir === 'asc' ? { id, dir: 'desc' } : null;
-
 const isMissing = (v: string | number | null | undefined, type?: 'text' | 'number') =>
   v === null || v === undefined || (type === 'number' ? (typeof v === 'string' && !v.trim()) || !Number.isFinite(Number(v)) : !String(v).trim());
 
 export function comparePicoValues(a: string | number | null | undefined, b: string | number | null | undefined, dir: PicoSortDir, type: 'text' | 'number' = 'text'): number {
-  const am = isMissing(a, type);
-  const bm = isMissing(b, type);
+  const am = isMissing(a, type), bm = isMissing(b, type);
   if (am || bm) return am && bm ? 0 : am ? 1 : -1;
   const delta = type === 'number' ? Number(a) - Number(b) : String(a).localeCompare(String(b), 'zh-CN', { numeric: true });
   return dir === 'asc' ? delta : -delta;
@@ -58,15 +56,9 @@ export function usePicoListControls<Row>(rows: Row[], options: { sorts?: PicoLis
   const hasSelectedFilter = Object.values(state.selected).some((v) => v.length > 0);
   const hasActiveFilter = hasSelectedFilter || needle.length > 0;
   const visibleRows = useMemo(() => {
-    const filtered = rows.filter(
-      (row) =>
-        (!needle || !queryText || queryText(row).toLowerCase().includes(needle)) &&
-        filters.every(({ label, value }) => {
-          const picked = state.selected[label];
-          if (!picked?.length) return true;
-          const current = value(row);
-          return typeof current === 'string' && picked.includes(current);
-        }),
+    const filtered = rows.filter((row) =>
+      (!needle || !queryText || queryText(row).toLowerCase().includes(needle)) &&
+      filters.every(({ label, value }) => { const p = state.selected[label]; const cur = value(row); return !p?.length || (typeof cur === 'string' && p.includes(cur)); }),
     );
     return sortPicoRows(filtered, state.sort, sorts);
   }, [rows, needle, queryText, filters, state.selected, state.sort, sorts]);
@@ -83,18 +75,11 @@ export function PicoFilterEmpty({ onClear, label = '暂无符合筛选的记录'
 }
 
 type BarProps = {
-  sorts?: Array<{ id: string; label: string }>;
-  sort: PicoSortState;
-  onToggleSort?: (id: string) => void;
-  choices?: PicoFilterChoice[];
-  selected: Record<string, string[]>;
-  onToggleFilter: (label: string, value: string) => void;
-  onClearFilters: () => void;
-  query?: string;
-  onQueryChange?: (next: string) => void;
-  searchPlaceholder?: string;
-  searchLabel?: string;
-  className?: string;
+  sorts?: Array<{ id: string; label: string }>; sort: PicoSortState; onToggleSort?: (id: string) => void;
+  choices?: PicoFilterChoice[]; selected: Record<string, string[]>;
+  onToggleFilter: (label: string, value: string) => void; onClearFilters: () => void;
+  query?: string; onQueryChange?: (next: string) => void;
+  searchPlaceholder?: string; searchLabel?: string; className?: string;
 };
 
 export default function PicoListBar({
@@ -115,8 +100,7 @@ export default function PicoListBar({
       ) : null}
       <div className="flex flex-wrap items-center gap-1 text-[11.5px]">
         {sorts.map((item) => {
-          const active = sort?.id === item.id;
-          const dir = active ? sort.dir : null;
+          const active = sort?.id === item.id, dir = active ? sort.dir : null;
           return (
             <button key={item.id} type="button" aria-pressed={active} aria-label={`${item.label}排序（${dir === 'asc' ? '升序' : dir === 'desc' ? '降序' : '默认'}）`} onClick={() => onToggleSort?.(item.id)} className={cn('inline-flex items-center gap-0.5 rounded-md border px-1.5 py-0.5 transition-colors', active ? 'border-[color:var(--pico-ink-2)] bg-[color:var(--pico-surface-2)] font-medium text-[color:var(--pico-ink)]' : 'border-[color:var(--pico-line)] text-[color:var(--pico-ink-2)] hover:bg-[color:var(--pico-surface-2)]')}>
               <span>{item.label}</span>
@@ -126,9 +110,7 @@ export default function PicoListBar({
         })}
         {visibleChoices.length > 0 ? (
           <Popover.Root>
-            <Popover.Trigger className="inline-flex items-center gap-1 rounded-md border border-[color:var(--pico-line)] px-1.5 py-0.5 text-[color:var(--pico-ink-2)] hover:bg-[color:var(--pico-surface-2)]">
-              <ListFilter size={12} aria-hidden="true" />筛选
-            </Popover.Trigger>
+            <Popover.Trigger className="inline-flex items-center gap-1 rounded-md border border-[color:var(--pico-line)] px-1.5 py-0.5 text-[color:var(--pico-ink-2)] hover:bg-[color:var(--pico-surface-2)]"><ListFilter size={12} aria-hidden="true" />筛选</Popover.Trigger>
             <Popover.Portal>
               <Popover.Content align="start" sideOffset={4} aria-label="按列筛选" className="z-50 max-h-[var(--radix-popover-content-available-height)] overflow-y-auto rounded-lg border border-border-light bg-surface-primary p-3 text-xs shadow-lg">
                 {visibleChoices.map(({ label, values }) => (
@@ -136,8 +118,7 @@ export default function PicoListBar({
                     <legend className="font-medium text-text-primary">{label}</legend>
                     {values.map((value) => (
                       <label key={value} className="flex cursor-pointer items-center gap-2 py-1 text-text-secondary">
-                        <input type="checkbox" checked={selected[label]?.includes(value) ?? false} onChange={() => onToggleFilter(label, value)} />
-                        <span className="truncate">{value}</span>
+                        <input type="checkbox" checked={selected[label]?.includes(value) ?? false} onChange={() => onToggleFilter(label, value)} /><span className="truncate">{value}</span>
                       </label>
                     ))}
                   </fieldset>
@@ -150,9 +131,7 @@ export default function PicoListBar({
       {hasActiveFilter ? (
         <div className="flex flex-wrap items-center gap-1 text-[11px]">
           {chips.map(({ label, value }) => (
-            <button key={`${label}：${value}`} type="button" onClick={() => onToggleFilter(label, value)} className="max-w-full truncate rounded-full bg-[color:var(--pico-surface-2)] px-2 py-0.5 text-[color:var(--pico-ink)] hover:opacity-80">
-              {label}：{value} ×
-            </button>
+            <button key={`${label}：${value}`} type="button" onClick={() => onToggleFilter(label, value)} className="max-w-full truncate rounded-full bg-[color:var(--pico-surface-2)] px-2 py-0.5 text-[color:var(--pico-ink)] hover:opacity-80">{label}：{value} ×</button>
           ))}
           <button type="button" onClick={onClearFilters} className="text-[color:var(--pico-ink-2)] underline">清除筛选</button>
         </div>
