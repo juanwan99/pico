@@ -277,4 +277,16 @@ describe('Pico mobile task conversations', () => {
     await sync({ model: 'other-model' }).expect(200, { created: 1 });
     expect(conversations.get(`teacher-mongo:${conversationId}`).model).toBe('other-model');
   });
+
+  it('forwards validated limit and offset on /v1/artifacts and drops out-of-range values', async () => {
+    const urls = [];
+    global.fetch = jest.fn(async (url) => {
+      urls.push(String(url));
+      return { ok: true, status: 200, headers: { get: () => 'application/json' }, text: async () => '{"artifacts":[]}' };
+    });
+    await request(app).get('/api/pico/v1/artifacts?mine=true&limit=200&offset=400').expect(200);
+    await request(app).get('/api/pico/v1/artifacts?mine=true&limit=9999&offset=-1').expect(200);
+    expect(urls[0]).toMatch(/\/v1\/artifacts\?mine=true&limit=200&offset=400$/);
+    expect(urls[1]).toMatch(/\/v1\/artifacts\?mine=true$/);
+  });
 });

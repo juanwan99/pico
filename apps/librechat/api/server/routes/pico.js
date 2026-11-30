@@ -234,6 +234,16 @@ async function proxy(req, res, path, options = {}) {
         out.set('folder_id', folderId);
       }
     }
+    if (sp.has('limit')) {
+      const raw = sp.get('limit') || '';
+      const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+      if (n >= 1 && n <= 500) out.set('limit', String(n));
+    }
+    if (sp.has('offset')) {
+      const raw = sp.get('offset') || '';
+      const n = /^\d+$/.test(raw) ? Number(raw) : NaN;
+      if (Number.isSafeInteger(n) && n >= 0) out.set('offset', String(n));
+    }
     const s = out.toString();
     safeQs = s ? `?${s}` : '';
   }

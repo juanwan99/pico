@@ -3,6 +3,7 @@
  */
 import React from 'react';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import FilesDirectoryPanel from '~/components/Workbench/FilesDirectoryPanel';
 import {
   createMyFolder,
@@ -122,5 +123,65 @@ describe('FilesDirectoryPanel', () => {
     expect(await screen.findByTestId('files-directory')).toBeInTheDocument();
     expect(screen.queryByTestId('my-files-upload')).not.toBeInTheDocument();
     expect(screen.queryByTestId('my-files-upload-input')).not.toBeInTheDocument();
+  });
+
+  it('paginates full list, classifies edu_office by ext first, keeps rename visible when filtered, and guards empty delete', async () => {
+    mockFolders
+      .mockResolvedValueOnce({ folders: [{ id: 'f-b', name: '备课', parent_id: '' }, { id: 'f-a', name: '成绩夹', parent_id: '' }] })
+      .mockResolvedValue({ folders: [{ id: 'f-b', name: '备课', parent_id: '' }, { id: 'f-a', name: '成绩夹', parent_id: '' }, { id: 'fold-1', name: '新建文件夹', parent_id: '' }] });
+    mockMine
+      .mockResolvedValueOnce({
+        has_more: true, next_offset: 2,
+        artifacts: [{ id: 'art-1', title: '通知.html', kind: 'html', folder_id: '', created_at: '2026-11-20T09:00:00' }, { id: 'art-2', title: '空时间.docx', kind: 'docx', folder_id: '' }],
+      })
+      .mockResolvedValue({
+        has_more: false, next_offset: null,
+        artifacts: [
+          { id: 'art-3', title: '总表.xlsx', kind: 'xlsx', folder_id: 'f-a', created_at: '2026-11-10T09:00:00' },
+          { id: 'art-4', title: '手册.pdf', kind: 'edu_office', folder_id: 'f-b', created_at: '2026-11-15T09:00:00' },
+        ],
+      });
+    const user = userEvent.setup();
+    render(<FilesDirectoryPanel />);
+    expect(await screen.findByTestId('my-generated-art-1')).toBeInTheDocument();
+    await waitFor(() => expect(mockMine).toHaveBeenCalledTimes(2));
+
+    const timeSort = screen.getByRole('button', { name: /^时间排序/ });
+    const rootOrder = () => [...screen.getByTestId('my-files-tree').querySelectorAll('[data-testid^="my-generated-"]')].map((e) => e.getAttribute('data-testid'));
+    await user.click(timeSort);
+    expect(rootOrder()).toEqual(['my-generated-art-1', 'my-generated-art-2']);
+    await user.click(timeSort);
+    expect(rootOrder()).toEqual(['my-generated-art-1', 'my-generated-art-2']);
+
+    await user.click(screen.getByRole('button', { name: '筛选' }));
+    await user.click(screen.getByRole('checkbox', { name: 'PDF' }));
+    await user.keyboard('{Escape}');
+    expect(await screen.findByTestId('my-generated-art-4')).toBeInTheDocument();
+    expect(screen.getByTestId('my-files-folder-delete-f-b')).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: '类型：PDF ×' }));
+
+    await user.type(screen.getByPlaceholderText('筛文件或文件夹…'), '完全不存在');
+    expect(screen.getByText('暂无符合筛选的记录')).toBeInTheDocument();
+    const clears = screen.getAllByRole('button', { name: '清除筛选' });
+    await user.click(clears[clears.length - 1]);
+    expect(screen.getByRole('button', { name: '时间排序（降序）' })).toHaveAttribute('aria-pressed', 'true');
+
+    await user.click(screen.getByRole('button', { name: '筛选' }));
+    await user.click(screen.getByRole('checkbox', { name: '网页' }));
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByTestId('my-files-create-folder'));
+    expect(await screen.findByTestId('my-files-folder-rename-fold-1')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '类型：网页 ×' })).toBeInTheDocument();
+  });
+
+  it('surfaces fetch failure and stalled pagination instead of swallowing them', async () => {
+    mockMine.mockRejectedValueOnce(new Error('拉取失败500'));
+    const { unmount } = render(<FilesDirectoryPanel />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('拉取失败500');
+    unmount();
+
+    mockMine.mockResolvedValueOnce({ has_more: true, next_offset: 0, artifacts: [{ id: 'art-1', title: '页.html', kind: 'html', folder_id: '' }] });
+    render(<FilesDirectoryPanel />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('分页异常');
   });
 });
