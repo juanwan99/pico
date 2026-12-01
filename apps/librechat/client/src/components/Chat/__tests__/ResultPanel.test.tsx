@@ -1507,4 +1507,38 @@ describe('ResultPanel parked ask_user', () => {
     expect(screen.queryByText('执行中，云端继续准备产物')).not.toBeInTheDocument();
     expect(screen.getByText('点主栏选项继续。这时不是在准备文件。')).toBeInTheDocument();
   });
+
+  it('sorts and filters downloadable files with clear preserving sort (#1497)', async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <ResultPanel
+          run={{ id: 'run-files', task_id: 'task-1', status: 'succeeded' }}
+          runStatusLabel="已完成"
+          picoArtifacts={[
+            { id: 'f1', title: '汇总.html', kind: 'html', byte_size: 400 },
+            { id: 'f2', title: 'A报告.pdf', kind: 'pdf' },
+            { id: 'f3', title: '教案.docx', kind: 'docx', byte_size: 120 },
+          ]}
+        />
+      </MemoryRouter>,
+    );
+    const chipNames = () =>
+      screen.getAllByTestId('human-delivery-chip').map((el) => el.querySelector('p')?.textContent);
+    const filesBox = screen.getByTestId('human-delivery-chips');
+    const sizeSort = filesBox.querySelector('button[aria-label^="大小排序"]') as HTMLButtonElement;
+    expect(sizeSort).not.toBeNull();
+
+    await user.click(sizeSort);
+    expect(chipNames()).toEqual(['教案.docx', '汇总.html', 'A报告.pdf']);
+    await user.click(sizeSort);
+    expect(chipNames()).toEqual(['汇总.html', '教案.docx', 'A报告.pdf']);
+
+    const searchInput = filesBox.querySelector('input[aria-label="筛选搜索"]') as HTMLInputElement;
+    fireEvent.change(searchInput, { target: { value: '完全不匹配' } });
+    expect(screen.getByRole('status')).toHaveTextContent('暂无符合筛选的记录');
+    expect(screen.getByText('可下载文件（3）')).toBeInTheDocument();
+    await user.click(screen.getAllByRole('button', { name: '清除筛选' }).at(-1)!);
+    expect(chipNames()).toEqual(['汇总.html', '教案.docx', 'A报告.pdf']);
+  });
 });

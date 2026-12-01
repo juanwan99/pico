@@ -24,6 +24,34 @@ import {
   type PicoSandboxWindow,
 } from '~/data-provider/pico/api';
 import { isOfficeFilename } from '~/utils/picoOpenInPane';
+import PicoListBar, {
+  PicoFilterEmpty,
+  usePicoListControls,
+  type PicoListFilter,
+  type PicoListSort,
+} from '~/components/Workbench/PicoListBar';
+
+type SandboxFileEntry = { name: string };
+
+function sandboxFileFormatLabel(name: string): string {
+  if (/\.(xlsx?|ods|csv)$/i.test(name)) return '表格';
+  if (/\.(docx?|odt)$/i.test(name)) return '文档';
+  if (/\.(pptx?|odp)$/i.test(name)) return '演示';
+  if (/\.pdf$/i.test(name)) return 'PDF';
+  if (/\.(png|jpe?g|gif|webp|svg)$/i.test(name)) return '图片';
+  if (/\.html?$/i.test(name)) return '网页';
+  return '其他';
+}
+
+const SANDBOX_FILE_SORTS: PicoListSort<SandboxFileEntry>[] = [
+  { id: 'name', label: '名称', value: (f) => f.name },
+];
+
+const SANDBOX_FILE_FILTERS: PicoListFilter<SandboxFileEntry>[] = [
+  { label: '格式', value: (f) => sandboxFileFormatLabel(f.name) },
+];
+
+const sandboxFileQueryText = (f: SandboxFileEntry) => `${f.name} ${sandboxFileFormatLabel(f.name)}`;
 
 const POLL_MS = 400;
 /** While frames stream, page meta (title / inputs) refreshes every Nth tick. */
@@ -137,6 +165,15 @@ export default function SandboxWebPane({
   const dragEndedRef = useRef(false);
   const stageRef = useRef<HTMLDivElement>(null);
   const fitRef = useRef({ sessionId: '', w: 0, h: 0, dpr: 1 });
+  const fileControls = usePicoListControls(files, {
+    sorts: SANDBOX_FILE_SORTS,
+    filters: SANDBOX_FILE_FILTERS,
+    queryText: sandboxFileQueryText,
+  });
+
+  useEffect(() => {
+    fileControls.clearFilters();
+  }, [sessionId, fileControls.clearFilters]);
 
   const inOrder = useCallback(<T,>(send: () => T | Promise<T>) => {
     const next = inputChainRef.current.then(send);
@@ -817,23 +854,39 @@ export default function SandboxWebPane({
           </div>
           {focusedKind === 'files' && files.length > 0 ? (
             <div className="space-y-1 bg-white p-2" data-testid="sandbox-file-list">
-              {files.map((file) => (
-                <button
-                  key={file.name}
-                  type="button"
-                  data-testid={`sandbox-file-${file.name}`}
-                  className="block w-full rounded px-2 py-1.5 text-left text-[12px] hover:bg-[#f0f0f0]"
-                  onClick={() => {
-                    if (isOfficeFilename(file.name) && onOpenOfficeFile) {
-                      onOpenOfficeFile(file.name);
-                      return;
-                    }
-                    void openPicoSandboxDocument({ filename: file.name });
-                  }}
-                >
-                  {file.name}
-                </button>
-              ))}
+              <PicoListBar
+                sorts={SANDBOX_FILE_SORTS}
+                sort={fileControls.sort}
+                onToggleSort={fileControls.toggleSort}
+                choices={fileControls.choices}
+                selected={fileControls.selected}
+                onToggleFilter={fileControls.toggleFilter}
+                onClearFilters={fileControls.clearFilters}
+                query={fileControls.query}
+                onQueryChange={fileControls.setQuery}
+                searchPlaceholder="搜索下载文件名或格式…"
+              />
+              {fileControls.visibleRows.length === 0 ? (
+                <PicoFilterEmpty onClear={fileControls.clearFilters} />
+              ) : (
+                fileControls.visibleRows.map((file) => (
+                  <button
+                    key={file.name}
+                    type="button"
+                    data-testid={`sandbox-file-${file.name}`}
+                    className="block w-full rounded px-2 py-1.5 text-left text-[12px] hover:bg-[#f0f0f0]"
+                    onClick={() => {
+                      if (isOfficeFilename(file.name) && onOpenOfficeFile) {
+                        onOpenOfficeFile(file.name);
+                        return;
+                      }
+                      void openPicoSandboxDocument({ filename: file.name });
+                    }}
+                  >
+                    {file.name}
+                  </button>
+                ))
+              )}
             </div>
           ) : null}
           {image ? (

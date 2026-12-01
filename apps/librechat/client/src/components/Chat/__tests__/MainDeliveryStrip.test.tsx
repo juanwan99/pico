@@ -113,4 +113,33 @@ describe('MainDeliveryStrip column', () => {
     expect(screen.getByText('新教案.docx')).toBeInTheDocument();
     expect(screen.queryByText('旧教案.docx')).not.toBeInTheDocument();
   });
+
+  it('sorts by name/size with missing values last, filters by kind, and clears filter keeping sort (#1497)', () => {
+    render(
+      <MainDeliveryStrip
+        artifacts={[
+          { id: 'a1', title: '汇报.html', kind: 'html', byte_size: 300, created_at: '2026-11-28T01:00:00Z' },
+          { id: 'a2', title: 'A清单.pdf', kind: 'pdf', created_at: '2026-11-29T01:00:00Z' },
+          { id: 'a3', title: '教案.docx', kind: 'docx', byte_size: 120, created_at: '2026-11-27T01:00:00Z' },
+        ]}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('main-delivery-toggle'));
+    const names = () =>
+      screen.getAllByTestId('main-delivery-item').map((el) => el.querySelector('p')?.textContent);
+
+    // Size asc -> 120, 300, missing last; desc -> 300, 120, missing last
+    const sizeSort = screen.getByRole('button', { name: /大小排序/ });
+    fireEvent.click(sizeSort);
+    expect(names()).toEqual(['教案.docx', '汇报.html', 'A清单.pdf']);
+    fireEvent.click(sizeSort);
+    expect(names()).toEqual(['汇报.html', '教案.docx', 'A清单.pdf']);
+
+    // Filter via search + filter empty -> clear preserves desc sort, header still shows total 3
+    fireEvent.change(screen.getByLabelText('筛选搜索'), { target: { value: '不存在' } });
+    expect(screen.getByRole('status')).toHaveTextContent('暂无符合筛选的记录');
+    expect(screen.getByTestId('main-delivery-toggle')).toHaveTextContent('成品 · 3');
+    fireEvent.click(screen.getAllByRole('button', { name: '清除筛选' }).at(-1)!);
+    expect(names()).toEqual(['汇报.html', '教案.docx', 'A清单.pdf']);
+  });
 });

@@ -34,7 +34,7 @@ export default function PicoSearchSources({
           未检索到可用来源
         </p>
       ) : (
-        <ul className="space-y-1">
+        <ul className="space-y-1">{/* ui-allow: 顺序例外 agent-policy#365：与回答引用对照 */}
           {view.sources.map((source) => (
             <li key={source.url} className="min-w-0">
               {source.artifactId || source.url.startsWith('pico-artifact:') ? (

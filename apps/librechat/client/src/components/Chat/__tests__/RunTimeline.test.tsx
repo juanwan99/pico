@@ -272,4 +272,13 @@ describe('RunTimeline', () => {
     expect(screen.getByText('未检索到可用来源')).toBeInTheDocument();
     expect(screen.queryByTestId('pico-timeline-source-link')).not.toBeInTheDocument();
   });
+
+  it('documents order-exception ui-allow guards on RunTimeline and PicoSearchSources (#1497)', () => {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const timelineSrc = fs.readFileSync(path.resolve(__dirname, '../RunTimeline.tsx'), 'utf8');
+    const sourcesSrc = fs.readFileSync(path.resolve(__dirname, '../PicoSearchSources.tsx'), 'utf8');
+    expect(timelineSrc).toMatch(/ui-allow:\s*顺序例外/);
+    expect(sourcesSrc).toMatch(/ui-allow:\s*顺序例外/);
+  });
 });

@@ -49,6 +49,12 @@ import RunTimeline from './RunTimeline';
 import MemoryStrip from './MemoryStrip';
 import SandboxWebPane from './SandboxWebPane';
 import PaneZoomBar, { usePaneZoom } from './PaneZoomBar';
+import PicoListBar, {
+  PicoFilterEmpty,
+  usePicoListControls,
+  type PicoListFilter,
+  type PicoListSort,
+} from '~/components/Workbench/PicoListBar';
 
 type TopView = ResultPaneView;
 
@@ -75,6 +81,35 @@ const UNNAMED_ARTIFACT = '未命名产物';
 const UNNAMED_ATTACHMENT = '未命名附件';
 const UNKNOWN_KIND = '类型未知';
 const WEBSITE_OPEN_FAILED = '打开网页失败，请稍后重试';
+
+function artifactCategoryLabel(item: ArtifactItem): string {
+  if (item.kind === 'html' || /\.html?$/i.test(item.name)) return '网页';
+  if (/\.(docx?|pptx?|xlsx?|odt|odp|ods)$/i.test(item.name) || /docx|pptx|xlsx/i.test(item.kindLabel)) {
+    return '办公文档';
+  }
+  if (/\.pdf$/i.test(item.name) || /pdf/i.test(item.kindLabel)) return 'PDF';
+  if (/\.(png|jpe?g|gif|webp|svg)$/i.test(item.name) || /image|png|jpe?g|webp/i.test(item.kindLabel)) {
+    return '图片';
+  }
+  if (item.kind === 'txt' || /\.(txt|md|csv|json|ya?ml|log)$/i.test(item.name)) return '文本';
+  return item.kindLabel && item.kindLabel !== UNKNOWN_KIND ? item.kindLabel : '其他';
+}
+
+const ARTIFACT_SORTS: PicoListSort<ArtifactItem>[] = [
+  { id: 'name', label: '名称', value: (a) => a.name },
+  {
+    id: 'size',
+    label: '大小',
+    type: 'number',
+    value: (a) => (typeof a.byteSize === 'number' && a.byteSize >= 0 ? a.byteSize : null),
+  },
+];
+
+const ARTIFACT_FILTERS: PicoListFilter<ArtifactItem>[] = [
+  { label: '类型', value: artifactCategoryLabel },
+];
+
+const artifactQueryText = (a: ArtifactItem) => `${a.name} ${a.kindLabel} ${artifactCategoryLabel(a)}`;
 type WebsiteAttempt = { url: string; request: ReturnType<typeof openPicoSandboxBrowser> };
 const autoWebsiteAttempts = new Map<string, WebsiteAttempt>();
 
@@ -363,6 +398,8 @@ export default function ResultPanel({
     ledgerId: typeof ledgerConversationId;
   }>();
 
+  const artifactControlsRef = useRef<() => void>(() => undefined);
+
   useEffect(() => {
     const previous = previousConversation.current;
     previousConversation.current = { routeId: conversationId, ledgerId: ledgerConversationId };
@@ -377,6 +414,7 @@ export default function ResultPanel({
     autoWebsiteAttemptRef.current = null;
     openedOfficeRef.current = null;
     setWebsiteError(null);
+    artifactControlsRef.current();
   }, [conversationId, ledgerConversationId]);
 
   useEffect(() => {
@@ -442,6 +480,13 @@ export default function ResultPanel({
     }
     return messageArts;
   }, [picoArtifacts, messageArts]);
+
+  const artifactControls = usePicoListControls(artifacts, {
+    sorts: ARTIFACT_SORTS,
+    filters: ARTIFACT_FILTERS,
+    queryText: artifactQueryText,
+  });
+  artifactControlsRef.current = artifactControls.clearFilters;
 
   useEffect(() => {
     if (officeBox?.artifactId) {
@@ -1241,8 +1286,26 @@ export default function ResultPanel({
                   <p className="text-[11px] leading-relaxed text-[#8c8c8c]">
                     点「打开」在结果区看内容框（图/网页铺满；Word/PPT 只渲页面）。完整文件请下载。
                   </p>
+                  <PicoListBar
+                    className="mt-2 mb-0"
+                    sorts={ARTIFACT_SORTS}
+                    sort={artifactControls.sort}
+                    onToggleSort={artifactControls.toggleSort}
+                    choices={artifactControls.choices}
+                    selected={artifactControls.selected}
+                    onToggleFilter={artifactControls.toggleFilter}
+                    onClearFilters={artifactControls.clearFilters}
+                    query={artifactControls.query}
+                    onQueryChange={artifactControls.setQuery}
+                    searchPlaceholder="搜索文件名或类型…"
+                  />
                 </li>
-                {artifacts.map((a) => (
+                {artifactControls.visibleRows.length === 0 ? (
+                  <li className="list-none">
+                    <PicoFilterEmpty onClear={artifactControls.clearFilters} />
+                  </li>
+                ) : (
+                  artifactControls.visibleRows.map((a) => (
                   <li
                     key={a.id}
                     className="flex items-center gap-2 rounded-lg border border-black/[0.06] bg-white px-2.5 py-1.5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:border-border-light dark:bg-surface-secondary"
@@ -1302,7 +1365,8 @@ export default function ResultPanel({
                       ) : null}
                     </div>
                   </li>
-                ))}
+                  ))
+                )}
               </ul>
             )}
           </div>
