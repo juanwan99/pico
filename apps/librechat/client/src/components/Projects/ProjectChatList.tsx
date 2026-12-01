@@ -138,9 +138,21 @@ const ProjectChatList = ({
     if (preserveOrder) {
       conversations.forEach((convo) => items.push({ type: 'convo', convo }));
     } else {
-      groupConversationsByDate(conversations, sortBy).forEach(([groupName, convos]) => {
+      const rawById = new Map<string, TConversation>();
+      const groupInput = conversations.map((c) => {
+        if (c.conversationId) {
+          rawById.set(c.conversationId, c);
+        }
+        return c.pinned ? { ...c, pinned: false } : c;
+      });
+      groupConversationsByDate(groupInput, sortBy).forEach(([groupName, convos]) => {
         items.push({ type: 'date', groupName });
-        convos.forEach((convo) => items.push({ type: 'convo', convo }));
+        convos.forEach((convo) =>
+          items.push({
+            type: 'convo',
+            convo: (convo.conversationId && rawById.get(convo.conversationId)) || convo,
+          }),
+        );
       });
     }
     if (isFetchingNextPage) {
@@ -236,11 +248,17 @@ const ProjectChatList = ({
 
   const handleRowsRendered = useCallback(
     ({ stopIndex }: { stopIndex: number }) => {
-      if (hasNextPage && stopIndex >= flattenedItems.length - 6) {
+      if (
+        hasNextPage &&
+        !isLoading &&
+        !isFetchingNextPage &&
+        conversations.length > 0 &&
+        stopIndex >= flattenedItems.length - 6
+      ) {
         throttledLoadMore();
       }
     },
-    [flattenedItems.length, hasNextPage, throttledLoadMore],
+    [conversations.length, flattenedItems.length, hasNextPage, isFetchingNextPage, isLoading, throttledLoadMore],
   );
 
   return (

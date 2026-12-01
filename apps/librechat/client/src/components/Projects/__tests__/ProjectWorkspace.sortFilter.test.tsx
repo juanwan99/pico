@@ -29,11 +29,14 @@ jest.mock('react-virtualized', () => {
     ...actual,
     AutoSizer: ({ children }: { children: (s: { width: number; height: number }) => React.ReactNode }) => <div>{children({ width: 640, height: 480 })}</div>,
     CellMeasurer: ({ children }: { children: (o: { registerChild: () => void }) => React.ReactNode }) => children({ registerChild: () => {} }),
-    List: ({ rowRenderer, rowCount }: { rowRenderer: (o: { index: number; key: string; style: object; parent: object }) => React.ReactNode; rowCount: number }) => (
-      <div data-testid="project-chat-virtual-list" data-row-count={rowCount}>
-        {Array.from({ length: rowCount }, (_, i) => rowRenderer({ index: i, key: `r-${i}`, style: {}, parent: {} }))}
-      </div>
-    ),
+    List: ({ rowRenderer, rowCount, onRowsRendered }: { rowRenderer: (o: { index: number; key: string; style: object; parent: object }) => React.ReactNode; rowCount: number; onRowsRendered?: (o: { stopIndex: number }) => void }) => {
+      onRowsRendered?.({ stopIndex: Math.max(0, rowCount - 1) });
+      return (
+        <div data-testid="project-chat-virtual-list" data-row-count={rowCount}>
+          {Array.from({ length: rowCount }, (_, i) => rowRenderer({ index: i, key: `r-${i}`, style: {}, parent: {} }))}
+        </div>
+      );
+    },
   };
 });
 jest.mock('~/components/Conversations/ConversationEndpointIcon', () => () => <span />);
@@ -93,6 +96,7 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
     };
     mockTasks = [
       { id: 't1', title: '丙班课表核对', conversation_id: 'c1', workspace_id: 'proj-1', created_at: '2026-11-20T09:00:00Z', latest_run: { id: 'r1', status: 'succeeded' } },
+      { id: 't1-old', title: '丙班课表核对', conversation_id: 'c1', workspace_id: 'proj-1', created_at: '2026-11-17T09:00:00Z', latest_run: { id: 'r0', status: 'failed' } },
       { id: 't3', title: '乙班场地冲突', conversation_id: 'c3', workspace_id: 'proj-1', created_at: '2026-11-18T09:00:00Z', latest_run: { id: 'r3', status: 'failed' } },
     ];
     mockTaskArtifacts = {
@@ -109,11 +113,16 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
     expect(src).toMatch(/ui-allow:\s*顺序例外\s+agent-policy#365/);
   });
 
-  it('ProjectChatList preserves caller order when preserveOrder is true', () => {
-    const convos = [mkConvo('b', '甲任务', '2026-11-10T08:00:00Z'), mkConvo('a', '乙任务', '2026-11-20T08:00:00Z')];
-    const base = { conversations: convos, isLoading: false, isFetchingNextPage: false, hasNextPage: false, sortBy: 'updatedAt' as const, emptyLabel: '暂无', loadMore: jest.fn() };
+  it('ProjectChatList preserves caller order when preserveOrder is true and keeps pinned convos', () => {
+    const loadMore = jest.fn();
+    const convos = [
+      { ...mkConvo('b', '甲任务', '2026-11-10T08:00:00Z'), pinned: true } as TConversation,
+      mkConvo('a', '乙任务', '2026-11-20T08:00:00Z'),
+    ];
+    const base = { conversations: convos, isLoading: false, isFetchingNextPage: false, hasNextPage: false, sortBy: 'updatedAt' as const, emptyLabel: '暂无', loadMore };
     const { rerender } = render(<ProjectChatList {...base} />);
     expect(screen.getAllByTestId('date-label').length).toBeGreaterThan(0);
+    expect(screen.getByText('甲任务')).toBeInTheDocument();
 
     rerender(<ProjectChatList {...base} preserveOrder={true} />);
     expect(screen.queryByTestId('date-label')).not.toBeInTheDocument();
@@ -121,6 +130,9 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
       expect.stringContaining('甲任务'),
       expect.stringContaining('乙任务'),
     ]);
+
+    rerender(<ProjectChatList {...base} conversations={[]} hasNextPage={true} />);
+    expect(loadMore).not.toHaveBeenCalled();
   });
 
   it('supports dynamic tab recent tasks, notes (keep filter after publish), and feed sort/filter', async () => {
@@ -192,8 +204,10 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
     fireEvent.click(screen.getByRole('button', { name: /标题排序/ }));
     expect(screen.queryByTestId('date-label')).not.toBeInTheDocument();
 
+    mockFetchNextPage.mockClear();
     fireEvent.change(screen.getByRole('textbox', { name: '搜索任务标题' }), { target: { value: '查无此任务' } });
     expect(screen.getByRole('status')).toHaveTextContent('暂无符合筛选的记录');
+    expect(mockFetchNextPage).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: '加载更多以筛选其余任务' }));
     expect(mockFetchNextPage).toHaveBeenCalledTimes(1);
 

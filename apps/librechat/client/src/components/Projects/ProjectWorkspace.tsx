@@ -21,12 +21,8 @@ import { QueryKeys } from 'librechat-data-provider';
 import type { ConversationListResponse, TConversation } from 'librechat-data-provider';
 import { Spinner } from '@librechat/client';
 import { useConversationsInfiniteQuery, useProjectQuery } from '~/data-provider';
-import {
-  getPicoTask,
-  labelForLatestRun,
-  listPicoTasks,
-  type PicoArtifact,
-} from '~/data-provider/pico/api';
+import { getPicoTask, listPicoTasks, type PicoArtifact } from '~/data-provider/pico/api';
+import { buildConversationStatusMap } from '~/hooks/Pico/usePicoConversationStatusMap';
 import PicoListBar, {
   PicoFilterEmpty,
   usePicoListControls,
@@ -399,6 +395,12 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
     return buckets;
   }, [convoColMap, planList.visibleRows]);
 
+  const loadMoreTasks = useCallback(() => {
+    if (!isFetchingNextPage && hasNextPage) {
+      fetchNextPage();
+    }
+  }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
+
   const startProjectChat = useCallback(() => {
     if (!activeProjectId) {
       return;
@@ -543,14 +545,7 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
       setAssetNotice('');
       try {
         const { tasks } = await listPicoTasks();
-        const statusMap: Record<string, string> = {};
-        for (const task of tasks || []) {
-          const label = labelForLatestRun(task.latest_run);
-          if (label && task.conversation_id) {
-            statusMap[task.conversation_id] = label;
-          }
-        }
-        setTaskStatusByConvo(statusMap);
+        setTaskStatusByConvo(buildConversationStatusMap(tasks));
         const projectTasks = (tasks || []).filter(
           (task) =>
             task.workspace_id === activeProjectId ||
@@ -1004,7 +999,7 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
                 conversations={taskList.visibleRows}
                 isLoading={isConversationsLoading}
                 isFetchingNextPage={isFetchingNextPage}
-                hasNextPage={hasNextPage}
+                hasNextPage={hasNextPage && !taskList.hasActiveFilter && !taskList.sort}
                 sortBy="updatedAt"
                 preserveOrder={Boolean(taskList.sort)}
                 emptyLabel="暂无项目任务"
@@ -1016,7 +1011,7 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
                         <button
                           type="button"
                           disabled={isFetchingNextPage}
-                          onClick={() => fetchNextPage()}
+                          onClick={loadMoreTasks}
                           className="mt-1 rounded-md border border-black/[0.08] bg-white px-3 py-1 text-xs text-[#3d3d3d] hover:bg-[#f5f5f5] disabled:opacity-50"
                         >
                           {isFetchingNextPage ? '正在加载…' : '加载更多以筛选其余任务'}
@@ -1025,7 +1020,7 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
                     </div>
                   ) : undefined
                 }
-                loadMore={() => fetchNextPage()}
+                loadMore={loadMoreTasks}
               />
               {hasNextPage &&
               taskList.visibleRows.length > 0 &&
@@ -1034,7 +1029,7 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
                   <button
                     type="button"
                     disabled={isFetchingNextPage}
-                    onClick={() => fetchNextPage()}
+                    onClick={loadMoreTasks}
                     className="rounded-md border border-black/[0.08] bg-white px-3 py-1 text-xs text-[#3d3d3d] hover:bg-[#f5f5f5] disabled:opacity-50"
                   >
                     {isFetchingNextPage ? '正在加载…' : '加载更多以筛选其余任务'}
