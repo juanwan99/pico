@@ -259,13 +259,6 @@ const ProjectChatsInline = memo(function ProjectChatsInline({
     filters: chatFilters,
     queryText: inlineChatQueryText,
   });
-  const prevProjectId = useRef(projectId);
-  useEffect(() => {
-    if (prevProjectId.current !== projectId) {
-      prevProjectId.current = projectId;
-      chatList.clearFilters();
-    }
-  }, [projectId, chatList.clearFilters]);
 
   const isFilteredOrSorted = chatList.hasActiveFilter || Boolean(chatList.sort);
   const hasRemoteMore = (data?.pages[data.pages.length - 1]?.nextCursor ?? null) != null;
