@@ -75,7 +75,7 @@ function deliveryKindLabel(a: PicoArtifact): string {
   if (isPdf(a)) return 'PDF';
   if (isImage(a)) return '图片';
   const name = displayName(a);
-  if (/\.(txt|md|csv|json|ya?ml|log)$/i.test(name) || /text|markdown|doc/i.test(a.kind || '')) {
+  if (/\.(txt|md|csv|json|ya?ml|log)$/i.test(name) || /text|markdown|doc|outline|json/i.test(a.kind || '')) {
     return '文本';
   }
   return '其他';

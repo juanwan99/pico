@@ -122,7 +122,21 @@ async function mergeConversationArtifacts(
   } catch {
     /* keep this-task chips */
   }
-  return latestArtifactsByFilename([...(taskArtifacts || []), ...convo]);
+  const convoById = new Map(convo.map((item) => [item.id, item]));
+  const enriched = (taskArtifacts || []).map((item) => {
+    const match = convoById.get(item.id);
+    if (!match) {
+      return item;
+    }
+    return {
+      ...match,
+      ...item,
+      created_at: item.created_at ?? match.created_at,
+      byte_size: item.byte_size ?? match.byte_size,
+      run_id: item.run_id ?? match.run_id,
+    };
+  });
+  return latestArtifactsByFilename([...enriched, ...convo]);
 }
 
 export function recoveryTaskCandidates(

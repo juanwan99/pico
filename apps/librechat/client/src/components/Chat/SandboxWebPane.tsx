@@ -855,6 +855,7 @@ export default function SandboxWebPane({
           {focusedKind === 'files' && files.length > 0 ? (
             <div className="space-y-1 bg-white p-2" data-testid="sandbox-file-list">
               <PicoListBar
+                className="pr-10"
                 sorts={SANDBOX_FILE_SORTS}
                 sort={fileControls.sort}
                 onToggleSort={fileControls.toggleSort}

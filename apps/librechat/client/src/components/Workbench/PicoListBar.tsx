@@ -112,7 +112,7 @@ export default function PicoListBar({
           <Popover.Root>
             <Popover.Trigger className="inline-flex items-center gap-1 rounded-md border border-[color:var(--pico-line)] px-1.5 py-0.5 text-[color:var(--pico-ink-2)] hover:bg-[color:var(--pico-surface-2)]"><ListFilter size={12} aria-hidden="true" />筛选</Popover.Trigger>
             <Popover.Portal>
-              <Popover.Content align="start" sideOffset={4} aria-label="按列筛选" className="z-50 max-h-[var(--radix-popover-content-available-height)] overflow-y-auto rounded-lg border border-border-light bg-surface-primary p-3 text-xs shadow-lg">
+              <Popover.Content align="start" sideOffset={4} aria-label="按列筛选" className="z-[260] max-h-[var(--radix-popover-content-available-height)] overflow-y-auto rounded-lg border border-border-light bg-surface-primary p-3 text-xs shadow-lg">
                 {visibleChoices.map(({ label, values }) => (
                   <fieldset key={label} className="mb-2 min-w-36 last:mb-0">
                     <legend className="font-medium text-text-primary">{label}</legend>

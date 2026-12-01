@@ -91,8 +91,14 @@ function artifactCategoryLabel(item: ArtifactItem): string {
   if (/\.(png|jpe?g|gif|webp|svg)$/i.test(item.name) || /image|png|jpe?g|webp/i.test(item.kindLabel)) {
     return '图片';
   }
-  if (item.kind === 'txt' || /\.(txt|md|csv|json|ya?ml|log)$/i.test(item.name)) return '文本';
-  return item.kindLabel && item.kindLabel !== UNKNOWN_KIND ? item.kindLabel : '其他';
+  if (
+    item.kind === 'txt' ||
+    /\.(txt|md|csv|json|ya?ml|log)$/i.test(item.name) ||
+    /text|markdown|doc|outline|json/i.test(item.kindLabel)
+  ) {
+    return '文本';
+  }
+  return '其他';
 }
 
 const ARTIFACT_SORTS: PicoListSort<ArtifactItem>[] = [
@@ -260,6 +266,7 @@ function collectArtifacts(messages: TMessage[] | null | undefined): ArtifactItem
           kindLabel,
           sizeLabel: formatSize(typeof bytes === 'number' ? bytes : undefined) || '—',
           kind: artifactGlyphKind(name, kindLabel),
+          byteSize: typeof bytes === 'number' && Number.isFinite(bytes) && bytes >= 0 ? bytes : undefined,
           url: (() => {
             const mapped = picoUploadDownloadUrl(
               typeof filepath === 'string' ? filepath : '',

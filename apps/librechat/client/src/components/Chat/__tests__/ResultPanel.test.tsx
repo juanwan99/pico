@@ -1541,4 +1541,38 @@ describe('ResultPanel parked ask_user', () => {
     await user.click(screen.getAllByRole('button', { name: '清除筛选' }).at(-1)!);
     expect(chipNames()).toEqual(['汇总.html', '教案.docx', 'A报告.pdf']);
   });
+
+  it('sorts uploaded attachments by byteSize and maps internal/MIME kinds to Chinese labels (#1497)', async () => {
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <ResultPanel
+          messages={[
+            {
+              messageId: 'm-up',
+              isCreatedByUser: true,
+              files: [
+                { file_id: 'u1', filename: '打包资料.zip', type: 'application/zip', bytes: 500 },
+                { file_id: 'u2', filename: '大纲', type: 'doc', bytes: 100 },
+              ],
+            } as unknown as TMessage,
+          ]}
+        />
+      </MemoryRouter>,
+    );
+    const filesBox = screen.getByTestId('human-delivery-chips');
+    const chipNames = () =>
+      screen.getAllByTestId('human-delivery-chip').map((el) => el.querySelector('p')?.textContent);
+    const sizeSort = filesBox.querySelector('button[aria-label^="大小排序"]') as HTMLButtonElement;
+    await user.click(sizeSort);
+    expect(chipNames()).toEqual(['大纲', '打包资料.zip']);
+    await user.click(sizeSort);
+    expect(chipNames()).toEqual(['打包资料.zip', '大纲']);
+
+    await user.click(filesBox.querySelector('button[aria-haspopup="dialog"]') as HTMLButtonElement);
+    expect(screen.getByLabelText('文本')).toBeInTheDocument();
+    expect(screen.getByLabelText('其他')).toBeInTheDocument();
+    expect(screen.queryByLabelText('application/zip')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('doc')).not.toBeInTheDocument();
+  });
 });

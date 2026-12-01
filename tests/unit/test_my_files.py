@@ -340,3 +340,43 @@ def test_list_my_artifacts_paginates_stably_and_isolates_members(client) -> None
     assert page_sizes == [2, 2, 1] and seen_ids == ["art-04", "art-03", "art-02", "art-01", "art-00"]
     other = client.get("/v1/artifacts", params={"mine": True, "limit": 10}, headers=other_headers)
     assert other.status_code == 200 and [r["id"] for r in other.json()["artifacts"]] == ["art-other"]
+
+
+def test_task_and_conversation_artifacts_include_sort_metadata(client) -> None:
+    from datetime import UTC, datetime
+
+    from app.db import ArtifactRow, TaskRow, session_factory
+
+    headers = _headers(client)
+    ts = datetime(2026, 11, 20, 9, 30, tzinfo=UTC).replace(tzinfo=None)
+
+    async def _seed() -> None:
+        async with session_factory()() as s:
+            s.add_all([
+                TaskRow(
+                    id="t-meta",
+                    school_id="school-a",
+                    membership_id="m-edu",
+                    conversation_id="c-meta",
+                    title="m",
+                ),
+                ArtifactRow(
+                    id="a-meta",
+                    task_id="t-meta",
+                    run_id="r-meta",
+                    kind="doc",
+                    title="讲义",
+                    inline="hello",
+                    created_at=ts,
+                ),
+            ])
+            await s.commit()
+
+    asyncio.run(_seed())
+    task_arts = client.get("/v1/tasks/t-meta", headers=headers).json()["artifacts"]
+    assert task_arts[0]["created_at"] == ts.isoformat() and task_arts[0]["byte_size"] == 5
+    convo_arts = client.get(
+        "/v1/artifacts", params={"conversation_id": "c-meta"}, headers=headers
+    ).json()["artifacts"]
+    assert convo_arts[0]["byte_size"] == 5 and convo_arts[0]["run_id"] == "r-meta"
+    assert convo_arts[0]["created_at"] == ts.isoformat()
