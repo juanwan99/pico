@@ -36,6 +36,8 @@ interface ProjectChatListProps {
   sortBy: ChatSortField;
   emptyLabel: string;
   loadMore: () => void;
+  preserveOrder?: boolean;
+  emptyNode?: ReactNode;
 }
 
 interface MeasuredRowProps {
@@ -116,6 +118,8 @@ const ProjectChatList = ({
   sortBy,
   emptyLabel,
   loadMore,
+  preserveOrder = false,
+  emptyNode,
 }: ProjectChatListProps) => {
   const { data: activeJobsData } = useActiveJobs();
   const activeJobIds = useMemo(
@@ -131,15 +135,19 @@ const ProjectChatList = ({
     }
 
     const items: FlattenedItem[] = [];
-    groupConversationsByDate(conversations, sortBy).forEach(([groupName, convos]) => {
-      items.push({ type: 'date', groupName });
-      convos.forEach((convo) => items.push({ type: 'convo', convo }));
-    });
+    if (preserveOrder) {
+      conversations.forEach((convo) => items.push({ type: 'convo', convo }));
+    } else {
+      groupConversationsByDate(conversations, sortBy).forEach(([groupName, convos]) => {
+        items.push({ type: 'date', groupName });
+        convos.forEach((convo) => items.push({ type: 'convo', convo }));
+      });
+    }
     if (isFetchingNextPage) {
       items.push({ type: 'loading' });
     }
     return items;
-  }, [conversations, isFetchingNextPage, isLoading, sortBy]);
+  }, [conversations, isFetchingNextPage, isLoading, preserveOrder, sortBy]);
 
   const flattenedItemsRef = useRef(flattenedItems);
   flattenedItemsRef.current = flattenedItems;
@@ -174,7 +182,7 @@ const ProjectChatList = ({
       listRef.current?.recomputeRowHeights(0);
     });
     return () => cancelAnimationFrame(frameId);
-  }, [cache, conversations.length, sortBy]);
+  }, [cache, flattenedItems]);
 
   const throttledLoadMore = useMemo(() => throttle(loadMore, 300), [loadMore]);
 
@@ -194,7 +202,9 @@ const ProjectChatList = ({
       if (item.type === 'empty') {
         return (
           <MeasuredRow key={key} {...rowProps}>
-            <div className="py-12 text-center text-sm text-text-secondary">{emptyLabel}</div>
+            {emptyNode ?? (
+              <div className="py-12 text-center text-sm text-text-secondary">{emptyLabel}</div>
+            )}
           </MeasuredRow>
         );
       }
@@ -216,7 +226,7 @@ const ProjectChatList = ({
         </MeasuredRow>
       );
     },
-    [activeJobIds, cache, emptyLabel, flattenedItems],
+    [activeJobIds, cache, emptyLabel, emptyNode, flattenedItems],
   );
 
   const getRowHeight = useCallback(

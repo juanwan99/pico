@@ -9,7 +9,6 @@ import {
   ArrowLeft,
   Folder,
   Plus,
-  Search,
   Upload,
   FolderPlus,
   MessageSquare,
@@ -28,6 +27,12 @@ import {
   listPicoTasks,
   type PicoArtifact,
 } from '~/data-provider/pico/api';
+import PicoListBar, {
+  PicoFilterEmpty,
+  usePicoListControls,
+  type PicoListFilter,
+  type PicoListSort,
+} from '~/components/Workbench/PicoListBar';
 import { useLocalize, useNewConvo } from '~/hooks';
 import { cn, clearMessagesCache } from '~/utils';
 import ProjectChatList from './ProjectChatList';
@@ -45,6 +50,26 @@ type ProjectArtifact = PicoArtifact & {
   taskTitle: string;
   createdAt?: string | null;
 };
+type ProjectNote = { id: string; text: string; at: number };
+type AssetRow =
+  | {
+      rowKind: 'folder';
+      key: string;
+      name: string;
+      typeLabel: '文件夹';
+      updatedAt: number | null;
+      source: '本地文件夹';
+      folderName: string;
+    }
+  | {
+      rowKind: 'artifact';
+      key: string;
+      name: string;
+      typeLabel: string;
+      updatedAt: number | null;
+      source: string;
+      artifact: ProjectArtifact;
+    };
 
 const TABS: { id: TabId; label: string }[] = [
   { id: 'dynamic', label: '动态' },
@@ -96,11 +121,105 @@ function timeLabel(iso?: string | number | Date | null) {
   return d.toLocaleDateString('zh-CN');
 }
 
+function toTs(v?: string | number | Date | null): number | null {
+  if (v == null || v === '') {
+    return null;
+  }
+  const ms = v instanceof Date ? v.getTime() : typeof v === 'number' ? v : Date.parse(v);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function assetKindLabel(a: ProjectArtifact): string {
+  const name = a.title || '';
+  const kind = a.kind || '';
+  if (kind === 'html' || /\.html?$/i.test(name)) {
+    return '网页';
+  }
+  if (/\.(docx?|pptx?|xlsx?|odt|odp|ods)$/i.test(name) || /docx|pptx|xlsx/i.test(kind)) {
+    return '办公文档';
+  }
+  if (/\.pdf$/i.test(name) || /pdf/i.test(kind)) {
+    return 'PDF';
+  }
+  if (/\.(png|jpe?g|gif|webp|svg)$/i.test(name) || /image|png|jpe?g|webp/i.test(kind)) {
+    return '图片';
+  }
+  if (
+    kind === 'txt' ||
+    /\.(txt|md|csv|json|ya?ml|log)$/i.test(name) ||
+    /text|markdown|doc|outline|json/i.test(kind)
+  ) {
+    return '文本';
+  }
+  return '其他';
+}
+
+const CONVO_SORTS: PicoListSort<TConversation>[] = [
+  {
+    id: 'title',
+    label: '标题',
+    value: (c) => {
+      const t = (c.title || '').trim();
+      return !t || t === 'New Chat' || t === '新对话' ? null : t;
+    },
+  },
+  {
+    id: 'updatedAt',
+    label: '更新时间',
+    type: 'number',
+    value: (c) => toTs((c.updatedAt ?? c.createdAt) as string | number | Date | null),
+  },
+];
+
+const NOTE_SORTS: PicoListSort<ProjectNote>[] = [
+  { id: 'at', label: '时间', type: 'number', value: (n) => toTs(n.at) },
+  { id: 'len', label: '长度', type: 'number', value: (n) => n.text.length },
+];
+const noteQueryText = (n: ProjectNote) => n.text;
+
+const ASSET_SORTS: PicoListSort<AssetRow>[] = [
+  { id: 'name', label: '名称', value: (r) => r.name.trim() || null },
+  { id: 'updatedAt', label: '更新时间', type: 'number', value: (r) => r.updatedAt },
+];
+const ASSET_FILTERS: PicoListFilter<AssetRow>[] = [
+  { label: '类型', value: (r) => r.typeLabel },
+  { label: '来源', value: (r) => r.source },
+];
+const assetQueryText = (r: AssetRow) => `${r.name} ${r.typeLabel} ${r.source}`;
+
+function renderListBar<Row>(
+  list: ReturnType<typeof usePicoListControls<Row>>,
+  sorts: PicoListSort<Row>[],
+  search: string,
+  className?: string,
+) {
+  return (
+    <PicoListBar
+      sorts={sorts}
+      sort={list.sort}
+      onToggleSort={list.toggleSort}
+      choices={list.choices}
+      selected={list.selected}
+      onToggleFilter={list.toggleFilter}
+      onClearFilters={list.clearFilters}
+      query={list.query}
+      onQueryChange={list.setQuery}
+      searchPlaceholder={search}
+      searchLabel={search}
+      className={className}
+    />
+  );
+}
+
 export default function ProjectWorkspace() {
+  const { projectId = '' } = useParams();
+  return <ProjectWorkspaceContent key={projectId} projectId={projectId} />;
+}
+
+function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
   const localize = useLocalize();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
-  const { projectId = '' } = useParams();
   const [tab, setTab] = useState<TabId>('dynamic');
   const { data: project, isLoading: isProjectLoading } = useProjectQuery(projectId);
   const conversation = useRecoilValue(store.conversationByIndex(0));
@@ -112,11 +231,10 @@ export default function ProjectWorkspace() {
   const [instruction, setInstruction] = useState('');
   const instructionRef = useRef<HTMLTextAreaElement>(null);
   const [note, setNote] = useState('');
-  const [notes, setNotes] = useState<{ id: string; text: string; at: number }[]>([]);
+  const [notes, setNotes] = useState<ProjectNote[]>([]);
   const [assetFolders, setAssetFolders] = useState<string[]>([]);
   const [isAddingFolder, setIsAddingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState('');
-  const [taskQuery, setTaskQuery] = useState('');
   const [bindings, setBindings] = useState<ProjectBindings>({});
   const [projectArtifacts, setProjectArtifacts] = useState<ProjectArtifact[]>([]);
   const [taskStatusByConvo, setTaskStatusByConvo] = useState<Record<string, string>>({});
@@ -130,14 +248,10 @@ export default function ProjectWorkspace() {
     }
     try {
       const raw = localStorage.getItem(`pico:projectPlan:${activeProjectId}`);
-      if (raw) {
-        setPlanMap(JSON.parse(raw));
-      }
+      setPlanMap(raw ? JSON.parse(raw) : {});
       setInstruction(localStorage.getItem(`pico:projectInstruction:${activeProjectId}`) || '');
       const n = localStorage.getItem(`pico:projectNotes:${activeProjectId}`);
-      if (n) {
-        setNotes(JSON.parse(n));
-      }
+      setNotes(n ? JSON.parse(n) : []);
       const b = localStorage.getItem(`pico:projectBindings:${activeProjectId}`);
       setBindings(b ? JSON.parse(b) : {});
       const folders = localStorage.getItem(`pico:projectAssetFolders:${activeProjectId}`);
@@ -184,13 +298,74 @@ export default function ProjectWorkspace() {
     [data?.pages],
   );
 
-  const filteredTasks = useMemo(() => {
-    const q = taskQuery.trim().toLowerCase();
-    if (!q) {
-      return conversations;
-    }
-    return conversations.filter((c) => titleOf(c).toLowerCase().includes(q));
-  }, [conversations, taskQuery]);
+  const convoFilters = useMemo<PicoListFilter<TConversation>[]>(
+    () => [
+      {
+        label: '状态',
+        value: (c) => (c.conversationId && taskStatusByConvo[c.conversationId]) || '无运行记录',
+      },
+    ],
+    [taskStatusByConvo],
+  );
+  const convoQueryText = useCallback(
+    (c: TConversation) =>
+      `${titleOf(c)} ${(c.conversationId && taskStatusByConvo[c.conversationId]) || ''}`,
+    [taskStatusByConvo],
+  );
+
+  const recentList = usePicoListControls(conversations, {
+    sorts: CONVO_SORTS,
+    filters: convoFilters,
+    queryText: convoQueryText,
+  });
+  const noteList = usePicoListControls(notes, {
+    sorts: NOTE_SORTS,
+    queryText: noteQueryText,
+  });
+  const feedList = usePicoListControls(conversations, {
+    sorts: CONVO_SORTS,
+    filters: convoFilters,
+    queryText: convoQueryText,
+  });
+  const planList = usePicoListControls(conversations, {
+    sorts: CONVO_SORTS,
+    filters: convoFilters,
+    queryText: convoQueryText,
+  });
+  const taskList = usePicoListControls(conversations, {
+    sorts: CONVO_SORTS,
+    filters: convoFilters,
+    queryText: convoQueryText,
+  });
+
+  const assetRows = useMemo<AssetRow[]>(
+    () => [
+      ...assetFolders.map((folder) => ({
+        rowKind: 'folder' as const,
+        key: `folder:${folder}`,
+        name: folder,
+        typeLabel: '文件夹' as const,
+        updatedAt: null,
+        source: '本地文件夹' as const,
+        folderName: folder,
+      })),
+      ...projectArtifacts.map((artifact) => ({
+        rowKind: 'artifact' as const,
+        key: `${artifact.run_id || 'artifact'}:${artifact.id}`,
+        name: artifact.title || '未命名产物',
+        typeLabel: assetKindLabel(artifact),
+        updatedAt: toTs(artifact.created_at ?? artifact.createdAt),
+        source: artifact.taskTitle || '未命名任务',
+        artifact,
+      })),
+    ],
+    [assetFolders, projectArtifacts],
+  );
+  const assetList = usePicoListControls(assetRows, {
+    sorts: ASSET_SORTS,
+    filters: ASSET_FILTERS,
+    queryText: assetQueryText,
+  });
 
   const hasNextPage = useMemo(() => {
     const pages = data?.pages;
@@ -201,16 +376,28 @@ export default function ProjectWorkspace() {
     return lastPage.nextCursor !== null;
   }, [data?.pages]);
 
-  // Default: newest chats → 进行中, older → 待开始 if not assigned
-  const planBuckets = useMemo(() => {
-    const buckets: Record<PlanCol, TConversation[]> = { todo: [], doing: [], paused: [] };
+  // Default: newest chats → 进行中, older → 待开始 if not assigned (stable before sort/filter)
+  const { convoColMap, rawPlanCounts } = useMemo(() => {
+    const colMap: Record<string, PlanCol> = {};
+    const counts: Record<PlanCol, number> = { todo: 0, doing: 0, paused: 0 };
     conversations.forEach((c, i) => {
       const id = c.conversationId || String(i);
       const col = planMap[id] || (i === 0 ? 'doing' : 'todo');
+      colMap[id] = col;
+      counts[col] += 1;
+    });
+    return { convoColMap: colMap, rawPlanCounts: counts };
+  }, [conversations, planMap]);
+
+  const planBuckets = useMemo(() => {
+    const buckets: Record<PlanCol, TConversation[]> = { todo: [], doing: [], paused: [] };
+    planList.visibleRows.forEach((c, i) => {
+      const id = c.conversationId || String(i);
+      const col = convoColMap[id] || 'todo';
       buckets[col].push(c);
     });
     return buckets;
-  }, [conversations, planMap]);
+  }, [convoColMap, planList.visibleRows]);
 
   const startProjectChat = useCallback(() => {
     if (!activeProjectId) {
@@ -384,7 +571,7 @@ export default function ProjectWorkspace() {
             .map((artifact) => ({
               ...artifact,
               taskTitle: task.title || '未命名任务',
-              createdAt: task.created_at,
+              createdAt: artifact.created_at || task.created_at,
             })),
         );
         setProjectArtifacts(artifacts);
@@ -590,11 +777,21 @@ export default function ProjectWorkspace() {
                   任务台入口 · 新任务
                 </button>
               </div>
-              {dynamicFilter === 'related' && conversations.slice(0, 3).length > 0 ? (
-                <div className="rounded-lg border border-black/[0.06] bg-white p-3 dark:border-border-light dark:bg-surface-secondary">
+              {dynamicFilter === 'related' && conversations.length > 0 ? (
+                <div
+                  data-testid="workspace-recent-tasks"
+                  className="rounded-lg border border-black/[0.06] bg-white p-3 dark:border-border-light dark:bg-surface-secondary"
+                >
                   <p className="mb-2 text-[12px] font-medium text-[#8c8c8c]">最近任务</p>
+                  {renderListBar(recentList, CONVO_SORTS, '搜索最近任务')}
+                  {recentList.visibleRows.length === 0 ? (
+                    <PicoFilterEmpty onClear={recentList.clearFilters} />
+                  ) : (
                   <ul className="space-y-1">
-                    {conversations.slice(0, 5).map((c) => (
+                    {(recentList.hasActiveFilter || recentList.sort
+                      ? recentList.visibleRows
+                      : recentList.visibleRows.slice(0, 5)
+                    ).map((c) => (
                       <li key={c.conversationId}>
                         <button
                           type="button"
@@ -617,6 +814,7 @@ export default function ProjectWorkspace() {
                       </li>
                     ))}
                   </ul>
+                  )}
                 </div>
               ) : null}
               {dynamicFilter === 'related' ? (
@@ -641,17 +839,25 @@ export default function ProjectWorkspace() {
                 </div>
               ) : null}
 
-              {dynamicFilter === 'related'
-                ? notes.map((n) => (
+              {dynamicFilter === 'related' && notes.length > 0 ? (
+                <div data-testid="workspace-notes" className="space-y-2">
+                  {renderListBar(noteList, NOTE_SORTS, '搜索项目留言')}
+                  {noteList.visibleRows.length === 0 ? (
+                    <PicoFilterEmpty onClear={noteList.clearFilters} />
+                  ) : (
+                  noteList.visibleRows.map((n) => (
                     <div
                       key={n.id}
+                      data-testid="workspace-note-item"
                       className="rounded-lg border border-black/[0.06] bg-white px-4 py-3 dark:border-border-light dark:bg-surface-secondary"
                     >
                       <p className="text-[12px] text-[#9a9a9a]">你 · {timeLabel(n.at)}</p>
                       <p className="mt-1 whitespace-pre-wrap text-[13.5px]">{n.text}</p>
                     </div>
                   ))
-                : null}
+                  )}
+                </div>
+              ) : null}
 
               {conversations.length === 0 && (dynamicFilter === 'members' || notes.length === 0) ? (
                 <div className="rounded-lg border border-dashed border-black/[0.08] px-4 py-10 text-center text-[13px] text-[#9a9a9a]">
@@ -659,8 +865,16 @@ export default function ProjectWorkspace() {
                     ? '暂无成员任务动态。项目任务更新后会出现在此。'
                     : '暂无与你相关的动态。发起任务或发布留言后会出现在此。'}
                 </div>
-              ) : (
-                conversations.slice(0, 20).map((c) => {
+              ) : conversations.length > 0 ? (
+                <div data-testid="workspace-feed" className="space-y-2">
+                  {renderListBar(feedList, CONVO_SORTS, '搜索会话动态')}
+                  {feedList.visibleRows.length === 0 ? (
+                    <PicoFilterEmpty onClear={feedList.clearFilters} />
+                  ) : (
+                (feedList.hasActiveFilter || feedList.sort
+                  ? feedList.visibleRows
+                  : feedList.visibleRows.slice(0, 20)
+                ).map((c) => {
                   const statusLabel =
                     (c.conversationId && taskStatusByConvo[c.conversationId]) || null;
                   const failed = statusLabel === '失败';
@@ -668,6 +882,7 @@ export default function ProjectWorkspace() {
                   return (
                   <button
                     key={c.conversationId}
+                    data-testid="workspace-feed-item"
                     type="button"
                     onClick={() => openChat(c)}
                     className="flex w-full items-start gap-3 rounded-lg border border-black/[0.06] bg-white px-4 py-3 text-left hover:bg-[#fafafa] dark:border-border-light dark:bg-surface-secondary"
@@ -696,17 +911,24 @@ export default function ProjectWorkspace() {
                   </button>
                   );
                 })
-              )}
+                  )}
+                </div>
+              ) : null}
             </div>
           )}
 
           {tab === 'plan' && (
-            <div className="grid h-full min-h-[320px] grid-cols-1 gap-3 md:grid-cols-3">
+            <div data-testid="workspace-plan-board" className="flex h-full min-h-[320px] flex-col">
+              {conversations.length > 0 ? renderListBar(planList, CONVO_SORTS, '搜索计划任务', 'mb-3') : null}
+              {/* ui-allow: 顺序例外 agent-policy#365：保留业务状态列，列内可筛 */}
+              <div className="grid min-h-0 flex-1 grid-cols-1 gap-3 md:grid-cols-3">
               {PLAN_COLUMNS.map((col) => {
                 const cards = planBuckets[col.id];
+                const isFilteredEmpty = rawPlanCounts[col.id] > 0 && cards.length === 0;
                 return (
                   <div
                     key={col.id}
+                    data-testid={`plan-col-${col.id}`}
                     className="flex min-h-[280px] flex-col rounded-lg border border-black/[0.06] bg-white dark:border-border-light dark:bg-surface-secondary"
                   >
                     <div className="flex items-center justify-between border-b border-black/[0.05] px-3 py-2.5">
@@ -723,13 +945,16 @@ export default function ProjectWorkspace() {
                       </button>
                     </div>
                     <div className="flex flex-1 flex-col gap-2 overflow-y-auto p-2">
-                      {cards.length === 0 ? (
+                      {isFilteredEmpty ? (
+                        <PicoFilterEmpty onClear={planList.clearFilters} />
+                      ) : cards.length === 0 ? (
                         <div className="flex flex-1 items-center justify-center p-3 text-[12px] text-[#b0b0b0]">
                           点击 + 新建任务；首次保存后自动归入此列
                         </div>
                       ) : (
-                        cards.map((c) => {
-                          const id = c.conversationId || '';
+                        cards.map((c, idx) => {
+                          const id = c.conversationId || String(idx);
+                          const currentCol = convoColMap[id] || col.id;
                           return (
                             <div
                               key={id}
@@ -747,13 +972,10 @@ export default function ProjectWorkspace() {
                                   <button
                                     key={pc.id}
                                     type="button"
-                                    onClick={() => id && movePlan(id, pc.id)}
+                                    onClick={() => c.conversationId && movePlan(c.conversationId, pc.id)}
                                     className={cn(
                                       'rounded-full px-2 py-0.5 text-[10px]',
-                                      planMap[id] === pc.id ||
-                                        (!planMap[id] &&
-                                          ((pc.id === 'doing' && cards[0] === c) ||
-                                            (pc.id === 'todo' && planBuckets.todo.includes(c))))
+                                      currentCol === pc.id
                                         ? 'bg-[#1a1a1a] text-white'
                                         : 'bg-white text-[#6b6b6b] ring-1 ring-black/[0.06]',
                                     )}
@@ -770,36 +992,55 @@ export default function ProjectWorkspace() {
                   </div>
                 );
               })}
+              </div>
             </div>
           )}
 
           {tab === 'tasks' && (
             <div className="mx-auto max-w-3xl">
               <p className="mb-3 text-[12.5px] text-[#8c8c8c]">你的任务是私密的，除非你共享它们</p>
-              <div className="mb-3 flex flex-wrap items-center gap-2">
-                <span className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px]">全部任务</span>
-                <span className="rounded-full bg-white px-2.5 py-1 text-[12px] ring-1 ring-black/[0.06]">
-                  全部来源
-                </span>
-                <div className="ml-auto flex items-center gap-1.5 rounded-lg bg-white px-2 py-1 ring-1 ring-black/[0.06]">
-                  <Search className="h-3.5 w-3.5 text-[#9a9a9a]" />
-                  <input
-                    className="w-36 bg-transparent text-[12.5px] outline-none"
-                    placeholder="搜索任务标题"
-                    value={taskQuery}
-                    onChange={(e) => setTaskQuery(e.target.value)}
-                  />
-                </div>
-              </div>
+              {conversations.length > 0 ? renderListBar(taskList, CONVO_SORTS, '搜索任务标题', 'mb-3') : null}
               <ProjectChatList
-                conversations={filteredTasks}
+                conversations={taskList.visibleRows}
                 isLoading={isConversationsLoading}
                 isFetchingNextPage={isFetchingNextPage}
                 hasNextPage={hasNextPage}
                 sortBy="updatedAt"
+                preserveOrder={Boolean(taskList.sort)}
                 emptyLabel="暂无项目任务"
+                emptyNode={
+                  conversations.length > 0 && taskList.visibleRows.length === 0 ? (
+                    <div className="py-8 text-center">
+                      <PicoFilterEmpty onClear={taskList.clearFilters} />
+                      {hasNextPage ? (
+                        <button
+                          type="button"
+                          disabled={isFetchingNextPage}
+                          onClick={() => fetchNextPage()}
+                          className="mt-1 rounded-md border border-black/[0.08] bg-white px-3 py-1 text-xs text-[#3d3d3d] hover:bg-[#f5f5f5] disabled:opacity-50"
+                        >
+                          {isFetchingNextPage ? '正在加载…' : '加载更多以筛选其余任务'}
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : undefined
+                }
                 loadMore={() => fetchNextPage()}
               />
+              {hasNextPage &&
+              taskList.visibleRows.length > 0 &&
+              (taskList.hasActiveFilter || Boolean(taskList.sort)) ? (
+                <div className="mt-2 flex justify-center">
+                  <button
+                    type="button"
+                    disabled={isFetchingNextPage}
+                    onClick={() => fetchNextPage()}
+                    className="rounded-md border border-black/[0.08] bg-white px-3 py-1 text-xs text-[#3d3d3d] hover:bg-[#f5f5f5] disabled:opacity-50"
+                  >
+                    {isFetchingNextPage ? '正在加载…' : '加载更多以筛选其余任务'}
+                  </button>
+                </div>
+              ) : null}
             </div>
           )}
 
@@ -870,6 +1111,7 @@ export default function ProjectWorkspace() {
                   {assetNotice}
                 </p>
               ) : null}
+              {assetRows.length > 0 ? renderListBar(assetList, ASSET_SORTS, '搜索项目资产', 'mb-3') : null}
               <div className="rounded-lg border border-black/[0.06] bg-white dark:border-border-light dark:bg-surface-secondary">
                 <div className="hidden grid-cols-[1fr_80px_100px_80px] gap-2 border-b border-black/[0.05] px-4 py-2 text-[11px] text-[#9a9a9a] sm:grid">
                   <span>名称</span>
@@ -877,54 +1119,64 @@ export default function ProjectWorkspace() {
                   <span>更新时间</span>
                   <span>来源</span>
                 </div>
-                {assetFolders.map((folder) => (
-                  <div
-                    key={folder}
-                    className="flex items-center gap-2 border-b border-black/[0.04] px-4 py-2.5 text-[13px]"
-                  >
-                    <Folder className="h-4 w-4 text-[#6b6b6b]" />
-                    <span className="min-w-0 flex-1 truncate font-medium">{folder}</span>
-                    <span className="text-[12px] text-[#9a9a9a]">文件夹</span>
-                    <button
-                      type="button"
-                      onClick={() => deleteAssetFolder(folder)}
-                      className="rounded-md p-1 text-[#9a9a9a] hover:bg-[#f0f0f0] hover:text-[#1a1a1a]"
-                      aria-label={`删除文件夹 ${folder}`}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                ))}
-                {projectArtifacts.length === 0 && assetFolders.length === 0 ? (
+                {assetRows.length === 0 ? (
                   <div className="flex flex-col items-center justify-center gap-2 px-4 py-16 text-[#9a9a9a]">
                     <Folder className="h-8 w-8 opacity-40" />
                     <p className="text-[13px]">空目录</p>
                     <p className="text-[12px]">项目任务产生文件后会在此汇总</p>
                   </div>
+                ) : assetList.visibleRows.length === 0 ? (
+                  <PicoFilterEmpty onClear={assetList.clearFilters} />
                 ) : (
                   <ul>
-                    {projectArtifacts.map((artifact) => (
-                      <li key={`${artifact.run_id || 'artifact'}:${artifact.id}`}>
-                        <button
-                          type="button"
-                          disabled={!artifact.inline}
-                          onClick={() => setAssetPreview(artifact)}
-                          className="grid w-full grid-cols-1 gap-1 border-b border-black/[0.04] px-4 py-2.5 text-left text-[13px] hover:bg-[#fafafa] sm:grid-cols-[1fr_80px_100px_80px] sm:gap-2"
+                    {assetList.visibleRows.map((row) =>
+                      row.rowKind === 'folder' ? (
+                        <li
+                          key={row.key}
+                          data-testid="workspace-asset-row"
+                          className="flex items-center gap-2 border-b border-black/[0.04] px-4 py-2.5 text-[13px] sm:grid sm:grid-cols-[1fr_80px_100px_80px]"
                         >
-                          <span className="truncate font-medium">{artifact.title}</span>
-                          <span className="text-[11.5px] text-[#9a9a9a] sm:hidden">
-                            {artifact.kind} · {timeLabel(artifact.createdAt)} · {artifact.taskTitle}
+                          <span className="flex min-w-0 flex-1 items-center gap-2">
+                            <Folder className="h-4 w-4 shrink-0 text-[#6b6b6b]" />
+                            <span className="truncate font-medium">{row.name}</span>
                           </span>
-                          <span className="hidden text-[#9a9a9a] sm:block">{artifact.kind}</span>
-                          <span className="hidden text-[#9a9a9a] sm:block">
-                            {timeLabel(artifact.createdAt)}
+                          <span className="text-[12px] text-[#9a9a9a]">{row.typeLabel}</span>
+                          <span className="hidden text-[#9a9a9a] sm:block">—</span>
+                          <span className="flex items-center justify-end gap-1 text-[12px] text-[#9a9a9a] sm:justify-between">
+                            <span className="hidden truncate sm:inline">{row.source}</span>
+                            <button
+                              type="button"
+                              onClick={() => deleteAssetFolder(row.folderName)}
+                              className="shrink-0 rounded-md p-1 text-[#9a9a9a] hover:bg-[#f0f0f0] hover:text-[#1a1a1a]"
+                              aria-label={`删除文件夹 ${row.folderName}`}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
                           </span>
-                          <span className="hidden truncate text-[#9a9a9a] sm:block">
-                            {artifact.taskTitle}
-                          </span>
-                        </button>
-                      </li>
-                    ))}
+                        </li>
+                      ) : (
+                        <li key={row.key} data-testid="workspace-asset-row">
+                          <button
+                            type="button"
+                            disabled={!row.artifact.inline}
+                            onClick={() => setAssetPreview(row.artifact)}
+                            className="grid w-full grid-cols-1 gap-1 border-b border-black/[0.04] px-4 py-2.5 text-left text-[13px] hover:bg-[#fafafa] sm:grid-cols-[1fr_80px_100px_80px] sm:gap-2"
+                          >
+                            <span className="truncate font-medium">{row.name}</span>
+                            <span className="text-[11.5px] text-[#9a9a9a] sm:hidden">
+                              {row.typeLabel} · {timeLabel(row.artifact.createdAt)} · {row.source}
+                            </span>
+                            <span className="hidden text-[#9a9a9a] sm:block">{row.typeLabel}</span>
+                            <span className="hidden text-[#9a9a9a] sm:block">
+                              {timeLabel(row.artifact.createdAt)}
+                            </span>
+                            <span className="hidden truncate text-[#9a9a9a] sm:block">
+                              {row.source}
+                            </span>
+                          </button>
+                        </li>
+                      ),
+                    )}
                   </ul>
                 )}
               </div>
