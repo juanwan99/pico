@@ -53,10 +53,135 @@ function isPaneMetadata(request) {
     /\/sandbox\/sessions\/sbox_[^/]+$/.test(new URL(request.url()).pathname);
 }
 
+export function parseRefreshToken(rawText) {
+  if (typeof rawText !== 'string') return null;
+  try {
+    const body = JSON.parse(rawText);
+    return typeof body?.token === 'string' && body.token.length > 0 ? body.token : null;
+  } catch {
+    return null;
+  }
+}
+
+function isAuthRefreshRequest(request, base) {
+  if (request.method() !== 'POST') return false;
+  try {
+    const parsed = new URL(request.url());
+    return parsed.origin === base && parsed.pathname === '/api/auth/refresh';
+  } catch {
+    return false;
+  }
+}
+
+export function createAuthSync(page, base, headers) {
+  const pending = new Map();
+  const waitingForNext = [];
+  let seenRefreshes = 0;
+  let activeManualRefresh = null;
+
+  const notifyNext = () => {
+    for (const fn of waitingForNext.splice(0)) fn();
+  };
+  const registerPending = (request) => {
+    const existing = pending.get(request);
+    if (existing) return existing;
+    seenRefreshes += 1;
+    let done;
+    const promise = new Promise((resolve) => { done = resolve; });
+    const entry = { promise, done };
+    pending.set(request, entry);
+    notifyNext();
+    return entry;
+  };
+  const settleRequest = (request) => {
+    const entry = pending.get(request);
+    if (!entry) return;
+    pending.delete(request);
+    entry.done();
+  };
+
+  const onRequest = (request) => {
+    if (isAuthRefreshRequest(request, base)) registerPending(request);
+  };
+  const onResponse = (response) => {
+    const request = response.request();
+    if (!isAuthRefreshRequest(request, base)) return;
+    registerPending(request);
+    void (async () => {
+      if (response.ok()) {
+        const raw = await response.text().catch(() => '');
+        const token = parseRefreshToken(raw);
+        if (token) headers.authorization = `Bearer ${token}`;
+      }
+    })().finally(() => settleRequest(request));
+  };
+  const onRequestFailed = (request) => {
+    if (isAuthRefreshRequest(request, base)) settleRequest(request);
+  };
+
+  page.on('request', onRequest);
+  page.on('response', onResponse);
+  page.on('requestfailed', onRequestFailed);
+
+  const waitForIdle = async () => {
+    while (pending.size) {
+      await Promise.all(Array.from(pending.values(), (entry) => entry.promise));
+    }
+  };
+
+  const waitForPageRefreshAfter = async (action, timeoutMs = 3_000) => {
+    const before = seenRefreshes;
+    await action();
+    if (seenRefreshes === before) {
+      await new Promise((resolve) => {
+        const onSeen = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          const idx = waitingForNext.indexOf(onSeen);
+          if (idx >= 0) waitingForNext.splice(idx, 1);
+          resolve();
+        }, timeoutMs);
+        waitingForNext.push(onSeen);
+      });
+    }
+    await waitForIdle();
+  };
+
+  const refreshHeaders = async (failedAuth) => {
+    await waitForIdle();
+    if (failedAuth && headers.authorization !== failedAuth) return;
+    if (!activeManualRefresh) {
+      activeManualRefresh = (async () => {
+        const refreshed = await page.request.post(`${base}/api/auth/refresh`, { maxRedirects: 0 });
+        if (!refreshed.ok()) throw new Error(`Pico auth refresh HTTP ${refreshed.status()}`);
+        const token = parseRefreshToken(await refreshed.text());
+        if (!token) throw new Error('Pico auth refresh HTTP 502');
+        headers.authorization = `Bearer ${token}`;
+      })().finally(() => {
+        activeManualRefresh = null;
+      });
+    }
+    await activeManualRefresh;
+  };
+
+  const dispose = () => {
+    page.off('request', onRequest);
+    page.off('response', onResponse);
+    page.off('requestfailed', onRequestFailed);
+    for (const request of Array.from(pending.keys())) settleRequest(request);
+    notifyNext();
+  };
+
+  return { refreshHeaders, waitForIdle, waitForPageRefreshAfter, dispose };
+}
+
 async function fetchWithAuthRefresh(url, init, headers, refreshHeaders) {
+  const sentAuth = headers?.authorization;
   let response = await fetch(url, { ...init, headers });
   if (response.status === 401 && refreshHeaders) {
-    await refreshHeaders();
+    await refreshHeaders(sentAuth);
     response = await fetch(url, { ...init, headers });
   }
   return response;
@@ -199,7 +324,9 @@ export async function runRound(page, base, out, round, prompt, result, targetHos
   result.assertions.sandbox_open_requests_settled = 'PASS';
   result.pane_requests = [];
   result.first_frame_ms = null;
-  await goNewChat(page, base);
+  const navigate = () => goNewChat(page, base);
+  if (opts.waitForPageRefreshAfter) await opts.waitForPageRefreshAfter(navigate);
+  else await navigate();
   if (round.startsWith('template_no_preopen_')) {
     result.sandbox_before_send_status = await closeDesks(
       `${base}/api/pico/v1/sandbox/sessions/current`, headers, opts,
@@ -486,7 +613,7 @@ async function main() {
       args: ['--no-sandbox', '--disable-dev-shm-usage'],
     });
     let headers;
-    let refreshHeaders;
+    let authSync;
     let opensSettled = true;
     try {
       const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
@@ -506,23 +633,21 @@ async function main() {
           loginName: 'drill.t701',
         });
         headers = { authorization: `Bearer ${token}` };
-        refreshHeaders = async () => {
-          const refreshed = await page.request.post(`${base}/api/auth/refresh`);
-          if (!refreshed.ok()) throw new Error(`Pico auth refresh HTTP ${refreshed.status()}`);
-          const body = await refreshed.json();
-          if (!body?.token) throw new Error('Pico auth refresh HTTP 502');
-          headers.authorization = `Bearer ${body.token}`;
-        };
+        authSync = createAuthSync(page, base, headers);
       } finally {
         page.off('response', onLoginResponse);
       }
 
       stage = 'run_rounds';
+      const roundOpts = {
+        refreshHeaders: authSync.refreshHeaders,
+        waitForPageRefreshAfter: authSync.waitForPageRefreshAfter,
+      };
       for (const round of ROUNDS) {
         const prompt = round === 'bad_address' ? '打开 https://no-such-host.invalid' : template;
         const result = report.rounds[round];
         try {
-          await runRound(page, base, out, round, prompt, result, targetHost, headers, { refreshHeaders });
+          await runRound(page, base, out, round, prompt, result, targetHost, headers, roundOpts);
         } catch (error) {
           // Playwright errors can include the prompt passed to fill().
           result.error = error.name;
@@ -538,7 +663,9 @@ async function main() {
         if (headers) {
           if (opensSettled) {
             try {
-              report.sessions_current_status = await closeDesks(currentUrl, headers, { refreshHeaders });
+              report.sessions_current_status = await closeDesks(
+                currentUrl, headers, { refreshHeaders: authSync?.refreshHeaders },
+              );
             } catch (error) {
               report.cleanup_error = error.message;
             }
@@ -547,6 +674,7 @@ async function main() {
           }
         }
       } finally {
+        authSync?.dispose();
         await browser.close();
       }
     }

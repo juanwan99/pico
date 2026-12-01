@@ -422,6 +422,7 @@ test('roundErrorDetail keeps safe script errors and strips Playwright/prompt mes
   for (const msg of [
     'Pico ledger HTTP 401',
     'Pico auth refresh HTTP 502',
+    'Pico auth refresh HTTP 302',
     'sandbox current HTTP 401',
     'sandbox cleanup HTTP 503',
     'Shortcut desk HTTP 400',
@@ -432,4 +433,86 @@ test('roundErrorDetail keeps safe script errors and strips Playwright/prompt mes
   }
   assert.equal(live.roundErrorDetail(new Error('locator.fill: failed with secret prompt text')), null);
   assert.equal(live.roundErrorDetail(null), null);
+});
+
+test('createAuthSync tracks page /api/auth/refresh and avoids concurrent manual refresh', async () => {
+  const page = new EventEmitter();
+  let manualPosts = 0;
+  page.request = {
+    post: async (url, opts) => {
+      manualPosts++;
+      assert.equal(url, 'https://pico.test/api/auth/refresh');
+      assert.deepEqual(opts, { maxRedirects: 0 });
+      return { ok: () => true, status: () => 200, text: async () => JSON.stringify({ token: 'manual-jwt' }) };
+    },
+  };
+  const tokenHeaders = { authorization: 'Bearer initial-jwt' };
+  const sync = live.createAuthSync(page, 'https://pico.test', tokenHeaders);
+
+  const req1 = { method: () => 'POST', url: () => 'https://pico.test/api/auth/refresh' };
+  let finishBody;
+  const bodyPromise = new Promise((resolve) => { finishBody = resolve; });
+  await sync.waitForPageRefreshAfter(async () => {
+    page.emit('request', req1);
+    page.emit('response', {
+      request: () => req1,
+      ok: () => true,
+      text: () => bodyPromise,
+    });
+    setTimeout(() => finishBody(JSON.stringify({ token: 'page-jwt-1' })), 10);
+  });
+  assert.equal(tokenHeaders.authorization, 'Bearer page-jwt-1');
+  assert.equal(manualPosts, 0);
+
+  // If a request failed with initial-jwt while page already rotated to page-jwt-1, reuse without POSTing.
+  await sync.refreshHeaders('Bearer initial-jwt');
+  assert.equal(manualPosts, 0);
+
+  // If an in-flight page refresh is running when 401 happens, wait for it instead of rotating twice.
+  const req2 = { method: () => 'POST', url: () => 'https://pico.test/api/auth/refresh?retry=true' };
+  page.emit('request', req2);
+  const waiter = sync.refreshHeaders('Bearer page-jwt-1');
+  page.emit('response', {
+    request: () => req2,
+    ok: () => true,
+    text: async () => JSON.stringify({ token: 'page-jwt-2' }),
+  });
+  await waiter;
+  assert.equal(tokenHeaders.authorization, 'Bearer page-jwt-2');
+  assert.equal(manualPosts, 0);
+
+  // Only when no page refresh updated the token does refreshHeaders POST manually (single-flight).
+  await Promise.all([
+    sync.refreshHeaders('Bearer page-jwt-2'),
+    sync.refreshHeaders('Bearer page-jwt-2'),
+  ]);
+  assert.equal(manualPosts, 1);
+  assert.equal(tokenHeaders.authorization, 'Bearer manual-jwt');
+  sync.dispose();
+});
+
+test('createAuthSync handles non-JSON HTTP 200 and 302 redirects without SyntaxError', async () => {
+  const cases = [
+    { ok: true, status: 200, text: 'Refresh token not provided', expected: 'Pico auth refresh HTTP 502' },
+    { ok: true, status: 200, text: '<!doctype html><html>login</html>', expected: 'Pico auth refresh HTTP 502' },
+    { ok: true, status: 200, text: JSON.stringify({ user: {} }), expected: 'Pico auth refresh HTTP 502' },
+    { ok: false, status: 302, text: '', expected: 'Pico auth refresh HTTP 302' },
+    { ok: false, status: 401, text: 'Refresh token expired', expected: 'Pico auth refresh HTTP 401' },
+  ];
+  for (const c of cases) {
+    const page = new EventEmitter();
+    page.request = {
+      post: async (_url, opts) => {
+        assert.deepEqual(opts, { maxRedirects: 0 });
+        return { ok: () => c.ok, status: () => c.status, text: async () => c.text };
+      },
+    };
+    const tokenHeaders = { authorization: 'Bearer stale' };
+    const sync = live.createAuthSync(page, 'https://pico.test', tokenHeaders);
+    await assert.rejects(
+      () => sync.refreshHeaders('Bearer stale'),
+      (err) => err.message === c.expected && live.roundErrorDetail(err) === c.expected,
+    );
+    sync.dispose();
+  }
 });
