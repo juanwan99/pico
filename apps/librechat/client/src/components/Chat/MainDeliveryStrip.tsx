@@ -2,7 +2,7 @@
  * #399 R1 — primary-path delivery strip in the main column.
  * Sidebar ResultPanel keeps engineer timeline; humans see open/download first here.
  */
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Download, FileText, Loader2 } from 'lucide-react';
 import {
   getPicoArtifactContent,
@@ -12,6 +12,12 @@ import {
 import { artifactsForRun, primaryDeliverables } from '~/utils/picoLatestArtifacts';
 import { humanArtifactActionError, stashPendingPreviewId } from '~/utils/picoOpenInPane';
 import { cn } from '~/utils';
+import PicoListBar, {
+  PicoFilterEmpty,
+  usePicoListControls,
+  type PicoListFilter,
+  type PicoListSort,
+} from '~/components/Workbench/PicoListBar';
 import PicoSearchSources from './PicoSearchSources';
 import type { PicoSourceMessage } from '~/utils/picoSearchSources';
 
@@ -63,6 +69,41 @@ function opensInResultPane(a: PicoArtifact): boolean {
   return isOffice(a) || isHtml(a) || isImage(a) || isPdf(a);
 }
 
+function deliveryKindLabel(a: PicoArtifact): string {
+  if (isHtml(a)) return '网页';
+  if (isOffice(a)) return '办公文档';
+  if (isPdf(a)) return 'PDF';
+  if (isImage(a)) return '图片';
+  const name = displayName(a);
+  if (/\.(txt|md|csv|json|ya?ml|log)$/i.test(name) || /text|markdown|doc|outline|json/i.test(a.kind || '')) {
+    return '文本';
+  }
+  return '其他';
+}
+
+function parseIsoMs(value?: string | null): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+const DELIVERY_SORTS: PicoListSort<PicoArtifact>[] = [
+  { id: 'name', label: '名称', value: displayName },
+  {
+    id: 'size',
+    label: '大小',
+    type: 'number',
+    value: (a) => (typeof a.byte_size === 'number' && a.byte_size >= 0 ? a.byte_size : null),
+  },
+  { id: 'time', label: '时间', type: 'number', value: (a) => parseIsoMs(a.created_at) },
+];
+
+const DELIVERY_FILTERS: PicoListFilter<PicoArtifact>[] = [
+  { label: '类型', value: deliveryKindLabel },
+];
+
+const deliveryQueryText = (a: PicoArtifact) => `${displayName(a)} ${deliveryKindLabel(a)}`;
+
 export default function MainDeliveryStrip({
   artifacts,
   runId,
@@ -83,6 +124,25 @@ export default function MainDeliveryStrip({
   const [previewHtml, setPreviewHtml] = useState<string | null>(null);
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [previewTitle, setPreviewTitle] = useState<string | null>(null);
+  const {
+    query,
+    setQuery,
+    sort,
+    toggleSort,
+    selected,
+    toggleFilter,
+    clearFilters,
+    choices,
+    visibleRows,
+  } = usePicoListControls(items, {
+    sorts: DELIVERY_SORTS,
+    filters: DELIVERY_FILTERS,
+    queryText: deliveryQueryText,
+  });
+
+  useEffect(() => {
+    clearFilters();
+  }, [runId, clearFilters]);
 
   const sourcesBlock = <PicoSearchSources events={runEvents} messages={messages} />;
 
@@ -203,8 +263,24 @@ export default function MainDeliveryStrip({
         </div>
         {expanded ? (
           <>
+            <PicoListBar
+              className="mt-2 mb-1.5"
+              sorts={DELIVERY_SORTS}
+              sort={sort}
+              onToggleSort={toggleSort}
+              choices={choices}
+              selected={selected}
+              onToggleFilter={toggleFilter}
+              onClearFilters={clearFilters}
+              query={query}
+              onQueryChange={setQuery}
+              searchPlaceholder="搜索文件名或类型…"
+            />
+            {visibleRows.length === 0 ? (
+              <PicoFilterEmpty onClear={clearFilters} />
+            ) : (
         <ul className="mt-1.5 space-y-1.5">
-          {items.map((a) => {
+          {visibleRows.map((a) => {
             const name = displayName(a);
             const opening = busy?.id === a.id && busy.type === 'open';
             const downloading = busy?.id === a.id && busy.type === 'download';
@@ -254,6 +330,7 @@ export default function MainDeliveryStrip({
             );
           })}
         </ul>
+            )}
         {previewHtml !== null ? (
           <div
             className="mt-2 overflow-hidden rounded-lg border border-black/[0.08] bg-[#ececec] dark:border-border-light"

@@ -1749,6 +1749,7 @@ async def get_task(
                 "content_encoding": encoding,
                 "byte_size": byte_size,
                 "content_sha256": sha,
+                "created_at": a.created_at.isoformat() if a.created_at else None,
                 "download_path": f"/v1/artifacts/{a.id}/content?download=true",
             }
         )
@@ -1780,22 +1781,30 @@ async def list_conversation_artifacts(
         if not cid:
             raise HTTPException(status_code=400, detail={"code": "conversation_required", "message": "conversation_id required"})
         arts = await run_service.list_artifacts_for_conversation(session, principal, cid)
-    return {
-        "count": len(arts),
-        "has_more": has_more,
-        "next_offset": (offset + len(arts)) if has_more else None,
-        "artifacts": [
+    artifacts_out = []
+    for a in arts:
+        encoding = getattr(a, "content_encoding", None) or "utf8"
+        byte_size = int(getattr(a, "byte_size", 0) or 0)
+        if not byte_size and encoding == "utf8":
+            byte_size = len((a.inline or "").encode("utf-8"))
+        artifacts_out.append(
             {
                 "id": a.id,
                 "title": a.title,
                 "user_label": a.title,
                 "kind": a.kind,
+                "run_id": a.run_id,
+                "byte_size": byte_size,
                 "folder_id": getattr(a, "folder_id", "") or "",
                 "created_at": a.created_at.isoformat() if a.created_at else None,
                 "download_path": f"/v1/artifacts/{a.id}/content?download=true",
             }
-            for a in arts
-        ],
+        )
+    return {
+        "count": len(arts),
+        "has_more": has_more,
+        "next_offset": (offset + len(arts)) if has_more else None,
+        "artifacts": artifacts_out,
     }
 
 

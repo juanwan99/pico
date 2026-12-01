@@ -301,7 +301,7 @@ export default function RunTimeline({
           暂无步骤
         </p>
       ) : (
-        <ol className="space-y-1.5">
+        <ol className="space-y-1.5">{/* ui-allow: 顺序例外 agent-policy#365：按事件序号复盘 */}
           {visible.map((event) => {
             const description = describePicoRunEvent(event, runSucceeded);
             const links = searchSourceLinks(event);

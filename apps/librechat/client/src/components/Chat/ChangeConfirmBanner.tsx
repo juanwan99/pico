@@ -11,12 +11,37 @@ import {
   type PicoChange,
 } from '~/data-provider/pico/api';
 import { cn } from '~/utils';
+import PicoListBar, {
+  PicoFilterEmpty,
+  usePicoListControls,
+  type PicoListFilter,
+  type PicoListSort,
+} from '~/components/Workbench/PicoListBar';
 
 const STATUS_LABEL: Record<PicoChange['status'], string> = {
   proposed: '待确认',
   confirmed: '已确认',
   rejected: '已拒绝',
 };
+
+const parseIsoMs = (value?: string | null): number | null => {
+  if (!value) {
+    return null;
+  }
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+const CHANGE_SORTS: PicoListSort<PicoChange>[] = [
+  { id: 'title', label: '标题', value: (c) => c.title.trim() || '未命名变更' },
+  { id: 'time', label: '时间', type: 'number', value: (c) => parseIsoMs(c.created_at) },
+];
+
+const CHANGE_FILTERS: PicoListFilter<PicoChange>[] = [
+  { label: '状态', value: (c) => STATUS_LABEL[c.status] },
+];
+
+const changeQueryText = (c: PicoChange) => `${c.title} ${c.summary} ${STATUS_LABEL[c.status]}`;
 
 const STATUS_CLASS: Record<PicoChange['status'], string> = {
   proposed: 'bg-amber-100 text-amber-800',
@@ -141,6 +166,26 @@ export default function ChangeConfirmBanner({ taskId, onChanged }: ChangeConfirm
     }
   };
 
+  const {
+    query,
+    setQuery,
+    sort,
+    toggleSort,
+    selected,
+    toggleFilter,
+    clearFilters,
+    choices,
+    visibleRows,
+  } = usePicoListControls(items, {
+    sorts: CHANGE_SORTS,
+    filters: CHANGE_FILTERS,
+    queryText: changeQueryText,
+  });
+
+  useEffect(() => {
+    clearFilters();
+  }, [taskId, clearFilters]);
+
   useEffect(() => {
     if (!toast) {
       return;
@@ -171,15 +216,32 @@ export default function ChangeConfirmBanner({ taskId, onChanged }: ChangeConfirm
       {error ? <p className="mb-1 text-[11px] text-red-700">{error}</p> : null}
       {toast ? <p className="mb-1 text-[11px] text-emerald-800">{toast}</p> : null}
       {items.length ? (
-        <ul className="space-y-2">
-          {items.map((change) => {
-            const title = change.title.trim() || '未命名变更';
-            const summary = change.summary.trim() || '未提供变更摘要';
-            return (
-              <li
-                key={change.id}
-                className="flex flex-wrap items-start justify-between gap-2 rounded-lg bg-white/90 px-2.5 py-2 ring-1 ring-amber-100"
-              >
+        <>
+          <PicoListBar
+            sorts={CHANGE_SORTS}
+            sort={sort}
+            onToggleSort={toggleSort}
+            choices={choices}
+            selected={selected}
+            onToggleFilter={toggleFilter}
+            onClearFilters={clearFilters}
+            query={query}
+            onQueryChange={setQuery}
+            searchPlaceholder="搜索变更标题或摘要…"
+          />
+          {visibleRows.length === 0 ? (
+            <PicoFilterEmpty onClear={clearFilters} />
+          ) : (
+            <ul className="space-y-2">
+              {visibleRows.map((change) => {
+                const title = change.title.trim() || '未命名变更';
+                const summary = change.summary.trim() || '未提供变更摘要';
+                return (
+                  <li
+                    key={change.id}
+                    data-testid="s7-change-item"
+                    className="flex flex-wrap items-start justify-between gap-2 rounded-lg bg-white/90 px-2.5 py-2 ring-1 ring-amber-100"
+                  >
                 <div className="min-w-0 flex-1">
                   <p className="break-words font-medium text-[#1a1a1a]" title={title}>
                     {title}
@@ -227,10 +289,12 @@ export default function ChangeConfirmBanner({ taskId, onChanged }: ChangeConfirm
                     </div>
                   ) : null}
                 </div>
-              </li>
-            );
-          })}
-        </ul>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </>
       ) : null}
     </div>
   );
