@@ -187,7 +187,12 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
       setResultOpen(true);
       return;
     }
-    if (compactResult || !conversationId || conversationId === Constants.NEW_CONVO) {
+    if (
+      compactResult ||
+      isLandingPage ||
+      !ledgerConversationId ||
+      ledgerConversationId === Constants.NEW_CONVO
+    ) {
       return;
     }
     const realArtifacts = (ledger.artifacts ?? []).filter(
@@ -196,7 +201,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
     if (realArtifacts.length > 0 || collectPicoSandboxSession(ledger.events)) {
       setResultOpen(true);
     }
-  }, [compactResult, conversationId, ledger.artifacts, ledger.events, openPaneIntent]);
+  }, [compactResult, isLandingPage, ledgerConversationId, ledger.artifacts, ledger.events, openPaneIntent]);
 
   if (isLoading && conversationId !== Constants.NEW_CONVO) {
     content = <LoadingSpinner />;

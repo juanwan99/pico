@@ -372,3 +372,64 @@ test('bad address round requires the DNS explanation independently in the pane a
     assert.equal(wrongCard.run_card_explains_dns, 'FAIL');
   }
 });
+
+test('refreshes expired token once on HTTP 401 in waitForAiBrowserOpens and closeDesks', async (t) => {
+  const tokenHeaders = { authorization: 'Bearer expired-token' };
+  let refreshes = 0;
+  const refreshHeaders = async () => {
+    refreshes++;
+    tokenHeaders.authorization = `Bearer fresh-token-${refreshes}`;
+  };
+  let tasksCalls = 0;
+  let deskCalls = 0;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (url.includes('/v1/tasks')) {
+      tasksCalls++;
+      if (init.headers.authorization === 'Bearer expired-token') {
+        return Response.json({ error: 'expired' }, { status: 401 });
+      }
+      return Response.json({ tasks: [{ latest_run: { id: 'run_1', status: 'succeeded' } }] });
+    }
+    if (url.includes('/runs/run_1/events')) {
+      return Response.json({
+        events: [
+          { type: 'tool.call', payload: { tool: 'sandbox_browser_open', call_id: 'c1' } },
+          { type: 'tool.result', payload: { tool: 'sandbox_browser_open', call_id: 'c1', ok: true } },
+        ],
+      });
+    }
+    if (url === currentUrl) {
+      deskCalls++;
+      if (deskCalls === 1) {
+        return Response.json({ error: 'expired' }, { status: 401 });
+      }
+      return Response.json({ detail: { code: 'sandbox.session_not_found' } }, { status: 404 });
+    }
+    throw new Error(`unexpected ${url}`);
+  });
+
+  const opens = await waitForAiBrowserOpens('https://pico.test', 'chat_1', tokenHeaders, undefined, { refreshHeaders });
+  assert.equal(opens, 1);
+  assert.equal(tasksCalls, 2);
+  assert.equal(refreshes, 1);
+
+  assert.equal(await closeDesks(currentUrl, tokenHeaders, { refreshHeaders }), 404);
+  assert.equal(deskCalls, 2);
+  assert.equal(refreshes, 2);
+});
+
+test('roundErrorDetail keeps safe script errors and strips Playwright/prompt messages', () => {
+  for (const msg of [
+    'Pico ledger HTTP 401',
+    'Pico auth refresh HTTP 502',
+    'sandbox current HTTP 401',
+    'sandbox cleanup HTTP 503',
+    'Shortcut desk HTTP 400',
+    'Shortcut desk close did not succeed',
+    'Sandbox round requests did not return',
+  ]) {
+    assert.equal(live.roundErrorDetail(new Error(msg)), msg);
+  }
+  assert.equal(live.roundErrorDetail(new Error('locator.fill: failed with secret prompt text')), null);
+  assert.equal(live.roundErrorDetail(null), null);
+});
