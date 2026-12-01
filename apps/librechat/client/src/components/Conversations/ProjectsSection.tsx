@@ -38,6 +38,12 @@ import {
   useDeleteProjectMutation,
 } from '~/data-provider';
 import ProjectCreateDialog from '~/components/Projects/ProjectCreateDialog';
+import PicoListBar, {
+  PicoFilterEmpty,
+  usePicoListControls,
+  type PicoListFilter,
+  type PicoListSort,
+} from '~/components/Workbench/PicoListBar';
 import { useLocalize, useLocalStorage, useNewConvo } from '~/hooks';
 import { clearMessagesCache, cn } from '~/utils';
 import { NotificationSeverity } from '~/common';
@@ -45,6 +51,36 @@ import Convo from './Convo';
 import store from '~/store';
 
 const INLINE_CHAT_LIMIT = 8;
+
+const toTs = (v?: string | number | Date | null): number | null => {
+  if (v == null || v === '') {
+    return null;
+  }
+  const ms = v instanceof Date ? v.getTime() : typeof v === 'number' ? v : Date.parse(v);
+  return Number.isFinite(ms) ? ms : null;
+};
+
+const PROJECT_SORTS: PicoListSort<TChatProject>[] = [
+  { id: 'name', label: '名称', value: (p) => (p.name || '').trim() || null },
+  {
+    id: 'updatedAt',
+    label: '更新时间',
+    type: 'number',
+    value: (p) => toTs(p.lastConversationAt || p.updatedAt || p.createdAt),
+  },
+];
+const projectQueryText = (p: TChatProject) => `${p.name || ''} ${p.description || ''}`;
+
+const INLINE_CHAT_SORTS: PicoListSort<TConversation>[] = [
+  { id: 'title', label: '标题', value: (c) => (c.title || '').trim() || null },
+  {
+    id: 'updatedAt',
+    label: '更新时间',
+    type: 'number',
+    value: (c) => toTs((c.updatedAt ?? c.createdAt) as string | number | Date | null),
+  },
+];
+const inlineChatQueryText = (c: TConversation) => (c.title || '').trim();
 
 const iconButtonClassName =
   'flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-text-secondary outline-none transition-colors hover:bg-surface-active-alt hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-black dark:focus-visible:ring-white';
@@ -214,10 +250,22 @@ const ProjectChatsInline = memo(function ProjectChatsInline({
       (data?.pages.flatMap((page) => page.conversations) ?? []).filter(Boolean) as TConversation[],
     [data?.pages],
   );
-  const hasMore =
-    conversations.length > INLINE_CHAT_LIMIT ||
-    (data?.pages[data.pages.length - 1]?.nextCursor ?? null) != null;
-  const visible = conversations.slice(0, INLINE_CHAT_LIMIT);
+  const chatFilters = useMemo<PicoListFilter<TConversation>[]>(
+    () => [{ label: '状态', value: (c) => (activeJobIds.has(c.conversationId ?? '') ? '进行中' : '空闲') }],
+    [activeJobIds],
+  );
+  const chatList = usePicoListControls(conversations, {
+    sorts: INLINE_CHAT_SORTS,
+    filters: chatFilters,
+    queryText: inlineChatQueryText,
+  });
+
+  const isFilteredOrSorted = chatList.hasActiveFilter || Boolean(chatList.sort);
+  const hasRemoteMore = (data?.pages[data.pages.length - 1]?.nextCursor ?? null) != null;
+  const hasMore = (!isFilteredOrSorted && conversations.length > INLINE_CHAT_LIMIT) || hasRemoteMore;
+  const visible = isFilteredOrSorted
+    ? chatList.visibleRows
+    : chatList.visibleRows.slice(0, INLINE_CHAT_LIMIT);
 
   if (isLoading && conversations.length === 0) {
     return (
@@ -237,15 +285,33 @@ const ProjectChatsInline = memo(function ProjectChatsInline({
 
   return (
     <div data-testid={`project-chats-${projectId}`}>
-      {visible.map((convo) => (
-        <Convo
-          key={convo.conversationId}
-          conversation={convo}
-          retainView={noop}
-          toggleNav={toggleNav}
-          isGenerating={activeJobIds.has(convo.conversationId ?? '')}
-        />
-      ))}
+      <PicoListBar
+        sorts={INLINE_CHAT_SORTS}
+        sort={chatList.sort}
+        onToggleSort={chatList.toggleSort}
+        choices={chatList.choices}
+        selected={chatList.selected}
+        onToggleFilter={chatList.toggleFilter}
+        onClearFilters={chatList.clearFilters}
+        query={chatList.query}
+        onQueryChange={chatList.setQuery}
+        searchPlaceholder="搜索项目会话"
+        searchLabel="搜索项目会话"
+        className="px-1 pt-1"
+      />
+      {visible.length === 0 ? (
+        <PicoFilterEmpty onClear={chatList.clearFilters} />
+      ) : (
+        visible.map((convo) => (
+          <Convo
+            key={convo.conversationId}
+            conversation={convo}
+            retainView={noop}
+            toggleNav={toggleNav}
+            isGenerating={activeJobIds.has(convo.conversationId ?? '')}
+          />
+        ))
+      )}
       {hasMore && (
         <button
           type="button"
@@ -427,6 +493,10 @@ const ProjectsSection = ({ toggleNav, isAuthenticated }: ProjectsSectionProps) =
   );
 
   const projects = useMemo(() => data?.pages.flatMap((page) => page.projects) ?? [], [data?.pages]);
+  const projectList = usePicoListControls(projects, {
+    sorts: PROJECT_SORTS,
+    queryText: projectQueryText,
+  });
   const hasMore = (data?.pages[data.pages.length - 1]?.nextCursor ?? null) != null;
 
   /**
@@ -464,28 +534,50 @@ const ProjectsSection = ({ toggleNav, isAuthenticated }: ProjectsSectionProps) =
       );
     }
 
+    const allProjectsBtn = hasMore ? (
+      <button
+        type="button"
+        onClick={openProjects}
+        className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-xs font-medium text-text-secondary outline-none transition-colors hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-black dark:focus-visible:ring-white"
+      >
+        {localize('com_ui_all_projects')}
+      </button>
+    ) : null;
+
     return (
-      <ul className="m-0 list-none p-0">
-        {projects.map((project) => (
-          <ProjectItem
-            key={project._id}
-            project={project}
-            toggleNav={toggleNav}
-            defaultExpanded={project._id === activeProjectId}
-          />
-        ))}
-        {hasMore && (
-          <li className="list-none">
-            <button
-              type="button"
-              onClick={openProjects}
-              className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-xs font-medium text-text-secondary outline-none transition-colors hover:bg-surface-hover hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-black dark:focus-visible:ring-white"
-            >
-              {localize('com_ui_all_projects')}
-            </button>
-          </li>
+      <>
+        <PicoListBar
+          sorts={PROJECT_SORTS}
+          sort={projectList.sort}
+          onToggleSort={projectList.toggleSort}
+          selected={projectList.selected}
+          onToggleFilter={projectList.toggleFilter}
+          onClearFilters={projectList.clearFilters}
+          query={projectList.query}
+          onQueryChange={projectList.setQuery}
+          searchPlaceholder="搜索项目"
+          searchLabel="搜索项目"
+          className="px-1 pt-1"
+        />
+        {projectList.visibleRows.length === 0 ? (
+          <>
+            <PicoFilterEmpty onClear={projectList.clearFilters} />
+            {allProjectsBtn}
+          </>
+        ) : (
+          <ul className="m-0 list-none p-0">
+            {projectList.visibleRows.map((project) => (
+              <ProjectItem
+                key={project._id}
+                project={project}
+                toggleNav={toggleNav}
+                defaultExpanded={project._id === activeProjectId}
+              />
+            ))}
+            {allProjectsBtn ? <li className="list-none">{allProjectsBtn}</li> : null}
+          </ul>
         )}
-      </ul>
+      </>
     );
   };
 
