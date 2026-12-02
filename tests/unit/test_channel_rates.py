@@ -265,3 +265,6 @@ def test_deepseek_brain_lanes_and_ocr_lane_price_their_backend(monkeypatch: pyte
     monkeypatch.setenv("PICO_OCR_VERIFY_MODEL", "gpt-6.2-sol")
     verify = card.find(kind="llm", model="pico-ocr-verify")
     assert verify is not None and verify.model == "gpt-6.2-sol"
+    # pico#1502: unpriced verify backend must return None (fail-closed), never fall back to gpt-5.6-sol
+    monkeypatch.setenv("PICO_OCR_VERIFY_MODEL", "unpriced-verify-model")
+    assert card.find(kind="llm", model="pico-ocr-verify") is None

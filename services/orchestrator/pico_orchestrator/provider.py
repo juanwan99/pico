@@ -903,9 +903,11 @@ async def stream_chat(
         think = thinking if mid == model_id else lane_thinking
         release = await upstream.acquire(provider.api_key, "direct", ocr=ocr_lane)
         try:
+            # On New API, always select protocol by the actual model id sent on the wire
+            # (e.g. verify=gemini-3.8-flash when product brain is gpt-6.2-sol, pico#1502).
             responses = (
                 is_openai_responses_model(mid)
-                if mid == backend_model
+                if uses_new_api_openai_overlay(provider)
                 else uses_openai_responses_brain(provider)
             )
             if responses:
@@ -995,8 +997,11 @@ async def stream_chat(
             raise RuntimeError(f"模型调用失败：{msg}") from e
 
     # Same New API, next model when the primary's channel is down (#1248).
+    # pico-ocr-verify (pico#1502): secondary verification must NEVER fail over onto a
+    # backup model that may match the primary OCR model; retry only the chosen verify model.
+    verify_lane = _bare_model(model).lower() == OCR_VERIFY_LANE
     models = [model_id]
-    if cfg.name == "deepseek" and uses_new_api_openai_overlay(cfg):
+    if not verify_lane and cfg.name == "deepseek" and uses_new_api_openai_overlay(cfg):
         from pico_orchestrator.brain_ha import brain_candidates, long_session_models
         from pico_orchestrator.vision import model_accepts_image
 
@@ -1084,5 +1089,6 @@ async def stream_chat(
     finally:
         with suppress(Exception):
             await pieces.aclose()
-    if mid != model_id and finish_out is not None:
-        finish_out["model"] = mid  # bill the backup that answered
+    if finish_out is not None:
+        # Always report the model that actually answered (covers backup failover and hot-switch).
+        finish_out["model"] = mid

@@ -168,3 +168,101 @@ def test_ocr_verify_lane_distinct_default_and_hot_switch(
     assert is_ui_lane(OCR_VERIFY_LANE)
     assert billed_model_id(OCR_VERIFY_LANE, backend="gpt-6.2-sol") == "gpt-6.2-sol"
     assert billed_model_id(OCR_VERIFY_LANE) == "gpt-6.2-sol"
+
+
+def test_ocr_verify_lane_never_fails_over_to_primary_ocr_and_reports_model(
+    relay: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pico#1502: verify lane must never fail over onto brain_candidates (which could be
+    the primary OCR model), picks chat/completions for Gemini even when brain is GPT,
+    and always writes finish_out['model'] for accurate billing across hot-switches."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from pico_orchestrator import provider
+    from pico_orchestrator.provider import OCR_VERIFY_LANE
+
+    monkeypatch.setenv("DEEPSEEK_MODEL", "gpt-6.2-sol")
+    monkeypatch.setenv("PICO_BRAIN_FALLBACKS", "gpt-6.1-terra,gemini-3.8-flash")
+    _write(relay, {"default": {"ocr": "gpt-6.1-terra", "score": "gpt-6.1-terra", "verify": "gpt-6.2-sol"}})
+
+    seen_models: list[str] = []
+
+    class _FailResponsesClient:
+        class responses:
+            @staticmethod
+            async def create(**kw):
+                seen_models.append(kw["model"])
+                raise RuntimeError("503 service unavailable")
+
+    orig_client = provider._llm_client
+    provider._llm_client = lambda _cfg: _FailResponsesClient()
+    try:
+        async def run_fail() -> None:
+            with grading_scope("fengxi"):
+                gen = provider.stream_chat("check", model=OCR_VERIFY_LANE, thinking=False)
+                with pytest.raises(RuntimeError):
+                    async for _ in gen:
+                        pass
+
+        asyncio.run(run_fail())
+    finally:
+        provider._llm_client = orig_client
+    assert seen_models and set(seen_models) == {"gpt-6.2-sol"}, f"must not fail over: {seen_models}"
+
+    # Verify switched to Gemini while brain is GPT must use chat/completions (not /responses)
+    # and report actual answering model in finish_out['model'].
+    _write(relay, {"default": {"verify": "gemini-3.8-flash"}})
+    seen_chat: list[str] = []
+
+    class _OkGeminiClient:
+        class chat:
+            class completions:
+                @staticmethod
+                async def create(**kw):
+                    seen_chat.append(kw["model"])
+
+                    async def _stream():
+                        yield SimpleNamespace(
+                            usage=None,
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(content='{"text":"ok"}'),
+                                    finish_reason="stop",
+                                )
+                            ],
+                        )
+
+                    class _S:
+                        def __aiter__(self):
+                            return _stream()
+
+                        async def close(self):
+                            return None
+
+                    return _S()
+
+        class responses:
+            @staticmethod
+            async def create(**_kw):
+                raise AssertionError("Gemini verify must not hit /responses")
+
+    provider._llm_client = lambda _cfg: _OkGeminiClient()
+    finish: dict[str, object] = {}
+    try:
+        async def run_gemini() -> str:
+            with grading_scope("g26"):
+                parts = [
+                    p
+                    async for p in provider.stream_chat(
+                        "check", model=OCR_VERIFY_LANE, thinking=False, finish_out=finish
+                    )
+                ]
+                return "".join(parts)
+
+        out = asyncio.run(run_gemini())
+    finally:
+        provider._llm_client = orig_client
+    assert out == '{"text":"ok"}'
+    assert seen_chat == ["gemini-3.8-flash"]
+    assert finish.get("model") == "gemini-3.8-flash"

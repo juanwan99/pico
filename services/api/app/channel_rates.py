@@ -78,6 +78,9 @@ class RateCard:
             # A lane name or no name: price the lane's real backend (#1173).
             backend = _lane_backend(want_model)
             hit = self.find(kind=kind, model=backend, channel_id=channel_id) if backend else None
+            if want_model.lower() == "pico-ocr-verify":
+                # pico#1502: never mask an unpriced verify backend behind the legacy gpt-5.6-sol tag.
+                return hit
             return hit or self.find(kind=kind, model=_LEGACY_LANE_MODEL, channel_id=channel_id)
         if want_id:
             for row in self.channels:

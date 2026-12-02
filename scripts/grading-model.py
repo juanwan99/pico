@@ -28,15 +28,21 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fcntl
 import importlib.util
 import json
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 API = "pico-pico-api-1"
 CONFIG = "/app/data/grading-models.json"
+LOCK = Path("/tmp/pico-grading-models.lock")
 TRAIL = Path.home() / "pico-env-changes.log"
 ROLES = ("ocr", "score", "verify")
 
@@ -97,6 +103,76 @@ def effective(data: dict, school: str | None, env: dict[str, str]) -> dict[str, 
     return base
 
 
+def _uses_responses(model: str) -> bool:
+    return model.strip().lower().startswith(("gpt-", "grok-"))
+
+
+def _responses_input(content) -> list[dict]:
+    if isinstance(content, str):
+        return [{"role": "user", "content": [{"type": "input_text", "text": content}]}]
+    parts = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text":
+            parts.append({"type": "input_text", "text": str(part.get("text") or "")})
+        elif part.get("type") == "image_url":
+            url = str((part.get("image_url") or {}).get("url") or "")
+            if url:
+                parts.append({"type": "input_image", "image_url": url})
+    return [{"role": "user", "content": parts}]
+
+
+def responses_probe(base: str, key: str, model: str, content, want: str) -> dict:
+    """Streaming Responses preflight for GPT/Grok models (pico#1502; Responses requires stream:true)."""
+    t0 = time.time()
+    body = {
+        "model": model,
+        "stream": True,
+        "store": False,
+        "input": _responses_input(content),
+        "reasoning": {"effort": "low"},
+    }
+    req = urllib.request.Request(
+        base.rstrip("/") + "/responses",
+        data=json.dumps(body).encode(),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+    )
+    chunks: list[str] = []
+    completed = ""
+    err = ""
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            for raw in resp:
+                line = raw.decode("utf-8", "replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if not payload or payload == "[DONE]":
+                    continue
+                try:
+                    ev = json.loads(payload)
+                except ValueError:  # swallow-ok: ignore non-JSON SSE heartbeat lines
+                    continue
+                etype = ev.get("type")
+                if etype == "response.output_text.delta" and ev.get("delta"):
+                    chunks.append(str(ev["delta"]))
+                elif etype == "response.completed" and isinstance(ev.get("response"), dict):
+                    completed = bs.reply_text(ev["response"])
+    except urllib.error.HTTPError as exc:
+        err = f"HTTP {exc.code} {exc.read().decode('utf-8', 'replace')[:200]}"
+    except Exception as exc:  # noqa: BLE001 — report, never raise mid-switch
+        err = f"{type(exc).__name__}: {str(exc)[:200]}"
+    reply = "".join(chunks) or completed
+    return {"ok": not err and want in reply, "s": round(time.time() - t0, 1), "err": err, "reply": reply[:80]}
+
+
+def _probe_model(base: str, key: str, model: str, content, want: str) -> dict:
+    if _uses_responses(model):
+        return responses_probe(base, key, model, content, want)
+    return bs.relay_probe(base, key, model, content, want)
+
+
 def preflight(base: str, key: str, changes: dict[str, str], long_only: frozenset[str]) -> bool:
     ok = True
     for role, model in changes.items():
@@ -104,14 +180,50 @@ def preflight(base: str, key: str, changes: dict[str, str], long_only: frozenset
             print("BLOCKED", f"{model} 只给多轮会话用，不能阅卷", flush=True)
             ok = False
             continue
-        row = {"image": bs.relay_probe(base, key, model, bs.image_content(bs.IMAGE_ASK), bs.IMAGE_WANT)}
+        row = {"image": _probe_model(base, key, model, bs.image_content(bs.IMAGE_ASK), bs.IMAGE_WANT)}
         if role == "score":
-            row["text"] = bs.relay_probe(base, key, model, bs.TEXT_ASK, bs.TEXT_WANT)
+            row["text"] = _probe_model(base, key, model, bs.TEXT_ASK, bs.TEXT_WANT)
         print(json.dumps({"preflight": role, "model": model, **row}, ensure_ascii=False), flush=True)
         if not all(r["ok"] for r in row.values()):
             print("BLOCKED", f"{role} 模型 {model} 在阅卷分组里不通（文字或读图）", flush=True)
             ok = False
     return ok
+
+
+@contextmanager
+def config_lock():
+    """Serialize concurrent switches: re-read, merge and atomic write under one lock."""
+    LOCK.parent.mkdir(parents=True, exist_ok=True)
+    with LOCK.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def apply_update(
+    *,
+    cmd: str,
+    school: str,
+    changes: dict[str, str],
+    env: dict[str, str],
+) -> tuple[dict[str, str], dict[str, str]]:
+    with config_lock():
+        data = read_config()
+        before = effective(data, school or None, env)
+        if cmd == "clear":
+            (data.get("schools") or {}).pop(school, None)
+        else:
+            layer = (
+                data.setdefault("schools", {}).setdefault(school, {})
+                if school
+                else data.setdefault("default", {})
+            )
+            layer.update(changes)
+        write_config(data)
+        after = effective(read_config(), school or None, env)
+    return before, after
 
 
 def trail(card: str, why: str, what: str) -> None:
@@ -144,12 +256,11 @@ def main() -> int:
         return 0
 
     school = args.school.strip()
-    before = effective(data, school or None, env)
+    changes: dict[str, str] = {}
     if args.cmd == "clear":
         if not school:
             print("clear 要 --school（默认那层用 set 改）")
             return 2
-        (data.get("schools") or {}).pop(school, None)
     else:
         changes = {r: getattr(args, r).strip() for r in ROLES if getattr(args, r).strip()}
         if not changes:
@@ -168,10 +279,7 @@ def main() -> int:
         if args.dry_run:
             print("PREFLIGHT OK (dry-run, not switched)")
             return 0
-        layer = data.setdefault("schools", {}).setdefault(school, {}) if school else data.setdefault("default", {})
-        layer.update(changes)
-    write_config(data)
-    after = effective(read_config(), school or None, env)
+    before, after = apply_update(cmd=args.cmd, school=school, changes=changes, env=env)
     what = "; ".join(f"{school or 'default'}.{r}: {before[r] or '-'} -> {after[r] or '-'}" for r in ROLES
                      if before[r] != after[r]) or "no change"
     trail(args.card, args.why, what)
