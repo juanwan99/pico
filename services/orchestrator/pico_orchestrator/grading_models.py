@@ -35,6 +35,8 @@ LANE_TAG = "grading"
 
 # School id of the marking ticket for this request; None = not marking.
 _grading_school: ContextVar[str | None] = ContextVar("pico_grading_school", default=None)
+# Per-request pinned verify model so require_rate and stream_chat share one resolution (pico#1502).
+_pinned_verify_model: ContextVar[str | None] = ContextVar("pico_pinned_verify_model", default=None)
 
 
 def enter_grading(school_id: str | None) -> None:
@@ -44,6 +46,15 @@ def enter_grading(school_id: str | None) -> None:
     context, and a streamed body keeps reading it after the endpoint has returned.
     """
     _grading_school.set(school_id)
+    _pinned_verify_model.set(None)
+
+
+def get_pinned_verify_model() -> str | None:
+    return _pinned_verify_model.get()
+
+
+def pin_verify_model(model_id: str | None) -> None:
+    _pinned_verify_model.set(model_id)
 
 
 @contextmanager
@@ -52,9 +63,11 @@ def grading_scope(school_id: str | None):
         yield
         return
     token = _grading_school.set(school_id)
+    vtok = _pinned_verify_model.set(None)
     try:
         yield
     finally:
+        _pinned_verify_model.reset(vtok)
         _grading_school.reset(token)
 
 

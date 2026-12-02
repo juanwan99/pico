@@ -140,6 +140,7 @@ def responses_probe(base: str, key: str, model: str, content, want: str) -> dict
     )
     chunks: list[str] = []
     completed = ""
+    saw_completed = False
     err = ""
     try:
         with urllib.request.urlopen(req, timeout=120) as resp:
@@ -158,17 +159,28 @@ def responses_probe(base: str, key: str, model: str, content, want: str) -> dict
                 if etype == "response.output_text.delta" and ev.get("delta"):
                     chunks.append(str(ev["delta"]))
                 elif etype == "response.completed" and isinstance(ev.get("response"), dict):
+                    saw_completed = True
                     completed = bs.reply_text(ev["response"])
+                elif etype == "response.failed":
+                    resp_err = (ev.get("response") or {}).get("error") or ev.get("error") or "response.failed"
+                    err = f"response.failed: {str(resp_err)[:200]}"
     except urllib.error.HTTPError as exc:
         err = f"HTTP {exc.code} {exc.read().decode('utf-8', 'replace')[:200]}"
     except Exception as exc:  # noqa: BLE001 — report, never raise mid-switch
         err = f"{type(exc).__name__}: {str(exc)[:200]}"
     reply = "".join(chunks) or completed
-    return {"ok": not err and want in reply, "s": round(time.time() - t0, 1), "err": err, "reply": reply[:80]}
+    if not err and not saw_completed:
+        err = "incomplete responses stream (missing response.completed)"
+    return {
+        "ok": not err and saw_completed and want in reply,
+        "s": round(time.time() - t0, 1),
+        "err": err,
+        "reply": reply[:80],
+    }
 
 
-def _probe_model(base: str, key: str, model: str, content, want: str) -> dict:
-    if _uses_responses(model):
+def _probe_model(role: str, base: str, key: str, model: str, content, want: str) -> dict:
+    if role == "verify" and _uses_responses(model):
         return responses_probe(base, key, model, content, want)
     return bs.relay_probe(base, key, model, content, want)
 
@@ -180,9 +192,9 @@ def preflight(base: str, key: str, changes: dict[str, str], long_only: frozenset
             print("BLOCKED", f"{model} 只给多轮会话用，不能阅卷", flush=True)
             ok = False
             continue
-        row = {"image": _probe_model(base, key, model, bs.image_content(bs.IMAGE_ASK), bs.IMAGE_WANT)}
+        row = {"image": _probe_model(role, base, key, model, bs.image_content(bs.IMAGE_ASK), bs.IMAGE_WANT)}
         if role == "score":
-            row["text"] = _probe_model(base, key, model, bs.TEXT_ASK, bs.TEXT_WANT)
+            row["text"] = _probe_model(role, base, key, model, bs.TEXT_ASK, bs.TEXT_WANT)
         print(json.dumps({"preflight": role, "model": model, **row}, ensure_ascii=False), flush=True)
         if not all(r["ok"] for r in row.values()):
             print("BLOCKED", f"{role} 模型 {model} 在阅卷分组里不通（文字或读图）", flush=True)

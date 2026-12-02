@@ -266,3 +266,30 @@ def test_ocr_verify_lane_never_fails_over_to_primary_ocr_and_reports_model(
     assert out == '{"text":"ok"}'
     assert seen_chat == ["gemini-3.8-flash"]
     assert finish.get("model") == "gemini-3.8-flash"
+
+    # Long-session models (e.g. gpt-5.6-sol) are rejected on verify lane before calling upstream.
+    monkeypatch.setenv("PICO_OCR_VERIFY_MODEL", "gpt-5.6-sol")
+    _write(relay, {"default": {"ocr": "gpt-6.1-terra"}})
+    with grading_scope("fengxi"), pytest.raises(RuntimeError, match="多轮会话"):
+        asyncio.run(
+            _drain(provider.stream_chat("check", model=OCR_VERIFY_LANE, thinking=False))
+        )
+
+    # Per-request verify model is pinned across mid-request hot-switches (require_rate & call share one model).
+    monkeypatch.delenv("PICO_OCR_VERIFY_MODEL", raising=False)
+    _write(relay, {"default": {"verify": "gpt-6.2-sol"}})
+    with grading_scope("fengxi"):
+        cfg1 = resolve_provider_for_model(OCR_VERIFY_LANE)
+        assert cfg1 is not None
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg1) == "gpt-6.2-sol"
+        _write(relay, {"default": {"verify": "unpriced-model"}})
+        os.utime(relay, (relay.stat().st_atime, relay.stat().st_mtime + 10))
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg1) == "gpt-6.2-sol"
+    with grading_scope("fengxi"):
+        cfg2 = resolve_provider_for_model(OCR_VERIFY_LANE)
+        assert cfg2 is not None
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg2) == "unpriced-model"
+
+
+async def _drain(gen) -> list[str]:
+    return [p async for p in gen]

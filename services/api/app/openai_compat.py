@@ -2460,6 +2460,11 @@ async def chat_completions(
         )
         if native_files and not json_only:
             use_direct = False
+        if (
+            EXAM_GRADING_SCOPE in principal.scopes
+            and _normalized_model(model).lower() == "pico-ocr-verify"
+        ):
+            use_direct = True
         mark_turn_writers(
             _turn_has_tools(
                 use_direct=use_direct,

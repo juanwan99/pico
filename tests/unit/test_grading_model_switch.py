@@ -73,6 +73,25 @@ def test_verify_responses_model_preflights_via_responses_probe(monkeypatch) -> N
     assert seen == [("gpt-6.2-sol", True, gm.bs.IMAGE_WANT)]
 
 
+def test_responses_probe_rejects_failed_stream_after_partial_text(monkeypatch) -> None:
+    lines = [
+        b'data: {"type":"response.output_text.delta","delta":"42"}\n',
+        b'data: {"type":"response.failed","response":{"error":{"message":"upstream cut"}}}\n',
+    ]
+
+    class _FakeResp:
+        def __enter__(self):
+            return iter(lines)
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(gm.urllib.request, "urlopen", lambda *a, **k: _FakeResp())
+    out = gm.responses_probe("http://127.0.0.1:3000/v1", "k", "gpt-6.2-sol", "hi", "42")
+    assert out["ok"] is False
+    assert "response.failed" in out["err"]
+
+
 def test_apply_update_rereads_under_lock_without_clobbering(monkeypatch, tmp_path) -> None:
     state = {"default": {"ocr": "gpt-6.1-terra", "score": "gpt-6.1-terra"}}
     monkeypatch.setattr(gm, "LOCK", tmp_path / "grading.lock")
