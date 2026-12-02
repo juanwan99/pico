@@ -436,10 +436,14 @@ def test_ocr_lane_runs_on_ocr_model_with_gemini_wire(deepseek_brain_gemini_ocr: 
 def test_ocr_lane_without_env_follows_fast_lane(
     deepseek_brain_gemini_ocr: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from pico_orchestrator.provider import ocr_backend_model
+    from pico_orchestrator.provider import ocr_backend_model, ocr_verify_backend_model
 
     monkeypatch.delenv("PICO_OCR_MODEL")
     assert ocr_backend_model() == "deepseek-flash"
+    monkeypatch.setenv("PICO_OCR_VERIFY_MODEL", "gpt-6.2-sol")
+    assert ocr_verify_backend_model() == "gpt-6.2-sol"
+    monkeypatch.delenv("PICO_OCR_VERIFY_MODEL")
+    assert ocr_verify_backend_model() == "deepseek-flash"
 
 
 def test_exam_read_model_keeps_personal_provider_model(monkeypatch: pytest.MonkeyPatch) -> None:

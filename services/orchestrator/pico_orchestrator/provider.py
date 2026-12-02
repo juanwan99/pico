@@ -14,7 +14,13 @@ from openai import APIConnectionError, AsyncOpenAI
 
 from pico_orchestrator import upstream
 from pico_orchestrator.brain_ha import is_model_dead
-from pico_orchestrator.grading_models import current_grading_school, grading_api_key, grading_model
+from pico_orchestrator.grading_models import (
+    current_grading_school,
+    get_pinned_verify_model,
+    grading_api_key,
+    grading_model,
+    pin_verify_model,
+)
 from pico_orchestrator.sse_keepalive import is_proxy_first_byte_timeout
 from pico_orchestrator.user_errors import PERSONAL_ENDPOINT_ERROR_TAG
 
@@ -203,6 +209,7 @@ def product_backend_model(*, deep: bool) -> str:
 
 
 OCR_LANE = "pico-ocr"
+OCR_VERIFY_LANE = "pico-ocr-verify"
 
 
 def ocr_backend_model() -> str:
@@ -220,6 +227,36 @@ def ocr_backend_model() -> str:
         if read:
             return read
     return (os.environ.get("PICO_OCR_MODEL") or "").strip() or product_backend_model(deep=False)
+
+
+def ocr_verify_backend_model() -> str:
+    """Formula/interval secondary verification lane (pico#1502, edu-core#7209):
+    ``grading-models.json`` ``verify`` → ``PICO_OCR_VERIFY_MODEL`` → product fast brain
+    (never follows ``score``, so verify stays distinct when ocr == score).
+    Pinned once per grading request so rate check and upstream call share one model.
+    """
+    cfg = resolve_provider()
+    if cfg is not None and cfg.name == PERSONAL_PROVIDER_NAME:
+        return cfg.model
+    school = current_grading_school()
+    if school is not None:
+        pinned = get_pinned_verify_model()
+        if pinned:
+            return pinned
+        chosen = (
+            grading_model("verify", school)
+            or (os.environ.get("PICO_OCR_VERIFY_MODEL") or "").strip()
+            or ((cfg.model or "").strip() if cfg is not None else "")
+            or product_backend_model(deep=False)
+        )
+        pin_verify_model(chosen)
+        return chosen
+    env_model = (os.environ.get("PICO_OCR_VERIFY_MODEL") or "").strip()
+    if env_model:
+        return env_model
+    if cfg is not None and (cfg.model or "").strip():
+        return cfg.model.strip()
+    return product_backend_model(deep=False)
 
 
 def exam_read_model() -> str:
@@ -344,6 +381,8 @@ def resolve_model_id(requested: str | None, cfg: ProviderConfig) -> str:
             return product_backend_model(deep=True)
         if low == OCR_LANE:
             return ocr_backend_model()
+        if low == OCR_VERIFY_LANE:
+            return ocr_verify_backend_model()
         return cfg.model
 
     bare = _bare_model(requested)
@@ -359,6 +398,8 @@ def resolve_model_id(requested: str | None, cfg: ProviderConfig) -> str:
             return product_backend_model(deep=True)
         if bare == OCR_LANE:
             return ocr_backend_model()
+        if bare == OCR_VERIFY_LANE:
+            return ocr_verify_backend_model()
         # Kimi / other labels remounted onto DeepSeek → use product default
         return cfg.model
 
@@ -387,6 +428,8 @@ def runtime_policy_for_model(model: str | None) -> dict[str, object]:
     thinking = bool(deep)
     if low == OCR_LANE:
         backend = fallback = ocr_backend_model()
+    elif low == OCR_VERIFY_LANE:
+        backend = fallback = ocr_verify_backend_model()
     else:
         backend = product_backend_model(deep=deep)
         fallback = product_backend_model(deep=bool(gpt_brain or deep))
@@ -713,6 +756,7 @@ async def _iter_openai_responses(
     thinking: bool | None,
     usage_out: dict | None = None,
     purpose: str = "direct",
+    require_completed: bool = False,
 ) -> AsyncIterator[str]:
     """Official Responses stream. Never chat.completions against ``/openai``."""
     client = _llm_client(provider)
@@ -738,10 +782,31 @@ async def _iter_openai_responses(
         kwargs["extra_headers"] = {"session_id": session}
     # One try: resending belongs to the race in stream_chat (pico#1271).
     yielded = False
+    saw_completed = False
     stream = await client.responses.create(**kwargs)
     upstream.note_answered()
     try:
         async for event in stream:
+            etype = event.get("type") if isinstance(event, dict) else getattr(event, "type", None)
+            if etype == "response.completed":
+                saw_completed = True
+            elif require_completed and etype in {"response.failed", "response.incomplete"}:
+                resp_obj = (
+                    event.get("response")
+                    if isinstance(event, dict)
+                    else getattr(event, "response", None)
+                )
+                detail = (
+                    (
+                        resp_obj.get("error") or resp_obj.get("incomplete_details")
+                        if isinstance(resp_obj, dict)
+                        else getattr(resp_obj, "error", None)
+                        or getattr(resp_obj, "incomplete_details", None)
+                    )
+                    or (event.get("error") if isinstance(event, dict) else getattr(event, "error", None))
+                    or etype
+                )
+                raise RuntimeError(f"模型调用失败：{etype}: {str(detail)[:200]}")
             usage = _responses_completed_usage(event)
             if usage:
                 _apply_usage_out(usage_out, usage)
@@ -755,6 +820,8 @@ async def _iter_openai_responses(
                 if full:
                     yielded = True
                     yield full
+        if require_completed and not saw_completed:
+            raise RuntimeError("模型调用失败：上游响应流未完成（missing response.completed）")
     finally:
         with suppress(Exception):
             await stream.close()
@@ -866,15 +933,27 @@ async def stream_chat(
     )
 
     # Marking scores wait on the marking slots too: own token, never chat's 4 / 2 (pico#1379).
-    ocr_lane = _bare_model(model).lower() == OCR_LANE or current_grading_school() is not None
+    verify_lane = _bare_model(model).lower() == OCR_VERIFY_LANE
+    effective_thinking = lane_thinking if (verify_lane and thinking is None) else thinking
+    ocr_lane = (
+        _bare_model(model).lower() in {OCR_LANE, OCR_VERIFY_LANE}
+        or current_grading_school() is not None
+    )
 
     async def _iter_provider(provider: ProviderConfig, mid: str) -> AsyncIterator[str]:
-        think = thinking if mid == model_id else lane_thinking
+        think = effective_thinking if mid == model_id else lane_thinking
         release = await upstream.acquire(provider.api_key, "direct", ocr=ocr_lane)
         try:
+            # On New API loopback (127.0.0.1:3000), always select protocol by the actual
+            # model id sent on the wire; legacy /openai proxies keep brain protocol.
+            base_low = (provider.base_url or "").strip().lower()
+            new_api_loopback = (
+                provider.name != PERSONAL_PROVIDER_NAME
+                and ("127.0.0.1:3000" in base_low or "localhost:3000" in base_low)
+            )
             responses = (
                 is_openai_responses_model(mid)
-                if mid == backend_model
+                if mid == backend_model or new_api_loopback
                 else uses_openai_responses_brain(provider)
             )
             if responses:
@@ -885,6 +964,7 @@ async def stream_chat(
                     max_tokens=max_tokens,
                     thinking=think,
                     usage_out=usage_out,
+                    require_completed=verify_lane,
                 ):
                     yield piece
                 return
@@ -893,7 +973,7 @@ async def stream_chat(
         finally:
             release()
 
-    first_byte_s = FIRST_BYTE_TIMEOUT_S if thinking is False else None
+    first_byte_s = FIRST_BYTE_TIMEOUT_S if effective_thinking is False else None
 
     async def _first_byte_guard(provider: ProviderConfig, mid: str) -> AsyncIterator[str]:
         yielded = False
@@ -964,8 +1044,15 @@ async def stream_chat(
             raise RuntimeError(f"模型调用失败：{msg}") from e
 
     # Same New API, next model when the primary's channel is down (#1248).
+    # pico-ocr-verify (pico#1502): secondary verification must NEVER fail over onto a
+    # backup model that may match the primary OCR model, and never hit long-session models.
     models = [model_id]
-    if cfg.name == "deepseek" and uses_new_api_openai_overlay(cfg):
+    if verify_lane:
+        from pico_orchestrator.brain_ha import long_session_models
+
+        if model_id in long_session_models():
+            raise RuntimeError(f"模型调用失败：{model_id} 只给多轮会话用，不能用于公式二验")
+    elif cfg.name == "deepseek" and uses_new_api_openai_overlay(cfg):
         from pico_orchestrator.brain_ha import brain_candidates, long_session_models
         from pico_orchestrator.vision import model_accepts_image
 
@@ -1053,5 +1140,6 @@ async def stream_chat(
     finally:
         with suppress(Exception):
             await pieces.aclose()
-    if mid != model_id and finish_out is not None:
-        finish_out["model"] = mid  # bill the backup that answered
+    if finish_out is not None and (mid != model_id or verify_lane):
+        # Always report answering model on backup failover or verify lane (covers hot-switch).
+        finish_out["model"] = mid

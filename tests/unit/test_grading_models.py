@@ -127,3 +127,241 @@ def test_retired_score2_key_is_not_read(relay: Path) -> None:
     _write(relay, {"default": {"score": "gemini-3.8-flash", "score2": "deepseek-flash"}})
     with grading_scope("g26"):
         assert _lanes() == ("gemini-3.8-flash", "gemini-3.8-flash")
+
+
+def test_ocr_verify_lane_distinct_default_and_hot_switch(
+    relay: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pico#1502: pico-ocr-verify uses verify role -> PICO_OCR_VERIFY_MODEL -> product fast brain
+    (never follows score when ocr == score), and is recognized as a UI lane for billing."""
+    from pico_orchestrator.provider import OCR_VERIFY_LANE
+    from pico_orchestrator.usage_parse import billed_model_id, is_ui_lane
+
+    monkeypatch.setenv("DEEPSEEK_MODEL", "gpt-6.2-sol")
+    monkeypatch.setenv("PICO_OCR_MODEL", "gpt-6.1-terra")
+    _write(relay, {"default": {"ocr": "gpt-6.1-terra", "score": "gpt-6.1-terra"}})
+    with grading_scope("fengxi"):
+        cfg = resolve_provider_for_model(OCR_VERIFY_LANE)
+        assert cfg is not None and cfg.api_key == "sk-grading"
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg) == "gpt-6.2-sol"
+        assert runtime_policy_for_model(OCR_VERIFY_LANE)["backend_model"] == "gpt-6.2-sol"
+    _write(
+        relay,
+        {
+            "default": {"ocr": "gpt-6.1-terra", "score": "gpt-6.1-terra", "verify": "gpt-6.2-sol"},
+            "schools": {"g26": {"verify": "gemini-3.8-flash"}},
+        },
+    )
+    with grading_scope("g26"):
+        cfg = resolve_provider_for_model(OCR_VERIFY_LANE)
+        assert cfg is not None
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg) == "gemini-3.8-flash"
+        assert "thinking" not in thinking_extra_body(OCR_VERIFY_LANE, thinking=False)
+    with grading_scope("fengxi"):
+        cfg = resolve_provider_for_model(OCR_VERIFY_LANE)
+        assert cfg is not None
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg) == "gpt-6.2-sol"
+    # Outside grading scope, grading-models.json is ignored.
+    cfg_chat = resolve_provider_for_model(OCR_VERIFY_LANE)
+    assert cfg_chat is not None and cfg_chat.api_key == "sk-chat"
+    assert resolve_model_id(OCR_VERIFY_LANE, cfg_chat) == "gpt-6.2-sol"
+    assert is_ui_lane(OCR_VERIFY_LANE)
+    assert billed_model_id(OCR_VERIFY_LANE, backend="gpt-6.2-sol") == "gpt-6.2-sol"
+    assert billed_model_id(OCR_VERIFY_LANE) == "gpt-6.2-sol"
+
+
+def test_ocr_verify_lane_never_fails_over_to_primary_ocr_and_reports_model(
+    relay: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pico#1502: verify lane must never fail over onto brain_candidates (which could be
+    the primary OCR model), picks chat/completions for Gemini even when brain is GPT,
+    and always writes finish_out['model'] for accurate billing across hot-switches."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from pico_orchestrator import provider
+    from pico_orchestrator.provider import OCR_VERIFY_LANE
+
+    monkeypatch.setenv("DEEPSEEK_MODEL", "gpt-6.2-sol")
+    monkeypatch.setenv("PICO_BRAIN_FALLBACKS", "gpt-6.1-terra,gemini-3.8-flash")
+    _write(relay, {"default": {"ocr": "gpt-6.1-terra", "score": "gpt-6.1-terra", "verify": "gpt-6.2-sol"}})
+
+    seen_models: list[str] = []
+
+    class _FailResponsesClient:
+        class responses:
+            @staticmethod
+            async def create(**kw):
+                seen_models.append(kw["model"])
+                raise RuntimeError("503 service unavailable")
+
+    orig_client = provider._llm_client
+    provider._llm_client = lambda _cfg: _FailResponsesClient()
+    try:
+        async def run_fail() -> None:
+            with grading_scope("fengxi"):
+                gen = provider.stream_chat("check", model=OCR_VERIFY_LANE, thinking=False)
+                with pytest.raises(RuntimeError):
+                    async for _ in gen:
+                        pass
+
+        asyncio.run(run_fail())
+    finally:
+        provider._llm_client = orig_client
+    assert seen_models and set(seen_models) == {"gpt-6.2-sol"}, f"must not fail over: {seen_models}"
+
+    # Verify switched to Gemini while brain is GPT must use chat/completions (not /responses)
+    # and report actual answering model in finish_out['model'].
+    _write(relay, {"default": {"verify": "gemini-3.8-flash"}})
+    seen_chat: list[str] = []
+
+    class _OkGeminiClient:
+        class chat:
+            class completions:
+                @staticmethod
+                async def create(**kw):
+                    seen_chat.append(kw["model"])
+
+                    async def _stream():
+                        yield SimpleNamespace(
+                            usage=None,
+                            choices=[
+                                SimpleNamespace(
+                                    delta=SimpleNamespace(content='{"text":"ok"}'),
+                                    finish_reason="stop",
+                                )
+                            ],
+                        )
+
+                    class _S:
+                        def __aiter__(self):
+                            return _stream()
+
+                        async def close(self):
+                            return None
+
+                    return _S()
+
+        class responses:
+            @staticmethod
+            async def create(**_kw):
+                raise AssertionError("Gemini verify must not hit /responses")
+
+    provider._llm_client = lambda _cfg: _OkGeminiClient()
+    finish: dict[str, object] = {}
+    try:
+        async def run_gemini() -> str:
+            with grading_scope("g26"):
+                parts = [
+                    p
+                    async for p in provider.stream_chat(
+                        "check", model=OCR_VERIFY_LANE, thinking=False, finish_out=finish
+                    )
+                ]
+                return "".join(parts)
+
+        out = asyncio.run(run_gemini())
+    finally:
+        provider._llm_client = orig_client
+    assert out == '{"text":"ok"}'
+    assert seen_chat == ["gemini-3.8-flash"]
+    assert finish.get("model") == "gemini-3.8-flash"
+
+    # Long-session models (e.g. gpt-5.6-sol) are rejected on verify lane before calling upstream.
+    monkeypatch.setenv("PICO_OCR_VERIFY_MODEL", "gpt-5.6-sol")
+    _write(relay, {"default": {"ocr": "gpt-6.1-terra"}})
+    with grading_scope("fengxi"), pytest.raises(RuntimeError, match="多轮会话"):
+        asyncio.run(
+            _drain(provider.stream_chat("check", model=OCR_VERIFY_LANE, thinking=False))
+        )
+
+    # Per-request verify model is pinned across mid-request hot-switches (require_rate & call share one model).
+    monkeypatch.delenv("PICO_OCR_VERIFY_MODEL", raising=False)
+    _write(relay, {"default": {"verify": "gpt-6.2-sol"}})
+    with grading_scope("fengxi"):
+        cfg1 = resolve_provider_for_model(OCR_VERIFY_LANE)
+        assert cfg1 is not None
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg1) == "gpt-6.2-sol"
+        _write(relay, {"default": {"verify": "unpriced-model"}})
+        os.utime(relay, (relay.stat().st_atime, relay.stat().st_mtime + 10))
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg1) == "gpt-6.2-sol"
+    with grading_scope("fengxi"):
+        cfg2 = resolve_provider_for_model(OCR_VERIFY_LANE)
+        assert cfg2 is not None
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg2) == "unpriced-model"
+
+    # Verify lane with thinking=None defaults to low reasoning effort and rejects response.failed after partial text.
+    _write(relay, {"default": {"ocr": "gpt-6.1-terra", "verify": "gpt-6.2-sol"}})
+    os.utime(relay, (relay.stat().st_atime, relay.stat().st_mtime + 20))
+    seen_effort: list[object] = []
+
+    class _PartialFailResponsesClient:
+        class responses:
+            @staticmethod
+            async def create(**kw):
+                seen_effort.append(kw.get("reasoning"))
+
+                async def _stream():
+                    yield {"type": "response.output_text.delta", "delta": '{"text":"42'}
+                    yield {"type": "response.failed", "response": {"error": {"message": "cut"}}}
+
+                class _S:
+                    def __aiter__(self):
+                        return _stream()
+
+                    async def close(self):
+                        return None
+
+                return _S()
+
+    provider._llm_client = lambda _cfg: _PartialFailResponsesClient()
+    try:
+        with grading_scope("fengxi"), pytest.raises(RuntimeError, match="response\\.failed"):
+            asyncio.run(_drain(provider.stream_chat("check", model=OCR_VERIFY_LANE)))
+    finally:
+        provider._llm_client = orig_client
+    assert seen_effort == [{"effort": "low"}]
+
+    # On New API loopback, Gemini brain + GPT OCR still routes GPT OCR to /responses.
+    monkeypatch.setenv("DEEPSEEK_MODEL", "gemini-3.8-flash")
+    seen_ocr_responses: list[str] = []
+
+    class _OkGptOcrClient:
+        class responses:
+            @staticmethod
+            async def create(**kw):
+                seen_ocr_responses.append(kw["model"])
+
+                async def _stream():
+                    yield {"type": "response.output_text.delta", "delta": '{"text":"7"}'}
+                    yield {"type": "response.completed", "response": {"output_text": '{"text":"7"}'}}
+
+                class _S:
+                    def __aiter__(self):
+                        return _stream()
+
+                    async def close(self):
+                        return None
+
+                return _S()
+
+        class chat:
+            class completions:
+                @staticmethod
+                async def create(**_kw):
+                    raise AssertionError("GPT OCR on New API loopback must use /responses")
+
+    provider._llm_client = lambda _cfg: _OkGptOcrClient()
+    try:
+        with grading_scope("fengxi"):
+            out_ocr = "".join(
+                asyncio.run(_drain(provider.stream_chat("check", model=OCR_LANE, thinking=False)))
+            )
+    finally:
+        provider._llm_client = orig_client
+    assert out_ocr == '{"text":"7"}'
+    assert seen_ocr_responses == ["gpt-6.1-terra"]
+
+
+async def _drain(gen) -> list[str]:
+    return [p async for p in gen]

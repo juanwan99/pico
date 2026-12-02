@@ -375,8 +375,8 @@ def _assert_model_allowed(model: str, settings: Settings) -> None:
         return
     if product_surface.intersection(allowed) and normalized in deepseek_aliases:
         return
-    # pico-ocr: handwriting transcription lane, edu exam marking only (edu-core#3522).
-    if normalized in {"pico-fast", "pico-deep", "pico-ocr"} and {
+    # pico-ocr / pico-ocr-verify: handwriting transcription & formula verify lanes, edu exam marking only (edu-core#3522, pico#1502).
+    if normalized in {"pico-fast", "pico-deep", "pico-ocr", "pico-ocr-verify"} and {
         "pico-fast",
         "pico-deep",
     }.intersection(allowed):
@@ -2120,6 +2120,13 @@ async def chat_completions(
     )
     if native_files and not json_only:
         use_direct = False
+    # pico#1502: grading ticket asking for pico-ocr-verify always runs direct, even without X-Pico-Output.
+    verify_direct = (
+        EXAM_GRADING_SCOPE in principal.scopes
+        and _normalized_model(model).lower() == "pico-ocr-verify"
+    )
+    if verify_direct:
+        use_direct = True
     mark_turn_writers(
         _turn_has_tools(
             use_direct=use_direct,
@@ -2196,15 +2203,19 @@ async def chat_completions(
 
         if use_direct:
             system = (
-                sidebar_system
-                if (json_only or edu_sidebar) and sidebar_system
+                client_system
+                if verify_direct and client_system
                 else (
-                    "你是 Pico，面向学校场景的 AI 助手。"
-                    "回答准确、结构清晰；需要分点时用简洁列表；中文优先。"
-                    "不要编造不存在的学校数据。"
-                    "若用户要求创建或生成纯文本文件（如 hello.txt），请在回复中用代码块输出完整内容，"
-                    "格式为 ```file:文件名 换行 正文 换行```；中文说明可附在代码块外。"
-                    "禁止用代码块或改后缀冒充 .html / .docx / .pptx；此类交付须走专用生成工具路径。"
+                    sidebar_system
+                    if (json_only or edu_sidebar) and sidebar_system
+                    else (
+                        "你是 Pico，面向学校场景的 AI 助手。"
+                        "回答准确、结构清晰；需要分点时用简洁列表；中文优先。"
+                        "不要编造不存在的学校数据。"
+                        "若用户要求创建或生成纯文本文件（如 hello.txt），请在回复中用代码块输出完整内容，"
+                        "格式为 ```file:文件名 换行 正文 换行```；中文说明可附在代码块外。"
+                        "禁止用代码块或改后缀冒充 .html / .docx / .pptx；此类交付须走专用生成工具路径。"
+                    )
                 )
             )
             if project_instruction:
@@ -2454,6 +2465,8 @@ async def chat_completions(
         )
         if native_files and not json_only:
             use_direct = False
+        if verify_direct:
+            use_direct = True
         mark_turn_writers(
             _turn_has_tools(
                 use_direct=use_direct,
@@ -2474,15 +2487,19 @@ async def chat_completions(
                 skill_snapshot=skill_snapshot,
             )
             system = (
-                sidebar_system
-                if (json_only or edu_sidebar) and sidebar_system
+                client_system
+                if verify_direct and client_system
                 else (
-                    "你是 Pico，面向学校场景的 AI 助手。"
-                    "回答准确、结构清晰；需要分点时用简洁列表；中文优先。"
-                    "不要编造不存在的学校数据。"
-                    "若用户要求创建或生成纯文本文件（如 hello.txt），请在回复中用代码块输出完整内容，"
-                    "格式为 ```file:文件名 换行 正文 换行```；中文说明可附在代码块外。"
-                    "禁止用代码块或改后缀冒充 .html / .docx / .pptx；此类交付须走专用生成工具路径。"
+                    sidebar_system
+                    if (json_only or edu_sidebar) and sidebar_system
+                    else (
+                        "你是 Pico，面向学校场景的 AI 助手。"
+                        "回答准确、结构清晰；需要分点时用简洁列表；中文优先。"
+                        "不要编造不存在的学校数据。"
+                        "若用户要求创建或生成纯文本文件（如 hello.txt），请在回复中用代码块输出完整内容，"
+                        "格式为 ```file:文件名 换行 正文 换行```；中文说明可附在代码块外。"
+                        "禁止用代码块或改后缀冒充 .html / .docx / .pptx；此类交付须走专用生成工具路径。"
+                    )
                 )
             )
             if project_instruction:

@@ -132,6 +132,8 @@ def parse_chat_caps_json(raw: str) -> dict[str, dict[str, int]]:
 # Edu exam marking transcription (edu-core#3927). Its own per-person bucket so a
 # 400-sheet batch neither waits on the chat cap nor eats a teacher's chat slots.
 OCR_LANE = "pico-ocr"
+OCR_VERIFY_LANE = "pico-ocr-verify"
+OCR_LANES = frozenset({OCR_LANE, OCR_VERIFY_LANE})
 OCR_KEY_SUFFIX = ":" + OCR_LANE
 
 
@@ -181,7 +183,7 @@ class ChatRateLimitMiddleware:
         key = _key_for(scope, principal)
         if key.startswith("membership:"):
             body, receive = await _buffer_body(receive)
-            if _request_model(body) == OCR_LANE:
+            if _request_model(body) in OCR_LANES:
                 key += OCR_KEY_SUFFIX
         rpm, person, school_max = resolve_chat_caps(key, settings)
         reason = await self.admission.acquire(

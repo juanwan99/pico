@@ -8,7 +8,9 @@ from __future__ import annotations
 
 from typing import Any
 
-_UI_LANES = frozenset({"pico-fast", "pico-deep", "pico-agent", "pico", "pico-durable-job"})
+_UI_LANES = frozenset(
+    {"pico-fast", "pico-deep", "pico-agent", "pico", "pico-durable-job", "pico-ocr-verify"}
+)
 # Keys that mean "this mapping is already a usage blob" (do not only unwrap .usage).
 _USAGE_HINT_KEYS = frozenset(
     {
