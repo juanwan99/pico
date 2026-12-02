@@ -290,6 +290,78 @@ def test_ocr_verify_lane_never_fails_over_to_primary_ocr_and_reports_model(
         assert cfg2 is not None
         assert resolve_model_id(OCR_VERIFY_LANE, cfg2) == "unpriced-model"
 
+    # Verify lane with thinking=None defaults to low reasoning effort and rejects response.failed after partial text.
+    _write(relay, {"default": {"ocr": "gpt-6.1-terra", "verify": "gpt-6.2-sol"}})
+    os.utime(relay, (relay.stat().st_atime, relay.stat().st_mtime + 20))
+    seen_effort: list[object] = []
+
+    class _PartialFailResponsesClient:
+        class responses:
+            @staticmethod
+            async def create(**kw):
+                seen_effort.append(kw.get("reasoning"))
+
+                async def _stream():
+                    yield {"type": "response.output_text.delta", "delta": '{"text":"42'}
+                    yield {"type": "response.failed", "response": {"error": {"message": "cut"}}}
+
+                class _S:
+                    def __aiter__(self):
+                        return _stream()
+
+                    async def close(self):
+                        return None
+
+                return _S()
+
+    provider._llm_client = lambda _cfg: _PartialFailResponsesClient()
+    try:
+        with grading_scope("fengxi"), pytest.raises(RuntimeError, match="response\\.failed"):
+            asyncio.run(_drain(provider.stream_chat("check", model=OCR_VERIFY_LANE)))
+    finally:
+        provider._llm_client = orig_client
+    assert seen_effort == [{"effort": "low"}]
+
+    # On New API loopback, Gemini brain + GPT OCR still routes GPT OCR to /responses.
+    monkeypatch.setenv("DEEPSEEK_MODEL", "gemini-3.8-flash")
+    seen_ocr_responses: list[str] = []
+
+    class _OkGptOcrClient:
+        class responses:
+            @staticmethod
+            async def create(**kw):
+                seen_ocr_responses.append(kw["model"])
+
+                async def _stream():
+                    yield {"type": "response.output_text.delta", "delta": '{"text":"7"}'}
+                    yield {"type": "response.completed", "response": {"output_text": '{"text":"7"}'}}
+
+                class _S:
+                    def __aiter__(self):
+                        return _stream()
+
+                    async def close(self):
+                        return None
+
+                return _S()
+
+        class chat:
+            class completions:
+                @staticmethod
+                async def create(**_kw):
+                    raise AssertionError("GPT OCR on New API loopback must use /responses")
+
+    provider._llm_client = lambda _cfg: _OkGptOcrClient()
+    try:
+        with grading_scope("fengxi"):
+            out_ocr = "".join(
+                asyncio.run(_drain(provider.stream_chat("check", model=OCR_LANE, thinking=False)))
+            )
+    finally:
+        provider._llm_client = orig_client
+    assert out_ocr == '{"text":"7"}'
+    assert seen_ocr_responses == ["gpt-6.1-terra"]
+
 
 async def _drain(gen) -> list[str]:
     return [p async for p in gen]

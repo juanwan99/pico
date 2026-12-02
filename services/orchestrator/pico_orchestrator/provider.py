@@ -756,6 +756,7 @@ async def _iter_openai_responses(
     thinking: bool | None,
     usage_out: dict | None = None,
     purpose: str = "direct",
+    require_completed: bool = False,
 ) -> AsyncIterator[str]:
     """Official Responses stream. Never chat.completions against ``/openai``."""
     client = _llm_client(provider)
@@ -781,10 +782,31 @@ async def _iter_openai_responses(
         kwargs["extra_headers"] = {"session_id": session}
     # One try: resending belongs to the race in stream_chat (pico#1271).
     yielded = False
+    saw_completed = False
     stream = await client.responses.create(**kwargs)
     upstream.note_answered()
     try:
         async for event in stream:
+            etype = event.get("type") if isinstance(event, dict) else getattr(event, "type", None)
+            if etype == "response.completed":
+                saw_completed = True
+            elif require_completed and etype in {"response.failed", "response.incomplete"}:
+                resp_obj = (
+                    event.get("response")
+                    if isinstance(event, dict)
+                    else getattr(event, "response", None)
+                )
+                detail = (
+                    (
+                        resp_obj.get("error") or resp_obj.get("incomplete_details")
+                        if isinstance(resp_obj, dict)
+                        else getattr(resp_obj, "error", None)
+                        or getattr(resp_obj, "incomplete_details", None)
+                    )
+                    or (event.get("error") if isinstance(event, dict) else getattr(event, "error", None))
+                    or etype
+                )
+                raise RuntimeError(f"模型调用失败：{etype}: {str(detail)[:200]}")
             usage = _responses_completed_usage(event)
             if usage:
                 _apply_usage_out(usage_out, usage)
@@ -798,6 +820,8 @@ async def _iter_openai_responses(
                 if full:
                     yielded = True
                     yield full
+        if require_completed and not saw_completed:
+            raise RuntimeError("模型调用失败：上游响应流未完成（missing response.completed）")
     finally:
         with suppress(Exception):
             await stream.close()
@@ -910,20 +934,26 @@ async def stream_chat(
 
     # Marking scores wait on the marking slots too: own token, never chat's 4 / 2 (pico#1379).
     verify_lane = _bare_model(model).lower() == OCR_VERIFY_LANE
+    effective_thinking = lane_thinking if (verify_lane and thinking is None) else thinking
     ocr_lane = (
         _bare_model(model).lower() in {OCR_LANE, OCR_VERIFY_LANE}
         or current_grading_school() is not None
     )
 
     async def _iter_provider(provider: ProviderConfig, mid: str) -> AsyncIterator[str]:
-        think = thinking if mid == model_id else lane_thinking
+        think = effective_thinking if mid == model_id else lane_thinking
         release = await upstream.acquire(provider.api_key, "direct", ocr=ocr_lane)
         try:
-            # Scope protocol-by-model selection to pico-ocr-verify (and explicit backend_model)
-            # so existing lanes and /openai Responses-only proxies keep exact prior behavior.
+            # On New API loopback (127.0.0.1:3000), always select protocol by the actual
+            # model id sent on the wire; legacy /openai proxies keep brain protocol.
+            base_low = (provider.base_url or "").strip().lower()
+            new_api_loopback = (
+                provider.name != PERSONAL_PROVIDER_NAME
+                and ("127.0.0.1:3000" in base_low or "localhost:3000" in base_low)
+            )
             responses = (
                 is_openai_responses_model(mid)
-                if mid == backend_model or (verify_lane and uses_new_api_openai_overlay(provider))
+                if mid == backend_model or new_api_loopback
                 else uses_openai_responses_brain(provider)
             )
             if responses:
@@ -934,6 +964,7 @@ async def stream_chat(
                     max_tokens=max_tokens,
                     thinking=think,
                     usage_out=usage_out,
+                    require_completed=verify_lane,
                 ):
                     yield piece
                 return
@@ -942,7 +973,7 @@ async def stream_chat(
         finally:
             release()
 
-    first_byte_s = FIRST_BYTE_TIMEOUT_S if thinking is False else None
+    first_byte_s = FIRST_BYTE_TIMEOUT_S if effective_thinking is False else None
 
     async def _first_byte_guard(provider: ProviderConfig, mid: str) -> AsyncIterator[str]:
         yielded = False

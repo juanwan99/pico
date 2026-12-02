@@ -164,10 +164,13 @@ def responses_probe(base: str, key: str, model: str, content, want: str) -> dict
                 elif etype == "response.failed":
                     resp_err = (ev.get("response") or {}).get("error") or ev.get("error") or "response.failed"
                     err = f"response.failed: {str(resp_err)[:200]}"
+                    break
     except urllib.error.HTTPError as exc:
-        err = f"HTTP {exc.code} {exc.read().decode('utf-8', 'replace')[:200]}"
+        if not err:
+            err = f"HTTP {exc.code} {exc.read().decode('utf-8', 'replace')[:200]}"
     except Exception as exc:  # noqa: BLE001 — report, never raise mid-switch
-        err = f"{type(exc).__name__}: {str(exc)[:200]}"
+        if not err:
+            err = f"{type(exc).__name__}: {str(exc)[:200]}"
     reply = "".join(chunks) or completed
     if not err and not saw_completed:
         err = "incomplete responses stream (missing response.completed)"
