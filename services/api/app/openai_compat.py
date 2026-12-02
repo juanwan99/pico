@@ -375,8 +375,8 @@ def _assert_model_allowed(model: str, settings: Settings) -> None:
         return
     if product_surface.intersection(allowed) and normalized in deepseek_aliases:
         return
-    # pico-ocr: handwriting transcription lane, edu exam marking only (edu-core#3522).
-    if normalized in {"pico-fast", "pico-deep", "pico-ocr"} and {
+    # pico-ocr / pico-ocr-verify: handwriting transcription & formula verify lanes, edu exam marking only (edu-core#3522, pico#1502).
+    if normalized in {"pico-fast", "pico-deep", "pico-ocr", "pico-ocr-verify"} and {
         "pico-fast",
         "pico-deep",
     }.intersection(allowed):

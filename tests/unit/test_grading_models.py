@@ -127,3 +127,44 @@ def test_retired_score2_key_is_not_read(relay: Path) -> None:
     _write(relay, {"default": {"score": "gemini-3.8-flash", "score2": "deepseek-flash"}})
     with grading_scope("g26"):
         assert _lanes() == ("gemini-3.8-flash", "gemini-3.8-flash")
+
+
+def test_ocr_verify_lane_distinct_default_and_hot_switch(
+    relay: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pico#1502: pico-ocr-verify uses verify role -> PICO_OCR_VERIFY_MODEL -> product fast brain
+    (never follows score when ocr == score), and is recognized as a UI lane for billing."""
+    from pico_orchestrator.provider import OCR_VERIFY_LANE
+    from pico_orchestrator.usage_parse import billed_model_id, is_ui_lane
+
+    monkeypatch.setenv("DEEPSEEK_MODEL", "gpt-6.2-sol")
+    monkeypatch.setenv("PICO_OCR_MODEL", "gpt-6.1-terra")
+    _write(relay, {"default": {"ocr": "gpt-6.1-terra", "score": "gpt-6.1-terra"}})
+    with grading_scope("fengxi"):
+        cfg = resolve_provider_for_model(OCR_VERIFY_LANE)
+        assert cfg is not None and cfg.api_key == "sk-grading"
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg) == "gpt-6.2-sol"
+        assert runtime_policy_for_model(OCR_VERIFY_LANE)["backend_model"] == "gpt-6.2-sol"
+    _write(
+        relay,
+        {
+            "default": {"ocr": "gpt-6.1-terra", "score": "gpt-6.1-terra", "verify": "gpt-6.2-sol"},
+            "schools": {"g26": {"verify": "gemini-3.8-flash"}},
+        },
+    )
+    with grading_scope("g26"):
+        cfg = resolve_provider_for_model(OCR_VERIFY_LANE)
+        assert cfg is not None
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg) == "gemini-3.8-flash"
+        assert "thinking" not in thinking_extra_body(OCR_VERIFY_LANE, thinking=False)
+    with grading_scope("fengxi"):
+        cfg = resolve_provider_for_model(OCR_VERIFY_LANE)
+        assert cfg is not None
+        assert resolve_model_id(OCR_VERIFY_LANE, cfg) == "gpt-6.2-sol"
+    # Outside grading scope, grading-models.json is ignored.
+    cfg_chat = resolve_provider_for_model(OCR_VERIFY_LANE)
+    assert cfg_chat is not None and cfg_chat.api_key == "sk-chat"
+    assert resolve_model_id(OCR_VERIFY_LANE, cfg_chat) == "gpt-6.2-sol"
+    assert is_ui_lane(OCR_VERIFY_LANE)
+    assert billed_model_id(OCR_VERIFY_LANE, backend="gpt-6.2-sol") == "gpt-6.2-sol"
+    assert billed_model_id(OCR_VERIFY_LANE) == "gpt-6.2-sol"

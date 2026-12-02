@@ -203,6 +203,7 @@ def product_backend_model(*, deep: bool) -> str:
 
 
 OCR_LANE = "pico-ocr"
+OCR_VERIFY_LANE = "pico-ocr-verify"
 
 
 def ocr_backend_model() -> str:
@@ -220,6 +221,27 @@ def ocr_backend_model() -> str:
         if read:
             return read
     return (os.environ.get("PICO_OCR_MODEL") or "").strip() or product_backend_model(deep=False)
+
+
+def ocr_verify_backend_model() -> str:
+    """Formula/interval secondary verification lane (pico#1502, edu-core#7209):
+    ``grading-models.json`` ``verify`` → ``PICO_OCR_VERIFY_MODEL`` → product fast brain
+    (never follows ``score``, so verify stays distinct when ocr == score).
+    """
+    cfg = resolve_provider()
+    if cfg is not None and cfg.name == PERSONAL_PROVIDER_NAME:
+        return cfg.model
+    school = current_grading_school()
+    if school is not None:
+        verify = grading_model("verify", school)
+        if verify:
+            return verify
+    env_model = (os.environ.get("PICO_OCR_VERIFY_MODEL") or "").strip()
+    if env_model:
+        return env_model
+    if cfg is not None and (cfg.model or "").strip():
+        return cfg.model.strip()
+    return product_backend_model(deep=False)
 
 
 def exam_read_model() -> str:
@@ -344,6 +366,8 @@ def resolve_model_id(requested: str | None, cfg: ProviderConfig) -> str:
             return product_backend_model(deep=True)
         if low == OCR_LANE:
             return ocr_backend_model()
+        if low == OCR_VERIFY_LANE:
+            return ocr_verify_backend_model()
         return cfg.model
 
     bare = _bare_model(requested)
@@ -359,6 +383,8 @@ def resolve_model_id(requested: str | None, cfg: ProviderConfig) -> str:
             return product_backend_model(deep=True)
         if bare == OCR_LANE:
             return ocr_backend_model()
+        if bare == OCR_VERIFY_LANE:
+            return ocr_verify_backend_model()
         # Kimi / other labels remounted onto DeepSeek → use product default
         return cfg.model
 
@@ -387,6 +413,8 @@ def runtime_policy_for_model(model: str | None) -> dict[str, object]:
     thinking = bool(deep)
     if low == OCR_LANE:
         backend = fallback = ocr_backend_model()
+    elif low == OCR_VERIFY_LANE:
+        backend = fallback = ocr_verify_backend_model()
     else:
         backend = product_backend_model(deep=deep)
         fallback = product_backend_model(deep=bool(gpt_brain or deep))
@@ -866,7 +894,10 @@ async def stream_chat(
     )
 
     # Marking scores wait on the marking slots too: own token, never chat's 4 / 2 (pico#1379).
-    ocr_lane = _bare_model(model).lower() == OCR_LANE or current_grading_school() is not None
+    ocr_lane = (
+        _bare_model(model).lower() in {OCR_LANE, OCR_VERIFY_LANE}
+        or current_grading_school() is not None
+    )
 
     async def _iter_provider(provider: ProviderConfig, mid: str) -> AsyncIterator[str]:
         think = thinking if mid == model_id else lane_thinking

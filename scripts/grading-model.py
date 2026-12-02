@@ -38,7 +38,7 @@ ROOT = Path(__file__).resolve().parents[1]
 API = "pico-pico-api-1"
 CONFIG = "/app/data/grading-models.json"
 TRAIL = Path.home() / "pico-env-changes.log"
-ROLES = ("ocr", "score")
+ROLES = ("ocr", "score", "verify")
 
 
 def _brain_switch():
@@ -78,7 +78,11 @@ def write_config(data: dict) -> None:
 
 def env_defaults(env: dict[str, str]) -> dict[str, str]:
     """What marking uses with no file entry (Pico's own fallback, same order)."""
-    return {"ocr": env.get("PICO_OCR_MODEL", ""), "score": env.get("DEEPSEEK_MODEL", "")}
+    return {
+        "ocr": env.get("PICO_OCR_MODEL", ""),
+        "score": env.get("DEEPSEEK_MODEL", ""),
+        "verify": env.get("PICO_OCR_VERIFY_MODEL") or env.get("DEEPSEEK_MODEL", ""),
+    }
 
 
 def effective(data: dict, school: str | None, env: dict[str, str]) -> dict[str, str]:
@@ -126,6 +130,7 @@ def main() -> int:
         if name == "set":
             p.add_argument("--ocr", default="", help="handwriting transcription model")
             p.add_argument("--score", default="", help="scoring model")
+            p.add_argument("--verify", default="", help="formula secondary verification model")
             p.add_argument("--dry-run", action="store_true", help="preflight only, write nothing")
         p.add_argument("--card", required=True)
         p.add_argument("--why", required=True)
@@ -148,7 +153,7 @@ def main() -> int:
     else:
         changes = {r: getattr(args, r).strip() for r in ROLES if getattr(args, r).strip()}
         if not changes:
-            print("set 要 --ocr / --score")
+            print("set 要 --ocr / --score / --verify")
             return 2
         base, key = env.get("DEEPSEEK_BASE_URL", ""), env.get("PICO_GRADING_API_KEY", "")
         if not base or not key:
