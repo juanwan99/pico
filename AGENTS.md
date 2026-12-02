@@ -15,6 +15,7 @@
 - 库：SQLAlchemy async + sqlite，表在 `db.py`；没有 alembic，加列写进 `_migrate_sqlite_sync`。
 - 配置：`settings.py` `get_settings()`（lru_cache，字段名大写即环境变量）；测试改环境要 `get_settings.cache_clear()` 并把 `db._engine` / `db._Session` 置 None。
 - 日志 `logger = logging.getLogger(__name__)`；报错 `HTTPException(detail={"code","message"})`。
+- 新出的列表、表格默认带排序、筛选（业主 11-11，agent-policy#365）：表格用 `apps/librechat/client/src/components/Workbench/PicoListTable.tsx`，列表 / 卡片用同目录 `PicoListBar.tsx` 的 `PicoListBar` + `usePicoListControls`。顺序本身有意义的（时间线、引用对照、状态看板）在容器旁写 `{/* ui-allow: 顺序例外 agent-policy#365：原因 */}`，样例 `RunTimeline.tsx`。
 - 测：`make install` 后 `pytest -q tests/unit/<文件>`；CI 另跑 `ruff check services tests scripts`（行宽 100）、`scripts/catch_guard.py`、`tests/security`、`tests/integration`。
 
 ## 现成函数（先找这些，别另写）
