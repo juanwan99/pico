@@ -146,7 +146,8 @@ def _means(text, truth):
                 any(label in cells for label in ("均分", "平均分"))):
             header = cells
             continue
-        if len(header) == len(cells) and any(core._field_name(h) in {"id", "name"} for h in header):
+        if re.search(r"\bS\d{3}\b|示例学生", line) or (len(header) == len(cells) and any(
+                core._field_name(h) == "name" or h in {"学号", "学生"} for h in header)):
             continue
         for cls, means in truth.items():
             for subject in means:

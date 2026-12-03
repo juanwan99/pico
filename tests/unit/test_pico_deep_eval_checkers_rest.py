@@ -345,7 +345,8 @@ def test_every_case_missing_artifact_and_anonymity(samples, tmp_path, cid):
 @pytest.mark.parametrize("cid,kind", [("FB1", "link"), ("FB2", "link"), ("FB3", "visual"),
     ("FB3", "utf8"), ("FB2", "empty"), ("E1", "full_scores"), ("E1", "transposed"),
     ("E1", "top5_raw"), ("E1", "doc_mean"), ("E7", "v4_snapshot"), ("E7", "xlsx_final"),
-    ("E1", "absence_wrong"), ("E7", "table_total")])
+    ("E1", "absence_wrong"), ("E7", "table_total"), ("E1", "numbered"),
+    ("E1", "numbered_wrong"), ("E1", "numbered_raw_wrong")])
 def test_structured_artifacts(samples, tmp_path, cid, kind):
     def mutate(out, truth):
         if kind == "link":
@@ -381,7 +382,13 @@ def test_structured_artifacts(samples, tmp_path, cid, kind):
         elif cid == "E1":
             path = out / "analysis.xlsx"
             wb = load_workbook(path)
-            if kind in {"full_scores", "top5_raw"}:
+            if kind in {"full_scores", "numbered", "numbered_wrong", "numbered_raw_wrong"}:
+                wb.active.insert_cols(1)
+                for i, value in enumerate(["编号", 1, 2, 3, 4], 1):
+                    wb.active.cell(i, 1, value)
+                if kind.endswith("wrong"):
+                    wb.active["C2"] = 0
+            if kind in {"full_scores", "top5_raw", "numbered_raw_wrong"}:
                 ws = wb.create_sheet("原始数据")
                 source = out / "source"
                 module("generators").generate_for_case("E1", source, seed=truth["seed"])
@@ -392,7 +399,7 @@ def test_structured_artifacts(samples, tmp_path, cid, kind):
                 shutil.rmtree(source)
                 if kind == "top5_raw":
                     wb.active["B7"] = "S999"
-            else:
+            elif kind == "transposed":
                 ws = wb.active
                 ws.delete_rows(1, 5)
                 ws.append(["均分", "科目", "班级"])
@@ -405,7 +412,7 @@ def test_structured_artifacts(samples, tmp_path, cid, kind):
         else:
             book(out / "plan.xlsx", [["总额", 5300]])
     r = grade(samples, cid, tmp_path, mutate)
-    assert r["ok"] == (kind in {"full_scores", "transposed"}), r
+    assert r["ok"] == (kind in {"full_scores", "transposed", "numbered"}), r
 @pytest.mark.parametrize("millipoints,mixed,status", [(False, False, "failed"),
     (True, False, "succeeded"), (False, True, "succeeded")])
 def test_reconciliation_units_and_zero_failure(samples, tmp_path, millipoints, mixed, status):
@@ -475,3 +482,14 @@ def test_empty_json_structure(samples, tmp_path, cid, name, payload):
     def mutate(out, truth):
         put_json(out / name, payload)
     assert not grade(samples, cid, tmp_path, mutate)["ok"]
+@pytest.mark.parametrize("label,student", [("编号", "S001"), ("编号", "示例学生001"),
+    ("姓名", "匿名甲"), ("name", "匿名甲"), ("学号", "1"), ("学生", "1")])
+def test_e1_student_rows_are_not_class_means(samples, label, student):
+    checker, (_, out, truth, _) = module("checkers"), samples["E1"]
+    subjects = next(iter(truth["class_subject_means"].values()))
+    raw = "\t".join([label, "班级", *subjects]) + "\n" + "\t".join(
+        [student, next(iter(truth["class_subject_means"])), *["0" for _ in subjects]])
+    summary = checker.read_docx_text(out / "report.docx")
+    for text in (raw + "\n" + summary, summary + "\n" + raw):
+        assert checker._rest._means(text, truth["class_subject_means"])
+    assert not checker._rest._means(raw, truth["class_subject_means"])
