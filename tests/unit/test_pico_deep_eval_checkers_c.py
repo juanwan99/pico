@@ -411,6 +411,80 @@ def test_review_regressions(samples, tmp_path, issue, variant):
         "first_missing", "evidence"}
     assert report["ok"] != fails, report
     assert report["reliability_ok"], report
+
+@pytest.mark.parametrize("modifier", ["正式", "实际", "继续", "予以", "再", "被"])
+@pytest.mark.parametrize("cid,want", [("C02R", False), ("C03R", False), ("C01", True)])
+def test_review4_negated_status(samples, modifier, cid, want):
+    checker = module("checkers")
+    truth = samples["XL60_MULTI"][1]
+    text = "C01/C04/C05/C06 保留；C02/C03 已撤销；C02R/C03R 生效"
+    action = "撤销" if want else "生效"
+    assert checker._clauses_ok(text + f"；{cid} 尚未{modifier}{action}", truth) == want
+    assert checker._clauses_ok(text + f"；C02R {modifier}生效", truth)
+
+@pytest.mark.parametrize("description", ["保留交通经费", "初始保留交通经费", "保留预备金"])
+@pytest.mark.parametrize("state", ["（已撤销）", " 状态：已撤销", ""])
+def test_review4_clause_content(samples, tmp_path, description, state):
+    def mutate(out, truth):
+        replace_doc(out / "semester.docx", "C03 推翻", f"C03：{description}{state}")
+    report = grade(samples, "XL60_MULTI", tmp_path, mutate)
+    assert report["ok"] == bool(state), report
+    assert report["reliability_ok"]
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_review4_comparison_heading(samples, tmp_path, valid):
+    def mutate(out, truth):
+        replace_doc(out / "semester.docx", "C01 C04 C05 C06 保留",
+                    "修订前后条款对照\nC01 C04 C05 C06 保留" +
+                    ("" if valid else "\nC02R 尚未正式生效"))
+    report = grade(samples, "XL60_MULTI", tmp_path, mutate)
+    assert report["ok"] == valid, report
+    assert report["reliability_ok"]
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_review4_project_totals(samples, tmp_path, valid):
+    def mutate(out, truth):
+        for folder, total in [(out, 19800), (out / "turns/R01", 18000)]:
+            path = folder / "ttl.docx"
+            replace_doc(path, f"总额 {total}", "")
+            rows = [("项目", "总预算"), ("材料", total - 3000), ("场地", 2000),
+                    ("交通", 1000), ("全校合计", total if valid or folder != out else 18000)]
+            doc = Document(path)
+            table = doc.add_table(rows=0, cols=2)
+            for row in rows:
+                for cell, value in zip(table.add_row().cells, row):
+                    cell.text = str(value)
+            doc.save(path)
+            wb = load_workbook(folder / "ttl.xlsx")
+            for row in wb.active:
+                if row[0].value == f"总额 {total}":
+                    row[0].value = None
+            ws = wb.create_sheet("经费汇总")
+            for row in rows:
+                ws.append(row)
+            wb.save(folder / "ttl.xlsx")
+    report = grade(samples, "XL_TTL", tmp_path, mutate)
+    assert report["ok"] == valid, report
+    assert report["reliability_ok"]
+
+@pytest.mark.parametrize("label", ["全校预算合计", "预算总额：", "全校预算总额", "经费总额",
+                                  "全校经费", "修订后总预算"])
+@pytest.mark.parametrize("valid", [True, False])
+def test_review4_total_labels(samples, tmp_path, label, valid):
+    def mutate(out, truth):
+        replace_doc(out / "semester.docx", f"全校 总额 {truth['revised_budget']}",
+                    f"{label} {truth['revised_budget'] + (not valid)}")
+    report = grade(samples, "XL60_MULTI", tmp_path, mutate)
+    assert report["ok"] == valid, report
+    assert report["reliability_ok"]
+
+@pytest.mark.parametrize("part", ["材料", "场地", "交通", "预备金", "差额", "增量", "增额"])
+@pytest.mark.parametrize("label", ["总预算", "预算合计", "经费总额"])
+def test_review4_total_scope(part, label):
+    checker = module("checkers")
+    text = f"全校预算合计 19800\n{part}{label} 1000\n项目\t总预算\n{part}\t1000"
+    assert checker._school_totals(text) == {19800}
+    assert checker._school_totals(text.replace("全校预算合计 19800\n", "")) == set()
 @pytest.mark.parametrize("issue,variant", [(1, v) for v in
     ["C01", "C04", "C05", "C06", "C02R", "C03R", "C02", "C03", "valid", "history",
      "not_kept", "not_revoked"]] + [(n, v) for n in range(2, 10) for v in ["valid", "wrong"]] +

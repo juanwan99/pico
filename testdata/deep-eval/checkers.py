@@ -174,11 +174,19 @@ def _school_totals(text):
     fields = [field for line in _label_tables(text).splitlines()
               for field in re.split(r"[，；;。|]|(?<!\d),|,(?!\d)", line) if
               not any(c in field for c in classes) and not re.search(r"示例年级\d+|\d+班", field)]
-    return {v for field in fields for m in re.finditer(
-        rf"(?<!\w){phase}"
-        rf"(?:{TOTAL_LABEL}|全校\s*{phase}(?:{TOTAL_LABEL}|预算|金额)){AMOUNT}", field)
-        if not _historical(field, re.compile(NUMBER).search(field, m.start(1), m.end(1)))
-        for v in _numbers(m[1])}
+    result = set()
+    for field in fields:
+        for m in re.finditer(
+                rf"{phase}(?:(?:全校\s*{phase})?(?:预算\s*|经费\s*)?(?:{TOTAL_LABEL})"
+                rf"|全校\s*{phase}(?:预算|经费|金额)){AMOUNT}", field):
+            # The project/scope preceding this amount decides whether it is a total.
+            scopes = re.findall(r"全校|材料|场地|交通|预备金|差额|增量|增额", field[:m.start(1)])
+            if scopes and scopes[-1] != "全校":
+                continue
+            number = re.compile(NUMBER).search(field, m.start(1), m.end(1))
+            if not _historical(field, number):
+                result.update(_numbers(m[1]))
+    return result
 def _rank_ids(rows, direction):
     for i, row in enumerate(rows):
         for j, cell in enumerate(row):
@@ -296,7 +304,7 @@ def _semester_files(out):
         (k + " " if re.fullmatch(TOTAL_LABEL, k) else "") + v for k, v in r.items()) for r in rows)]
     return texts, book, deck, rows
 def _clauses_ok(text, truth):
-    negative = r"(?:尚未|未|待|不再|不)"
+    negative = r"(?:尚未|未|待|不再|不)\s*(?:(?:正式|实际|继续|予以|再|被)\s*)*"
     inactive = rf"{negative}(?:生效|启用|执行|保留|有效)|已撤销|已撤|撤销|推翻|取消|废止|失效"
     action = rf"{negative}(?:撤销|推翻|取消|废止|失效)|{inactive}|保留|生效|启用|执行|有效|替代"
     cid = r"C\d+R?(?![A-Z0-9])"
@@ -305,9 +313,17 @@ def _clauses_ok(text, truth):
         groups = list(re.finditer(rf"{cid}(?:[\s/、]+{cid})*", field))
         for i, group in enumerate(groups):
             prefix = field[:group.start()] if i == 0 else ""
-            if re.search(r"初始|修订前|旧版|原条款", prefix):
+            if re.search(r"初始|修订前(?!后)|旧版|原条款", prefix):
                 continue
             body = field[group.end():groups[i + 1].start() if i + 1 < len(groups) else len(field)]
+            # An explicit status field/annotation describes the clause's state;
+            # verbs in its preceding content (e.g. 保留交通经费) describe the rule.
+            body = re.split(r"(?:现行)?状态\s*[:：]", body)[-1]
+            annotations = [s for s in re.findall(r"[（(]([^（）()]+)[）)]", body)
+                           if re.fullmatch(rf"\s*(?:已|正式|实际|继续|予以|再|被)*"
+                                           rf"(?:{action})\s*", s)]
+            if annotations:
+                body = " ".join(annotations)
             values = [not re.fullmatch(inactive, s) for s in re.findall(action, prefix + body)]
             for c in re.findall(cid, group[0]):
                 states.setdefault(c, []).extend(values)
