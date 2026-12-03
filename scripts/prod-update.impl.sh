@@ -619,8 +619,17 @@ REINDEX_URL="http://127.0.0.1:18765/v1/kb/reindex-all"
 if [ "${PICO_KB_REINDEX_FORCE:-0}" = "1" ]; then
   REINDEX_URL+="?force=1"
 fi
+REINDEX_KEY="${PICO_OPENAI_PROXY_KEY:-}"
+if [ -z "$REINDEX_KEY" ] && [ -f .env ]; then
+  REINDEX_KEY="$(grep -E '^PICO_OPENAI_PROXY_KEY=' .env | head -1 | cut -d= -f2- | tr -d '"'"'" || true)"
+fi
+REINDEX_AUTH=()
+if [ -n "$REINDEX_KEY" ]; then
+  REINDEX_AUTH=(-H "Authorization: Bearer ${REINDEX_KEY}")
+fi
 REINDEX_FILE="$(mktemp)"
-REINDEX_CODE="$(curl -sS -o "$REINDEX_FILE" -w "%{http_code}" --max-time 8 -X POST "$REINDEX_URL")" || REINDEX_CODE=000
+REINDEX_CODE="$(curl -sS -o "$REINDEX_FILE" -w "%{http_code}" --max-time 8 -X POST \
+  "${REINDEX_AUTH[@]}" "$REINDEX_URL")" || REINDEX_CODE=000
 REINDEX_OUT="$(cat "$REINDEX_FILE")"
 rm -f "$REINDEX_FILE"
 echo "[pico] kb reindex http=${REINDEX_CODE} body=${REINDEX_OUT:-empty}"

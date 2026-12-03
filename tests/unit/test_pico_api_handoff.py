@@ -134,6 +134,7 @@ def test_two_processes_recover_only_the_retired_owners_runs(tmp_path: Path, scen
         "PICO_DATABASE_URL": f"sqlite+aiosqlite:///{tmp_path / 'handoff.db'}",
         "PICO_RUNNER_URL": "http://runner.invalid:18790",
         "PICO_OFFICE_URL": "embedded",
+        "PICO_OPENAI_PROXY_KEY": "handoff-fixture-proxy-key-at-least-32-bytes",
     }
 
     with ExitStack() as stack:
@@ -154,7 +155,10 @@ def test_two_processes_recover_only_the_retired_owners_runs(tmp_path: Path, scen
                     proc.wait(timeout=10)
 
             stack.callback(stop)
-            client = stack.enter_context(httpx.Client(base_url=f"http://127.0.0.1:{port}"))
+            client = stack.enter_context(httpx.Client(
+                base_url=f"http://127.0.0.1:{port}",
+                headers={"Authorization": f"Bearer {env['PICO_OPENAI_PROXY_KEY']}"},
+            ))
 
             def healthy() -> bool:
                 assert proc.poll() is None, (tmp_path / f"{sha}.log").read_text()

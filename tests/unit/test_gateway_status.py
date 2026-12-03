@@ -308,3 +308,99 @@ def test_login_state_paginates_both_lists(monkeypatch, pages, failure, expected,
     assert state["compliance_required"] is (http == 423)
     for requested in calls.values():
         assert requested == list(range(1, 1 + (2 if failure else max(1, min(20, pages)))))
+
+
+@pytest.mark.parametrize("env", ["development", "production", "prod"])
+@pytest.mark.parametrize(
+    "credential",
+    ["missing", "invalid", "expired", "bad-signature", "member-a", "member-b", "school",
+     "forged-proxy", "pico-dev", "sk-pico-dev", "proxy", "admin"],
+)
+@pytest.mark.parametrize(
+    ("method", "path", "success"),
+    [("GET", "/v1/admin/gateway", 200),
+     ("POST", "/v1/admin/gateway/accounts/9/refresh", 200),
+     ("POST", "/v1/kb/reindex-all", 202)],
+)
+async def test_ops_routes_require_admin_or_proxy(
+    monkeypatch, tmp_path, env, credential, method, path, success,
+):
+    import time
+    from unittest.mock import AsyncMock, Mock
+
+    import httpx
+    import jwt
+    from app.auth import issue_test_token
+    from app.db import get_session
+    from app.main import app
+    from app.settings import Settings, get_settings
+
+    settings = Settings(
+        pico_env=env, pico_openai_proxy_key="ops-fixture-proxy-key-at-least-32-bytes",
+        pico_jwt_secret="ops-fixture-jwt-secret-at-least-32-bytes",
+        pico_accept_test_issuer=True,
+    )
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+
+    async def session():
+        yield object()
+
+    monkeypatch.setitem(app.dependency_overrides, get_session, session)
+    snapshot = Mock(return_value={"ok": True})
+    action = Mock(return_value={"ok": True})
+    rebuild = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr("app.main.gateway_status", snapshot)
+    monkeypatch.setattr("app.main.account_soft_action", action)
+    monkeypatch.setattr("app.usage_ledger.owner_usage_today", AsyncMock(return_value={}))
+    monkeypatch.setattr("app.main.rebuild_materials", rebuild)
+    monkeypatch.setattr("app.main.lock_path", lambda _: tmp_path / "reindex.lock")
+
+    expected = success
+    code = None
+    token = credential
+    if credential == "missing":
+        expected, code = 401, "auth.missing"
+    elif credential in {"invalid", "expired", "bad-signature"}:
+        expected = 401
+    elif credential in {"member-a", "member-b", "school", "forged-proxy"}:
+        expected, code = 403, "auth.forbidden"
+    elif credential in {"pico-dev", "sk-pico-dev"} and env != "development":
+        expected = 401
+    if credential == "proxy":
+        token = settings.pico_openai_proxy_key
+    elif credential in {
+        "expired", "bad-signature", "member-a", "member-b", "school", "forged-proxy", "admin",
+    }:
+        scopes = ["ai:admin"] if credential in {"admin", "expired", "bad-signature"} else [
+            "ai:run", "ai:read",
+        ]
+        if credential == "school":
+            scopes.append("ai:school-run")
+        token = issue_test_token(
+            school_id="school-a", membership_id=credential, scopes=scopes, settings=settings,
+        )
+        payload = jwt.decode(token, options={"verify_signature": False})
+        if credential == "forged-proxy":
+            payload["proxy"] = True
+        if credential == "expired":
+            payload["exp"] = int(time.time()) - 120
+        token = jwt.encode(
+            payload,
+            "wrong-signing-key-at-least-32-bytes" if credential == "bad-signature"
+            else settings.pico_jwt_secret,
+            algorithm="HS256",
+        )
+
+    headers = {} if credential == "missing" else {"Authorization": f"Bearer {token}"}
+    # No membership header: ops credentials stand for the internal caller.
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:18765",
+    ) as client:
+        response = await client.request(method, path, headers=headers)
+        if response.status_code == 202:
+            await app.state.kb_reindex_task
+    assert response.status_code == expected, response.text
+    if code:
+        assert response.json()["detail"]["code"] == code
+    reached = snapshot.called or action.called or rebuild.called
+    assert reached is (expected == success)
