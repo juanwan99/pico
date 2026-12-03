@@ -57,11 +57,11 @@ def make_server(host, port, target, state_path, log_path) -> ThreadingHTTPServer
             stopping.set()
             super().server_close()
 
-    def state() -> dict:
+    def state() -> dict | None:
         try:
             return json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):  # swallow-ok: absent/invalid state explicitly means forward
-            return {}
+        except (OSError, ValueError):  # swallow-ok: forward this request without changing case state
+            return None
 
     def log(row: dict) -> None:
         with lock, log_path.open("a", encoding="utf-8") as f:
@@ -137,25 +137,27 @@ def make_server(host, port, target, state_path, log_path) -> ThreadingHTTPServer
             model = str(payload.get("model") or "").split("/")[-1]
             with lock:
                 st = state()
-                token = st.get("reset_token", "")
-                if token != reset_token:
-                    matched_seq = injected_count = 0
-                    reset_token = token
-                head = str(st.get("head") or "")
-                any_model = st.get("match_any_model", False) or head == "*"
-                matches = bool(model) and (any_model or model == head)
-                matches = matches or (any_model and "model" not in payload
-                                      and self.command == "POST")
-                if matches:
-                    matched_seq += 1
-                    self.row["seq"] = matched_seq
-                mode = str(st.get("mode") or "off")
-                count = int(st.get("inject_count", 0))
-                inject = (matches and mode in {*FAULTS, "empty", "timeout"}
-                          and matched_seq > int(st.get("skip_first", 0))
-                          and (count <= 0 or injected_count < count))
-                if inject:
-                    injected_count += 1
+                inject = False
+                if st is not None:
+                    token = st.get("reset_token", "")
+                    if token != reset_token:
+                        matched_seq = injected_count = 0
+                        reset_token = token
+                    head = str(st.get("head") or "")
+                    any_model = st.get("match_any_model", False) or head == "*"
+                    matches = bool(model) and (any_model or model == head)
+                    matches = matches or (any_model and "model" not in payload
+                                          and self.command == "POST")
+                    if matches:
+                        matched_seq += 1
+                        self.row["seq"] = matched_seq
+                    mode = str(st.get("mode") or "off")
+                    count = int(st.get("inject_count", 0))
+                    inject = (matches and mode in {*FAULTS, "empty", "timeout"}
+                              and matched_seq > int(st.get("skip_first", 0))
+                              and (count <= 0 or injected_count < count))
+                    if inject:
+                        injected_count += 1
                 self.row.update(model=model, injected=injected_count)
             if inject:
                 log({**self.row, "action": f"inject_{mode}"})

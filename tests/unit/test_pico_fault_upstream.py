@@ -250,6 +250,29 @@ def test_reset_token_and_hot_mode_switch(relay):
     assert [row["injected"] for row in rows] == [0, 1, 1, 1, 0, 1, 1]
 
 
+@pytest.mark.parametrize("state_text", ["", "{invalid", None])
+@pytest.mark.parametrize("completed", [1, 3, 4], ids=["skipping", "injecting", "recovered"])
+def test_unreadable_state_preserves_token_and_counts(relay, state_text, completed):
+    config = {"skip_first": 2, "inject_count": 2, "reset_token": "same-case"}
+    statuses = [200, 200, 502, 502, 200, 200]
+    relay.state(**config)
+    assert [relay.call()[0] for _ in range(completed)] == statuses[:completed]
+    injected = max(0, completed - 2)
+    if state_text is None:
+        relay.state_path.unlink()
+    else:
+        relay.state_path.write_text(state_text, encoding="utf-8")
+    assert relay.call()[0] == 200
+    interrupted = json.loads(relay.log_path.read_text().splitlines()[-1])
+    assert interrupted["action"] == "forward" and interrupted["injected"] == injected
+    relay.state(**config)
+    assert [relay.call()[0] for _ in statuses[completed:]] == statuses[completed:]
+    resumed = [json.loads(line) for line in relay.log_path.read_text().splitlines()[completed + 1:]]
+    assert [row["seq"] for row in resumed] == list(range(completed + 1, 7))
+    assert [row["injected"] for row in resumed] == [min(2, max(0, n - 2))
+                                                  for n in range(completed + 1, 7)]
+
+
 @pytest.mark.parametrize("mode", ["timeout", "empty", "502", "off"])
 def test_client_disconnect_finishes_and_next_request_works(relay, capsys, mode):
     relay.state(mode=mode, timeout_s=2)
