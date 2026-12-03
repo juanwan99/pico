@@ -40,6 +40,7 @@ from app.auth import (
     Principal,
     issue_test_token,
     payer_for,
+    require_admin_or_proxy,
     require_any_scope,
     require_scope,
     require_scoped_principal,
@@ -363,7 +364,7 @@ async def health(request: Request, settings: Settings = Depends(get_settings)) -
     return body
 
 
-@app.get("/v1/admin/gateway")
+@app.get("/v1/admin/gateway", dependencies=[Depends(require_admin_or_proxy)])
 async def admin_gateway(session: AsyncSession = Depends(get_session)) -> dict:
     """Manager snapshot of New API + Sub2API + Pico usage. Not a product frontend."""
     body = gateway_status()
@@ -383,7 +384,10 @@ async def admin_gateway(session: AsyncSession = Depends(get_session)) -> dict:
     return body
 
 
-@app.post("/v1/admin/gateway/accounts/{account_id}/{action}")
+@app.post(
+    "/v1/admin/gateway/accounts/{account_id}/{action}",
+    dependencies=[Depends(require_admin_or_proxy)],
+)
 async def admin_gateway_account_action(account_id: int, action: str):
     """Soft restore only. Hard re-login stays on the Sub2API public console."""
     result = account_soft_action(account_id, action)
@@ -454,7 +458,7 @@ async def kb_reindex(
     return await rebuild_materials(principal, force=True)
 
 
-@app.post("/v1/kb/reindex-all", status_code=202)
+@app.post("/v1/kb/reindex-all", status_code=202, dependencies=[Depends(require_admin_or_proxy)])
 async def kb_reindex_all(request: Request, force: bool = False) -> dict:
     """Ops rebuild. pico-api is loopback-bound; peer may be eth0 under host-network hairpin.
 

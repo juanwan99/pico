@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import re
 import time
 from dataclasses import dataclass
@@ -507,6 +508,34 @@ async def require_principal(
             detail={"code": "auth.missing", "message": "bearer token required"},
         )
     return decode_token(creds.credentials, settings)
+
+
+async def require_admin_or_proxy(
+    creds: HTTPAuthorizationCredentials | None = Depends(_bearer),
+    settings: Settings = Depends(get_settings),
+) -> Principal:
+    """Ops doors accept an internal proxy key or an admin ticket, without a member header."""
+    if creds is None or not creds.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail={"code": "auth.missing", "message": "bearer token required"},
+        )
+    token = creds.credentials
+    production = (settings.pico_env or "development").lower() in {"production", "prod"}
+    proxy_key = _production_proxy_key(settings) if production else None
+    if (not production and token in _dev_proxy_keys(settings)) or (
+        proxy_key is not None and hmac.compare_digest(token, proxy_key)
+    ):
+        return Principal(
+            school_id="school-a",
+            membership_id=LEGACY_PROXY_MEMBERSHIP_ID,
+            scopes=["ai:run", "ai:read", "ai:confirm"],
+            iss=settings.pico_jwt_iss,
+            aud=settings.pico_jwt_aud,
+            exp=int(time.time()) + 3600,
+            raw={"proxy": True},
+        )
+    return enforce_scope(decode_token(token, settings), "ai:admin")
 
 
 async def require_scoped_principal(

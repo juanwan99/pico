@@ -868,6 +868,27 @@ def test_prod_update_force_enqueues_only_one_rebuild(tmp_path: Path, monkeypatch
     assert "smoke 12/12 PASS (prod)" in result.stdout
 
 
+@pytest.mark.parametrize("quote", ["", "'", '"'])
+@pytest.mark.parametrize("env_key", ["", "environment-proxy-fixture-key-at-least-32-bytes"])
+def test_prod_update_reindex_sends_proxy_key_without_logging_it(
+    tmp_path: Path, monkeypatch, quote: str, env_key: str,
+) -> None:
+    production, sha = _production_checkout(tmp_path)
+    file_key = "dotenv-proxy-fixture-key-at-least-32-bytes"
+    (production / ".env").write_text(f"PICO_OPENAI_PROXY_KEY={quote}{file_key}{quote}\n")
+    monkeypatch.setenv("PICO_OPENAI_PROXY_KEY", env_key)
+    bin_dir = _fake_runtime(tmp_path)
+    result = _run_prod_update(production, sha, bin_dir)
+    assert result.returncode == 0, result.stderr
+    requests = (bin_dir / "reindex-requests").read_text().splitlines()
+    assert len(requests) == 1
+    assert f"-H Authorization: Bearer {env_key or file_key} " in requests[0]
+    assert quote == "" or f"Bearer {quote}" not in requests[0]
+    for key in (file_key, env_key):
+        if key:
+            assert key not in result.stdout + result.stderr
+
+
 def test_prod_update_ui_readiness_uses_librechat_url_default(tmp_path: Path) -> None:
     production, sha = _production_checkout(tmp_path)
     bin_dir = _fake_runtime(tmp_path)

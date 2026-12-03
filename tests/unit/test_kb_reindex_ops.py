@@ -443,7 +443,12 @@ async def test_cancel_rebuild_during_index_settings_poll(monkeypatch: pytest.Mon
 async def test_reindex_all_force_ack_and_health_while_meili_is_busy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from app.settings import Settings, get_settings
     from pico_orchestrator import meili_kb
+
+    monkeypatch.setitem(
+        app.dependency_overrides, get_settings, lambda: Settings(pico_env="development"),
+    )
 
     rows = [(_Art("upload", "新.docx"), _Task())]
     kb_rebuild, _, _, _ = _wire_rebuild(monkeypatch, rows, {"upload"})
@@ -473,7 +478,8 @@ async def test_reindex_all_force_ack_and_health_while_meili_is_busy(
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
 
     async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:18765"
+        transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:18765",
+        headers={"Authorization": "Bearer pico-dev"},
     ) as client:
         queued = await asyncio.wait_for(client.post("/v1/kb/reindex-all?force=1"), 1)
         assert queued.status_code == 202
@@ -497,6 +503,30 @@ async def test_reindex_all_force_ack_and_health_while_meili_is_busy(
         finally:
             release.set()
             await app.state.kb_reindex_task
+
+
+@pytest.mark.parametrize("credential", ["proxy", "admin"])
+async def test_reindex_all_valid_credential_still_requires_loopback(monkeypatch, credential):
+    from app.auth import issue_test_token
+    from app.settings import Settings, get_settings
+
+    settings = Settings(pico_openai_proxy_key="ops-fixture-proxy-key-at-least-32-bytes")
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    token = settings.pico_openai_proxy_key if credential == "proxy" else issue_test_token(
+        school_id="school-a", membership_id="admin", scopes=["ai:admin"], settings=settings,
+    )
+    rebuild = AsyncMock()
+    monkeypatch.setattr("app.main.rebuild_materials", rebuild)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("8.8.8.8", 1234)),
+        base_url="http://public.example",
+    ) as client:
+        response = await client.post(
+            "/v1/kb/reindex-all", headers={"Authorization": f"Bearer {token}"},
+        )
+    assert response.status_code == 403
+    assert response.json()["detail"] == {"code": "forbidden", "message": "loopback only"}
+    rebuild.assert_not_called()
 
 
 async def test_rebuild_caps_batch_size_and_stops_on_failed_task(monkeypatch: pytest.MonkeyPatch):
