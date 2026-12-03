@@ -565,3 +565,153 @@ def test_independent_review(samples, tmp_path, issue, variant):
     assert report["ok"] == (variant in {"valid", "history", "part_total"}), [
         c for c in report["checks"] if not c["ok"]]
     assert report["reliability_ok"], report
+
+@pytest.mark.parametrize("issue,variant", [(1, v) for v in ["valid", "drop", "change", "last"]] +
+    [(2, v) for v in ["valid", "swapped", "one_source", "prefix"]] +
+    [(3, v) for v in ["class", "班级", "category", "amount", "empty"]] +
+    [(4, v) for v in ["valid", "wrong_class", "wrong_value"]] +
+    [(5, v) for v in ["valid", "wrong"]] +
+    [(6, v) for v in ["docx", "pptx", "headerless", "wrong_docx", "wrong_pptx"]] +
+    [(7, v) for v in ["docx", "xlsx", "wrong_docx", "wrong_xlsx"]] +
+    [(8, v) for v in ["（元）", "(元)", "wrong（元）", "wrong(元)"]])
+def test_review5(samples, tmp_path, issue, variant):
+    checker = module("checkers")
+    cid = "XL_TTL" if issue in {1, 2, 8} else "XL30" if issue == 4 else "XL60_MULTI"
+    def mutate(out, truth):
+        if issue in {1, 2, 8}:
+            for folder in [out, out / "turns/R01"]:
+                lines = checker.read_docx_text(folder / "ttl.docx").splitlines()
+                if issue == 1:
+                    lines = [line.replace("19800", "28800").replace("18000", "27000")
+                             for line in lines]
+                    classes = [line.split()[0] for line in lines if "材料费" in line]
+                    lines += [f"{c} {label} {value}" for c in classes
+                              for label, value in [("场地费", 200), ("交通费", 300)]]
+                if issue == 2 and folder == out and variant in {"swapped", "prefix"}:
+                    lines = [line.replace("https://www.gov.cn/p", "https://www.gov.cn/p-new")
+                             for line in lines]
+                if issue == 8:
+                    lines = [line.replace("材料费", "材料费" + variant.removeprefix("wrong") + "：")
+                             for line in lines]
+                    if variant.startswith("wrong") and folder == out:
+                        lines = [line.replace("1100", "1000") for line in lines]
+                offices(folder, "ttl", lines)
+                (folder / "ttl.pptx").unlink()
+            if issue == 1 and variant != "valid":
+                path = out / ("ttl.xlsx" if variant == "last" else "ttl.docx")
+                if variant == "last":
+                    wb = load_workbook(path)
+                    wb.active.delete_rows(wb.active.max_row - 18)
+                    wb.save(path)
+                else:
+                    doc = Document(path)
+                    doc.paragraphs[0].text = "\n".join(
+                        line.replace("场地费 200", "场地费 201") for line in
+                        doc.paragraphs[0].text.splitlines() if
+                        variant != "drop" or not any(k in line for k in ["场地费", "交通费"]))
+                    doc.save(path)
+            if issue == 2:
+                if variant in {"swapped", "prefix"}:
+                    path = out / "ttl_browser.json"
+                    data = json.loads(path.read_text())
+                    data["policy_url"] = "https://www.gov.cn/p-new"
+                    path.write_text(json.dumps(data))
+                elif variant == "one_source":
+                    path = out / "turns/R01/ttl.xlsx"
+                    wb = load_workbook(path)
+                    wb.active["A1"] = "https://www.gov.cn/other"
+                    wb.save(path)
+        elif issue == 3:
+            path = out / "semester.csv"
+            if variant == "empty":
+                path.write_text("class,category,amount\n")
+            else:
+                rows = csv_rows(path)
+                rows = [{("班级" if k == "class" else k): v for k, v in r.items()}
+                        for r in rows] if variant == "班级" else rows
+                csv_write(path, [{k: v for k, v in r.items() if k != variant} for r in rows])
+        elif issue == 4:
+            for cls in truth["classes"]:
+                doc = Document()
+                doc.add_heading(cls, 0)
+                doc.add_paragraph("问题与建议：分层辅导")
+                for exam, gold in truth["exams"].items():
+                    doc.add_heading(exam, 1)
+                    table = doc.add_table(rows=0, cols=4)
+                    data = [["科目", "均分", "及格率", "优秀率"]] + [
+                        [s, *[float(Fraction(v[k])) for k in
+                              ["mean", "pass_rate", "excellent_rate"]]]
+                        for s, v in gold["class"][cls].items()]
+                    for row in data:
+                        for cell, value in zip(table.add_row().cells, row):
+                            cell.text = str(value)
+                    if variant == "wrong_value":
+                        table.cell(1, 1).text = "0"
+                    elif variant == "wrong_class":
+                        for row in table.rows[1:]:
+                            row.cells[0].text = "示例年级9-1班 " + row.cells[0].text
+                doc.save(out / "diagnoses" / f"{cls}.docx")
+        elif issue == 5:
+            path = out / "semester.xlsx"
+            wb = load_workbook(path)
+            ws = wb.create_sheet("预算明细")
+            ws.append(["年级", "班级", "类别", "预算"])
+            inputs = checker._inputs("XL60_MULTI", truth)
+            for r in inputs["budget.csv"] + inputs["supplement_budget.csv"]:
+                if r["category"] != "交通":
+                    ws.append([r["grade"], r["class"], r["category"], int(r["amount"])])
+            for g, v in truth["by_grade"].items():
+                ws.append([g, "", "总预算", v["revised"] + (variant == "wrong")])
+            wb.save(path)
+        elif issue == 6:
+            old = "C03 推翻，由 C03R 替代"
+            rows = ([] if variant == "headerless" else [["条款", "内容", "状态"]]) + [
+                ["C03", "初始保留交通经费", "保留" if variant.startswith("wrong") else "已撤销"],
+                ["C03R", "删除交通经费", "生效"]]
+            if variant.endswith("pptx"):
+                deck = Presentation(out / "semester.pptx")
+                slide = deck.slides[0]
+                slide.placeholders[1].text = slide.placeholders[1].text.replace(old, "")
+                table = slide.shapes.add_table(len(rows), 3, 0, 0, 6000000, 2000000).table
+                for i, row in enumerate(rows):
+                    for j, value in enumerate(row):
+                        table.cell(i, j).text = value
+                deck.save(out / "semester.pptx")
+            else:
+                path = out / "semester.docx"
+                replace_doc(path, old, "")
+                doc = Document(path)
+                table = doc.add_table(rows=0, cols=3)
+                for row in rows:
+                    for cell, value in zip(table.add_row().cells, row):
+                        cell.text = value
+                doc.save(path)
+        elif issue == 7:
+            totals = {"全校": truth["revised_budget"],
+                      **{g: v["revised"] for g, v in truth["by_grade"].items()}}
+            rows = [["项目", *totals], ["总预算", *totals.values()]]
+            rows[1][-1] += variant.startswith("wrong")
+            if variant.endswith("docx"):
+                path = out / "semester.docx"
+                for g, v in totals.items():
+                    replace_doc(path, f"{g} 总额 {v}", "")
+                doc = Document(path)
+                table = doc.add_table(rows=0, cols=len(totals) + 1)
+                for row in rows:
+                    for cell, value in zip(table.add_row().cells, row):
+                        cell.text = str(value)
+                doc.save(path)
+            else:
+                path = out / "semester.xlsx"
+                wb = load_workbook(path)
+                for row in wb.active:
+                    if row[0].value in {f"{g} 总额 {v}" for g, v in totals.items()}:
+                        row[0].value = None
+                ws = wb.create_sheet("范围汇总")
+                for row in rows:
+                    ws.append(row)
+                wb.save(path)
+    report = grade(samples, cid, tmp_path, mutate)
+    valid = variant in {"valid", "docx", "pptx", "xlsx", "headerless", "（元）", "(元)"}
+    assert report["ok"] == valid, [c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"], report

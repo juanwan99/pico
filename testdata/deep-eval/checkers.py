@@ -128,7 +128,7 @@ def _label_tables(text):
     lines, heading, header = [], "", []
     for line in text.splitlines():
         cells = line.rstrip("\t").split("\t")
-        labels = r"均分|平均分|及格率|优秀率|.*预算|.*总额.*|总金额|材料费"
+        labels = r"均分|平均分|及格率|优秀率|.*预算|.*总额.*|总金额|材料费|(?:现行)?状态"
         if len(cells) == 1:
             data = re.sub(r"示例年级\d+(?:-\d+班)?|示例班\d+", "", line)
             if re.search(NUMBER, data):
@@ -140,11 +140,16 @@ def _label_tables(text):
                     re.fullmatch(NUMBER, c.strip()) for c in cells):
             header = cells
         elif header and len(cells) == len(header):
-            if re.fullmatch(r"均分|平均分|及格率|优秀率", cells[0].strip()):
-                line = "\n".join(f"{heading} {h} {cells[0]} {v}"
+            scope_columns = all(re.fullmatch(r"全校|示例年级\d+", h.strip()) for h in header[1:])
+            if re.fullmatch(r"均分|平均分|及格率|优秀率", cells[0].strip()) or scope_columns:
+                context = re.sub(r"示例年级\d+(?:-\d+班)?|全校", "", heading) if (
+                    scope_columns) else heading
+                line = "\n".join(f"{context} {h} {cells[0]} {v}"
                                  for h, v in zip(header[1:], cells[1:]))
             else:
-                line = heading + " " + " ".join(f"{h} {v}" for h, v in zip(header, cells))
+                line = heading + " " + " ".join(
+                    f"{h}：{v}" if re.fullmatch(r"(?:现行)?状态", h.strip()) else f"{h} {v}"
+                    for h, v in zip(header, cells))
         elif re.search("总额|预算|金额", heading) and re.fullmatch(NUMBER, cells[-1]):
             line = " ".join(cells[:-1]) + " " + heading + " " + cells[-1]
         lines.append(re.sub(rf"\t+(?={NUMBER}(?:\t|$))", " ", line))
@@ -161,7 +166,7 @@ def _budgets(text, scope):
         return list(_school_totals(text))
     result = []
     for line in _label_tables(text).splitlines():
-        if not _scope_in(line, scope):
+        if not _scope_in(line, scope) or re.search(r"\d+班", line):
             continue
         for m in re.finditer(rf"(?:{TOTAL_LABEL}|预算|金额){AMOUNT}", line):
             scopes = re.findall(r"(?:示例年级\d+|全校)(?![0-9-])", line[:m.start()])
@@ -205,9 +210,20 @@ def _rank_ids(rows, direction):
 def _materials(text):
     result = {}
     for line in _label_tables(text).splitlines():
-        for m in re.finditer(rf"(\S+)\s+材料费\s*[:：]?\s*({NUMBER})", line):
+        for m in re.finditer(rf"(\S+)\s+材料费{AMOUNT}", line):
             if not re.fullmatch(r"全校|合计|总计|.*年级\d*", m[1]):
                 result.setdefault(m[1], set()).update(_numbers(m[2]))
+    return result
+def _class_amounts(text, classes):
+    result = {}
+    for line in _label_tables(text).splitlines():
+        scopes = sorted((m for c in classes for m in re.finditer(
+            rf"(?<!\S){re.escape(c)}(?=\s)", line)), key=lambda m: m.start())
+        for i, scope in enumerate(scopes):
+            body = line[scope.end():scopes[i + 1].start() if i + 1 < len(scopes) else len(line)]
+            for m in re.finditer(rf"([^\s\d:：=（）()]+){AMOUNT}", body):
+                if not re.fullmatch(rf"{TOTAL_LABEL}|预算|金额", m[1]):
+                    result.setdefault((scope[0], m[1]), set()).update(_numbers(m[2]))
     return result
 def _raw_scores(rows, source):
     keys = list(source[0])
@@ -230,7 +246,8 @@ def _raw_scores(rows, source):
     return expected <= found
 def _stats_ok(text, exam, scope, subject, gold):
     lines = [line for line in _label_tables(text).splitlines()
-             if exam in line and subject in line and _scope_in(line, scope) and (
+             if exam in line and subject in line and (
+                 _scope_in(line, scope) or scope.endswith("班") and not re.search(r"\d+班", line)) and (
                  scope.endswith("班") or not re.search(
                      r"\d+班" + (r"|示例年级\d+" if scope == "全校" else ""), line))]
     for key, label in [("mean", r"均分|平均分"), ("pass_rate", "及格率"),
@@ -307,6 +324,7 @@ def _clauses_ok(text, truth):
     negative = r"(?:尚未|未|待|不再|不)\s*(?:(?:正式|实际|继续|予以|再|被)\s*)*"
     inactive = rf"{negative}(?:生效|启用|执行|保留|有效)|已撤销|已撤|撤销|推翻|取消|废止|失效"
     action = rf"{negative}(?:撤销|推翻|取消|废止|失效)|{inactive}|保留|生效|启用|执行|有效|替代"
+    state_value = rf"\s*(?:已|正式|实际|继续|予以|再|被)*(?:{action})\s*"
     cid = r"C\d+R?(?![A-Z0-9])"
     states = {}
     for field in re.split(r"[，,；;。\n]", _label_tables(text)):
@@ -319,9 +337,11 @@ def _clauses_ok(text, truth):
             # An explicit status field/annotation describes the clause's state;
             # verbs in its preceding content (e.g. 保留交通经费) describe the rule.
             body = re.split(r"(?:现行)?状态\s*[:：]", body)[-1]
+            columns = body.split("\t")
+            if len(columns) > 1 and re.fullmatch(state_value, columns[-1]):
+                body = columns[-1]
             annotations = [s for s in re.findall(r"[（(]([^（）()]+)[）)]", body)
-                           if re.fullmatch(rf"\s*(?:已|正式|实际|继续|予以|再|被)*"
-                                           rf"(?:{action})\s*", s)]
+                           if re.fullmatch(state_value, s)]
             if annotations:
                 body = " ".join(annotations)
             values = [not re.fullmatch(inactive, s) for s in re.findall(action, prefix + body)]
@@ -333,6 +353,9 @@ def _clauses_ok(text, truth):
     return all(states.get(c) and all(v == want for v in states[c]) for c, want in wanted.items())
 def _xl60(case, out, truth, evidence, checks):
     texts, book, deck, rows = _semester_files(out)
+    required = {"class", "category", "amount"}
+    if not rows or any(not required <= r.keys() for r in rows):
+        raise ValueError("semester.csv: requires nonempty class/category/amount columns")
     inputs = _inputs("XL60_MULTI", truth)
     teachers = inputs["teachers.csv"]
     classes = {r["class"] for r in teachers}
@@ -397,9 +420,14 @@ def _ttl(case, out, truth, evidence, checks):
                                                             b"GIF87a", b"GIF89a")))
     first = out / "turns/R01"
     originals = [read_docx_text(first / "ttl.docx"), read_xlsx_info(first / "ttl.xlsx")["text"]]
+    urls = [set(re.findall(r'https?://[^\s<>"，；。)）]+', t)) for t in originals + [doc, book["text"]]]
+    _check(checks, "TTL original policy", bool(url) and all(url in found for found in urls))
     baseline = [_materials(t) for t in originals]
     valid_base = len(baseline[0]) == 18 and baseline[0] == baseline[1]
     _check(checks, "TTL turn1 details", valid_base)
+    details = [_class_amounts(t, baseline[0]) for t in originals]
+    valid_details = valid_base and details[0] == details[1]
+    _check(checks, "TTL turn1 original items", valid_details)
     totals = [_school_totals(t) for t in originals]
     valid_total = len(totals[0]) == 1 and totals[0] == totals[1] and (
         "turn1_total_amount" not in evidence or totals[0] == {
@@ -410,6 +438,10 @@ def _ttl(case, out, truth, evidence, checks):
         _check(checks, f"TTL revision:{i}", bool(url) and url in text and valid_base and
                current == {c: {v + 100 for v in values} for c, values in baseline[0].items()}
                and all(len(v) == 1 for v in current.values()))
+        amounts = _class_amounts(text, baseline[0])
+        _check(checks, f"TTL original items:{i}", valid_details and all(
+            amounts.get(key) == {v + (100 if key[1] == "材料费" else 0) for v in values}
+            for key, values in details[0].items()))
         _check(checks, f"TTL total:{i}", valid_total and _school_totals(text) == {
             v + 1800 for v in totals[0]})
     _check(checks, "TTL formulas", book["formula_count"] >= 1)
