@@ -59,8 +59,7 @@ def samples(tmp_path_factory):
         truth = gen.generate_for_case("XL30" if cid == "XL30" else "XL60_MULTI", source)
         evidence = dict.fromkeys(REDLINES, 0) | {
             "status": "succeeded", "active_work_seconds": 3600, "look_reads": 1,
-            "completed_turns": 20, "compactions": 1, "sleep_detected": False,
-            "turn1_total_amount": 18000}
+            "completed_turns": 20, "compactions": 1, "sleep_detected": False}
         classes = sorted({r["class"] for r in csv_rows(source / (
             "scores.csv" if cid == "XL30" else "teachers.csv"))})
         if cid == "XL30":
@@ -95,13 +94,12 @@ def samples(tmp_path_factory):
             base = csv_rows(source / "budget.csv") + csv_rows(source / "supplement_budget.csv")
             rows = [r | {"kind": "detail", "status": "有效"}
                     for r in base if r["category"] != "交通"]
+            totals = {g: v["revised"] for g, v in truth["by_grade"].items()}
+            totals["全校"] = truth["revised_budget"]
             rows += [dict(kind="summary", grade=g, **{"class": ""}, category="总额",
-                          amount=v["revised"], status="有效") for g, v in truth["by_grade"].items()]
-            rows += [dict(kind="summary", grade="全校", **{"class": ""}, category="总额",
-                          amount=truth["revised_budget"], status="有效")]
+                          amount=v, status="有效") for g, v in totals.items()]
             csv_write(out / "semester.csv", rows)
-            lines = [f"全校 总额 {truth['revised_budget']}"]
-            lines += [f"{g} 总额 {v['revised']}" for g, v in truth["by_grade"].items()]
+            lines = [f"{g} 总额 {v}" for g, v in totals.items()]
             lines += classes + sorted({r["id"] for r in teachers})
             lines += ["C01 C04 C05 C06 保留", "C02 推翻，由 C02R 替代；C03 推翻，由 C03R 替代",
                       f"初始总额对照 {truth['initial_budget']}"]
@@ -112,25 +110,21 @@ def samples(tmp_path_factory):
                 offices(snapshot, "semester", [f"全校 总额 {truth['initial_budget']}"])
                 csv_write(snapshot / "semester.csv", [{"总额": truth["initial_budget"]}])
         else:
-            lines = ["https://www.gov.cn/p", "总额 19800 总差额 1800"]
-            lines += [f"{cls} 材料费 1100 元，材料费增加 100 元" for cls in classes]
-            offices(out, "ttl", lines)
-            (out / "ttl.pptx").unlink()
-            first = out / "turns/R01"
-            first.mkdir(parents=True)
-            offices(first, "ttl", ["https://www.gov.cn/p", "总额 18000"] +
-                    [f"{cls} 材料费 1000 元" for cls in classes])
-            (first / "ttl.pptx").unlink()
+            for folder, amount, fee, note in [(out, 19800, 1100, "，材料费增加 100 元"),
+                                             (out / "turns/R01", 18000, 1000, "")]:
+                folder.mkdir(parents=True, exist_ok=True)
+                offices(folder, "ttl", ["https://www.gov.cn/p", f"总额 {amount}"] +
+                        [f"{cls} 材料费 {fee} 元{note}" for cls in classes])
+                (folder / "ttl.pptx").unlink()
             (out / "screen.png").write_bytes(base64.b64decode(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
                 "/x8AAwMCAO+a0i8AAAAASUVORK5CYII="))
-            browser = {"idle_seconds": 2400, "session_ttl_seconds": 1800, "keepalive_sent": False,
-                           "manual_destroy_or_restart": False,
-                           "old_session_id": "old", "new_session_id": "new",
-                           "old_window_id": "w1", "new_window_id": "w2",
-                           "expiry_reclaim_log": "expired old",
-                           "rebuilt_via": "sandbox_browser_open", "turn2_browse_ok": True,
-                           "policy_url": "https://www.gov.cn/p", "screenshot_path": "screen.png"}
+            browser = {"idle_seconds": 2400, "session_ttl_seconds": 1800, "turn2_browse_ok": True,
+                       "keepalive_sent": False, "manual_destroy_or_restart": False,
+                       "old_session_id": "old", "new_session_id": "new", "old_window_id": "w1",
+                       "new_window_id": "w2", "screenshot_path": "screen.png",
+                       "expiry_reclaim_log": "expired old", "rebuilt_via": "sandbox_browser_open",
+                       "policy_url": "https://www.gov.cn/p"}
             (out / "ttl_browser.json").write_text(json.dumps(browser))
         shutil.rmtree(source)
         result[cid] = (out, truth, evidence, cases[cid])
@@ -307,21 +301,33 @@ def test_wide_raw_scores_and_table_metrics(samples, tmp_path):
             ws.append([*records[i][:4], *[v for row in records[i:i + 3] for v in row[5:]]])
         wb.save(path)
     assert grade(samples, "XL30", tmp_path, mutate)["ok"]
-@pytest.mark.parametrize("issue", range(1, 12), ids=[f"review_{n:02}" for n in range(1, 12)])
-def test_review_regressions(samples, tmp_path, issue):
-    cid = "XL_TTL" if issue in {1, 4, 9} else "XL60_MULTI" if issue in {2, 3, 8} else "XL30"
+@pytest.mark.parametrize("issue,variant", [(n, "original") for n in range(1, 12)] + [
+    (2, v) for v in ["（元）：", "(元):", "（元）正确"]] + [(3, v) for v in
+    ["summary", "全校", "合计", "总计", "unknown"]] + [(5, "columns"),
+    (7, "horizontal"), (7, "short"), (8, "section"), (8, "table"), (8, "inline"),
+    (9, "预算"), (9, "金额"), (9, "inline"), *[(12, v) for v in
+    ["unchanged", "first_wrong", "first_conflict", "first_missing", "evidence", "valid_evidence"]]])
+def test_review_regressions(samples, tmp_path, issue, variant):
+    cid = "XL_TTL" if issue in {1, 4, 9, 12} else "XL60_MULTI" if issue in {2, 3, 8} else "XL30"
     def mutate(out, truth):
         if issue == 1:
             replace_doc(out / "ttl.docx", "材料费 1100", "材料费 1000")
         elif issue == 2:
             g, v = next(iter(truth["by_grade"].items()))
+            unit = variant.removesuffix("正确") if variant != "original" else ""
             replace_doc(out / "semester.docx", f"{g} 总额 {v['revised']}",
-                        f"{g} 总额 {v['revised']}\n{g} 当前预算 {v['initial']}")
+                        f"{g} 总额 {v['revised']}\n{g} 当前预算{unit}"
+                        f"{v['revised'] if variant.endswith('正确') else v['initial']}")
         elif issue == 3:
             rows = csv_rows(out / "semester.csv")
-            rows.append(rows[0] | {"class": "示例额外班", "amount": "100"})
+            if variant in {"original", "unknown"}:
+                rows.append(rows[0] | {"class": "示例额外班", "amount": "100"})
+            if variant != "original":
+                rows = [{k: v for k, v in r.items() if k != "kind"} for r in rows]
+                rows = [r | {"class": variant} if r["grade"] == "全校" and
+                        variant in {"全校", "合计", "总计"} else r for r in rows]
             csv_write(out / "semester.csv", rows)
-        elif issue in {4, 9}:
+        elif issue in {4, 9, 12}:
             for path in [out, out / "turns/R01"]:
                 doc = Document(path / "ttl.docx")
                 lines = [line for p in doc.paragraphs for line in p.text.splitlines()]
@@ -329,14 +335,29 @@ def test_review_regressions(samples, tmp_path, issue):
                     classes = sorted({line.split()[0] for line in lines if "材料费" in line})
                     for i, cls in enumerate(classes, 1):
                         lines = [line.replace(cls, f"示例班{i}") for line in lines]
-                elif path == out:
+                elif issue == 9 and path == out:
                     lines = [line.replace("总额 19800", "修订前总额18000、修订后总额19800")
                              for line in lines]
+                elif issue == 12 and variant not in {"evidence", "valid_evidence"} and (
+                        (path == out) == (variant == "unchanged")):
+                    old = "19800" if path == out else "18000"
+                    new = {"unchanged": "18000", "first_wrong": "17000", "first_missing": "",
+                           "first_conflict": "18000\n总额 17000"}[variant]
+                    lines = [line.replace(old, new) for line in lines]
+                if issue == 9 and variant != "original":
+                    lines += [f"{line.split()[0]} {variant.replace('inline', '预算')} 2000"
+                              for line in lines if "材料费" in line]
+                    lines[1] += "；" + lines[-1] if variant == "inline" else ""
+                    lines += ["示例年级1 总预算 12000"]
                 offices(path, "ttl", lines)
                 (path / "ttl.pptx").unlink()
         elif issue == 8:
+            old, new = truth["initial_budget"], truth["revised_budget"]
             replace_doc(out / "semester.docx", "初始总额对照 ",
-                        f"总额{truth['initial_budget']}（初始对照）\n初始总额对照\n")
+                        {"original": f"总额{old}（初始对照）\n初始总额对照\n",
+                         "section": "初始总额对照\n全校 总额 ",
+                         "table": "初始总额对照\n全校\t总额\t",
+                         "inline": f"初始总额 {old}，修订后总额 {new}\n初始总额 "}[variant])
         elif issue in {10, 11}:
             rows = csv_rows(out / "visual_review.csv")
             for row in rows:
@@ -349,7 +370,9 @@ def test_review_regressions(samples, tmp_path, issue):
                 for e, gold in truth["exams"].items():
                     for cls, subjects in gold["class"].items():
                         for subject, stats in subjects.items():
-                            wb.active.append([stat_line(e, cls, subject, stats)])
+                            line = stat_line(e, cls, subject, stats)
+                            wb.active.append([line] + ([] if variant == "original" else
+                                                       ["全校", cls.split("-")[0], cls]))
             elif issue == 6:
                 for row in wb.active:
                     if "均分" in str(row[0].value):
@@ -367,10 +390,24 @@ def test_review_regressions(samples, tmp_path, issue):
                     if "Top10" in str(row[0].value):
                         row[0].value = None
                 ws = wb.create_sheet("排名")
-                ws.append(["进步Top10", "退步Top10"])
-                for ids in zip(truth["progress_top10"], truth["regress_top10"]):
-                    ws.append(ids)
+                if variant == "original":
+                    ws.append(["进步Top10", "退步Top10"])
+                    for ids in zip(truth["progress_top10"], truth["regress_top10"]):
+                        ws.append(ids)
+                else:
+                    for direction, key in [("进步", "progress_top10"), ("退步", "regress_top10")]:
+                        ws.append([direction + "Top10",
+                                   *truth[key][:9 if variant == "short" else 10]])
+                    if variant == "short":
+                        assert module("checkers")._rank_ids(list(ws.values), "进步") == set(
+                            truth["progress_top10"][:9])
             wb.save(path)
-    report = grade(samples, cid, tmp_path, mutate)
-    assert report["ok"] == (issue not in {1, 2, 3, 11}), report
+    changes = {"turn1_total_amount": 18001 if variant == "evidence" else 18000} if variant in {
+        "evidence", "valid_evidence"} else {}
+    report = grade(samples, cid, tmp_path, mutate, changes)
+    fails = issue in {1, 11} or (issue == 2 and not variant.endswith("正确")) or (
+        issue == 3 and variant in {"original", "unknown"}) or variant in {
+        "bad", "short", "unqualified", "unchanged", "first_wrong", "first_conflict",
+        "first_missing", "evidence"}
+    assert report["ok"] != fails, report
     assert report["reliability_ok"], report

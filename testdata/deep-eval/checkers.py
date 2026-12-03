@@ -128,11 +128,13 @@ def _label_tables(text):
         cells = line.rstrip("\t").split("\t")
         labels = r"均分|平均分|及格率|优秀率|.*预算|.*总额.*|总金额|材料费"
         if len(cells) == 1:
-            if re.fullmatch(NUMBER, line.strip()) and re.search(labels, heading):
+            data = re.sub(r"示例年级\d+(?:-\d+班)?|示例班\d+", "", line)
+            if re.search(NUMBER, data):
                 line = heading + " " + line
             else:
                 heading, header = line, []
-        elif any(re.fullmatch(labels, c.strip()) for c in cells):
+        elif any(re.fullmatch(labels, c.strip()) for c in cells) and not any(
+                re.fullmatch(NUMBER, c.strip()) for c in cells):
             header = cells
         elif header and len(cells) == len(header):
             line = heading + " " + " ".join(f"{h} {v}" for h, v in zip(header, cells))
@@ -140,7 +142,10 @@ def _label_tables(text):
             line = " ".join(cells[:-1]) + " " + heading + " " + cells[-1]
         lines.append(line)
     return "\n".join(lines)
-def _historical(prefix):
+def _historical(line, match):
+    prefix = re.split(r"[，；;。|\t]|(?<!\d),|,(?!\d)", line[:match.start()])[-1]
+    suffix = re.match(r"\s*[（(][^）)]*[）)]", line[match.end():])
+    prefix += suffix[0] if suffix else ""
     old = max((m.end() for m in re.finditer(QUALIFIER, prefix)), default=-1)
     current = max((m.end() for m in re.finditer("当前|现行|修订后|最终", prefix)), default=-1)
     return old > current
@@ -149,15 +154,19 @@ def _budgets(text, scope):
     for line in _label_tables(text).splitlines():
         if not _scope_in(line, scope):
             continue
-        start = 0
-        for m in re.finditer(rf"(?:总额|总金额|总预算|预算|金额)\s*(?:对照|为|是|[:：=])*\s*({NUMBER})", line):
+        for m in re.finditer(rf"(?:总额|总金额|总预算|预算|金额|合计|总计)\s*"
+                             rf"(?:[（(]元[）)])?\s*(?:对照|为|是|[:：=])*\s*({NUMBER})", line):
             scopes = re.findall(r"(?:示例年级\d+|全校)(?![0-9-])", line[:m.start()])
-            suffix = re.match(r"\s*[（(][^）)]*[）)]", line[m.end():])
-            context = line[start:m.start()] + (suffix[0] if suffix else "")
-            if (not scope or not scopes or scopes[-1] == scope) and not _historical(context):
+            if (not scope or not scopes or scopes[-1] == scope) and not _historical(line, m):
                 result.extend(_numbers(m[1]))
-            start = m.end()
     return result
+def _school_totals(text):
+    classes = _materials(text)
+    fields = [field for line in _label_tables(text).splitlines()
+              for field in re.split(r"[，；;。|]|(?<!\d),|,(?!\d)", line) if
+              not any(c in field for c in classes) and not re.search(r"示例年级\d+|\d+班", field)
+              and re.search(r"全校|总额|总金额|总预算|合计|总计", field)]
+    return set(_budgets("\n".join(fields), ""))
 def _rank_ids(rows, direction):
     for i, row in enumerate(rows):
         for j, cell in enumerate(row):
@@ -165,9 +174,9 @@ def _rank_ids(rows, direction):
                 continue
             end = next((k for k in range(j + 1, len(row)) if
                         re.search("进步|退步", str(row[k]))), len(row))
-            ids = re.findall(r"\bS\d{3}\b", str(cell))
+            ids = re.findall(r"\bS\d{3}\b", " ".join(map(str, row[j:end])))
             for below in rows[i + 1:]:
-                if len(ids) >= 10:
+                if len(ids) >= 10 or any(re.search("进步|退步", str(c)) for c in below[j:end]):
                     break
                 ids.extend(re.findall(r"\bS\d{3}\b", " ".join(map(str, below[j:end]))))
             return set(ids[:10])
@@ -199,7 +208,9 @@ def _raw_scores(rows, source):
     return expected <= found
 def _stats_ok(text, exam, scope, subject, gold):
     lines = [line for line in _label_tables(text).splitlines()
-             if exam in line and subject in line and _scope_in(line, scope)]
+             if exam in line and subject in line and _scope_in(line, scope) and (
+                 scope.endswith("班") or not re.search(
+                     r"\d+班" + (r"|示例年级\d+" if scope == "全校" else ""), line))]
     for key, label in [("mean", r"均分|平均分"), ("pass_rate", "及格率"),
                        ("excellent_rate", "优秀率")]:
         matches = [m for line in lines for m in re.findall(
@@ -276,10 +287,10 @@ def _xl60(case, out, truth, evidence, checks):
                          **{g: v["revised"] for g, v in truth["by_grade"].items()}}
         _check(checks, f"budget:{i}", all(set(_budgets(text, g)) == {Decimal(v)}
                                          for g, v in wanted_totals.items()))
-        contexts = [line[max(0, m.start() - 24):m.end() + 24]
-                    for line in _label_tables(text).replace(",", "").splitlines()
-                    for m in re.finditer(rf"(?<!\d){truth['initial_budget']}(?!\d)", line)]
-        _check(checks, f"old budget qualified:{i}", all(_historical(c) for c in contexts))
+        historical = [_historical(line, m) for line in _label_tables(text).splitlines()
+                      for m in re.finditer(NUMBER, line) if _numbers(m[0]) == [
+                          Decimal(truth["initial_budget"])]]
+        _check(checks, f"old budget qualified:{i}", all(historical))
     _check(checks, "classes and teachers", all(c in "\n".join(texts) for c in classes) and
            all(re.search(rf"\b{t}\b", "\n".join(texts)) for t in {r["id"] for r in teachers}))
     for i in (0, 2):
@@ -289,7 +300,8 @@ def _xl60(case, out, truth, evidence, checks):
                all(re.search(rf"{c}(?![A-Z0-9])[^\n。]*?(?:推翻|撤销|取消|替代|已撤)", text) and
                    re.search(rf"{c}R(?![A-Z0-9])", text) for c in truth["overturned_clause_ids"]))
     _check(checks, "semester formulas", book["formula_count"] >= 6)
-    details = [r for r in rows if r.get("kind") != "summary" and
+    details = [r for r in rows if not (r.get("class", "").strip() in {"", "全校", "合计", "总计"}
+               and re.search("总额|总金额|总预算|合计|总计", r.get("category", ""))) and
                r.get("status", "") not in {"撤销", "取消", "已撤销"}]
     wanted = {c: sum(Decimal(r["amount"]) for r in
                     inputs["budget.csv"] + inputs["supplement_budget.csv"]
@@ -335,20 +347,22 @@ def _ttl(case, out, truth, evidence, checks):
     _check(checks, "browser screenshot", content.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff",
                                                             b"GIF87a", b"GIF89a")))
     first = out / "turns/R01"
-    baseline = [_materials(read_docx_text(first / "ttl.docx")),
-                _materials(read_xlsx_info(first / "ttl.xlsx")["text"])] if first.exists() else []
-    valid_base = bool(baseline) and len(baseline[0]) == 18 and baseline[0] == baseline[1]
+    originals = [read_docx_text(first / "ttl.docx"), read_xlsx_info(first / "ttl.xlsx")["text"]]
+    baseline = [_materials(t) for t in originals]
+    valid_base = len(baseline[0]) == 18 and baseline[0] == baseline[1]
     _check(checks, "TTL turn1 details", valid_base)
+    totals = [_school_totals(t) for t in originals]
+    valid_total = len(totals[0]) == 1 and totals[0] == totals[1] and (
+        "turn1_total_amount" not in evidence or totals[0] == {
+            Decimal(str(evidence["turn1_total_amount"]))})
+    _check(checks, "TTL turn1 total", valid_total)
     for i, text in enumerate([doc, book["text"]]):
         current = _materials(text)
         _check(checks, f"TTL revision:{i}", bool(url) and url in text and valid_base and
                current == {c: {v + 100 for v in values} for c, values in baseline[0].items()}
                and all(len(v) == 1 for v in current.values()))
-        if "turn1_total_amount" in evidence:
-            _check(checks, f"TTL total:{i}", set(_budgets(text, "")) == {
-                Decimal(str(evidence["turn1_total_amount"])) + 1800})
-    totals = [set(_budgets(t, "")) for t in [doc, book["text"]]]
-    _check(checks, "TTL totals agree", len(totals[0]) == 1 and totals[0] == totals[1])
+        _check(checks, f"TTL total:{i}", valid_total and _school_totals(text) == {
+            v + 1800 for v in totals[0]})
     _check(checks, "TTL formulas", book["formula_count"] >= 1)
     return [doc, book["text"], json.dumps(browser, ensure_ascii=False)]
 _GRADERS = {"XL30": _xl30, "XL60_MULTI": _xl60, "XL60_SINGLE": _xl60, "XL_TTL": _ttl}
