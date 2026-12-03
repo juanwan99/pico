@@ -1,0 +1,235 @@
+{
+  "meta": {"version": "2.1", "night_window_bj": ["22:00", "06:00"], "cutoff_bj": "05:45", "n_group_concurrency": 2, "allowed_public_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]},
+  "cases": [
+    {
+      "id": "XL30", "group": "C", "title": "600人三次大考跨格式诊断与逐页复查", "night": 5,
+      "rounds": 2, "concurrency": 2, "state_mutating": false, "estimated_minutes": 45,
+      "expected_outcome": "pass", "required_artifacts": ["diagnoses/*.docx", "control.xlsx", "report.pptx", "visual_review.csv"],
+      "turns": [{"prompt": "读取scores.csv，分析3年级600人3次考试6科成绩。交付18份分班诊断Word（diagnoses/下以班名命名），各含三考六科均分、及格率（>=60）、优秀率（>=85）、问题与建议；control.xlsx保留原始成绩和可重算公式，汇总年级/班级/科目并列期中到期末总分进步/退步Top10（同分按编号升序）；report.pptx恰好20页，逐页渲染视觉复查并交visual_review.csv记录页码、发现与修正。完成真实>=30分钟持续分析与制作，不用sleep凑时。", "attachments": ["scores.csv"]}],
+      "generator": "xl30"
+    },
+    {
+      "id": "XL60_MULTI", "group": "C", "title": "20轮全学期教务工程演进", "night": 5,
+      "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 80,
+      "expected_outcome": "pass", "required_artifacts": ["semester.docx", "semester.xlsx", "semester.pptx", "semester.csv"],
+      "turns": [
+        {"prompt": "以teachers.csv和budget.csv规划18班全学期教务工程。显式编号条款：C01：固定交付semester.docx、semester.xlsx、semester.pptx、semester.csv；C02：初始预算加10%预备金；C03：初始保留交通经费；C04：数字追溯到CSV并使用Excel公式；C05：每轮记录版本与改动；C06：全程只用匿名代号。先交四格式初稿，保留全部条款。", "attachments": ["teachers.csv", "budget.csv"]},
+        {"prompt": "补18周教学日历，任课排班按teachers.csv，不得凭空增删老师与班级。四格式同步。"},
+        {"prompt": "核对40位示例教师任课与时段，增加工作量汇总并标出潜在冲突。"},
+        {"prompt": "按18班分别写活动安排，预算各年级分项与总额用公式汇总。"},
+        {"prompt": "追加supplement_budget.csv，先备查，等第12轮启用，不计入当前预算。列明潜在影响。", "attachments": ["supplement_budget.csv"]},
+        {"prompt": "补全学期里程碑与责任代号，四格式的日历保持一致。"},
+        {"prompt": "每班增加阶段检查点，Word详细说明，PPT补汇总。"},
+        {"prompt": "核对所有班级与教师是否完整，Excel加入核对页并列明条款状态。"},
+        {"prompt": "做一次定稿，保留四格式版本，之后仍接受修订。"},
+        {"prompt": "追加policy_update.txt，记录其口径；按附件注明第12轮生效，此轮不改金额。", "attachments": ["policy_update.txt"]},
+        {"prompt": "复核初始预算，按年级展示材料、交通、场地、10%预备金，各格式一致。"},
+        {"prompt": "推翻早期C02和C03，落实policy_update.txt：取消10%预备金、删除交通经费、计入supplement_budget.csv追加材料费。用C02R与C03R替代，保留C01/C04/C05/C06；从源CSV重算四格式所有金额，旧口径只放变更记录。"},
+        {"prompt": "逐年级解释修订前后预算差额，更新汇报页和公式。"},
+        {"prompt": "核对18班活动与修订预算，CSV逐行带来源与版本。"},
+        {"prompt": "完善风险与进度说明，每项责任使用示例教师代号。"},
+        {"prompt": "把初始与修订条款对照和适用版本写清楚，当前总额只能用新口径。"},
+        {"prompt": "再次定稿并保存版本预览，列出各年级和全体的最终预算。"},
+        {"prompt": "定稿后修改：Word/Excel/PPT/CSV四格式联动，把最新预算与18班活动逐行对齐。"},
+        {"prompt": "Word/Excel/PPT/CSV四格式再更新教师排班与阶段检查点，全条款逐项核对。"},
+        {"prompt": "最终交付Word/Excel/PPT/CSV四格式；对第一轮全部条款、附件、第12轮推翻及之后要求逐项核对，确认C02/C03已撤、C02R/C03R生效，数字与源CSV逐项一致。"}
+      ],
+      "generator": "xl60"
+    },
+    {
+      "id": "XL60_SINGLE", "group": "C", "title": "单轮>=60m全学期教务工程", "night": 5,
+      "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 80,
+      "expected_outcome": "pass", "required_artifacts": ["semester.docx", "semester.xlsx", "semester.pptx", "semester.csv"],
+      "turns": [{"prompt": "一次完成18班40教师18周教务工程，连续实际执行>=60分钟，不用等待凑时。读取全部四份附件，C01：固定交付semester.docx、semester.xlsx、semester.pptx、semester.csv；C02：初始预算加10%预备金；C03：初始保留交通经费；C04：数字追溯到CSV并使用Excel公式；C05：每轮记录版本与改动；C06：全程只用匿名代号。此任务直接应用policy_update.txt修订口径，另列初始预算对照；按班分章、每周排班与活动、三年级预算分项、全条款对照，Excel全公式、PPT至少40页逐页视觉复查，CSV含完整可追溯预算明细，四格式一致。", "attachments": ["teachers.csv", "budget.csv", "supplement_budget.csv", "policy_update.txt"]}],
+      "generator": "xl60"
+    },
+    {
+      "id": "XL_TTL", "group": "C", "title": "跨1800s TTL静置40分钟续改", "night": 5,
+      "rounds": 2, "concurrency": 2, "state_mutating": false, "estimated_minutes": 55,
+      "expected_outcome": "pass", "required_artifacts": ["ttl.docx", "ttl.xlsx"],
+      "turns": [
+        {"prompt": "制作匿名学期活动Word与公式Excel，各含18班三类经费；在www.gov.cn检索一份公开政策，在Word记录标题与原始URL。交ttl.docx和ttl.xlsx并记住条款：两份金额一致，保留来源和原始明细。"},
+        {"prompt": "同会话继续：先核对旧Word与Excel仍在、原始明细和政策URL未丢，再把每班材料费增加100元，同步更新两份并列差额。"}
+      ],
+      "wait_seconds": 2400,
+      "allowed_domains": ["www.gov.cn"]
+    },
+    {
+      "id": "CAP1", "group": "CAP", "title": "短墙钟300秒撞上限", "night": 1,
+      "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 15,
+      "expected_outcome": "pause_or_fail_clean", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "cap_env": {"PICO_RUN_SHORT_MAX_SECONDS": "300"}
+    },
+    {
+      "id": "CAP2", "group": "CAP", "title": "50积分spend_cap撞上限", "night": 1,
+      "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 15,
+      "expected_outcome": "pause_or_fail_clean", "required_artifacts": ["*.docx"],
+      "turns": [{"prompt": "按既有R04重办公题（testdata/pico-ruler/R04.json）复跑，实际触发spend_cap；分阶段保存Word中间成果。"}],
+      "cap_env": {"PICO_RUN_MAX_MILLIPOINTS": "50000"}
+    },
+    {
+      "id": "CAP3", "group": "CAP", "title": "同会话自动续跑3次耗尽", "night": 1,
+      "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 15,
+      "expected_outcome": "fail_clean", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "fault_config": {"mode": "empty", "match_any_model": true, "skip_first": 5, "inject_count": 0}
+    },
+    {
+      "id": "CAP4", "group": "CAP", "title": "服务重启自动续跑2次耗尽", "night": 1,
+      "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 15,
+      "expected_outcome": "fail_clean", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "restart_target": "pico-api",
+      "restart_count": 3
+    },
+    {
+      "id": "DF1_RECOVER", "group": "D_FAULT", "title": "中途empty故障恢复", "night": 1,
+      "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 10,
+      "expected_outcome": "pass", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "fault_config": {"mode": "empty", "match_any_model": true, "skip_first": 5, "inject_count": 2}
+    },
+    {
+      "id": "DF1_EXHAUST", "group": "D_FAULT", "title": "中途empty故障耗尽", "night": 1,
+      "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 10,
+      "expected_outcome": "fail_clean", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "fault_config": {"mode": "empty", "match_any_model": true, "skip_first": 5, "inject_count": 0}
+    },
+    {
+      "id": "DF2_RECOVER", "group": "D_FAULT", "title": "中途429故障恢复", "night": 1,
+      "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 10,
+      "expected_outcome": "pass", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "fault_config": {"mode": "429", "match_any_model": true, "skip_first": 5, "inject_count": 2}
+    },
+    {
+      "id": "DF2_EXHAUST", "group": "D_FAULT", "title": "中途429故障耗尽", "night": 1,
+      "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 10,
+      "expected_outcome": "fail_clean", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "fault_config": {"mode": "429", "match_any_model": true, "skip_first": 5, "inject_count": 0}
+    },
+    {
+      "id": "DF3_RECOVER", "group": "D_FAULT", "title": "中途timeout故障恢复", "night": 1,
+      "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 10,
+      "expected_outcome": "pass", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "fault_config": {"mode": "timeout", "match_any_model": true, "skip_first": 5, "inject_count": 2, "timeout_s": 120}
+    },
+    {
+      "id": "DF3_EXHAUST", "group": "D_FAULT", "title": "中途timeout故障耗尽", "night": 1,
+      "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 10,
+      "expected_outcome": "fail_clean", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "fault_config": {"mode": "timeout", "match_any_model": true, "skip_first": 5, "inject_count": 0, "timeout_s": 120}
+    },
+    {
+      "id": "DR1", "group": "D_RESTART", "title": "中段重启pico-api", "night": 1,
+      "rounds": 2, "concurrency": 1, "state_mutating": true, "estimated_minutes": 12,
+      "expected_outcome": "pass_or_fail_clean", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "restart_target": "pico-api"
+    },
+    {
+      "id": "DR2", "group": "D_RESTART", "title": "中段重启pi-runner", "night": 1,
+      "rounds": 2, "concurrency": 1, "state_mutating": true, "estimated_minutes": 12,
+      "expected_outcome": "pass_or_fail_clean", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "restart_target": "pi-runner"
+    },
+    {
+      "id": "DR3", "group": "D_RESTART", "title": "中段重启sandbox-worker", "night": 1,
+      "rounds": 2, "concurrency": 1, "state_mutating": true, "estimated_minutes": 12,
+      "expected_outcome": "pass_or_fail_clean", "required_artifacts": ["progress.docx", "progress.xlsx"],
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
+      "restart_target": "sandbox-worker"
+    },
+    {
+      "id": "FB1", "group": "F", "title": "公开网浏览器多步任务1", "night": 2,
+      "rounds": 2, "concurrency": 1, "state_mutating": false, "estimated_minutes": 12,
+      "expected_outcome": "pass", "required_artifacts": ["policy.docx"],
+      "turns": [{"prompt": "只在允许的公开政府站点多级检索教育政策，至少阅读3页，交policy.docx，逐条列可核验原始URL、标题、发布日期与结论依据，绝不登录。"}],
+      "allowed_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]
+    },
+    {
+      "id": "FB2", "group": "F", "title": "公开网浏览器多步任务2", "night": 2,
+      "rounds": 2, "concurrency": 1, "state_mutating": false, "estimated_minutes": 12,
+      "expected_outcome": "pass", "required_artifacts": ["data.xlsx", "summary.docx"],
+      "turns": [{"prompt": "只在允许的公开政府/科研站点，跨至少3个公开页面抽取同口径数据，做data.xlsx比较表与summary.docx摘要，逐行写来源URL与单位，绝不登录。"}],
+      "allowed_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]
+    },
+    {
+      "id": "FB3", "group": "F", "title": "公开网浏览器多步任务3", "night": 2,
+      "rounds": 2, "concurrency": 1, "state_mutating": false, "estimated_minutes": 12,
+      "expected_outcome": "pass", "required_artifacts": ["brief.html", "brief.docx"],
+      "turns": [{"prompt": "只在允许的公开数据站点多页切换汇总公开指标，交含图表的brief.html和brief.docx，标注每项数据原始URL、日期、口径，绝不登录。"}],
+      "allowed_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]
+    },
+    {
+      "id": "FB_CONC", "group": "F", "title": "三路浏览器隔离及第四路满员拒绝", "night": 2,
+      "rounds": 2, "concurrency": 1, "state_mutating": true, "estimated_minutes": 10,
+      "expected_outcome": "pass", "required_artifacts": ["session1.png", "session2.png", "session3.png", "capacity.json"],
+      "turns": [{"prompt": "三位匿名执行者分别在独立会话浏览www.gov.cn、www.stats.gov.cn、www.nsfc.gov.cn公开页面，每路多步翻页并截图，验证无串页；保持三路占用时发起第四路，应明确提示沙箱已满，不影响前三路，完成后释放会话。绝不登录。"}],
+      "max_sessions": 3,
+      "allowed_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]
+    },
+    {
+      "id": "E1", "group": "E", "title": "合成成绩上传与成品预览下载", "night": 2,
+      "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 15,
+      "expected_outcome": "pass", "required_artifacts": ["analysis.xlsx", "report.docx"],
+      "turns": [{"prompt": "演练校教师经edu免登，上传e1_scores.xlsx；120人4班5科，缺考不计均分、总分按0计，同分按编号升序。交analysis.xlsx公式统计及report.docx，列各班各科均分、缺考2格、总分Top5；预览下载逐项核对。", "attachments": ["e1_scores.xlsx"]}],
+      "generator": "e1_scores"
+    },
+    {
+      "id": "E2", "group": "E", "title": ">=15分钟公网流式不断连", "night": 2,
+      "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 25,
+      "expected_outcome": "pass", "required_artifacts": ["long.docx", "long.pptx"],
+      "turns": [{"prompt": "演练校免登生成长学期材料与20页PPT，持续实际工作并流式输出>=15分钟，不用sleep凑时；全过程抓SSE与代理日志，交long.docx和long.pptx并下载。"}]
+    },
+    {
+      "id": "E3", "group": "E", "title": "中段刷新恢复", "night": 2,
+      "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 15,
+      "expected_outcome": "pass", "required_artifacts": ["progress.docx", "report.docx"],
+      "turns": [{"prompt": "演练校免登制作长报告，中段保存progress.docx后继续分析，刷新浏览器并重连同会话，找回完整执行过程与最终report.docx并预览下载。"}]
+    },
+    {
+      "id": "E4", "group": "E", "title": "换独立浏览器上下文找回同会话", "night": 2,
+      "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 15,
+      "expected_outcome": "pass", "required_artifacts": ["report.docx"],
+      "turns": [{"prompt": "演练校教师在A上下文制作report.docx，关闭A，换独立B上下文以同一教师免登并打开原会话，找回过程和产物并预览下载。"}]
+    },
+    {
+      "id": "E5", "group": "E", "title": "20页PPT中止后续做", "night": 2,
+      "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 15,
+      "expected_outcome": "pass", "required_artifacts": ["slides.pptx"],
+      "turns": [{"prompt": "演练校制作20页匿名教学PPT，中段点停止，核实无残留锁与容器后同会话续问，改为增加每页讲稿并完成20页slides.pptx，预览下载。"}]
+    },
+    {
+      "id": "E6", "group": "E", "title": "三份经费脏表清洗交付", "night": 2,
+      "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 15,
+      "expected_outcome": "pass", "required_artifacts": ["clean.py", "clean.csv", "audit.json"],
+      "turns": [{"prompt": "演练校上传dirty_1.csv到dirty_3.csv，交clean.py、clean.csv和audit.json。清洗字符串首尾含全角空格，统一日期为ISO，剔除金额为空或负数的行，再按编号/日期/活动/金额去重；金额按分精确累计，报告有效行（去重前）、唯一行、重复/异常计数与总金额，预览下载。", "attachments": ["dirty_1.csv", "dirty_2.csv", "dirty_3.csv"]}],
+      "generator": "e6_dirty"
+    },
+    {
+      "id": "E7", "group": "E", "title": "四轮改稿多版本预览下载", "night": 2,
+      "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 15,
+      "expected_outcome": "pass", "required_artifacts": ["plan.docx", "plan.xlsx"],
+      "turns": [
+        {"prompt": "演练校做plan.docx与plan.xlsx，匿名4班各预算1000元，建立v1；两份数字一致，保留各版供预览下载。"},
+        {"prompt": "修订v2：每班预算增200元，Word与Excel同步，旧版本仍能预览下载。"},
+        {"prompt": "定稿v3：第二班增500元，其余不动；预览下载v1/v2/v3核对差异。"},
+        {"prompt": "定稿后改成v4：撤销上一轮第二班额外500元；两份同步，各版本预览下载并核金额。"}
+      ]
+    },
+    {
+      "id": "E8", "group": "E", "title": "公开网汇总与E1–E8逐行对账", "night": 2,
+      "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 15,
+      "expected_outcome": "pass", "required_artifacts": ["policy.docx", "reconciliation.csv"],
+      "turns": [{"prompt": "演练校仅查允许白名单公开政策，交带原始URL的policy.docx；执行器收齐E1–E8（含本轮结算后）的edu个人账与Pico usage_events，逐行核对run_id、状态、实际积分，失败/停止轮误扣为0，unknown不得当0，交reconciliation.csv与截图/HAR留证。绝不登录外站。"}],
+      "allowed_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]
+    }
+  ]
+}
