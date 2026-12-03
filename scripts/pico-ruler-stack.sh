@@ -176,6 +176,7 @@ up() {
     -e PICO_SANDBOX_HOST=127.0.0.1 -e PICO_SANDBOX_PORT="$SB" -e HOME=/tmp/h -e XDG_CONFIG_HOME=/tmp/h/.config \
     -e XDG_CACHE_HOME=/tmp/h/.cache -e PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright -e PICO_SANDBOX_PROFILE_ROOT=/tmp/prof \
     -e PICO_SANDBOX_DISK=/var/lib/pico/teacher-disks -e PICO_SANDBOX_TOKEN="$sbtok" \
+    -e PICO_SANDBOX_MAX_SESSIONS="${PICO_RULER_SANDBOX_MAX_SESSIONS:-10}" \
     -v "$D/disks:/var/lib/pico/teacher-disks" \
     -v "$s/sandbox_worker:/app/services/sandbox_worker:ro" -v "$s/orchestrator:/app/services/orchestrator:ro" \
     pico-sandbox:v13 >/dev/null
@@ -190,7 +191,8 @@ up() {
     -e PICO_RUNNER_TOKEN="$rtok" -e PICO_RUNNER_UPSTREAM="http://127.0.0.1:$API" -e PICO_RUNNER_WS_ROOT="$D/ws" \
     -e PICO_RUNNER_IMAGE="pico-workspace:$LABEL" -e PICO_RUNNER_NETWORK="$NET" -e PICO_RUNNER_RUNTIME=runsc \
     -e PICO_RUNNER_CONTROL_PORT="$CTL" -e PICO_RUNNER_PROXY_HOST=127.0.0.1 -e PICO_RUNNER_PROXY_PORT="$PX" \
-    -e PICO_RUNNER_MAX_SESSIONS=2 -e PICO_RUNNER_MAX_PER_SCHOOL=2 -e PICO_RUNNER_CGROUP_PARENT= \
+    -e PICO_RUNNER_MAX_SESSIONS="${PICO_RULER_RUNNER_MAX_SESSIONS:-2}" \
+    -e PICO_RUNNER_MAX_PER_SCHOOL="${PICO_RULER_RUNNER_MAX_PER_SCHOOL:-2}" -e PICO_RUNNER_CGROUP_PARENT= \
     -e PICO_RUNNER_MEM=1536m -e PICO_RUNNER_CPUS=1.5 -e PICO_RUNNER_MIN_AVAIL_MB="$MIN_AVAIL_MB" \
     -e PICO_RUNNER_MIN_FREE_MB=3072 pico-pi-runner:v1 >/dev/null
 
