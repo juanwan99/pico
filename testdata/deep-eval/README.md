@@ -26,6 +26,6 @@
 - `e6_dirty`：三份CSV共51行；先去首尾空白（含全角）、统一三种日期分隔符，再剔除金额空/负数，按id/date/activity/amount四元组去重；有效42行（去重前）、唯一36条、重复6条、异常9条；金额按整数分精确累计，truth金额为两位小数字符串。
 
 A3/A4接口：新增checkers.py公开 `grade_case`，接收本题定义、产物目录、隐藏truth与执行证据，返回逐项硬验结果；本步不实现checker。`required_artifacts` 为路径/通配模式；XL30诊断须精确覆盖truth中的18班，不能只匹配一份文件。失败题验证中间成果及收尾证据，不要求完整成品。每轮版本快照、四格式条款与数字由后续checker核验。
-B接口：只把生成的CSV/XLSX与按turns声明的附件交给模型，绝不上传truth；XL30首轮发scores.csv，E1首轮发e1_scores.xlsx，E6首轮发三份dirty CSV。CAP2从 `testdata/pico-ruler/R04.json` 读取原始prompt再执行，不让模型猜题或复制另一份题源；实测必须证明命中short墙钟/spend_cap/续跑次数上限，未撞到不能算过。
+B接口：只把生成的CSV/XLSX与按turns声明的附件交给模型，绝不上传truth；XL30首轮发scores.csv，E1首轮发e1_scores.xlsx，E6首轮发三份dirty CSV。CAP2从 `testdata/pico-ruler/R04.json` 读取原始prompt再执行，不让模型猜题或复制另一份题源；CAP1将实际入口的PICO_RUN_MAX_SECONDS（delivery）与PICO_RUN_DURABLE_MAX_SECONDS（durable）均设300，不使用仅服务直接短答的short配置。实测必须证明命中对应墙钟/spend_cap/续跑次数上限，未撞到不能算过。
 B须在DR/CAP重启前捕获已落中间文件，故障桩每题使用独立reset_token；DF均先放行5次并拦截全模型；各状态题结束恢复配置后才能开下题。FB_CONC的3路会话与第4路拒绝在题内执行，外层仍单跑；E3/E4/E5交互、E8含自身结算后的个人账逐行对账与reconciliation.csv均由执行器采证，不把账本或凭据交给模型。
-B严格使用北京时间22:00–06:00，预计结束超过05:45不开跑，N并发固定2；开跑前无阅卷任务、MemAvailable≥8GB。XL30/XL60按实际活跃制作时间验≥30m/≥60m（非等待凑时），XL_TTL在首轮结束后静置2400秒跨SESSION_TTL_S=1800，再发第二轮。证据归档ECS `/data/pico-deep-eval/<时间戳>/`，统筹复核前不销毁。A3/A4/B合入前禁止开任何实测轮次。
+B严格使用北京时间22:00–06:00，预计结束超过05:45不开跑，N并发固定2；开跑前无阅卷任务、MemAvailable≥8GB。XL30/XL60按实际活跃制作时间验≥30m/≥60m（非等待凑时）。XL_TTL静置2400秒跨浏览器SESSION_TTL_S=1800，期间不发浏览器保活；第二轮以首轮session_id/window_id续用原policy_url任务，经正常沙箱入口自然回收过期会话并重建浏览器。B独立采集静置时间、TTL配置、旧会话过期/回收日志、旧/新session_id与window_id、原URL再次浏览成功回执及截图路径到ttl_browser.json，A3据原始证据硬验；仅文件续改或模型自述、手动销毁/重启模拟过期均不算过。证据归档ECS `/data/pico-deep-eval/<时间戳>/`，统筹复核前不销毁。A3/A4/B合入前禁止开任何实测轮次。

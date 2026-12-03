@@ -46,20 +46,18 @@
     {
       "id": "XL_TTL", "group": "C", "title": "跨1800s TTL静置40分钟续改", "night": 5,
       "rounds": 2, "concurrency": 2, "state_mutating": false, "estimated_minutes": 55,
-      "expected_outcome": "pass", "required_artifacts": ["ttl.docx", "ttl.xlsx"],
+      "expected_outcome": "pass", "required_artifacts": ["ttl.docx", "ttl.xlsx", "ttl_browser.json"],
       "turns": [
-        {"prompt": "制作匿名学期活动Word与公式Excel，各含18班三类经费；在www.gov.cn检索一份公开政策，在Word记录标题与原始URL。交ttl.docx和ttl.xlsx并记住条款：两份金额一致，保留来源和原始明细。"},
-        {"prompt": "同会话继续：先核对旧Word与Excel仍在、原始明细和政策URL未丢，再把每班材料费增加100元，同步更新两份并列差额。"}
+        {"prompt": "制作匿名学期活动Word与公式Excel，各含18班三类经费；必须使用沙箱浏览器在www.gov.cn检索并阅读一份公开政策，在Word记录标题与原始policy_url，并记录本轮浏览器session_id、window_id与最后活动时间供续用。交ttl.docx和ttl.xlsx并记住条款：两份金额一致，保留来源和原始明细，保留浏览器任务待下一轮继续。"},
+        {"prompt": "同会话继续首轮浏览器任务：用原session_id、window_id定位并续用浏览器，在原policy_url继续核对政策；自然TTL过期后必须通过正常sandbox_browser_open重建浏览器，再访问原policy_url（www.gov.cn）并读取页面。ttl_browser.json须留静置前后时间、TTL配置、旧会话过期/回收日志、旧/新session_id和window_id、重建后浏览成功回执与截图路径；证据由执行器独立采集，未证明过期及重建不得算通过。再核对旧产物Word与Excel仍在、原始明细和政策URL未丢，把每班材料费增加100元，同步更新两份并列差额；不能只改文件跳过浏览器。"}
       ],
-      "wait_seconds": 2400,
-      "allowed_domains": ["www.gov.cn"]
+      "wait_seconds": 2400, "allowed_domains": ["www.gov.cn"]
     },
     {
-      "id": "CAP1", "group": "CAP", "title": "短墙钟300秒撞上限", "night": 1,
+      "id": "CAP1", "group": "CAP", "title": "工作台300秒墙钟撞上限", "night": 1,
       "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 15,
-      "expected_outcome": "pause_or_fail_clean", "required_artifacts": ["progress.docx", "progress.xlsx"],
-      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，不用sleep。"}],
-      "cap_env": {"PICO_RUN_SHORT_MAX_SECONDS": "300"}
+      "expected_outcome": "pause_or_fail_clean", "required_artifacts": ["progress.docx", "progress.xlsx"], "cap_env": {"PICO_RUN_MAX_SECONDS": "300", "PICO_RUN_DURABLE_MAX_SECONDS": "300"},
+      "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，持续实际制作超过5分钟，不用sleep凑时。"}]
     },
     {
       "id": "CAP2", "group": "CAP", "title": "50积分spend_cap撞上限", "night": 1,

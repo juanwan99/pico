@@ -78,7 +78,8 @@ def test_cases_contract(gen):
                    if cid in {"CAP3", "CAP4"} or cid.endswith("EXHAUST") else
                    "pass_or_fail_clean" if group == "D_RESTART" else "pass")
         assert case["expected_outcome"] == outcome
-    assert cases["CAP1"]["cap_env"] == {"PICO_RUN_SHORT_MAX_SECONDS": "300"}
+    assert cases["CAP1"]["cap_env"] == {
+        "PICO_RUN_MAX_SECONDS": "300", "PICO_RUN_DURABLE_MAX_SECONDS": "300"}
     assert cases["CAP2"]["cap_env"] == {"PICO_RUN_MAX_MILLIPOINTS": "50000"}
     assert cases["CAP4"]["restart_count"] == 3
     for cid, target in [("CAP4", "pico-api"), ("DR1", "pico-api"), ("DR2", "pi-runner"),
@@ -86,6 +87,9 @@ def test_cases_contract(gen):
         assert cases[cid]["restart_target"] == target
     assert cases["FB_CONC"]["max_sessions"] == 3
     assert cases["XL_TTL"]["wait_seconds"] == 2400 and len(cases["XL_TTL"]["turns"]) == 2
+    assert all(k in cases["XL_TTL"]["turns"][1]["prompt"] for k in
+               ["session_id", "window_id", "policy_url", "过期", "重建", "旧产物"])
+    assert "ttl_browser.json" in cases["XL_TTL"]["required_artifacts"]
     turns = cases["XL60_MULTI"]["turns"]
     assert len(turns) == 20 and len(cases["XL60_SINGLE"]["turns"]) == 1
     assert turns[4]["attachments"] == ["supplement_budget.csv"]
