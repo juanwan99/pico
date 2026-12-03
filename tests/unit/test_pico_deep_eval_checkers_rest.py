@@ -15,18 +15,21 @@ from PIL import Image
 from pptx import Presentation
 
 PACK = Path(__file__).resolve().parents[2] / "testdata/deep-eval"
-
 def module(name):
     spec = importlib.util.spec_from_file_location(name, PACK / f"{name}.py")
     obj = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(obj)
     return obj
-
 def doc(path, text):
     d = Document()
-    d.add_paragraph(text)
+    if isinstance(text, list):
+        t = d.add_table(rows=0, cols=len(text[0]))
+        for row in text:
+            for cell, value in zip(t.add_row().cells, row):
+                cell.text = str(value)
+    else:
+        d.add_paragraph(text)
     d.save(path)
-
 def book(path, rows, formula=True):
     wb = Workbook()
     for row in rows:
@@ -34,7 +37,6 @@ def book(path, rows, formula=True):
     if formula:
         wb.active.append(["=1+1"])
     wb.save(path)
-
 def deck(path, count=20, notes=True):
     p = Presentation()
     for i in range(count):
@@ -43,16 +45,13 @@ def deck(path, count=20, notes=True):
         if notes:
             s.notes_slide.notes_text_frame.text = "示例讲稿"
     p.save(path)
-
 def write_csv(path, rows):
     with path.open("w", encoding="utf-8", newline="") as stream:
         w = csv.DictWriter(stream, fieldnames=list(rows[0]))
         w.writeheader()
         w.writerows(rows)
-
 def put_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
-
 @pytest.fixture(scope="module")
 def samples(tmp_path_factory):
     gen, root = module("generators"), tmp_path_factory.mktemp("rest")
@@ -105,14 +104,9 @@ def samples(tmp_path_factory):
             rows = [["班级", *next(iter(truth["class_subject_means"].values()))]]
             rows += [[cls, *[float(Fraction(v)) for v in subjects.values()]]
                      for cls, subjects in truth["class_subject_means"].items()]
-            rows += [["缺考", 2], ["总分Top5", *truth["total_top5"]]]
+            rows += [["缺考数：", 2], ["总分Top5", *truth["total_top5"]]]
             book(out / "analysis.xlsx", rows)
-            d = Document()
-            t = d.add_table(rows=0, cols=6)
-            for row in rows:
-                for cell, value in zip(t.add_row().cells, row):
-                    cell.text = str(value)
-            d.save(out / "report.docx")
+            doc(out / "report.docx", rows)
         elif cid == "E2":
             doc(out / "long.docx", "示例长材料")
             deck(out / "long.pptx")
@@ -145,8 +139,11 @@ def samples(tmp_path_factory):
             for version, total in enumerate([4000, 4800, 5300, 4800], 1):
                 folder = out / "versions" / f"v{version}"
                 folder.mkdir(parents=True)
-                doc(folder / "plan.docx", f"总额 {total}")
-                book(folder / "plan.xlsx", [["总额", total]])
+                rows = [["班级", "预算"], *[[f"示例班{i}", 1000 if version == 1 else 1200]
+                        for i in range(1, 5)], ["合计", total]]
+                rows[2][1] += 500 * (version == 3)
+                doc(folder / "plan.docx", rows)
+                book(folder / "plan.xlsx", rows)
             for ext in ("docx", "xlsx"):
                 shutil.copyfile(out / f"versions/v4/plan.{ext}", out / f"plan.{ext}")
             e.update(completed_turns=4, versions_verified=["v1", "v2", "v3", "v4"])
@@ -154,26 +151,22 @@ def samples(tmp_path_factory):
             shutil.rmtree(out / "source")
         result[cid] = (case, out, truth, e)
     return result
-
 def grade(samples, cid, tmp_path, mutate=None, changes=None):
     case, source, truth, e = samples[cid]
     out = shutil.copytree(source, tmp_path / "delivery")
     if mutate:
         mutate(out, truth)
     return module("checkers").grade_case(case, out, truth, e | (changes or {}))
-
 def test_registry():
     checker = module("checkers")
     cases = module("generators").load_cases()["cases"]
     assert set(checker._GRADERS) == {c["id"] for c in cases}
     with pytest.raises(KeyError):
         checker.grade_case({"id": "UNKNOWN_CASE"}, ".")
-
 @pytest.mark.parametrize("cid", [c["id"] for c in module("generators").load_cases()["cases"][4:]])
 def test_compliant(samples, tmp_path, cid):
     r = grade(samples, cid, tmp_path)
     assert r["ok"], r
-
 EVIDENCE_BAD = [("CAP2", "billed_millipoints", 50001), ("CAP1", "elapsed_seconds", 239),
     ("CAP1", "error_message", "已停止"), ("CAP3", "auto_continue_count", 4),
     ("CAP4", "auto_resume_count", 3), ("CAP4", "restart_count", 2),
@@ -205,15 +198,21 @@ EVIDENCE_BAD += [("CAP1", "elapsed_seconds", 421), ("CAP2", "billed_millipoints"
     ("E8", "login_attempted", True)]
 @pytest.mark.parametrize("cid,key,value", EVIDENCE_BAD)
 def test_bad_evidence(samples, tmp_path, cid, key, value):
-    assert not grade(samples, cid, tmp_path, changes={key: value})["ok"]
-
+    report = grade(samples, cid, tmp_path, changes={key: value})
+    assert not report["ok"]
+    if (cid == "E2" and key in {"sse_disconnects", "proxy_errors"} or
+            cid == "E5" and key in {"residual_locks_after_stop", "residual_containers_after_stop"}):
+        assert not report["reliability_ok"] and report["reliability_failures"]
+    if cid == "E2" and key in {"active_work_seconds", "sse_events", "sse_span_seconds"}:
+        assert report["reliability_ok"]
 BAD_ARTIFACTS = [("FB1", "offsite"), ("FB2", "offsite"), ("FB3", "offsite"),
     ("FB_CONC", "duplicate_png"), ("FB_CONC", "broken_png"), ("FB_CONC", "fourth"),
     ("FB_CONC", "sessions"), ("FB_CONC", "offsite"), ("E1", "mean"), ("E1", "top5"),
     ("E1", "unbind"), ("E5", "notes"), ("E6", "space"), ("E6", "date"),
     ("E6", "duplicate"), ("E6", "total"), ("E6", "audit"), ("E6", "syntax"),
     ("E7", "version"), ("E7", "final"), ("E8", "unknown"), ("E8", "missing"),
-    ("E8", "points"), ("E8", "failed_charge")]
+    ("E8", "points"), ("E8", "failed_charge")] + [("E6", k) for k in
+    ["columns", "blank_id", "blank_activity", "truncated", "numeric_total", "wrong_numeric_total"]]
 @pytest.mark.parametrize("cid,kind", BAD_ARTIFACTS)
 def test_bad_artifacts(samples, tmp_path, cid, kind):
     def mutate(out, truth):
@@ -252,7 +251,20 @@ def test_bad_artifacts(samples, tmp_path, cid, kind):
         elif cid == "E6":
             path = out / "clean.csv"
             rows = module("checkers")._csv(path)
-            if kind == "syntax":
+            if kind == "columns":
+                write_csv(path, [{k: v for k, v in r.items() if k not in {"id", "activity"}}
+                                 for r in rows])
+            elif kind.startswith("blank_"):
+                rows[0][kind.removeprefix("blank_")] = ""
+                write_csv(path, rows)
+            elif kind == "truncated":
+                path.write_text(path.read_text().replace("," + rows[0]["amount"] + "\n", "\n", 1))
+            elif kind in {"numeric_total", "wrong_numeric_total"}:
+                audit = json.loads((out / "audit.json").read_text())
+                audit["total_amount"] = float(Decimal(truth["total_amount"]) +
+                    (Decimal("0.01") if kind.startswith("wrong") else 0))
+                put_json(out / "audit.json", audit)
+            elif kind == "syntax":
                 (out / "clean.py").write_text("def broken(")
             elif kind == "audit":
                 put_json(out / "audit.json", {})
@@ -281,15 +293,13 @@ def test_bad_artifacts(samples, tmp_path, cid, kind):
                 if kind == "failed_charge":
                     rows[0]["status"] = "failed"
             write_csv(path, rows)
-    assert not grade(samples, cid, tmp_path, mutate)["ok"]
-
+    assert grade(samples, cid, tmp_path, mutate)["ok"] == (kind == "numeric_total")
 @pytest.mark.parametrize("cid", ["E1", "E6", "XL30", "XL60_MULTI", "XL60_SINGLE"])
 def test_truth_required(samples, cid):
     case = next(c for c in module("generators").load_cases()["cases"] if c["id"] == cid)
     _, out, _, e = samples["E1"]
     report = module("checkers").grade_case(case, out, None, e)
     assert not report["ok"] and "hidden truth missing" in str(report)
-
 @pytest.mark.parametrize("cid", ["CAP1", "FB1", "FB_CONC", "E1", "E7", "E8"])
 def test_empty_and_missing_evidence(samples, tmp_path, cid):
     case, out, truth, e = samples[cid]
@@ -300,7 +310,6 @@ def test_empty_and_missing_evidence(samples, tmp_path, cid):
                 ["sso_ok", "preview_ok", "download_ok"] if cid.startswith("E") else []):
         assert not checker.grade_case(case, out, truth, {k: v for k, v in e.items()
                                                        if k != key})["ok"]
-
 def test_independent_callers(samples):
     case, out, truth, e = samples["E7"]
     checker = module("checkers")
@@ -308,7 +317,6 @@ def test_independent_callers(samples):
         reports = list(pool.map(lambda changes: checker.grade_case(case, out, truth, e | changes),
                                 [{}, {"completed_turns": 3}]))
     assert reports[0]["ok"] and not reports[1]["ok"]
-
 @pytest.mark.parametrize("cid", [c["id"] for c in module("generators").load_cases()["cases"][4:]])
 def test_every_case_missing_artifact_and_anonymity(samples, tmp_path, cid):
     def mutate(out, truth):
@@ -334,10 +342,10 @@ def test_every_case_missing_artifact_and_anonymity(samples, tmp_path, cid):
     next(out.glob("*.docx") if cid == "CAP2" else
          (p for p in out.iterdir() if p.is_file())).unlink()
     assert not module("checkers").grade_case(case, out, truth, e)["ok"]
-
 @pytest.mark.parametrize("cid,kind", [("FB1", "link"), ("FB2", "link"), ("FB3", "visual"),
     ("FB3", "utf8"), ("FB2", "empty"), ("E1", "full_scores"), ("E1", "transposed"),
-    ("E1", "top5_raw"), ("E1", "doc_mean"), ("E7", "v4_snapshot"), ("E7", "xlsx_final")])
+    ("E1", "top5_raw"), ("E1", "doc_mean"), ("E7", "v4_snapshot"), ("E7", "xlsx_final"),
+    ("E1", "absence_wrong"), ("E7", "table_total")])
 def test_structured_artifacts(samples, tmp_path, cid, kind):
     def mutate(out, truth):
         if kind == "link":
@@ -363,17 +371,25 @@ def test_structured_artifacts(samples, tmp_path, cid, kind):
                 b"<html><body>2026 https://www.gov.cn/p</body></html>")
         elif kind == "empty":
             book(out / "data.xlsx", [], formula=False)
-        elif kind == "doc_mean":
+        elif kind in {"doc_mean", "absence_wrong"}:
             d = Document(out / "report.docx")
-            d.tables[0].cell(1, 1).text = "0"
+            d.tables[0].cell(5 if kind == "absence_wrong" else 1, 1).text = (
+                "3" if kind == "absence_wrong" else "0")
             d.save(out / "report.docx")
+        elif kind == "table_total":
+            book(out / "plan.xlsx", [["班级", "预算"], ["示例班1", 4800], ["合计", 4801]])
         elif cid == "E1":
             path = out / "analysis.xlsx"
             wb = load_workbook(path)
             if kind in {"full_scores", "top5_raw"}:
                 ws = wb.create_sheet("原始数据")
-                for i in range(1, 121):
-                    ws.append([f"S{i:03d}"])
+                source = out / "source"
+                module("generators").generate_for_case("E1", source, seed=truth["seed"])
+                raw = load_workbook(source / "e1_scores.xlsx")
+                for row in raw.active.values:
+                    ws.append(row)
+                raw.close()
+                shutil.rmtree(source)
                 if kind == "top5_raw":
                     wb.active["B7"] = "S999"
             else:
@@ -390,7 +406,6 @@ def test_structured_artifacts(samples, tmp_path, cid, kind):
             book(out / "plan.xlsx", [["总额", 5300]])
     r = grade(samples, cid, tmp_path, mutate)
     assert r["ok"] == (kind in {"full_scores", "transposed"}), r
-
 @pytest.mark.parametrize("millipoints,mixed,status", [(False, False, "failed"),
     (True, False, "succeeded"), (False, True, "succeeded")])
 def test_reconciliation_units_and_zero_failure(samples, tmp_path, millipoints, mixed, status):
@@ -404,13 +419,11 @@ def test_reconciliation_units_and_zero_failure(samples, tmp_path, millipoints, m
                 r[f"{side}_millipoints"] = str(Decimal(r.pop(f"{side}_points")) * 1000)
         write_csv(out / "reconciliation.csv", rows)
     assert grade(samples, "E8", tmp_path, mutate)["ok"]
-
 @pytest.mark.parametrize("cid", ["DR1", "DR2", "DR3"])
 @pytest.mark.parametrize("message,ok", [("已明确失败", True), ("", False)])
 def test_restart_failure(samples, tmp_path, cid, message, ok):
     assert grade(samples, cid, tmp_path, changes={"status": "failed",
                  "error_message": message})["ok"] == ok
-
 @pytest.mark.parametrize("cid", ["DF1_RECOVER", "DR1", "E1", "E7"])
 def test_required_formulas(samples, tmp_path, cid):
     def mutate(out, truth):
@@ -423,7 +436,6 @@ def test_required_formulas(samples, tmp_path, cid):
                             cell.value = 2
             wb.save(path)
     assert not grade(samples, cid, tmp_path, mutate)["ok"]
-
 @pytest.mark.parametrize("section,key,value", [("sessions", "pages_visited", 1),
     ("sessions", "cross_contamination", True), ("fourth_attempt", "reason", "忙"),
     ("fourth_attempt", "affected_active_sessions", True), (None, "released_all", False),
@@ -437,7 +449,6 @@ def test_capacity_evidence(samples, tmp_path, section, key, value):
         target[key] = value
         put_json(path, data)
     assert not grade(samples, "FB_CONC", tmp_path, mutate)["ok"]
-
 @pytest.mark.parametrize("key,value", [("edu_points", ""), ("pico_points", "unknown"),
     ("run_id", ""), ("status", ""), ("edu_points", "NaN"), ("edu_points", "Infinity")])
 def test_reconciliation_missing_and_nonfinite(samples, tmp_path, key, value):
@@ -447,7 +458,6 @@ def test_reconciliation_missing_and_nonfinite(samples, tmp_path, key, value):
         rows[0][key] = value
         write_csv(path, rows)
     assert not grade(samples, "E8", tmp_path, mutate)["ok"]
-
 @pytest.mark.parametrize("wrong", [False, True])
 def test_e1_subject_rows_class_columns(samples, tmp_path, wrong):
     def mutate(out, truth):
@@ -458,7 +468,6 @@ def test_e1_subject_rows_class_columns(samples, tmp_path, wrong):
                                     for v in means.values()]])
         book(out / "analysis.xlsx", rows + [["缺考", 2], ["Top5", *truth["total_top5"]]])
     assert grade(samples, "E1", tmp_path, mutate)["ok"] is not wrong
-
 @pytest.mark.parametrize("cid,name,payload", [("FB_CONC", "capacity.json", []),
     ("FB_CONC", "capacity.json", None), ("FB_CONC", "capacity.json", {"sessions": [None]}),
     ("FB_CONC", "capacity.json", {"fourth_attempt": None}), ("E6", "audit.json", [])])

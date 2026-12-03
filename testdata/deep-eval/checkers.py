@@ -525,6 +525,9 @@ def grade_case(case: dict, out_dir: str | Path, truth: dict | None = None,
         report["reliability_ok"] = False
     except (ValueError, InvalidOperation) as exc:
         _check(report["checks"], "artifact content", False, str(exc))
+    report["reliability_failures"].extend(c["name"] for c in report["checks"]
+        if c["name"].startswith("reliability:") and not c["ok"])
+    report["reliability_ok"] = not report["reliability_failures"]
     report.update(passed=sum(c["ok"] for c in report["checks"]), total=len(report["checks"]))
     report["quality_ok"] = report["passed"] == report["total"]
     report["ok"] = report["reliability_ok"] and report["quality_ok"]
