@@ -1,0 +1,31 @@
+# Pico 深度测试 V2.1 · A2（Refs #1506）
+
+本目录只定义题库与匿名合成输入，不执行模型请求、浏览器访问或账本写入。
+`cases.json` 是新增题的执行定义真源；`generators.py` 产出输入及隐藏的 `truth.json`；验收在 `tests/unit/test_pico_deep_eval_cases.py`。旧题继续读 `testdata/pico-ruler/` 与 `testdata/longtask-eval/`，不复制旧题数据。
+
+| 组 / 夜 | 新增变体（共29题） |
+|---|---|
+| C / 5 | XL30、XL60_MULTI、XL60_SINGLE、XL_TTL |
+| CAP / 1 | CAP1–CAP4 |
+| D_FAULT / 1 | DF1_RECOVER、DF1_EXHAUST、DF2_RECOVER、DF2_EXHAUST、DF3_RECOVER、DF3_EXHAUST |
+| D_RESTART / 1 | DR1–DR3 |
+| F / 2 | FB1–FB3、FB_CONC |
+| E / 2 | E1–E8 |
+
+系统可靠性零容忍：崩溃、卡死、僵尸/锁残留、损坏/丢产物、假交付、断线/刷新/重启丢结果且无明确说明、失败/中止误扣、compaction_failed，任何一次均留run_id与原始证据，不能被复跑覆盖。`fail_clean` 要明确人话失败、保留中间产物、失败轮零扣费且可续问；`pause_or_fail_clean` 也允许有清晰暂停提示且能续做；`pass_or_fail_clean` 两种结局均需满足可靠性红线。
+题目做对率另报：R+A≥90%、B≥85%、C≥83%且压缩100%成功、N每题≥9/10且无连续两败、F功能≥5/6且并发/满员100%、E≥7/8且链路零异常与对账零误差。期望干净失败不等于交付成功，按预先定义的故障题验收单列统计。
+
+全部输入100%合成：只有示例学生/教师及匿名编号，不上传真实学校、师生、考号或成绩，不读取真实业务库。公开网只允许 `meta.allowed_public_domains` 的政府/科研站点，导航、跳转、引用URL同样受限；绝不登录外站，不访问其他域名。E组仅用演练身份，本步不创建身份。
+`load_cases(path=None)` 返回 `{meta, cases}` 并校验必填字段、调度值、唯一ID、串行状态题、域名及非空任务。`rounds` 是独立复跑数，`turns` 是同会话依序发送的轮次；`concurrency` 是该题批内上限，状态变更题须独占整个栈。
+`generate_for_case(case_id, out_dir, seed=20261203)` 返回真值字典并写 `truth.json`。未知题抛KeyError，无生成器（如E2）抛ValueError，均不创建输出目录；各生成函数也可独立调用。不声明生成器的题只用题面合成材料或已有题源。运行示例可通过importlib加载本目录generators.py后调用。
+
+造数/真值约定：
+- `xl30`：scores.csv共1800行，600人、每年级200人、18班、三考六科均为百分制；truth按考试给年级/班级各科及全体各科的count/sum/mean/pass_rate/excellent_rate。及格≥60、优秀≥85，分母为实际人数；均值和比率为Fraction字符串（非百分数），不预先舍入；进退步按期末总分减期中总分，同分按匿名ID升序取10人。
+- `xl60`：teachers.csv为40人18班六科108条周排班（day/period从1起）；budget.csv为18班三项初始预算（元）。第5轮supplement_budget.csv暂存、第10轮policy_update.txt备查、第12轮才启用；初始含交通和10%预备金，修订撤交通与预备金、加入材料费附件。truth给全体与各年级初始/修订总额及分项，保留C01/C04/C05/C06，推翻C02/C03改用C02R/C03R。
+- `e1_scores`：同源CSV/XLSX含120人四班五科、2格缺考；各班各科均分排除缺考，总分缺考按0计，Top5并列按ID升序。XLSX由openpyxl生成，固定文档及ZIP时间元数据。
+- `e6_dirty`：三份CSV共51行；先去首尾空白（含全角）、统一三种日期分隔符，再剔除金额空/负数，按id/date/activity/amount四元组去重；有效42行（去重前）、唯一36条、重复6条、异常9条；金额按整数分精确累计，truth金额为两位小数字符串。
+
+A3/A4接口：新增checkers.py公开 `grade_case`，接收本题定义、产物目录、隐藏truth与执行证据，返回逐项硬验结果；本步不实现checker。`required_artifacts` 为路径/通配模式；XL30诊断须精确覆盖truth中的18班，不能只匹配一份文件。失败题验证中间成果及收尾证据，不要求完整成品。每轮版本快照、四格式条款与数字由后续checker核验。
+B接口：只把生成的CSV/XLSX与按turns声明的附件交给模型，绝不上传truth；XL30首轮发scores.csv，E1首轮发e1_scores.xlsx，E6首轮发三份dirty CSV。CAP2从 `testdata/pico-ruler/R04.json` 读取原始prompt再执行，不让模型猜题或复制另一份题源；CAP1将实际入口的PICO_RUN_MAX_SECONDS（delivery）与PICO_RUN_DURABLE_MAX_SECONDS（durable）均设300，不使用仅服务直接短答的short配置。实测必须证明命中对应墙钟/spend_cap/续跑次数上限，未撞到不能算过。
+B须在DR/CAP重启前捕获已落中间文件，故障桩每题使用独立reset_token；DF均先放行5次并拦截全模型；各状态题结束恢复配置后才能开下题。FB_CONC的3路会话与第4路拒绝在题内执行，外层仍单跑；E3/E4/E5交互、E8含自身结算后的个人账逐行对账与reconciliation.csv均由执行器采证，不把账本或凭据交给模型。
+B严格使用北京时间22:00–06:00，预计结束超过05:45不开跑，N并发固定2；开跑前无阅卷任务、MemAvailable≥8GB。XL30/XL60按实际活跃制作时间验≥30m/≥60m（非等待凑时）。XL_TTL静置2400秒跨浏览器SESSION_TTL_S=1800，期间不发浏览器保活；第二轮以首轮session_id/window_id续用原policy_url任务，经正常沙箱入口自然回收过期会话并重建浏览器。B独立采集静置时间、TTL配置、旧会话过期/回收日志、旧/新session_id与window_id、原URL再次浏览成功回执及截图路径到ttl_browser.json，A3据原始证据硬验；仅文件续改或模型自述、手动销毁/重启模拟过期均不算过。证据归档ECS `/data/pico-deep-eval/<时间戳>/`，统筹复核前不销毁。A3/A4/B合入前禁止开任何实测轮次。
