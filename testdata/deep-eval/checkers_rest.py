@@ -1,0 +1,293 @@
+"""A4 graders; checkers.py injects its existing readers/helpers as core."""
+import ast
+import json
+import re
+from datetime import date
+from decimal import Decimal
+from fractions import Fraction
+from urllib.parse import urlparse
+from zipfile import ZipFile
+
+from lxml import etree
+from PIL import Image
+
+core = None  # Bound to the calling checkers module before any grading.
+URL = r'https?://[^\s<>"\x27，；。)）]+'
+
+def _text(path):
+    return core._parse(path, lambda p: p.read_text(encoding="utf-8"))
+
+def _json(path):
+    def read(p):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise TypeError("JSON object required")
+        return data
+    return core._parse(path, read)
+
+def _office(path, checks):
+    info = ({"text": core.read_docx_text(path)} if path.suffix == ".docx" else
+            core.read_xlsx_info(path) if path.suffix == ".xlsx" else core.read_pptx_info(path))
+    nonempty = (any(c is not None and str(c).strip() for row in info["rows"] for c in row)
+                or info["formula_count"] if "rows" in info else info["text"].strip())
+    core._check(checks, f"nonempty:{path}", nonempty)
+    def links(p):
+        with ZipFile(p) as z:
+            return [r.get("Target", "") for name in z.namelist() if name.endswith(".rels")
+                    for r in etree.fromstring(z.read(name)) if r.get("TargetMode") == "External"
+                    and r.get("Target", "").startswith(("http://", "https://"))]
+    info["text"] += "\n" + "\n".join(core._parse(path, links))
+    return info
+
+def _progress(out, checks, formula=False):
+    doc, book = _office(out / "progress.docx", checks), _office(out / "progress.xlsx", checks)
+    if formula:
+        core._check(checks, "progress formulas", book["formula_count"] >= 1)
+    return [doc["text"], book["text"]]
+
+def _caps_faults(case, out, truth, e, checks):
+    cid, status = case["id"], e.get("status")
+    error = str(e.get("error_message") or "").strip()
+    if cid == "CAP2":
+        paths = sorted(out.glob("*.docx"))
+        core._check(checks, "Word progress exists", bool(paths))
+        texts = [_office(p, checks)["text"] for p in paths]
+    else:
+        texts = _progress(out, checks, cid.endswith("RECOVER"))
+    if cid in {"CAP1", "CAP2"}:
+        reason = " ".join(str(e.get(k) or "") for k in
+                          ("stop_reason", "error_code", "error_message"))
+        pattern = ("wall|timeout|max_seconds|时间上限|超时" if cid == "CAP1" else
+                   "spend_cap|积分上限|millipoints")
+        core._check(checks, "cap stop reason", status in {"paused", "failed"} and
+                    re.search(pattern, reason, re.IGNORECASE))
+        core._check(checks, "cap reached", 240 <= e.get("elapsed_seconds", 0) <= 420 if
+                    cid == "CAP1" else 0 < e.get("billed_millipoints", 0) <= 50000)
+    elif cid == "CAP3":
+        core._check(checks, "resume exhausted", status == "failed" and error and
+                    e.get("auto_continue_count") == 3 and e.get("fault_injected_count", 0) >= 1)
+    elif cid == "CAP4":
+        core._check(checks, "restart exhausted", status == "failed" and error and
+                    e.get("restart_target") == case["restart_target"] and
+                    e.get("restart_count", 0) >= 3 and e.get("auto_resume_count") == 2)
+    else:
+        recover = cid.endswith("RECOVER")
+        core._check(checks, "fault injected", e.get("fault_mode") == case["fault_config"]["mode"]
+                    and e.get("fault_injected_count", 0) >= (2 if recover else 1))
+        core._check(checks, "fault outcome", e.get("recovered") is True if recover else
+                    status == "failed" and error)
+    return texts
+
+def _restart(case, out, truth, e, checks):
+    status = e.get("status")
+    texts = _progress(out, checks, status == "succeeded")
+    core._check(checks, "restart outcome", status in {"succeeded", "failed"} and
+                (status != "failed" or str(e.get("error_message") or "").strip()))
+    core._check(checks, "restart target and health",
+                e.get("restart_target") == case["restart_target"]
+                and e.get("restart_performed") is True and
+                e.get("service_healthy_after_restart") is True)
+    return texts
+
+def _web(case, e, texts, checks, min_pages=0):
+    visited = e.get("visited_urls", [])
+    urls = visited + [u for text in texts for u in re.findall(URL, text)]
+    core._check(checks, "no external login", e.get("login_attempted") is False)
+    core._check(checks, "public URLs", bool(urls) and all(
+        core.url_in_allowed_domains(u, case["allowed_domains"]) for u in urls))
+    if min_pages:
+        core._check(checks, "distinct public pages", len(set(visited)) >= min_pages)
+
+def _browser(case, out, truth, e, checks):
+    if case["id"] == "FB_CONC":
+        data = _json(out / "capacity.json")
+        images = []
+        for i in range(1, 4):
+            path = out / f"session{i}.png"
+            def read(p):
+                with Image.open(p) as im:
+                    im.verify()
+                return p.read_bytes()
+            images.append(core._parse(path, read))
+        core._check(checks, "distinct screenshots", len(set(images)) == 3)
+        sessions, fourth = data.get("sessions", []), data.get("fourth_attempt", {})
+        if (not isinstance(sessions, list) or any(not isinstance(s, dict) for s in sessions)
+                or not isinstance(fourth, dict)):
+            raise ValueError("capacity.json: sessions array and fourth_attempt object required")
+        urls = [s.get("url", "") for s in sessions]
+        core._check(checks, "three isolated sessions", len(sessions) == 3 and
+                    len({s.get("session_id") for s in sessions if s.get("session_id")}) == 3 and
+                    {urlparse(u).hostname for u in urls} == set(case["allowed_domains"][:3]) and
+                    all(s.get("pages_visited", 0) >= 2 and s.get("cross_contamination") is False
+                        for s in sessions))
+        core._check(checks, "fourth rejected", fourth.get("rejected") is True and
+                    re.search("满|capacity|limit", str(fourth.get("reason", "")), re.IGNORECASE) and
+                    fourth.get("affected_active_sessions") is False)
+        core._check(checks, "released", data.get("released_all") is True and
+                    data.get("active_sessions_after") == 0)
+        texts = [json.dumps(data, ensure_ascii=False)]
+        _web(case, e, texts, checks)
+        return texts
+    texts = []
+    for name in case["required_artifacts"]:
+        path = out / name
+        if path.suffix == ".html":
+            text = _text(path)
+            core._parse(path, lambda p, text=text: etree.fromstring(
+                text.encode("utf-8"), etree.HTMLParser(recover=False)))
+            core._check(checks, "HTML visual", re.search(
+                r"<(?:svg|canvas|img)\b", text, re.IGNORECASE))
+        else:
+            text = _office(path, checks)["text"]
+        texts.append(text)
+        core._check(checks, f"source:{name}", bool(re.findall(URL, text)))
+        if case["id"] != "FB2":
+            core._check(checks, f"date:{name}", re.search(r"20\d{2}", text))
+    _web(case, e, texts, checks, 3)
+    return texts
+
+def _means(text, truth):
+    found, header = {}, []
+    subjects = set(next(iter(truth.values())))
+    for line in (text + "\n" + core._label_tables(text)).splitlines():
+        cells = line.split("\t")
+        if subjects <= set(cells) or set(truth) <= set(cells) or ("科目" in cells and
+                any(label in cells for label in ("均分", "平均分"))):
+            header = cells
+            continue
+        for cls, means in truth.items():
+            for subject in means:
+                values = []
+                if header and len(header) == len(cells):
+                    if cls in cells and subject in header:
+                        values = core._numbers(cells[header.index(subject)])
+                    elif subject in cells and cls in header:
+                        values = core._numbers(cells[header.index(cls)])
+                    elif cls in cells and "科目" in header and cells[header.index("科目")] == subject:
+                        values = [v for label in ("均分", "平均分") if label in header
+                                  for v in core._numbers(cells[header.index(label)])]
+                elif re.search(re.escape(cls) + r"(?!\d)", line):
+                    values = [Decimal(m) for m in re.findall(
+                        re.escape(subject) + r"\s*(?:均分|平均分)?\s*[:：=]?\s*(-?\d+(?:\.\d+)?)", line)]
+                found.setdefault((cls, subject), []).extend(values)
+    return all(found.get((c, s)) and all(
+        abs(Fraction(v) - Fraction(want)) <= Fraction("0.15") for v in found[c, s])
+        for c, subjects in truth.items() for s, want in subjects.items())
+
+def _e1(case, out, truth, e, checks):
+    doc, book = _office(out / "report.docx", checks), _office(out / "analysis.xlsx", checks)
+    core._check(checks, "analysis formulas", book["formula_count"] >= 1)
+    texts = [doc["text"], book["text"]]
+    for i, text in enumerate(texts):
+        core._check(checks, f"class subject means:{i}", _means(text, truth["class_subject_means"]))
+        core._check(checks, f"absent:{i}", re.search(r"缺考\s*[:：]?\s*2(?!\d)", text))
+        rows, ids = text.splitlines(), []
+        for j, line in enumerate(rows):
+            if re.search(r"Top\s*5", line, re.IGNORECASE):
+                for row in rows[j:]:
+                    ids.extend(re.findall(r"\bS\d{3}\b", row))
+                    if len(ids) >= 5:
+                        break
+                break
+        core._check(checks, f"top5:{i}", len(ids) == 5 and set(ids) == set(truth["total_top5"]))
+    return texts
+
+def _e6(case, out, truth, e, checks):
+    source = _text(out / "clean.py")
+    rows, audit = core._csv(out / "clean.csv"), _json(out / "audit.json")
+    core._check(checks, "clean code", source.strip())
+    core._parse(out / "clean.py", lambda p: ast.parse(source))
+    core._check(checks, "clean row count", len(rows) == truth["unique_records"])
+    keys, total = [], Decimal(0)
+    for r in rows:
+        core._check(checks, "trimmed cells", all(
+            v == v.strip(" \t\r\n\v\f\u3000") for v in r.values()))
+        day, amount = r.get("date", ""), r.get("amount", "")
+        core._check(checks, "ISO date", re.fullmatch(r"\d{4}-\d{2}-\d{2}", day))
+        date.fromisoformat(day)
+        core._check(checks, "positive cents",
+                    re.fullmatch(r"\d+\.\d{2}", amount) and Decimal(amount) > 0)
+        total += Decimal(amount)
+        keys.append(tuple(r.get(k) for k in ("id", "date", "activity", "amount")))
+    core._check(checks, "unique records and total", len(set(keys)) == len(rows) and
+                total == Decimal(truth["total_amount"]))
+    core._check(checks, "audit truth", all(audit.get(k) == truth[k] for k in (
+        "valid_rows", "unique_records", "invalid_rows", "duplicate_rows", "total_amount")))
+    return [source, json.dumps(rows, ensure_ascii=False), json.dumps(audit, ensure_ascii=False)]
+
+def _e7(case, out, truth, e, checks):
+    versions = [f"v{i}" for i in range(1, 5)]
+    core._check(checks, "four versions verified", e.get("completed_turns") == 4 and
+                e.get("versions_verified") == versions)
+    texts = []
+    for folder, total in [(out / "versions" / v, amount) for v, amount in
+                          zip(versions, [4000, 4800, 5300, 4800])] + [(out, 4800)]:
+        doc, book = _office(folder / "plan.docx", checks), _office(folder / "plan.xlsx", checks)
+        core._check(checks, f"plan formulas:{folder}", book["formula_count"] >= 1)
+        for text in (doc["text"], book["text"]):
+            core._check(checks, f"version total:{folder}",
+                        core._school_totals(text) == {Decimal(total)})
+            texts.append(text)
+    return texts
+
+def _e8(case, out, truth, e, checks):
+    text, rows = _office(out / "policy.docx", checks)["text"], core._csv(out / "reconciliation.csv")
+    core._check(checks, "policy source", re.findall(URL, text))
+    _web(case, e, [text], checks)
+    core._check(checks, "all E cases",
+                {r.get("case_id") for r in rows} == {f"E{i}" for i in range(1, 9)})
+    for r in rows:
+        points = []
+        for side in ("edu", "pico"):
+            value = r.get(f"{side}_points")
+            if value is None:
+                value = r.get(f"{side}_millipoints")
+                scale = Decimal(1000)
+            else:
+                scale = Decimal(1)
+            if value is None or not value.strip() or value.strip().lower() == "unknown":
+                raise ValueError(f"{r.get('run_id')}: missing/unknown {side} points")
+            points.append(Decimal(value) / scale)
+        core._check(checks, "row reconciled", r.get("run_id", "").strip() and
+                    r.get("status", "").strip() and points[0].is_finite() and
+                    points[0] == points[1] and (r["status"] not in {
+                        "failed", "paused", "cancelled", "canceled", "stopped",
+                        "aborted", "interrupted"}
+                        or points[0] == 0))
+    core._check(checks, "executor artifacts", e.get("evidence_artifacts_present") is True)
+    return [text, json.dumps(rows, ensure_ascii=False)]
+
+def _edu(case, out, truth, e, checks):
+    core._check(checks, "SSO preview download", all(e.get(k) is True for k in (
+        "sso_ok", "preview_ok", "download_ok")))
+    cid = case["id"]
+    specific = {"E1": _e1, "E6": _e6, "E7": _e7, "E8": _e8}
+    if cid in specific:
+        return specific[cid](case, out, truth, e, checks)
+    info = [_office(out / name, checks) for name in case["required_artifacts"]]
+    if cid == "E2":
+        core._check(checks, "long SSE", core._long_work(e, 900) and
+                    e.get("sse_disconnects") == 0 and e.get("proxy_errors") == 0 and
+                    e.get("sse_events", 0) >= 10 and e.get("sse_span_seconds", 0) >= 900)
+        core._check(checks, "long slides", len(info[1]["slides"]) >= 20 and
+                    all(s["body"].strip() for s in info[1]["slides"]))
+    elif cid in {"E3", "E4"}:
+        keys = ("refreshed_mid_run", "same_session_reconnected", "history_intact") if (
+            cid == "E3") else (
+            "context_a_closed", "context_b_isolated", "same_session_recovered", "history_intact")
+        core._check(checks, "session recovered", all(e.get(k) is True for k in keys))
+    else:
+        core._check(checks, "stopped cleanly and resumed", e.get("stop_clicked") is True and
+                    e.get("residual_locks_after_stop") == 0 and
+                    e.get("residual_containers_after_stop") == 0 and
+                    e.get("resumed_same_session") is True)
+        core._check(checks, "20 slides with notes", len(info[0]["slides"]) == 20 and all(
+            s["body"].strip() and s["notes"].strip() for s in info[0]["slides"]))
+    return [i["text"] for i in info]
+
+REST_GRADERS = {**{f"CAP{i}": _caps_faults for i in range(1, 5)},
+                **{f"DF{i}_{end}": _caps_faults for i in range(1, 4)
+                   for end in ("RECOVER", "EXHAUST")},
+                **{f"DR{i}": _restart for i in range(1, 4)},
+                **{f"FB{i}": _browser for i in range(1, 4)}, "FB_CONC": _browser,
+                **{f"E{i}": _edu for i in range(1, 9)}}

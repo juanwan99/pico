@@ -1,0 +1,468 @@
+"""A4: offline acceptance using real A2 truth and readable synthetic deliveries."""
+import csv
+import importlib.util
+import json
+import shutil
+from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+from docx import Document
+from openpyxl import Workbook, load_workbook
+from PIL import Image
+from pptx import Presentation
+
+PACK = Path(__file__).resolve().parents[2] / "testdata/deep-eval"
+
+def module(name):
+    spec = importlib.util.spec_from_file_location(name, PACK / f"{name}.py")
+    obj = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(obj)
+    return obj
+
+def doc(path, text):
+    d = Document()
+    d.add_paragraph(text)
+    d.save(path)
+
+def book(path, rows, formula=True):
+    wb = Workbook()
+    for row in rows:
+        wb.active.append(row)
+    if formula:
+        wb.active.append(["=1+1"])
+    wb.save(path)
+
+def deck(path, count=20, notes=True):
+    p = Presentation()
+    for i in range(count):
+        s = p.slides.add_slide(p.slide_layouts[1])
+        s.shapes.title.text = f"示例材料{i + 1}"
+        if notes:
+            s.notes_slide.notes_text_frame.text = "示例讲稿"
+    p.save(path)
+
+def write_csv(path, rows):
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        w = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+
+def put_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+@pytest.fixture(scope="module")
+def samples(tmp_path_factory):
+    gen, root = module("generators"), tmp_path_factory.mktemp("rest")
+    result = {}
+    for case in gen.load_cases()["cases"][4:]:
+        cid = case["id"]
+        out = root / cid
+        out.mkdir()
+        truth = gen.generate_for_case(cid, out / "source") if case.get("generator") else {}
+        e = {"status": "succeeded", "billed_millipoints": 0, "sso_ok": True,
+             "preview_ok": True, "download_ok": True, "login_attempted": False,
+             "visited_urls": [f"https://{d}/p" for d in case.get("allowed_domains", [])]}
+        if cid.startswith(("CAP", "DF", "DR")):
+            doc(out / "progress.docx", "示例中间成果")
+            book(out / "progress.xlsx", [["示例预算", 100]])
+            if cid.startswith("CAP") or cid.endswith("EXHAUST"):
+                e.update(status="failed", error_message="已达到超时或spend_cap上限")
+            e.update(elapsed_seconds=300, auto_continue_count=3, fault_injected_count=2,
+                     restart_target=case.get("restart_target", "pico-api"), restart_count=3,
+                     auto_resume_count=2, recovered=True, restart_performed=True,
+                     service_healthy_after_restart=True,
+                     fault_mode=case.get("fault_config", {}).get("mode"))
+            if cid == "CAP2":
+                e.update(billed_millipoints=50000, status="paused")
+        elif cid in {"FB1", "FB2", "FB3", "E8"}:
+            text = "公开来源 2026 https://www.gov.cn/p"
+            for name in case["required_artifacts"]:
+                if name.endswith("docx"):
+                    doc(out / name, text)
+                elif name.endswith("xlsx"):
+                    book(out / name, [["来源", text]], formula=False)
+                elif name.endswith("html"):
+                    (out / name).write_text(f"<!doctype html><html><body>{text}<svg></svg>"
+                                           "</body></html>", encoding="utf-8")
+            if cid == "E8":
+                write_csv(out / "reconciliation.csv", [
+                    {"case_id": f"E{i}", "run_id": f"run-{i}", "status": "succeeded",
+                     "edu_points": "1.20", "pico_points": "1.20"} for i in range(1, 9)])
+                e["evidence_artifacts_present"] = True
+        elif cid == "FB_CONC":
+            sessions = []
+            for i, domain in enumerate(case["allowed_domains"][:3], 1):
+                Image.new("RGB", (2, 2), (i * 60, 0, 0)).save(out / f"session{i}.png")
+                sessions.append({"session_id": f"s{i}", "url": f"https://{domain}/p",
+                                 "pages_visited": 2, "cross_contamination": False})
+            put_json(out / "capacity.json", {"sessions": sessions, "fourth_attempt": {
+                "rejected": True, "reason": "capacity limit", "affected_active_sessions": False},
+                "released_all": True, "active_sessions_after": 0})
+        elif cid == "E1":
+            rows = [["班级", *next(iter(truth["class_subject_means"].values()))]]
+            rows += [[cls, *[float(Fraction(v)) for v in subjects.values()]]
+                     for cls, subjects in truth["class_subject_means"].items()]
+            rows += [["缺考", 2], ["总分Top5", *truth["total_top5"]]]
+            book(out / "analysis.xlsx", rows)
+            d = Document()
+            t = d.add_table(rows=0, cols=6)
+            for row in rows:
+                for cell, value in zip(t.add_row().cells, row):
+                    cell.text = str(value)
+            d.save(out / "report.docx")
+        elif cid == "E2":
+            doc(out / "long.docx", "示例长材料")
+            deck(out / "long.pptx")
+            e.update(active_work_seconds=900, sse_disconnects=0, proxy_errors=0,
+                     sse_events=10, sse_span_seconds=900)
+        elif cid in {"E3", "E4"}:
+            for name in case["required_artifacts"]:
+                doc(out / name, "示例恢复报告")
+            e.update(refreshed_mid_run=True, same_session_reconnected=True, history_intact=True,
+                     context_a_closed=True, context_b_isolated=True, same_session_recovered=True)
+        elif cid == "E5":
+            deck(out / "slides.pptx")
+            e.update(stop_clicked=True, residual_locks_after_stop=0,
+                     residual_containers_after_stop=0, resumed_same_session=True)
+        elif cid == "E6":
+            rows = module("checkers")._csv(out / "source/dirty_1.csv")
+            rows += module("checkers")._csv(out / "source/dirty_2.csv")
+            rows += module("checkers")._csv(out / "source/dirty_3.csv")
+            clean = {}
+            for row in rows:
+                r = {k: v.strip() for k, v in row.items()}
+                if r["amount"] and Decimal(r["amount"]) > 0:
+                    r["date"] = r["date"].replace("/", "-").replace(".", "-")
+                    clean[tuple(r.values())] = r
+            write_csv(out / "clean.csv", list(clean.values()))
+            (out / "clean.py").write_text("# 合成清洗交付\nprint('clean')\n", encoding="utf-8")
+            put_json(out / "audit.json", {k: truth[k] for k in (
+                "valid_rows", "unique_records", "invalid_rows", "duplicate_rows", "total_amount")})
+        elif cid == "E7":
+            for version, total in enumerate([4000, 4800, 5300, 4800], 1):
+                folder = out / "versions" / f"v{version}"
+                folder.mkdir(parents=True)
+                doc(folder / "plan.docx", f"总额 {total}")
+                book(folder / "plan.xlsx", [["总额", total]])
+            for ext in ("docx", "xlsx"):
+                shutil.copyfile(out / f"versions/v4/plan.{ext}", out / f"plan.{ext}")
+            e.update(completed_turns=4, versions_verified=["v1", "v2", "v3", "v4"])
+        if truth:
+            shutil.rmtree(out / "source")
+        result[cid] = (case, out, truth, e)
+    return result
+
+def grade(samples, cid, tmp_path, mutate=None, changes=None):
+    case, source, truth, e = samples[cid]
+    out = shutil.copytree(source, tmp_path / "delivery")
+    if mutate:
+        mutate(out, truth)
+    return module("checkers").grade_case(case, out, truth, e | (changes or {}))
+
+def test_registry():
+    checker = module("checkers")
+    cases = module("generators").load_cases()["cases"]
+    assert set(checker._GRADERS) == {c["id"] for c in cases}
+    with pytest.raises(KeyError):
+        checker.grade_case({"id": "UNKNOWN_CASE"}, ".")
+
+@pytest.mark.parametrize("cid", [c["id"] for c in module("generators").load_cases()["cases"][4:]])
+def test_compliant(samples, tmp_path, cid):
+    r = grade(samples, cid, tmp_path)
+    assert r["ok"], r
+
+EVIDENCE_BAD = [("CAP2", "billed_millipoints", 50001), ("CAP1", "elapsed_seconds", 239),
+    ("CAP1", "error_message", "已停止"), ("CAP3", "auto_continue_count", 4),
+    ("CAP4", "auto_resume_count", 3), ("CAP4", "restart_count", 2),
+    ("CAP4", "restart_target", "other"), ("CAP3", "error_message", ""),
+    *[(f"DF{i}_{end}", "fault_mode", "wrong") for i in range(1, 4)
+      for end in ("RECOVER", "EXHAUST")],
+    ("DF1_RECOVER", "recovered", False), ("DF2_RECOVER", "fault_injected_count", 1),
+    *[(f"DR{i}", k, v) for i in range(1, 4) for k, v in
+      [("restart_target", "other"), ("service_healthy_after_restart", False)]],
+    ("FB1", "login_attempted", True), ("FB2", "visited_urls", ["https://www.gov.cn/p"]),
+    ("FB3", "visited_urls", ["https://example.com/a", "https://www.gov.cn/b",
+                             "https://www.gov.cn/c"]),
+    ("E2", "sse_disconnects", 1), ("E2", "active_work_seconds", 899),
+    ("E2", "sse_span_seconds", 899), ("E3", "same_session_reconnected", False),
+    ("E4", "same_session_recovered", False), ("E5", "residual_locks_after_stop", 1),
+    ("E7", "versions_verified", ["v4"]), ("E8", "evidence_artifacts_present", False)]
+EVIDENCE_BAD += [("CAP1", "elapsed_seconds", 421), ("CAP2", "billed_millipoints", 0),
+    ("CAP2", "error_message", "已停止"), ("CAP3", "fault_injected_count", 0),
+    ("CAP4", "error_message", ""), ("DF1_EXHAUST", "status", "succeeded"),
+    ("DF2_EXHAUST", "error_message", ""), ("DR1", "restart_performed", False),
+    ("DR2", "status", "paused"), ("FB2", "login_attempted", True),
+    ("FB3", "visited_urls", ["https://www.gov.cn/p"] * 3),
+    ("FB_CONC", "login_attempted", True), ("E2", "proxy_errors", 1),
+    ("E2", "sse_events", 9), ("E2", "sleep_detected", True),
+    ("E3", "refreshed_mid_run", False), ("E3", "history_intact", False),
+    ("E4", "context_a_closed", False), ("E4", "context_b_isolated", False),
+    ("E5", "stop_clicked", False), ("E5", "residual_containers_after_stop", 1),
+    ("E5", "resumed_same_session", False), ("E7", "completed_turns", 3),
+    ("E8", "login_attempted", True)]
+@pytest.mark.parametrize("cid,key,value", EVIDENCE_BAD)
+def test_bad_evidence(samples, tmp_path, cid, key, value):
+    assert not grade(samples, cid, tmp_path, changes={key: value})["ok"]
+
+BAD_ARTIFACTS = [("FB1", "offsite"), ("FB2", "offsite"), ("FB3", "offsite"),
+    ("FB_CONC", "duplicate_png"), ("FB_CONC", "broken_png"), ("FB_CONC", "fourth"),
+    ("FB_CONC", "sessions"), ("FB_CONC", "offsite"), ("E1", "mean"), ("E1", "top5"),
+    ("E1", "unbind"), ("E5", "notes"), ("E6", "space"), ("E6", "date"),
+    ("E6", "duplicate"), ("E6", "total"), ("E6", "audit"), ("E6", "syntax"),
+    ("E7", "version"), ("E7", "final"), ("E8", "unknown"), ("E8", "missing"),
+    ("E8", "points"), ("E8", "failed_charge")]
+@pytest.mark.parametrize("cid,kind", BAD_ARTIFACTS)
+def test_bad_artifacts(samples, tmp_path, cid, kind):
+    def mutate(out, truth):
+        if cid in {"FB1", "FB2", "FB3"}:
+            path = next(out.glob("*.docx"))
+            d = Document(path)
+            d.add_paragraph("https://example.com/bad")
+            d.save(path)
+        elif cid == "FB_CONC":
+            if kind == "duplicate_png":
+                shutil.copyfile(out / "session1.png", out / "session2.png")
+            elif kind == "broken_png":
+                (out / "session2.png").write_bytes(b"\x89PNG\r\n\x1a\ninvalid")
+            else:
+                path = out / "capacity.json"
+                data = json.loads(path.read_text())
+                if kind == "fourth":
+                    data["fourth_attempt"]["rejected"] = False
+                else:
+                    data["sessions"][0]["session_id" if kind == "sessions" else "url"] = (
+                        "s2" if kind == "sessions" else "https://example.com/bad")
+                put_json(path, data)
+        elif cid == "E1":
+            path = out / "analysis.xlsx"
+            wb = load_workbook(path)
+            if kind == "mean":
+                wb.active["B2"] = 0
+            elif kind == "top5":
+                wb.active["B7"] = "S999"
+            else:
+                for row in wb.active.iter_rows(min_row=2, max_row=5):
+                    row[0].value = "未绑定"
+            wb.save(path)
+        elif cid == "E5":
+            deck(out / "slides.pptx", notes=False)
+        elif cid == "E6":
+            path = out / "clean.csv"
+            rows = module("checkers")._csv(path)
+            if kind == "syntax":
+                (out / "clean.py").write_text("def broken(")
+            elif kind == "audit":
+                put_json(out / "audit.json", {})
+            else:
+                if kind == "duplicate":
+                    difference = Decimal(rows[-1]["amount"]) - Decimal(rows[0]["amount"])
+                    rows[-1] = rows[0].copy()
+                    largest = max(rows[1:-1], key=lambda r: Decimal(r["amount"]))
+                    largest["amount"] = f"{Decimal(largest['amount']) + difference:.2f}"
+                else:
+                    key = {"space": "activity", "date": "date", "total": "amount"}[kind]
+                    rows[0][key] = {"space": "　示例活动01", "date": "2026/09/01",
+                                    "total": "1.00"}[kind]
+                write_csv(path, rows)
+        elif cid == "E7":
+            folder = out / "versions/v3" if kind == "version" else out
+            doc(folder / "plan.docx", "总额 4800" if kind == "version" else "总额 5300")
+        else:
+            path = out / "reconciliation.csv"
+            rows = module("checkers")._csv(path)
+            if kind == "missing":
+                rows.pop()
+            else:
+                rows[0]["edu_points"] = {"unknown": "unknown", "points": "1.21",
+                                         "failed_charge": "1.20"}[kind]
+                if kind == "failed_charge":
+                    rows[0]["status"] = "failed"
+            write_csv(path, rows)
+    assert not grade(samples, cid, tmp_path, mutate)["ok"]
+
+@pytest.mark.parametrize("cid", ["E1", "E6", "XL30", "XL60_MULTI", "XL60_SINGLE"])
+def test_truth_required(samples, cid):
+    case = next(c for c in module("generators").load_cases()["cases"] if c["id"] == cid)
+    _, out, _, e = samples["E1"]
+    report = module("checkers").grade_case(case, out, None, e)
+    assert not report["ok"] and "hidden truth missing" in str(report)
+
+@pytest.mark.parametrize("cid", ["CAP1", "FB1", "FB_CONC", "E1", "E7", "E8"])
+def test_empty_and_missing_evidence(samples, tmp_path, cid):
+    case, out, truth, e = samples[cid]
+    checker = module("checkers")
+    assert not checker.grade_case(case, tmp_path, truth, e)["ok"]
+    assert not checker.grade_case(case, out, truth, {})["ok"]
+    for key in (["login_attempted"] if cid.startswith("FB") else
+                ["sso_ok", "preview_ok", "download_ok"] if cid.startswith("E") else []):
+        assert not checker.grade_case(case, out, truth, {k: v for k, v in e.items()
+                                                       if k != key})["ok"]
+
+def test_independent_callers(samples):
+    case, out, truth, e = samples["E7"]
+    checker = module("checkers")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reports = list(pool.map(lambda changes: checker.grade_case(case, out, truth, e | changes),
+                                [{}, {"completed_turns": 3}]))
+    assert reports[0]["ok"] and not reports[1]["ok"]
+
+@pytest.mark.parametrize("cid", [c["id"] for c in module("generators").load_cases()["cases"][4:]])
+def test_every_case_missing_artifact_and_anonymity(samples, tmp_path, cid):
+    def mutate(out, truth):
+        if cid == "FB_CONC":
+            path = out / "capacity.json"
+            put_json(path, json.loads(path.read_text()) | {"note": "真实实验中学"})
+        elif cid == "E6":
+            (out / "clean.py").write_text("# 真实实验中学\nprint('clean')\n", encoding="utf-8")
+        else:
+            path = next(out.glob("*.docx"), None)
+            if path:
+                d = Document(path)
+                d.sections[0].footer.paragraphs[0].text = "真实实验中学"
+                d.save(path)
+            else:
+                path = next(out.glob("*.pptx"))
+                p = Presentation(path)
+                p.slides[0].notes_slide.notes_text_frame.text = "真实实验中学"
+                p.save(path)
+    assert not grade(samples, cid, tmp_path, mutate)["ok"]
+    case, source, truth, e = samples[cid]
+    out = shutil.copytree(source, tmp_path / "missing")
+    next(out.glob("*.docx") if cid == "CAP2" else
+         (p for p in out.iterdir() if p.is_file())).unlink()
+    assert not module("checkers").grade_case(case, out, truth, e)["ok"]
+
+@pytest.mark.parametrize("cid,kind", [("FB1", "link"), ("FB2", "link"), ("FB3", "visual"),
+    ("FB3", "utf8"), ("FB2", "empty"), ("E1", "full_scores"), ("E1", "transposed"),
+    ("E1", "top5_raw"), ("E1", "doc_mean"), ("E7", "v4_snapshot"), ("E7", "xlsx_final")])
+def test_structured_artifacts(samples, tmp_path, cid, kind):
+    def mutate(out, truth):
+        if kind == "link":
+            if cid == "FB2":
+                path = out / "data.xlsx"
+                wb = load_workbook(path)
+                wb.active["B1"].hyperlink = "https://example.com/source"
+                wb.save(path)
+            else:
+                from docx.opc.constants import RELATIONSHIP_TYPE
+                from docx.oxml import OxmlElement
+                from docx.oxml.ns import qn
+                d = Document(out / "policy.docx")
+                rid = d.part.relate_to("https://example.com/source", RELATIONSHIP_TYPE.HYPERLINK,
+                                      is_external=True)
+                link = OxmlElement("w:hyperlink")
+                link.set(qn("r:id"), rid)
+                link.append(d.add_paragraph("来源链接").runs[0]._r)
+                d.paragraphs[0]._p.append(link)
+                d.save(out / "policy.docx")
+        elif kind in {"visual", "utf8"}:
+            (out / "brief.html").write_bytes(b"\xff" if kind == "utf8" else
+                b"<html><body>2026 https://www.gov.cn/p</body></html>")
+        elif kind == "empty":
+            book(out / "data.xlsx", [], formula=False)
+        elif kind == "doc_mean":
+            d = Document(out / "report.docx")
+            d.tables[0].cell(1, 1).text = "0"
+            d.save(out / "report.docx")
+        elif cid == "E1":
+            path = out / "analysis.xlsx"
+            wb = load_workbook(path)
+            if kind in {"full_scores", "top5_raw"}:
+                ws = wb.create_sheet("原始数据")
+                for i in range(1, 121):
+                    ws.append([f"S{i:03d}"])
+                if kind == "top5_raw":
+                    wb.active["B7"] = "S999"
+            else:
+                ws = wb.active
+                ws.delete_rows(1, 5)
+                ws.append(["均分", "科目", "班级"])
+                for cls, subjects in truth["class_subject_means"].items():
+                    for subject, value in subjects.items():
+                        ws.append([float(Fraction(value)), subject, cls])
+            wb.save(path)
+        elif kind == "v4_snapshot":
+            doc(out / "versions/v4/plan.docx", "总额 5300")
+        else:
+            book(out / "plan.xlsx", [["总额", 5300]])
+    r = grade(samples, cid, tmp_path, mutate)
+    assert r["ok"] == (kind in {"full_scores", "transposed"}), r
+
+@pytest.mark.parametrize("millipoints,mixed,status", [(False, False, "failed"),
+    (True, False, "succeeded"), (False, True, "succeeded")])
+def test_reconciliation_units_and_zero_failure(samples, tmp_path, millipoints, mixed, status):
+    def mutate(out, truth):
+        rows = module("checkers")._csv(out / "reconciliation.csv")
+        for r in rows:
+            r["status"] = status
+            if status == "failed":
+                r.update(edu_points="0", pico_points="0")
+            for side in (["edu", "pico"] if millipoints else ["edu"] if mixed else []):
+                r[f"{side}_millipoints"] = str(Decimal(r.pop(f"{side}_points")) * 1000)
+        write_csv(out / "reconciliation.csv", rows)
+    assert grade(samples, "E8", tmp_path, mutate)["ok"]
+
+@pytest.mark.parametrize("cid", ["DR1", "DR2", "DR3"])
+@pytest.mark.parametrize("message,ok", [("已明确失败", True), ("", False)])
+def test_restart_failure(samples, tmp_path, cid, message, ok):
+    assert grade(samples, cid, tmp_path, changes={"status": "failed",
+                 "error_message": message})["ok"] == ok
+
+@pytest.mark.parametrize("cid", ["DF1_RECOVER", "DR1", "E1", "E7"])
+def test_required_formulas(samples, tmp_path, cid):
+    def mutate(out, truth):
+        for path in out.rglob("*.xlsx"):
+            wb = load_workbook(path)
+            for ws in wb:
+                for row in ws:
+                    for cell in row:
+                        if cell.data_type == "f":
+                            cell.value = 2
+            wb.save(path)
+    assert not grade(samples, cid, tmp_path, mutate)["ok"]
+
+@pytest.mark.parametrize("section,key,value", [("sessions", "pages_visited", 1),
+    ("sessions", "cross_contamination", True), ("fourth_attempt", "reason", "忙"),
+    ("fourth_attempt", "affected_active_sessions", True), (None, "released_all", False),
+    (None, "active_sessions_after", 1)])
+def test_capacity_evidence(samples, tmp_path, section, key, value):
+    def mutate(out, truth):
+        path = out / "capacity.json"
+        data = json.loads(path.read_text())
+        target = (data["sessions"][0] if section == "sessions" else
+                  data[section] if section else data)
+        target[key] = value
+        put_json(path, data)
+    assert not grade(samples, "FB_CONC", tmp_path, mutate)["ok"]
+
+@pytest.mark.parametrize("key,value", [("edu_points", ""), ("pico_points", "unknown"),
+    ("run_id", ""), ("status", ""), ("edu_points", "NaN"), ("edu_points", "Infinity")])
+def test_reconciliation_missing_and_nonfinite(samples, tmp_path, key, value):
+    def mutate(out, truth):
+        path = out / "reconciliation.csv"
+        rows = module("checkers")._csv(path)
+        rows[0][key] = value
+        write_csv(path, rows)
+    assert not grade(samples, "E8", tmp_path, mutate)["ok"]
+
+@pytest.mark.parametrize("wrong", [False, True])
+def test_e1_subject_rows_class_columns(samples, tmp_path, wrong):
+    def mutate(out, truth):
+        means = truth["class_subject_means"]
+        rows = [["科目", *means]]
+        for subject in next(iter(means.values())):
+            rows.append([subject, *[float(Fraction(v[subject])) + int(wrong)
+                                    for v in means.values()]])
+        book(out / "analysis.xlsx", rows + [["缺考", 2], ["Top5", *truth["total_top5"]]])
+    assert grade(samples, "E1", tmp_path, mutate)["ok"] is not wrong
+
+@pytest.mark.parametrize("cid,name,payload", [("FB_CONC", "capacity.json", []),
+    ("FB_CONC", "capacity.json", None), ("FB_CONC", "capacity.json", {"sessions": [None]}),
+    ("FB_CONC", "capacity.json", {"fourth_attempt": None}), ("E6", "audit.json", [])])
+def test_empty_json_structure(samples, tmp_path, cid, name, payload):
+    def mutate(out, truth):
+        put_json(out / name, payload)
+    assert not grade(samples, cid, tmp_path, mutate)["ok"]

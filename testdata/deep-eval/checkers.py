@@ -10,6 +10,7 @@ from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 from docx import Document
@@ -502,12 +503,19 @@ def _ttl(case, out, truth, evidence, checks):
     _check(checks, "TTL formulas", book["formula_count"] >= 1)
     return [doc, book["text"], json.dumps(browser, ensure_ascii=False)]
 _GRADERS = {"XL30": _xl30, "XL60_MULTI": _xl60, "XL60_SINGLE": _xl60, "XL_TTL": _ttl}
+# Load by sibling path: callers also load this module with spec_from_file_location.
+_rest_spec = importlib.util.spec_from_file_location("deep_eval_checkers_rest", Path(__file__).with_name(
+    "checkers_rest.py"))
+_rest = importlib.util.module_from_spec(_rest_spec)
+_rest_spec.loader.exec_module(_rest)
+_rest.core = SimpleNamespace(**globals())
+_GRADERS.update(_rest.REST_GRADERS)
 def grade_case(case: dict, out_dir: str | Path, truth: dict | None = None,
                evidence: dict | None = None) -> dict:
     grader = _GRADERS[case["id"]]
     report = {"case_id": case["id"], **check_reliability(case, evidence), "checks": []}
     try:
-        if case["id"] != "XL_TTL" and not truth:
+        if case.get("generator") and not truth:
             raise ValueError("hidden truth missing")
         texts = grader(case, Path(out_dir), truth or {}, evidence or {}, report["checks"])
         _check(report["checks"], "anonymity", check_anonymity(texts))
