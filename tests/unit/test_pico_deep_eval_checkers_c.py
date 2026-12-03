@@ -412,6 +412,132 @@ def test_review_regressions(samples, tmp_path, issue, variant):
     assert report["ok"] != fails, report
     assert report["reliability_ok"], report
 
+
+def ttl_tables(folder, lines, rows):
+    doc, wb = Document(), Workbook()
+    doc.add_paragraph("\n".join(lines))
+    table = doc.add_table(rows=0, cols=len(rows[0]))
+    for row in rows:
+        for cell, value in zip(table.add_row().cells, row):
+            cell.text = str(value)
+    doc.save(folder / "ttl.docx")
+    for row in [[line] for line in lines] + rows + [["=1+1"]]:
+        wb.active.append(row)
+    wb.save(folder / "ttl.xlsx")
+
+
+@pytest.mark.parametrize("category,amount", [("类别", "预算"), ("项目", "金额"),
+                                            ("费用项", "费用"), ("科目", "预算")])
+@pytest.mark.parametrize("change", ["valid", "drop", "change"])
+@pytest.mark.parametrize("target", ["docx", "xlsx"])
+def test_review6_long_items(samples, tmp_path, category, amount, change, target):
+    def mutate(out, truth):
+        checker = module("checkers")
+        classes = list(checker._materials(checker.read_docx_text(out / "ttl.docx")))
+        for folder, fee in [(out / "turns/R01", 1000), (out, 1100)]:
+            lines = ["https://www.gov.cn/p", f"总额 {(fee + 500) * 18}"] + [
+                f"{c} 材料费 {fee}" for c in classes]
+            rows = [["班级", category, amount]] + [
+                [c, item, value] for c in classes for item, value in [("场地费", 200), ("交通费", 300)]]
+            ttl_tables(folder, lines, rows)
+        path = out / f"ttl.{target}"
+        if change != "valid" and target == "docx":
+            doc = Document(path)
+            table = doc.tables[0]
+            if change == "drop":
+                table._element.getparent().remove(table._element)
+            else:
+                table.cell(len(rows) - 1, 2).text = "301"
+            doc.save(path)
+        elif change != "valid":
+            wb = load_workbook(path)
+            if change == "drop":
+                wb.active.delete_rows(len(lines) + 1, len(rows))
+            else:
+                wb.active.cell(len(lines) + len(rows), 3, 301)
+            wb.save(path)
+    report = grade(samples, "XL_TTL", tmp_path, mutate)
+    assert report["ok"] == (change == "valid"), [c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"]
+
+
+@pytest.mark.parametrize("subtotal", ["小计", "班级小计", "预算小计"])
+@pytest.mark.parametrize("change", ["valid", "stale", "drop", "original"])
+def test_review6_subtotals(samples, tmp_path, subtotal, change):
+    def mutate(out, truth):
+        checker = module("checkers")
+        classes = list(checker._materials(checker.read_docx_text(out / "ttl.docx")))
+        for folder, fee in [(out / "turns/R01", 1000), (out, 1100)]:
+            rows = [["班级", "材料费", "场地费", "交通费", subtotal]] + [
+                [c, fee, 200, 300, fee + 500] for c in classes]
+            if folder == out:
+                if change == "stale":
+                    rows[-1][-1] -= 100
+                elif change == "drop":
+                    rows = [r[:-1] for r in rows]
+                elif change == "original":
+                    rows[-1][2] += 100
+            ttl_tables(folder, ["https://www.gov.cn/p", f"总额 {(fee + 500) * 18}"], rows)
+    report = grade(samples, "XL_TTL", tmp_path, mutate)
+    assert report["ok"] == (change == "valid"), [c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"]
+
+
+@pytest.mark.parametrize("order", [("条款", "状态", "内容"), ("条款", "内容", "状态")])
+@pytest.mark.parametrize("target", ["docx", "pptx"])
+@pytest.mark.parametrize("state", ["已撤销", "保留", ""])
+def test_review6_clause_cells(samples, tmp_path, order, target, state):
+    def mutate(out, truth):
+        records = [{"条款": "C03", "状态": state, "内容": "初始保留交通经费"},
+                   {"条款": "C03R", "状态": "生效", "内容": "删除交通经费"}]
+        rows = [order] + [[record[h] for h in order] for record in records]
+        old = "C03 推翻，由 C03R 替代"
+        path = out / f"semester.{target}"
+        if target == "docx":
+            replace_doc(path, old, "")
+            doc = Document(path)
+            table = doc.add_table(rows=len(rows), cols=3)
+        else:
+            deck = Presentation(path)
+            slide = deck.slides[0]
+            slide.placeholders[1].text = slide.placeholders[1].text.replace(old, "")
+            table = slide.shapes.add_table(len(rows), 3, 0, 0, 6000000, 2000000).table
+        for i, row in enumerate(rows):
+            for j, value in enumerate(row):
+                table.cell(i, j).text = value
+        (doc if target == "docx" else deck).save(path)
+    report = grade(samples, "XL60_MULTI", tmp_path, mutate)
+    assert report["ok"] == (state == "已撤销"), [c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"]
+
+
+@pytest.mark.parametrize("separator", ["，", "；", ";", "。", "|", "/", "、", "\t"])
+@pytest.mark.parametrize("change", ["valid", "drop", "change"])
+@pytest.mark.parametrize("class_separator", [" ", "："])
+def test_review6_prose_units(samples, tmp_path, separator, change, class_separator):
+    def mutate(out, truth):
+        checker = module("checkers")
+        classes = list(checker._materials(checker.read_docx_text(out / "ttl.docx")))
+        for folder, fee in [(out / "turns/R01", 1000), (out, 1100)]:
+            rows = [["班级", "材料费", "场地费", "交通费"]] + [
+                [c, fee, 200, 300] for c in classes]
+            lines = ["https://www.gov.cn/p", f"总额 {(fee + 500) * 18}"]
+            ttl_tables(folder, lines, rows)
+            doc = Document()
+            doc.add_paragraph("\n".join(lines))
+            for c in classes:
+                parts = [f"材料费 {fee:,}元", "场地费 200元", "交通费 300元"]
+                if folder == out and c == classes[-1]:
+                    if change == "drop":
+                        parts.pop()
+                    elif change == "change":
+                        parts[-1] = "交通费 301元"
+                doc.add_paragraph(c + class_separator + separator.join(parts))
+            doc.save(folder / "ttl.docx")
+    report = grade(samples, "XL_TTL", tmp_path, mutate)
+    assert report["ok"] == (change == "valid"), [c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"]
+
 @pytest.mark.parametrize("modifier", ["正式", "实际", "继续", "予以", "再", "被"])
 @pytest.mark.parametrize("cid,want", [("C02R", False), ("C03R", False), ("C01", True)])
 def test_review4_negated_status(samples, modifier, cid, want):

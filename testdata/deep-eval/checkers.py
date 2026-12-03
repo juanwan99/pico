@@ -127,8 +127,9 @@ def _scope_in(text, scope):
 def _label_tables(text):
     lines, heading, header = [], "", []
     for line in text.splitlines():
-        cells = line.rstrip("\t").split("\t")
-        labels = r"均分|平均分|及格率|优秀率|.*预算|.*总额.*|总金额|材料费|(?:现行)?状态"
+        cells = line.split("\t")
+        labels = (r"均分|平均分|及格率|优秀率|.*预算|.*总额.*|总金额|材料费|(?:现行)?状态"
+                  r"|类别|项目|费用项|科目|金额|费用")
         if len(cells) == 1:
             data = re.sub(r"示例年级\d+(?:-\d+班)?|示例班\d+", "", line)
             if re.search(NUMBER, data):
@@ -147,9 +148,16 @@ def _label_tables(text):
                 line = "\n".join(f"{context} {h} {cells[0]} {v}"
                                  for h, v in zip(header[1:], cells[1:]))
             else:
-                line = heading + " " + " ".join(
-                    f"{h}：{v}" if re.fullmatch(r"(?:现行)?状态", h.strip()) else f"{h} {v}"
-                    for h, v in zip(header, cells))
+                category = next((i for i, h in enumerate(header) if
+                                 re.fullmatch("类别|项目|费用项|科目", h.strip())), None)
+                amount = next((i for i, h in enumerate(header) if
+                               re.fullmatch("预算|金额|费用", h.strip())), None)
+                paired = {category, amount} if category is not None and amount is not None else set()
+                fields = [f"{h}：{v}" if re.fullmatch(r"(?:现行)?状态", h.strip()) else f"{h} {v}"
+                          for i, (h, v) in enumerate(zip(header, cells)) if i not in paired]
+                if paired:
+                    fields.append(f"{cells[category]} {cells[amount]}")
+                line = heading + " " + "\t".join(fields)
         elif re.search("总额|预算|金额", heading) and re.fullmatch(NUMBER, cells[-1]):
             line = " ".join(cells[:-1]) + " " + heading + " " + cells[-1]
         lines.append(re.sub(rf"\t+(?={NUMBER}(?:\t|$))", " ", line))
@@ -210,7 +218,7 @@ def _rank_ids(rows, direction):
 def _materials(text):
     result = {}
     for line in _label_tables(text).splitlines():
-        for m in re.finditer(rf"(\S+)\s+材料费{AMOUNT}", line):
+        for m in re.finditer(rf"(\S+?)(?:\s*[:：]\s*|\s+)材料费{AMOUNT}", line):
             if not re.fullmatch(r"全校|合计|总计|.*年级\d*", m[1]):
                 result.setdefault(m[1], set()).update(_numbers(m[2]))
     return result
@@ -218,12 +226,13 @@ def _class_amounts(text, classes):
     result = {}
     for line in _label_tables(text).splitlines():
         scopes = sorted((m for c in classes for m in re.finditer(
-            rf"(?<!\S){re.escape(c)}(?=\s)", line)), key=lambda m: m.start())
+            rf"(?<!\S){re.escape(c)}(?=\s|[:：])", line)), key=lambda m: m.start())
         for i, scope in enumerate(scopes):
             body = line[scope.end():scopes[i + 1].start() if i + 1 < len(scopes) else len(line)]
-            for m in re.finditer(rf"([^\s\d:：=（）()]+){AMOUNT}", body):
-                if not re.fullmatch(rf"{TOTAL_LABEL}|预算|金额", m[1]):
-                    result.setdefault((scope[0], m[1]), set()).update(_numbers(m[2]))
+            for field in re.split(r"[，；;。|/、\t]|(?<!\d),|,(?!\d)", body):
+                for m in re.finditer(rf"([^\s\d:：=（）()]+){AMOUNT}\s*(?:万元|元)?", field):
+                    if not re.fullmatch(rf"{TOTAL_LABEL}|预算|金额", m[1]):
+                        result.setdefault((scope[0], m[1]), set()).update(_numbers(m[2]))
     return result
 def _raw_scores(rows, source):
     keys = list(source[0])
@@ -336,15 +345,19 @@ def _clauses_ok(text, truth):
             body = field[group.end():groups[i + 1].start() if i + 1 < len(groups) else len(field)]
             # An explicit status field/annotation describes the clause's state;
             # verbs in its preceding content (e.g. 保留交通经费) describe the rule.
-            body = re.split(r"(?:现行)?状态\s*[:：]", body)[-1]
-            columns = body.split("\t")
-            if len(columns) > 1 and re.fullmatch(state_value, columns[-1]):
-                body = columns[-1]
+            status = re.search(r"(?:现行)?状态\s*[:：]([^\t，,；;。]*)", body)
+            if status:
+                body = status[1]
+            else:
+                columns = body.split("\t")
+                if len(columns) > 1 and re.fullmatch(state_value, columns[-1]):
+                    body = columns[-1]
             annotations = [s for s in re.findall(r"[（(]([^（）()]+)[）)]", body)
                            if re.fullmatch(state_value, s)]
             if annotations:
                 body = " ".join(annotations)
-            values = [not re.fullmatch(inactive, s) for s in re.findall(action, prefix + body)]
+            values = [not re.fullmatch(inactive, s) for s in re.findall(
+                action, body if status else prefix + body)]
             for c in re.findall(cid, group[0]):
                 states.setdefault(c, []).extend(values)
     wanted = {c: True for c in truth["retained_clause_ids"]} | {
@@ -440,7 +453,8 @@ def _ttl(case, out, truth, evidence, checks):
                and all(len(v) == 1 for v in current.values()))
         amounts = _class_amounts(text, baseline[0])
         _check(checks, f"TTL original items:{i}", valid_details and all(
-            amounts.get(key) == {v + (100 if key[1] == "材料费" else 0) for v in values}
+            amounts.get(key) == {v + (100 if key[1] in {
+                "材料费", "小计", "班级小计", "预算小计"} else 0) for v in values}
             for key, values in details[0].items()))
         _check(checks, f"TTL total:{i}", valid_total and _school_totals(text) == {
             v + 1800 for v in totals[0]})
