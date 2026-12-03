@@ -426,6 +426,171 @@ def ttl_tables(folder, lines, rows):
     wb.save(folder / "ttl.xlsx")
 
 
+@pytest.mark.parametrize("issue,variant", [(1, v) for v in
+    ["valid", "交通费", "预备金费", "redistribute"]] + [(2, v) for v in
+    ["optional", "class", "category", "amount"]] + [(6, v) for v in
+    ["valid", "wrong", "unknown", "blank_scope"]] + [(8, v) for v in
+    ["项目/预算", "费用项/费用", "科目/金额", "类别/预算", "wrong"]])
+def test_review7_csv(samples, tmp_path, issue, variant):
+    def mutate(out, truth):
+        path = out / "semester.csv"
+        rows = csv_rows(path)
+        if issue == 1:
+            if variant == "valid":
+                rows = [r | {"category": r["category"] + "费"} if
+                        r["category"] in {"材料", "场地"} else r for r in rows]
+            elif variant == "redistribute":
+                rows[0]["amount"] = str(int(rows[0]["amount"]) + 1)
+                rows[1]["amount"] = str(int(rows[1]["amount"]) - 1)
+            else:
+                rows[0]["category"] = variant
+        elif issue == 2:
+            names = ["grade", "class", "category", "amount", "status"]
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(names)
+                for i, row in enumerate(rows):
+                    values = [row[k] for k in names]
+                    writer.writerow(values[:names.index("status" if variant == "optional"
+                                                       else variant)] if i == 0 else values)
+            return
+        elif issue == 6:
+            for scope, gold in truth["by_grade"].items():
+                rows += [{"grade": scope, "class": "", "category": item, "amount": str(value),
+                          "status": "有效", "kind": "summary"}
+                         for item, value in gold["revised_items"].items()]
+            if variant == "wrong":
+                rows[-1]["amount"] = str(int(rows[-1]["amount"]) + 1)
+            elif variant in {"unknown", "blank_scope"}:
+                rows.append(rows[0] | {"class": "示例额外班" if variant == "unknown" else "",
+                                       "grade": "", "amount": "100"})
+            rows = [{k: v for k, v in r.items() if k != "kind"} for r in rows]
+        else:
+            category, amount = ("项目", "预算") if variant == "wrong" else variant.split("/")
+            names = {"grade": "年级", "class": "班级", "category": category,
+                     "amount": amount, "status": "状态"}
+            if variant == "wrong":
+                rows[0]["amount"] = "1"
+            rows = [{names.get(k, k): v for k, v in r.items()} for r in rows]
+        csv_write(path, rows)
+    report = grade(samples, "XL60_MULTI", tmp_path, mutate)
+    valid = variant in {"valid", "optional"} or "/" in variant
+    assert report["ok"] == valid, [c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"]
+
+
+@pytest.mark.parametrize("layout", ["subject_rows", "subject_columns"])
+@pytest.mark.parametrize("wrong", ["valid", "期中", "月考", "期末"])
+def test_review7_exam_columns(samples, tmp_path, layout, wrong):
+    def mutate(out, truth):
+        path = out / "control.xlsx"
+        wb = load_workbook(path)
+        for row in wb.active:
+            if "均分" in str(row[0].value):
+                row[0].value = None
+        ws = wb.create_sheet("三考统计")
+        metrics = [("均分", "mean"), ("及格率", "pass_rate"), ("优秀率", "excellent_rate")]
+        subjects = list(truth["exams"]["期末"]["subject"])
+        columns = [(s, e, label, key) for s in
+                   (subjects if layout == "subject_columns" else [None])
+                   for e in truth["exams"] for label, key in metrics]
+        ws.append(["范围", *([] if layout == "subject_columns" else ["科目"]),
+                   *[(s or "") + e + label for s, e, label, _ in columns]])
+        for scope in ["全校", *truth["exams"]["期末"]["grade"]]:
+            for subject in ([None] if layout == "subject_columns" else subjects):
+                values = []
+                for s, exam, _, key in columns:
+                    s = s or subject
+                    gold = truth["exams"][exam]
+                    gold = gold["subject"] if scope == "全校" else gold["grade"][scope]
+                    value = float(Fraction(gold[s][key]))
+                    if exam == wrong and scope == "全校" and s == subjects[-1] and key == "mean":
+                        value = 0
+                    values.append(value)
+                ws.append([scope, *([] if subject is None else [subject]), *values])
+        wb.save(path)
+    report = grade(samples, "XL30", tmp_path, mutate)
+    assert report["ok"] == (wrong == "valid"), [c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"]
+
+
+@pytest.mark.parametrize("target", ["docx", "xlsx"])
+@pytest.mark.parametrize("historical", [True, False])
+def test_review7_history_table(samples, tmp_path, target, historical):
+    def mutate(out, truth):
+        title = "初始总额对照" if historical else "当前总额"
+        rows = [["范围", "总额"], ["全校", truth["initial_budget"]]]
+        path = out / f"semester.{target}"
+        old = f"初始总额对照 {truth['initial_budget']}"
+        if target == "docx":
+            replace_doc(path, old, title)
+            doc = Document(path)
+            table = doc.add_table(rows=0, cols=2)
+            for row in rows:
+                for cell, value in zip(table.add_row().cells, row):
+                    cell.text = str(value)
+            doc.save(path)
+        else:
+            wb = load_workbook(path)
+            for row in wb.active:
+                if row[0].value == old:
+                    row[0].value = None
+            ws = wb.create_sheet("预算对照")
+            for row in [[title], *rows]:
+                ws.append(row)
+            wb.save(path)
+    report = grade(samples, "XL60_MULTI", tmp_path, mutate)
+    assert report["ok"] == historical, [c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"]
+
+
+@pytest.mark.parametrize("change", ["valid", "material", "venue", "missing_class"])
+def test_review7_material_column(samples, tmp_path, change):
+    def mutate(out, truth):
+        checker = module("checkers")
+        classes = list(checker._materials(checker.read_docx_text(out / "ttl.docx")))
+        for folder, fee in [(out / "turns/R01", 1000), (out, 1100)]:
+            rows = [["班级", "场地费", "材料费", "交通费"]] + [
+                [c, 200, fee, 300] for c in classes]
+            if folder == out:
+                if change == "missing_class":
+                    rows.pop()
+                elif change != "valid":
+                    rows[-1][2 if change == "material" else 1] += 1
+            ttl_tables(folder, ["https://www.gov.cn/p", f"总额 {(fee + 500) * 18}"], rows)
+    report = grade(samples, "XL_TTL", tmp_path, mutate)
+    assert report["ok"] == (change == "valid"), [c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"]
+
+
+@pytest.mark.parametrize("layout", ["long", "wide"])
+@pytest.mark.parametrize("change", ["valid", "drop", "wrong"])
+def test_review7_raw_headers(samples, tmp_path, layout, change):
+    def mutate(out, truth):
+        path = out / "control.xlsx"
+        wb = load_workbook(path)
+        records = list(wb["原始成绩"].values)
+        del wb["原始成绩"]
+        ws = wb.create_sheet("原始成绩")
+        if layout == "wide":
+            records = [[*records[0][:4], *[e + "_" + s for e in truth["exams"]
+                                          for s in records[0][5:]]]] + [
+                [*records[i][:4], *[v for r in records[i:i + 3] for v in r[5:]]]
+                for i in range(1, len(records), 3)]
+        names = {"id": "编号", "name": "姓名", "grade": "年级", "class": "班级", "exam": "考试"}
+        ws.append([names.get(k, k) for k in records[0]])
+        for row in records[1:]:
+            ws.append(row)
+        if change == "drop":
+            ws.delete_rows(2)
+        elif change == "wrong":
+            ws.cell(2, 6 if layout == "long" else 5, 0)
+        wb.save(path)
+    report = grade(samples, "XL30", tmp_path, mutate)
+    assert report["ok"] == (change == "valid"), [c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"]
+
+
 @pytest.mark.parametrize("category,amount", [("类别", "预算"), ("项目", "金额"),
                                             ("费用项", "费用"), ("科目", "预算")])
 @pytest.mark.parametrize("change", ["valid", "drop", "change"])

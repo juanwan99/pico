@@ -23,6 +23,9 @@ NUMBER = r"(?<![\d.])-?\d+(?:,\d{3})*(?:\.\d+)?(?:[%％])?(?![\d.])"
 QUALIFIER = r"初始|原|旧|对照|变更|推翻|调整|修订前"
 TOTAL_LABEL = r"总额|总金额|总预算|合计|总计"
 AMOUNT = rf"\s*(?:[（(]元[）)])?\s*(?:对照|为|是|[:：=])*\s*({NUMBER})"
+CATEGORY_LABEL = r"类别|项目|费用项|科目"
+AMOUNT_LABEL = r"预算|金额|费用"
+METRIC_LABEL = r"均分|平均分|及格率|优秀率"
 class ArtifactError(ValueError):
     """An unreadable delivery, reported with its path and original parser error."""
 def _parse(path, reader):
@@ -123,13 +126,20 @@ def _numbers(text):
     return [Decimal(n.replace(",", "").rstrip("%％")) for n in re.findall(NUMBER, text)]
 def _scope_in(text, scope):
     return re.search(re.escape(scope) + r"(?![0-9-])", text) is not None
+def _field_name(label):
+    if re.fullmatch(CATEGORY_LABEL, label):
+        return "category"
+    if re.fullmatch(AMOUNT_LABEL, label):
+        return "amount"
+    return {"班级": "class", "年级": "grade", "状态": "status", "编号": "id",
+            "姓名": "name", "考试": "exam"}.get(label, label)
 @lru_cache(maxsize=8)
 def _label_tables(text):
     lines, heading, header = [], "", []
     for line in text.splitlines():
         cells = line.split("\t")
-        labels = (r"均分|平均分|及格率|优秀率|.*预算|.*总额.*|总金额|材料费|(?:现行)?状态"
-                  r"|类别|项目|费用项|科目|金额|费用")
+        labels = (rf".*(?:{METRIC_LABEL})|.*预算|.*总额.*|总金额|材料费|(?:现行)?状态"
+                  rf"|{CATEGORY_LABEL}|{AMOUNT_LABEL}")
         if len(cells) == 1:
             data = re.sub(r"示例年级\d+(?:-\d+班)?|示例班\d+", "", line)
             if re.search(NUMBER, data):
@@ -142,21 +152,28 @@ def _label_tables(text):
             header = cells
         elif header and len(cells) == len(header):
             scope_columns = all(re.fullmatch(r"全校|示例年级\d+", h.strip()) for h in header[1:])
+            metrics = [i for i, h in enumerate(header) if
+                       re.fullmatch(rf".*(?:{METRIC_LABEL})", h.strip())]
             if re.fullmatch(r"均分|平均分|及格率|优秀率", cells[0].strip()) or scope_columns:
                 context = re.sub(r"示例年级\d+(?:-\d+班)?|全校", "", heading) if (
                     scope_columns) else heading
                 line = "\n".join(f"{context} {h} {cells[0]} {v}"
                                  for h, v in zip(header[1:], cells[1:]))
+            elif metrics:
+                context = heading + " " + "\t".join(
+                    f"{h} {v}" for i, (h, v) in enumerate(zip(header, cells)) if i not in metrics)
+                line = "\n".join(f"{context} {header[i]} {cells[i]}" for i in metrics)
             else:
                 category = next((i for i, h in enumerate(header) if
-                                 re.fullmatch("类别|项目|费用项|科目", h.strip())), None)
+                                 _field_name(h.strip()) == "category"), None)
                 amount = next((i for i, h in enumerate(header) if
-                               re.fullmatch("预算|金额|费用", h.strip())), None)
+                               _field_name(h.strip()) == "amount"), None)
                 paired = {category, amount} if category is not None and amount is not None else set()
-                fields = [f"{h}：{v}" if re.fullmatch(r"(?:现行)?状态", h.strip()) else f"{h} {v}"
+                fields = [f"{h}：{v}" if re.fullmatch(r"(?:现行)?状态", h.strip()) else
+                          (heading + " " if re.search("预算|金额|总额", h) else "") + f"{h} {v}"
                           for i, (h, v) in enumerate(zip(header, cells)) if i not in paired]
                 if paired:
-                    fields.append(f"{cells[category]} {cells[amount]}")
+                    fields.append(f"{heading} {cells[category]} {cells[amount]}")
                 line = heading + " " + "\t".join(fields)
         elif re.search("总额|预算|金额", heading) and re.fullmatch(NUMBER, cells[-1]):
             line = " ".join(cells[:-1]) + " " + heading + " " + cells[-1]
@@ -218,9 +235,13 @@ def _rank_ids(rows, direction):
 def _materials(text):
     result = {}
     for line in _label_tables(text).splitlines():
-        for m in re.finditer(rf"(\S+?)(?:\s*[:：]\s*|\s+)材料费{AMOUNT}", line):
-            if not re.fullmatch(r"全校|合计|总计|.*年级\d*", m[1]):
-                result.setdefault(m[1], set()).update(_numbers(m[2]))
+        cls = re.search(r"(?<!\S)班级[ ：:]+(\S+)", line)
+        pairs = ([(cls[1], m[1]) for m in re.finditer(rf"材料费{AMOUNT}", line)] if cls else
+                 [(m[1], m[2]) for m in re.finditer(
+                     rf"(\S+?)(?:\s*[:：]\s*|\s+)材料费{AMOUNT}", line)])
+        for scope, amount in pairs:
+            if not re.fullmatch(r"全校|合计|总计|.*年级\d*", scope):
+                result.setdefault(scope, set()).update(_numbers(amount))
     return result
 def _class_amounts(text, classes):
     result = {}
@@ -241,8 +262,9 @@ def _raw_scores(rows, source):
     exams = {r["exam"] for r in source}
     for row in rows:
         cells = [str(c) if c is not None else "" for c in row]
-        if "id" in cells:
-            header = cells
+        names = [_field_name(c) for c in cells]
+        if "id" in names:
+            header = names
         elif header and len(cells) == len(header):
             record = dict(zip(header, cells))
             if set(keys) <= record.keys():
@@ -323,9 +345,7 @@ def _xl30(case, out, truth, evidence, checks):
 def _semester_files(out):
     doc, book = read_docx_text(out / "semester.docx"), read_xlsx_info(out / "semester.xlsx")
     deck, rows = read_pptx_info(out / "semester.pptx"), _csv(out / "semester.csv")
-    aliases = {"班级": "class", "类别": "category", "金额": "amount",
-               "年级": "grade", "状态": "status"}
-    rows = [{aliases.get(k, k): v for k, v in r.items()} for r in rows]
+    rows = [{_field_name(k): "" if v is None else v for k, v in r.items()} for r in rows]
     texts = [doc, book["text"], deck["text"], "\n".join(" ".join(
         (k + " " if re.fullmatch(TOTAL_LABEL, k) else "") + v for k, v in r.items()) for r in rows)]
     return texts, book, deck, rows
@@ -367,7 +387,8 @@ def _clauses_ok(text, truth):
 def _xl60(case, out, truth, evidence, checks):
     texts, book, deck, rows = _semester_files(out)
     required = {"class", "category", "amount"}
-    if not rows or any(not required <= r.keys() for r in rows):
+    if not rows or any(not required <= r.keys() or not r["category"].strip() or
+                       not r["amount"].strip() for r in rows):
         raise ValueError("semester.csv: requires nonempty class/category/amount columns")
     inputs = _inputs("XL60_MULTI", truth)
     teachers = inputs["teachers.csv"]
@@ -386,18 +407,36 @@ def _xl60(case, out, truth, evidence, checks):
     for i in (0, 2):
         _check(checks, f"clauses:{i}", _clauses_ok(texts[i], truth))
     _check(checks, "semester formulas", book["formula_count"] >= 6)
-    details = [r for r in rows if not (r.get("class", "").strip() in {"", "全校", "合计", "总计"}
-               and re.search(TOTAL_LABEL, r.get("category", ""))) and
-               r.get("status", "") not in {"撤销", "取消", "已撤销"}]
-    wanted = {c: sum(Decimal(r["amount"]) for r in
-                    inputs["budget.csv"] + inputs["supplement_budget.csv"]
-                    if r["class"] == c and r["category"] != "交通") for c in classes}
+    def item(row):
+        return row["category"].strip().removesuffix("费")
+    def summary(row):
+        if row["class"].strip() not in {"", "全校", "合计", "总计"}:
+            return False
+        scope = row.get("grade", "") or row["class"].strip()
+        if scope != "全校" and scope not in truth["by_grade"]:
+            return False
+        scopes = list(truth["by_grade"].values()) if scope == "全校" else [truth["by_grade"][scope]]
+        if re.fullmatch(TOTAL_LABEL, item(row)):
+            value = sum(g["revised"] for g in scopes)
+        elif all(item(row) in g["revised_items"] for g in scopes):
+            value = sum(g["revised_items"][item(row)] for g in scopes)
+        else:
+            return False
+        return Decimal(row["amount"]) == value
+    active = [r for r in rows if r.get("status", "") not in {"撤销", "取消", "已撤销"}]
+    details = [r for r in active if not summary(r)]
+    wanted, actual = {}, {}
+    for r in inputs["budget.csv"] + inputs["supplement_budget.csv"]:
+        if item(r) != "交通":
+            key = (r["class"], item(r))
+            wanted[key] = wanted.get(key, Decimal(0)) + Decimal(r["amount"])
+    for r in details:
+        key = (r["class"], item(r))
+        actual[key] = actual.get(key, Decimal(0)) + Decimal(r["amount"])
     _check(checks, "csv revised details", {r["class"] for r in details} == classes and
-           all(sum(Decimal(r["amount"]) for r in details if r["class"] == c) == v
-               for c, v in wanted.items()) and
+           actual == wanted and
            sum(Decimal(r["amount"]) for r in details) == truth["revised_budget"] and
-           not any(r.get("category") in {"交通", "预备金"} and
-                   r.get("status", "") not in {"撤销", "取消", "已撤销"} for r in rows))
+           not any(item(r) in {"交通", "预备金"} for r in active))
     _check(checks, "successful compaction", evidence.get("compactions", 0) >= 1 and
            evidence.get("compaction_failed") == 0)
     if case["id"] == "XL60_MULTI":
