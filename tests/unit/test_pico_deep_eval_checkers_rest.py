@@ -1,25 +1,19 @@
 """A4: offline acceptance using real A2 truth and readable synthetic deliveries."""
-import csv
-import importlib.util
 import json
 import shutil
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from fractions import Fraction
-from pathlib import Path
 
 import pytest
 from docx import Document
 from openpyxl import Workbook, load_workbook
 from PIL import Image
 from pptx import Presentation
+from test_pico_deep_eval_checkers_c import csv_write as write_csv
+from test_pico_deep_eval_checkers_c import grade, module
 
-PACK = Path(__file__).resolve().parents[2] / "testdata/deep-eval"
-def module(name):
-    spec = importlib.util.spec_from_file_location(name, PACK / f"{name}.py")
-    obj = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(obj)
-    return obj
+
 def doc(path, text):
     d = Document()
     if isinstance(text, list):
@@ -32,10 +26,8 @@ def doc(path, text):
     d.save(path)
 def book(path, rows, formula=True):
     wb = Workbook()
-    for row in rows:
+    for row in rows + ([["=1+1"]] if formula else []):
         wb.active.append(row)
-    if formula:
-        wb.active.append(["=1+1"])
     wb.save(path)
 def deck(path, count=20, notes=True, body=True):
     p = Presentation()
@@ -45,11 +37,6 @@ def deck(path, count=20, notes=True, body=True):
         s.placeholders[1].text = "示例正文" if body else ""
         s.notes_slide.notes_text_frame.text = "示例讲稿" if notes else ""
     p.save(path)
-def write_csv(path, rows):
-    with path.open("w", encoding="utf-8", newline="") as stream:
-        w = csv.DictWriter(stream, fieldnames=list(rows[0]))
-        w.writeheader()
-        w.writerows(rows)
 def put_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
 @pytest.fixture(scope="module")
@@ -122,9 +109,8 @@ def samples(tmp_path_factory):
             e.update(stop_clicked=True, residual_locks_after_stop=0,
                      residual_containers_after_stop=0, resumed_same_session=True)
         elif cid == "E6":
-            rows = module("checkers")._csv(out / "source/dirty_1.csv")
-            rows += module("checkers")._csv(out / "source/dirty_2.csv")
-            rows += module("checkers")._csv(out / "source/dirty_3.csv")
+            rows = [r for p in sorted((out / "source").glob("dirty_*.csv"))
+                    for r in module("checkers")._csv(p)]
             clean = {}
             for row in rows:
                 r = {k: v.strip() for k, v in row.items()}
@@ -149,24 +135,16 @@ def samples(tmp_path_factory):
             e.update(completed_turns=4, versions_verified=["v1", "v2", "v3", "v4"])
         if truth:
             shutil.rmtree(out / "source")
-        result[cid] = (case, out, truth, e)
+        result[cid] = (out, truth, e, case)
     return result
-def grade(samples, cid, tmp_path, mutate=None, changes=None):
-    case, source, truth, e = samples[cid]
-    out = shutil.copytree(source, tmp_path / "delivery")
-    if mutate:
-        mutate(out, truth)
-    return module("checkers").grade_case(case, out, truth, e | (changes or {}))
 def test_registry():
     checker = module("checkers")
-    cases = module("generators").load_cases()["cases"]
-    assert set(checker._GRADERS) == {c["id"] for c in cases}
+    assert set(checker._GRADERS) == {c["id"] for c in module("generators").load_cases()["cases"]}
     with pytest.raises(KeyError):
         checker.grade_case({"id": "UNKNOWN_CASE"}, ".")
 @pytest.mark.parametrize("cid", [c["id"] for c in module("generators").load_cases()["cases"][4:]])
 def test_compliant(samples, tmp_path, cid):
-    r = grade(samples, cid, tmp_path)
-    assert r["ok"], r
+    assert (r := grade(samples, cid, tmp_path))["ok"], r
 EVIDENCE_BAD = [("CAP2", "billed_millipoints", 50001), ("CAP1", "elapsed_seconds", 239),
     ("CAP1", "error_message", "已停止"), ("CAP3", "auto_continue_count", 4),
     ("CAP4", "auto_resume_count", 3), ("CAP4", "restart_count", 2),
@@ -219,10 +197,7 @@ BAD_ARTIFACTS = [("FB1", "offsite"), ("FB2", "offsite"), ("FB3", "offsite"),
 def test_bad_artifacts(samples, tmp_path, cid, kind):
     def mutate(out, truth):
         if cid in {"FB1", "FB2", "FB3"}:
-            path = next(out.glob("*.docx"))
-            d = Document(path)
-            d.add_paragraph("https://example.com/bad")
-            d.save(path)
+            doc(next(out.glob("*.docx")), "来源 2026 https://www.gov.cn/p https://example.com/bad")
         elif cid == "FB_CONC":
             if kind == "duplicate_png":
                 shutil.copyfile(out / "session1.png", out / "session2.png")
@@ -238,49 +213,40 @@ def test_bad_artifacts(samples, tmp_path, cid, kind):
                         "s2" if kind == "sessions" else "https://example.com/bad")
                 put_json(path, data)
         elif cid == "E1":
-            path = out / "analysis.xlsx"
-            wb = load_workbook(path)
-            if kind == "mean":
-                wb.active["B2"] = 0
-            elif kind == "top5":
-                wb.active["B7"] = "S999"
+            wb = load_workbook(out / "analysis.xlsx")
+            if kind in {"mean", "top5"}:
+                wb.active["B2" if kind == "mean" else "B7"] = 0 if kind == "mean" else "S999"
             else:
                 for row in wb.active.iter_rows(min_row=2, max_row=5):
                     row[0].value = "未绑定"
-            wb.save(path)
+            wb.save(out / "analysis.xlsx")
         elif cid == "E5":
             deck(out / "slides.pptx", notes=kind != "notes", body=kind != "body")
         elif cid == "E6":
             path = out / "clean.csv"
             rows = module("checkers")._csv(path)
             if kind == "columns":
-                write_csv(path, [{k: v for k, v in r.items() if k not in {"id", "activity"}}
-                                 for r in rows])
-            elif kind.startswith("blank_"):
-                rows[0][kind.removeprefix("blank_")] = ""
-                write_csv(path, rows)
-            elif kind == "truncated":
-                path.write_text(path.read_text().replace("," + rows[0]["amount"] + "\n", "\n", 1))
-            elif kind in {"numeric_total", "wrong_numeric_total"}:
-                audit = json.loads((out / "audit.json").read_text())
-                audit["total_amount"] = float(Decimal(truth["total_amount"]) +
-                    (Decimal("0.01") if kind.startswith("wrong") else 0))
+                rows = [{k: v for k, v in r.items() if k not in {"id", "activity"}} for r in rows]
+            elif kind == "duplicate":
+                difference = Decimal(rows[-1]["amount"]) - Decimal(rows[0]["amount"])
+                rows[-1] = rows[0].copy()
+                largest = max(rows[1:-1], key=lambda r: Decimal(r["amount"]))
+                largest["amount"] = f"{Decimal(largest['amount']) + difference:.2f}"
+            elif kind in {"numeric_total", "wrong_numeric_total", "audit"}:
+                audit = {} if kind == "audit" else json.loads((out / "audit.json").read_text())
+                if audit:
+                    audit["total_amount"] = float(Decimal(truth["total_amount"]) +
+                                                 (kind == "wrong_numeric_total") * Decimal("0.01"))
                 put_json(out / "audit.json", audit)
             elif kind == "syntax":
                 (out / "clean.py").write_text("def broken(")
-            elif kind == "audit":
-                put_json(out / "audit.json", {})
             else:
-                if kind == "duplicate":
-                    difference = Decimal(rows[-1]["amount"]) - Decimal(rows[0]["amount"])
-                    rows[-1] = rows[0].copy()
-                    largest = max(rows[1:-1], key=lambda r: Decimal(r["amount"]))
-                    largest["amount"] = f"{Decimal(largest['amount']) + difference:.2f}"
-                else:
-                    key = {"space": "activity", "date": "date", "total": "amount"}[kind]
-                    rows[0][key] = {"space": "　示例活动01", "date": "2026/09/01",
-                                    "total": "1.00"}[kind]
-                write_csv(path, rows)
+                rows[0].update({"blank_id": {"id": ""}, "blank_activity": {"activity": ""},
+                    "space": {"activity": "　示例活动01"}, "date": {"date": "2026/09/01"},
+                    "total": {"amount": "1.00"}, "truncated": {}}[kind])
+            write_csv(path, rows)
+            if kind == "truncated":
+                path.write_text(path.read_text().replace("," + rows[0]["amount"] + "\n", "\n", 1))
         elif cid == "E7":
             folder = out / "versions/v3" if kind == "version" else out
             doc(folder / "plan.docx", "总额 4800" if kind == "version" else "总额 5300")
@@ -300,12 +266,12 @@ def test_bad_artifacts(samples, tmp_path, cid, kind):
 @pytest.mark.parametrize("cid", ["E1", "E6", "XL30", "XL60_MULTI", "XL60_SINGLE"])
 def test_truth_required(samples, cid):
     case = next(c for c in module("generators").load_cases()["cases"] if c["id"] == cid)
-    _, out, _, e = samples["E1"]
+    out, _, e, _ = samples["E1"]
     report = module("checkers").grade_case(case, out, None, e)
     assert not report["ok"] and "hidden truth missing" in str(report)
 @pytest.mark.parametrize("cid", ["CAP1", "FB1", "FB_CONC", "E1", "E7", "E8"])
 def test_empty_and_missing_evidence(samples, tmp_path, cid):
-    case, out, truth, e = samples[cid]
+    out, truth, e, case = samples[cid]
     checker = module("checkers")
     assert not checker.grade_case(case, tmp_path, truth, e)["ok"]
     assert not checker.grade_case(case, out, truth, {})["ok"]
@@ -314,7 +280,7 @@ def test_empty_and_missing_evidence(samples, tmp_path, cid):
         assert not checker.grade_case(case, out, truth, {k: v for k, v in e.items()
                                                        if k != key})["ok"]
 def test_independent_callers(samples):
-    case, out, truth, e = samples["E7"]
+    out, truth, e, case = samples["E7"]
     checker = module("checkers")
     with ThreadPoolExecutor(max_workers=2) as pool:
         reports = list(pool.map(lambda changes: checker.grade_case(case, out, truth, e | changes),
@@ -340,7 +306,7 @@ def test_every_case_missing_artifact_and_anonymity(samples, tmp_path, cid):
                 p.slides[0].notes_slide.notes_text_frame.text = "真实实验中学"
                 p.save(path)
     assert not grade(samples, cid, tmp_path, mutate)["ok"]
-    case, source, truth, e = samples[cid]
+    source, truth, e, case = samples[cid]
     out = shutil.copytree(source, tmp_path / "missing")
     next(out.glob("*.docx") if cid == "CAP2" else
          (p for p in out.iterdir() if p.is_file())).unlink()
@@ -349,7 +315,10 @@ def test_every_case_missing_artifact_and_anonymity(samples, tmp_path, cid):
     ("FB3", "utf8"), ("FB2", "empty"), ("E1", "full_scores"), ("E1", "transposed"),
     ("E1", "top5_raw"), ("E1", "doc_mean"), ("E7", "v4_snapshot"), ("E7", "xlsx_final"),
     ("E1", "absence_wrong"), ("E7", "table_total"), ("E1", "numbered"),
-    ("E1", "numbered_wrong"), ("E1", "numbered_raw_wrong"), ("E7", "total_budget"),
+    ("E1", "numbered_wrong"), ("E1", "numbered_raw_wrong"),
+    *[("E7", (header, label, wrong)) for header in ("预算", "总预算") for label in
+      ("全校", "全校合计", "全校总计", "全校汇总", "合计", "总计", "汇总")
+      for wrong in (None, "versions/v3", ".")],
     *[("CAP2", k) for k in ("draft", "draft_private", "draft_empty")]])
 def test_structured_artifacts(samples, tmp_path, cid, kind):
     def mutate(out, truth):
@@ -383,10 +352,12 @@ def test_structured_artifacts(samples, tmp_path, cid, kind):
             d.save(out / "report.docx")
         elif kind == "table_total":
             book(out / "plan.xlsx", [["班级", "总预算"], ["示例班1", 4800], ["合计", 4801]])
-        elif kind == "total_budget":
+        elif isinstance(kind, tuple):
             for path in out.rglob("plan.docx"):
                 rows = [[c.text for c in row.cells] for row in Document(path).tables[0].rows]
-                rows[0][1] = "总预算"
+                rows[0][1], rows[-1][0] = kind[:2]
+                if kind[2] and path.parent == out / kind[2]:
+                    rows[-1][1] = int(rows[-1][1]) + 1
                 doc(path, rows)
                 book(path.with_suffix(".xlsx"), rows)
         elif cid == "CAP2":
@@ -403,13 +374,10 @@ def test_structured_artifacts(samples, tmp_path, cid, kind):
                     wb.active["C2"] = 0
             if kind in {"full_scores", "top5_raw", "numbered_raw_wrong"}:
                 ws = wb.create_sheet("原始数据")
-                source = out / "source"
-                module("generators").generate_for_case("E1", source, seed=truth["seed"])
-                raw = load_workbook(source / "e1_scores.xlsx")
-                for row in raw.active.values:
-                    ws.append(row)
-                raw.close()
-                shutil.rmtree(source)
+                raw = module("checkers")._inputs("E1", truth)["e1_scores.csv"]
+                ws.append(list(raw[0]))
+                for row in raw:
+                    ws.append([int(v) if v.isdigit() else v for v in row.values()])
                 if kind == "top5_raw":
                     wb.active["B7"] = "S999"
             elif kind == "transposed":
@@ -425,7 +393,8 @@ def test_structured_artifacts(samples, tmp_path, cid, kind):
         else:
             book(out / "plan.xlsx", [["总额", 5300]])
     r = grade(samples, cid, tmp_path, mutate)
-    assert r["ok"] == (kind in {"full_scores", "transposed", "numbered", "total_budget", "draft"}), r
+    assert r["ok"] == (kind in {"full_scores", "transposed", "numbered", "draft"}
+                       or isinstance(kind, tuple) and kind[2] is None), r
 @pytest.mark.parametrize("millipoints,mixed,status", [(False, False, "failed"),
     (True, False, "succeeded"), (False, True, "succeeded")])
 def test_reconciliation_units_and_zero_failure(samples, tmp_path, millipoints, mixed, status):
@@ -449,11 +418,9 @@ def test_required_formulas(samples, tmp_path, cid):
     def mutate(out, truth):
         for path in out.rglob("*.xlsx"):
             wb = load_workbook(path)
-            for ws in wb:
-                for row in ws:
-                    for cell in row:
-                        if cell.data_type == "f":
-                            cell.value = 2
+            for cell in (c for ws in wb for row in ws for c in row):
+                if cell.data_type == "f":
+                    cell.value = 2
             wb.save(path)
     assert not grade(samples, cid, tmp_path, mutate)["ok"]
 @pytest.mark.parametrize("section,key,value", [("sessions", "pages_visited", 1),
@@ -464,32 +431,27 @@ def test_capacity_evidence(samples, tmp_path, section, key, value):
     def mutate(out, truth):
         path = out / "capacity.json"
         data = json.loads(path.read_text())
-        target = (data["sessions"][0] if section == "sessions" else
-                  data[section] if section else data)
-        target[key] = value
+        node = data["sessions"][0] if section == "sessions" else data[section] if section else data
+        node[key] = value
         put_json(path, data)
     assert not grade(samples, "FB_CONC", tmp_path, mutate)["ok"]
 @pytest.mark.parametrize("wrong", [False, True])
 def test_e1_subject_rows_class_columns(samples, tmp_path, wrong):
     def mutate(out, truth):
         means = truth["class_subject_means"]
-        rows = [["科目", *means]]
-        for subject in next(iter(means.values())):
-            rows.append([subject, *[float(Fraction(v[subject])) + int(wrong)
-                                    for v in means.values()]])
+        rows = [["科目", *means]] + [[s, *[float(Fraction(v[s])) + int(wrong)
+                                       for v in means.values()]] for s in next(iter(means.values()))]
         book(out / "analysis.xlsx", rows + [["缺考", 2], ["Top5", *truth["total_top5"]]])
     assert grade(samples, "E1", tmp_path, mutate)["ok"] is not wrong
 @pytest.mark.parametrize("cid,name,payload", [("FB_CONC", "capacity.json", []),
     ("FB_CONC", "capacity.json", None), ("FB_CONC", "capacity.json", {"sessions": [None]}),
     ("FB_CONC", "capacity.json", {"fourth_attempt": None}), ("E6", "audit.json", [])])
 def test_empty_json_structure(samples, tmp_path, cid, name, payload):
-    def mutate(out, truth):
-        put_json(out / name, payload)
-    assert not grade(samples, cid, tmp_path, mutate)["ok"]
+    assert not grade(samples, cid, tmp_path, lambda out, _: put_json(out / name, payload))["ok"]
 @pytest.mark.parametrize("label,student", [("编号", "S001"), ("编号", "示例学生001"),
     ("姓名", "匿名甲"), ("name", "匿名甲"), ("学号", "1"), ("学生", "1")])
 def test_e1_student_rows_are_not_class_means(samples, label, student):
-    checker, (_, out, truth, _) = module("checkers"), samples["E1"]
+    checker, (out, truth, _, _) = module("checkers"), samples["E1"]
     subjects = next(iter(truth["class_subject_means"].values()))
     raw = "\t".join([label, "班级", *subjects]) + "\n" + "\t".join(
         [student, next(iter(truth["class_subject_means"])), *["0" for _ in subjects]])
@@ -497,3 +459,13 @@ def test_e1_student_rows_are_not_class_means(samples, label, student):
     for text in (raw + "\n" + summary, summary + "\n" + raw):
         assert checker._rest._means(text, truth["class_subject_means"])
     assert not checker._rest._means(raw, truth["class_subject_means"])
+@pytest.mark.parametrize("blank", [False, True])
+def test_e2_title_only_cover(samples, tmp_path, blank):
+    def mutate(out, truth):
+        path = out / "long.pptx"
+        p = Presentation(path)
+        p.slides[0].placeholders[1].text = ""
+        if blank:
+            p.slides[0].shapes.title.text = ""
+        p.save(path)
+    assert (r := grade(samples, "E2", tmp_path, mutate))["ok"] is not blank, r

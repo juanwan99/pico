@@ -222,7 +222,7 @@ def _e7(case, out, truth, e, checks):
         for text in (doc["text"], book["text"]):
             totals = set()
             for line in core._label_tables(text).splitlines():
-                if re.search(r"班级\s+(?:全校)?(?:合计|总计)(?=\t|$)", line):
+                if re.search(r"班级\s+(?:全校(?:合计|总计|汇总)?|合计|总计|汇总)(?=\t|$)", line):
                     totals.update(v for m in re.findall(rf"(?:预算|金额){core.AMOUNT}", line)
                                   for v in core._numbers(m))
                 elif not re.search(r"班级\s+\S+", line):
@@ -278,7 +278,7 @@ def _edu(case, out, truth, e, checks):
                     e.get("residual_locks_after_stop") == 0 and
                     e.get("residual_containers_after_stop") == 0)
         core._check(checks, "20 slides with notes", len(info[0]["slides"]) == 20 and all(
-            s["body"].strip() and s["notes"].strip() for s in info[0]["slides"]))
+            s["content"].strip() and s["notes"].strip() for s in info[0]["slides"]))
     return [i["text"] for i in info]
 REST_GRADERS = {**{f"CAP{i}": _caps_faults for i in range(1, 5)},
                 **{f"DF{i}_{end}": _caps_faults for i in range(1, 4)

@@ -58,16 +58,19 @@ def read_pptx_info(path):
     def read(p):
         slides = []
         for slide in Presentation(p).slides:
-            body = []
+            body, content = [], []
             for shape in shapes(slide.shapes):
-                if shape.has_text_frame and shape != slide.shapes.title:
-                    body.append(shape.text_frame.text)
+                texts = [shape.text_frame.text] if shape.has_text_frame else []
                 if shape.has_table:
-                    body.extend(_table_rows([shape.table]))
+                    texts.extend(_table_rows([shape.table]))
+                body.extend(texts)
+                if shape != slide.shapes.title:
+                    content.extend(texts)
             notes = slide.notes_slide.notes_text_frame if slide.has_notes_slide else None
-            slides.append({"title": slide.shapes.title.text if slide.shapes.title is not None else "",
-                           "body": "\n".join(body), "notes": notes.text if notes else ""})
-        return {"slides": slides, "text": "\n".join("\n".join(s.values()) for s in slides)}
+            slides.append({"body": "\n".join(body), "content": "\n".join(content),
+                           "notes": notes.text if notes else ""})
+        return {"slides": slides, "text": "\n".join(s["body"] + "\n" + s["notes"]
+                                                   for s in slides)}
     return _parse(path, read)
 def read_xlsx_info(path, *, recalc=True):
     def read(p):
