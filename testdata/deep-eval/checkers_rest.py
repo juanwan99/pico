@@ -223,8 +223,8 @@ def _e7(case, out, truth, e, checks):
             totals = set()
             for line in core._label_tables(text).splitlines():
                 if re.search(r"班级\s+(?:全校(?:合计|总计|汇总)?|合计|总计|汇总)(?=\t|$)", line):
-                    totals.update(v for m in re.findall(rf"(?:预算|金额){core.AMOUNT}", line)
-                                  for v in core._numbers(m))
+                    pattern = rf"(?:{core.TOTAL_LABEL}|预算|金额){core.AMOUNT}"
+                    totals.update(v for m in re.findall(pattern, line) for v in core._numbers(m))
                 elif not re.search(r"班级\s+\S+", line):
                     totals.update(core._school_totals(line))
             core._check(checks, f"version total:{folder}", totals == {Decimal(total)})
@@ -271,6 +271,8 @@ def _edu(case, out, truth, e, checks):
             cid == "E3") else (
             "context_a_closed", "context_b_isolated", "same_session_recovered", "history_intact")
         core._check(checks, "session recovered", all(e.get(k) is True for k in keys))
+        core._check(checks, "reliability:session recovered", all(e.get(k) is True for k in keys
+                    if k.startswith("same_session") or k == "history_intact"))
     else:
         core._check(checks, "stop and resume", e.get("stop_clicked") is True and
                     e.get("resumed_same_session") is True)

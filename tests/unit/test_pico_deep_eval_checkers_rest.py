@@ -173,16 +173,17 @@ EVIDENCE_BAD += [("CAP1", "elapsed_seconds", 421), ("CAP2", "billed_millipoints"
     ("E4", "context_a_closed", False), ("E4", "context_b_isolated", False),
     ("E5", "stop_clicked", False), ("E5", "residual_containers_after_stop", 1),
     ("E5", "resumed_same_session", False), ("E7", "completed_turns", 3),
-    ("E8", "login_attempted", True)]
+    ("E8", "login_attempted", True), ("E4", "history_intact", False)]
 @pytest.mark.parametrize("cid,key,value", EVIDENCE_BAD)
 def test_bad_evidence(samples, tmp_path, cid, key, value):
     report = grade(samples, cid, tmp_path, changes={key: value})
     assert not report["ok"]
-    if (cid == "E2" and key in {"sse_disconnects", "proxy_errors"} or
-            cid == "E5" and key in {"residual_locks_after_stop", "residual_containers_after_stop"}):
-        assert not report["reliability_ok"] and report["reliability_failures"]
-    if cid == "E2" and key in {"active_work_seconds", "sse_events", "sse_span_seconds"}:
-        assert report["reliability_ok"]
+    loss = (cid == "E2" and key in {"sse_disconnects", "proxy_errors"} or
+            cid == "E5" and key in {"residual_locks_after_stop", "residual_containers_after_stop"} or
+            cid in {"E3", "E4"} and key in {
+                "same_session_reconnected", "same_session_recovered", "history_intact"})
+    assert report["reliability_ok"] is not loss
+    assert bool(report["reliability_failures"]) is loss
 BAD_ARTIFACTS = [("FB1", "offsite"), ("FB2", "offsite"), ("FB3", "offsite"),
     ("FB_CONC", "duplicate_png"), ("FB_CONC", "broken_png"), ("FB_CONC", "fourth"),
     ("FB_CONC", "sessions"), ("FB_CONC", "offsite"), ("E1", "mean"), ("E1", "top5"),
@@ -316,18 +317,17 @@ def test_every_case_missing_artifact_and_anonymity(samples, tmp_path, cid):
     ("E1", "top5_raw"), ("E1", "doc_mean"), ("E7", "v4_snapshot"), ("E7", "xlsx_final"),
     ("E1", "absence_wrong"), ("E7", "table_total"), ("E1", "numbered"),
     ("E1", "numbered_wrong"), ("E1", "numbered_raw_wrong"),
-    *[("E7", (header, label, wrong)) for header in ("预算", "总预算") for label in
-      ("全校", "全校合计", "全校总计", "全校汇总", "合计", "总计", "汇总")
+    *[("E7", (header, label, wrong)) for header in ("预算", "金额", "总额", "总金额", "总预算")
+      for label in ("全校", "全校合计", "全校总计", "全校汇总", "合计", "总计", "汇总")
       for wrong in (None, "versions/v3", ".")],
     *[("CAP2", k) for k in ("draft", "draft_private", "draft_empty")]])
 def test_structured_artifacts(samples, tmp_path, cid, kind):
     def mutate(out, truth):
         if kind == "link":
             if cid == "FB2":
-                path = out / "data.xlsx"
-                wb = load_workbook(path)
+                wb = load_workbook(out / "data.xlsx")
                 wb.active["B1"].hyperlink = "https://example.com/source"
-                wb.save(path)
+                wb.save(out / "data.xlsx")
             else:
                 from docx.opc.constants import RELATIONSHIP_TYPE
                 from docx.oxml import OxmlElement
@@ -364,8 +364,7 @@ def test_structured_artifacts(samples, tmp_path, cid, kind):
             doc(out / "progress.docx" if kind == "draft_empty" else out / "draft.docx",
                 "真实实验中学" if kind == "draft_private" else "")
         elif cid == "E1":
-            path = out / "analysis.xlsx"
-            wb = load_workbook(path)
+            wb = load_workbook(out / "analysis.xlsx")
             if kind in {"full_scores", "numbered", "numbered_wrong", "numbered_raw_wrong"}:
                 wb.active.insert_cols(1)
                 for i, value in enumerate(["编号", 1, 2, 3, 4], 1):
@@ -387,7 +386,7 @@ def test_structured_artifacts(samples, tmp_path, cid, kind):
                 for cls, subjects in truth["class_subject_means"].items():
                     for subject, value in subjects.items():
                         ws.append([float(Fraction(value)), subject, cls])
-            wb.save(path)
+            wb.save(out / "analysis.xlsx")
         elif kind == "v4_snapshot":
             doc(out / "versions/v4/plan.docx", "总额 5300")
         else:
@@ -462,10 +461,9 @@ def test_e1_student_rows_are_not_class_means(samples, label, student):
 @pytest.mark.parametrize("blank", [False, True])
 def test_e2_title_only_cover(samples, tmp_path, blank):
     def mutate(out, truth):
-        path = out / "long.pptx"
-        p = Presentation(path)
+        p = Presentation(out / "long.pptx")
         p.slides[0].placeholders[1].text = ""
         if blank:
             p.slides[0].shapes.title.text = ""
-        p.save(path)
+        p.save(out / "long.pptx")
     assert (r := grade(samples, "E2", tmp_path, mutate))["ok"] is not blank, r
