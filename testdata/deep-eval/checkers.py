@@ -410,12 +410,14 @@ def _xl60(case, out, truth, evidence, checks):
     def item(row):
         return row["category"].strip().removesuffix("费")
     def summary(row):
-        if row["class"].strip() not in {"", "全校", "合计", "总计"}:
+        cls, grade = row["class"].strip(), row.get("grade", "").strip()
+        if cls not in {"", "全校", "合计", "总计"}:
             return False
-        scope = row.get("grade", "") or row["class"].strip()
-        if scope != "全校" and scope not in truth["by_grade"]:
+        scope = grade or cls
+        school = scope in {"", "全校", "合计", "总计"}
+        if not school and scope not in truth["by_grade"]:
             return False
-        scopes = list(truth["by_grade"].values()) if scope == "全校" else [truth["by_grade"][scope]]
+        scopes = list(truth["by_grade"].values()) if school else [truth["by_grade"][scope]]
         if re.fullmatch(TOTAL_LABEL, item(row)):
             value = sum(g["revised"] for g in scopes)
         elif all(item(row) in g["revised_items"] for g in scopes):

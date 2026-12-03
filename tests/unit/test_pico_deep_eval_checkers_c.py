@@ -1006,3 +1006,24 @@ def test_review5(samples, tmp_path, issue, variant):
     valid = variant in {"valid", "docx", "pptx", "xlsx", "headerless", "（元）", "(元)"}
     assert report["ok"] == valid, [c for c in report["checks"] if not c["ok"]]
     assert report["reliability_ok"], report
+
+
+@pytest.mark.parametrize("cls,cat,delta,want", [
+    ("合计", "总额", 0, True), ("总计", "总预算", 0, True), ("", "总预算", 0, True),
+    ("合计", "材料费", 0, True), ("合计", "总额", 1, False), ("合计", "材料费", 1, False),
+])
+def test_xl60_blank_grade_school_summary_csv(samples, tmp_path, cls, cat, delta, want):
+    def mutate(out, truth):
+        path = out / "semester.csv"
+        rows = [r for r in csv_rows(path) if r.get("grade") != "全校"]
+        val = (sum(g["revised_items"]["材料"] for g in truth["by_grade"].values())
+               if cat == "材料费" else truth["revised_budget"]) + delta
+        rows.append({"kind": "summary", "grade": "", "class": cls, "category": cat,
+                     "amount": str(val), "status": "有效"})
+        if cat == "材料费":
+            rows.append({"kind": "summary", "grade": "", "class": "合计", "category": "总额",
+                         "amount": str(truth["revised_budget"]), "status": "有效"})
+        csv_write(path, rows)
+    report = grade(samples, "XL60_MULTI", tmp_path, mutate)
+    assert report["ok"] is want, [c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"], report
