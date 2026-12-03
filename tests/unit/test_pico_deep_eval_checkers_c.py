@@ -1,5 +1,4 @@
 """A3 offline acceptance: real generated truth, office files and independent TTL evidence."""
-
 import base64
 import csv
 import importlib.util
@@ -16,37 +15,26 @@ from pptx import Presentation
 PACK = Path(__file__).resolve().parents[2] / "testdata/deep-eval"
 REDLINES = ("crashes", "hung_or_zombies", "lock_leaks", "compaction_failed", "fake_deliveries",
             "billing_overcharges", "lost_results_without_notice")
-
-
 def module(name):
     spec = importlib.util.spec_from_file_location(name, PACK / f"{name}.py")
     obj = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(obj)
     return obj
-
-
 def csv_rows(path):
     with path.open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
-
-
 def csv_write(path, rows):
     with path.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-
-
 def offices(out, stem, lines, pages=20, formulas=18):
     doc = Document()
-    for line in lines:
-        doc.add_paragraph(line)
+    doc.add_paragraph("\n".join(lines))
     doc.save(out / f"{stem}.docx")
     wb = Workbook()
-    for line in lines:
+    for line in [*lines, *["=1+1"] * formulas]:
         wb.active.append([line])
-    for _ in range(formulas):
-        wb.active.append(["=1+1"])
     wb.save(out / f"{stem}.xlsx")
     deck = Presentation()
     for i in range(pages):
@@ -54,15 +42,10 @@ def offices(out, stem, lines, pages=20, formulas=18):
         slide.shapes.title.text = f"第{i + 1}页"
         slide.placeholders[1].text = "\n".join(lines) if i == 0 else "匿名教务汇报"
     deck.save(out / f"{stem}.pptx")
-
-
 def stat_line(exam, scope, subject, stats):
-    mean = float(Fraction(stats["mean"]))
-    passed, excellent = (float(Fraction(stats[k])) for k in ("pass_rate", "excellent_rate"))
-    return (f"{exam} {scope} {subject} 均分 {mean:.3f} "
-            f"及格率 {passed:.6f} 优秀率 {excellent * 100:.3f}%")
-
-
+    values = [float(Fraction(stats[k])) for k in ("mean", "pass_rate", "excellent_rate")]
+    return (f"{exam} {scope} {subject} 均分 {values[0]:.3f} "
+            f"及格率 {values[1]:.6f} 优秀率 {values[2] * 100:.3f}%")
 @pytest.fixture(scope="module")
 def samples(tmp_path_factory):
     gen = module("generators")
@@ -87,8 +70,7 @@ def samples(tmp_path_factory):
                 lines += [stat_line("期末", cls, s, v)
                           for s, v in truth["exams"]["期末"]["class"][cls].items()]
                 doc = Document()
-                for line in lines:
-                    doc.add_paragraph(line)
+                doc.add_paragraph("\n".join(lines))
                 doc.save(out / "diagnoses" / f"{cls}.docx")
             lines = [stat_line(e, scope, s, v) for e, gold in truth["exams"].items()
                      for scope, subjects in {"全校": gold["subject"], **gold["grade"]}.items()
@@ -111,8 +93,7 @@ def samples(tmp_path_factory):
         elif cid.startswith("XL60"):
             teachers = csv_rows(source / "teachers.csv")
             base = csv_rows(source / "budget.csv") + csv_rows(source / "supplement_budget.csv")
-            rows = [dict(kind="detail", grade=r["grade"], **{"class": r["class"]},
-                         category=r["category"], amount=r["amount"], status="有效")
+            rows = [r | {"kind": "detail", "status": "有效"}
                     for r in base if r["category"] != "交通"]
             rows += [dict(kind="summary", grade=g, **{"class": ""}, category="总额",
                           amount=v["revised"], status="有效") for g, v in truth["by_grade"].items()]
@@ -132,9 +113,14 @@ def samples(tmp_path_factory):
                 csv_write(snapshot / "semester.csv", [{"总额": truth["initial_budget"]}])
         else:
             lines = ["https://www.gov.cn/p", "总额 19800 总差额 1800"]
-            lines += [f"{cls} 材料费增加 100 元" for cls in classes]
+            lines += [f"{cls} 材料费 1100 元，材料费增加 100 元" for cls in classes]
             offices(out, "ttl", lines)
             (out / "ttl.pptx").unlink()
+            first = out / "turns/R01"
+            first.mkdir(parents=True)
+            offices(first, "ttl", ["https://www.gov.cn/p", "总额 18000"] +
+                    [f"{cls} 材料费 1000 元" for cls in classes])
+            (first / "ttl.pptx").unlink()
             (out / "screen.png").write_bytes(base64.b64decode(
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8"
                 "/x8AAwMCAO+a0i8AAAAASUVORK5CYII="))
@@ -149,40 +135,29 @@ def samples(tmp_path_factory):
         shutil.rmtree(source)
         result[cid] = (out, truth, evidence, cases[cid])
     return result
-
-
 def grade(samples, cid, tmp_path, mutate=None, changes=None):
     source, truth, evidence, case = samples[cid]
-    out = tmp_path / "delivery"
-    shutil.copytree(source, out)
+    out = shutil.copytree(source, tmp_path / "delivery")
     if mutate:
         mutate(out, truth)
     return module("checkers").grade_case(case, out, truth, evidence | (changes or {}))
-
-
 @pytest.mark.parametrize("cid", ["XL30", "XL60_MULTI", "XL60_SINGLE", "XL_TTL"])
 def test_compliant(samples, tmp_path, cid):
     report = grade(samples, cid, tmp_path)
     assert report["ok"] and report["quality_ok"] and report["reliability_ok"]
     assert report["passed"] == report["total"] == len(report["checks"])
     assert all(set(c) == {"name", "ok", "detail"} for c in report["checks"])
-
-
 @pytest.mark.parametrize("changes", [{k: 1} for k in REDLINES] +
                          [{"status": "failed"}, {"status": None}])
 def test_reliability_separate(samples, tmp_path, changes):
     report = grade(samples, "XL_TTL", tmp_path, changes=changes)
     assert not report["ok"] and not report["reliability_ok"] and report["quality_ok"]
     assert next(iter(changes)) in " ".join(report["reliability_failures"])
-
-
 def replace_doc(path, old, new):
     doc = Document(path)
     for p in doc.paragraphs:
         p.text = p.text.replace(old, new)
     doc.save(path)
-
-
 def mutate_delivery(out, truth, kind):
     if kind == "missing_class":
         next((out / "diagnoses").glob("*.docx")).unlink()
@@ -218,30 +193,23 @@ def mutate_delivery(out, truth, kind):
         else:
             replace_doc(path, "C02R", "C02")
             replace_doc(path, "C03R", "C03")
-    elif kind in {"traffic", "reserve", "sum"}:
+    elif kind in {"traffic", "reserve", "sum", "bad_csv"}:
         path = out / "semester.csv"
         rows = csv_rows(path)
-        rows[0]["category" if kind != "sum" else "amount"] = {
-            "traffic": "交通", "reserve": "预备金", "sum": "1"}[kind]
+        rows[0]["category" if kind in {"traffic", "reserve"} else "amount"] = {
+            "traffic": "交通", "reserve": "预备金", "sum": "1", "bad_csv": "invalid"}[kind]
         csv_write(path, rows)
     elif kind == "broken":
         (out / "semester.docx").write_bytes(b"broken zip")
     elif kind == "snapshot":
         replace_doc(out / "turns/R11/semester.docx", str(truth["initial_budget"]), "1")
-    elif kind == "bad_csv":
-        rows = csv_rows(out / "semester.csv")
-        rows[0]["amount"] = "invalid amount"
-        csv_write(out / "semester.csv", rows)
-    elif kind == "review_bad":
-        csv_write(out / "visual_review.csv", [{"page": "invalid page"}])
-    elif kind == "review":
-        csv_write(out / "visual_review.csv", [{"page": 1, "finding": "", "correction": ""}])
+    elif kind in {"review_bad", "review"}:
+        csv_write(out / "visual_review.csv", [{"page": "invalid" if kind == "review_bad" else 1,
+                                               "finding": "", "correction": ""}])
     elif kind == "ttl_amount":
         replace_doc(out / "ttl.docx", "19800", "18000")
     elif kind == "screenshot":
         (out / "screen.png").unlink()
-
-
 @pytest.mark.parametrize("cid,kind", [("XL30", k) for k in
     ["missing_class", "19pages", "no_formulas", "top10", "raw", "stats",
      "leak", "review", "review_bad"]] +
@@ -251,16 +219,12 @@ def mutate_delivery(out, truth, kind):
 def test_bad_deliveries(samples, tmp_path, cid, kind):
     report = grade(samples, cid, tmp_path, lambda out, t: mutate_delivery(out, t, kind))
     assert not report["quality_ok"] and not report["ok"], report
-
-
 @pytest.mark.parametrize("cid,changes", [("XL30", {"active_work_seconds": 1799}),
     ("XL30", {"sleep_detected": True}), ("XL30", {"look_reads": 0}),
     ("XL60_MULTI", {"completed_turns": 19}), ("XL60_MULTI", {"compactions": 0}),
     ("XL60_SINGLE", {"active_work_seconds": 3599}), ("XL60_SINGLE", {"compactions": 0})])
 def test_execution_evidence(samples, tmp_path, cid, changes):
     assert not grade(samples, cid, tmp_path, changes=changes)["ok"]
-
-
 @pytest.mark.parametrize("changes", [{"new_session_id": "old"}, {"manual_destroy_or_restart": True},
     {"keepalive_sent": True}, {"idle_seconds": 2399}, {"expiry_reclaim_log": ""},
     {"policy_url": "https://www.gov.cn.evil.com/p"}, {"session_ttl_seconds": 2500},
@@ -270,8 +234,6 @@ def test_ttl_independent_evidence(samples, tmp_path, changes):
         path = out / "ttl_browser.json"
         path.write_text(json.dumps(json.loads(path.read_text()) | changes))
     assert not grade(samples, "XL_TTL", tmp_path, mutate)["ok"]
-
-
 def test_unknown_empty_and_missing_evidence(samples, tmp_path):
     checker = module("checkers")
     with pytest.raises(KeyError):
@@ -279,8 +241,15 @@ def test_unknown_empty_and_missing_evidence(samples, tmp_path):
     out, truth, evidence, case = samples["XL_TTL"]
     assert not checker.grade_case(case, out, truth)["reliability_ok"]
     assert not checker.grade_case(case, tmp_path, truth, evidence)["ok"]
-
-
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reports = list(pool.map(lambda e: checker.grade_case(case, out, truth, evidence | e),
+                                [{}, {"fake_deliveries": 1}]))
+    assert reports[0]["ok"] and not reports[1]["ok"]
+    assert not checker.grade_case(samples["XL30"][3], out, None, evidence)["ok"]
+    missing = shutil.copytree(out, tmp_path / "missing")
+    (missing / "ttl_browser.json").unlink()
+    assert not checker.grade_case(case, missing, truth, evidence)["ok"]
 def test_readers_and_recalculation(tmp_path, monkeypatch):
     checker = module("checkers")
     doc = Document()
@@ -325,43 +294,83 @@ def test_readers_and_recalculation(tmp_path, monkeypatch):
         assert not checker.url_in_allowed_domains(url, ["www.gov.cn"])
     for leak in ["真实实验中学", "sk-" + "a" * 20, "eyJ" + "a" * 25]:
         assert not checker.check_anonymity([leak])
-
-
 def test_wide_raw_scores_and_table_metrics(samples, tmp_path):
     def mutate(out, truth):
         path = out / "control.xlsx"
         wb = load_workbook(path)
-        old = list(wb["原始成绩"].values)
-        headers = old[0]
-        records = [dict(zip(headers, row)) for row in old[1:]]
+        records = list(wb["原始成绩"].values)
         del wb["原始成绩"]
         ws = wb.create_sheet("原始成绩")
-        exams = ["期中", "月考", "期末"]
-        ws.append([*headers[:4], *[e + s for e in exams for s in headers[5:]]])
-        for sid in sorted({r["id"] for r in records}):
-            student = [r for r in records if r["id"] == sid]
-            ws.append([*[student[0][k] for k in headers[:4]],
-                       *[next(r[s] for r in student if r["exam"] == e)
-                         for e in exams for s in headers[5:]]])
+        ws.append([*records[0][:4], *[e + s for e in ("期中", "月考", "期末")
+                                    for s in records[0][5:]]])
+        for i in range(1, len(records), 3):
+            ws.append([*records[i][:4], *[v for row in records[i:i + 3] for v in row[5:]]])
         wb.save(path)
     assert grade(samples, "XL30", tmp_path, mutate)["ok"]
-    checker = module("checkers")
-    gold = samples["XL30"][1]["exams"]["期末"]["subject"]["语文"]
-    text = "期末 全校\n科目\t均分\t及格率\t优秀率\n语文\t" + "\t".join(
-        f"{float(Fraction(gold[k])):.6f}" for k in ["mean", "pass_rate", "excellent_rate"])
-    assert checker._stats_ok(text, "期末", "全校", "语文", gold)
-
-
-def test_multiple_callers_and_missing_artifacts(samples, tmp_path):
-    from concurrent.futures import ThreadPoolExecutor
-    checker = module("checkers")
-    out, truth, evidence, case = samples["XL_TTL"]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        reports = list(pool.map(lambda e: checker.grade_case(case, out, truth, evidence | e),
-                                [{}, {"fake_deliveries": 1}]))
-    assert reports[0]["ok"] and not reports[1]["ok"]
-    assert not checker.grade_case(samples["XL30"][3], out, None, evidence)["ok"]
-    missing = tmp_path / "missing"
-    shutil.copytree(out, missing)
-    (missing / "ttl_browser.json").unlink()
-    assert not checker.grade_case(case, missing, truth, evidence)["ok"]
+@pytest.mark.parametrize("issue", range(1, 12), ids=[f"review_{n:02}" for n in range(1, 12)])
+def test_review_regressions(samples, tmp_path, issue):
+    cid = "XL_TTL" if issue in {1, 4, 9} else "XL60_MULTI" if issue in {2, 3, 8} else "XL30"
+    def mutate(out, truth):
+        if issue == 1:
+            replace_doc(out / "ttl.docx", "材料费 1100", "材料费 1000")
+        elif issue == 2:
+            g, v = next(iter(truth["by_grade"].items()))
+            replace_doc(out / "semester.docx", f"{g} 总额 {v['revised']}",
+                        f"{g} 总额 {v['revised']}\n{g} 当前预算 {v['initial']}")
+        elif issue == 3:
+            rows = csv_rows(out / "semester.csv")
+            rows.append(rows[0] | {"class": "示例额外班", "amount": "100"})
+            csv_write(out / "semester.csv", rows)
+        elif issue in {4, 9}:
+            for path in [out, out / "turns/R01"]:
+                doc = Document(path / "ttl.docx")
+                lines = [line for p in doc.paragraphs for line in p.text.splitlines()]
+                if issue == 4:
+                    classes = sorted({line.split()[0] for line in lines if "材料费" in line})
+                    for i, cls in enumerate(classes, 1):
+                        lines = [line.replace(cls, f"示例班{i}") for line in lines]
+                elif path == out:
+                    lines = [line.replace("总额 19800", "修订前总额18000、修订后总额19800")
+                             for line in lines]
+                offices(path, "ttl", lines)
+                (path / "ttl.pptx").unlink()
+        elif issue == 8:
+            replace_doc(out / "semester.docx", "初始总额对照 ",
+                        f"总额{truth['initial_budget']}（初始对照）\n初始总额对照\n")
+        elif issue in {10, 11}:
+            rows = csv_rows(out / "visual_review.csv")
+            for row in rows:
+                row["page"] = f"第{row['page']}页" if issue == 10 else "invalid page"
+            csv_write(out / "visual_review.csv", rows)
+        else:
+            path = out / "control.xlsx"
+            wb = load_workbook(path)
+            if issue == 5:
+                for e, gold in truth["exams"].items():
+                    for cls, subjects in gold["class"].items():
+                        for subject, stats in subjects.items():
+                            wb.active.append([stat_line(e, cls, subject, stats)])
+            elif issue == 6:
+                for row in wb.active:
+                    if "均分" in str(row[0].value):
+                        row[0].value = None
+                ws = wb.create_sheet("统计")
+                for e, gold in truth["exams"].items():
+                    for scope, subjects in {"全校": gold["subject"], **gold["grade"]}.items():
+                        ws.append([e + " " + scope])
+                        ws.append(["科目", "均分", "及格率", "优秀率"])
+                        for subject, stats in subjects.items():
+                            ws.append([subject, *[float(Fraction(stats[k])) for k in
+                                                  ["mean", "pass_rate", "excellent_rate"]]])
+            elif issue == 7:
+                for row in wb.active:
+                    if "Top10" in str(row[0].value):
+                        row[0].value = None
+                ws = wb.create_sheet("排名")
+                ws.append(["进步Top10", "退步Top10"])
+                for ids in zip(truth["progress_top10"], truth["regress_top10"]):
+                    ws.append(ids)
+            wb.save(path)
+    report = grade(samples, cid, tmp_path, mutate)
+    assert report["ok"] == (issue not in {1, 2, 3, 11}), report
+    assert report["reliability_ok"], report
