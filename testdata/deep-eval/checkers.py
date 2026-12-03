@@ -21,6 +21,8 @@ REDLINES = ("crashes", "hung_or_zombies", "lock_leaks", "compaction_failed", "fa
             "billing_overcharges", "lost_results_without_notice")
 NUMBER = r"(?<![\d.])-?\d+(?:,\d{3})*(?:\.\d+)?(?:[%％])?(?![\d.])"
 QUALIFIER = r"初始|原|旧|对照|变更|推翻|调整|修订前"
+TOTAL_LABEL = r"总额|总金额|总预算|合计|总计"
+AMOUNT = rf"\s*(?:[（(]元[）)])?\s*(?:对照|为|是|[:：=])*\s*({NUMBER})"
 class ArtifactError(ValueError):
     """An unreadable delivery, reported with its path and original parser error."""
 def _parse(path, reader):
@@ -133,14 +135,19 @@ def _label_tables(text):
                 line = heading + " " + line
             else:
                 heading, header = line, []
-        elif any(re.fullmatch(labels, c.strip()) for c in cells) and not any(
-                re.fullmatch(NUMBER, c.strip()) for c in cells):
+        elif (cells[0].strip() in {"指标", "项目", "科目", ""} or any(
+                re.fullmatch(labels, c.strip()) for c in cells)) and not any(
+                    re.fullmatch(NUMBER, c.strip()) for c in cells):
             header = cells
         elif header and len(cells) == len(header):
-            line = heading + " " + " ".join(f"{h} {v}" for h, v in zip(header, cells))
+            if re.fullmatch(r"均分|平均分|及格率|优秀率", cells[0].strip()):
+                line = "\n".join(f"{heading} {h} {cells[0]} {v}"
+                                 for h, v in zip(header[1:], cells[1:]))
+            else:
+                line = heading + " " + " ".join(f"{h} {v}" for h, v in zip(header, cells))
         elif re.search("总额|预算|金额", heading) and re.fullmatch(NUMBER, cells[-1]):
             line = " ".join(cells[:-1]) + " " + heading + " " + cells[-1]
-        lines.append(line)
+        lines.append(re.sub(rf"\t+(?={NUMBER}(?:\t|$))", " ", line))
     return "\n".join(lines)
 def _historical(line, match):
     prefix = re.split(r"[，；;。|\t]|(?<!\d),|,(?!\d)", line[:match.start()])[-1]
@@ -150,23 +157,28 @@ def _historical(line, match):
     current = max((m.end() for m in re.finditer("当前|现行|修订后|最终", prefix)), default=-1)
     return old > current
 def _budgets(text, scope):
+    if scope == "全校":
+        return list(_school_totals(text))
     result = []
     for line in _label_tables(text).splitlines():
         if not _scope_in(line, scope):
             continue
-        for m in re.finditer(rf"(?:总额|总金额|总预算|预算|金额|合计|总计)\s*"
-                             rf"(?:[（(]元[）)])?\s*(?:对照|为|是|[:：=])*\s*({NUMBER})", line):
+        for m in re.finditer(rf"(?:{TOTAL_LABEL}|预算|金额){AMOUNT}", line):
             scopes = re.findall(r"(?:示例年级\d+|全校)(?![0-9-])", line[:m.start()])
             if (not scope or not scopes or scopes[-1] == scope) and not _historical(line, m):
                 result.extend(_numbers(m[1]))
     return result
 def _school_totals(text):
     classes = _materials(text)
+    phase = rf"(?:(?:当前|现行|修订后|最终|{QUALIFIER})\s*)*"
     fields = [field for line in _label_tables(text).splitlines()
               for field in re.split(r"[，；;。|]|(?<!\d),|,(?!\d)", line) if
-              not any(c in field for c in classes) and not re.search(r"示例年级\d+|\d+班", field)
-              and re.search(r"全校|总额|总金额|总预算|合计|总计", field)]
-    return set(_budgets("\n".join(fields), ""))
+              not any(c in field for c in classes) and not re.search(r"示例年级\d+|\d+班", field)]
+    return {v for field in fields for m in re.finditer(
+        rf"(?<!\w){phase}"
+        rf"(?:{TOTAL_LABEL}|全校\s*{phase}(?:{TOTAL_LABEL}|预算|金额)){AMOUNT}", field)
+        if not _historical(field, re.compile(NUMBER).search(field, m.start(1), m.end(1)))
+        for v in _numbers(m[1])}
 def _rank_ids(rows, direction):
     for i, row in enumerate(rows):
         for j, cell in enumerate(row):
@@ -179,13 +191,15 @@ def _rank_ids(rows, direction):
                 if len(ids) >= 10 or any(re.search("进步|退步", str(c)) for c in below[j:end]):
                     break
                 ids.extend(re.findall(r"\bS\d{3}\b", " ".join(map(str, below[j:end]))))
-            return set(ids[:10])
+            if ids:
+                return set(ids[:10])
     return set()
 def _materials(text):
     result = {}
     for line in _label_tables(text).splitlines():
         for m in re.finditer(rf"(\S+)\s+材料费\s*[:：]?\s*({NUMBER})", line):
-            result.setdefault(m[1], set()).update(_numbers(m[2]))
+            if not re.fullmatch(r"全校|合计|总计|.*年级\d*", m[1]):
+                result.setdefault(m[1], set()).update(_numbers(m[2]))
     return result
 def _raw_scores(rows, source):
     keys = list(source[0])
@@ -275,8 +289,32 @@ def _xl30(case, out, truth, evidence, checks):
 def _semester_files(out):
     doc, book = read_docx_text(out / "semester.docx"), read_xlsx_info(out / "semester.xlsx")
     deck, rows = read_pptx_info(out / "semester.pptx"), _csv(out / "semester.csv")
-    texts = [doc, book["text"], deck["text"], "\n".join(" ".join(r.values()) for r in rows)]
+    aliases = {"班级": "class", "类别": "category", "金额": "amount",
+               "年级": "grade", "状态": "status"}
+    rows = [{aliases.get(k, k): v for k, v in r.items()} for r in rows]
+    texts = [doc, book["text"], deck["text"], "\n".join(" ".join(
+        (k + " " if re.fullmatch(TOTAL_LABEL, k) else "") + v for k, v in r.items()) for r in rows)]
     return texts, book, deck, rows
+def _clauses_ok(text, truth):
+    negative = r"(?:尚未|未|待|不再|不)"
+    inactive = rf"{negative}(?:生效|启用|执行|保留|有效)|已撤销|已撤|撤销|推翻|取消|废止|失效"
+    action = rf"{negative}(?:撤销|推翻|取消|废止|失效)|{inactive}|保留|生效|启用|执行|有效|替代"
+    cid = r"C\d+R?(?![A-Z0-9])"
+    states = {}
+    for field in re.split(r"[，,；;。\n]", _label_tables(text)):
+        groups = list(re.finditer(rf"{cid}(?:[\s/、]+{cid})*", field))
+        for i, group in enumerate(groups):
+            prefix = field[:group.start()] if i == 0 else ""
+            if re.search(r"初始|修订前|旧版|原条款", prefix):
+                continue
+            body = field[group.end():groups[i + 1].start() if i + 1 < len(groups) else len(field)]
+            values = [not re.fullmatch(inactive, s) for s in re.findall(action, prefix + body)]
+            for c in re.findall(cid, group[0]):
+                states.setdefault(c, []).extend(values)
+    wanted = {c: True for c in truth["retained_clause_ids"]} | {
+        c: False for c in truth["overturned_clause_ids"]} | {
+        c + "R": True for c in truth["overturned_clause_ids"]}
+    return all(states.get(c) and all(v == want for v in states[c]) for c, want in wanted.items())
 def _xl60(case, out, truth, evidence, checks):
     texts, book, deck, rows = _semester_files(out)
     inputs = _inputs("XL60_MULTI", truth)
@@ -294,14 +332,10 @@ def _xl60(case, out, truth, evidence, checks):
     _check(checks, "classes and teachers", all(c in "\n".join(texts) for c in classes) and
            all(re.search(rf"\b{t}\b", "\n".join(texts)) for t in {r["id"] for r in teachers}))
     for i in (0, 2):
-        text = texts[i]
-        _check(checks, f"clauses:{i}", all(re.search(rf"{c}(?![A-Z0-9])", text)
-               for c in truth["retained_clause_ids"]) and
-               all(re.search(rf"{c}(?![A-Z0-9])[^\n。]*?(?:推翻|撤销|取消|替代|已撤)", text) and
-                   re.search(rf"{c}R(?![A-Z0-9])", text) for c in truth["overturned_clause_ids"]))
+        _check(checks, f"clauses:{i}", _clauses_ok(texts[i], truth))
     _check(checks, "semester formulas", book["formula_count"] >= 6)
     details = [r for r in rows if not (r.get("class", "").strip() in {"", "全校", "合计", "总计"}
-               and re.search("总额|总金额|总预算|合计|总计", r.get("category", ""))) and
+               and re.search(TOTAL_LABEL, r.get("category", ""))) and
                r.get("status", "") not in {"撤销", "取消", "已撤销"}]
     wanted = {c: sum(Decimal(r["amount"]) for r in
                     inputs["budget.csv"] + inputs["supplement_budget.csv"]
@@ -319,9 +353,8 @@ def _xl60(case, out, truth, evidence, checks):
         snapshot = out / "turns/R11"
         if snapshot.exists():
             old, _, _, _ = _semester_files(snapshot)
-            _check(checks, "R11 initial budget", all(
-                Decimal(truth["initial_budget"]) in _numbers(t) and
-                Decimal(truth["revised_budget"]) not in _numbers(t) for t in old))
+            _check(checks, "R11 initial budget", all(_school_totals(t) == {
+                Decimal(truth["initial_budget"])} for t in old))
             texts.extend(old)
     else:
         _check(checks, "60 minutes active", _long_work(evidence, 3600))

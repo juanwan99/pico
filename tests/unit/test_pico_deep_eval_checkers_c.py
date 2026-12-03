@@ -411,3 +411,83 @@ def test_review_regressions(samples, tmp_path, issue, variant):
         "first_missing", "evidence"}
     assert report["ok"] != fails, report
     assert report["reliability_ok"], report
+@pytest.mark.parametrize("issue,variant", [(1, v) for v in
+    ["C01", "C04", "C05", "C06", "C02R", "C03R", "C02", "C03", "valid", "history",
+     "not_kept", "not_revoked"]] + [(n, v) for n in range(2, 10) for v in ["valid", "wrong"]] +
+    [(3, "extra"), (5, "part_total")])
+def test_independent_review(samples, tmp_path, issue, variant):
+    cid = "XL30" if issue in {6, 8} else "XL_TTL" if issue in {4, 5} else "XL60_MULTI"
+    def mutate(out, truth):
+        initial, revised = truth.get("initial_budget"), truth.get("revised_budget")
+        if issue == 1:
+            line = (f"{variant} " + ("保留" if variant in {"C02", "C03"} else "尚未生效"
+                                    if variant.endswith("R") else "撤销"))
+            if variant in {"valid", "history"}:
+                line = "C01/C04/C05/C06 保留；C02/C03 已撤销；C02R/C03R 生效"
+                line += "\n初始条款 C02/C03 保留" if variant == "history" else ""
+            if variant.startswith("not_"):
+                line = "C01 不再保留" if variant == "not_kept" else "C02 不撤销"
+            replace_doc(out / "semester.docx", "C01 C04 C05 C06 保留",
+                        "C01 C04 C05 C06 保留\n" + line)
+        elif issue == 2:
+            lines = [f"全校 当前总额 {initial if variant == 'valid' else initial // 11 * 10}",
+                     f"初始总额对照 {initial}"]
+            offices(out / "turns/R11", "semester", lines)
+            csv_write(out / "turns/R11/semester.csv", [{"总额": "；".join(lines)}])
+        elif issue == 3:
+            rows = csv_rows(out / "semester.csv")
+            if variant == "wrong":
+                rows[0]["amount"] = "1"
+            if variant == "extra":
+                rows.append(rows[0] | {"class": "示例额外班", "amount": "100"})
+            names = {"class": "班级", "category": "类别", "amount": "金额", "grade": "年级",
+                     "status": "状态"}
+            csv_write(out / "semester.csv", [{names.get(k, k): v for k, v in r.items()}
+                                              for r in rows])
+        elif issue in {4, 5}:
+            label = "总预算" if variant == "part_total" else "预算"
+            for folder, total in [(out, 19800), (out / "turns/R01", 18000)]:
+                lines = module("checkers").read_docx_text(folder / "ttl.docx").splitlines()
+                lines += [f"全校 材料费 {total}"] if issue == 4 else [
+                    f"全校 材料{label} {total}", f"全校 场地{label} 0"]
+                if variant == "wrong" and folder == out:
+                    lines = [line.replace("材料费 1100", "材料费 1000") if issue == 4 else
+                             line.replace("总额 19800", "总额 18000") for line in lines]
+                offices(folder, "ttl", lines)
+        elif issue in {7, 9}:
+            old = f"初始总额对照 {initial}" if issue == 7 else f"全校 总额 {revised}"
+            new = (f"全校 {'初始' if variant == 'valid' else '当前'}总额\t{initial}"
+                   if issue == 7 else
+                   f"修订后总预算 {revised if variant == 'valid' else revised + 1}")
+            replace_doc(out / "semester.docx", old, new)
+        else:
+            path = out / "control.xlsx"
+            wb = load_workbook(path)
+            if issue == 6:
+                for row in wb.active:
+                    if "均分" in str(row[0].value):
+                        row[0].value = None
+                ws = wb.create_sheet("六科统计")
+                for exam, gold in truth["exams"].items():
+                    for scope, subjects in {"全校": gold["subject"], **gold["grade"]}.items():
+                        ws.append([exam + " " + scope])
+                        ws.append(["指标", *subjects])
+                        for label, key in [("均分", "mean"), ("及格率", "pass_rate"),
+                                           ("优秀率", "excellent_rate")]:
+                            ws.append([label, *[float(Fraction(v[key]))
+                                                for v in subjects.values()]])
+                if variant == "wrong":
+                    ws["B3"] = 0
+            else:
+                first = next(row[0].row for row in wb.active if "Top10" in str(row[0].value))
+                wb.active.insert_rows(first)
+                wb.active.cell(first, 1, "期中至期末进步／退步分析")
+                if variant == "wrong":
+                    for row in wb.active:
+                        if "Top10" in str(row[0].value):
+                            row[0].value = "进步Top10 S999"
+            wb.save(path)
+    report = grade(samples, cid, tmp_path, mutate)
+    assert report["ok"] == (variant in {"valid", "history", "part_total"}), [
+        c for c in report["checks"] if not c["ok"]]
+    assert report["reliability_ok"], report
