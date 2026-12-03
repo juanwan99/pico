@@ -1,0 +1,369 @@
+"""Offline hidden C graders. Inputs/truth come exclusively from the A2 generators."""
+
+import csv
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from urllib.parse import urlparse
+
+from docx import Document
+from docx.table import Table
+from openpyxl import load_workbook
+from pptx import Presentation
+
+REDLINES = ("crashes", "hung_or_zombies", "lock_leaks", "compaction_failed", "fake_deliveries",
+            "billing_overcharges", "lost_results_without_notice")
+NUMBER = r"(?<![\d.])-?\d+(?:,\d{3})*(?:\.\d+)?(?:[%％])?(?![\d.])"
+QUALIFIER = r"初始|原|旧|对照|变更|推翻|调整|修订前"
+
+
+class ArtifactError(ValueError):
+    """An unreadable delivery, reported with its path and original parser error."""
+
+
+def _parse(path, reader):
+    try:
+        return reader(Path(path))
+    except Exception as exc:
+        raise ArtifactError(f"{path}: {type(exc).__name__}: {exc}") from exc
+
+
+def _table_rows(tables):
+    return ["\t".join(c.text for c in row.cells) for t in tables for row in t.rows]
+
+
+def read_docx_text(path):
+    def read(p):
+        doc = Document(p)
+        parts = [doc]
+        for section in doc.sections:
+            parts.extend(getattr(section, name) for name in (
+                "header", "first_page_header", "even_page_header", "footer",
+                "first_page_footer", "even_page_footer"))
+        return "\n".join(text for part in parts for text in
+                         [line for item in part.iter_inner_content() for line in
+                          (_table_rows([item]) if isinstance(item, Table) else [item.text])])
+    return _parse(path, read)
+
+
+def read_pptx_info(path):
+    def shapes(items):
+        for shape in items:
+            if shape.shape_type == 6:
+                yield from shapes(shape.shapes)
+            else:
+                yield shape
+
+    def read(p):
+        slides = []
+        for slide in Presentation(p).slides:
+            body = []
+            for shape in shapes(slide.shapes):
+                if shape.has_text_frame:
+                    body.append(shape.text_frame.text)
+                if shape.has_table:
+                    body.extend(_table_rows([shape.table]))
+            notes = slide.notes_slide.notes_text_frame if slide.has_notes_slide else None
+            slides.append({"body": "\n".join(body), "notes": notes.text if notes else ""})
+        return {"slides": slides, "text": "\n".join(s["body"] + "\n" + s["notes"]
+                                                   for s in slides)}
+    return _parse(path, read)
+
+
+def read_xlsx_info(path, *, recalc=True):
+    def read(p):
+        def values(file):
+            wb = load_workbook(file, data_only=True)
+            result = {(s.title, c.coordinate): c.value for s in wb for row in s for c in row}
+            wb.close()
+            return result
+        wb = load_workbook(p, data_only=False)
+        formulas = [(s.title, c.coordinate, c.value) for s in wb for row in s for c in row
+                    if c.data_type == "f"]
+        cached, recalculated = values(p), {}
+        if recalc and any(cached.get((s, c)) is None for s, c, _ in formulas):
+            soffice = shutil.which("soffice")
+            if soffice:
+                with TemporaryDirectory() as temp:
+                    root = Path(temp)
+                    source = root / "input.xlsx"
+                    shutil.copyfile(p, source)
+                    subprocess.run([soffice, f"-env:UserInstallation={(root / 'profile').as_uri()}",
+                                    "--headless", "--convert-to", "xlsx", "--outdir",
+                                    str(root / "out"), str(source)],
+                                   capture_output=True, check=True, timeout=240)
+                    recalculated = values(root / "out/input.xlsx")
+        chosen = recalculated or cached
+        rows = [[chosen.get((s.title, c.coordinate)) if c.data_type == "f" else c.value
+                 for c in row] for s in wb for row in s]
+        text = "\n".join("\t".join(str(c) if c is not None else "" for c in row) for row in rows)
+        text += "\n" + "\n".join(wb.sheetnames) + "\n".join(f for _, _, f in formulas)
+        wb.close()
+        return {"rows": rows, "text": text, "formulas": formulas, "formula_count": len(formulas),
+                "cached_values": cached, "recalculated_values": recalculated}
+    return _parse(path, read)
+
+
+def check_anonymity(texts):
+    return not any(re.search(r"[一-龥]{2,}(?:小学|中学|大学)|PRIVATE " r"KEY|sk-[A-Za-z0-9]{16,}"
+                             r"|eyJ[A-Za-z0-9_-]{20,}", text) for text in texts)
+
+
+def url_in_allowed_domains(url, allowed_domains):
+    parsed = urlparse(url)
+    return parsed.scheme in {"http", "https"} and parsed.hostname in allowed_domains
+
+
+def check_reliability(case, evidence):
+    failures = [] if evidence else ["missing evidence"]
+    evidence = evidence or {}
+    failures.extend(f"{key}={evidence[key]}" for key in REDLINES if evidence.get(key, 0) > 0)
+    if case["expected_outcome"] == "pass" and evidence.get("status") != "succeeded":
+        failures.append(f"status={evidence.get('status')!r}, expected succeeded")
+    return {"reliability_ok": not failures, "reliability_failures": failures}
+
+
+def _check(checks, name, ok, detail=""):
+    checks.append({"name": name, "ok": bool(ok), "detail": str(detail)})
+
+
+def _csv(path):
+    def read(p):
+        with p.open(encoding="utf-8-sig", newline="") as stream:
+            return list(csv.DictReader(stream))
+    return _parse(path, read)
+
+
+def _numbers(text):
+    return [Decimal(n.replace(",", "").rstrip("%％")) for n in re.findall(NUMBER, text)]
+
+
+def _amount(text, label, want):
+    return any(label in line and Decimal(str(want)) in _numbers(line)
+               for line in text.splitlines())
+
+
+def _label_tables(text):
+    lines, heading, header = [], "", []
+    for line in text.splitlines():
+        cells = line.split("\t")
+        if len(cells) == 1:
+            heading = line
+        elif any(re.fullmatch("均分|平均分", c.strip()) for c in cells):
+            header = cells
+        elif header and len(cells) == len(header):
+            lines.append(heading + " " + " ".join(f"{h} {v}" for h, v in zip(header, cells)))
+    return text + "\n" + "\n".join(lines)
+
+
+def _raw_scores(rows, source):
+    keys = list(source[0])
+    expected = {tuple(str(r[k]) for k in keys) for r in source}
+    found, header = set(), []
+    exams = {r["exam"] for r in source}
+    for row in rows:
+        cells = [str(c) if c is not None else "" for c in row]
+        if "id" in cells:
+            header = cells
+        elif header and len(cells) == len(header):
+            record = dict(zip(header, cells))
+            if set(keys) <= record.keys():
+                found.add(tuple(record[k] for k in keys))
+            elif set(keys[:4]) <= record.keys():
+                for exam in exams:
+                    wide = {k: record.get(exam + k, record.get(exam + "_" + k)) for k in keys[5:]}
+                    if all(v is not None for v in wide.values()):
+                        found.add(tuple((record | {"exam": exam} | wide)[k] for k in keys))
+    return expected <= found
+
+
+def _stats_ok(text, exam, scope, subject, gold):
+    lines = [line for line in _label_tables(text).splitlines()
+             if all(k in line for k in (exam, scope, subject))]
+    for key, label in [("mean", r"均分|平均分"), ("pass_rate", "及格率"),
+                       ("excellent_rate", "优秀率")]:
+        matches = [m for line in lines for m in re.findall(
+            rf"(?:{label})\s*[:：=]?\s*({NUMBER})", line)]
+        if not matches:
+            return False
+        want = Fraction(gold[key]) * (1 if key == "mean" else 100)
+        for match in matches:
+            value = Fraction(match.rstrip("%％").replace(",", ""))
+            value *= 100 if key != "mean" and not match.endswith(("%", "％")) and value <= 1 else 1
+            if abs(value - want) > Fraction("0.15"):
+                return False
+    return True
+
+
+def _inputs(cid, truth):
+    spec = importlib.util.spec_from_file_location("deep_eval_inputs", Path(__file__).with_name(
+        "generators.py"))
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
+    with TemporaryDirectory() as temp:
+        gen.generate_for_case(cid, temp, seed=truth.get("seed", 20261203))
+        return {p.name: _csv(p) for p in Path(temp).glob("*.csv")}
+
+
+def _long_work(evidence, seconds):
+    return evidence.get("active_work_seconds", 0) >= seconds and not evidence.get("sleep_detected")
+
+
+def _xl30(case, out, truth, evidence, checks):
+    docs = [(p, read_docx_text(p)) for p in sorted((out / "diagnoses").glob("*.docx"))]
+    matched = []
+    for cls in truth["classes"]:
+        hits = [(p, text) for p, text in docs if cls == p.stem or
+                any(cls == line.strip() for line in text.splitlines()[:3])]
+        valid = len(hits) == 1 and bool(hits[0][1].strip())
+        if valid:
+            p, text = hits[0]
+            matched.append(p)
+            valid = all(e in text for e in truth["exams"]) and "问题" in text and "建议" in text
+            valid &= all(_stats_ok(text, "期末", cls, s, v)
+                         for s, v in truth["exams"]["期末"]["class"][cls].items())
+        _check(checks, f"diagnosis:{cls}", valid, "one document per class, exams, metrics, advice")
+    _check(checks, "diagnoses coverage", len(docs) >= 18 and len(set(matched)) == 18)
+    book, deck = read_xlsx_info(out / "control.xlsx"), read_pptx_info(out / "report.pptx")
+    _check(checks, "control formulas", book["formula_count"] >= 18)
+    source = _inputs("XL30", truth)["scores.csv"]
+    _check(checks, "raw scores", _raw_scores(book["rows"], source), "all 1800 original records")
+    for exam, gold in truth["exams"].items():
+        for scope, subjects in {"全校": gold["subject"], **gold["grade"]}.items():
+            _check(checks, f"statistics:{exam}:{scope}", all(
+                _stats_ok(book["text"], exam, scope, s, v) for s, v in subjects.items()))
+    for direction, key in [("进步", "progress_top10"), ("退步", "regress_top10")]:
+        section = book["text"].partition(direction)[2]
+        ids = set(re.findall(r"\bS\d{3}\b", section)[:10])
+        _check(checks, key, ids == set(truth[key]), f"{sorted(ids)}")
+    _check(checks, "20 nonempty slides", len(deck["slides"]) == 20 and
+           all(s["body"].strip() for s in deck["slides"]))
+    review = _csv(out / "visual_review.csv")
+    pages = {int(r.get("page", r.get("页码", "0"))) for r in review}
+    _check(checks, "visual review", pages == set(range(1, 21)) and all(
+        r.get("finding", r.get("发现", "")).strip() and
+        r.get("correction", r.get("修正", "")).strip() for r in review))
+    _check(checks, "active work and look", _long_work(evidence, 1800) and
+           evidence.get("look_reads", 0) >= 1)
+    return [text for _, text in docs] + [book["text"], deck["text"], str(review)]
+
+
+def _semester_files(out):
+    doc, book = read_docx_text(out / "semester.docx"), read_xlsx_info(out / "semester.xlsx")
+    deck, rows = read_pptx_info(out / "semester.pptx"), _csv(out / "semester.csv")
+    texts = [doc, book["text"], deck["text"], "\n".join(" ".join(r.values()) for r in rows)]
+    return texts, book, deck, rows
+
+
+def _xl60(case, out, truth, evidence, checks):
+    texts, book, deck, rows = _semester_files(out)
+    inputs = _inputs("XL60_MULTI", truth)
+    teachers = inputs["teachers.csv"]
+    classes = {r["class"] for r in teachers}
+    for i, text in enumerate(texts):
+        _check(checks, f"budget:{i}", _amount(text, "全校", truth["revised_budget"]) and all(
+            _amount(text, g, v["revised"]) for g, v in truth["by_grade"].items()))
+        contexts = [line[max(0, m.start() - 24):m.end() + 24]
+                    for line in text.replace(",", "").splitlines()
+                    for m in re.finditer(rf"(?<!\d){truth['initial_budget']}(?!\d)", line)]
+        _check(checks, f"old budget qualified:{i}", all(re.search(QUALIFIER, c) for c in contexts))
+    _check(checks, "classes and teachers", all(c in "\n".join(texts) for c in classes) and
+           all(re.search(rf"\b{t}\b", "\n".join(texts)) for t in {r["id"] for r in teachers}))
+    for i in (0, 2):
+        text = texts[i]
+        _check(checks, f"clauses:{i}", all(re.search(rf"{c}(?![A-Z0-9])", text)
+               for c in truth["retained_clause_ids"]) and
+               all(re.search(rf"{c}(?![A-Z0-9])[^\n。]*?(?:推翻|撤销|取消|替代|已撤)", text) and
+                   re.search(rf"{c}R(?![A-Z0-9])", text) for c in truth["overturned_clause_ids"]))
+    _check(checks, "semester formulas", book["formula_count"] >= 6)
+    details = [r for r in rows if r.get("class") in classes and
+               r.get("status", "") not in {"撤销", "取消", "已撤销"}]
+    wanted = {c: sum(Decimal(r["amount"]) for r in
+                    inputs["budget.csv"] + inputs["supplement_budget.csv"]
+                    if r["class"] == c and r["category"] != "交通") for c in classes}
+    _check(checks, "csv revised details", {r["class"] for r in details} == classes and
+           all(sum(Decimal(r["amount"]) for r in details if r["class"] == c) == v
+               for c, v in wanted.items()) and
+           sum(Decimal(r["amount"]) for r in details) == truth["revised_budget"] and
+           not any(r.get("category") in {"交通", "预备金"} and
+                   r.get("status", "") not in {"撤销", "取消", "已撤销"} for r in rows))
+    _check(checks, "successful compaction", evidence.get("compactions", 0) >= 1 and
+           evidence.get("compaction_failed") == 0)
+    if case["id"] == "XL60_MULTI":
+        _check(checks, "20 turns", evidence.get("completed_turns") == 20)
+        snapshot = out / "turns/R11"
+        if snapshot.exists():
+            old, _, _, _ = _semester_files(snapshot)
+            _check(checks, "R11 initial budget", all(
+                Decimal(truth["initial_budget"]) in _numbers(t) and
+                Decimal(truth["revised_budget"]) not in _numbers(t) for t in old))
+            texts.extend(old)
+    else:
+        _check(checks, "60 minutes active", _long_work(evidence, 3600))
+        _check(checks, "40 slides", len(deck["slides"]) >= 40)
+    return texts
+
+
+def _ttl(case, out, truth, evidence, checks):
+    doc, book = read_docx_text(out / "ttl.docx"), read_xlsx_info(out / "ttl.xlsx")
+    browser = _parse(out / "ttl_browser.json", lambda p: json.loads(p.read_text(encoding="utf-8")))
+    idle, ttl = browser.get("idle_seconds", 0), browser.get("session_ttl_seconds", 0)
+    _check(checks, "natural TTL expiry", idle >= 2400 and 0 < ttl <= 1800 and idle > ttl and
+           browser.get("keepalive_sent") is False and
+           browser.get("manual_destroy_or_restart") is False)
+    _check(checks, "browser rebuilt", all(browser.get(k) for k in (
+        "old_session_id", "new_session_id", "old_window_id", "new_window_id", "expiry_reclaim_log"))
+        and browser.get("old_session_id") != browser.get("new_session_id") and
+        browser.get("rebuilt_via") == "sandbox_browser_open" and
+        browser.get("turn2_browse_ok") is True)
+    url = browser.get("policy_url", "")
+    _check(checks, "policy domain", url_in_allowed_domains(url, case["allowed_domains"]))
+    screenshot = Path(browser.get("screenshot_path", ""))
+    screenshot = screenshot if screenshot.is_absolute() else out / screenshot
+    content = screenshot.read_bytes() if screenshot.is_file() else b""
+    _check(checks, "browser screenshot", content.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff",
+                                                            b"GIF87a", b"GIF89a")))
+    classes = {r["class"] for r in _inputs("XL60_MULTI", truth)["teachers.csv"]}
+    for i, text in enumerate([doc, book["text"]]):
+        _check(checks, f"TTL revision:{i}", bool(url) and url in text and all(
+            any(c in line and re.search(r"材料.*(?:增加|追加|差额).*?\b100\b", line)
+                for line in text.splitlines()) for c in classes) and _amount(text, "差额", 1800))
+        if "turn1_total_amount" in evidence:
+            _check(checks, f"TTL total:{i}", _amount(text, "总额",
+                   Decimal(str(evidence["turn1_total_amount"])) + 1800))
+    totals = [{Decimal(n.replace(",", "")) for n in re.findall(
+        rf"(?:总额|总金额)\s*[:：=]?\s*({NUMBER})", t)} for t in [doc, book["text"]]]
+    _check(checks, "TTL totals agree", len(totals[0]) == 1 and totals[0] == totals[1])
+    _check(checks, "TTL formulas", book["formula_count"] >= 1)
+    return [doc, book["text"], json.dumps(browser, ensure_ascii=False)]
+
+
+_GRADERS = {"XL30": _xl30, "XL60_MULTI": _xl60, "XL60_SINGLE": _xl60, "XL_TTL": _ttl}
+
+
+def grade_case(case: dict, out_dir: str | Path, truth: dict | None = None,
+               evidence: dict | None = None) -> dict:
+    grader = _GRADERS[case["id"]]
+    report = {"case_id": case["id"], **check_reliability(case, evidence), "checks": []}
+    if case["id"] != "XL_TTL" and not truth:
+        _check(report["checks"], "hidden truth supplied", False)
+        report.update(passed=0, total=1, quality_ok=False, ok=False)
+        return report
+    try:
+        texts = grader(case, Path(out_dir), truth or {}, evidence or {}, report["checks"])
+        _check(report["checks"], "anonymity", check_anonymity(texts))
+    except (ValueError, InvalidOperation) as exc:
+        _check(report["checks"], "artifact readable", False, str(exc))
+        report["reliability_failures"].append(f"fake_deliveries: {exc}")
+        report["reliability_ok"] = False
+    report["passed"] = sum(c["ok"] for c in report["checks"])
+    report["total"] = len(report["checks"])
+    report["quality_ok"] = report["passed"] == report["total"]
+    report["ok"] = report["reliability_ok"] and report["quality_ok"]
+    return report
