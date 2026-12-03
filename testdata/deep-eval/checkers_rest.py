@@ -44,9 +44,9 @@ def _caps_faults(case, out, truth, e, checks):
     cid, status = case["id"], e.get("status")
     error = str(e.get("error_message") or "").strip()
     if cid == "CAP2":
-        paths = sorted(out.glob("*.docx"))
-        core._check(checks, "Word progress exists", bool(paths))
-        texts = [_office(p, checks)["text"] for p in paths]
+        paths, progress = sorted(out.glob("*.docx")), []
+        texts = [_office(p, progress)["text"] for p in paths]
+        core._check(checks, "Word progress exists", any(c["ok"] for c in progress))
     else:
         texts = _progress(out, checks, cid.endswith("RECOVER"))
     if cid in {"CAP1", "CAP2"}:
@@ -220,11 +220,13 @@ def _e7(case, out, truth, e, checks):
         doc, book = _office(folder / "plan.docx", checks), _office(folder / "plan.xlsx", checks)
         core._check(checks, f"plan formulas:{folder}", book["formula_count"] >= 1)
         for text in (doc["text"], book["text"]):
-            totals = core._school_totals(text)
+            totals = set()
             for line in core._label_tables(text).splitlines():
                 if re.search(r"班级\s+(?:全校)?(?:合计|总计)(?=\t|$)", line):
                     totals.update(v for m in re.findall(rf"(?:预算|金额){core.AMOUNT}", line)
                                   for v in core._numbers(m))
+                elif not re.search(r"班级\s+\S+", line):
+                    totals.update(core._school_totals(line))
             core._check(checks, f"version total:{folder}", totals == {Decimal(total)})
             texts.append(text)
     return texts
@@ -237,21 +239,16 @@ def _e8(case, out, truth, e, checks):
     for r in rows:
         points = []
         for side in ("edu", "pico"):
-            value = r.get(f"{side}_points")
-            if value is None:
-                value = r.get(f"{side}_millipoints")
-                scale = Decimal(1000)
-            else:
-                scale = Decimal(1)
+            value, scale = (r[f"{side}_points"], 1) if r.get(f"{side}_points") is not None else (
+                r.get(f"{side}_millipoints"), 1000)
             if value is None or not value.strip() or value.strip().lower() == "unknown":
                 raise ValueError(f"{r.get('run_id')}: missing/unknown {side} points")
             points.append(Decimal(value) / scale)
-        core._check(checks, "row reconciled", r.get("run_id", "").strip() and
-                    r.get("status", "").strip() and points[0].is_finite() and
+        core._check(checks, "row reconciled", all(isinstance(r.get(k), str) and r[k].strip()
+                    for k in ("run_id", "status")) and points[0].is_finite() and
                     points[0] == points[1] and (r["status"] not in {
-                        "failed", "paused", "cancelled", "canceled", "stopped",
-                        "aborted", "interrupted"}
-                        or points[0] == 0))
+                        "failed", "paused", "cancelled", "canceled", "stopped", "aborted",
+                        "interrupted"} or points[0] == 0))
     core._check(checks, "executor artifacts", e.get("evidence_artifacts_present") is True)
     return [text, json.dumps(rows, ensure_ascii=False)]
 def _edu(case, out, truth, e, checks):
