@@ -649,6 +649,9 @@ def test_sidebar_box_conditions_and_durable_tenant_marker(tmp_path, monkeypatch)
         "image_previous",
         "image_read",
         "image_previous_files",
+        "image_deleted",
+        "image_blank_history",
+        "image_title_suffix",
         "upgrade_pending",
         "late_upgrade",
     )] + [
@@ -710,7 +713,10 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
         "upgrade_pending",
         "late_upgrade",
     } or (mode.startswith("image_") and mode != "image_previous_files")
-    previous_image = mode in {"image_previous", "image_read", "image_previous_files"}
+    previous_image = mode in {
+        "image_previous", "image_read", "image_previous_files",
+        "image_deleted", "image_blank_history", "image_title_suffix",
+    }
     persisted = mode.startswith("history_") or previous_image
     session_text = (
         json.dumps(
@@ -756,10 +762,12 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
         async def read(principal, *, artifact_id, title):
             assert principal.membership_id == "m" and title is None
             assert artifact_id == "a0"
+            if mode == "image_deleted":
+                return None  # DELETE /v1/artifacts removed the old image, not its Pi receipt.
             return {
                 "artifact_id": artifact_id,
                 "title": f"picture.{image_kind}",
-                "kind": image_kind,
+                "kind": "file" if mode == "image_title_suffix" else image_kind,
                 "content_base64": base64.b64encode(picture).decode(),
             }
 
@@ -777,6 +785,8 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
                     "message": {"role": "toolResult", "toolName": "generate_image",
                                 "details": old, "isError": False},
                 }) + "\n"
+                if mode == "image_blank_history":
+                    session_text += "\n  \n"
                 host_session.write_text(session_text)
         original_gateway = rt.build_default_gateway
 
@@ -837,8 +847,15 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
                 raise TruePiClientError("runner start failed")
             if mode.startswith("image_") and self.run_id != "next":
                 name = f"generated-a0.{image_kind}"
-                assert (name, picture) in self.runner.attachments
-                assert f"/workspace/attachments/{name}" in self.system_prompt_text
+                if mode == "image_deleted":
+                    assert not self.runner.attachments
+                    assert "a0" in self.system_prompt_text
+                    assert "已删除/不可用" in self.system_prompt_text
+                    assert "重传或重画" in self.system_prompt_text
+                    assert f"/workspace/attachments/{name}" not in self.system_prompt_text
+                else:
+                    assert (name, picture) in self.runner.attachments
+                    assert f"/workspace/attachments/{name}" in self.system_prompt_text
         await self.peer.start()
 
     async def send(self, command):
@@ -995,7 +1012,7 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
         return queued.is_set()
 
     result = await run_true_pi_agent(
-        prompt="请完成",
+        prompt="请生成与旧图无关的文本文件" if mode == "image_deleted" else "请完成",
         principal=principal,
         emit=emit,
         is_cancelled=cancelled,
