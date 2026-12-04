@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import suppress
 from typing import Any
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pico_orchestrator import upstream
@@ -2640,6 +2641,8 @@ async def chat_completions(
             await session.commit()
 
         q: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
+        detach = settings.pico_run_detach_on_disconnect and not edu_sidebar
+        runtime_label: str | None = None
 
         async def _deliverable() -> bool:
             try:
@@ -2651,6 +2654,9 @@ async def chat_completions(
                 return False
 
         async def emit(event_type: str, payload: dict[str, Any]) -> None:
+            nonlocal runtime_label
+            if event_type == "run.status":
+                runtime_label = payload.get("runtime", runtime_label)
             if event_type == "thinking.delta":
                 # Token-level thoughts: stream only. Do not flood the ledger.
                 text = str(payload.get("text") or "")
@@ -2665,7 +2671,21 @@ async def chat_completions(
                     await q.put(("progress" if box_turn else "delta", text))
                 return
             async with factory() as session:
-                await append_event(session, run_id, event_type, payload)
+                if event_type == "run.usage":
+                    # A paid call's usage must commit before cancellation leaves emit.
+                    write_task = asyncio.create_task(
+                        append_event(session, run_id, event_type, payload)
+                    )
+                    try:
+                        await asyncio.shield(write_task)
+                    except asyncio.CancelledError:
+                        while not write_task.done():
+                            with suppress(asyncio.CancelledError):
+                                await asyncio.shield(write_task)
+                        write_task.result()
+                        raise
+                else:
+                    await append_event(session, run_id, event_type, payload)
                 # Checkpoint survives client detach (package B).
                 if event_type == "tool.result":
                     tool_name = payload.get("name") or payload.get("tool") or "tool"
@@ -2757,6 +2777,9 @@ async def chat_completions(
                 return bool(run and (run.cancel_requested or run.status == "cancelled"))
 
         async def run() -> None:
+            runtime_task: asyncio.Task[Any] | None = None
+            true_pi_selected = False
+            result = None
             try:
                 from app.artifact_store import LedgerArtifactStore
 
@@ -2764,7 +2787,7 @@ async def chat_completions(
                 skill_instr = _instruction_with_delivery(
                     skill_snapshot, prompt, delivery_plan
                 )
-                if settings.pico_run_detach_on_disconnect:
+                if detach:
                     caps = settings.durable_run_caps(
                         allowed_tools=_resolve_allowed_tools(skill_snapshot, request_tools),
                         skill_instruction=skill_instr,
@@ -2830,7 +2853,7 @@ async def chat_completions(
                 await emit(
                     "run.durable",
                     {
-                        "detach_on_disconnect": settings.pico_run_detach_on_disconnect,
+                        "detach_on_disconnect": detach,
                         "max_seconds": caps.max_seconds,
                         "policy": "client_is_subscriber",
                     },
@@ -2838,7 +2861,32 @@ async def chat_completions(
                 from pico_orchestrator.llm_file_pass import remember_turn_files
 
                 remember_turn_files(run_id, native_files)
-                result = await run_agent_runtime(
+                if getattr(run_agent_runtime, "__wrapped__", run_agent_runtime).__module__ == (
+                    "pico_orchestrator.runtime"
+                ):
+                    from pico_orchestrator import runtime as orch_runtime
+                    from pico_orchestrator.true_pi.config import (
+                        should_use_true_pi,
+                        true_pi_available,
+                    )
+
+                    # run.status may still be buffered before the first model output.
+                    true_pi_selected = (
+                        orch_runtime._PI_IMPL is None
+                        and orch_runtime.should_use_pi_agent(
+                            use_pi_agent=settings.pico_pi_agent_runtime,
+                            school_id=principal.school_id,
+                            membership_id=principal.membership_id,
+                            canary_principals=settings.pi_agent_canary_principal_set,
+                            pi_agent_allow_all=settings.pi_agent_default_all,
+                        )
+                        and should_use_true_pi(
+                            school_id=principal.school_id,
+                            membership_id=principal.membership_id,
+                        )
+                        and true_pi_available()
+                    )
+                runtime_work = run_agent_runtime(
                     use_pi_agent=settings.pico_pi_agent_runtime,
                     pi_agent_canary_principals=settings.pi_agent_canary_principal_set,
                     pi_agent_allow_all=settings.pi_agent_default_all,
@@ -2864,6 +2912,14 @@ async def chat_completions(
                     persist_pi_session=True,
                     run_id=run_id,
                 )
+                if detach:
+                    result = await runtime_work
+                else:
+                    # True Pi aborts on the committed flag and returns full usage
+                    # after closing its workspace. Hosted/Kimi need task cancellation
+                    # to interrupt an in-flight model/tool call.
+                    runtime_task = asyncio.create_task(runtime_work)
+                    result = await asyncio.shield(runtime_task)
                 await _finalize_run(
                     run_id,
                     status=result.status,
@@ -2877,17 +2933,80 @@ async def chat_completions(
                 )
                 await q.put(("done", result))
             except asyncio.CancelledError:
-                # Only explicit task.cancel() (legacy kill path / shutdown drain) lands here.
+                # Stream disconnect / explicit stop / shutdown drain cancels this task.
+                from pico_orchestrator.true_pi.config import HOSTED_RUNTIME_LABEL, RUNTIME_LABEL
+
                 from app import run_resume
 
+                if runtime_task is not None:
+                    is_true_pi = runtime_label == RUNTIME_LABEL or (
+                        runtime_label is None and true_pi_selected
+                    )
+                    stop_checked = False
+                    while not runtime_task.done():
+                        with suppress(asyncio.CancelledError):
+                            if not stop_checked:
+                                if not is_true_pi or not await is_cancelled():
+                                    # Interrupt execution once; later cancels only end this wait.
+                                    runtime_task.cancel()
+                                stop_checked = True
+                            await asyncio.shield(runtime_task)
+                    if not runtime_task.cancelled():
+                        result = runtime_task.result()
                 if run_resume.shutting_down() and await run_resume.keep_for_resume(run_id):
                     raise
+                token_usage = getattr(result, "token_usage", None)
+                if not token_usage:
+                    from app.usage_ledger import _spent_usage_so_far
+
+                    async with factory() as session:
+                        token_usage = await _spent_usage_so_far(session, run_id)
+                        if runtime_label == HOSTED_RUNTIME_LABEL:
+                            from pico_orchestrator.usage_parse import add_usage
+                            from sqlalchemy import select
+
+                            from app.db import EventRow
+
+                            # Hosted records each paid call before starting its tools.
+                            rows = await session.scalars(
+                                select(EventRow.payload_json).where(
+                                    EventRow.run_id == run_id, EventRow.type == "run.usage"
+                                ).order_by(EventRow.seq)
+                            )
+                            for raw in rows:
+                                token_usage = add_usage(token_usage, json.loads(raw))
+                        elif runtime_label == "kimi-agent" and not token_usage:
+                            from pico_orchestrator.usage_parse import add_usage
+                            from sqlalchemy import select
+
+                            from app.db import EventRow
+
+                            # Kimi stores run totals on each step's usage event.
+                            rows = await session.scalars(
+                                select(EventRow.payload_json).where(
+                                    EventRow.run_id == run_id, EventRow.type == "run.usage"
+                                ).order_by(EventRow.seq.desc())
+                            )
+                            for raw in rows:
+                                usage = json.loads(raw)
+                                if "cumulative_total_tokens" in usage:
+                                    token_usage = add_usage(None, {
+                                        "input_tokens": usage.get("cumulative_input_tokens"),
+                                        "output_tokens": usage.get("cumulative_output_tokens"),
+                                        "total_tokens": usage.get("cumulative_total_tokens"),
+                                        "cached_tokens": usage.get("cumulative_input_cache_read"),
+                                        "cache_write_tokens": usage.get(
+                                            "cumulative_input_cache_creation"
+                                        ),
+                                    })
+                                    break
                 await asyncio.shield(
                     _finalize_run(
                         run_id,
                         status="cancelled",
                         error="run cancelled",
                         task_id=task_id,
+                        token_usage=token_usage,
                         bill_to=_bill_to_for_turn(principal),
                     )
                 )
@@ -2939,7 +3058,6 @@ async def chat_completions(
         pending_status: list[str] = []
         native_usage: dict[str, int] | None = None
         native_mutations: list[dict[str, Any]] | None = None
-        detach = settings.pico_run_detach_on_disconnect
         last_wire = time.monotonic()
         try:
             while True:
@@ -3034,8 +3152,8 @@ async def chat_completions(
         except (asyncio.CancelledError, GeneratorExit):
             # Client closed the SSE. Durable default: keep bg_task alive.
             if detach and not bg_task.done():
-                await asyncio.shield(
-                    emit(
+                with CancelScope(shield=True):
+                    await emit(
                         "run.client_detached",
                         {
                             "reason": "sse_disconnect",
@@ -3044,23 +3162,30 @@ async def chat_completions(
                             "task_id": task_id,
                         },
                     )
-                )
                 # Do not cancel bg_task — ledger remains source of truth.
                 return
-            if not bg_task.done():
-                bg_task.cancel()
             raise
         finally:
             if not detach:
-                # Legacy: stream lifetime owns the job.
-                if not bg_task.done():
-                    bg_task.cancel()
-                try:
-                    await bg_task
-                except asyncio.CancelledError:
-                    pass
-                except Exception as wait_err:  # noqa: BLE001
-                    _ = wait_err
+                # ASGI disconnect cancellation must not interrupt ledger/box cleanup.
+                with CancelScope(shield=True):
+                    if not bg_task.done():
+                        from app.run_service import request_cancel
+
+                        async with factory() as session:
+                            run_row = await session.get(RunRow, run_id)
+                            if run_row is not None:
+                                # The finalizer may have won the terminal-state update.
+                                with suppress(ValueError):
+                                    await request_cancel(session, run_row)
+                            await append_event(
+                                session, run_id, "run.client_gone", {"source": "stream"}
+                            )
+                        # A successful finalizer may still be writing its usage row.
+                        if run_row is not None and run_row.status == "cancelled":
+                            bg_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await bg_task
             elif bg_task.done():
                 # Detach mode but job already finished while client was connected.
                 with suppress(Exception):
