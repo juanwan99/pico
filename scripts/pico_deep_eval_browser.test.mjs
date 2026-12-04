@@ -1,5 +1,5 @@
 import test from 'node:test'; import assert from 'node:assert/strict';
-import fs from 'node:fs/promises'; import path from 'node:path';
+import fs from 'node:fs/promises'; import path from 'node:path'; import { runInNewContext } from 'node:vm';
 import { spawn } from 'node:child_process'; import { createInterface } from 'node:readline'; import { executeBrowserCase } from './pico_deep_eval_browser.mjs';
 import { DRILL_SCHOOL_ID, formatCheckpoint, parseHostReply } from './pico_deep_eval_browser_lib.mjs';
 const cases = JSON.parse(await fs.readFile(new URL('../testdata/deep-eval/cases.json', import.meta.url))).cases;
@@ -10,25 +10,34 @@ async function fixture(t, id = 'E1', options = {}) {
   const out_dir = await fs.mkdtemp(path.join(process.cwd(), '.gpt-out/browser-test-'));
   t.after(() => fs.rm(out_dir, { recursive: true, force: true }));
   const cid = options.cid ?? 'cid'; const p = { school_id: DRILL_SCHOOL_ID, login_name: 'drill.synthetic', edu_base: 'https://edu.example', pico_ui_base: 'https://pico.example', case_id: id, out_dir, timeout_s: options.reserveClose ? .5 : 5, turns: cases.find(c => c.id === id).turns };
-  const state = { actions: [], messages: [], contexts: [], turn: 0, polls: 0, stopped: false, authorized: false };
+  const state = { actions: [], messages: [], contexts: [], turn: 0, polls: 0, stopped: false, authorized: false, historyPolls: 0, clock: 0 };
   const names = cases.find(c => c.id === id).required_artifacts.filter(n => n !== 'reconciliation.csv');
   const artifacts = () => Array.from({ length: state.turn }, (_, i) => names.map(title =>
     ({ id: `${i + 1}-${title}`, title, run_id: `r${i + 1}` }))).flat().filter(a =>
       !(options.missingVersion && a.run_id === 'r2') && !(options.lostOldVersion && state.turn === 4 && a.run_id === 'r1') && !(id === 'E3' && state.polls < 2));
   const response = body => new Response(typeof body === 'string' ? body : JSON.stringify(body)); const emit = (ctx, name, data) => ctx.handlers[`Network.${name}`]?.(data);
-  function respond(ctx, url) { const r = { url: () => url, request: () => ({ method: () => url.endsWith('/refresh') ? 'POST' : 'GET' }), ok: () => true, json: async () => ({ token: secrets[3] }), body: async () => Buffer.from('preview') }; for (const w of [...ctx.waiters]) if (w.predicate(r)) { state.actions.push(['ui-response', url]); ctx.waiters.splice(ctx.waiters.indexOf(w), 1); w.resolve(r); } }
+  function respond(ctx, url) { const r = { url: () => url, request: () => ({ method: () => url.endsWith('/refresh') ? 'POST' : 'GET' }), ok: () => !url.includes('/artifacts/') || !options.uiContentError, json: async () => ({ token: secrets[3] }), body: async () => Buffer.from(options.uiEmptyContent ? '' : 'preview') }; state.actions.push(['ui-response', url]); for (const fn of ctx.listeners.response ?? []) fn(r); for (const w of [...ctx.waiters]) if (w.predicate(r)) { ctx.waiters.splice(ctx.waiters.indexOf(w), 1); w.resolve(r); } }
   function locator(selector, ctx) {
     const title = selector.match(/p\[title="([^"]+)"\]/)?.[1], choices = artifacts().filter(a => a.title === title && !(options.oldUiMissing && state.turn === 4 && a.id.startsWith('1-')));
     return { first() { return this; }, nth(i) { return locator(`${selector}@${i}`, ctx); }, filter({ hasText }) { return locator(`${selector}:${hasText}`, ctx); },
-      locator(s) { return locator(`${selector}/${s}`, ctx); }, async count() { return selector.includes('human-delivery-chip') ? choices.length : 1; },
+      locator(s) { return locator(`${selector}/${s}`, ctx); }, async count() {
+        if (selector === 'close-preview') return Number(!!ctx.preview);
+        if (selector.includes('pico-thinking-chain')) return Number(options.processView === 'chain' && !ctx.chainExpanded && !(state.recovered && options.lostPart === 'steps'));
+        return selector.includes('human-delivery-chip') ? choices.length : 1;
+      },
       async isVisible() { return selector.includes('artifact-action-error') ? !!options.previewError : selector.includes('stop-') ? !state.stopped : true; },
-      async textContent() { return 'synthetic text preview'; }, async getAttribute() { return ctx.expanded ? 'true' : 'false'; },
+      async textContent() { return options.emptyInline ? '  ' : 'synthetic text preview'; }, async getAttribute() { return ctx.expanded ? 'true' : 'false'; },
       async waitFor() { if (options.previewMissing && selector.includes('preview')) throw Error(secrets[3]); },
       async setInputFiles(files) { state.actions.push(['upload', files]); state.uploadReady = !options.delayedUpload; }, async fill(value) { ctx.input = value; },
       async press() { await this.click(); }, async click() {
-        if (selector.includes('artifact-open-button')) { const a = choices[Number(selector.match(/@(\d+)$/)?.[1] ?? 0)]; ctx.panel = a.id; state.actions.push(['pane-open', a.id]); respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${a.id}/content?preview=1`); }
+        if (selector.includes('artifact-open-button')) { const a = choices[Number(selector.match(/@(\d+)$/)?.[1] ?? 0)]; ctx.panel = a.id; ctx.preview = true; state.actions.push(['pane-open', a.id]); if (!options.inline) respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${a.id}/content?preview=1`); }
         if (selector.endsWith('[data-testid="main-delivery-open"]')) { ctx.panel = artifacts().find(a => a.title === title && a.run_id === `r${state.turn}`).id; respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${ctx.panel}/content?preview=1`); }
-        if (selector.includes('delivery-download') || selector.includes('artifact-download-button')) respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${ctx.panel}/content?download=true`);
+        if (selector.includes('delivery-download') || selector.includes('artifact-download-button')) {
+          if (!options.inline) respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${ctx.panel}/content?download=true`);
+          if (options.inline && !options.noDownload) { state.actions.push(['ui-download', ctx.panel]); for (const fn of ctx.listeners.download ?? []) fn({}); for (const resolve of ctx.downloadWaiters) resolve({}); }
+        }
+        if (selector === 'close-preview') { ctx.preview = false; state.actions.push('preview-closed'); }
+        if (selector.includes('pico-thinking-chain')) { ctx.chainExpanded = true; state.actions.push('chain-expanded'); }
         if (selector.includes('toggle')) ctx.expanded = true;
         if (selector.includes('stop-')) { state.stopped = true; state.actions.push('stop'); emit(ctx, 'loadingFailed', { requestId: 's', canceled: true }); }
         if (selector === 'send') {
@@ -45,7 +54,8 @@ async function fixture(t, id = 'E1', options = {}) {
         if (selector.includes('main-delivery-open') || selector.includes('main-delivery-download')) state.actions.push(selector);
       } };
   }
-  const deps = { sleep: async () => {}, checkpoint: async message => {
+  const deps = { ...(options.historyClock || options.lostPart || options.noDownload ? { now: () => state.clock } : {}),
+    sleep: async ms => { if (options.historyClock || options.lostPart || options.noDownload) state.clock += ms; }, checkpoint: async message => {
     state.messages.push(JSON.parse(formatCheckpoint(message))); if (options.reserveClose && message.type === 'session') await new Promise(resolve => setTimeout(resolve, 500));
     if (message.type === 'stopped') { assert.ok(state.stopped); assert.equal(state.status, 'stopped'); await new Promise(resolve => setImmediate(resolve)); state.authorized = !options.reject; }
     return parseHostReply(JSON.stringify({ continue: !(options.reject && message.type === 'stopped') }));
@@ -70,14 +80,31 @@ async function fixture(t, id = 'E1', options = {}) {
     throw Error('unexpected fake request');
   }, launchBrowser: async () => ({ async close() { state.actions.push('browser-close'); }, async newContext(config) {
     assert.equal(config.storageState, undefined); assert.equal(config.recordHar.content, 'omit');
-    const ctx = { handlers: {}, closed: false, url: `${p.pico_ui_base}/c/new`, expanded: false, waiters: [] };
+    const ctx = { handlers: {}, closed: false, url: `${p.pico_ui_base}/c/new`, expanded: false, waiters: [], listeners: {}, downloadWaiters: [], preview: !!options.previewOpen, chainExpanded: false };
     state.contexts.push(ctx); state.actions.push('context-open');
     const page = { async waitForFunction(fn, names) { assert.equal(names.length, p.turns[0].attachments.length); await new Promise(resolve => setImmediate(resolve)); if (options.uploadFailed) throw Error('upload failed'); state.uploadReady = true; },
-      async evaluate() { const lost = state.recovered && options.lostPart; return { messages: lost === 'assistant' ? [] : [['assistant-1', '已完成的分析']], steps: lost === 'steps' ? [] : ['已读取附件'], files: lost === 'files' ? [] : names }; }, locator: s => locator(s, ctx), getByRole: (role, opts) => locator(opts?.name === '关闭预览' ? 'close-preview' : 'send', ctx),
+      async evaluate(fn) {
+        const lost = state.recovered && options.lostPart;
+        if (state.recovered) state.historyPolls++;
+        let steps = options.emptyBefore || lost === 'steps' || (state.recovered && state.historyPolls <= (options.stepsDelay ?? 0)) ? [] : ['已读取附件', '已核对数据'];
+        if (lost === 'partialSteps') steps = steps.slice(0, 1);
+        if (options.blankSteps) steps = [' ', '\t'];
+        const document = { querySelectorAll(selector) {
+          state.actions.push(['snapshot-selector', selector]);
+          if (selector === '.message-render:has(.agent-turn)') return lost === 'assistant' ? [] : [{ id: 'assistant-1', querySelector: () => ({ textContent: '已完成的分析' }) }];
+          if (selector === '[data-testid="main-delivery-item"] p[title]') return (lost === 'files' ? [] : names).map(title => ({ title }));
+          if (selector.includes('执行步骤')) return ctx.preview || options.processView === 'chain' ? [] : steps.map(textContent => ({ textContent }));
+          if (selector === '[data-testid="pico-thinking-chain-body"]') return ctx.chainExpanded ? [{ textContent: steps.join('\n') }] : [];
+          throw Error('unexpected snapshot selector: ' + selector);
+        } };
+        return JSON.parse(JSON.stringify(runInNewContext('(' + fn.toString() + ')()', { document })));
+      }, locator: s => locator(s, ctx), getByRole: (role, opts) => locator(opts?.name === '关闭预览' ? 'close-preview' : 'send', ctx),
       getByText: prompt => ({ first() { return this; }, async waitFor() { assert.ok(!options.lostHistory && state.actions.some(a => Array.isArray(a) && a[0] === 'send' && a[1] === prompt)); } }),
       async waitForTimeout() {}, url: () => options.urlFromTasks ? `${p.pico_ui_base}/c/new` : ctx.url, async goto(url) { if (url.endsWith('/c/' + cid)) state.recovered = true; if (url.includes('edu-sso')) assert.equal(new URL(url).searchParams.get('ticket'), secrets[2]); ctx.url = url.includes('edu-sso') ? `${p.pico_ui_base}/c/new` : url; if (url.includes('edu-sso')) respond(ctx, `${p.pico_ui_base}/api/auth/refresh`); },
-      async reload() { state.recovered = true; state.actions.push('reload'); assert.ok(state.polls >= 2 && state.polls < 3); emit(ctx, 'loadingFailed', { requestId: 's', canceled: true }); },
+      async reload() { ctx.chainExpanded = false; ctx.preview = !!options.previewOpen; state.recovered = true; state.actions.push('reload'); assert.ok(state.polls >= 2 && state.polls < 3); emit(ctx, 'loadingFailed', { requestId: 's', canceled: true }); },
       waitForResponse: predicate => new Promise(resolve => ctx.waiters.push({ predicate, resolve })),
+      waitForEvent: name => new Promise(resolve => { assert.equal(name, 'download'); ctx.downloadWaiters.push(resolve); }),
+      on(name, fn) { (ctx.listeners[name] ??= new Set()).add(fn); }, off(name, fn) { ctx.listeners[name]?.delete(fn); },
       async screenshot({ path: file }) { await fs.writeFile(file, options.emptyScreenshot ? '' : 'synthetic PNG'); } };
     return Object.assign(ctx, { setDefaultTimeout() {}, request: { async post(url, opts) { assert.ok(url.endsWith('/api/auth/refresh')); assert.ok(opts.timeout > 0 && opts.timeout <= p.timeout_s * 1000); state.renewed = !options.refreshFail; return { ok: () => !options.refreshFail, json: async () => ({ token: secrets[4] }) }; } }, async newPage() { return page; },
       async newCDPSession() { return { on: (name, fn) => { ctx.handlers[name] = fn; }, async send(name) { assert.ok(['Network.enable', 'Network.streamResourceContent'].includes(name)); return { bufferedData: '' }; } }; },
@@ -122,7 +149,7 @@ test('E7 four snapshots, final and old versions; missing version rejects', async
   for (const options of [{ missingVersion: true }, { lostOldVersion: true }]) { const q = await fixture(t, 'E7', options); await assert.rejects(executeBrowserCase(q.p, q.deps)); }
 });
 test('real CLI stdin/stdout success, invalid payload, no password, host refusal and timeout', { timeout: 20000 }, async t => {
-  const f = await fixture(t), preload = `import fs from 'node:fs/promises';import assert from 'node:assert/strict';import path from 'node:path';import Module from 'node:module';const cases=${JSON.stringify(cases)},secrets=${JSON.stringify(secrets)},DRILL_SCHOOL_ID=${JSON.stringify(DRILL_SCHOOL_ID)};const f=await (${fixture.toString()})({after(){}},'E1');globalThis.fetch=f.deps.fetchImpl;const original=Module._load;Module._load=function(id,...args){return id.endsWith('playwright')?{chromium:{launch:f.deps.launchBrowser}}:original.call(this,id,...args)};`;
+  const f = await fixture(t), preload = `import fs from 'node:fs/promises';import assert from 'node:assert/strict';import path from 'node:path';import Module from 'node:module';import {runInNewContext} from 'node:vm';const cases=${JSON.stringify(cases)},secrets=${JSON.stringify(secrets)},DRILL_SCHOOL_ID=${JSON.stringify(DRILL_SCHOOL_ID)};const f=await (${fixture.toString()})({after(){}},'E1');globalThis.fetch=f.deps.fetchImpl;const original=Module._load;Module._load=function(id,...args){return id.endsWith('playwright')?{chromium:{launch:f.deps.launchBrowser}}:original.call(this,id,...args)};`;
   for (const mode of ['ok', 'invalid', 'password', 'reject', 'timeout']) {
     const child = spawn(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, 'scripts/pico_deep_eval_browser.mjs'], { env: { ...process.env, EDU_ACCEPT_PASSWORD: mode === 'password' ? '' : secrets[0] } });
     t.after(() => child.kill('SIGKILL')); const messages = []; let stderr = ''; child.stderr.on('data', b => { stderr += b; });
@@ -156,3 +183,41 @@ for (const [n, id, options] of [[1, 'E1', { reserveClose: true }], [2, 'E2', { e
 });
 for (const id of ['E3', 'E4']) for (const lostPart of ['assistant', 'steps', 'files']) test(`review 8 ${id} missing ${lostPart}`, async t => { const f = await fixture(t, id, { lostPart }); await assert.rejects(executeBrowserCase(f.p, f.deps)); });
 test('review 4 mid-stream disconnect and review 5 failed upload stay red', async t => { const f = await fixture(t, 'E2', { xhr: true, midDisconnect: true }), e = await executeBrowserCase(f.p, f.deps); assert.equal(e.sse_disconnects, 1); assert.equal(e.proxy_errors, 1); const q = await fixture(t, 'E6', { delayedUpload: true, uploadFailed: true }); await assert.rejects(executeBrowserCase(q.p, q.deps)); });
+
+for (const id of ['E3', 'E4']) {
+  for (const processView of ['timeline', 'chain']) test(`r2.1 ${id} reveals ${processView} before comparing history`, async t => {
+    const f = await fixture(t, id, { previewOpen: true, processView });
+    assert.ok((await executeBrowserCase(f.p, f.deps)).history_intact);
+    assert.ok(f.state.actions.indexOf('preview-closed') < f.state.actions.findIndex(a => a[0] === 'snapshot-selector'));
+    if (processView === 'chain') assert.ok(f.state.actions.includes('chain-expanded'));
+  });
+  for (const options of [{ emptyBefore: true }, { blankSteps: true }, { lostPart: 'steps' }, { lostPart: 'partialSteps' }]) test(`r2.1 ${id} rejects empty steps ${JSON.stringify(options)}`, async t => {
+    const f = await fixture(t, id, { ...options, processView: 'chain', historyClock: true });
+    await assert.rejects(executeBrowserCase(f.p, f.deps));
+  });
+  test(`r2.3 ${id} waits for asynchronously restored steps`, async t => {
+    const f = await fixture(t, id, { stepsDelay: 2, historyClock: true });
+    assert.ok((await executeBrowserCase(f.p, f.deps)).history_intact);
+    assert.ok(f.state.historyPolls >= 3); assert.ok(f.state.clock >= 1000);
+  });
+  test(`r2.3 ${id} fails when steps never recover before deadline`, async t => {
+    const f = await fixture(t, id, { stepsDelay: Infinity, historyClock: true });
+    await assert.rejects(executeBrowserCase(f.p, f.deps)); assert.ok(f.state.historyPolls > 2);
+  });
+}
+test('r2.2 E6 inline preview and Blob download still check independent content API', async t => {
+  const f = await fixture(t, 'E6', { inline: true }), e = await executeBrowserCase(f.p, f.deps);
+  assert.ok(e.preview_ok && e.download_ok);
+  assert.equal(f.state.actions.filter(a => a[0] === 'ui-download').length, 3);
+  assert.equal(f.state.actions.filter(a => a[0] === 'ui-response' && a[1].includes('/content')).length, 0);
+  for (const title of ['clean.py', 'clean.csv', 'audit.json']) {
+    for (const query of ['preview=1', 'download=true']) assert.ok(f.state.actions.includes(`/api/pico/v1/artifacts/1-${title}/content?${query}`));
+    assert.equal(await fs.readFile(path.join(f.p.out_dir, 'artifacts', title), 'utf8'), `1-${title}`);
+  }
+});
+for (const options of [{ emptyInline: true }, { noDownload: true }, { emptyContent: true }]) test(`r2.2 inline rejects ${JSON.stringify(options)}`, async t => {
+  const f = await fixture(t, 'E6', { inline: true, ...options }); if (options.noDownload) f.p.timeout_s = 2; await assert.rejects(executeBrowserCase(f.p, f.deps));
+});
+for (const options of [{ uiContentError: true }, { uiEmptyContent: true }]) test(`r2.2 HTTP text preview rejects ${JSON.stringify(options)}`, async t => {
+  const f = await fixture(t, 'E6', options); await assert.rejects(executeBrowserCase(f.p, f.deps));
+});

@@ -97,16 +97,31 @@ export async function executeBrowserCase(payload, deps = {}) {
   }
   async function snapshot() {
     await showDelivery();
-    const view = await bounded(() => page.evaluate(() => ({ messages: [...document.querySelectorAll('.message-render:has(.agent-turn)')].map(e => [e.id, e.querySelector('.text-message')?.textContent.trim() || '']), steps: [...document.querySelectorAll('section[aria-label="执行步骤"] li p:first-child, .tool-status-text')].map(e => e.textContent.trim()), files: [...document.querySelectorAll('[data-testid="main-delivery-item"] p[title]')].map(e => e.title) })));
+    const close = page.getByRole('button', { name: '关闭预览', exact: true });
+    if (await bounded(() => close.count())) await bounded(() => close.click());
+    const chains = page.locator('[data-testid="pico-thinking-chain"][data-expanded="false"]');
+    for (let i = await bounded(() => chains.count()); i > 0; i--) await bounded(() => chains.first().click());
+    const view = await bounded(() => page.evaluate(() => ({
+      messages: [...document.querySelectorAll('.message-render:has(.agent-turn)')].map(e => [e.id, e.querySelector('.text-message')?.textContent.trim() || '']),
+      steps: [
+        ...[...document.querySelectorAll('section[aria-label="执行步骤"] li p:first-child, .tool-status-text')].map(e => e.textContent.trim()),
+        ...[...document.querySelectorAll('[data-testid="pico-thinking-chain-body"]')].flatMap(e => e.textContent.split('\n').map(line => line.trim())),
+      ].filter(Boolean),
+      files: [...document.querySelectorAll('[data-testid="main-delivery-item"] p[title]')].map(e => e.title),
+    })));
     view.events = []; for (const rid of Object.keys(run_statuses)) view.events.push(...(await api(`runs/${encodeURIComponent(rid)}/events`)).events.map(e => JSON.stringify(e)));
     view.ids = (await artifacts()).map(a => a.id); return view;
   }
   async function history(before) {
     if (new URL(page.url()).pathname !== `/c/${conversation_id}`) throw new Error('conversation changed');
     for (const prompt of sent) await bounded(() => page.getByText(prompt, { exact: true }).first().waitFor({ state: 'visible' }));
-    const after = await snapshot();
-    if (!before.messages.length || !before.files.length || !before.events.length || before.messages.some(([id, text]) => !after.messages.some(([other, content]) => id === other && content.startsWith(text))) || ['steps', 'files', 'events', 'ids'].some(k => before[k].some((v, i) => k === 'steps' ? after[k][i] !== v : !after[k].includes(v)))) throw new Error('recovered history incomplete');
-    evidence.history_intact = true;
+    if (!before.messages.length || !before.steps.length || !before.files.length || !before.events.length) throw new Error('recovered history incomplete');
+    while (left() > 0) {
+      const after = await snapshot();
+      if (!before.messages.some(([id, text]) => !after.messages.some(([other, content]) => id === other && content.startsWith(text))) && !['steps', 'files', 'events', 'ids'].some(k => before[k].some((v, i) => k === 'steps' ? after[k][i] !== v : !after[k].includes(v)))) { evidence.history_intact = true; return; }
+      await pause();
+    }
+    throw new Error('recovered history incomplete');
   }
   async function selectVersion(artifact) {
     const buttons = page.locator(`[data-testid="human-delivery-chip"]:has(p[title="${artifact.title}"]) [data-testid="artifact-open-button"]`);
@@ -123,16 +138,28 @@ export async function executeBrowserCase(payload, deps = {}) {
       await showDelivery();
       if (await page.getByRole('button', { name: '关闭预览', exact: true }).count()) await bounded(() => page.getByRole('button', { name: '关闭预览', exact: true }).click());
       const item = page.locator(`[data-testid="main-delivery-item"]:has(p[title="${artifact.title}"])`).first();
-      const [opened] = await bounded(() => Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === pathname && !new URL(r.url()).searchParams.has('download')), historical ? selectVersion(artifact) : pane ? (async () => {
+      const inline = pane && !historical && !/\.(docx|xlsx|pptx)$/.test(artifact.title);
+      const previewResponse = r => new URL(r.url()).pathname === pathname && !new URL(r.url()).searchParams.has('download');
+      let opened;
+      const observe = response => { if (previewResponse(response)) opened = response; };
+      const open = () => historical ? selectVersion(artifact) : pane ? (async () => {
         await page.locator('[data-testid="main-delivery-open-panel"]').click();
         await page.locator(`[data-testid="human-delivery-chip"]:has(p[title="${artifact.title}"]) [data-testid="artifact-open-button"]`).first().click();
-      })() : item.locator('[data-testid="main-delivery-open"]').click()]));
-      if (!opened.ok() || !(await bounded(() => opened.body())).length) throw new Error('UI preview content missing');
-      await bounded(() => page.locator('[data-testid="artifact-pane-preview"], [data-testid="main-delivery-html-preview"]').filter({ hasText: artifact.title }).first().waitFor({ state: 'visible' }));
+      })() : item.locator('[data-testid="main-delivery-open"]').click();
+      if (inline) page.on('response', observe);
+      try {
+        if (inline) await bounded(open);
+        else [opened] = await bounded(() => Promise.all([page.waitForResponse(previewResponse), open()]));
+        await bounded(() => page.locator('[data-testid="artifact-pane-preview"], [data-testid="main-delivery-html-preview"]').filter({ hasText: artifact.title }).first().waitFor({ state: 'visible' }));
+        if (opened && (!opened.ok() || !(await bounded(() => opened.body())).length)) throw new Error('UI preview content missing');
+      } finally { if (inline) page.off('response', observe); }
       if (await bounded(() => page.locator('[data-testid="artifact-action-error"]').isVisible())) throw new Error('artifact preview failed');
       if (pane && !/\.(docx|xlsx|pptx)$/.test(artifact.title) && !(await bounded(() => page.locator('[data-testid="artifact-inline-preview"]').textContent())).trim()) throw new Error('empty text preview');
-      const [downloaded] = await bounded(() => Promise.all([page.waitForResponse(r => new URL(r.url()).pathname === pathname && new URL(r.url()).searchParams.get('download') === 'true'), (pane ? page.locator('[data-testid="artifact-pane-preview"] [data-testid="artifact-download-button"]') : item.locator('[data-testid="main-delivery-download"]')).click()]));
-      if (!downloaded.ok() || !(await bounded(() => downloaded.body())).length) throw new Error('UI download missing');
+      const [{ response: downloaded }] = await bounded(() => Promise.all([Promise.race([
+        page.waitForResponse(r => new URL(r.url()).pathname === pathname && new URL(r.url()).searchParams.get('download') === 'true', { timeout: left() }).then(response => ({ response })),
+        page.waitForEvent('download', { timeout: left() }).then(download => ({ download })),
+      ]), (pane ? page.locator('[data-testid="artifact-pane-preview"] [data-testid="artifact-download-button"]') : item.locator('[data-testid="main-delivery-download"]')).click()]));
+      if (downloaded && (!downloaded.ok() || !(await bounded(() => downloaded.body())).length)) throw new Error('UI download missing');
       const preview = await api(`${content}?preview=1`, true), download = await api(`${content}?download=true`, true);
       if (!preview.length || !download.length) throw new Error('empty artifact preview/download'); await fs.writeFile(path.join(folder, artifact.title), download);
     }
