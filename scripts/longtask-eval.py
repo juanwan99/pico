@@ -652,6 +652,7 @@ def run_checker(
         timeout = 420 if deadline is None else min(420, deadline - time.monotonic())
         if timeout <= 0:
             raise TimeoutError("checker deadline reached before launch")
+        cleanup_by = (time.monotonic() + timeout if deadline is None else deadline) + 300
         try:
             # subprocess.run kills and waits for the Docker CLI on timeout; the
             # daemon's container has its own lifecycle and is removed below.
@@ -665,17 +666,16 @@ def run_checker(
             res.notes.append(f"check: {type(exc).__name__}")
             return 0, False
         finally:
-            if deadline is not None:
-                def remaining():
-                    left = deadline + 300 - time.monotonic()
-                    if left <= 0: raise TimeoutError("checker cleanup deadline reached")
-                    return min(10, left)
-                boxes = subprocess.run(["docker", "ps", "-aq", "--filter",
-                    f"label=pico.deep-eval.checker={name}"], capture_output=True, text=True,
-                    timeout=remaining(), check=True).stdout.split()
-                if boxes:
-                    subprocess.run(["docker", "rm", "-f", *boxes], capture_output=True,
-                                   text=True, timeout=remaining(), check=True)
+            def remaining():
+                left = cleanup_by - time.monotonic()
+                if left <= 0: raise TimeoutError("checker cleanup deadline reached")
+                return min(10, left)
+            boxes = subprocess.run(["docker", "ps", "-aq", "--filter",
+                f"label=pico.deep-eval.checker={name}"], capture_output=True, text=True,
+                timeout=remaining(), check=True).stdout.split()
+            if boxes:
+                subprocess.run(["docker", "rm", "-f", *boxes], capture_output=True,
+                               text=True, timeout=remaining(), check=True)
     lines = (proc.stdout or "").strip().splitlines()
     try:
         verdict = json.loads(lines[-1])
@@ -733,6 +733,7 @@ def score_case(
     image: str = "",
     runtime: str = "",
     turn_arts: list[list[dict[str, Any]]] | None = None,
+    *, deadline: float | None = None,
 ) -> None:
     expect = case.get("expect") or {}
     if expect.get("files") or expect.get("check"):
@@ -747,7 +748,7 @@ def score_case(
                 for new in turn_arts or []
             ]
         score_code(case, files, res, image, runtime, turn_files,
-                   deadline=getattr(pico, "checker_deadline", None))
+                   deadline=deadline if deadline is not None else getattr(pico, "checker_deadline", None))
         return
     kinds = [str(k).lower() for k in expect.get("kinds") or []]
     produced = _produced(arts, any_kind=not kinds)
