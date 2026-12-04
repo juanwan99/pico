@@ -4,6 +4,7 @@ import json
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -429,3 +430,25 @@ def test_review_restart_timing_keeps_queue(restart_harness, doc, restart_timing_
     assert len(rows) == 2 and all(not row.get('crashes') and row['active_work_seconds'] == expected for row in rows)
     out = next(Path(report['archive']).glob('runs/DR1/*/observations.json'))
     assert json.loads(out.read_text())['1']['events'] == restart_timing_events(timed)
+
+@pytest.mark.parametrize('cid', ['DR1', 'CAP4'])
+@pytest.mark.parametrize('disconnect,http_status', [(True, False), (True, True), (False, False)])
+def test_review_restart_elapsed(restart_harness, driver, doc, monkeypatch, cid, disconnect, http_status):
+    h = restart_harness; ticks = [time.monotonic()]
+    configure, restarting = h.ops.configure_client, driver.special.restarting
+    def setup(c):
+        configure(c); chat = c.chat
+        def ask(*a, **kw):
+            ticks[0] += 40; return chat(*a, **kw)
+        c.chat = ask
+    @contextmanager
+    def tracked(*a, **kw):
+        with restarting(*a, **kw) as follow:
+            def finish():
+                answer = follow(); ticks[0] += 20; return answer
+            yield finish
+    h.ops.configure_client = setup
+    monkeypatch.setattr(driver, 'time', NS(monotonic=lambda: ticks[0]))
+    monkeypatch.setattr(driver.special, 'restarting', tracked)
+    report = h.run_restart([case(doc, cid, rounds=1, disconnect=disconnect, http_status=http_status)])
+    assert report['ok'] and evidence(report)['elapsed_seconds'] == (60 if disconnect else .01)

@@ -140,10 +140,12 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
             if case.get('allowed_domains'):
                 text += '\n仅允许以下域名，导航、跳转、引用均受此限制，禁止登录：' + ', '.join(case['allowed_domains'])
             with special.restarting(case, client, conv, e, out, stop, ops, deadline) as follow:
+                chat_started = time.monotonic()
                 try: answer = client.chat(conv, text, **kw)
                 except (httpx.TransportError, httpx.HTTPStatusError):
                     if follow is None or not e.get('restart_performed'): raise
                     answer = follow()
+                    answer = (answer[0], time.monotonic() - chat_started)
             if ops: e['elapsed_seconds'] = answer[1]
             collect(answer[0])
             return answer
