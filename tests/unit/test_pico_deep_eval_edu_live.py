@@ -19,9 +19,10 @@ def live(): return importlib.import_module('pico_deep_eval_edu_live')
 def cfg(): return edu.EduConfig('https://edu.example', 'https://pico.example', edu.DRILL_SCHOOL_ID, 'drill.synthetic')
 @pytest.fixture
 def env(live, cfg, monkeypatch):
-    monkeypatch.setenv(cfg.password_env, 'synthetic-secret')
-    state = NS(events=[{'id': key, 'points': points, 'tokens_unknown': False, 'estimated': False}
-                       for key, points in [('event-a', '0.1'), ('event-b', '0.2')]],
+    monkeypatch.setenv(cfg.password_env, 'synthetic-secret'); now = [100.0]
+    monkeypatch.setattr(time, 'monotonic', lambda: now[0])
+    def sleep(seconds): now[0] += seconds
+    state = NS(events=[{'id': key, 'points': points, 'tokens_unknown': False, 'estimated': False} for key, points in [('event-a', '0.1'), ('event-b', '0.2')]],
                points='0.3', phase='settled', rows=None, calls=[], commands=[], fail=None,
                status='succeeded', boxes={}, idle=True, refresh=0, unauthorized=set())
     def http(request):
@@ -52,7 +53,6 @@ def env(live, cfg, monkeypatch):
         assert isinstance(args, list) and args in (['synthetic-probe', '--readonly'], ['synthetic-ledger'])
         assert not kw.get('shell') and 0 < kw['timeout'] <= 30 and kw['capture_output'] and kw['text']
         payload = json.loads(kw['input']); state.commands.append(payload)
-        if payload.get('action') in {'usage_events', None}: assert kw['timeout'] == 30
         if state.fail == 'exit': return NS(returncode=1, stdout='synthetic-secret', stderr='synthetic-secret')
         if state.fail == 'json': return NS(returncode=0, stdout='synthetic-secret')
         if state.fail == 'missing': return NS(returncode=0, stdout='{}')
@@ -63,12 +63,10 @@ def env(live, cfg, monkeypatch):
         elif action == 'residuals': body = {'residual_containers_after_stop': 0, 'residual_locks_after_stop': 0, 'workspace_idle': True}
         else:
             assert payload == {'school_id': cfg.school_id, 'run_id': 'run', 'pico_event_ids': [e['id'] for e in state.events]}
-            body = {'rows': state.rows if state.rows is not None else [
-                {'pico_event_id': e['id'], 'points': e['points']} for e in state.events]}
+            body = {'rows': state.rows if state.rows is not None else [ {'pico_event_id': e['id'], 'points': e['points']} for e in state.events]}
         return NS(returncode=0, stdout=json.dumps(body))
     client = httpx.Client(transport=httpx.MockTransport(http), follow_redirects=True)
-    options = {'pico_probe_cmd': 'synthetic-probe --readonly', 'http_client': client,
-               'subprocess_run': command, 'grace_s': 0, 'sleep_fn': lambda _: None}
+    options = {'pico_probe_cmd': 'synthetic-probe --readonly', 'http_client': client, 'subprocess_run': command, 'grace_s': 1, 'sleep_fn': sleep}
     state.client = live.LiveEduLedgerClient(cfg, edu_ledger_cmd='synthetic-ledger', **options); state.options = options
     yield state; client.close()
 @pytest.mark.parametrize('field,value', [('school_id', 'other'), ('login_name', 'other')])
@@ -81,8 +79,7 @@ def test_password_lazy_and_secret_safe(env, cfg, monkeypatch, capsys):
     monkeypatch.delenv(cfg.password_env)
     with pytest.raises(ValueError) as error: env.client.pico_billing('run')
     assert 'synthetic-secret' not in str(error.value) + str(capsys.readouterr())
-@pytest.mark.parametrize('unauthorized', ['/api/pico/v1/usage/points',
-    f'/api/v1/schools/{edu.DRILL_SCHOOL_ID}/ai/wallet'])
+@pytest.mark.parametrize('unauthorized', ['/api/pico/v1/usage/points', f'/api/v1/schools/{edu.DRILL_SCHOOL_ID}/ai/wallet'])
 def test_decimal_wallet_refresh(env, unauthorized):
     env.unauthorized.add(unauthorized); assert env.client.pico_billing('run')['points'] == '0.3'
     assert env.client.edu_ledger('run') == {'points': '0.3', 'tokens_unknown': False}; assert env.refresh == 2
@@ -103,8 +100,7 @@ def test_missing_ledger_never_zero(env, rows):
 @pytest.mark.parametrize('status', sorted(edu.STOPPED))
 def test_stopped_empty(env, status):
     env.events = []; env.points = None; env.phase = 'pending'
-    assert env.client.pico_billing('run', status=status) == {
-        'points': '0', 'tokens_unknown': False, 'pico_event_ids': []}
+    assert env.client.pico_billing('run', status=status) == { 'points': '0', 'tokens_unknown': False, 'pico_event_ids': []}
     assert env.client.edu_ledger('run')['points'] == '0'; assert env.client.edu_ledger('run', status=status)['points'] == '0'
 def test_empty_success_unknown_and_positive_stop(env):
     env.events = []; env.points = None
@@ -141,8 +137,7 @@ def test_residuals(live, cfg, env, monkeypatch, failure):
         with pytest.raises((ValueError, RuntimeError, TimeoutError)): check('conv', 'run', cfg)
     else:
         env.unauthorized.add('/api/pico/v1/runs/run')
-        assert check('conv', 'run', cfg) == {'residual_containers_after_stop': 0,
-            'residual_locks_after_stop': 0, 'workspace_idle': True}
+        assert check('conv', 'run', cfg) == {'residual_containers_after_stop': 0, 'residual_locks_after_stop': 0, 'workspace_idle': True}
         with pytest.raises(ValueError): check('conv', 'run', replace(cfg, login_name='other'))
 def test_residual_command_required(live, cfg):
     with pytest.raises(ValueError): live.make_residual_checker(cfg)
@@ -150,8 +145,7 @@ def test_residual_command_required(live, cfg):
 def test_raw_event_fields_required(env, bad):
     env.events = [{**env.events[0], **bad}] if 'kind' in bad else [bad]
     with pytest.raises(ValueError): env.client.pico_billing('run')
-@pytest.mark.parametrize('key,value', [('residual_containers_after_stop', -1),
-    ('residual_locks_after_stop', True), ('workspace_idle', 0)])
+@pytest.mark.parametrize('key,value', [('residual_containers_after_stop', -1), ('residual_locks_after_stop', True), ('workspace_idle', 0)])
 def test_residual_types(live, cfg, env, key, value):
     original = env.options['subprocess_run']
     def command(args, **kw):
@@ -162,8 +156,7 @@ def test_auth_failure_never_exposes_secrets(env, capsys):
     def fail(request): raise httpx.ReadTimeout('synthetic-secret synthetic-ticket Bearer synthetic-token')
     env.client.http = httpx.Client(transport=httpx.MockTransport(fail))
     with pytest.raises(RuntimeError) as error: env.client.pico_billing('run')
-    assert not any(v in str(error.value) + str(capsys.readouterr()) for v in (
-        'synthetic-secret', 'synthetic-ticket', 'synthetic-token'))
+    assert not any(v in str(error.value) + str(capsys.readouterr()) for v in ( 'synthetic-secret', 'synthetic-ticket', 'synthetic-token'))
     env.client.http.close()
 def test_settlement_waits_and_preserves_run_cache(env):
     env.client.grace_s = 1; env.rows = []
@@ -200,24 +193,27 @@ def test_review_remote_cancel_with_tasks_failure(env, cfg, monkeypatch):
     with stack.execution_guard(adapter, 'conv', state, time.monotonic() + 10, threading.Event()): pass
     assert not calls; assert state['lock_leaks'] == state['hung_or_zombies'] == 0 and not env.boxes
     assert any(r.url.path.endswith('/cancel') for r in env.calls)
-@pytest.mark.parametrize('action', ['containers', 'workspace', 'close'])
+@pytest.mark.parametrize('action', ['containers', 'workspace', 'close', 'pico_billing', 'edu_ledger', 'direct_edu'])
+@pytest.mark.parametrize('grace', [.25, 2])
 @pytest.mark.parametrize('mode', ['expired', 'bounded', 'late', 'timeout'])
-def test_review_probe_release_deadline(env, cfg, monkeypatch, action, mode):
-    adapter = env.client.lifecycle('conv', cfg); now = [100.0]; calls = []
+def test_review_probe_release_deadline(env, cfg, monkeypatch, action, mode, grace):
+    adapter = env.client.lifecycle('conv', cfg); now = [100.0]; calls = []; original = env.client.run_command; env.client.grace_s = grace
+    if action == 'edu_ledger': env.client.raw_events['run'] = env.events
     monkeypatch.setattr(time, 'monotonic', lambda: now[0]); adapter.release_by = 99.0 if mode == 'expired' else 101.0
     def command(args, **kw):
         calls.append(kw['timeout'])
         if mode == 'late': now[0] = 102.0
         if mode == 'timeout': raise subprocess.TimeoutExpired(args, kw['timeout'])
-        return NS(returncode=0, stdout=json.dumps({'session': {'absent': True}} if action == 'close'
-            else {'containers': {}, 'workspace': {'idle': True}}))
+        if action in {'pico_billing', 'edu_ledger', 'direct_edu'}: return original(args, **kw)
+        return NS(returncode=0, stdout=json.dumps({'session': {'absent': True}} if action == 'close' else {'containers': {}, 'workspace': {'idle': True}}))
     adapter.owner.run_command = command
     call = (lambda: adapter.close_sandbox(['session'], 100.5)) if action == 'close' else (
-        lambda: adapter.container_runs('conv')) if action == 'containers' else lambda: adapter.workspace('conv')
+        lambda: adapter.container_runs('conv')) if action == 'containers' else (lambda: adapter.workspace('conv')) if action == 'workspace' else lambda: getattr(env.client, 'edu_ledger' if action == 'direct_edu' else action)('run')
     if mode == 'bounded': call()
     else:
         with pytest.raises((TimeoutError, RuntimeError)): call()
-    assert calls == ([] if mode == 'expired' else [.5 if action == 'close' else 1.0])
+    timeout = min(grace, 1.0) if action in {'pico_billing', 'edu_ledger', 'direct_edu'} else .5 if action == 'close' else 1.0
+    assert calls == ([] if mode == 'expired' else [timeout] * (2 if action == 'direct_edu' and mode == 'bounded' else 1))
 def test_review_quiesce_rejects_late_close(env, cfg, monkeypatch):
     adapter = env.client.lifecycle('conv', cfg); now = [100.0]; adapter.release_by = 101.0
     monkeypatch.setattr(time, 'monotonic', lambda: now[0]); adapter.monitor.tasks = lambda conv: []
@@ -227,24 +223,24 @@ def test_review_quiesce_rejects_late_close(env, cfg, monkeypatch):
         return NS(returncode=0, stdout=json.dumps({'session': {'absent': True}} if close else {'containers': {}, 'workspace': {'idle': True}}))
     adapter.owner.run_command = command
     with pytest.raises(TimeoutError): stack._quiesce(adapter, 'conv', {'error_message': '', 'sandbox_session_ids': ['session']}, 101.0)
-@pytest.mark.parametrize('action', ['tasks', 'run', 'events', 'post'])
+@pytest.mark.parametrize('action', ['tasks', 'run', 'events', 'post', 'pico_billing', 'edu_ledger'])
 @pytest.mark.parametrize('authenticated', [False, True])
 @pytest.mark.parametrize('cut', [-1, 0, 1, 2, 3, 4, 5, None])
 def test_review_http_deadline(env, cfg, monkeypatch, action, authenticated, cut):
     now = [100.0]; calls = []; adapter = env.client.lifecycle('conv', cfg)
     monkeypatch.setattr(time, 'monotonic', lambda: now[0]); adapter.release_by = 101.0
+    env.client.grace_s = 2
     if authenticated: env.client.token = 'synthetic-token'
-    bodies = {'login': {'access_token': 'synthetic-edu'}, 'web-ticket': {'ticket': 'synthetic-ticket'},
-              'edu-sso': {}, 'refresh': {'token': 'synthetic-token'},
-              'tasks': {'tasks': []}, 'run': {'run': {}}, 'events': {'events': []}, 'cancel': {}}
+    bodies = {'login': {'access_token': 'synthetic-edu'}, 'web-ticket': {'ticket': 'synthetic-ticket'}, 'edu-sso': {}, 'refresh': {'token': 'synthetic-token'},
+              'tasks': {'tasks': []}, 'run': {'run': {}}, 'events': {'events': []}, 'cancel': {}, 'points': {'points': '0.3', 'phase': 'settled'}, 'wallet': {'balance': '1'}}
     def request(method, url, **kw):
         remaining = 101.0 - now[0]; assert remaining > 0 and 0 < kw['timeout'] <= remaining
         calls.append(url.rsplit('/', 1)[-1]); index = len(calls) - 1
         now[0] = 101.0 if index == cut else now[0] + .1
-        return httpx.Response(401 if authenticated and index == 0 else 200, json=bodies[calls[-1]])
+        return httpx.Response(401 if authenticated and index == 0 else 200, json=bodies[calls[-1]], request=httpx.Request(method, url))
     monkeypatch.setattr(env.client.http, 'request', request)
     if cut == -1: now[0] = 101.0
-    call = (lambda: adapter.monitor.post(adapter.monitor.base + '/v1/runs/run/cancel', timeout=5)) if action == 'post' else lambda: getattr(adapter.monitor, action)('run')
+    call = (lambda: adapter.monitor.post(adapter.monitor.base + '/v1/runs/run/cancel', timeout=5)) if action == 'post' else lambda: getattr(env.client if action in {'pico_billing', 'edu_ledger'} else adapter.monitor, action)('run')
     expected = 6 if authenticated else 5
     if cut is None or cut >= expected: call()
     else:
