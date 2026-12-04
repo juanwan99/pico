@@ -17,10 +17,11 @@ BJ = ZoneInfo("Asia/Shanghai")
 
 
 @pytest.fixture
-def runner():
+def runner(monkeypatch):
     spec = importlib.util.spec_from_file_location("deep_runner", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    freeze(module, monkeypatch, at("22:00"))
     return module
 
 
@@ -142,6 +143,38 @@ def test_gates_order_and_callback(runner, doc, clock, mem, ready, expected):
     if clock == "22:00":
         assert runner.check_dispatch_gates(
             at(clock), 1, doc["meta"], min_mem_mb=8191, mem_reader=lambda: 8191)[0]
+
+
+@pytest.mark.parametrize("started,finished,minutes,allowed,reason", [
+    ("03:29:50", "03:30:10", 1, False, "cutoff"),
+    ("03:28:40", "03:29:00", 21, True, "ready"),
+    ("03:28:40", "03:29:01", 21, False, "hard_stop"),
+])
+def test_precheck_elapsed_time(runner, doc, monkeypatch, started, finished,
+                              minutes, allowed, reason):
+    freeze(runner, monkeypatch, at(started))
+    def precheck():
+        freeze(runner, monkeypatch, at(finished))
+        return True, "ready"
+    ok, detail = runner.check_dispatch_gates(
+        at(started), minutes, doc["meta"], mem_reader=lambda: 8192, precheck=precheck)
+    assert ok is allowed and reason in detail
+
+
+@pytest.mark.parametrize("dry", [False, True])
+def test_cli_precheck_crosses_cutoff(runner, monkeypatch, capsys, dry):
+    freeze(runner, monkeypatch, at("03:29:50"))
+    monkeypatch.setattr(runner, "read_mem_available_mb", lambda: 8192)
+    def precheck(cmd):
+        assert cmd == "offline-check"
+        freeze(runner, monkeypatch, at("03:30:10"))
+        return True, "ready"
+    monkeypatch.setattr(runner, "run_precheck", precheck)
+    result = runner.main(["--cases", "CAP1", "--precheck-cmd", "offline-check",
+                          *(["--dry-run"] if dry else [])])
+    captured = capsys.readouterr()
+    assert (result == 0) is dry
+    assert "gate=reject: cutoff" in captured.out and "B1-2" not in captured.err
 
 
 def test_plan_filters_preserve_order(runner, doc):

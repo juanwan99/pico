@@ -87,6 +87,10 @@ def check_dispatch_gates(now, estimated_minutes, meta, *, min_mem_mb=8192,
     if available < min_mem_mb:
         return False, f"MemAvailable {available} MB < {min_mem_mb} MB"
     ok, reason = precheck()
+    if ok:
+        ok, time_reason = can_dispatch(datetime.now(BJ), estimated_minutes, meta)
+        if not ok:
+            return False, time_reason
     return ok, f"MemAvailable {available} MB; {reason}"
 
 
