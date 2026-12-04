@@ -1,0 +1,216 @@
+"""#1506 B1-2b: regular isolated-stack runs; hidden truth never enters uploads."""
+import hashlib
+import importlib.util
+import io
+import json
+import shutil
+import sys
+import threading
+import time
+import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pico_deep_eval_stack as stack
+
+ROOT, lte = stack.ROOT, stack.lte
+
+def _module(name, path):
+    spec = importlib.util.spec_from_file_location(name, ROOT / path)
+    module = importlib.util.module_from_spec(spec); sys.modules[name] = module
+    spec.loader.exec_module(module); return module
+
+cli = _module('deep_eval_cli', 'scripts/pico-deep-eval.py')
+ruler = _module('deep_eval_ruler', 'scripts/pico-ruler.py')
+generators = cli._generators
+
+def load_legacy_plan(night, meta):
+    plan = []
+    selections = [('R', 3, 1, ruler.load_cases(''))]
+    for group, suite, rounds in [('A', 'office', 2), ('A', 'look', 2),
+                                  ('B', 'coding', 3), ('B', 'hard', 3), ('C', 'xlong', 2)]:
+        ids = {'LT3', 'LT6', 'LT8', 'LV1', 'LC2', 'LC5', 'LH1', 'LH3', 'LX1', 'LX2', 'LX3'}
+        selections.append((group, 5 if group == 'C' else 3, rounds,
+                           [c for c in lte.load_cases(suite) if c['id'] in ids]))
+    sources = {c['id']: c for _, _, _, cases in selections for c in cases}
+    sources['LH2'] = next(c for c in lte.load_cases('hard') if c['id'] == 'LH2')
+    selections.append(('N', 4, 10, [sources[c] for c in ('R04', 'R16', 'LH2')]))
+    for group, day, rounds, cases in selections:
+        if night is not None and night != day: continue
+        for case in cases:
+            cid = case['id']; source = f"testdata/{'pico-ruler' if cid.startswith('R') else 'longtask-eval'}/{cid}.json"
+            plan.append({**case, 'source': source, 'source_id': cid, 'group': group, 'night': day,
+                'id': f'N_{cid}' if group == 'N' else cid, 'rounds': rounds,
+                'concurrency': meta['n_group_concurrency'] if group == 'N' else 1,
+                'state_mutating': False, 'estimated_minutes': case['timeout_s'] / 60})
+    return plan
+
+def _supported(case):
+    if (case['group'] not in {'R', 'A', 'B', 'C', 'N', 'F'} or case['state_mutating']
+            or case['id'].startswith(('CAP', 'DF', 'DR', 'E'))
+            or case['id'] in {'XL_TTL', 'FB_CONC'}):
+        raise ValueError(f"{case['id']}: B1-2b unsupported case; later driver required")
+
+def _name(name):
+    path = Path(name.replace('\\', '/'))
+    if path.is_absolute() or '..' in path.parts or not path.parts:
+        raise ValueError(f'unsafe path: {name}')
+    if any(p.lower() == 'truth.json' for p in path.parts):
+        raise ValueError(f'truth.json upload forbidden: {name}')
+    return path
+
+def _source(root, name):
+    path = root / _name(name); resolved = path.resolve()
+    _name(str(resolved.relative_to(root.resolve())))
+    return path
+
+def _upload(client, conv, name, data):
+    _name(name)
+    def inspect(raw):
+        if zipfile.is_zipfile(io.BytesIO(raw)):
+            with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                for info in archive.infolist():
+                    _name(info.filename); inspect(archive.read(info))
+    inspect(data); return client.upload(conv, name, data)
+
+def _json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+
+def _snapshot(client, conv, out, n):
+    workspace = client.workspace(conv)
+    (out / f'artifacts/turns/R{n:02}').mkdir(parents=True)
+    for old in (out / 'artifacts').glob('*'):
+        if old.name != 'turns':
+            if old.is_dir(): shutil.rmtree(old)
+            else: old.unlink()
+    paths = {}
+    for file in workspace['files']:
+        rel = _name(file['path']); rel = rel.relative_to('outputs') if rel.parts[0] == 'outputs' else rel
+        paths.setdefault(file['delivery_sha256'], []).append(rel)
+    restored = set()
+    for art in client.artifacts(conv):
+        if art.get('kind') in lte.NOT_DELIVERED_KINDS | {'plan'}: continue
+        raw = client.download(art['id']); names = paths.get(hashlib.sha256(raw).hexdigest(), [])
+        for name in names:
+            restored.add(name)
+            for folder in (out / 'artifacts', out / f'artifacts/turns/R{n:02}'):
+                target = folder / name; target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+    if restored != {p for group in paths.values() for p in group}:
+        raise ValueError('workspace outputs missing from delivered artifacts')
+
+def _execute(case, round_no, batch, factory, meta, clock, stop, seed):
+    uid = uuid.uuid4().hex; out = batch / 'runs' / case['id'] / f'r{round_no}-{uid}'
+    out.mkdir(parents=True); started = clock()
+    e = {'status': 'pending', 'run_ids': [], 'error_message': '', 'login_attempted': False,
+         'sandbox_session_ids': [], 'started_at': started.isoformat()}
+    _json(out / 'meta.json', {**factory.snapshot, 'case': case, 'round': round_no, 'uid': uid, 'seed': seed})
+    for name, value in [('observations', {}), ('billing', {}), ('grade', {'ok': False}), ('evidence', e)]:
+        _json(out / f'{name}.json', value)
+    client = factory(case, uid); conv = f'deep-{uid}'; grade = {'ok': False}; bills = {}
+    if case.get('source'):
+        prefix = 'ruler' if case['source_id'].startswith('R') else 'longtask'
+        conv = f"{prefix}-{case['source_id'].lower()}-{uid}"
+    _, _, end = cli._night_bounds(started, meta)
+    deadline = time.monotonic() + (end - started).total_seconds()
+    client.checker_deadline = deadline
+    release = threading.Timer(max(0, deadline + 300 - time.monotonic()), client.monitor.client.close)
+    release.daemon = True
+    release.start()
+    class Capture:
+        def __getattr__(self, key): return getattr(client, key)
+        def upload(self, conv, name, data): return _upload(client, conv, name, data)
+        def chat(self, conv, text, **kw):
+            if stop.is_set() or clock() >= end: raise TimeoutError('night execution deadline')
+            answer = client.chat(conv, text, **kw)
+            stack._observe(client.monitor, conv, e, out)
+            _snapshot(client, conv, out, len(replies) + 1); replies.append(answer[0])
+            return answer
+    replies = []; capture = Capture()
+    try:
+        with stack.execution_guard(client, conv, e, deadline, stop):
+            if case.get('source'):
+                original = {**case, 'id': case['source_id']}
+                root = ROOT / case['source']; root = root.parent
+                for turn in case['turns']:
+                    for att in turn.get('attachments', []):
+                        for key in ('file', 'zip_dir'):
+                            if key in att:
+                                source = _source(root, att[key])
+                                if source.is_dir():
+                                    for path in source.rglob('*'): _source(root, str(path.relative_to(root)))
+                if case['source_id'].startswith('R'):
+                    result = ruler.run_case(capture, original, uid, factory.snapshot)
+                    grade = result.__dict__; e['fake_deliveries'] = len(result.fake_delivery)
+                else:
+                    result = lte.run_case(capture, original, uid, 'pico-workspace:v1', 'runsc')
+                    grade = result.__dict__; e['fake_deliveries'] = int(result.fake_green)
+            else:
+                truth = generators.generate_for_case(case['id'], out / 'inputs', seed=seed) if case.get('generator') else None
+                for turn in case['turns']:
+                    if e['status'] not in {'pending', 'succeeded'}: break
+                    for name in turn.get('attachments', []):
+                        path = _source(out / 'inputs', name); capture.upload(conv, name, path.read_bytes())
+                    capture.chat(conv, turn['prompt'])
+                grade = client.grade(case, out / 'artifacts', truth, e, deadline)
+    except Exception as exc:  # noqa: BLE001 — preserve failed run evidence, never a fake pass
+        e['crashes'] = 1; e['error_message'] += f'; {type(exc).__name__}: {exc}'
+        grade = {'ok': False, 'error': e['error_message']}
+    finally:
+        try:
+            stack._observe(client.monitor, conv, e, out)
+            records = json.loads((out / 'observations.json').read_text())
+            for rid, record in records.items():
+                bills[rid] = client.billing(rid, status=record['run']['status'])
+                if record['run']['status'] in {'failed', 'cancelled', 'canceled'}:
+                    e['billing_overcharges'] = int(bool(e.get('billing_overcharges')) or Decimal(bills[rid]['points']) != 0)
+        except Exception as exc:  # noqa: BLE001 — accounting/observation failures remain failed evidence
+            stop.set(); e['crashes'] = 1; e['error_message'] += f'; evidence: {type(exc).__name__}: {exc}'
+        finally:
+            e['ended_at'] = clock().isoformat(); e['window_overlap'] = cli.is_window_overlap(clock(), meta)
+            grade['ok'] = bool(grade['ok'] and e['status'] == 'succeeded' and not e.get('crashes')
+                               and not e.get('compaction_failed') and not e.get('window_overlap')
+                               and not e.get('billing_overcharges'))
+            for name, value in [('evidence', e), ('billing', bills), ('grade', grade)]: _json(out / f'{name}.json', value)
+            client.monitor.client.close()
+            release.cancel(); release.join()
+    return {'ok': grade['ok'], 'out': str(out)}
+
+def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-deep',
+             seed=20261203, factory=None, clock=None, gate=None):
+    for case in plan: _supported(case)
+    clock = clock or (lambda: datetime.now(cli.BJ))
+    gate = gate or (lambda now, minutes, meta: cli.check_dispatch_gates(
+        now, minutes, meta, clock=clock))
+    factory = factory or stack.stack_factory(stack_name, idx, model)
+    batch = Path(archive_root) / f"{clock():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
+    batch.mkdir(parents=True)
+    _json(batch / 'meta.json', {**factory.snapshot, 'started_at': clock().isoformat(), 'plan': plan, 'seed': seed})
+    stop, lock, results = threading.Event(), threading.Lock(), []
+    def job(case, n):
+        with lock:
+            if stop.is_set(): return
+            now = clock()
+            ok, reason = cli.can_dispatch(now, case['estimated_minutes'], meta)
+            if ok: ok, reason = gate(now, case['estimated_minutes'], meta)
+            if not ok:
+                _json(batch / 'dispatch.json', {'stopped_at': clock().isoformat(), 'reason': reason})
+                stop.set(); return
+        result = _execute(case, n, batch, factory, meta, clock, stop, seed)
+        with lock:
+            overlap = cli.is_window_overlap(clock(), meta)
+            path = Path(result['out']) / 'evidence.json'
+            evidence = json.loads(path.read_text()); evidence['window_overlap'] = overlap
+            _json(path, evidence)
+            if overlap: result['ok'] = False
+            if overlap or not cli.can_dispatch(clock(), 0, meta)[0]: stop.set()
+            results.append(result)
+    for case in plan:
+        if stop.is_set(): break
+        with ThreadPoolExecutor(max_workers=2 if case['group'] == 'N' else 1) as pool:
+            list(pool.map(lambda n, case=case: job(case, n), range(1, case['rounds'] + 1)))
+    return {'archive': str(batch), 'ok': bool(results) and len(results) == sum(c['rounds'] for c in plan)
+            and all(r['ok'] for r in results)}

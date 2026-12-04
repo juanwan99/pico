@@ -1,234 +1,262 @@
 """#1506 B1-1: offline dispatch contracts; no model or network calls."""
-
+import hashlib
 import importlib.util
+import io
 import json
+import re
 import shlex
 import subprocess
 import sys
-from datetime import UTC, datetime
+import threading
+import zipfile
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace as NS
 from zoneinfo import ZoneInfo
 
+import pico_deep_eval_runner
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / "scripts/pico-deep-eval.py"
-BJ = ZoneInfo("Asia/Shanghai")
-
-
+SCRIPT = ROOT / 'scripts/pico-deep-eval.py'
+BJ = ZoneInfo('Asia/Shanghai')
 @pytest.fixture
 def runner(monkeypatch):
-    spec = importlib.util.spec_from_file_location("deep_runner", SCRIPT)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    freeze(module, monkeypatch, at("22:00"))
-    return module
-
-
+    spec = importlib.util.spec_from_file_location('deep_runner', SCRIPT); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    freeze(module, monkeypatch, at('22:00')); return module
 @pytest.fixture
-def doc():
-    return json.loads((ROOT / "testdata/deep-eval/cases.json").read_text())
-
-
-def at(value):
-    return datetime.fromisoformat(f"2026-12-04T{value}").replace(tzinfo=BJ)
-
-
+def doc(): return json.loads((ROOT / 'testdata/deep-eval/cases.json').read_text())
+def at(value): return datetime.fromisoformat(f'2026-12-04T{value}').replace(tzinfo=BJ)
 def freeze(runner, monkeypatch, value):
     class Frozen(datetime):
         @classmethod
-        def now(cls, tz=None):
-            return value.astimezone(tz)
-    monkeypatch.setattr(runner, "datetime", Frozen)
-
-
-@pytest.mark.parametrize("clock,allowed", [
-    ("21:59", False), ("22:00", True), ("23:30", True), ("00:15", True),
-    ("03:29", True), ("03:30", True), ("03:45", True), ("03:45:01", False),
-])
-def test_night_window(runner, doc, clock, allowed):
-    assert runner.in_night_window(at(clock), doc["meta"]) is allowed
-    assert runner.in_night_window(at(clock).astimezone(UTC), doc["meta"]) is allowed
-
-
-@pytest.mark.parametrize("clock,minutes,allowed,reason", [
-    ("21:59", 1, False, "window"), ("22:00", 80, True, ""),
-    ("23:30", 80, True, ""), ("00:15", 80, True, ""),
-    ("03:29", 1, True, ""), ("03:30", 1, False, "cutoff"),
-    ("03:15", 45, False, "hard_stop"), ("03:15", 30, True, ""),
-    ("03:29", 21, True, ""), ("03:29:01", 21, False, "hard_stop"),
-])
-def test_dispatch_time(runner, doc, clock, minutes, allowed, reason):
-    ok, detail = runner.can_dispatch(at(clock), minutes, doc["meta"])
-    assert ok is allowed and reason in detail
-
-
-@pytest.mark.parametrize("clock,overlap", [
-    ("03:50", False), ("03:50:01", True), ("03:51", True), ("04:10", True),
-    ("05:55", True), ("06:00", True), ("12:00", True),
-    ("22:30", False), ("03:40", False),
-])
-def test_overlap(runner, doc, clock, overlap):
-    assert runner.is_window_overlap(at(clock), doc["meta"]) is overlap
-
-
-@pytest.mark.parametrize("content,expected", [
-    ("MemFree: 1 kB\nMemAvailable: 8388608 kB\n", 8192),
-    ("MemAvailable: 9437184 kB\n", 9216), ("MemAvailable: 8388607 kB\n", 8191),
-])
+        def now(cls, tz=None): return value.astimezone(tz)
+    monkeypatch.setattr(runner, 'datetime', Frozen)
+@pytest.mark.parametrize('clock,allowed', [('21:59', False), ('22:00', True), ('23:30', True), ('00:15', True), ('03:29', True), ('03:30', True), ('03:45', True), ('03:45:01', False)])
+def test_night_window(runner, doc, clock, allowed): assert runner.in_night_window(at(clock), doc['meta']) is allowed; assert runner.in_night_window(at(clock).astimezone(UTC), doc['meta']) is allowed
+@pytest.mark.parametrize('clock,minutes,allowed,reason', [('21:59', 1, False, 'window'), ('22:00', 80, True, ''), ('23:30', 80, True, ''), ('00:15', 80, True, ''), ('03:29', 1, True, ''), ('03:30', 1, False, 'cutoff'), ('03:15', 45, False, 'hard_stop'), ('03:15', 30, True, ''), ('03:29', 21, True, ''), ('03:29:01', 21, False, 'hard_stop')])
+def test_dispatch_time(runner, doc, clock, minutes, allowed, reason): ok, detail = runner.can_dispatch(at(clock), minutes, doc['meta']); assert ok is allowed and reason in detail
+@pytest.mark.parametrize('clock,overlap', [('03:50', False), ('03:50:01', True), ('03:51', True), ('04:10', True), ('05:55', True), ('06:00', True), ('12:00', True), ('22:30', False), ('03:40', False)])
+def test_overlap(runner, doc, clock, overlap): assert runner.is_window_overlap(at(clock), doc['meta']) is overlap
+@pytest.mark.parametrize('content,expected', [('MemFree: 1 kB\nMemAvailable: 8388608 kB\n', 8192), ('MemAvailable: 9437184 kB\n', 9216), ('MemAvailable: 8388607 kB\n', 8191)])
 def test_memory_file_and_gate(runner, doc, tmp_path, content, expected):
-    path = tmp_path / "meminfo"
-    path.write_text(content)
-    read = lambda: runner.read_mem_available_mb(path)
-    assert read() == expected
-    ok, reason = runner.check_dispatch_gates(at("22:00"), 1, doc["meta"], mem_reader=read)
-    assert ok is (expected >= 8192)
-    assert "MemAvailable" in reason
-
-
-@pytest.mark.parametrize("content,error", [(None, OSError), ("MemFree: 1 kB\n", ValueError)])
+    path = tmp_path / 'meminfo'; path.write_text(content); read = lambda: runner.read_mem_available_mb(path); assert read() == expected
+    ok, reason = runner.check_dispatch_gates(at('22:00'), 1, doc['meta'], mem_reader=read); assert ok is (expected >= 8192); assert 'MemAvailable' in reason
+@pytest.mark.parametrize('content,error', [(None, OSError), ('MemFree: 1 kB\n', ValueError)])
 def test_unreadable_memory_rejects(runner, doc, tmp_path, content, error):
-    path = tmp_path / "meminfo"
+    path = tmp_path / 'meminfo'
     if content is not None:
         path.write_text(content)
     read = lambda: runner.read_mem_available_mb(path)
     with pytest.raises(error):
         read()
-    ok, reason = runner.check_dispatch_gates(at("22:00"), 1, doc["meta"], mem_reader=read)
-    assert not ok and "MemAvailable" in reason
-    assert ("MemAvailable" if content else "meminfo") in reason
-
-
-@pytest.mark.parametrize("cmd,allowed,reason", [
-    (None, True, ""),
-    (shlex.join([sys.executable, "-c", "print('ready')"]), True, ""),
-    (shlex.join([sys.executable, "-c", "import sys; sys.exit('marking active')"]),
-     False, "marking active"),
-    ("/nonexistent-pico-deep-precheck", False, "precheck"),
-])
-def test_external_precheck(runner, cmd, allowed, reason):
-    ok, detail = runner.run_precheck(cmd)
-    assert ok is allowed and reason in detail
-
-
+    ok, reason = runner.check_dispatch_gates(at('22:00'), 1, doc['meta'], mem_reader=read); assert not ok and 'MemAvailable' in reason
+    assert ('MemAvailable' if content else 'meminfo') in reason
+@pytest.mark.parametrize('cmd,allowed,reason', [(None, True, ''), (shlex.join([sys.executable, '-c', "print('ready')"]), True, ''), (shlex.join([sys.executable, '-c', "import sys; sys.exit('marking active')"]), False, 'marking active'), ('/nonexistent-pico-deep-precheck', False, 'precheck')])
+def test_external_precheck(runner, cmd, allowed, reason): ok, detail = runner.run_precheck(cmd); assert ok is allowed and reason in detail
 def test_precheck_timeout_and_no_shell(runner, monkeypatch):
-    def timed_out(args, **kwargs):
-        assert args == ["check", "two words", ";", "echo"]
-        assert not kwargs.get("shell") and 0 < kwargs["timeout"] <= 60
-        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
-    monkeypatch.setattr(runner.subprocess, "run", timed_out)
-    ok, reason = runner.run_precheck("check 'two words' ';' echo")
-    assert not ok and "precheck" in reason and "timed out" in reason
-
-
-@pytest.mark.parametrize("clock,mem,ready,expected", [
-    ("21:59", 8192, True, []), ("03:30", 8192, True, []),
-    ("22:00", 8191, True, ["mem"]), ("22:00", 8192, False, ["mem", "precheck"]),
-    ("22:00", 8192, True, ["mem", "precheck"]),
-])
+    def timed_out(args, **kwargs): assert args == ['check', 'two words', ';', 'echo']; assert not kwargs.get('shell') and 0 < kwargs['timeout'] <= 60; raise subprocess.TimeoutExpired(args, kwargs['timeout'])
+    monkeypatch.setattr(runner.subprocess, 'run', timed_out); ok, reason = runner.run_precheck("check 'two words' ';' echo")
+    assert not ok and 'precheck' in reason and ('timed out' in reason)
+@pytest.mark.parametrize('clock,mem,ready,expected', [('21:59', 8192, True, []), ('03:30', 8192, True, []), ('22:00', 8191, True, ['mem']), ('22:00', 8192, False, ['mem', 'precheck']), ('22:00', 8192, True, ['mem', 'precheck'])])
 def test_gates_order_and_callback(runner, doc, clock, mem, ready, expected):
     calls = []
-    def read():
-        calls.append("mem")
-        return mem
-    def precheck():
-        calls.append("precheck")
-        return ready, "queue ready" if ready else "marking active"
-    ok, reason = runner.check_dispatch_gates(
-        at(clock), 1, doc["meta"], mem_reader=read, precheck=precheck)
-    assert calls == expected
-    assert ok is (clock == "22:00" and mem >= 8192 and ready)
-    if expected == ["mem", "precheck"]:
-        assert ("queue ready" if ready else "marking active") in reason
-    if clock == "22:00":
-        assert runner.check_dispatch_gates(
-            at(clock), 1, doc["meta"], min_mem_mb=8191, mem_reader=lambda: 8191)[0]
-
-
-@pytest.mark.parametrize("started,finished,minutes,allowed,reason", [
-    ("03:29:50", "03:30:10", 1, False, "cutoff"),
-    ("03:28:40", "03:29:00", 21, True, "ready"),
-    ("03:28:40", "03:29:01", 21, False, "hard_stop"),
-])
-def test_precheck_elapsed_time(runner, doc, monkeypatch, started, finished,
-                              minutes, allowed, reason):
+    def read(): calls.append('mem'); return mem
+    def precheck(): calls.append('precheck'); return (ready, 'queue ready' if ready else 'marking active')
+    ok, reason = runner.check_dispatch_gates(at(clock), 1, doc['meta'], mem_reader=read, precheck=precheck); assert calls == expected
+    assert ok is (clock == '22:00' and mem >= 8192 and ready)
+    if expected == ['mem', 'precheck']:
+        assert ('queue ready' if ready else 'marking active') in reason
+    if clock == '22:00':
+        assert runner.check_dispatch_gates(at(clock), 1, doc['meta'], min_mem_mb=8191, mem_reader=lambda: 8191)[0]
+@pytest.mark.parametrize('started,finished,minutes,allowed,reason', [('03:29:50', '03:30:10', 1, False, 'cutoff'), ('03:28:40', '03:29:00', 21, True, 'ready'), ('03:28:40', '03:29:01', 21, False, 'hard_stop')])
+def test_precheck_elapsed_time(runner, doc, monkeypatch, started, finished, minutes, allowed, reason):
     freeze(runner, monkeypatch, at(started))
-    def precheck():
-        freeze(runner, monkeypatch, at(finished))
-        return True, "ready"
-    ok, detail = runner.check_dispatch_gates(
-        at(started), minutes, doc["meta"], mem_reader=lambda: 8192, precheck=precheck)
-    assert ok is allowed and reason in detail
-
-
-@pytest.mark.parametrize("dry", [False, True])
+    def precheck(): freeze(runner, monkeypatch, at(finished)); return (True, 'ready')
+    ok, detail = runner.check_dispatch_gates(at(started), minutes, doc['meta'], mem_reader=lambda: 8192, precheck=precheck); assert ok is allowed and reason in detail
+@pytest.mark.parametrize('dry', [False, True])
 def test_cli_precheck_crosses_cutoff(runner, monkeypatch, capsys, dry):
-    freeze(runner, monkeypatch, at("03:29:50"))
-    monkeypatch.setattr(runner, "read_mem_available_mb", lambda: 8192)
-    def precheck(cmd):
-        assert cmd == "offline-check"
-        freeze(runner, monkeypatch, at("03:30:10"))
-        return True, "ready"
-    monkeypatch.setattr(runner, "run_precheck", precheck)
-    result = runner.main(["--cases", "CAP1", "--precheck-cmd", "offline-check",
-                          *(["--dry-run"] if dry else [])])
-    captured = capsys.readouterr()
-    assert (result == 0) is dry
-    assert "gate=reject: cutoff" in captured.out and "B1-2" not in captured.err
-
-
+    freeze(runner, monkeypatch, at('03:29:50')); monkeypatch.setattr(runner, 'read_mem_available_mb', lambda: 8192)
+    def precheck(cmd): assert cmd == 'offline-check'; freeze(runner, monkeypatch, at('03:30:10')); return (True, 'ready')
+    monkeypatch.setattr(runner, 'run_precheck', precheck); result = runner.main(['--cases', 'CAP1', '--precheck-cmd', 'offline-check', *(['--dry-run'] if dry else [])])
+    captured = capsys.readouterr(); assert (result == 0) is dry; assert 'gate=reject: cutoff' in captured.out and 'B1-2' not in captured.err
 def test_plan_filters_preserve_order(runner, doc):
-    assert runner.build_night_plan(doc) == doc["cases"]
-    sixth = runner.build_night_plan(doc, night=6)
-    assert [c["id"] for c in sixth] == ["XL60_SINGLE", "XL_TTL"]
-    assert runner.build_night_plan(doc, case_ids=["XL_TTL", "XL60_SINGLE"]) == sixth
-    assert runner.build_night_plan(doc, night=6, case_ids=["XL_TTL"]) == sixth[1:]
-
-
-@pytest.mark.parametrize("filters,reason", [
-    ({"case_ids": ["UNKNOWN"]}, "UNKNOWN"),
-    ({"night": 6, "case_ids": ["E1"]}, "empty"), ({"night": 3}, "empty"),
-])
+    assert runner.build_night_plan(doc) == doc['cases']; sixth = runner.build_night_plan(doc, night=6); assert [c['id'] for c in sixth] == ['XL60_SINGLE', 'XL_TTL']
+    assert runner.build_night_plan(doc, case_ids=['XL_TTL', 'XL60_SINGLE']) == sixth; assert runner.build_night_plan(doc, night=6, case_ids=['XL_TTL']) == sixth[1:]
+@pytest.mark.parametrize('filters,reason', [({'case_ids': ['UNKNOWN']}, 'UNKNOWN'), ({'night': 6, 'case_ids': ['E1']}, 'empty'), ({'night': 3}, 'empty')])
 def test_plan_errors(runner, doc, filters, reason):
     with pytest.raises(ValueError, match=reason):
         runner.build_night_plan(doc, **filters)
-
-
 def test_dry_run_cli_process(tmp_path):
-    archive = tmp_path / "archive"
-    proc = subprocess.run([sys.executable, str(SCRIPT), "--night", "6", "--dry-run",
-                           "--archive-dir", str(archive)], capture_output=True, text=True,
-                          timeout=10, check=False)
-    assert proc.returncode == 0, proc.stderr
-    lines = proc.stdout.splitlines()
-    assert "night/id/rounds/concurrency/state_mutating/estimated_minutes" in lines
-    assert "6/XL60_SINGLE/1/1/false/80" in lines and "6/XL_TTL/2/2/false/55" in lines
-    assert "gate=" in proc.stdout and not archive.exists()
-
-
-@pytest.mark.parametrize("dry", [False, True])
+    archive = tmp_path / 'archive'
+    proc = subprocess.run([sys.executable, str(SCRIPT), '--night', '6', '--dry-run', '--archive-dir', str(archive)], capture_output=True, text=True, timeout=10, check=False)
+    assert proc.returncode == 0, proc.stderr; lines = proc.stdout.splitlines(); assert 'night/id/rounds/concurrency/state_mutating/estimated_minutes' in lines
+    assert '6/XL60_SINGLE/1/1/false/80' in lines and '6/XL_TTL/2/2/false/55' in lines; assert 'gate=' in proc.stdout and (not archive.exists())
+@pytest.mark.parametrize('dry', [False, True])
 def test_cli_outside_window(runner, monkeypatch, capsys, dry):
-    freeze(runner, monkeypatch, at("21:59"))
-    result = runner.main(["--night", "6", *(["--dry-run"] if dry else [])])
-    assert (result == 0) is dry
-    captured = capsys.readouterr()
-    assert "window" in captured.out + captured.err
-
-
+    freeze(runner, monkeypatch, at('21:59')); result = runner.main(['--night', '6', *(['--dry-run'] if dry else [])]); assert (result == 0) is dry; captured = capsys.readouterr()
+    assert 'window' in captured.out + captured.err
 def test_cli_passes_gates_but_cannot_run(runner, monkeypatch, capsys):
-    freeze(runner, monkeypatch, at("22:00"))
-    monkeypatch.setattr(runner, "read_mem_available_mb", lambda: 16384)
-    result = runner.main(["--cases", "CAP1", "--min-mem-mb", "8192",
-                          "--precheck-cmd", shlex.join([sys.executable, "-c", "pass"])])
-    assert result != 0 and "B1-2" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize("args,reason", [
-    (["--night", "7"], "invalid choice"), (["--night", "0"], "invalid choice"),
-    (["--cases", "UNKNOWN"], "UNKNOWN"), (["--night", "3"], "empty"),
-    (["--cases", ""], "empty"),
-])
+    freeze(runner, monkeypatch, at('22:00')); monkeypatch.setattr(runner, 'read_mem_available_mb', lambda: 16384)
+    result = runner.main(['--cases', 'CAP1', '--min-mem-mb', '8192', '--precheck-cmd', shlex.join([sys.executable, '-c', 'pass'])]); assert result != 0 and 'B1-2' in capsys.readouterr().err
+@pytest.mark.parametrize('args,reason', [(['--night', '7'], 'invalid choice'), (['--night', '0'], 'invalid choice'), (['--cases', 'UNKNOWN'], 'UNKNOWN'), (['--night', '3'], 'empty'), (['--cases', ''], 'empty')])
 def test_cli_bad_selection(runner, capsys, args, reason):
     with pytest.raises(SystemExit) as exc:
-        runner.main([*args, "--dry-run"])
+        runner.main([*args, '--dry-run'])
     assert exc.value.code != 0 and reason in capsys.readouterr().err
+@pytest.fixture
+def driver(): return pico_deep_eval_runner
+@pytest.fixture
+def offline(driver, monkeypatch):
+    clients, guards = ([], [])
+    class Client:
+        def __init__(self, case, uid): self.case, self.uid, self.n, self.bills, self.uploads = (case, uid, 0, [], []); self.monitor = self; self.client = NS(close=lambda: None)
+        def upload(self, conv, name, data): self.uploads.append((name, data))
+        def chat(self, conv, text, **kw): self.n += 1; return ('好', 0.01)
+        def tasks(self, conv): return [{'created_at': str(n), 'latest_run': {'id': str(n)}} for n in range(1, self.n + 1)]
+        def run(self, rid): return {'id': rid, 'status': self.case.get('status', 'succeeded')}
+        def events(self, rid): return []
+        def artifacts(self, conv): return [{'id': str(n), 'title': 'report.txt', 'kind': 'txt', 'created_at': str(n)} for n in range(1, self.n + 1)]
+        def download(self, aid): return f'version{aid}'.encode()
+        def workspace(self, conv): return {'idle': True, 'files': [{'path': 'outputs/nested/report.txt', 'delivery_sha256': hashlib.sha256(self.download(str(self.n))).hexdigest()}]}
+        def billing(self, rid, *, status): self.bills.append((rid, status)); return {'run_id': rid, 'points': '0'}
+        def grade(self, case, out, truth, evidence, deadline): assert truth == {'hidden': 1} if case.get('generator') else truth is None; return {'ok': evidence['status'] == 'succeeded'}
+    @contextmanager
+    def guard(client, conv, evidence, deadline, stop): guards.append((deadline, stop)); yield (lambda cancel: None)
+    def factory(case, uid): c = Client(case, uid); clients.append(c); return c
+    factory.snapshot = {'revision': 'offline'}; monkeypatch.setattr(driver.stack, 'execution_guard', guard); return NS(factory=factory, clients=clients, guards=guards)
+def regular(**kw): return dict(id='FB1', group='F', rounds=1, estimated_minutes=1, state_mutating=False, turns=[{'prompt': 'first'}, {'prompt': 'revise'}], **kw)
+def execute(driver, offline, tmp_path, doc, plan=None, **kw): return driver.run_plan(plan or [regular()], doc['meta'], tmp_path, factory=offline.factory, clock=lambda: at('22:00'), **kw)
+def test_archive_versions_and_billing(driver, offline, tmp_path, doc):
+    case = dict(regular(), turns=[{'prompt': p} for p in ('draft', 'revise', 'final', 'reopen')])
+    reports = [execute(driver, offline, tmp_path, doc, [case]) for _ in range(2)]; assert reports[0]['archive'] != reports[1]['archive']
+    for report in reports:
+        root = Path(report['archive']); assert re.fullmatch('\\d{8}-\\d{6}-[0-9a-f]{6}', root.name); run, = (root / 'runs/FB1').iterdir()
+        assert {'meta.json', 'evidence.json', 'grade.json', 'observations.json', 'billing.json'} <= {p.name for p in run.iterdir()}
+        for n in (1, 2, 3, 4):
+            assert (run / f'artifacts/turns/R{n:02}/nested/report.txt').read_text() == f'version{n}'
+        assert (run / 'artifacts/nested/report.txt').read_text() == 'version4'; assert json.loads((run / 'meta.json').read_text())['revision'] == 'offline'
+    assert len({c.uid for c in offline.clients}) == 2; assert all(c.bills == [(str(n), 'succeeded') for n in range(1, 5)] for c in offline.clients)
+@pytest.mark.parametrize('status', ['failed', 'cancelled', 'canceled'])
+def test_failed_billing_status(driver, offline, tmp_path, doc, status): report = execute(driver, offline, tmp_path, doc, [regular(status=status)]); assert not report['ok'] and offline.clients[0].bills == [('1', status)]
+@pytest.mark.parametrize('name', ['truth.json', 'TrUtH.JsOn', 'nested/TRUTH.JSON', '../input.csv', 'dir/../truth.json'])
+def test_truth_names(driver, name):
+    with pytest.raises(ValueError, match='truth|path'):
+        driver._upload(None, 'conv', name, b'{}')
+def test_truth_symlink_and_zip(driver, tmp_path):
+    truth = tmp_path / 'truth.json'; truth.write_text('{}'); alias = tmp_path / 'scores.csv'; alias.symlink_to(truth)
+    with pytest.raises(ValueError, match='truth'):
+        driver._source(tmp_path, 'scores.csv')
+    for name in ['nested/Truth.JSON', '../scores.csv']:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as z:
+            z.writestr(name, '{}')
+        with pytest.raises(ValueError, match='truth|path'):
+            driver._upload(None, 'conv', 'input.zip', buf.getvalue())
+@pytest.mark.parametrize('cid,group', [('CAP1', 'CAP'), ('DF1_RECOVER', 'D_FAULT'), ('DR1', 'D_RESTART'), ('XL_TTL', 'C'), ('FB_CONC', 'F'), ('E1', 'E')])
+def test_unsupported_before_any_dispatch(driver, offline, tmp_path, doc, cid, group):
+    bad = {**regular(), 'id': cid, 'group': group}
+    with pytest.raises(ValueError, match=cid):
+        execute(driver, offline, tmp_path, doc, [regular(), bad])
+    assert not offline.clients and (not list(tmp_path.iterdir()))
+def test_legacy_none_full_and_night(driver, doc):
+    all_cases = driver.load_legacy_plan(None, doc['meta']); assert {c['id'] for c in all_cases if c['group'] == 'R'} == {f'R{i:02}' for i in range(21)}
+    assert {c['source_id'] for c in all_cases if c['group'] == 'N'} == {'R04', 'R16', 'LH2'}
+    assert all(c['rounds'] == 10 and c['concurrency'] == 2 for c in all_cases if c['group'] == 'N'); assert driver.load_legacy_plan(1, doc['meta']) == []
+    assert all(c['night'] == 3 for c in driver.load_legacy_plan(3, doc['meta']))
+    for c in all_cases:
+        assert (ROOT / c['source']).exists() and c['turns']
+def test_fixed_n_concurrency_and_serial(driver, offline, tmp_path, doc, monkeypatch):
+    barrier, lock, active, peaks = (threading.Barrier(2), threading.Lock(), [0], [])
+    def one(case, *a, **kw):
+        with lock:
+            active[0] += 1; peaks.append(active[0])
+        if case['group'] == 'N':
+            barrier.wait(timeout=2)
+        with lock:
+            active[0] -= 1
+        out = a[1] / 'runs' / case['id'] / str(a[0]); out.mkdir(parents=True)
+        driver._json(out / 'evidence.json', {})
+        return {'ok': True, 'out': str(out)}
+    monkeypatch.setattr(driver, '_execute', one); execute(driver, offline, tmp_path, doc, [dict(regular(), group='N', rounds=30, concurrency=99)]); assert max(peaks) == 2; peaks.clear()
+    execute(driver, offline, tmp_path, doc, [dict(regular(), rounds=3, concurrency=99)]); assert max(peaks) == 1
+@pytest.mark.parametrize('ended,overlap', [('03:30', False), ('03:45', False), ('03:50:01', True)])
+@pytest.mark.parametrize('rounds', [1, 3])
+def test_cutoffs_stop_dispatch(driver, offline, tmp_path, doc, monkeypatch, ended, overlap, rounds):
+    now = [at('03:29')]; calls = []; original = driver._execute
+    def one(*args, **kw): result = original(*args, **kw); now[0] = at(ended); calls.append(result); return result
+    monkeypatch.setattr(driver, '_execute', one)
+    report = driver.run_plan([dict(regular(), rounds=rounds)], doc['meta'], tmp_path, factory=offline.factory, clock=lambda: now[0], gate=lambda *a: (True, 'offline'))
+    assert len(calls) == 1 and report['ok'] is (rounds == 1 and not overlap); assert offline.guards[0][0] > 0; evidence = json.loads(next(Path(report['archive']).glob('runs/*/*/evidence.json')).read_text())
+    assert evidence['window_overlap'] is overlap
+def test_initial_cutoff_empty_archive(driver, offline, tmp_path, doc):
+    report = driver.run_plan([regular()], doc['meta'], tmp_path, factory=offline.factory, clock=lambda: at('03:30')); assert not report['ok'] and (not offline.clients)
+    assert not list(Path(report['archive']).glob('runs/*/*'))
+def test_hidden_truth_only_grade(driver, offline, tmp_path, doc, monkeypatch):
+    def generate(cid, out, seed): out.mkdir(); (out / 'scores.csv').write_text('synthetic'); (out / 'truth.json').write_text('{}'); return {'hidden': 1}
+    monkeypatch.setattr(driver.generators, 'generate_for_case', generate)
+    execute(driver, offline, tmp_path, doc, [regular(generator='xl30') | {'id': 'XL30', 'group': 'C'} | {'turns': [{'prompt': 'work', 'attachments': ['scores.csv']}]}])
+    assert offline.clients[0].uploads == [('scores.csv', b'synthetic')]
+def test_cli_wiring_legacy_and_clock(runner, driver, monkeypatch, tmp_path, capsys):
+    calls = []; monkeypatch.setattr(runner, 'read_mem_available_mb', lambda: 16384)
+    monkeypatch.setattr(driver, 'run_plan', lambda *a, **kw: calls.append((a, kw)) or {'ok': True, 'archive': str(tmp_path)})
+    assert runner.main(['--include-legacy', '--cases', 'R00', '--stack', 'offline', '--idx', '2', '--model', 'pico-deep', '--seed', '7', '--archive-dir', str(tmp_path)]) == 0
+    args, kw = calls[0]; assert args[0][0]['id'] == 'R00' and kw['stack_name'] == 'offline' and (kw['idx'] == 2)
+    assert kw['model'] == 'pico-deep' and kw['seed'] == 7 and (kw['clock']() == at('22:00')); assert 'archive' in capsys.readouterr().out
+    with pytest.raises(SystemExit):
+        runner.main(['--cases', 'R00', '--dry-run'])
+    assert runner.check_dispatch_gates(at('22:00'), 1, runner.load_cases()['meta'], mem_reader=lambda: 16384, clock=lambda: at('03:30'))[0] is False
+def test_legacy_r00_real_driver(driver, offline, tmp_path, doc):
+    offline.factory.snapshot.update(page='http://offline/', page_container='', db=''); case = next(c for c in driver.load_legacy_plan(None, doc['meta']) if c['id'] == 'R00')
+    report = execute(driver, offline, tmp_path, doc, [case]); assert report['ok'] and offline.clients[0].bills == [('1', 'succeeded')]
+@pytest.mark.parametrize('cid', ['LT3', 'LC5', 'LH1', 'LX3'])
+def test_legacy_longtask_adapter(driver, offline, tmp_path, doc, monkeypatch, cid):
+    case = next(c for c in driver.load_legacy_plan(None, doc['meta']) if c['id'] == cid)
+    def old(client, original, uid, image, runtime):
+        assert original['turns'] == case['turns'] and original['id'] == cid; assert client.checker_deadline > 0 and image == 'pico-workspace:v1' and (runtime == 'runsc')
+        client.chat(f'longtask-{cid.lower()}-{uid}', 'original prompt'); return NS(ok=True, fake_green=False)
+    monkeypatch.setattr(driver.lte, 'run_case', old); assert execute(driver, offline, tmp_path, doc, [case])['ok']
+def test_deadline_reaches_real_execution_guard(driver, offline, tmp_path, doc, monkeypatch):
+    spec = importlib.util.spec_from_file_location('deadline_guard', ROOT / 'scripts/pico_deep_eval_stack.py'); module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+    monkeypatch.setattr(driver.stack, 'execution_guard', module.execution_guard); original = offline.factory
+    def factory(case, uid):
+        c = original(case, uid); closed = threading.Event(); c.running = True; c.base = 'http://offline'; c.headers = {}; c.client = NS(close=closed.set)
+        c._workspace_key = lambda conv: 'offline'; c.run = lambda rid: {'id': rid, 'status': 'running' if c.running else 'cancelled'}; c.container_runs = lambda conv: {}
+        c.close_sandbox = lambda *a: {}
+        def cancel(*a, **kw): c.running = False; return NS(status_code=200, raise_for_status=lambda: None)
+        c.client.post = cancel
+        def chat(*a, **kw): c.n = 1; assert closed.wait(1); return ('', 0.03)
+        c.chat = chat; return c
+    factory.snapshot = original.snapshot; monkeypatch.setattr(driver.cli, '_night_bounds', lambda now, meta: (now, now, now + timedelta(seconds=0.03)))
+    report = driver.run_plan([regular()], doc['meta'], tmp_path, factory=factory, clock=lambda: at('03:29'), gate=lambda *a: (True, 'offline'))
+    assert not report['ok'] and (not offline.clients[0].running); assert offline.clients[0].bills == [('1', 'cancelled')]
+
+def test_snapshot_exact_paths_without_stale_delivery(driver, offline, tmp_path, doc, monkeypatch):
+    original = offline.factory
+    def factory(case, uid):
+        c = original(case, uid); workspace = c.workspace; arts = c.artifacts
+        c.artifacts = lambda conv: [dict(a, title=f"report{a['id']}.txt") for a in arts(conv)]
+        def renamed(conv):
+            row = workspace(conv); row['files'][0]['path'] = f'outputs/new{c.n}.txt'; return row
+        c.workspace = renamed; return c
+    factory.snapshot = original.snapshot
+    report = driver.run_plan([regular()], doc['meta'], tmp_path, factory=factory, clock=lambda: at('22:00'))
+    root = next(Path(report['archive']).glob('runs/*/*')) / 'artifacts'
+    assert sorted(p.name for p in root.iterdir()) == ['new2.txt', 'turns']
+    assert (root / 'turns/R01/new1.txt').read_text() == 'version1'
+
+@pytest.mark.parametrize('mode', ['overcharge', 'unknown'])
+def test_accounting_evidence_never_fake_passes(driver, offline, tmp_path, doc, mode):
+    original = offline.factory
+    def factory(case, uid):
+        c = original(case, uid)
+        def bill(rid, *, status):
+            if mode == 'unknown': raise TimeoutError('billing unknown')
+            return {'run_id': rid, 'points': '1'}
+        c.billing = bill; return c
+    factory.snapshot = original.snapshot
+    report = driver.run_plan([regular(status='failed')], doc['meta'], tmp_path, factory=factory, clock=lambda: at('22:00'))
+    evidence = json.loads(next(Path(report['archive']).glob('runs/*/*/evidence.json')).read_text())
+    assert not report['ok']
+    assert evidence['billing_overcharges'] == 1 if mode == 'overcharge' else 'billing unknown' in evidence['error_message']
