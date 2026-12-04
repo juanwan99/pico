@@ -69,6 +69,49 @@ def test_upload_only_into_attachments(control) -> None:
         assert r.status_code == 400, path
 
 
+@pytest.mark.parametrize("with_memory", [False, True])
+def test_prepare_workspace_has_writable_work(control, monkeypatch, with_memory) -> None:
+    from pi_runner import fsafe
+
+    client, _ = control
+    owners = {}
+
+    def chown(path, uid, gid, *, dir_fd, follow_symlinks):
+        owners[Path(os.readlink(f"/proc/self/fd/{dir_fd}")) / path] = (uid, gid)
+
+    # Local tests run unprivileged; check the real fd-based chown request as
+    # well as writing directly, without an upload that would create work/.
+    monkeypatch.setattr(os, "chown", chown)
+    key = ControlWorkspaceKey.parse(S, M, C)
+    ws = client.runner.prepare_workspace(key, with_memory=with_memory)
+    work = ws / "work"
+    assert work.is_dir()
+    assert owners[work] == (fsafe.WS_UID, fsafe.WS_UID)
+    assert work.stat().st_mode & 0o700 == 0o700
+    (work / "lesson.py").write_text("print('lesson')")
+    assert client.runner.prepare_workspace(key, with_memory=with_memory) == ws
+    assert (work / "lesson.py").read_text() == "print('lesson')"
+    other = client.runner.prepare_workspace(
+        ControlWorkspaceKey.parse(S, "d" * 32, C), with_memory=False
+    )
+    assert (other / "work").is_dir()
+    assert not (other / "work" / "lesson.py").exists()
+
+
+def test_prepare_workspace_work_uses_fsafe(control, tmp_path) -> None:
+    client, ws = control
+    ws.mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep.txt").write_text("untouched")
+    (ws / "work").symlink_to(outside, target_is_directory=True)
+    client.runner.prepare_workspace(ControlWorkspaceKey.parse(S, M, C), with_memory=False)
+    assert not (ws / "work").is_symlink()
+    (ws / "work" / "lesson.py").write_text("scratch")
+    assert list(outside.iterdir()) == [outside / "keep.txt"]
+    assert (outside / "keep.txt").read_text() == "untouched"
+
+
 def test_generated_picture_upload_stays_in_its_active_workspace(control) -> None:
     client, ws = control
     active = client.runner
