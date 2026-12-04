@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import suppress
 from typing import Any
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pico_orchestrator import upstream
@@ -2640,6 +2641,7 @@ async def chat_completions(
             await session.commit()
 
         q: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
+        detach = settings.pico_run_detach_on_disconnect and not edu_sidebar
 
         async def _deliverable() -> bool:
             try:
@@ -2764,7 +2766,7 @@ async def chat_completions(
                 skill_instr = _instruction_with_delivery(
                     skill_snapshot, prompt, delivery_plan
                 )
-                if settings.pico_run_detach_on_disconnect:
+                if detach:
                     caps = settings.durable_run_caps(
                         allowed_tools=_resolve_allowed_tools(skill_snapshot, request_tools),
                         skill_instruction=skill_instr,
@@ -2830,7 +2832,7 @@ async def chat_completions(
                 await emit(
                     "run.durable",
                     {
-                        "detach_on_disconnect": settings.pico_run_detach_on_disconnect,
+                        "detach_on_disconnect": detach,
                         "max_seconds": caps.max_seconds,
                         "policy": "client_is_subscriber",
                     },
@@ -2877,17 +2879,21 @@ async def chat_completions(
                 )
                 await q.put(("done", result))
             except asyncio.CancelledError:
-                # Only explicit task.cancel() (legacy kill path / shutdown drain) lands here.
+                # Stream disconnect / explicit stop / shutdown drain cancels this task.
                 from app import run_resume
+                from app.usage_ledger import _spent_usage_so_far
 
                 if run_resume.shutting_down() and await run_resume.keep_for_resume(run_id):
                     raise
+                async with factory() as session:
+                    spent_usage = await _spent_usage_so_far(session, run_id)
                 await asyncio.shield(
                     _finalize_run(
                         run_id,
                         status="cancelled",
                         error="run cancelled",
                         task_id=task_id,
+                        token_usage=spent_usage,
                         bill_to=_bill_to_for_turn(principal),
                     )
                 )
@@ -2939,7 +2945,6 @@ async def chat_completions(
         pending_status: list[str] = []
         native_usage: dict[str, int] | None = None
         native_mutations: list[dict[str, Any]] | None = None
-        detach = settings.pico_run_detach_on_disconnect
         last_wire = time.monotonic()
         try:
             while True:
@@ -3034,8 +3039,8 @@ async def chat_completions(
         except (asyncio.CancelledError, GeneratorExit):
             # Client closed the SSE. Durable default: keep bg_task alive.
             if detach and not bg_task.done():
-                await asyncio.shield(
-                    emit(
+                with CancelScope(shield=True):
+                    await emit(
                         "run.client_detached",
                         {
                             "reason": "sse_disconnect",
@@ -3044,23 +3049,30 @@ async def chat_completions(
                             "task_id": task_id,
                         },
                     )
-                )
                 # Do not cancel bg_task — ledger remains source of truth.
                 return
-            if not bg_task.done():
-                bg_task.cancel()
             raise
         finally:
             if not detach:
-                # Legacy: stream lifetime owns the job.
-                if not bg_task.done():
-                    bg_task.cancel()
-                try:
-                    await bg_task
-                except asyncio.CancelledError:
-                    pass
-                except Exception as wait_err:  # noqa: BLE001
-                    _ = wait_err
+                # ASGI disconnect cancellation must not interrupt ledger/box cleanup.
+                with CancelScope(shield=True):
+                    if not bg_task.done():
+                        from app.run_service import request_cancel
+
+                        async with factory() as session:
+                            run_row = await session.get(RunRow, run_id)
+                            if run_row is not None:
+                                # The finalizer may have won the terminal-state update.
+                                with suppress(ValueError):
+                                    await request_cancel(session, run_row)
+                            await append_event(
+                                session, run_id, "run.client_gone", {"source": "stream"}
+                            )
+                        # A successful finalizer may still be writing its usage row.
+                        if run_row is not None and run_row.status == "cancelled":
+                            bg_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await bg_task
             elif bg_task.done():
                 # Detach mode but job already finished while client was connected.
                 with suppress(Exception):

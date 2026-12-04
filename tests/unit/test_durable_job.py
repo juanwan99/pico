@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import json
 import sys
 import types
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import select
 
 ROOT = Path(__file__).resolve().parents[2]
 _ORCH = ROOT / "services" / "orchestrator" / "pico_orchestrator"
@@ -74,3 +80,283 @@ def test_settings_detach_default_true() -> None:
     assert d.max_seconds == 21_600
     snap = s.spend_caps_dict()
     assert snap["durable"]["detach_on_disconnect"] is True
+
+
+@pytest.fixture
+async def stream_runs(tmp_path, monkeypatch):
+    """Real handler, ledger and finalizer; gate the runtime without model calls."""
+    from app import db
+    from app import openai_compat as oc
+    from app.auth import issue_test_token
+    from app.settings import get_settings
+    from pico_orchestrator import runtime
+    from pico_orchestrator.run_types import RunResult
+
+    monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'stream.db'}")
+    monkeypatch.setenv("PICO_JWT_SECRET", "test-secret-at-least-32-bytes-long!!")
+    monkeypatch.setenv("PICO_ENV", "production")
+    monkeypatch.setenv("PICO_ACCEPT_TEST_ISSUER", "true")
+    monkeypatch.setenv("PICO_RUN_DETACH_ON_DISCONNECT", "true")
+    monkeypatch.setenv("PICO_ALLOWED_MODELS", "pico-fast")
+    monkeypatch.setenv("PICO_RUN_MAX_SECONDS", "900")
+    monkeypatch.setenv("PICO_RUN_DURABLE_MAX_SECONDS", "3600")
+    monkeypatch.setattr(db, "_engine", None)
+    monkeypatch.setattr(db, "_Session", None)
+    get_settings.cache_clear()
+    await db.init_db()
+    controls = []
+
+    async def fake_runtime(*, principal, emit, is_cancelled, caps, run_id, **kwargs):
+        control = next(c for c in controls if c.member == principal.membership_id)
+        control.task = asyncio.current_task()
+        control.run_id = run_id
+        control.is_cancelled = is_cancelled
+        control.caps = caps
+        try:
+            if control.transport is not None:
+                from pico_orchestrator.true_pi.runtime import run_true_pi_agent
+
+                return await run_true_pi_agent(
+                    prompt="继续说明", principal=principal, emit=emit, is_cancelled=is_cancelled,
+                    caps=caps, run_id=run_id, transport=control.transport,
+                )
+            # Existing live-spend ledger: a model call finished before the stop.
+            await emit("agent.step", {"phase": "turn_end", "usage": control.usage})
+            await emit("message.stream", {"text": "第一段"})
+            await control.release.wait()
+            control.steps.append("next model/tool")
+            await emit("message.stream", {"text": "第二段"})
+            return RunResult(status="succeeded", final_text="第一段第二段",
+                             token_usage=control.usage)
+        except asyncio.CancelledError:
+            control.cancel_seen = await is_cancelled()
+            raise
+        finally:
+            # Async cleanup must finish before the stream teardown returns.
+            async with db.session_factory()() as session:
+                await session.get(db.RunRow, run_id)
+            control.cleaned = True
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", fake_runtime)
+    # Keep the production sidebar hook from wrapping our per-test runtime twice.
+    monkeypatch.setattr(runtime, "_edu_sidebar_pi_hint", True, raising=False)
+
+    async def open_stream(*, sidebar=True, member="member-a", detach=True, transport=None):
+        control = SimpleNamespace(
+            member=member, release=asyncio.Event(), task=None, run_id=None,
+            steps=[], cancel_seen=False, cleaned=False, transport=transport,
+            usage={"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
+        )
+        controls.append(control)
+        messages = [oc.ChatMessage(role="user", content="继续说明")]
+        if sidebar:
+            messages.insert(0, oc.ChatMessage(role="system", content=oc.EDU_SIDEBAR_MARK))
+        settings = get_settings().model_copy(update={"pico_run_detach_on_disconnect": detach})
+        control.response = await oc.chat_completions(
+            body=oc.ChatCompletionRequest(model="pico-fast", stream=True, messages=messages),
+            authorization=f"Bearer {issue_test_token(school_id='school-a', membership_id=member)}",
+            x_conversation_id=f"conversation-{member}", x_workspace_id=None,
+            x_pico_membership_id=None, x_pico_display_name=None, x_pico_output=None,
+            x_pico_plan=None, settings=settings, request=None,
+        )
+        control.stream = control.response.body_iterator
+        return control
+
+    yield open_stream
+    for control in controls:
+        control.release.set()
+        if control.transport is not None and control.task and not control.task.done():
+            control.task.cancel()
+    results = await asyncio.gather(*(c.task for c in controls if c.task), return_exceptions=True)
+    assert all(result is None or isinstance(result, asyncio.CancelledError) for result in results)
+    for control in controls:
+        await control.stream.aclose()
+    await db._engine.dispose()
+    get_settings.cache_clear()
+
+
+async def _first_delta(control):
+    assert b'"role": "assistant"' in await anext(control.stream)
+    wire = await asyncio.wait_for(anext(control.stream), timeout=5)
+    assert "第一段" in wire.decode()
+
+
+async def _disconnect(control, mode):
+    if mode == "asgi":
+        disconnected = asyncio.Event()
+
+        async def receive():
+            await disconnected.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if "第一段" in message.get("body", b"").decode():
+                disconnected.set()
+
+        await asyncio.wait_for(
+            control.response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send),
+            timeout=5,
+        )
+        return
+    await _first_delta(control)
+    if mode == "close":
+        await control.stream.aclose()
+    else:
+        with pytest.raises((asyncio.CancelledError, StopAsyncIteration)):
+            await control.stream.athrow(asyncio.CancelledError())
+
+
+async def _stream_rows(control):
+    from app import db
+
+    async with db.session_factory()() as session:
+        run = await session.get(db.RunRow, control.run_id)
+        events = (await session.scalars(
+            select(db.EventRow).where(db.EventRow.run_id == control.run_id)
+            .order_by(db.EventRow.seq)
+        )).all()
+        usage = (await session.scalars(
+            select(db.UsageEventRow).where(db.UsageEventRow.run_id == control.run_id)
+        )).all()
+    return run, [(e.type, json.loads(e.payload_json)) for e in events], usage
+
+
+@pytest.mark.parametrize("mode", ["close", "cancel", "asgi"])
+@pytest.mark.parametrize("detach", [True, False])
+async def test_sidebar_disconnect_cancels_and_waits_for_cleanup(stream_runs, mode, detach):
+    control = await stream_runs(detach=detach)
+    await _disconnect(control, mode)
+    run, events, usage = await _stream_rows(control)
+    assert not any(kind == "run.client_detached" for kind, _ in events)
+    assert run.cancel_requested and run.status == "cancelled"
+    assert ("run.client_gone", {"source": "stream"}) in events
+    assert control.task.done() and control.task.cancelled()
+    assert control.cancel_seen and await control.is_cancelled()
+    assert control.cleaned and control.steps == []
+    assert len(usage) == 1
+    assert usage[0].prompt_tokens == 120 and usage[0].completion_tokens == 30
+    assert not usage[0].tokens_unknown
+
+
+@pytest.mark.parametrize("sidebar", [True, False])
+async def test_stream_finishes_with_delta_done_and_matching_policy(stream_runs, sidebar):
+    control = await stream_runs(sidebar=sidebar)
+    await _first_delta(control)
+    control.release.set()
+    wire = b"".join([piece async for piece in control.stream])
+    assert "第二段" in wire.decode() and wire.endswith(b"data: [DONE]\n\n")
+    run, events, usage = await _stream_rows(control)
+    assert run.status == "succeeded" and not run.cancel_requested
+    assert not any(kind in {"run.client_gone", "run.client_detached"} for kind, _ in events)
+    durable = next(payload for kind, payload in events if kind == "run.durable")
+    assert durable["detach_on_disconnect"] is (not sidebar)
+    assert control.caps.max_seconds == durable["max_seconds"] == (900 if sidebar else 3600)
+    assert len(usage) == 1 and usage[0].prompt_tokens == 120
+
+
+@pytest.mark.parametrize("mode", ["close", "cancel", "asgi"])
+async def test_workbench_disconnect_keeps_cloud_run(stream_runs, mode):
+    control = await stream_runs(sidebar=False)
+    await _disconnect(control, mode)
+    run, events, _ = await _stream_rows(control)
+    assert run.status == "running" and not run.cancel_requested
+    assert any(kind == "run.client_detached" for kind, _ in events)
+    assert not control.task.done() and not control.cancel_seen
+    control.release.set()
+    await asyncio.wait_for(control.task, timeout=5)
+    run, _, _ = await _stream_rows(control)
+    assert run.status == "succeeded" and control.steps == ["next model/tool"]
+
+
+async def test_sidebar_disconnect_isolated_from_other_members_and_workbench(stream_runs):
+    a, b, c = await asyncio.gather(
+        stream_runs(member="member-a"),
+        stream_runs(sidebar=False, member="member-b"),
+        stream_runs(member="member-c"),
+    )
+    await asyncio.gather(*(_first_delta(control) for control in (a, b, c)))
+    await a.stream.aclose()
+    assert a.task.done() and a.cancel_seen and a.cleaned
+    for control in (b, c):
+        assert not control.task.done() and not await control.is_cancelled()
+        control.release.set()
+    wires = await asyncio.gather(*(_collect_stream(control) for control in (b, c)))
+    assert all(wire.endswith(b"data: [DONE]\n\n") for wire in wires)
+    rows = await asyncio.gather(*(_stream_rows(control) for control in (a, b, c)))
+    assert [row[0].status for row in rows] == ["cancelled", "succeeded", "succeeded"]
+
+
+async def _collect_stream(control):
+    return b"".join([piece async for piece in control.stream])
+
+
+@pytest.mark.parametrize("sidebar", [True, False])
+async def test_disconnect_after_completion_preserves_success_and_is_idempotent(stream_runs, sidebar):
+    control = await stream_runs(sidebar=sidebar)
+    await _first_delta(control)
+    control.release.set()
+    await asyncio.wait_for(control.task, timeout=5)
+    await control.stream.aclose()
+    await control.stream.aclose()
+    run, events, _ = await _stream_rows(control)
+    assert run.status == "succeeded" and not run.cancel_requested
+    assert not any(kind in {"run.client_gone", "run.client_detached"} for kind, _ in events)
+
+
+async def test_disconnect_during_success_metering_preserves_usage(stream_runs, monkeypatch):
+    from app import run_service, usage_ledger
+
+    metering = asyncio.Event()
+    release_meter = asyncio.Event()
+    cancel_attempted = asyncio.Event()
+    real_meter = usage_ledger.emit_llm_usage_after_run
+    real_cancel = run_service.request_cancel
+
+    async def meter(*args, **kwargs):
+        metering.set()
+        await release_meter.wait()
+        await real_meter(*args, **kwargs)
+
+    async def request_cancel(*args, **kwargs):
+        try:
+            return await real_cancel(*args, **kwargs)
+        finally:
+            cancel_attempted.set()
+
+    monkeypatch.setattr(usage_ledger, "emit_llm_usage_after_run", meter)
+    monkeypatch.setattr(run_service, "request_cancel", request_cancel)
+    control = await stream_runs()
+    await _first_delta(control)
+    control.release.set()
+    await asyncio.wait_for(metering.wait(), timeout=5)
+    closing = asyncio.create_task(control.stream.aclose())
+    try:
+        await asyncio.wait_for(cancel_attempted.wait(), timeout=5)
+    finally:
+        release_meter.set()
+        await closing
+    run, _, usage = await _stream_rows(control)
+    assert run.status == "succeeded" and not run.cancel_requested
+    assert len(usage) == 1 and usage[0].prompt_tokens == 120
+
+
+async def test_sidebar_disconnect_closes_true_pi_and_keeps_spent_usage(stream_runs):
+    from pico_orchestrator.true_pi.client import FakeTransport
+
+    transport = FakeTransport(scripted=[
+        {"type": "agent_start"},
+        {"type": "turn_start"},
+        {"type": "message_end", "message": {
+            "role": "assistant", "content": [],
+            "usage": {"input": 120, "output": 30, "totalTokens": 150},
+        }},
+        {"type": "turn_end"},
+        {"type": "text_delta", "delta": "第一段"},
+    ])
+    control = await stream_runs(transport=transport)
+    await _disconnect(control, "close")
+    run, _, usage = await _stream_rows(control)
+    assert transport._closed and control.cleaned and control.cancel_seen
+    assert run.status == "cancelled" and run.cancel_requested
+    assert len(usage) == 1 and usage[0].prompt_tokens == 120
+    assert usage[0].completion_tokens == 30 and not usage[0].tokens_unknown
