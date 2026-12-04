@@ -12,6 +12,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pico_orchestrator.teacher_text import teacher_safe
+from pico_orchestrator.usage_parse import usage_extra_bits
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.auth import Principal, is_steward_public, payer_for, require_scope
@@ -107,7 +108,8 @@ async def dispatch(action: str, body: PrivateInput, principal: Principal) -> dic
             tokens_unknown=spent.get("total_tokens") is None,
             bill_to=payer_for(principal),
             idempotency_key=f"exam_super_import:{principal.school_id}:{uuid.uuid4().hex}",
-            extra={"action": action, "content_sha": content_sha, "calls": spent.get("calls")},
+            extra={"action": action, "content_sha": content_sha, "calls": spent.get("calls"),
+                   **usage_extra_bits(spent)},
         )
 
 

@@ -1055,6 +1055,7 @@ async def model_complete(
         budget = upstream.CALL_BUDGET - sent[0]  # three requests across both models
         if i + 1 < len(models) and budget > 1:
             budget -= 1  # the head leaves the backup one request
+        before = dict(usage_out or {})
         try:
             text = await _complete_once(
                 P, cfg, model, messages, sent, budget=budget,
@@ -1071,6 +1072,10 @@ async def model_complete(
                 model, "dead" if dead else "busy", models[i + 1], str(exc)[:200],
             )
             continue
+        finally:
+            # A failed read may already have spent tokens (thinking cap / broken stream).
+            if model_out is not None and usage_out and usage_out != before:
+                model_out["model"] = model
         if model_out is not None:
             model_out["model"] = model  # bill the model that answered
         return text

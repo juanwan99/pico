@@ -77,13 +77,15 @@ def env(tmp_path, monkeypatch):
     get_settings.cache_clear()
     db._engine = db._Session = None
     calls = []
+    real_complete = api.super_import.ex.model_complete
 
     def stub(*answers):
         async def complete(messages, *, thinking, usage_out, model_out):
             assert thinking is False
             calls.append(json.loads(json.dumps(messages)))
             usage_out.update(prompt_tokens=10 * len(calls), completion_tokens=5 * len(calls),
-                             total_tokens=15 * len(calls), calls=len(calls))
+                             total_tokens=15 * len(calls), calls=len(calls),
+                             cached_tokens=2, cache_write_tokens=1, reasoning_tokens=1)
             model_out["model"] = "synthetic-answer-model"
             answer = answers[min(len(calls) - 1, len(answers) - 1)]
             if isinstance(answer, Exception):
@@ -92,7 +94,7 @@ def env(tmp_path, monkeypatch):
         monkeypatch.setattr(api.super_import.ex, "model_complete", complete)
     stub(triage_result())
     with TestClient(app) as client:
-        yield client, api.super_import, stub, calls
+        yield client, api.super_import, stub, calls, real_complete
     get_settings.cache_clear()
     db._engine = db._Session = None
 
@@ -280,6 +282,8 @@ def test_school_ledger_actor_and_failure(env, action, tmp_path):
         assert row["source"] == "exam_super_import" and row["kind"] == "api"
         assert row["model"] == "synthetic-answer-model" and extra["bill_to"] == "school"
         assert extra["calls"] >= 1 and len(extra["content_sha"]) == 64
+        keys = ("cached_tokens", "cache_write_tokens", "reasoning_tokens")
+        assert [extra.get(k) for k in keys] == [2, 1, 1]
 
 
 @pytest.mark.parametrize("action,answer", [
@@ -306,13 +310,25 @@ def test_full_batch_preview_caps_and_json_fences(env):
     assert len(sent["files"][0]["header_preview"][0]) == 120
 
 
-def test_partial_failure_keeps_spent_and_actor(env, tmp_path):
-    full = triage_result()
-    env[2]({**full, "items": full["items"][:-1]}, env[1].SuperImportError("model.failed", "失败"))
-    assert post(env).status_code == 502
+@pytest.mark.parametrize("action", ["triage", "excel-map"])
+def test_partial_failure_keeps_spent_and_actor(env, monkeypatch, tmp_path, action):
+    from pico_orchestrator import provider as P
+    from test_exam_answer_extract import _fake_brain
+
+    fake, _ = _fake_brain("length", {"prompt_tokens": 100, "completion_tokens": 15996,
+                                    "completion_tokens_details": {"reasoning_tokens": 15358}})
+    for name, value in vars(fake).items():
+        monkeypatch.setattr(P, name, value)
+    cfg = P.ProviderConfig("synthetic", "synthetic", "http://127.0.0.1:3000/v1", "head-model")
+    monkeypatch.setattr(P, "resolve_provider", lambda: cfg)
+    monkeypatch.setattr(P, "exam_read_model", lambda: "deepseek-flash")
+    monkeypatch.setattr(env[1].ex, "model_complete", env[4])
+    monkeypatch.setenv("PICO_EXAM_EXTRACT_ATTEMPTS", "1")
+    body = TRIAGE if action == "triage" else excel_case("total")[0]
+    assert post(env, action, body).status_code == 502
     row = ledger(tmp_path)[0]
-    assert row["total_tokens"] == 30 and json.loads(row["extra_json"])["calls"] == 2
-    assert row["membership_id"] == "member-1" and row["model"] == "synthetic-answer-model"
+    assert row["total_tokens"] == 16096 and json.loads(row["extra_json"])["calls"] == 1
+    assert row["membership_id"] == "member-1" and row["model"] == "deepseek-flash"
 
 
 @pytest.mark.asyncio
