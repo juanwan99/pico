@@ -825,3 +825,140 @@ async def test_kimi_disconnect_bills_last_cumulative_usage(stream_runs, monkeypa
     assert usage[0].total_tokens == 300
     extra = json.loads(usage[0].extra_json)
     assert extra["cached_tokens"] == 40 and extra["cache_write_tokens"] == 20
+
+
+@pytest.mark.parametrize("runtime_kind", ["hosted", "kimi"])
+@pytest.mark.parametrize("committed_calls", [0, 1])
+@pytest.mark.parametrize("second_cancel", [False, True])
+async def test_disconnect_during_usage_commit_preserves_paid_calls(
+    stream_runs, monkeypatch, runtime_kind, committed_calls, second_cancel
+):
+    from app import openai_compat as oc
+    from app.settings import get_settings
+    from pico_orchestrator import pi_runtime, runtime
+
+    monkeypatch.setenv("PICO_HOSTED_LOOP", "1")
+    monkeypatch.setenv("PICO_PI_AGENT_RUNTIME", "1" if runtime_kind == "hosted" else "0")
+    monkeypatch.setenv("PICO_LEGACY_KIMI_AGENT_RUNTIME", "1")
+    monkeypatch.setenv("PICO_KIMI_AGENT_CANARY_MEMBERSHIP_IDS", "")
+    get_settings.cache_clear()
+    writing, release_write, interrupted, committed, disconnect, cancel_sent = (
+        asyncio.Event() for _ in range(6)
+    )
+    calls = []
+    usage_writes = 0
+    real_append = oc.append_event
+
+    async def append(session, run_id, event_type, payload, **kwargs):
+        nonlocal usage_writes
+        if event_type == "run.usage":
+            usage_writes += 1
+            if usage_writes == committed_calls + 1:
+                # Model usage is already known, but the ledger writer has not committed.
+                writing.set()
+                try:
+                    await release_write.wait()
+                except asyncio.CancelledError:
+                    interrupted.set()
+                    raise
+                row = await real_append(session, run_id, event_type, payload, **kwargs)
+                committed.set()
+                return row
+        return await real_append(session, run_id, event_type, payload, **kwargs)
+
+    monkeypatch.setattr(oc, "append_event", append)
+
+    async def kimi(*, emit, **kwargs):
+        await emit("run.status", {"status": "running", "runtime": "kimi-agent"})
+        for step in range(1, committed_calls + 2):
+            calls.append("model")
+            await emit("agent.step", {"step": step, "phase": "model"})
+            await emit("run.usage", {
+                "input_tokens": 120, "output_tokens": 30, "total_tokens": 150,
+                "cumulative_input_tokens": 120 * step,
+                "cumulative_output_tokens": 30 * step,
+                "cumulative_total_tokens": 150 * step,
+                "cumulative_input_cache_read": 20 * step,
+                "cumulative_input_cache_creation": 10 * step,
+            })
+            calls.append("tool")
+        await asyncio.Event().wait()
+
+    async def create(**kwargs):
+        calls.append("model")
+        return SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=120, completion_tokens=30),
+            choices=[SimpleNamespace(message=SimpleNamespace(
+                content="第一段", tool_calls=[SimpleNamespace(
+                    id="t1", function=SimpleNamespace(name="web_search", arguments='{}')
+                )],
+            ))],
+        )
+
+    async def call_once(provider, kind, invoke):
+        return await invoke()
+
+    class Gateway:
+        def restricted_to(self, allowed):
+            return self
+
+        async def invoke(self, principal, name, arguments):
+            calls.append("tool")
+            return {"retrieved": False}
+
+    monkeypatch.setattr(runtime, "_KIMI_IMPL", kimi)
+    monkeypatch.setattr(pi_runtime, "resolve_provider", lambda: SimpleNamespace(
+        name="deepseek", model="deepseek-flash"
+    ))
+    monkeypatch.setattr(pi_runtime, "_llm_client", lambda _: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    ))
+    monkeypatch.setattr(pi_runtime, "call_once", call_once)
+    monkeypatch.setattr(pi_runtime, "build_default_gateway", lambda _: Gateway())
+    monkeypatch.setattr(pi_runtime, "openai_tool_schemas", lambda *a, **k: [])
+    control = await stream_runs(real_dispatch=True)
+
+    async def receive():
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        return None
+
+    closing = asyncio.create_task(control.response(
+        {"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send
+    ))
+    try:
+        await asyncio.wait_for(writing.wait(), timeout=5)
+        real_cancel = control.task.cancel
+
+        def cancel(*args, **kwargs):
+            cancel_sent.set()
+            return real_cancel(*args, **kwargs)
+
+        monkeypatch.setattr(control.task, "cancel", cancel)
+        disconnect.set()
+        await asyncio.wait_for(cancel_sent.wait(), timeout=5)
+        if second_cancel:
+            control.bg_tasks[0].cancel()
+        await asyncio.wait({control.task}, timeout=0.05)
+        run, events, usage = await _stream_rows(control)
+        assert run.status == "cancelled" and run.cancel_requested
+        assert ("run.client_gone", {"source": "stream"}) in events
+        assert sum(kind == "run.usage" for kind, _ in events) == committed_calls
+        assert not interrupted.is_set()
+        assert not closing.done() and not control.task.done() and not usage
+    finally:
+        release_write.set()
+        await asyncio.wait_for(closing, timeout=5)
+    assert committed.is_set() and control.cleaned and control.task.cancelled()
+    assert calls == ["model", "tool"] * committed_calls + ["model"]
+    run, _, usage = await _stream_rows(control)
+    assert len(usage) == 1 and not usage[0].tokens_unknown
+    assert usage[0].prompt_tokens == 120 * (committed_calls + 1)
+    assert usage[0].completion_tokens == 30 * (committed_calls + 1)
+    assert usage[0].total_tokens == 150 * (committed_calls + 1)
+    if runtime_kind == "kimi":
+        extra = json.loads(usage[0].extra_json)
+        assert extra["cached_tokens"] == 20 * (committed_calls + 1)
+        assert extra["cache_write_tokens"] == 10 * (committed_calls + 1)

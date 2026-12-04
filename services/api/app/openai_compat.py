@@ -2671,7 +2671,21 @@ async def chat_completions(
                     await q.put(("progress" if box_turn else "delta", text))
                 return
             async with factory() as session:
-                await append_event(session, run_id, event_type, payload)
+                if event_type == "run.usage":
+                    # A paid call's usage must commit before cancellation leaves emit.
+                    write_task = asyncio.create_task(
+                        append_event(session, run_id, event_type, payload)
+                    )
+                    try:
+                        await asyncio.shield(write_task)
+                    except asyncio.CancelledError:
+                        while not write_task.done():
+                            with suppress(asyncio.CancelledError):
+                                await asyncio.shield(write_task)
+                        write_task.result()
+                        raise
+                else:
+                    await append_event(session, run_id, event_type, payload)
                 # Checkpoint survives client detach (package B).
                 if event_type == "tool.result":
                     tool_name = payload.get("name") or payload.get("tool") or "tool"
