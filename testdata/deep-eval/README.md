@@ -53,6 +53,6 @@ B1-4：每批结束自动写`summary.json`、`runs.csv`、`report.md`，保留�
 基线交集逐题比较通过率、P50倍数与翻红；报告含全量明细，三份文件可重复生成；退出0=门槛全过，1=未过/空归档，2=路径或JSON错误。线性分位数只取有效run，积分以Decimal精确累加，越界积分不混入有效题目统计。
 
 B2a接入E1–E8协调器：`--cases E1 --edu-base <edu> --pico-ui-base <pico> --edu-login drill.<教师>`；仅E组无需`--stack`，固定演练校ID并拒绝非`drill.*`账号；dry-run/report-only无需身份参数。
-浏览器协议为stdin JSON→stdout JSON，口令仅由子进程环境读取，令牌/个人账不入提示词或meta/evidence；只上传经原`_source`校验的合成附件，隐藏truth留本地。
-每run的`billing.json`含`case_id/runs`，账本客户端注入`pico_billing(run_id,status=...)`与`edu_ledger(run_id)`，E5另注入停止残留核查；缺依赖照实失败，浏览器脚本由B2b提供，缺文件绝不伪绿。
+浏览器采用stdin/stdout逐行JSON：先接收spec，登录后发`session/conversation_id`、逐run发`run/run_id/status`，E5停止后发`stopped/run_id`，每步等待`{continue:true}`才续做，最后发`{type:result,evidence:回执}`；注入runner接受`checkpoint`回调及`stop`事件。口令仅走环境，令牌/个人账不入提示词或meta/evidence，隐藏truth不上传。
+每run的`billing.json`含`case_id/runs`，账本客户端提供`pico_billing(run_id,status=...)`、`edu_ledger(run_id)`及`lifecycle(conversation_id,cfg)`（复用现有stack执行守卫兼容客户端）；内存/截止/异常均取消服务端并核实释放、回收浏览器进程组；E5检查点须核零残留才放行，finally逐run采账，失败侧记unknown及脱敏异常类型；浏览器脚本由B2b提供，缺依赖绝不伪绿。
 E8在自身结算、下载后汇总同批全部E题与停止轮，Decimal逐行核账并覆盖模型同名`reconciliation.csv`；unknown不当0、缺题/差额/中止扣费均判红，截图PNG与HAR必须独立存在且非空。

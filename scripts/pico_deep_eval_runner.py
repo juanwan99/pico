@@ -117,7 +117,8 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
     if edu_driver.supported(case):
         return edu_driver.execute_edu_case(case, round_no, batch, meta, clock, stop, seed,
             edu_config=edu_config, browser_runner=browser_runner,
-            edu_ledger_client=edu_ledger_client, residual_checker=residual_checker)
+            edu_ledger_client=edu_ledger_client, residual_checker=residual_checker,
+            mem_reader=mem_reader, min_mem_mb=min_mem_mb)
     uid = uuid.uuid4().hex; out = batch / 'runs' / case['id'] / f'r{round_no}-{uid}'
     out.mkdir(parents=True); started = clock()
     e = {'status': 'pending', 'run_ids': [], 'error_message': '', 'login_attempted': False,
