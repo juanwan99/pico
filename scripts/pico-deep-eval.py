@@ -3,6 +3,7 @@
 
 import argparse
 import importlib.util
+import os
 import shlex
 import subprocess
 import sys
@@ -129,6 +130,8 @@ def main(argv=None):
     parser.add_argument("--pico-ui-base")
     parser.add_argument("--edu-school", default=DRILL_SCHOOL_ID)
     parser.add_argument("--edu-login")
+    parser.add_argument("--edu-ledger-cmd", default=os.environ.get("PICO_DEEP_EVAL_EDU_LEDGER_CMD"))
+    parser.add_argument("--pico-probe-cmd", default=os.environ.get("PICO_DEEP_EVAL_PICO_PROBE_CMD"))
     args = parser.parse_args(argv)
     if args.report_only:
         from pico_deep_eval_report import write_report
@@ -150,6 +153,16 @@ def main(argv=None):
         plan = build_night_plan(doc, night=args.night, case_ids=ids)
     except ValueError as exc:
         parser.error(str(exc))
+    edu_config = edu_ledger_client = residual_checker = None
+    if not args.dry_run and any(supported(c) for c in plan):
+        edu_config = EduConfig(args.edu_base or '', args.pico_ui_base or '', args.edu_school, args.edu_login or '')
+        from pico_deep_eval_edu_live import LiveEduLedgerClient, make_residual_checker
+        try:
+            validate_edu_config(edu_config)
+            edu_ledger_client = LiveEduLedgerClient(edu_config,
+                edu_ledger_cmd=args.edu_ledger_cmd, pico_probe_cmd=args.pico_probe_cmd)
+            residual_checker = make_residual_checker(edu_config, pico_probe_cmd=args.pico_probe_cmd)
+        except ValueError as exc: parser.error(str(exc))
     print(f"archive_dir={args.archive_dir}")
     print("night/id/rounds/concurrency/state_mutating/estimated_minutes")
     for case in plan:
@@ -166,11 +179,6 @@ def main(argv=None):
             return 2
     if args.dry_run:
         return 0
-    edu_config = None
-    if any(supported(c) for c in plan):
-        edu_config = EduConfig(args.edu_base or '', args.pico_ui_base or '', args.edu_school, args.edu_login or '')
-        try: validate_edu_config(edu_config)
-        except ValueError as exc: parser.error(str(exc))
     if not args.stack and any(not supported(c) for c in plan):
         print("B1-2b execution requires --stack (isolated stack)", file=sys.stderr)
         return 2
@@ -178,6 +186,7 @@ def main(argv=None):
     try:
         report = driver.run_plan(plan, doc["meta"], args.archive_dir, stack_name=args.stack,
             idx=args.idx, model=args.model, seed=args.seed, clock=clock, edu_config=edu_config,
+            edu_ledger_client=edu_ledger_client, residual_checker=residual_checker,
             mem_reader=read_mem_available_mb, min_mem_mb=args.min_mem_mb,
             gate=lambda now, minutes, meta: check_dispatch_gates(now, minutes, meta,
                 min_mem_mb=args.min_mem_mb, mem_reader=read_mem_available_mb,

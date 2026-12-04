@@ -172,8 +172,8 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
                 e['stopped_run_id'] = rid
                 if residual_checker is None: raise ValueError('stop residual checker required')
                 residual = residual_checker(e['conversation_id'], rid, edu_config)
-                for key in ('residual_locks_after_stop', 'residual_containers_after_stop'): e[key] = residual[key]
-                if any(residual[k] != 0 for k in ('residual_locks_after_stop', 'residual_containers_after_stop')): raise RuntimeError('stop residuals')
+                for key in ('residual_locks_after_stop', 'residual_containers_after_stop', 'workspace_idle'): e[key] = residual[key]
+                if any(residual[k] != 0 for k in ('residual_locks_after_stop', 'residual_containers_after_stop')) or residual['workspace_idle'] is not True: raise RuntimeError('stop residuals')
                 e['stop_checkpoint_verified'] = True
         return {'continue': True}
     def monitor():

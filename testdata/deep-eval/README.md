@@ -56,3 +56,12 @@ B2a接入E1–E8协调器：`--cases E1 --edu-base <edu> --pico-ui-base <pico> -
 浏览器采用stdin/stdout逐行JSON：先接收spec，登录后发`session/conversation_id`、逐run发`run/run_id/status`，E5停止后发`stopped/run_id`，每步等待`{continue:true}`才续做，最后发`{type:result,evidence:回执}`；注入runner接受`checkpoint`回调及`stop`事件。口令仅走环境，令牌/个人账不入提示词或meta/evidence，隐藏truth不上传。
 每run的`billing.json`含`case_id/runs`，账本客户端提供`pico_billing(run_id,status=...)`、`edu_ledger(run_id)`及`lifecycle(conversation_id,cfg)`（复用现有stack执行守卫兼容客户端）；内存/截止/异常均取消服务端并核实释放、回收浏览器进程组；E5检查点须核零残留才放行，finally逐run采账，失败侧记unknown及脱敏异常类型；浏览器脚本由B2b提供，缺依赖绝不伪绿。
 E8在自身结算、下载后汇总同批全部E题与停止轮，Decimal逐行核账并覆盖模型同名`reconciliation.csv`；unknown不当0、缺题/差额/中止扣费均判红，截图PNG与HAR必须独立存在且非空。
+
+B2b-1：E组实跑须提供 `--edu-ledger-cmd '<只读账本适配器>'` 与 `--pico-probe-cmd '<探针适配器>'`，也可设 `PICO_DEEP_EVAL_EDU_LEDGER_CMD` / `PICO_DEEP_EVAL_PICO_PROBE_CMD`；缺失在派发前拒绝，dry-run/report-only和非E组无需配置。口令只从身份配置的环境变量读取；本步不提供浏览器脚本、不运行真实题目。
+两个命令均由 `shlex.split` 拆成参数列表、无shell执行、最多30秒超时（生命周期探针及HTTP认证/401重试共用绝对释放截止，逐次裁剪超时，截止后拒绝调用及迟到回执）；stdin/stdout均为单个JSON对象，失败退出、非法JSON、缺必需字段直接报错，stderr不进入证据。
+- Pico探针：`{"action":"usage_events","run_id":"<id>"}` → `{"events":[{"id":"<event-id>","kind":"llm","points":"0.123","tokens_unknown":false,"estimated":false}]}`；kind为非空字符串，缺失按llm计；search/api/image按次或按张计费，points已知且estimated=false时不因tokens_unknown=true判未知，其余类型仍严格判未知；金额可为null，未知不当0。原始事件来自已有usage_events真源，绝不请求教师代理未注册的usage/events。
+- Pico探针：`{"action":"residuals","conversation_id":"<id>","run_id":"<id>"}` → `{"residual_containers_after_stop":0,"residual_locks_after_stop":0,"workspace_idle":true}`；终态等待与残留轮询共用15秒宽限截止，三项清空立即放行，期满返最后采样，协调器同时核两项计数为0和workspace_idle=true才放行，否则判失败；迟到回执报错。
+- Pico探针：`{"action":"lifecycle_state","conversation_id":"<id>"}` → `{"containers":{"<box-id>":"<run-id>"},"workspace":{"idle":false}}`。
+- Pico受控关闭：`{"action":"close_sandbox","conversation_id":"<id>","session_ids":["<sid>"]}` → `{"<sid>":{"absent":true}}`；须关闭并验证指定会话已不存在。
+- Edu账本：`{"school_id":"<演练校ID>","run_id":"<id>","pico_event_ids":["<event-id>"]}` → `{"rows":[{"pico_event_id":"<event-id>","points":"0.123"}]}`；只读查询 `public.pico_wallet_ledger` 的 `kind='debit' AND billed_to='member'` 原始行，严格按演练校、run及事件ID限定，不另建账本或换算积分。
+真实认证经edu登录→web-ticket→Pico免登Cookie→refresh；账单读取 `GET /api/pico/v1/usage/points`，生命周期读取tasks/run/events，取消经run/cancel。401只刷新重试一次；逐run采账从认证、钱包/积分HTTP到两个命令均共用min(本次宽限截止,守卫release_by)，不重置预算，截止后禁止请求且拒绝迟到结果；钱包必须HTTP 200可达，积分按Decimal精确相加，宽限期未结算/缺行记unknown。

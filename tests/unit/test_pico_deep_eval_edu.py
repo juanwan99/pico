@@ -41,7 +41,7 @@ def browser(samples, seen, **changes):
         return {**result, **changes}
     return call
 def execute(edu, cfg, tmp_path, cases, browser_runner, **kw):
-    result = runner._execute(cases[0], 1, tmp_path, None, runner.generators.load_cases()['meta'], kw.pop('clock', lambda: datetime(2026, 12, 4, 22, tzinfo=runner.cli.BJ)), threading.Event(), 20261203, edu_config=cfg, browser_runner=browser_runner, edu_ledger_client=kw.pop('edu_ledger_client', ledger()), residual_checker=kw.pop('residual_checker', lambda *args: {'residual_locks_after_stop': 0, 'residual_containers_after_stop': 0}), **kw)
+    result = runner._execute(cases[0], 1, tmp_path, None, runner.generators.load_cases()['meta'], kw.pop('clock', lambda: datetime(2026, 12, 4, 22, tzinfo=runner.cli.BJ)), threading.Event(), 20261203, edu_config=cfg, browser_runner=browser_runner, edu_ledger_client=kw.pop('edu_ledger_client', ledger()), residual_checker=kw.pop('residual_checker', lambda *args: {'workspace_idle': True, 'residual_locks_after_stop': 0, 'residual_containers_after_stop': 0}), **kw)
     return {'archive': str(tmp_path), **result}
 @pytest.mark.parametrize('field,value', [('school_id', 'other'), ('login_name', 'teacher'), ('edu_base', ''), ('pico_ui_base', '')])
 def test_guard(edu, cfg, field, value):
@@ -54,6 +54,7 @@ def test_real_grader_and_secret_free_archive(edu, cfg, samples, tmp_path, monkey
     result = execute(edu, cfg, tmp_path, [samples[cid][3]], browser(samples, seen))
     out = next(Path(result['archive']).glob(f'runs/{cid}/*')); e = read(out / 'evidence.json')
     assert result['ok'] is (cid != 'E8'), read(out / 'grade.json'); assert e['evidence_artifacts_present'] and e['run_ids']
+    if cid == 'E5': assert e['workspace_idle'] is True and e['stop_checkpoint_verified']
     for name in ('meta', 'evidence', 'billing'):
         assert 'secret-offline-password' not in (out / f'{name}.json').read_text()
     assert read(out / 'billing.json')['case_id'] == cid
@@ -85,8 +86,8 @@ def test_model_files_cannot_supply_browser_evidence(edu, cfg, samples, tmp_path)
         for name in ('screen.png', 'trace.har'): (out / name).rename(out / 'artifacts' / name)
         return receipt
     assert not execute(edu, cfg, tmp_path, [samples['E1'][3]], call)['ok']
-@pytest.mark.parametrize('residual', [None, {'residual_locks_after_stop': 1, 'residual_containers_after_stop': 0},
-    {'residual_locks_after_stop': 0, 'residual_containers_after_stop': 1}])
+@pytest.mark.parametrize('residual', [None, {'workspace_idle': True, 'residual_locks_after_stop': 1, 'residual_containers_after_stop': 0},
+    {'workspace_idle': True, 'residual_locks_after_stop': 0, 'residual_containers_after_stop': 1}, {'workspace_idle': False, 'residual_locks_after_stop': 0, 'residual_containers_after_stop': 0}])
 def test_stop_residuals(edu, cfg, samples, tmp_path, residual):
     calls = []
     def check(*args): calls.append(args); return residual
@@ -171,7 +172,7 @@ def test_edu_window_overlap(edu, cfg, samples, tmp_path):
     assert read(next(tmp_path.glob('runs/*/*/evidence.json')))['window_overlap']
 def test_full_group_report(edu, cfg, samples, tmp_path):
     result = runner.run_plan([samples[f'E{i}'][3] for i in range(1, 9)], runner.generators.load_cases()['meta'], tmp_path, edu_config=cfg, browser_runner=browser(samples, []), edu_ledger_client=ledger(),
-        residual_checker=lambda *args: {'residual_locks_after_stop': 0, 'residual_containers_after_stop': 0}, clock=lambda: datetime(2026, 12, 4, 22, tzinfo=runner.cli.BJ), gate=lambda *args: (True, 'offline'))
+        residual_checker=lambda *args: {'workspace_idle': True, 'residual_locks_after_stop': 0, 'residual_containers_after_stop': 0}, clock=lambda: datetime(2026, 12, 4, 22, tzinfo=runner.cli.BJ), gate=lambda *args: (True, 'offline'))
     root = Path(result['archive']); summary = read(root / 'summary.json')
     assert result['ok'] and summary['ok'] and summary['delivery_groups']['E']['pass_rate'] == 1
     assert summary['valid_runs'] == 8 and not summary['reliability_incidents']; assert len(list(csv.DictReader((root / 'runs.csv').open()))) == 8 and 'E8' in (root / 'report.md').read_text()
@@ -186,8 +187,20 @@ def test_cli_config_only_for_live_edu(edu, cfg, monkeypatch, tmp_path):
     monkeypatch.setattr(runner, 'run_plan', lambda *a, **kw: seen.append(kw) or {'ok': True, 'archive': str(tmp_path)})
     assert runner.cli.main(['--cases', 'E1', '--dry-run']) == 0 and not seen
     with pytest.raises(SystemExit): runner.cli.main(['--cases', 'E1'])
-    assert runner.cli.main(['--cases', 'E1', '--edu-base', cfg.edu_base, '--pico-ui-base', cfg.pico_ui_base, '--edu-login', cfg.login_name]) == 0
+    args = ['--cases', 'E1', '--edu-base', cfg.edu_base, '--pico-ui-base', cfg.pico_ui_base, '--edu-login', cfg.login_name]
+    for extra in ([], ['--edu-ledger-cmd', 'synthetic-ledger'], ['--pico-probe-cmd', 'synthetic-probe']):
+        with pytest.raises(SystemExit): runner.cli.main(args + extra)
+    assert runner.cli.main(args + ['--edu-ledger-cmd', 'synthetic-ledger', '--pico-probe-cmd', 'synthetic-probe']) == 0
     assert seen[0]['edu_config'] == cfg
+    assert seen[0]['edu_ledger_client'] and callable(seen[0]['residual_checker'])
+    seen.clear()
+    monkeypatch.setenv('PICO_DEEP_EVAL_EDU_LEDGER_CMD', 'synthetic-ledger')
+    monkeypatch.setenv('PICO_DEEP_EVAL_PICO_PROBE_CMD', 'synthetic-probe')
+    assert runner.cli.main(args) == 0 and seen[0]['edu_ledger_client']
+    assert runner.cli.main(['--cases', 'E1', '--dry-run']) == 0
+    seen.clear()
+    assert runner.cli.main(['--cases', 'FB1', '--stack', 'synthetic']) == 0
+    assert seen[0]['edu_config'] is None
 def test_failure_does_not_archive_secret_exception(edu, cfg, samples, tmp_path):
     def fail(spec, **kw): raise RuntimeError('secret-password Bearer secret-token private ledger')
     result = execute(edu, cfg, tmp_path, [samples['E1'][3]], fail)
@@ -213,7 +226,7 @@ def test_review_partial_billing(edu, cfg, samples, tmp_path, fault):
     if fault != 'residual':
         key = 'pico_billing' if fault == 'pico' else 'edu_ledger'; original = getattr(account, key)
         setattr(account, key, lambda rid, **kw: fail() if rid == 'run-5' else original(rid, **kw))
-    result = execute(edu, cfg, tmp_path, [samples['E5'][3]], browser(samples, []), edu_ledger_client=account, residual_checker=fail if fault == 'residual' else lambda *a: {'residual_locks_after_stop': 0, 'residual_containers_after_stop': 0})
+    result = execute(edu, cfg, tmp_path, [samples['E5'][3]], browser(samples, []), edu_ledger_client=account, residual_checker=fail if fault == 'residual' else lambda *a: {'workspace_idle': True, 'residual_locks_after_stop': 0, 'residual_containers_after_stop': 0})
     out = Path(result['out']); bill = read(out / 'billing.json'); e = read(out / 'evidence.json')
     assert not result['ok'] and bill['runs'] and bill['runs'][0]['run_id'] == 'stopped'
     if fault != 'residual': assert len(bill['runs']) == 2 and [r[f'{fault}_points'] for r in bill['runs']] == ['0', 'unknown'] and e['billing_errors']
