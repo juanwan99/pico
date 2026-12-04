@@ -65,3 +65,7 @@ B2b-1：E组实跑须提供 `--edu-ledger-cmd '<只读账本适配器>'` 与 `--
 - Pico受控关闭：`{"action":"close_sandbox","conversation_id":"<id>","session_ids":["<sid>"]}` → `{"<sid>":{"absent":true}}`；须关闭并验证指定会话已不存在。
 - Edu账本：`{"school_id":"<演练校ID>","run_id":"<id>","pico_event_ids":["<event-id>"]}` → `{"rows":[{"pico_event_id":"<event-id>","points":"0.123"}]}`；只读查询 `public.pico_wallet_ledger` 的 `kind='debit' AND billed_to='member'` 原始行，严格按演练校、run及事件ID限定，不另建账本或换算积分。
 真实认证经edu登录→web-ticket→Pico免登Cookie→refresh；账单读取 `GET /api/pico/v1/usage/points`，生命周期读取tasks/run/events，取消经run/cancel。401只刷新重试一次；逐run采账从认证、钱包/积分HTTP到两个命令均共用min(本次宽限截止,守卫release_by)，不重置预算，截止后禁止请求且拒绝迟到结果；钱包必须HTTP 200可达，积分按Decimal精确相加，宽限期未结算/缺行记unknown。
+
+B2b-2：`scripts/pico_deep_eval_browser_lib.mjs` 提供演练校/附件守门、HAR脱敏、同源API的SSE与代理指标、run事件汇总及NDJSON握手纯函数；Node 22 ESM，零外部依赖，不发网络请求。
+离线单测：`TZ=UTC node --test scripts/pico_deep_eval_browser_lib.test.mjs`。CDP回调的`ts`统一为毫秒（接线时将CDP秒值乘1000）；SSE跨度按有效事件首尾时间差计，主动刷新/停止须传`expectedDisconnect=true`，预期取消同时传`canceled=true`才豁免代理错误。
+活跃耗时逐段对齐`pico_deep_eval_stack.py`的`run.timing`算法，按`api.restart`分段、扣重试等待、排除ask_user等待、合并重叠区间；缺任何段计时返回null。URL汇总只留origin+pathname；HAR另保留非敏感query。库不含Playwright主流程，真实E1–E8执行由后续B2b-3接入。

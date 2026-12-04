@@ -435,7 +435,7 @@ def test_review_restart_timing_keeps_queue(restart_harness, doc, restart_timing_
 @pytest.mark.parametrize('cid', ['DR1', 'CAP4'])
 @pytest.mark.parametrize('disconnect,http_status', [(True, False), (True, True), (False, False)])
 def test_review_restart_elapsed(restart_harness, driver, doc, monkeypatch, cid, disconnect, http_status):
-    h = restart_harness; ticks = [time.monotonic()]
+    h = restart_harness; ticks = [1000.0]
     configure, restarting = h.ops.configure_client, driver.special.restarting
     def setup(c):
         configure(c); chat = c.chat
@@ -450,6 +450,7 @@ def test_review_restart_elapsed(restart_harness, driver, doc, monkeypatch, cid, 
             yield finish
     h.ops.configure_client = setup
     monkeypatch.setattr(driver, 'time', NS(monotonic=lambda: ticks[0]))
+    monkeypatch.setattr(driver.special, 'monotonic', lambda: ticks[0])
     monkeypatch.setattr(driver.special, 'restarting', tracked)
     report = h.run_restart([case(doc, cid, rounds=1, disconnect=disconnect, http_status=http_status)])
     assert report['ok'] and evidence(report)['elapsed_seconds'] == (60 if disconnect else .01)
@@ -460,7 +461,7 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
 
     from PIL import Image
     checks = driver._module('browser_checkers', 'testdata/deep-eval/checkers.py')
-    now, ticks, sessions, calls, clients, guards = [at('22:00')], [time.monotonic()], {}, [], [], []
+    now, ticks, sessions, calls, clients, guards = [at('22:00')], [1000.0], {}, [], [], []
     barrier = threading.Barrier(3); mode = ['ok']; stops = []
     class Ops(special.StackOps):
         def __init__(self):
