@@ -39,6 +39,9 @@ B严格使用北京时间22:00–03:45，03:30起停止派发新run，预计结�
 
 B1-2b常规执行：`python3 scripts/pico-deep-eval.py --stack base --idx 0 --model pico-deep --seed 20261203 --include-legacy --cases R00,R16,LC5,FB1 --precheck-cmd "<无阅卷及负载核查命令>"`；可加`--night 1–6`取交集，未传夜次加载全部常规旧题。N题号为`N_R04/N_R16/N_LH2`，各10轮、并发固定2；其余常规题串行。
 归档为`<archive-dir>/<YYYYMMDD-HHMMSS>-<6hex>/runs/<case>/r<round>-<uid>/`，目录独立且永不覆写；每run存`meta/evidence/grade/observations/billing.json`及`artifacts/turns/RNN/`版本快照，按工作区outputs内相对路径还原。隐藏truth仅留本地inputs供离线判分，大小写、符号链接、穿越及压缩包中的truth均拒绝上传。
-B1-3a已接CAP1–CAP3与DF1–DF3的RECOVER/EXHAUST，另支持R/A/B/C（除XL_TTL）/N/F（除FB_CONC）；CAP4/DR/XL_TTL/FB_CONC/E仍显式拒绝。03:30停派、03:45主动取消、03:50释放资源；越界run标`window_overlap`立即停派。运行期间内存低于阈值即取消本批在途任务；03:30只停派，在途用例可续轮至03:45。断流恢复同样采证；历史归档按工作区哈希补齐快照，避免最近80条列表截断。仅在编排/单测合入且获准后执行真实上游，当前离线测试不代表深测已开跑或通过。
+B1-3a已接CAP1–CAP3与DF1–DF3的RECOVER/EXHAUST，另支持R/A/B/C（除XL_TTL）/N/F（除FB_CONC）；XL_TTL/FB_CONC/E仍显式拒绝。03:30停派、03:45主动取消、03:50释放资源；越界run标`window_overlap`立即停派。运行期间内存低于阈值即取消本批在途任务；03:30只停派，在途用例可续轮至03:45。断流恢复同样采证；历史归档按工作区哈希补齐快照，避免最近80条列表截断。仅在编排/单测合入且获准后执行真实上游，当前离线测试不代表深测已开跑或通过。
 
 B1-3a状态题独占隔离栈，临时覆写仅限`ruler-<stack>-api`；每题finally无条件恢复原容器配置并复核`/health`为200，恢复失败立即停队。故障桩仅绑回环且每run独立state/log与reset_token，题毕mode=off并精确统计本轮注入；失败/暂停同样从工作区取中间产物，真实事件和账单判上限与零扣费，按expected_outcome合并终态。
+
+B1-3b已接CAP4与DR1–DR3：运行中查询outputs并预存真实progress.docx/xlsx，再优雅重启隔离API/runner/sandbox并复核目标健康；健康失败立即停队。
+CAP4按真实api.restart续跑事件触发三次重启，实际次数不足照实判红；DR支持成功或明确干净失败，重启断流后轮询终态、保留中间产物并核对失败零扣费，监控线程finally停止并join。
