@@ -14,6 +14,7 @@ from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 
+import pico_deep_eval_special as special
 import pico_deep_eval_stack as stack
 
 ROOT, lte = stack.ROOT, stack.lte
@@ -49,6 +50,7 @@ def load_legacy_plan(night, meta):
     return plan
 
 def _supported(case):
+    if special.supported(case): return
     if (case['group'] not in {'R', 'A', 'B', 'C', 'N', 'F'} or case['state_mutating']
             or case['id'].startswith(('CAP', 'DF', 'DR', 'E'))
             or case['id'] in {'XL_TTL', 'FB_CONC'}):
@@ -79,9 +81,9 @@ def _upload(client, conv, name, data):
 def _json(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 
-def _snapshot(client, conv, out, n):
+def _snapshot(client, conv, out, n, ops=None):
     workspace = client.workspace(conv)
-    turn = out / f'artifacts/turns/R{n:02}'; turn.mkdir(parents=True)
+    turn = out / f'artifacts/turns/R{n:02}'; turn.mkdir(parents=True, exist_ok=True)
     paths = {}
     for file in workspace['files']:
         rel = _name(file['path']); rel = rel.relative_to('outputs') if rel.parts[0] == 'outputs' else rel
@@ -94,8 +96,9 @@ def _snapshot(client, conv, out, n):
     for old in (out / 'artifacts').rglob('*'):
         if old.is_file() and old.relative_to(out / 'artifacts').parts[0] != 'turns':
             save(old.read_bytes())
-    for art in client.artifacts(conv):
-        if art.get('kind') not in lte.NOT_DELIVERED_KINDS | {'plan'}: save(client.download(art['id']))
+    for art in client.monitor.artifacts(conv):
+        if art.get('kind') not in lte.NOT_DELIVERED_KINDS | {'plan'}: save(client.monitor.download(art['id']))
+    if ops: special.capture_missing(ops, client, conv, paths, restored, save)
     if restored != {p for group in paths.values() for p in group}:
         raise ValueError('workspace outputs missing from delivered artifacts')
     for old in (out / 'artifacts').glob('*'):
@@ -106,7 +109,7 @@ def _snapshot(client, conv, out, n):
     return workspace['files']
 
 def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
-             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192):
+             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, ops=None):
     uid = uuid.uuid4().hex; out = batch / 'runs' / case['id'] / f'r{round_no}-{uid}'
     out.mkdir(parents=True); started = clock()
     e = {'status': 'pending', 'run_ids': [], 'error_message': '', 'login_attempted': False,
@@ -114,6 +117,7 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
     _json(out / 'meta.json', {**factory.snapshot, 'case': case, 'round': round_no, 'uid': uid, 'seed': seed})
     for name, value in [('observations', {}), ('billing', {}), ('grade', {'ok': False}), ('evidence', e)]:
         _json(out / f'{name}.json', value)
+    ops = (ops or special.StackOps(factory.snapshot)) if special.supported(case) else None
     client = factory(case, uid); conv = f'deep-{uid}'; grade = {'ok': False}; bills = {}
     if case.get('source'):
         prefix = 'ruler' if case['source_id'].startswith('R') else 'longtask'
@@ -135,13 +139,14 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
             if case.get('allowed_domains'):
                 text += '\n仅允许以下域名，导航、跳转、引用均受此限制，禁止登录：' + ', '.join(case['allowed_domains'])
             answer = client.chat(conv, text, **kw)
+            if ops: e['elapsed_seconds'] = answer[1]
             collect(answer[0])
             return answer
         def follow(self, conv, timeout_s):
             elapsed = client.follow(conv, timeout_s); collect(''); return elapsed
     def collect(reply):
         status = stack._observe(client.monitor, conv, e, out)
-        e.setdefault('artifact_turns', []).append(_snapshot(client, conv, out, len(replies) + 1))
+        e.setdefault('artifact_turns', []).append(_snapshot(client, conv, out, len(replies) + 1, ops))
         replies.append(reply); e['completed_turns'] += int(status == 'succeeded')
     def monitor_memory():
         try:
@@ -155,7 +160,7 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
     replies, seen_artifacts, watch_done = [], {}, threading.Event(); capture = Capture()
     watch = threading.Thread(target=monitor_memory, daemon=True)
     try:
-        with stack.execution_guard(client, conv, e, deadline, stop) as cleanup:
+        with special.session(case, client, e, out, stop, ops), stack.execution_guard(client, conv, e, deadline, stop) as cleanup:
             watch.start()
             if case.get('source'):
                 original = {**case, 'id': case['source_id']}
@@ -179,12 +184,12 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
                         or any(r['run']['status'] not in stack._TERMINAL for r in records.values())): cleanup(True)
             else:
                 truth = generators.generate_for_case(case['id'], out / 'inputs', seed=seed) if case.get('generator') else None
-                for turn in case['turns']:
+                for turn in special.turns(case):
                     if e['status'] not in {'pending', 'succeeded'}: break
                     for name in turn.get('attachments', []):
                         path = _source(out / 'inputs', name); capture.upload(conv, name, path.read_bytes())
                     capture.chat(conv, turn['prompt'])
-                grade = client.grade(case, out / 'artifacts', truth, e, deadline)
+                if not special.supported(case): grade = client.grade(case, out / 'artifacts', truth, e, deadline)
     except Exception as exc:  # noqa: BLE001 — preserve failed run evidence, never a fake pass
         e['crashes'] = 1; e['error_message'] += f'; {type(exc).__name__}: {exc}'
         grade = {'ok': False, 'error': e['error_message']}
@@ -194,15 +199,19 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
         try:
             stack._observe(client.monitor, conv, e, out)
             records = json.loads((out / 'observations.json').read_text())
+            if special.supported(case): _snapshot(client, conv, out, max(1, len(replies)), ops)
             for rid, record in records.items():
                 bills[rid] = client.billing(rid, status=record['run']['status'])
                 if record['run']['status'] in {'failed', 'cancelled', 'canceled'}:
                     e['billing_overcharges'] = int(bool(e.get('billing_overcharges')) or Decimal(bills[rid]['points']) != 0)
+            if special.supported(case):
+                special.finish(case, out, e, bills)
+                grade = client.grade(case, out / 'artifacts', None, e, deadline)
         except Exception as exc:  # noqa: BLE001 — accounting/observation failures remain failed evidence
             stop.set(); e['crashes'] = 1; e['error_message'] += f'; evidence: {type(exc).__name__}: {exc}'
         finally:
             e['ended_at'] = clock().isoformat(); e['window_overlap'] = cli.is_window_overlap(clock(), meta)
-            grade['ok'] = bool(grade['ok'] and e['status'] == 'succeeded' and not e.get('crashes')
+            grade['ok'] = bool(grade['ok'] and special.accepts(case, e['status']) and not e.get('crashes')
                                and not e.get('compaction_failed') and not e.get('window_overlap')
                                and not e.get('billing_overcharges'))
             for name, value in [('evidence', e), ('billing', bills), ('grade', grade)]: _json(out / f'{name}.json', value)
@@ -211,7 +220,7 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
     return {'ok': grade['ok'], 'out': str(out)}
 
 def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-deep',
-             seed=20261203, factory=None, clock=None, gate=None,
+             seed=20261203, factory=None, clock=None, gate=None, ops=None,
              mem_reader=cli.read_mem_available_mb, min_mem_mb=8192):
     for case in plan: _supported(case)
     clock = clock or (lambda: datetime.now(cli.BJ))
@@ -232,7 +241,7 @@ def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-de
                 _json(batch / 'dispatch.json', {'stopped_at': clock().isoformat(), 'reason': reason})
                 stop.set(); return
         result = _execute(case, n, batch, factory, meta, clock, cancel, seed,
-                          mem_reader=mem_reader, min_mem_mb=min_mem_mb)
+                          mem_reader=mem_reader, min_mem_mb=min_mem_mb, ops=ops)
         with lock:
             overlap = cli.is_window_overlap(clock(), meta)
             path = Path(result['out']) / 'evidence.json'
@@ -243,7 +252,7 @@ def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-de
             results.append(result)
     for case in plan:
         if stop.is_set() or cancel.is_set(): break
-        with ThreadPoolExecutor(max_workers=2 if case['group'] == 'N' else 1) as pool:
+        with ThreadPoolExecutor(max_workers=2 if case['group'] == 'N' and not case['state_mutating'] else 1) as pool:
             list(pool.map(lambda n, case=case: job(case, n), range(1, case['rounds'] + 1)))
     return {'archive': str(batch), 'ok': bool(results) and len(results) == sum(c['rounds'] for c in plan)
             and all(r['ok'] for r in results)}
