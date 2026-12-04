@@ -113,7 +113,7 @@ export async function executeBrowserCase(payload, deps = {}) {
     const view = await bounded(() => page.evaluate(() => ({
       messages: [...document.querySelectorAll('.message-render:has(.agent-turn)')].map(e => [e.id, e.querySelector('.text-message')?.textContent.trim() || '']),
       steps: ['section[aria-label="执行步骤"] li p:first-child', '.tool-status-text', '[data-testid="pico-thinking-chain-body"]'].flatMap(source => [...document.querySelectorAll(source)].flatMap(e =>
-        (source.includes('thinking-chain') && e.children.length ? [...e.children] : [e]).flatMap(node => node.textContent.split('\n').map(line => line.trim()).filter(Boolean).map(line => ({ source, msgId: e.closest('.message-render')?.id || '', line, running: e.closest('[data-testid="pico-thinking-chain"]')?.getAttribute('data-submitting') === 'true' }))))),
+        (source.includes('thinking-chain') && e.children.length ? [...e.children] : [e]).flatMap(node => node.textContent.split('\n').map(line => line.trim()).filter(Boolean).map(line => ({ source, msgId: e.closest('.message-render')?.id || '', line, windowSize: source.includes('thinking-chain') && e.children.length, running: e.closest('[data-testid="pico-thinking-chain"]')?.getAttribute('data-submitting') === 'true' }))))),
       files: [...document.querySelectorAll('[data-testid="main-delivery-item"] p[title]')].map(e => e.title),
     })));
     view.events = []; for (const rid of Object.keys(run_statuses)) view.events.push(...(await api(`runs/${encodeURIComponent(rid)}/events`)).events.map((e, index) => ({ key: JSON.stringify([rid, e.id ?? e.seq ?? index]), rid, type: e.type, tool: e.payload?.tool ?? e.payload?.name, content: e.payload })));
@@ -124,7 +124,11 @@ export async function executeBrowserCase(payload, deps = {}) {
     const oldKeys = new Set(before.events.map(e => e.key)), fresh = after.events.filter(e => !oldKeys.has(e.key));
     for (const key of new Set(before.steps.map(s => JSON.stringify([s.source, s.msgId])))) {
       const group = view => view.steps.filter(s => JSON.stringify([s.source, s.msgId]) === key);
-      const old = group(before), current = group(after), lines = old.map(s => s.line), last = lines.at(-1), candidates = [lines];
+      const oldRows = group(before), currentRows = group(after), chain = oldRows[0].source.includes('thinking-chain'), isStep = s => !chain || s.line.startsWith('▸ ');
+      if (chain && !currentRows.filter(s => !isStep(s)).map(s => s.line).join('\n').startsWith(oldRows.filter(s => !isStep(s)).map(s => s.line).join('\n'))) return false;
+      const old = oldRows.filter(isStep), current = currentRows.filter(isStep);
+      if (!old.length) continue;
+      const lines = old.map(s => s.line), last = lines.at(-1), candidates = [lines];
       const draft = before.events.findLast(e => e.type === 'tool.drafting' && e.content?.step_line?.trim() === last.replace(/^▸ /, ''));
       if (draft) {
         const later = after.events.slice(after.events.findIndex(e => e.key === draft.key) + 1).filter(e => e.rid === draft.rid);
@@ -133,7 +137,7 @@ export async function executeBrowserCase(payload, deps = {}) {
       }
       const kept = candidates.some(expected => Array.from({ length: expected.length + 1 }, (_, offset) => offset).some(offset => {
         const tail = expected.slice(offset), sliding = offset > 0;
-        if (sliding && !(old[0].running && current[0]?.running && current.length === 8)) return false;
+        if (sliding && !(old[0].running && current[0]?.running && currentRows[0]?.windowSize === 8)) return false;
         return current.some((_, start) => (!sliding || start === 0) && tail.every((line, i) => current[start + i]?.line === line) && (!sliding || current.slice(tail.length).length >= offset && current.slice(tail.length).every(s => fresh.some(e => e.content?.step_line?.trim() === s.line.replace(/^▸ /, '')))));
       }));
       if (!kept) return false;

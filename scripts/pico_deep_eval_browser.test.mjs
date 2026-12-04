@@ -260,7 +260,7 @@ test('r3.4 unavailable screenshot records its redacted error without hiding prev
 const historyEvent = (id, type, line, tool = 'write') => ({ id, type, payload: { tool, step_line: line } });
 const doneLines = Array.from({ length: 7 }, (_, i) => `▸ 已完成步骤${i + 1}`), draft = '▸ 正在写文件（已写 12 KB）';
 const oldEvents = [...doneLines.map((line, i) => historyEvent(`done-${i}`, 'tool.call', line.slice(2))), historyEvent('draft', 'tool.drafting', draft.slice(2))];
-for (const variant of ['progress', 'call', 'rolling', 'rolling-progress', 'rolling-all', 'completed-full', 'no-event', 'wrong-tool', 'wrong-line', 'lost-top', 'changed-done', 'reordered', 'lost-id', 'lost-seq', 'lost-index', 'changed-event', 'empty', 'finished-loss', 'other-message']) test(`r4.1 E3 stable history ${variant}`, async t => {
+for (const thought of [false, true]) for (const variant of ['progress', 'call', 'rolling', 'rolling-progress', 'rolling-all', 'completed-full', 'no-event', 'wrong-tool', 'wrong-line', 'lost-top', 'changed-done', 'reordered', 'lost-id', 'lost-seq', 'lost-index', 'changed-event', 'empty', 'finished-loss', 'other-message', ...(thought ? ['changed-thought', 'lost-thought', 'growing-thought'] : [])]) test(`r4.1 E3 stable history ${variant}${thought ? " with thought" : ""}`, async t => {
   const next = variant === 'call' ? '正在写 summary.xlsx' : '正在写文件（已写 24 KB）';
   const h = { before: [...doneLines, draft], after: [...doneLines, `▸ ${next}`], eventsBefore: oldEvents, eventsAfter: [...oldEvents, historyEvent('advance', variant === 'call' ? 'tool.call' : 'tool.drafting', next)], runningBefore: true, runningAfter: true };
   if (variant.startsWith('rolling')) { h.after = [...(variant === 'rolling' ? h.before : h.after).slice(1), '▸ 已生成报告']; h.eventsAfter = [...(variant === 'rolling' ? oldEvents : h.eventsAfter), historyEvent('new', 'tool.call', '已生成报告', 'report')]; }
@@ -276,7 +276,9 @@ for (const variant of ['progress', 'call', 'rolling', 'rolling-progress', 'rolli
   if (variant === 'changed-event') h.eventsAfter = h.eventsAfter.map((e, i) => i === 0 ? { ...e, payload: { tool: 'read', step_line: '篡改事件' } } : e);
   if (variant === 'empty') h.after = [];
   if (variant === 'finished-loss') { h.runningBefore = h.runningAfter = false; h.after = h.before.slice(1); h.eventsAfter = oldEvents; }
+  if (thought) for (const key of ['before', 'after']) h[key] = [...(h[key === 'before' ? 'runningBefore' : 'runningAfter'] ? h[key].slice(-7) : h[key]), '我正在核对材料。\n然后整理分析结果。'];
+  if (variant.endsWith('thought')) h.after[h.after.length - 1] = variant === 'lost-thought' ? '' : variant === 'changed-thought' ? '无故篡改思考' : '我正在核对材料。\n然后整理分析结果。\n还会核对来源。';
   const f = await fixture(t, 'E3', { historyCase: h, historyClock: true, processView: 'chain', historyOtherMessage: variant === 'other-message' });
-  if (['progress', 'call', 'rolling', 'rolling-progress', 'rolling-all', 'completed-full'].includes(variant)) assert.ok((await executeBrowserCase(f.p, f.deps)).history_intact);
+  if (['progress', 'call', 'rolling', 'rolling-progress', 'rolling-all', 'completed-full', 'growing-thought'].includes(variant)) assert.ok((await executeBrowserCase(f.p, f.deps)).history_intact);
   else await assert.rejects(executeBrowserCase(f.p, f.deps), /recovered history incomplete/);
 });
