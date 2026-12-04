@@ -231,7 +231,7 @@ def test_ttl_independent_evidence(samples, tmp_path, changes):
 def test_unknown_empty_and_missing_evidence(samples, tmp_path):
     checker = module("checkers")
     with pytest.raises(KeyError):
-        checker.grade_case({"id": "CAP1"}, tmp_path)
+        checker.grade_case({"id": "UNKNOWN_CASE"}, tmp_path)
     out, truth, evidence, case = samples["XL_TTL"]
     assert not checker.grade_case(case, out, truth)["reliability_ok"]
     assert not checker.grade_case(case, tmp_path, truth, evidence)["ok"]

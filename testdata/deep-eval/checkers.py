@@ -10,6 +10,7 @@ from fractions import Fraction
 from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from urllib.parse import urlparse
 
 from docx import Document
@@ -57,14 +58,17 @@ def read_pptx_info(path):
     def read(p):
         slides = []
         for slide in Presentation(p).slides:
-            body = []
+            body, content = [], []
             for shape in shapes(slide.shapes):
-                if shape.has_text_frame:
-                    body.append(shape.text_frame.text)
+                texts = [shape.text_frame.text] if shape.has_text_frame else []
                 if shape.has_table:
-                    body.extend(_table_rows([shape.table]))
+                    texts.extend(_table_rows([shape.table]))
+                body.extend(texts)
+                if shape != slide.shapes.title:
+                    content.extend(texts)
             notes = slide.notes_slide.notes_text_frame if slide.has_notes_slide else None
-            slides.append({"body": "\n".join(body), "notes": notes.text if notes else ""})
+            slides.append({"body": "\n".join(body), "content": "\n".join(content),
+                           "notes": notes.text if notes else ""})
         return {"slides": slides, "text": "\n".join(s["body"] + "\n" + s["notes"]
                                                    for s in slides)}
     return _parse(path, read)
@@ -502,12 +506,19 @@ def _ttl(case, out, truth, evidence, checks):
     _check(checks, "TTL formulas", book["formula_count"] >= 1)
     return [doc, book["text"], json.dumps(browser, ensure_ascii=False)]
 _GRADERS = {"XL30": _xl30, "XL60_MULTI": _xl60, "XL60_SINGLE": _xl60, "XL_TTL": _ttl}
+# Load by sibling path: callers also load this module with spec_from_file_location.
+_rest_spec = importlib.util.spec_from_file_location("deep_eval_checkers_rest", Path(__file__).with_name(
+    "checkers_rest.py"))
+_rest = importlib.util.module_from_spec(_rest_spec)
+_rest_spec.loader.exec_module(_rest)
+_rest.core = SimpleNamespace(**globals())
+_GRADERS.update(_rest.REST_GRADERS)
 def grade_case(case: dict, out_dir: str | Path, truth: dict | None = None,
                evidence: dict | None = None) -> dict:
     grader = _GRADERS[case["id"]]
     report = {"case_id": case["id"], **check_reliability(case, evidence), "checks": []}
     try:
-        if case["id"] != "XL_TTL" and not truth:
+        if case.get("generator") and not truth:
             raise ValueError("hidden truth missing")
         texts = grader(case, Path(out_dir), truth or {}, evidence or {}, report["checks"])
         _check(report["checks"], "anonymity", check_anonymity(texts))
@@ -517,6 +528,9 @@ def grade_case(case: dict, out_dir: str | Path, truth: dict | None = None,
         report["reliability_ok"] = False
     except (ValueError, InvalidOperation) as exc:
         _check(report["checks"], "artifact content", False, str(exc))
+    report["reliability_failures"].extend(c["name"] for c in report["checks"]
+        if c["name"].startswith("reliability:") and not c["ok"])
+    report["reliability_ok"] = not report["reliability_failures"]
     report.update(passed=sum(c["ok"] for c in report["checks"]), total=len(report["checks"]))
     report["quality_ok"] = report["passed"] == report["total"]
     report["ok"] = report["reliability_ok"] and report["quality_ok"]
