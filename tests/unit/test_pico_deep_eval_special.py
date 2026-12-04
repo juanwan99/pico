@@ -411,11 +411,11 @@ def restart_timing_events():
         return events
     return build
 
-@pytest.mark.parametrize('timed,expected', [([False, True], None), ([True, True], 20), ([True, False], None), ([False, False, True], None), ([True], 10)])
+@pytest.mark.parametrize('timed,expected', [([False, True], None), ([True, True], 20), ([True, False], None), ([False, False, True], None), ([True], 10), ([True, True, True], 30), ([False], None), ([], None)])
 def test_review_restart_timing_segments(driver, restart_timing_events, timed, expected):
     assert driver.stack._active_seconds(restart_timing_events(timed)) == expected
 
-@pytest.mark.parametrize('timed,expected', [([False, True], None), ([True, True], 20)])
+@pytest.mark.parametrize('timed,expected', [([False, True], None), ([True, True], 20), ([True, False], None), ([False, False, True], None)])
 def test_review_restart_timing_keeps_queue(restart_harness, doc, restart_timing_events, timed, expected):
     h = restart_harness; configure = h.ops.configure_client
     def setup(c):
