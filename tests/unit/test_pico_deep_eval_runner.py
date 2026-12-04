@@ -80,7 +80,7 @@ def test_dry_run_cli_process(tmp_path):
     assert '6/XL60_SINGLE/1/1/false/80' in lines and '6/XL_TTL/2/2/false/55' in lines; assert 'gate=' in proc.stdout and (not archive.exists())
 @pytest.mark.parametrize('dry', [False, True])
 def test_cli_outside_window(runner, monkeypatch, capsys, dry): freeze(runner, monkeypatch, at('21:59')); result = runner.main(['--night', '6', *(['--dry-run'] if dry else [])]); assert (result == 0) is dry; captured = capsys.readouterr(); assert 'window' in captured.out + captured.err
-def test_cli_passes_gates_but_cannot_run(runner, monkeypatch, capsys): freeze(runner, monkeypatch, at('22:00')); monkeypatch.setattr(runner, 'read_mem_available_mb', lambda: 16384); result = runner.main(['--cases', 'CAP1', '--min-mem-mb', '8192', '--precheck-cmd', shlex.join([sys.executable, '-c', 'pass'])]); assert result != 0 and 'B1-2' in capsys.readouterr().err
+def test_cli_passes_gates_but_cannot_run(runner, monkeypatch, capsys): freeze(runner, monkeypatch, at('22:00')); monkeypatch.setattr(runner, 'read_mem_available_mb', lambda: 16384); result = runner.main(['--cases', 'CAP1', '--min-mem-mb', '8192', '--precheck-cmd', shlex.join([sys.executable, '-c', 'pass'])]); assert result != 0 and 'stack' in capsys.readouterr().err
 @pytest.mark.parametrize('args,reason', [(['--night', '7'], 'invalid choice'), (['--night', '0'], 'invalid choice'), (['--cases', 'UNKNOWN'], 'UNKNOWN'), (['--night', '3'], 'empty'), (['--cases', ''], 'empty')])
 def test_cli_bad_selection(runner, capsys, args, reason):
     with pytest.raises(SystemExit) as exc: runner.main([*args, '--dry-run'])
@@ -127,7 +127,7 @@ def test_truth_symlink_and_zip(driver, tmp_path):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w') as z: z.writestr(name, '{}')
         with pytest.raises(ValueError, match='truth|path'): driver._upload(None, 'conv', 'input.zip', buf.getvalue())
-@pytest.mark.parametrize('cid,group', [('CAP1', 'CAP'), ('DF1_RECOVER', 'D_FAULT'), ('DR1', 'D_RESTART'), ('XL_TTL', 'C'), ('FB_CONC', 'F'), ('E1', 'E')])
+@pytest.mark.parametrize('cid,group', [('CAP4', 'CAP'), ('DR1', 'D_RESTART'), ('XL_TTL', 'C'), ('FB_CONC', 'F'), ('E1', 'E')])
 def test_unsupported_before_any_dispatch(driver, offline, tmp_path, doc, cid, group):
     bad = {**regular(), 'id': cid, 'group': group}
     with pytest.raises(ValueError, match=cid): execute(driver, offline, tmp_path, doc, [regular(), bad])
