@@ -76,7 +76,7 @@ def run_precheck(cmd=None):
 
 
 def check_dispatch_gates(now, estimated_minutes, meta, *, min_mem_mb=8192,
-                         mem_reader=read_mem_available_mb, precheck=run_precheck):
+                         mem_reader=read_mem_available_mb, precheck=run_precheck, clock=None):
     ok, reason = can_dispatch(now, estimated_minutes, meta)
     if not ok:
         return ok, reason
@@ -88,7 +88,7 @@ def check_dispatch_gates(now, estimated_minutes, meta, *, min_mem_mb=8192,
         return False, f"MemAvailable {available} MB < {min_mem_mb} MB"
     ok, reason = precheck()
     if ok:
-        ok, time_reason = can_dispatch(datetime.now(BJ), estimated_minutes, meta)
+        ok, time_reason = can_dispatch((clock or (lambda: datetime.now(BJ)))(), estimated_minutes, meta)
         if not ok:
             return False, time_reason
     return ok, f"MemAvailable {available} MB; {reason}"
@@ -115,9 +115,17 @@ def main(argv=None):
     parser.add_argument("--archive-dir", type=Path, default=Path("/data/pico-deep-eval"))
     parser.add_argument("--min-mem-mb", type=int, default=8192)
     parser.add_argument("--precheck-cmd", help="external check; timeout 30s; no shell")
+    parser.add_argument("--stack", help="existing isolated ruler stack")
+    parser.add_argument("--idx", type=int, choices=range(3), default=0)
+    parser.add_argument("--model", default="pico-deep")
+    parser.add_argument("--seed", type=int, default=20261203)
+    parser.add_argument("--include-legacy", action="store_true")
     args = parser.parse_args(argv)
     doc = load_cases()
     ids = None if args.cases is None else [c.strip() for c in args.cases.split(",") if c.strip()]
+    import pico_deep_eval_runner as driver
+    if args.include_legacy:
+        doc = {**doc, "cases": [*doc["cases"], *driver.load_legacy_plan(None, doc["meta"])]}
     try:
         plan = build_night_plan(doc, night=args.night, case_ids=ids)
     except ValueError as exc:
@@ -138,8 +146,21 @@ def main(argv=None):
             return 2
     if args.dry_run:
         return 0
-    print("B1-2 execution driver pending; no runs executed", file=sys.stderr)
-    return 2
+    if not args.stack:
+        print("B1-2b execution requires --stack (isolated stack)", file=sys.stderr)
+        return 2
+    clock = lambda: datetime.now(BJ)
+    try:
+        report = driver.run_plan(plan, doc["meta"], args.archive_dir, stack_name=args.stack,
+            idx=args.idx, model=args.model, seed=args.seed, clock=clock,
+            mem_reader=read_mem_available_mb, min_mem_mb=args.min_mem_mb,
+            gate=lambda now, minutes, meta: check_dispatch_gates(now, minutes, meta,
+                min_mem_mb=args.min_mem_mb, mem_reader=read_mem_available_mb,
+                precheck=lambda: run_precheck(args.precheck_cmd), clock=clock))
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(f"archive={report['archive']}")
+    return 0 if report["ok"] else 1
 
 
 if __name__ == "__main__":
