@@ -68,6 +68,7 @@ ALLOWED_GATEWAY_TOOLS: frozenset[str] = frozenset(
         "web_fetch",
         "kb_search",
         "ask_user",
+        "enter_workspace",
         "sandbox_preview_inspect",
         "sandbox_browser_open",
         "sandbox_browser_screenshot",

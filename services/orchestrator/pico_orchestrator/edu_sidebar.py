@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from pico_orchestrator.capability_loading import CORE_VISIBLE_TOOLS
 from pico_orchestrator.edu_agent_tools import EDU_AGENT_TOOLS
 
 JSON_ONLY_OUTPUT = "json_only_no_files"
@@ -36,36 +37,23 @@ SIDEBAR_PROPOSE_HINT = (
     "fill_cells 每条最多约 80 格，多了分多条。没有空列才说明人先删空列，不要再插。"
 )
 
-# Pi run: school hands only (edu-core#5324). Do not name affordance ids it
-# cannot call, nor workbench hands it no longer has.
+# Sidebar conversations share workbench capabilities and read the current page.
 SIDEBAR_WORKBENCH_HINT = (
-    "你在学校业务页的侧栏里，左边是当前页。"
-    "侧栏只办学校业务：查目录、查数据、跳页、改左边这页、搜学校资料、读本轮附件。"
-    "出 Word / PPT / 表格 / 图、改文件、代填外网这类事侧栏不做，"
-    "回一句：这件请点侧栏右上角「工作台」，到 Pico 工作台做；不要假装做了。"
+    "你在学校业务页的侧栏里，左边是当前页。可以查学校数据、联网、操作浏览器和交付文件。"
+    "需要文件、脚本或办公环境时，调用 enter_workspace 进入隔离工作区继续；工具未提供时按现有能力办理。"
     + _SIDEBAR_READ_HINT
-    + "人要处理、拆格、填表、对数据时必须先读齐；附件正文在 fuel.attachments，"
-    "只给了片段又带 picoFileId 的用 workspace_read_file 读全文；"
-    "左边网页里的表现在只有 page.table 切片，读不齐就明说还没读完。"
-    "工具结果回来后再决定下一手。看不清、对不上、失败了就换手或问一句，不要一轮空口说完。"
+    + "处理、拆格、填表、对数据前先读齐。附件正文在 fuel.attachments，"
+    "片段带 picoFileId 的用 workspace_read_file 读全文；工作区里的附件可直接读取。"
+    "左边表格读不齐就明说还没读完。根据工具结果继续，看不清、对不上或失败时如实说明。"
 )
 
-# School hands only (edu-core#5324, owner 11-11 via agent-policy#272): the
-# catalog / read-only queries, school materials, this turn's files. Office,
-# files out, browser sandbox and web stay on the workbench; propose_page_mutation
-# joins at run time when the page reported affordances. No ask_user: the rail
-# streams content only, a parked ask waited the full 180s (edu-core#3728).
-# The run also skips the workspace box, so Pi's own bash / read / write / edit
-# are off (RunCaps.edu_sidebar).
-EDU_SIDEBAR_DEFAULT_TOOLS: tuple[str, ...] = (
-    *EDU_AGENT_TOOLS,
-    "kb_search",
-    "workspace_list_files",
-    "workspace_read_file",
+# Reuse the workbench tool source. Streaming sidebars cannot park an ask_user.
+EDU_SIDEBAR_DEFAULT_TOOLS: tuple[str, ...] = tuple(
+    dict.fromkeys((*EDU_AGENT_TOOLS, *(n for n in CORE_VISIBLE_TOOLS if n != "ask_user")))
 )
 EDU_SIDEBAR_ALLOWED_TOOLS = frozenset(EDU_SIDEBAR_DEFAULT_TOOLS)
 
-# The one sidebar that works in the workspace box (edu-core#5685, owner 11-15):
+# The lesson-prep sidebar retains its eager workspace (edu-core#5685):
 # the lesson-prep rail. Pi's own bash / read / write / edit there, no Pico hands
 # at all. The entry rides the edu-signed ticket, so a page cannot ask for it.
 SIDEBAR_BOX_ENTRIES = frozenset({"sidebar.lesson-chat"})
@@ -79,14 +67,14 @@ def sidebar_box(*, edu_sidebar: bool, json_only: bool, entry: str) -> bool:
 def sidebar_chat_only(*, edu_sidebar: bool, json_only: bool) -> bool:
     """json_only stays one-shot. Edu sidebar is not chat_only: it enters Pi.
 
-    Never force_agent from a prompt guess. Hands are the school ones only.
+    Never force_agent from a prompt guess.
     """
     del edu_sidebar
     return bool(json_only)
 
 
 def edu_sidebar_tool_ceiling(request_tools: list[str] | None) -> list[str] | None:
-    """School hands only, whatever edu sent (edu-core#5324)."""
+    """Share workbench capabilities, keeping school hands and excluding ask_user."""
     del request_tools
     return list(EDU_SIDEBAR_DEFAULT_TOOLS)
 

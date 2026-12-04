@@ -26,8 +26,8 @@ TOOL_SERVER = (
     ROOT / "services" / "orchestrator" / "pico_orchestrator" / "true_pi" / "tool_server.py"
 )
 
-# Served by the bridge tool server itself (HITL park), not a gateway ToolSpec.
-BRIDGE_SERVED = frozenset({"ask_user"})
+# Served by the bridge tool server itself (HITL / workspace handoff), not a ToolSpec.
+BRIDGE_SERVED = frozenset({"ask_user", "enter_workspace"})
 SYSTEM_MD = ROOT / "services" / "orchestrator" / "pico_orchestrator" / "agent_assets" / "system.md"
 SKILL_DOCS = sorted(
     (ROOT / "services" / "orchestrator" / "pico_orchestrator" / "office" / "skills").glob("*.md")

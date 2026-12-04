@@ -120,11 +120,7 @@ def test_catalog_rides_with_the_sidebar_not_the_workbench() -> None:
     assert not set(EDU_AGENT_TOOLS) & set(workbench)
     sidebar = resolve_visible_tools(edu_sidebar_tool_ceiling(None))
     assert set(EDU_AGENT_TOOLS) <= set(sidebar)
-    # School hands only (edu-core#5324): of the workbench CORE the rail keeps
-    # school materials and reading files, nothing that writes or browses.
-    assert set(CORE_VISIBLE_TOOLS) & set(sidebar) == {
-        "kb_search", "workspace_list_files", "workspace_read_file",
-    }
+    assert set(CORE_VISIBLE_TOOLS) & set(sidebar) == set(CORE_VISIBLE_TOOLS) - {"ask_user"}
 
 
 @pytest.mark.skipif(not _node_strips_types(), reason="needs node >= 22.18 (type stripping)")
@@ -200,3 +196,9 @@ def test_the_next_run_gets_the_same_tool_list_as_the_opening_run(tmp_path: Path)
     assert _hands(opened) == set(PAGE_HAND_TOOLS)
     assert opened == next_run
 
+
+@pytest.mark.skipif(not _node_strips_types(), reason="needs node >= 22.18 (type stripping)")
+def test_enter_workspace_ends_the_lightweight_pi_phase(tmp_path: Path) -> None:
+    from test_jump_ends_turn import _run
+
+    assert _run(tmp_path, [["start"], ["call", "enter_workspace", {}]]) == [True]

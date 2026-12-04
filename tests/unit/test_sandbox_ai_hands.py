@@ -1231,3 +1231,42 @@ async def test_action_after_snapshot_returns_only_the_change(hands_runtime) -> N
     assert "提交报名" not in typed["snapshot"]
     again = await gw.invoke(owner, "sandbox_browser_snapshot", {})
     assert again["snapshot_mode"] == "full" and "提交报名" in again["snapshot"]
+
+
+async def test_saved_login_permissions_on_create_and_replace(tmp_path: Path) -> None:
+    import stat
+
+    from sandbox_worker.browser import PlaywrightPage
+
+    state = {"cookies": [{"name": "session", "value": "saved"}], "origins": []}
+
+    async def storage_state():
+        return state
+
+    page = SimpleNamespace(_context=SimpleNamespace(storage_state=storage_state))
+    path = tmp_path / "login.json"
+    for existing in (False, True):
+        if existing:
+            path.chmod(0o644)
+            path.with_suffix(".tmp").write_text("old")
+            path.with_suffix(".tmp").chmod(0o666)
+        await PlaywrightPage.save_login(page, path)
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        assert json.loads(path.read_text()) == state
+        assert not path.with_suffix(".tmp").exists()
+
+
+def test_read_login_tightens_existing_file_without_changing_json(tmp_path: Path) -> None:
+    import stat
+
+    path = tmp_path / "login.json"
+    assert read_login_state(None) is None
+    assert read_login_state(path) is None
+    state = {
+        "cookies": [{"name": "session", "value": "saved"}],
+        "origins": [{"origin": "https://example.edu"}],
+    }
+    path.write_text(json.dumps(state))
+    path.chmod(0o644)
+    assert read_login_state(path) == state
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600

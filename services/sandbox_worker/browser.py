@@ -529,6 +529,8 @@ def read_login_state(path: Path | None) -> dict[str, Any] | None:
     """The teacher's saved browser login (cookies + localStorage), or None."""
     if path is None or not path.is_file():
         return None
+    if path.stat().st_mode & 0o077:
+        os.chmod(path, 0o600)
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1593,8 +1595,11 @@ class PlaywrightPage:
         state = await self._context.storage_state()
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(path)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(state, stream, ensure_ascii=False)
+        os.replace(tmp, path)
 
     async def close(self) -> None:
         async with self._viewport_lock:
