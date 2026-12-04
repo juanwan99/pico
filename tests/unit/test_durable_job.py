@@ -108,6 +108,7 @@ async def stream_runs(tmp_path, monkeypatch):
     controls = []
     bg_tasks = []
     real_track = run_service._track_inflight
+    real_runtime = runtime.run_agent_runtime
 
     def track(task):
         bg_tasks.append(task)
@@ -122,6 +123,11 @@ async def stream_runs(tmp_path, monkeypatch):
         control.is_cancelled = is_cancelled
         control.caps = caps
         try:
+            if control.hosted:
+                return await real_runtime(
+                    principal=principal, emit=emit, is_cancelled=is_cancelled,
+                    caps=caps, run_id=run_id, **kwargs,
+                )
             if control.transport is not None:
                 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 
@@ -131,6 +137,7 @@ async def stream_runs(tmp_path, monkeypatch):
                 )
                 control.cancel_seen = await is_cancelled()
                 return result
+            await emit("run.status", {"status": "running", "runtime": "pi-true"})
             # Existing live-spend ledger: a model call finished before the stop.
             await emit("agent.step", {"phase": "turn_end", "usage": control.usage})
             await emit("message.stream", {"text": "第一段"})
@@ -163,10 +170,13 @@ async def stream_runs(tmp_path, monkeypatch):
     # Keep the production sidebar hook from wrapping our per-test runtime twice.
     monkeypatch.setattr(runtime, "_edu_sidebar_pi_hint", True, raising=False)
 
-    async def open_stream(*, sidebar=True, member="member-a", detach=True, transport=None):
+    async def open_stream(
+        *, sidebar=True, member="member-a", detach=True, transport=None, hosted=False
+    ):
         control = SimpleNamespace(
             member=member, release=asyncio.Event(), task=None, run_id=None,
             steps=[], cancel_seen=False, cleaned=False, transport=transport, bg_tasks=bg_tasks,
+            hosted=hosted,
             usage={"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
         )
         controls.append(control)
@@ -502,3 +512,143 @@ async def test_shutdown_cancellation_waits_for_cleanup_before_resume(
     run, _, usage = await _stream_rows(control)
     assert kept == [control.run_id]
     assert run.status == "running" and not run.cancel_requested and usage == []
+
+
+@pytest.mark.parametrize("phase", ["model", "tool"])
+@pytest.mark.parametrize("forced", [True, False])
+@pytest.mark.parametrize("mode", ["close", "cancel", "asgi"])
+@pytest.mark.parametrize("completed_calls", [1, 2])
+async def test_hosted_disconnect_interrupts_inflight_execution(
+    stream_runs, monkeypatch, phase, forced, mode, completed_calls
+):
+    from pico_orchestrator import pi_runtime
+
+    # Exercise both the explicit rollback and the ordinary hosted selection.
+    monkeypatch.setenv("PICO_HOSTED_LOOP", "1" if forced else "0")
+    monkeypatch.setenv("PICO_TRUE_PI_DEFAULT", "0")
+    monkeypatch.setenv("PICO_TRUE_PI_BYPASS", "0")
+    monkeypatch.setenv("PICO_TRUE_PI_CANARY", "")
+    provider = SimpleNamespace(name="deepseek", model="deepseek-flash")
+    started, interrupted, release_cleanup = (asyncio.Event() for _ in range(3))
+    cleanup_finished = asyncio.Event()
+    calls = []
+
+    async def in_flight():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            interrupted.set()
+            await release_cleanup.wait()
+            cleanup_finished.set()
+
+    async def create(**kwargs):
+        calls.append("model")
+        if phase == "model" and calls.count("model") == completed_calls + 1:
+            await in_flight()
+        return SimpleNamespace(
+            usage=SimpleNamespace(prompt_tokens=120, completion_tokens=30),
+            choices=[SimpleNamespace(message=SimpleNamespace(
+                content="第一段", tool_calls=[SimpleNamespace(
+                    id="t1", function=SimpleNamespace(name="web_search", arguments='{}')
+                )],
+            ))],
+        )
+
+    async def call_once(provider, kind, invoke):
+        return await invoke()
+
+    class Gateway:
+        def restricted_to(self, allowed):
+            return self
+
+        async def invoke(self, principal, name, arguments):
+            calls.append("tool")
+            if phase == "tool" and calls.count("tool") == completed_calls:
+                await in_flight()
+            return {"retrieved": False}
+
+    monkeypatch.setattr(pi_runtime, "resolve_provider", lambda: provider)
+    monkeypatch.setattr(pi_runtime, "_llm_client", lambda _: SimpleNamespace(
+        chat=SimpleNamespace(completions=SimpleNamespace(create=create))
+    ))
+    monkeypatch.setattr(pi_runtime, "call_once", call_once)
+    monkeypatch.setattr(pi_runtime, "build_default_gateway", lambda _: Gateway())
+    monkeypatch.setattr(pi_runtime, "openai_tool_schemas", lambda *a, **k: [])
+    control = await stream_runs(hosted=True)
+
+    async def disconnect():
+        if mode == "asgi":
+            async def receive():
+                await started.wait()
+                return {"type": "http.disconnect"}
+
+            async def send(message):
+                return None
+
+            await control.response(
+                {"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send
+            )
+        else:
+            await _first_delta(control)
+            await started.wait()
+            if mode == "close":
+                await control.stream.aclose()
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await control.stream.athrow(asyncio.CancelledError())
+
+    closing = asyncio.create_task(disconnect())
+    try:
+        await asyncio.wait_for(interrupted.wait(), timeout=1)
+        assert not closing.done()
+        run, events, _ = await _stream_rows(control)
+        assert run.status == "cancelled" and run.cancel_requested
+        assert ("run.client_gone", {"source": "stream"}) in events
+        assert not any(kind == "run.client_detached" for kind, _ in events)
+    finally:
+        release_cleanup.set()
+        # On a red run, let the still-running hosted request finish unwinding
+        # so fixture cleanup does not keep the test process alive.
+        if not interrupted.is_set() and control.task is not None and not control.task.done():
+            control.task.cancel()
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait_for(closing, timeout=5)
+    assert cleanup_finished.is_set() and control.cleaned and control.task.done()
+    assert control.cancel_seen and await control.is_cancelled()
+    assert control.bg_tasks[0].cancelled()
+    assert calls == ["model", "tool"] * completed_calls + (["model"] if phase == "model" else [])
+    run, _, usage = await _stream_rows(control)
+    assert len(usage) == 1 and not usage[0].tokens_unknown
+    assert usage[0].prompt_tokens == 120 * completed_calls
+    assert usage[0].completion_tokens == 30 * completed_calls
+    assert json.loads(run.token_usage_json)["total_tokens"] == 150 * completed_calls
+
+
+@pytest.mark.parametrize("sidebar", [True, False])
+@pytest.mark.parametrize("known_usage", [True, False])
+async def test_shutdown_without_resume_bills_committed_usage(
+    stream_runs, monkeypatch, sidebar, known_usage
+):
+    from app import run_resume
+    from app.settings import get_settings
+
+    # Actual keep_for_resume rejects an exhausted/disabled resume budget.
+    monkeypatch.setenv("PICO_RUN_RESTART_RESUME_MAX", "0")
+    get_settings.cache_clear()
+    monkeypatch.setattr(run_resume, "shutting_down", lambda: True)
+    control = await stream_runs(sidebar=sidebar)
+    if not known_usage:
+        control.usage = None
+    await _first_delta(control)
+    bg_task = control.bg_tasks[0]
+    bg_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(bg_task, timeout=5)
+    run, _, usage = await _stream_rows(control)
+    assert run.status == "cancelled" and control.cleaned
+    assert len(usage) == 1
+    assert bool(usage[0].tokens_unknown) is (not known_usage)
+    if known_usage:
+        assert usage[0].prompt_tokens == 120 and usage[0].completion_tokens == 30
+        assert json.loads(run.token_usage_json)["total_tokens"] == 150

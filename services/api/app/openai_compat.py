@@ -2642,6 +2642,7 @@ async def chat_completions(
 
         q: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
         detach = settings.pico_run_detach_on_disconnect and not edu_sidebar
+        runtime_label: str | None = None
 
         async def _deliverable() -> bool:
             try:
@@ -2653,6 +2654,9 @@ async def chat_completions(
                 return False
 
         async def emit(event_type: str, payload: dict[str, Any]) -> None:
+            nonlocal runtime_label
+            if event_type == "run.status":
+                runtime_label = payload.get("runtime", runtime_label)
             if event_type == "thinking.delta":
                 # Token-level thoughts: stream only. Do not flood the ledger.
                 text = str(payload.get("text") or "")
@@ -2871,8 +2875,9 @@ async def chat_completions(
                 if detach:
                     result = await runtime_work
                 else:
-                    # The owner is cancelled immediately; the runtime observes the
-                    # committed stop flag and returns usage after its own cleanup.
+                    # True Pi aborts on the committed flag and returns full usage
+                    # after closing its workspace. Hosted/Kimi need task cancellation
+                    # to interrupt an in-flight model/tool call.
                     runtime_task = asyncio.create_task(runtime_work)
                     result = await asyncio.shield(runtime_task)
                 await _finalize_run(
@@ -2889,23 +2894,45 @@ async def chat_completions(
                 await q.put(("done", result))
             except asyncio.CancelledError:
                 # Stream disconnect / explicit stop / shutdown drain cancels this task.
+                from pico_orchestrator.true_pi.config import HOSTED_RUNTIME_LABEL, RUNTIME_LABEL
+
                 from app import run_resume
 
                 if runtime_task is not None:
-                    if not await is_cancelled():
-                        # Shutdown without a stop flag retains task cancellation.
+                    if runtime_label != RUNTIME_LABEL or not await is_cancelled():
+                        # Cancel active execution once, then await its async cleanup.
                         runtime_task.cancel()
                     with suppress(asyncio.CancelledError):
                         result = await runtime_task
                 if run_resume.shutting_down() and await run_resume.keep_for_resume(run_id):
                     raise
+                token_usage = getattr(result, "token_usage", None)
+                if not token_usage:
+                    from app.usage_ledger import _spent_usage_so_far
+
+                    async with factory() as session:
+                        token_usage = await _spent_usage_so_far(session, run_id)
+                        if runtime_label == HOSTED_RUNTIME_LABEL:
+                            from pico_orchestrator.usage_parse import add_usage
+                            from sqlalchemy import select
+
+                            from app.db import EventRow
+
+                            # Hosted records each paid call before starting its tools.
+                            rows = await session.scalars(
+                                select(EventRow.payload_json).where(
+                                    EventRow.run_id == run_id, EventRow.type == "run.usage"
+                                ).order_by(EventRow.seq)
+                            )
+                            for raw in rows:
+                                token_usage = add_usage(token_usage, json.loads(raw))
                 await asyncio.shield(
                     _finalize_run(
                         run_id,
                         status="cancelled",
                         error="run cancelled",
                         task_id=task_id,
-                        token_usage=getattr(result, "token_usage", None),
+                        token_usage=token_usage,
                         bill_to=_bill_to_for_turn(principal),
                     )
                 )
