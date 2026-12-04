@@ -45,7 +45,7 @@
 
 命中下列路径的 PR，回执附 `E2E: <命令> → <结果> @<环境>`；`prod-update` 末尾跑同一条冒烟，失败即部署失败（#1095）。
 
-E2E-PATHS: services/api/app/ scripts/prod-update.sh scripts/prod-update.impl.sh scripts/e2e-smoke.sh scripts/apply-gateway-nginx.sh docker-compose.host.yml Dockerfile.pico-api.true-pi Dockerfile.pico-api librechat.yaml .github/workflows/
+E2E-PATHS: services/api/app/ services/orchestrator/ services/true_pi_bridge/ scripts/prod-update.sh scripts/prod-update.impl.sh scripts/e2e-smoke.sh scripts/apply-gateway-nginx.sh docker-compose.host.yml Dockerfile.pico-api.true-pi Dockerfile.pico-api librechat.yaml .github/workflows/
 E2E-SMOKE: bash scripts/e2e-smoke.sh --prod
 SHIP: ssh ecs 'git -C /opt/pico fetch origin main && PICO_DEPLOY_SHA=$(git -C /opt/pico rev-parse refs/remotes/origin/main) bash /opt/pico/scripts/prod-update.sh'
 
