@@ -641,6 +641,13 @@ def test_sidebar_box_conditions_and_durable_tenant_marker(tmp_path, monkeypatch)
         "remembered",
         "lesson",
         "runner_off",
+        "history_upgrade",
+        "history_files",
+        "image_png",
+        "image_jpg",
+        "image_diagram",
+        "upgrade_pending",
+        "late_upgrade",
     ],
 )
 async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch) -> None:
@@ -664,7 +671,7 @@ async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch)
         allowed_tools=[] if mode == "lesson" else None,
         page_affordances=[] if mode == "no_affordances" else [{"id": "cell:1"}],
     )
-    if mode == "turn_files":
+    if mode in {"turn_files", "history_files"}:
         remember_turn_files("r", [NativeFile("sheet.xlsx", b"sheet")])
     if mode == "conversation_files":
         tp_runner.remember_conversation_files("m", "c", [("notes.txt", b"notes")])
@@ -679,11 +686,73 @@ async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch)
     )
     if mode == "remembered":
         principal.role = "school_admin"  # Role changes preserve the same tenant workspace.
+    upgrading = mode in {
+        "upgrade",
+        "history_upgrade",
+        "upgrade_pending",
+        "late_upgrade",
+    } or mode.startswith("image_")
+    persisted = mode.startswith("history_")
+    session_text = (
+        json.dumps(
+            {
+                "type": "session",
+                "version": 3,
+                "id": "chat",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "cwd": str(tmp_path / "host-only"),
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "type": "message",
+                "id": "plan",
+                "parentId": None,
+                "message": {"role": "user", "content": "按之前约定使用蓝色主题"},
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    if persisted:
+        from pico_orchestrator.true_pi.config import persist_session_file
+
+        host_session = persist_session_file(school_id="s", membership_id="m", conversation_id="c")
+        host_session.parent.mkdir(parents=True, exist_ok=True)
+        host_session.write_text(session_text)
     peers = []
     snapshots = []
     lifecycle = []
     events = []
     store = _Store()
+    picture = b"original picture bytes"
+    image_kind = "jpg" if mode == "image_jpg" else "png"
+    image_tool = "generate_diagram" if mode == "image_diagram" else "generate_image"
+    if mode.startswith("image_"):
+        import base64
+
+        from pico_orchestrator.gateway import ToolSpec
+
+        async def read(principal, *, artifact_id, title):
+            assert principal.membership_id == "m" and title is None
+            return {"kind": image_kind, "content_base64": base64.b64encode(picture).decode()}
+
+        store.read = read
+        original_gateway = rt.build_default_gateway
+
+        def gateway(*args, **kwargs):
+            gw = original_gateway(*args, **kwargs)
+
+            async def generate(principal, args):
+                return await store.write(
+                    principal, title=f"picture.{image_kind}", content=picture, kind=image_kind
+                )
+
+            gw.register(ToolSpec(image_tool, "Test image", generate))
+            return gw
+
+        monkeypatch.setattr(rt, "build_default_gateway", gateway)
     await _fake_listing(monkeypatch, {"outputs/result.txt": b"done"})
 
     async def snapshot(key):
@@ -708,8 +777,23 @@ async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch)
         self.peer = FakeTransport()
         peers.append(self)
         lifecycle.append("box-start" if isinstance(self, RunnerTransport) else "light-start")
-        if isinstance(self, RunnerTransport) and mode == "upgrade":
-            assert lifecycle[:2] == ["light-start", "light-close"]
+        if isinstance(self, RunnerTransport):
+            if upgrading:
+                assert lifecycle[:2] == ["light-start", "light-close"]
+            if persisted:
+                command = self.spawn_command()
+                assert command[command.index("--session-id") + 1] == self.runner.key.conv
+                if any(isinstance(peer, RunnerTransport) for peer in peers[:-1]):
+                    assert "--fork" not in command  # Keep the box's newer official session.
+                    assert self.runner.session_seed is None
+                else:
+                    rel = command[command.index("--fork") + 1].removeprefix("/workspace/")
+                    assert self._seed.get(rel) == host_session.read_text()
+                    assert "蓝色主题" in self._seed[rel]
+            if mode.startswith("image_"):
+                name = f"generated-a0.{image_kind}"
+                assert (name, picture) in self.runner.attachments
+                assert f"/workspace/attachments/{name}" in self.system_prompt_text
         await self.peer.start()
 
     async def send(self, command):
@@ -727,9 +811,21 @@ async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch)
                     visible
                 )
             script = [{"type": "agent_start"}, {"type": "turn_start"}]
-            if mode == "upgrade" and not boxed:
+            prompts = sum(c["type"] == "prompt" for c in self.peer.sent)
+            if mode in {"upgrade_pending", "late_upgrade"} and not boxed and prompts == 0:
+                from pico_orchestrator.true_pi import steer
+
+                assert await steer.steer(("s", "m", "c"), "按刚才方案生成文件，使用横向布局")
+            if upgrading and not boxed and (mode != "late_upgrade" or prompts > 0):
                 async with httpx.AsyncClient() as client:
                     headers = {"authorization": f"Bearer {self.tool_token}"}
+                    if mode.startswith("image_"):
+                        made = await client.post(
+                            self.tool_url + "/v1/tool",
+                            headers=headers,
+                            json={"tool": image_tool, "arguments": {}},
+                        )
+                        assert made.status_code == 200
                     proposal = await client.post(
                         self.tool_url + "/v1/tool",
                         headers=headers,
@@ -758,7 +854,9 @@ async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch)
                     }
                 ]
             elif boxed:
-                if mode == "upgrade":
+                if mode in {"upgrade_pending", "late_upgrade"}:
+                    assert "按刚才方案生成文件，使用横向布局" in command["message"]
+                if upgrading and self.run_id == "r":
                     assert "propose_page_mutation" in self.system_prompt_text
                     assert "cell:1" in self.system_prompt_text
                 script += [
@@ -792,9 +890,30 @@ async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch)
         await self.peer.send(command)
 
     async def close(self, **kwargs):
+        if mode == "upgrade_pending" and not isinstance(self, RunnerTransport):
+            assert any(c["type"] == "clear_queue" for c in self.peer.sent)
         if not self.peer._closed:
             lifecycle.append("box-close" if isinstance(self, RunnerTransport) else "light-close")
         await self.peer.close(**kwargs)
+        if persisted and not isinstance(self, RunnerTransport):
+            host_session.write_text(
+                session_text
+                + json.dumps(
+                    {
+                        "type": "message",
+                        "id": "flushed",
+                        "parentId": "plan",
+                        "timestamp": "2026-01-01T00:01:00Z",
+                        "message": {
+                            "role": "user",
+                            "content": "按刚才方案生成文件",
+                            "timestamp": 1,
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
 
     for cls in (SubprocessTransport, RunnerTransport):
         monkeypatch.setattr(cls, "start", start)
@@ -820,23 +939,55 @@ async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch)
         conversation_id="c",
         run_id="r",
         artifact_store=store,
+        persist_pi_session=persisted,
     )
     assert result.status == "succeeded", result
-    assert len(peers) == (2 if mode == "upgrade" else 1)
+    assert len(peers) == (2 if upgrading else 1)
     expected_box = mode not in {"light", "no_affordances", "runner_off"}
     assert isinstance(peers[-1], RunnerTransport) == expected_box
-    assert result.token_usage["total_tokens"] == (24 if mode == "upgrade" else 12)
+    assert result.token_usage["total_tokens"] == (
+        36 if mode == "late_upgrade" else 24 if upgrading else 12
+    )
     if expected_box:
-        assert [row["title"] for row in store.rows] == ["result.txt"]
+        assert [row["title"] for row in store.rows] == (
+            [f"picture.{image_kind}"] if mode.startswith("image_") else []
+        ) + ["result.txt"]
         assert tp_runner.has_workspace("s", "m", "c") == (mode != "lesson")
     else:
         assert not tp_runner.has_workspace("s", "m", "c")
         assert snapshots == []  # No runner request on a lightweight turn.
-    if mode == "upgrade":
+    if mode in {"upgrade_pending", "late_upgrade"}:
+        assert (
+            sum(
+                kind == "run.steer" and payload["text"] == "按刚才方案生成文件，使用横向布局"
+                for kind, payload in events
+            )
+            == 1
+        )
+    if upgrading:
         assert len(result.page_mutations) == 1
     if mode in {"turn_files", "conversation_files"}:
         assert peers[0].runner.attachments
     assert len([p for k, p in events if k == "run.status" and p["status"] == "succeeded"]) == 1
+    if persisted:
+        previous = peers[-1].spawn_command()
+        again = await run_true_pi_agent(
+            prompt="继续修改",
+            principal=principal,
+            emit=emit,
+            is_cancelled=cancelled,
+            caps=caps,
+            conversation_id="c",
+            run_id="next",
+            artifact_store=store,
+            persist_pi_session=True,
+        )
+        assert again.status == "succeeded"
+        current = peers[-1].spawn_command()
+        assert (
+            current[current.index("--session-id") + 1]
+            == previous[previous.index("--session-id") + 1]
+        )
 
 
 async def test_enter_workspace_denied_outside_lightweight_sidebar(tmp_path, monkeypatch) -> None:

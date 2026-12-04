@@ -282,6 +282,8 @@ class RunnerSpec:
     llm_key: str
     with_memory: bool = False
     attachments: list[tuple[str, bytes]] = field(default_factory=list)
+    session_id: str | None = None
+    session_seed: str | None = None
 
 
 class RunnerTransport(SubprocessTransport):
@@ -316,6 +318,8 @@ class RunnerTransport(SubprocessTransport):
             ".pico/agent/settings.json": settings,
             ".pi/settings.json": settings,
         }
+        if self.runner.session_seed is not None:
+            seed[f".pico/agent/{self.session_file.name}"] = self.runner.session_seed
         system_text = (self.system_prompt_text or "").strip()
         if system_text:
             seed[".pico/agent/SYSTEM.md"] = system_text + "\n"
@@ -342,7 +346,12 @@ class RunnerTransport(SubprocessTransport):
             "--thinking",
             normalize_pi_thinking_level(self.thinking_level, thinking=self.thinking),
         ]
-        if self.session_file is not None:
+        # Official fork relocates cwd; later turns resume the same official session id.
+        if self.runner.session_id is not None:
+            if self.runner.session_seed is not None:
+                args.extend(["--fork", f"{WS_AGENT}/{self.session_file.name}"])
+            args.extend(["--session-id", self.runner.session_id])
+        elif self.session_file is not None:
             args.extend(["--session", f"{WS_SESSION}/{self.session_file.name}"])
         elif self.continue_session:
             args.append("--continue")
