@@ -202,7 +202,7 @@ def test_review_cleanup(edu, cfg, samples, tmp_path, monkeypatch, mode):
         checkpoint({'type': 'session', 'conversation_id': 'conv'}); checkpoint({'type': 'run', 'run_id': 'live', 'status': 'running'}); client.running = True
         if mode == 'crash': raise RuntimeError('browser exited')
         assert stop.wait(2); raise TimeoutError('cancelled')
-    result = execute(edu, cfg, tmp_path, [samples['E1'][3]], call, edu_ledger_client=account, mem_reader=lambda: 0 if mode == 'memory' and client.running else 16384)
+    result = execute(edu, cfg, tmp_path, [samples['E2'][3]], call, edu_ledger_client=account, mem_reader=lambda: 0 if mode == 'memory' and client.running else 16384)
     e = read(next(tmp_path.glob('runs/*/*/evidence.json')))
     assert not result['ok'] and client.cancelled and client.closed and not client.running
     assert e['lock_leaks'] == e['hung_or_zombies'] == 0; assert mode != 'memory' or 'MemAvailable' in e['error_message']
@@ -218,3 +218,25 @@ def test_review_partial_billing(edu, cfg, samples, tmp_path, fault):
     assert not result['ok'] and bill['runs'] and bill['runs'][0]['run_id'] == 'stopped'
     if fault != 'residual': assert len(bill['runs']) == 2 and [r[f'{fault}_points'] for r in bill['runs']] == ['0', 'unknown'] and e['billing_errors']
     if fault == 'pico': assert runner.report_mod.write_report(tmp_path)['cases']['E5']['total_points'] == 'unknown'
+@pytest.mark.parametrize('change', [{'status': 'failed', 'sse_disconnects': 1},
+    {'status': 'pending'}, {'sse_disconnects': 1}, {'proxy_errors': 1},
+    {'run_statuses': {'run-2': 'succeeded', 'live': 'running'}},
+    {'run_statuses': {'run-2': 'succeeded'}}, {}])
+def test_review_receipt_and_cleanup_timeout_cancel(edu, cfg, samples, tmp_path, monkeypatch, change):
+    account = ledger(); client = account.lifecycle(); calls = []; quiesce = runner.stack._quiesce
+    client.container_runs = lambda conv: {}  # Only the receipt knows the active run ID.
+    client.run = lambda rid: {'id': rid, 'status': ('running' if client.running else 'cancelled') if rid == 'live' else 'succeeded'}
+    def bounded(client, conv, state, release_by, cancel=False, **kw):
+        calls.append(cancel)
+        if not cancel: raise TimeoutError('background run/resources did not terminate')
+        return quiesce(client, conv, state, release_by, cancel=cancel, **kw)
+    monkeypatch.setattr(runner.stack, '_quiesce', bounded); fake = browser(samples, [])
+    def call(spec, **kw):
+        receipt = fake(spec, **kw); client.running = True
+        return {**receipt, 'run_ids': ['run-2', 'live'], 'run_statuses': {'run-2': 'succeeded', 'live': 'succeeded'}, **change}
+    result = execute(edu, cfg, tmp_path, [samples['E2'][3]], call, edu_ledger_client=account)
+    e = read(Path(result['out']) / 'evidence.json')
+    assert not result['ok'] and client.cancelled and client.closed and not client.running
+    assert calls[0] is bool(change) and calls[-1] is True
+    assert e['lock_leaks'] == e['hung_or_zombies'] == 0 and 'live' in e['run_ids']
+    assert 'live' in {r['run_id'] for r in read(Path(result['out']) / 'billing.json')['runs']}

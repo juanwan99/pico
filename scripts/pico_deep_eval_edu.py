@@ -163,8 +163,7 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
         if stop.is_set(): raise TimeoutError('batch cancelled')
         if message['type'] == 'session':
             e['conversation_id'] = message['conversation_id']
-            guards.enter_context(stack.execution_guard(edu_ledger_client.lifecycle(e['conversation_id'], edu_config), e['conversation_id'], state, deadline, stop))
-            state['guarded'] = True
+            state['guarded'] = guards.enter_context(stack.execution_guard(edu_ledger_client.lifecycle(e['conversation_id'], edu_config), e['conversation_id'], state, deadline, stop))
         else:
             if not state.get('guarded'): raise ValueError('session checkpoint required before dispatch')
             rid = message['run_id']; statuses[rid] = 'stopped' if message['type'] == 'stopped' else message['status']
@@ -191,8 +190,14 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
             try:
                 receipt = run_browser_case({**case, **edu_config.__dict__, 'inputs_dir': out / 'inputs'}, out, deadline, browser_runner=browser_runner, checkpoint=checkpoint, stop=stop)
                 e.update(receipt); statuses.update(e.pop('run_statuses'))
+                for rid in receipt['run_ids']: statuses.setdefault(rid, 'unknown')
+                state['run_ids'] = list(statuses)
                 if not statuses or not state.get('guarded'): raise ValueError('browser returned no guarded session/runs')
+                if (e['status'] != 'succeeded' or e.get('sse_disconnects') or e.get('proxy_errors')
+                        or any(s not in STOPPED | {'succeeded'} for s in statuses.values())):
+                    raise RuntimeError('browser returned incomplete execution')
                 if case['id'] == 'E5' and (not e.get('stop_checkpoint_verified') or e['stopped_run_id'] not in receipt['run_ids']): raise ValueError('stop checkpoint missing')
+                state['guarded'](False)  # A cleanup timeout reaches the guard as an exception: cancel.
             finally: done.set(); watcher.join()
     except Exception as exc:  # noqa: BLE001 — retain failure type, never credentials from exception text
         e['crashes'] = 1; e.setdefault('error_message', type(exc).__name__); grade['ok'] = False

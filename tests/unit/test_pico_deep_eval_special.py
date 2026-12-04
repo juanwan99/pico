@@ -125,8 +125,9 @@ def test_outcome_merge(harness, doc, outcome, statuses, status):
     assert report['ok'] is (status in statuses)
 
 @pytest.mark.parametrize('cid', [f'E{i}' for i in range(1, 9)])
-def test_unsupported(driver, doc, cid):
-    with pytest.raises(ValueError, match=cid): driver._supported(case(doc, cid))
+def test_supported_edu_and_unsupported_group(driver, doc, cid):
+    driver._supported(case(doc, cid))
+    with pytest.raises(ValueError, match='Z1'): driver._supported({'group': 'Z', 'id': 'Z1'})
 
 def test_empty_fault_and_missing_progress(harness, doc):
     harness.ops.files.clear(); report = harness.run([case(doc, 'CAP3')]); assert not report['ok']
