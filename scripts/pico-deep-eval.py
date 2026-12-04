@@ -120,7 +120,21 @@ def main(argv=None):
     parser.add_argument("--model", default="pico-deep")
     parser.add_argument("--seed", type=int, default=20261203)
     parser.add_argument("--include-legacy", action="store_true")
+    parser.add_argument("--report-only", action="store_true")
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--report-out", type=Path)
     args = parser.parse_args(argv)
+    if args.report_only:
+        from pico_deep_eval_report import write_report
+        try:
+            summary = write_report(args.archive_dir, out_dir=args.report_out,
+                                   baseline_path=args.baseline)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"report error: {exc}", file=sys.stderr)
+            return 2
+        print(f"report={(args.report_out or args.archive_dir) / 'report.md'} "
+              f"valid_runs={summary['valid_runs']} ok={summary['ok']}")
+        return 0 if summary['ok'] else 1
     doc = load_cases()
     ids = None if args.cases is None else [c.strip() for c in args.cases.split(",") if c.strip()]
     import pico_deep_eval_runner as driver

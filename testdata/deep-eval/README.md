@@ -47,3 +47,7 @@ B1-3b已接CAP4与DR1–DR3：运行中查询outputs并预存真实progress.docx
 CAP4按真实api.restart续跑事件触发三次重启，实际次数不足照实判红；DR支持成功或明确干净失败，重启断流后轮询终态、保留中间产物并核对失败零扣费，监控线程finally停止并join。
 XL_TTL首轮快照后自然静置2400s，不发保活、不销毁或重启；第二轮清理前独立核旧会话404、正常入口重建及浏览回执，抓JSON/PNG，最终快照后覆盖模型同名采证。
 FB_CONC仅临时替换`ruler-<stack>-sb`的MAX_SESSIONS=3并复核健康；三身份各限一域并发浏览，保持占用验第四路真实拒载、前三路存活，再释放核零；四路各自finally清理并归并原始事件/账单，最后恢复原配置，恢复失败停队。
+
+B1-4：每批结束自动写`summary.json`、`runs.csv`、`report.md`，保留每次复跑；可靠性事故零容忍，`window_overlap`独立列出且排除主统计/做对率分母，故障/撞上限/重启题单列，空组标`na`。
+离线重报：`python3 scripts/pico-deep-eval.py --report-only --archive-dir <批次或归档根目录> [--report-out <输出目录>] [--baseline <上次summary.json或逐题基线.json>]`；无需栈、时间窗、内存或前置检查，无网络/Docker调用。
+基线交集逐题比较通过率、P50倍数与翻红；报告含全量明细，三份文件可重复生成；退出0=门槛全过，1=未过/空归档，2=路径或JSON错误。线性分位数只取有效run，积分以Decimal精确累加，越界积分不混入有效题目统计。

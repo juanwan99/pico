@@ -16,6 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import httpx
+import pico_deep_eval_report as report_mod
 import pico_deep_eval_special as special
 import pico_deep_eval_stack as stack
 
@@ -270,5 +271,6 @@ def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-de
         if stop.is_set() or cancel.is_set(): break
         with ThreadPoolExecutor(max_workers=2 if case['group'] == 'N' and not case['state_mutating'] else 1) as pool:
             list(pool.map(lambda n, case=case: job(case, n), range(1, case['rounds'] + 1)))
+    report_mod.write_report(batch)
     return {'archive': str(batch), 'ok': bool(results) and len(results) == sum(c['rounds'] for c in plan)
             and all(r['ok'] for r in results)}
