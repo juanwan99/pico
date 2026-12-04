@@ -189,7 +189,8 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
             watcher.start()
             try:
                 receipt = run_browser_case({**case, **edu_config.__dict__, 'inputs_dir': out / 'inputs'}, out, deadline, browser_runner=browser_runner, checkpoint=checkpoint, stop=stop)
-                e.update(receipt); statuses.update(e.pop('run_statuses'))
+                e.update(receipt)
+                if 'run_statuses' in receipt: statuses.update(e.pop('run_statuses'))
                 for rid in receipt['run_ids']: statuses.setdefault(rid, 'unknown')
                 state['run_ids'] = list(statuses)
                 if not statuses or not state.get('guarded'): raise ValueError('browser returned no guarded session/runs')
@@ -205,7 +206,10 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
         for key in ('lock_leaks', 'hung_or_zombies', 'crashes'):
             if key in state: e[key] = max(e.get(key, 0), state[key]) if state[key] is not None else None
         for run in state.get('cleanup', {}).get('runs', []):
-            if statuses.get(run['id']) not in STOPPED: statuses[run['id']] = run['status']
+            expected_stop = (case['id'] == 'E5' and run['id'] == e.get('stopped_run_id')
+                and e.get('stop_checkpoint_verified') and run['status'] in STOPPED - {'failed'})
+            statuses[run['id']] = 'stopped' if expected_stop else run['status']
+            if not expected_stop and run['status'] != 'succeeded': e['status'] = run['status']
         e['run_ids'] = list(statuses)
         try:
             bills = collect_case_billing(case, statuses, statuses, pico_billing_fn=lambda rid, **kw: edu_ledger_client.pico_billing(rid, **kw), edu_ledger_fn=lambda rid: edu_ledger_client.edu_ledger(rid), errors=e.setdefault('billing_errors', []))

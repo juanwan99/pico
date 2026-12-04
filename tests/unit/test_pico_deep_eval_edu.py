@@ -240,3 +240,20 @@ def test_review_receipt_and_cleanup_timeout_cancel(edu, cfg, samples, tmp_path, 
     assert calls[0] is bool(change) and calls[-1] is True
     assert e['lock_leaks'] == e['hung_or_zombies'] == 0 and 'live' in e['run_ids']
     assert 'live' in {r['run_id'] for r in read(Path(result['out']) / 'billing.json')['runs']}
+@pytest.mark.parametrize('cid,rid,status,ok', [('E2', 'run-2', 'failed', False), ('E2', 'run-2', 'cancelled', False),
+    ('E5', 'run-5', 'failed', False), ('E5', 'run-5', 'cancelled', False),
+    ('E5', 'stopped', 'cancelled', True), ('E5', 'stopped', 'canceled', True), ('E5', 'stopped', 'failed', False)])
+def test_review_server_terminal_authority(edu, cfg, samples, tmp_path, cid, rid, status, ok):
+    account = ledger(); account.lifecycle().run = lambda key: {'id': key, 'status': status if key == rid else 'succeeded'}
+    account.pico_billing = lambda *a, **kw: {'points': '0'}; account.edu_ledger = lambda *a: {'points': '0'}
+    result = execute(edu, cfg, tmp_path, [samples[cid][3]], browser(samples, []), edu_ledger_client=account, mem_reader=lambda: 16384)
+    e = read(Path(result['out']) / 'evidence.json'); assert result['ok'] is ok
+    assert e['status'] == ('succeeded' if ok else status) and not e.get('crashes')
+    assert read(Path(result['out']) / 'billing.json')['runs']
+@pytest.mark.parametrize('cid', ['E2', 'E5'])
+def test_review_receipt_without_optional_statuses(edu, cfg, samples, tmp_path, cid):
+    fake = browser(samples, [])
+    def call(spec, **kw):
+        receipt = fake(spec, **kw); receipt.pop('run_statuses'); return receipt
+    result = execute(edu, cfg, tmp_path, [samples[cid][3]], call, mem_reader=lambda: 16384)
+    assert result['ok'] and not read(Path(result['out']) / 'evidence.json').get('crashes')
