@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""#1506 B1-1: offline night plan and dispatch gates; execution follows in B1-2."""
+"""#1506: night plans, dispatch gates and isolated-stack execution."""
 
 import argparse
 import importlib.util
@@ -17,6 +17,10 @@ _spec = importlib.util.spec_from_file_location(
 _generators = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_generators)
 load_cases = _generators.load_cases
+_spec = importlib.util.spec_from_file_location(
+    "deep_driver", ROOT / "scripts/pico_deep_eval_runner.py")
+driver = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(driver)
 
 
 def _night_bounds(now, meta):
@@ -76,7 +80,7 @@ def run_precheck(cmd=None):
 
 
 def check_dispatch_gates(now, estimated_minutes, meta, *, min_mem_mb=8192,
-                         mem_reader=read_mem_available_mb, precheck=run_precheck):
+                         mem_reader=read_mem_available_mb, precheck=run_precheck, clock=None):
     ok, reason = can_dispatch(now, estimated_minutes, meta)
     if not ok:
         return ok, reason
@@ -88,7 +92,8 @@ def check_dispatch_gates(now, estimated_minutes, meta, *, min_mem_mb=8192,
         return False, f"MemAvailable {available} MB < {min_mem_mb} MB"
     ok, reason = precheck()
     if ok:
-        ok, time_reason = can_dispatch(datetime.now(BJ), estimated_minutes, meta)
+        ok, time_reason = can_dispatch((clock or (lambda: datetime.now(BJ)))(),
+                                      estimated_minutes, meta)
         if not ok:
             return False, time_reason
     return ok, f"MemAvailable {available} MB; {reason}"
@@ -112,11 +117,18 @@ def main(argv=None):
     parser.add_argument("--night", type=int, choices=range(1, 7))
     parser.add_argument("--cases", help="comma-separated case IDs")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--stack")
+    parser.add_argument("--idx", type=int, default=0)
+    parser.add_argument("--model", default="pico-deep")
+    parser.add_argument("--seed", type=int, default=20261203)
+    parser.add_argument("--include-legacy", action="store_true")
     parser.add_argument("--archive-dir", type=Path, default=Path("/data/pico-deep-eval"))
     parser.add_argument("--min-mem-mb", type=int, default=8192)
     parser.add_argument("--precheck-cmd", help="external check; timeout 30s; no shell")
     args = parser.parse_args(argv)
     doc = load_cases()
+    if args.include_legacy:
+        doc["cases"] += driver.load_legacy_plan(args.night, doc["meta"])
     ids = None if args.cases is None else [c.strip() for c in args.cases.split(",") if c.strip()]
     try:
         plan = build_night_plan(doc, night=args.night, case_ids=ids)
@@ -138,8 +150,21 @@ def main(argv=None):
             return 2
     if args.dry_run:
         return 0
-    print("B1-2 execution driver pending; no runs executed", file=sys.stderr)
-    return 2
+    pending = [f"{c['id']}: {driver.pending_reason(c)}" for c in plan if driver.pending_reason(c)]
+    if pending:
+        print("; ".join(pending), file=sys.stderr)
+        return 2
+    if not args.stack:
+        print("--stack required (isolated stack only)", file=sys.stderr)
+        return 2
+    batch = driver.create_batch_dir(args.archive_dir, datetime.now(BJ))
+    results = driver.run_plan(plan, batch, doc["meta"], stack=args.stack, idx=args.idx,
+        model=args.model, seed=args.seed, overlap=is_window_overlap,
+        gate=lambda c: check_dispatch_gates(datetime.now(BJ), c["estimated_minutes"], doc["meta"],
+            min_mem_mb=args.min_mem_mb, mem_reader=read_mem_available_mb,
+            precheck=lambda: run_precheck(args.precheck_cmd)))
+    return 0 if len(results) == sum(c["rounds"] for c in plan) and all(
+        r["ok"] for r in results) else 1
 
 
 if __name__ == "__main__":
