@@ -171,7 +171,7 @@ def test_invalid_inputs_do_not_call(env, action, body):
     if body.get("files") == [FILES[0], FILES[0]]:
         assert response.json()["detail"]["code"] == "import.invalid"
     assert env[3] == []
-@pytest.mark.parametrize("number", ["1" + "38" + "0" * 8,
+@pytest.mark.parametrize("number", [p + "1" + "38" + "0" * 8 for p in ("", "86", "+86")] + [
                                     "990000" + "20000101" + "001X", "990000" + "20000101" + "0011"])
 @pytest.mark.parametrize("field", ["rows", "text_preview", "header_preview"])
 def test_privacy_rejects_before_model(env, number, field, caplog):

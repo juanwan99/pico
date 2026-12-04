@@ -26,7 +26,7 @@ import super_import
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["exam-super-import"])
-PRIVATE_NUMBER = re.compile(r"(?<!\d)(?:[1-9]\d{16}[\dXx]|1[3-9]\d{9})(?!\d)")
+PRIVATE_NUMBER = re.compile(r"(?<!\d)(?:[1-9]\d{16}[\dXx]|(?:\+?86)?1[3-9]\d{9})(?!\d)")
 
 
 def bad(code: str, message: str, status: int) -> HTTPException:
