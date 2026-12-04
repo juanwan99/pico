@@ -1086,7 +1086,7 @@ async def model_complete(
                     if call_usage.get("tokens_unknown"):
                         usage_out["tokens_unknown"] = True
                 if model_out is not None:
-                    model_out["model"] = model
+                    model_out.setdefault("model", model)
         if model_out is not None:
             model_out["model"] = model  # bill the model that answered
         return text

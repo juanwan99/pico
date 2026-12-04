@@ -312,6 +312,7 @@ async def test_concurrent_usage_does_not_replace_answer_model(env, monkeypatch, 
     monkeypatch.setattr(brain_ha, "brain_candidates", lambda _: ["head", "backup"])
     started, answered = asyncio.Event(), asyncio.Event()
     async def once(_p, _cfg, model, messages, sent, *, usage_out, **kw):
+        sent[0] += 1
         if messages[0]["content"] == "B":
             started.set()
             await answered.wait()
@@ -329,14 +330,13 @@ async def test_concurrent_usage_does_not_replace_answer_model(env, monkeypatch, 
             return await env[4]([{"role": "user", "content": "A"}], **kwargs)
         finally:
             answered.set()
-    results = await asyncio.wait_for(asyncio.gather(page_a(),
-        env[4]([{"role": "user", "content": "B"}], **kwargs),
-        return_exceptions=True), timeout=2)
+    b = env[4]([{"role": "user", "content": "B"}], **kwargs)
+    results = await asyncio.wait_for(asyncio.gather(page_a(), b, return_exceptions=True), timeout=2)
     assert results[0] == "synthetic answer" and isinstance(results[1], TimeoutError)
     assert model["model"] == "backup"
     if collect_usage:
-        assert usage == {"content_sha": "synthetic", "calls": 5, "total_tokens": 22,
-                         "prompt_tokens": 10, "completion_tokens": 5,
+        assert usage == {"content_sha": "synthetic", "calls": 7, "total_tokens": 22,
+                         "prompt_tokens": 10, "completion_tokens": 5, "tokens_unknown": True,
                          "input_tokens": 10, "output_tokens": 5}
 @pytest.mark.parametrize("action,calls", [(a, c) for a in ("triage", "excel-map")
                          for c in (None, 2)] + [("triage", -1), ("triage", -2)])
