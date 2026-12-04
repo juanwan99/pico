@@ -646,13 +646,16 @@ def test_sidebar_box_conditions_and_durable_tenant_marker(tmp_path, monkeypatch)
         "image_png",
         "image_jpg",
         "image_diagram",
+        "image_previous",
+        "image_read",
+        "image_previous_files",
         "upgrade_pending",
         "late_upgrade",
     )] + [
         (mode, failure)
         for mode in ("history_upgrade", "history_files")
         for failure in ("queue", "start", "prompt")
-    ],
+    ] + [(mode, "handoff") for mode in ("upgrade", "history_upgrade")],
 )
 async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, monkeypatch) -> None:
     import asyncio
@@ -686,7 +689,7 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
         allowed_tools=[] if mode == "lesson" else None,
         page_affordances=[] if mode == "no_affordances" else [{"id": "cell:1"}],
     )
-    if mode in {"turn_files", "history_files"}:
+    if mode in {"turn_files", "history_files", "image_previous_files"}:
         remember_turn_files("r", [NativeFile("sheet.xlsx", b"sheet")])
     if mode == "conversation_files":
         tp_runner.remember_conversation_files("m", "c", [("notes.txt", b"notes")])
@@ -706,8 +709,9 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
         "history_upgrade",
         "upgrade_pending",
         "late_upgrade",
-    } or mode.startswith("image_")
-    persisted = mode.startswith("history_")
+    } or (mode.startswith("image_") and mode != "image_previous_files")
+    previous_image = mode in {"image_previous", "image_read", "image_previous_files"}
+    persisted = mode.startswith("history_") or previous_image
     session_text = (
         json.dumps(
             {
@@ -751,9 +755,29 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
 
         async def read(principal, *, artifact_id, title):
             assert principal.membership_id == "m" and title is None
-            return {"kind": image_kind, "content_base64": base64.b64encode(picture).decode()}
+            assert artifact_id == "a0"
+            return {
+                "artifact_id": artifact_id,
+                "title": f"picture.{image_kind}",
+                "kind": image_kind,
+                "content_base64": base64.b64encode(picture).decode(),
+            }
 
         store.read = read
+        if previous_image:
+            old = await store.write(
+                principal, title=f"picture.{image_kind}", content=picture, kind=image_kind
+            )
+            # The original lives in the ledger; the official session only has its receipt.
+            if mode != "image_read":
+                session_text += json.dumps({
+                    "type": "message",
+                    "id": "picture",
+                    "parentId": "plan",
+                    "message": {"role": "toolResult", "toolName": "generate_image",
+                                "details": old, "isError": False},
+                }) + "\n"
+                host_session.write_text(session_text)
         original_gateway = rt.build_default_gateway
 
         def gateway(*args, **kwargs):
@@ -811,7 +835,7 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
                 await asyncio.Event().wait()
             if active_failure == "start":
                 raise TruePiClientError("runner start failed")
-            if mode.startswith("image_"):
+            if mode.startswith("image_") and self.run_id != "next":
                 name = f"generated-a0.{image_kind}"
                 assert (name, picture) in self.runner.attachments
                 assert f"/workspace/attachments/{name}" in self.system_prompt_text
@@ -840,13 +864,22 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
             if upgrading and not boxed and (mode != "late_upgrade" or prompts > 0):
                 async with httpx.AsyncClient() as client:
                     headers = {"authorization": f"Bearer {self.tool_token}"}
-                    if mode.startswith("image_"):
+                    if mode.startswith("image_") and not previous_image:
                         made = await client.post(
                             self.tool_url + "/v1/tool",
                             headers=headers,
                             json={"tool": image_tool, "arguments": {}},
                         )
                         assert made.status_code == 200
+                    if mode == "image_read":
+                        read_image = await client.post(
+                            self.tool_url + "/v1/tool",
+                            headers=headers,
+                            json={"tool": "workspace_read_file",
+                                  "arguments": {"artifact_id": "a0"}},
+                        )
+                        assert read_image.status_code == 200, read_image.text
+                        assert "content_base64" not in read_image.json()["result"]["artifact"]
                     proposal = await client.post(
                         self.tool_url + "/v1/tool",
                         headers=headers,
@@ -923,7 +956,9 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
                     {
                         "type": "message",
                         "id": "flushed",
-                        "parentId": "plan",
+                        "parentId": (
+                            "picture" if previous_image and mode != "image_read" else "plan"
+                        ),
                         "timestamp": "2026-01-01T00:01:00Z",
                         "message": {
                             "role": "user",
@@ -935,6 +970,8 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
                 )
                 + "\n"
             )
+        if not isinstance(self, RunnerTransport) and active_failure == "handoff":
+            queued.set()  # Stop after the lightweight process closes, before the box entry.
 
     async def wait_response(self, command_type, **kwargs):
         response = await self.peer.wait_response(command_type, **kwargs)
@@ -969,7 +1006,11 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
         persist_pi_session=persisted,
     )
     if failure:
-        assert result.status == ("cancelled" if failure == "queue" else "failed"), result
+        assert result.status == ("cancelled" if failure in {"queue", "handoff"} else "failed")
+        if failure == "handoff":
+            assert result.token_usage is not None
+            assert result.token_usage["total_tokens"] == 12
+            assert not any(isinstance(peer, RunnerTransport) for peer in peers)
         assert not tp_runner.has_workspace("s", "m", "c")
         assert not list((tmp_path / "_workspaces").rglob("entered"))
         tp_runner._CONV_WORKSPACES.clear()  # Retry also checks the persisted marker.
