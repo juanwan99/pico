@@ -257,7 +257,7 @@ def _quiesce(client, conv, e, release_by, cancel=False, *, hard_stop=None):
         if (healthy and all(r["status"] in _TERMINAL for r in runs.values())
                 and workspace["idle"] and not boxes):
             e.update(hung_or_zombies=int(bool(e.get("hung_or_zombies"))), lock_leaks=0); return
-        if boxes and (not healthy or cancel and time.monotonic() >= release_by - 10):
+        if isinstance(client, _StackPico) and boxes and (not healthy or cancel and time.monotonic() >= release_by - 10):
             e["cleanup_forced"] = e["cleanup"]
             if healthy: e["hung_or_zombies"] = 1
             try:

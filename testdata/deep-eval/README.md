@@ -58,7 +58,7 @@ B2a接入E1–E8协调器：`--cases E1 --edu-base <edu> --pico-ui-base <pico> -
 E8在自身结算、下载后汇总同批全部E题与停止轮，Decimal逐行核账并覆盖模型同名`reconciliation.csv`；unknown不当0、缺题/差额/中止扣费均判红，截图PNG与HAR必须独立存在且非空。
 
 B2b-1：E组实跑须提供 `--edu-ledger-cmd '<只读账本适配器>'` 与 `--pico-probe-cmd '<探针适配器>'`，也可设 `PICO_DEEP_EVAL_EDU_LEDGER_CMD` / `PICO_DEEP_EVAL_PICO_PROBE_CMD`；缺失在派发前拒绝，dry-run/report-only和非E组无需配置。口令只从身份配置的环境变量读取；本步不提供浏览器脚本、不运行真实题目。
-两个命令均由 `shlex.split` 拆成参数列表、无shell执行、30秒超时；stdin/stdout均为单个JSON对象，失败退出、非法JSON、缺必需字段直接报错，stderr不进入证据。
+两个命令均由 `shlex.split` 拆成参数列表、无shell执行、最多30秒超时（生命周期探针还受剩余释放时间限制，截止后拒绝调用及迟到回执）；stdin/stdout均为单个JSON对象，失败退出、非法JSON、缺必需字段直接报错，stderr不进入证据。
 - Pico探针：`{"action":"usage_events","run_id":"<id>"}` → `{"events":[{"id":"<event-id>","points":"0.123","tokens_unknown":false,"estimated":false}]}`；金额可为null，未知不当0。原始事件来自已有usage_events真源，绝不请求教师代理未注册的usage/events。
 - Pico探针：`{"action":"residuals","conversation_id":"<id>","run_id":"<id>"}` → `{"residual_containers_after_stop":0,"residual_locks_after_stop":0,"workspace_idle":true}`。
 - Pico探针：`{"action":"lifecycle_state","conversation_id":"<id>"}` → `{"containers":{"<box-id>":"<run-id>"},"workspace":{"idle":false}}`。

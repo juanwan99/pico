@@ -8,6 +8,7 @@ from decimal import Decimal
 
 import httpx
 from pico_deep_eval_edu import STOPPED, fetch_wallet_snapshot, validate_edu_config
+from pico_deep_eval_stack import _remaining
 
 
 def _command(value):
@@ -16,14 +17,16 @@ def _command(value):
     return args
 
 
-def _invoke(args, payload, run):
+def _invoke(args, payload, run, *, deadline=None):
+    timeout = 30 if deadline is None else _remaining(deadline, 30)
     try:
         result = run(args, input=json.dumps(payload), capture_output=True, text=True,
-                     timeout=30, check=False)
+                     timeout=timeout, check=False)
         if result.returncode: raise RuntimeError('read-only adapter failed')
         body = json.loads(result.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
         raise RuntimeError('read-only adapter execution/JSON failure') from None
+    if deadline is not None: _remaining(deadline, 30)
     if not isinstance(body, dict): raise ValueError('adapter must return a JSON object')  # noqa: TRY004 — external JSON protocol
     return body
 
@@ -110,8 +113,8 @@ class _DrillClient:
         try: return response.json()
         except ValueError: raise RuntimeError('drill HTTP JSON invalid') from None
 
-    def probe(self, action, **kw):
-        return _invoke(self.probe_cmd, {'action': action, **kw}, self.run_command)
+    def probe(self, action, *, deadline=None, **kw):
+        return _invoke(self.probe_cmd, {'action': action, **kw}, self.run_command, deadline=deadline)
 
     def _poll(self, deadline):
         left = deadline - time.monotonic()
@@ -203,7 +206,7 @@ class _Lifecycle:
         self.monitor = _Monitor(owner); self.client = self.monitor; self.release_by = float('inf')
     def _workspace_key(self, conv): return conv
     def _state(self, conv):
-        state = self.owner.probe('lifecycle_state', conversation_id=conv)
+        state = self.owner.probe('lifecycle_state', conversation_id=conv, deadline=self.release_by)
         if (not isinstance(state.get('containers'), dict)
                 or not all(isinstance(k, str) and isinstance(v, str) for k, v in state['containers'].items())
                 or not isinstance(state.get('workspace'), dict)
@@ -214,7 +217,7 @@ class _Lifecycle:
     def workspace(self, conv): return self._state(conv)['workspace']
     def close_sandbox(self, ids, hard_stop):
         if not ids: return {}
-        result = self.owner.probe('close_sandbox', conversation_id=self.conv, session_ids=sorted(ids))
+        result = self.owner.probe('close_sandbox', conversation_id=self.conv, session_ids=sorted(ids), deadline=min(self.release_by, hard_stop))
         if (set(result) != set(ids) or any(not isinstance(r, dict)
                 or type(r.get('absent')) is not bool for r in result.values())):
             raise ValueError('probe missing sandbox closure fields')

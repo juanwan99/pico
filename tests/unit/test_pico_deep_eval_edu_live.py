@@ -1,6 +1,7 @@
 """B2b-1: synthetic HTTP and no-shell probe contracts, never real services."""
 import importlib
 import json
+import subprocess
 import threading
 import time
 from dataclasses import replace
@@ -56,8 +57,9 @@ def env(live, cfg, monkeypatch):
         return httpx.Response(200, json=body)
     def command(args, **kw):
         assert isinstance(args, list) and args in (['synthetic-probe', '--readonly'], ['synthetic-ledger'])
-        assert not kw.get('shell') and kw['timeout'] == 30 and kw['capture_output'] and kw['text']
+        assert not kw.get('shell') and 0 < kw['timeout'] <= 30 and kw['capture_output'] and kw['text']
         payload = json.loads(kw['input']); state.commands.append(payload)
+        if payload.get('action') not in {'lifecycle_state', 'close_sandbox'}: assert kw['timeout'] == 30
         if state.fail == 'exit': return NS(returncode=1, stdout='synthetic-secret', stderr='synthetic-secret')
         if state.fail == 'json': return NS(returncode=0, stdout='synthetic-secret')
         if state.fail == 'missing': return NS(returncode=0, stdout='{}')
@@ -217,3 +219,45 @@ def test_lifecycle_probe_fields(env, cfg):
     adapter = env.client.lifecycle('conv', cfg); env.fail = 'missing'
     with pytest.raises(ValueError): adapter.container_runs('conv')
     with pytest.raises(ValueError): adapter.close_sandbox(['session'], time.monotonic() + 1)
+def test_review_remote_cancel_with_tasks_failure(env, cfg, monkeypatch):
+    adapter = env.client.lifecycle('conv', cfg); original = adapter.monitor.tasks; calls = []; queries = []
+    def tasks(conv):
+        queries.append(conv)
+        if len(queries) == 1: raise RuntimeError('drill HTTP status 502')
+        return original(conv)
+    monkeypatch.setattr(adapter.monitor, 'tasks', tasks)
+    monkeypatch.setattr(stack.subprocess, 'check_output', lambda args, **kw: calls.append(args))
+    env.status = 'running'; env.boxes = {'synthetic-box': 'run'}; env.idle = False
+    state = {'run_ids': ['run'], 'error_message': '', 'crashes': 1}
+    with stack.execution_guard(adapter, 'conv', state, time.monotonic() + 10, threading.Event()): pass
+    assert not calls
+    assert state['lock_leaks'] == state['hung_or_zombies'] == 0 and not env.boxes
+    assert any(r.url.path.endswith('/cancel') for r in env.calls)
+@pytest.mark.parametrize('action', ['containers', 'workspace', 'close'])
+@pytest.mark.parametrize('mode', ['expired', 'bounded', 'late', 'timeout'])
+def test_review_probe_release_deadline(env, cfg, monkeypatch, action, mode):
+    adapter = env.client.lifecycle('conv', cfg); now = [100.0]; calls = []
+    monkeypatch.setattr(time, 'monotonic', lambda: now[0])
+    adapter.release_by = 99.0 if mode == 'expired' else 101.0
+    def command(args, **kw):
+        calls.append(kw['timeout'])
+        if mode == 'late': now[0] = 102.0
+        if mode == 'timeout': raise subprocess.TimeoutExpired(args, kw['timeout'])
+        return NS(returncode=0, stdout=json.dumps({'session': {'absent': True}} if action == 'close'
+            else {'containers': {}, 'workspace': {'idle': True}}))
+    adapter.owner.run_command = command
+    call = (lambda: adapter.close_sandbox(['session'], 100.5)) if action == 'close' else (
+        lambda: adapter.container_runs('conv')) if action == 'containers' else lambda: adapter.workspace('conv')
+    if mode == 'bounded': call()
+    else:
+        with pytest.raises((TimeoutError, RuntimeError)): call()
+    assert calls == ([] if mode == 'expired' else [.5 if action == 'close' else 1.0])
+def test_review_quiesce_rejects_late_close(env, cfg, monkeypatch):
+    adapter = env.client.lifecycle('conv', cfg); now = [100.0]; adapter.release_by = 101.0
+    monkeypatch.setattr(time, 'monotonic', lambda: now[0]); adapter.monitor.tasks = lambda conv: []
+    def command(args, **kw):
+        close = json.loads(kw['input'])['action'] == 'close_sandbox'
+        if close: now[0] = 102.0
+        return NS(returncode=0, stdout=json.dumps({'session': {'absent': True}} if close else {'containers': {}, 'workspace': {'idle': True}}))
+    adapter.owner.run_command = command
+    with pytest.raises(TimeoutError): stack._quiesce(adapter, 'conv', {'error_message': '', 'sandbox_session_ids': ['session']}, 101.0)
