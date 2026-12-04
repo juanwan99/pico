@@ -2,6 +2,9 @@
 import importlib
 import json
 import sys
+import threading
+import time
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -89,7 +92,7 @@ def test_cap2(harness, doc, events):
     e = evidence(report); assert e['status'] == 'paused' and 0 < e['billed_millipoints'] <= 50000
 @pytest.mark.parametrize('points,count,ok', [('0', 3, True), ('1', 3, False), ('0', 2, False)])
 def test_cap3(harness, doc, points, count, ok):
-    events = [event('run.resume', reason='upstream') for _ in range(count)] + [event('run.resume', reason='api_restart')]
+    events = [event('run.resume', reason='upstream') for _ in range(count)] + [event('run.resume', reason='api.restart')]
     report = harness.run([case(doc, 'CAP3', events=events, points=points)])
     assert report['ok'] is ok; assert evidence(report)['auto_continue_count'] == count
     assert harness.states[0]['reset_token'].startswith('CAP3-')
@@ -121,7 +124,7 @@ def test_outcome_merge(harness, doc, outcome, statuses, status):
     report = harness.run([case(doc, 'CAP1', expected_outcome=outcome, run_status=status, merge_only=True)])
     assert report['ok'] is (status in statuses)
 
-@pytest.mark.parametrize('cid', ['CAP4', 'DR1', 'DR2', 'DR3', 'XL_TTL', 'FB_CONC', *[f'E{i}' for i in range(1, 9)]])
+@pytest.mark.parametrize('cid', ['XL_TTL', 'FB_CONC', *[f'E{i}' for i in range(1, 9)]])
 def test_unsupported(driver, doc, cid):
     with pytest.raises(ValueError, match=cid): driver._supported(case(doc, cid))
 
@@ -228,3 +231,224 @@ def test_real_guard_final_snapshot(harness, driver, offline, doc, monkeypatch, c
         assert json.loads((out / 'billing.json').read_text())
         assert (out / 'artifacts/progress.docx').read_bytes() == harness.ops.files['progress.docx']
         assert (out / 'artifacts/progress.xlsx').read_bytes() == harness.ops.files['progress.xlsx']
+
+@pytest.fixture
+def restart_harness(harness, tmp_path):
+    ops = harness.ops; ops.restarts = []; ops.controls = NS()
+    def configure(c):
+        ctl = ops.controls = NS(client=c, first=threading.Event(), finished=threading.Event(), polls=0, count=0)
+        c.status = 'running'; c.release_by = time.monotonic() + 5
+        c.timeout_s = 5
+        c.client.close = ctl.finished.set
+        def tasks(conv):
+            ctl.polls += 1
+            return [{'latest_run': {'id': '1', 'status': c.status}}] if c.n else []
+        c.tasks = tasks
+        def chat(conv, text, **kw):
+            c.n = 1
+            assert (ctl.first if c.case.get('disconnect', True) else ctl.finished).wait(3)
+            if c.case.get('disconnect', True):
+                if c.case.get('http_status'):
+                    raise httpx.HTTPStatusError('restart stream', request=httpx.Request('GET', 'http://offline'), response=httpx.Response(503))
+                raise httpx.ReadError('restart stream')
+            return ('已完成', .01)
+        c.chat = chat
+        c.workspace = lambda conv: {'idle': c.status != 'running', 'files': []}
+    def restart(target):
+        ctl = ops.controls; c = ctl.client
+        assert target == c.case['restart_target'] and c.status == 'running'
+        root = next(Path(ctl.archive).glob('*/runs/*/*'))
+        for name, raw in ops.files.items():
+            assert (root / 'artifacts' / name).read_bytes() == raw
+        n = ctl.count + 1
+        if n > 1: assert sum(e['payload'].get('reason') == 'api.restart' for e in c.events_list) >= n - 1
+        ops.restarts.append(target); ctl.count = n; ctl.first.set()
+    def health(target='pico-api'):
+        ctl = ops.controls; c = ctl.client
+        assert target == c.case['restart_target']
+        if c.case.get('health_failure'): raise httpx.ConnectError('unhealthy restart')
+        count = ctl.count
+        if count >= c.case.get('end_after', c.case.get('restart_count', 1)):
+            c.status = c.case.get('outcome', 'failed'); ctl.finished.set()
+        else:
+            if not c.case.get('no_resume'): c.events_list.append(event('run.resume', reason='api.restart'))
+            c.events_list.append(event('run.resume', reason='api_restart'))
+    def listing(client, conv):
+        ctl = ops.controls
+        ctl.archive = harness.archive
+        return {'files': [{'path': 'outputs/' + n} for n in ops.files]}
+    ops.configure_client = configure; ops.restart = restart; ops.health = health; ops.list_outputs = listing
+    original = harness.run
+    def run(cases):
+        harness.archive = harness.root / 'archive'
+        return original(cases)
+    harness.root = tmp_path
+    harness.run_restart = run
+    return harness
+
+@pytest.mark.parametrize('port', [18800, 18810, 18820])
+@pytest.mark.parametrize('target,suffix,offset', [('pico-api', 'api', 0), ('pi-runner', 'runner', 2), ('sandbox-worker', 'sb', 1)])
+def test_restart_ops_mapping(special, monkeypatch, port, target, suffix, offset):
+    ops = special.StackOps({'stack': 'offline', 'base': f'http://127.0.0.1:{port}'})
+    calls = []; urls = []
+    monkeypatch.setattr(ops, '_docker', lambda *a, **kw: calls.append((a, kw)))
+    def get(url, **kw):
+        urls.append(url); return httpx.Response(503 if len(urls) == 1 else 200, request=httpx.Request('GET', url))
+    monkeypatch.setattr(special.httpx, 'get', get)
+    ops.restart(target); ops.health(target)
+    assert calls == [(('POST', f'/containers/ruler-offline-{suffix}/restart'), {'params': {'t': 10}})]
+    assert urls == [f'http://127.0.0.1:{port + offset}/health'] * 2
+    for invalid in ('pico-pico-api-1', 'other', '../api'):
+        with pytest.raises(ValueError): ops.restart(invalid)
+        with pytest.raises(ValueError): ops.health(invalid)
+    assert len(calls) == 1
+
+def test_live_outputs_probe(special, monkeypatch, capsys):
+    from pico_orchestrator.true_pi import runner
+    def get(url, **kw):
+        assert url.endswith('/outputs') and 'idle_only' not in kw.get('params', {})
+        assert kw['headers'] == {'x-pico-runner-token': 'synthetic'}
+        return httpx.Response(200, request=httpx.Request('GET', url), json={'files': [{'path': 'outputs/progress.xlsx'}]})
+    monkeypatch.setattr(special.httpx, 'get', get); monkeypatch.setattr(runner, 'runner_token', lambda: 'synthetic')
+    monkeypatch.setattr(sys, 'argv', ['probe', 'own', 'conversation'])
+    def execute(args, **kw):
+        assert args[:4] == ['docker', 'exec', 'ruler-offline-api', 'python']
+        assert kw['timeout'] > 0
+        exec(args[5], {})  # noqa: S102 — offline repository probe
+        return capsys.readouterr().out
+    monkeypatch.setattr(special.subprocess, 'check_output', execute)
+    ops = special.StackOps({'stack': 'offline', 'base': 'http://127.0.0.1:18800'})
+    assert ops.list_outputs(NS(uid='own', release_by=time.monotonic() + 5), 'conversation')['files'][0]['path'] == 'outputs/progress.xlsx'
+
+@pytest.mark.parametrize('cid,outcome', [('CAP4', 'failed'), ('DR1', 'succeeded'), ('DR1', 'failed'), ('DR2', 'succeeded'), ('DR2', 'failed'), ('DR3', 'succeeded'), ('DR3', 'failed')])
+@pytest.mark.parametrize('disconnect', [False, True])
+def test_restart_real_grader(restart_harness, doc, tmp_path, cid, outcome, disconnect):
+    h = restart_harness; h.root = tmp_path
+    report = h.run_restart([case(doc, cid, rounds=1, outcome=outcome, disconnect=disconnect)])
+    e = evidence(report)
+    assert report['ok'], e
+    assert e['restart_count'] == (3 if cid == 'CAP4' else 1)
+    assert e['restart_performed'] and e['service_healthy_after_restart']
+    assert not e.get('crashes') and h.grades[-1]['ok']
+    if cid == 'CAP4': assert e['auto_resume_count'] == 2
+    for name, raw in h.ops.files.items():
+        assert next(Path(report['archive']).glob('runs/*/*/artifacts/' + name)).read_bytes() == raw
+    assert h.ops.controls.polls >= 2
+    assert not any(t.name.startswith('deep-restart-') for t in threading.enumerate())
+
+@pytest.mark.parametrize('mode', ['early', 'overcharge', 'health', 'status_error', 'no_files', 'no_run'])
+def test_restart_counterexamples(restart_harness, doc, tmp_path, mode):
+    h = restart_harness; h.root = tmp_path
+    kw = {'rounds': 1}
+    if mode == 'early': kw['end_after'] = 1
+    if mode == 'overcharge': kw['points'] = '1'
+    if mode == 'health': kw['health_failure'] = True
+    if mode == 'status_error': kw['http_status'] = True
+    if mode in {'no_files', 'no_run'}:
+        configure = h.ops.configure_client
+        def setup(c):
+            configure(c)
+            if mode == 'no_files': h.ops.files.clear()
+            else: c.status = 'failed'; h.ops.controls.first.set()
+        h.ops.configure_client = setup
+    report = h.run_restart([case(doc, 'CAP4', **kw), case(doc, 'CAP1')]) if mode == 'health' else h.run_restart([case(doc, 'CAP4', **kw)])
+    e = evidence(report)
+    assert report['ok'] is (mode == 'status_error')
+    if mode == 'early': assert e['restart_count'] == 1 and e['auto_resume_count'] == 0
+    if mode == 'overcharge': assert e['billing_overcharges'] == 1
+    if mode == 'health':
+        assert e['service_healthy_after_restart'] is False and len(h.grades) == 1
+        assert len(h.ops.restarts) == 1
+    if mode in {'no_files', 'no_run'}: assert not h.ops.restarts
+    assert not any(t.name.startswith('deep-restart-') for t in threading.enumerate())
+
+@pytest.mark.parametrize('mode', ['no_resume', 'before_restart', 'missing_one', 'terminal_before_restart', 'no_error'])
+def test_restart_deadline_and_active_guard(restart_harness, driver, doc, monkeypatch, mode):
+    h = restart_harness; configure = h.ops.configure_client
+    def setup(c):
+        configure(c)
+        if mode == 'no_error': c.run = lambda rid: {'id': rid, 'status': c.status, 'error': ''}
+        if mode == 'missing_one': h.ops.files.pop('progress.xlsx')
+        if mode == 'terminal_before_restart':
+            read = h.ops.read_file
+            def read_and_end(*a):
+                raw = read(*a); c.status = 'failed'; h.ops.controls.first.set(); return raw
+            h.ops.read_file = read_and_end
+        monkeypatch.setattr(driver.cli, '_night_bounds', short)
+    h.ops.configure_client = setup
+    bounds = driver.cli._night_bounds
+    def short(now, meta):
+        start, cutoff, _end = bounds(now, meta)
+        return start, cutoff, now + base.timedelta(seconds=.6)
+    if mode == 'before_restart': h.ops.files.clear()
+    report = h.run_restart([case(doc, 'CAP4', rounds=1, no_resume=mode == 'no_resume')])
+    e = evidence(report)
+    assert not report['ok'] and not h.grades[-1]['ok']
+    assert e['restart_count'] == (1 if mode == 'no_resume' else 3 if mode == 'no_error' else 0)
+    if mode == 'no_resume': assert e['auto_resume_count'] == 0
+    assert not any(t.name.startswith('deep-restart-') for t in threading.enumerate())
+
+def test_restart_independent_rounds(restart_harness, doc):
+    h = restart_harness
+    report = h.run_restart([case(doc, 'DR1')])
+    assert report['ok'] and h.ops.restarts == ['pico-api'] * 2
+    rows = list(Path(report['archive']).glob('runs/*/*/evidence.json'))
+    assert len(rows) == 2 and all(json.loads(p.read_text())['restart_count'] == 1 for p in rows)
+
+@pytest.fixture
+def restart_timing_events():
+    from pico_orchestrator.true_pi.timing import TurnTiming
+    def build(timed):
+        events = []
+        def emit(kind, seconds, **payload):
+            events.append({**event(kind, **payload), 'created_at': (at('22:00') + base.timedelta(seconds=seconds)).isoformat()})
+        for n, complete in enumerate(timed):
+            start = n * 100
+            if n: emit('run.resume', start, reason='api.restart')
+            timing = TurnTiming(start); timing.see('turn_start', {}, start)
+            emit('agent.step', start + 3, phase='model')
+            emit('agent.settled', start + 10)
+            if complete: emit('run.timing', start + 10, **timing.payload(start + 10))
+        return events
+    return build
+
+@pytest.mark.parametrize('timed,expected', [([False, True], None), ([True, True], 20), ([True, False], None), ([False, False, True], None), ([True], 10), ([True, True, True], 30), ([False], None), ([], None)])
+def test_review_restart_timing_segments(driver, restart_timing_events, timed, expected):
+    assert driver.stack._active_seconds(restart_timing_events(timed)) == expected
+
+@pytest.mark.parametrize('timed,expected', [([False, True], None), ([True, True], 20), ([True, False], None), ([False, False, True], None)])
+def test_review_restart_timing_keeps_queue(restart_harness, doc, restart_timing_events, timed, expected):
+    h = restart_harness; configure = h.ops.configure_client
+    def setup(c):
+        configure(c)
+        if c.case['id'] == 'DR1': c.events_list = restart_timing_events(timed)
+    h.ops.configure_client = setup
+    report = h.run_restart([case(doc, 'DR1', rounds=2, outcome='succeeded')])
+    e = evidence(report)
+    assert report['ok'], e
+    rows = [json.loads(p.read_text()) for p in Path(report['archive']).glob('runs/*/*/evidence.json')]
+    assert len(rows) == 2 and all(not row.get('crashes') and row['active_work_seconds'] == expected for row in rows)
+    out = next(Path(report['archive']).glob('runs/DR1/*/observations.json'))
+    assert json.loads(out.read_text())['1']['events'] == restart_timing_events(timed)
+
+@pytest.mark.parametrize('cid', ['DR1', 'CAP4'])
+@pytest.mark.parametrize('disconnect,http_status', [(True, False), (True, True), (False, False)])
+def test_review_restart_elapsed(restart_harness, driver, doc, monkeypatch, cid, disconnect, http_status):
+    h = restart_harness; ticks = [time.monotonic()]
+    configure, restarting = h.ops.configure_client, driver.special.restarting
+    def setup(c):
+        configure(c); chat = c.chat
+        def ask(*a, **kw):
+            ticks[0] += 40; return chat(*a, **kw)
+        c.chat = ask
+    @contextmanager
+    def tracked(*a, **kw):
+        with restarting(*a, **kw) as follow:
+            def finish():
+                answer = follow(); ticks[0] += 20; return answer
+            yield finish
+    h.ops.configure_client = setup
+    monkeypatch.setattr(driver, 'time', NS(monotonic=lambda: ticks[0]))
+    monkeypatch.setattr(driver.special, 'restarting', tracked)
+    report = h.run_restart([case(doc, cid, rounds=1, disconnect=disconnect, http_status=http_status)])
+    assert report['ok'] and evidence(report)['elapsed_seconds'] == (60 if disconnect else .01)

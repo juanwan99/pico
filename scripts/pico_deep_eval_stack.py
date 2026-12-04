@@ -139,6 +139,16 @@ class _StackPico(lte.Pico):
                     return {"phase": "none", "points": "0", "wallet": False, "run_id": rid, "events": 0}
             threading.Event().wait(min(.1, deadline - time.monotonic()))
 def _active_seconds(events):
+    # Each restart creates a fresh TurnTiming origin for the same run_id.
+    segments = [[]]
+    for event in events:
+        if (event.get("type", event.get("kind")) == "run.resume"
+                and event.get("payload", {}).get("reason") == "api.restart"):
+            segments.append([])
+        segments[-1].append(event)
+    seconds = [_active_segment_seconds(segment) for segment in segments]
+    return sum(seconds) if all(value is not None for value in seconds) else None
+def _active_segment_seconds(events):
     # Runtime starts bound buffered ends; retries can arrive after turn_end.
     raw_starts, done = [], None
     for event in events:

@@ -1,4 +1,4 @@
-"""B1-3a: isolated API configuration and fault evidence; no business-code changes."""
+"""B1-3: isolated configuration, faults and restart evidence; no business-code changes."""
 import importlib.util
 import json
 import re
@@ -7,6 +7,7 @@ import threading
 from contextlib import contextmanager
 from decimal import Decimal
 from time import monotonic
+from urllib.parse import urlparse
 
 import httpx
 import pico_deep_eval_stack as stack
@@ -14,7 +15,7 @@ import pico_deep_eval_stack as stack
 spec = importlib.util.spec_from_file_location('deep_fault', stack.ROOT / 'scripts/pico-fault-upstream.py')
 fault = importlib.util.module_from_spec(spec); spec.loader.exec_module(fault)
 def supported(case):
-    return case['id'] in {'CAP1', 'CAP2', 'CAP3'} or case['id'] in {
+    return case['id'] in {'CAP1', 'CAP2', 'CAP3', 'CAP4', 'DR1', 'DR2', 'DR3'} or case['id'] in {
         f'DF{i}_{end}' for i in range(1, 4) for end in ('RECOVER', 'EXHAUST')}
 def accepts(case, status):
     return status in {'pass': {'succeeded'}, 'pause_or_fail_clean': {'paused', 'failed'},
@@ -32,6 +33,12 @@ r = httpx.get(f"{runner_url()}/v1/ws/{key.path()}/file", params={"path": sys.arg
 r.raise_for_status()
 sys.stdout.buffer.write(zip_with_utf8_flag(r.content) if Path(sys.argv[3]).suffix.lower()
                        == ".zip" else r.content)
+'''
+_LIST_OUTPUTS = stack._WORKSPACE_KEY + '''import json, httpx
+r = httpx.get(f"{runner_url()}/v1/ws/{key.path()}/outputs",
+    headers={"x-pico-runner-token": runner_token()}, timeout=5, trust_env=False)
+r.raise_for_status()
+print(json.dumps(r.json()))
 '''
 class StackOps:
     def __init__(self, snapshot):
@@ -51,15 +58,27 @@ class StackOps:
         self._docker('POST', '/containers/create', params={'name': self.api}, json={
             **original['Config'], 'HostConfig': original['HostConfig']})
         self._docker('POST', f'/containers/{self.api}/start')
-    def health(self):
+    def _target(self, target):
+        targets = {'pico-api': ('api', 0), 'sandbox-worker': ('sb', 1), 'pi-runner': ('runner', 2)}
+        if target not in targets: raise ValueError(f'unsupported restart target: {target}')
+        suffix, offset = targets[target]
+        return self.api.removesuffix('api') + suffix, f'http://127.0.0.1:{urlparse(self.base).port + offset}'
+    def restart(self, target):
+        container, _ = self._target(target)
+        self._docker('POST', f'/containers/{container}/restart', params={'t': 10})
+    def list_outputs(self, client, conv):
+        return json.loads(subprocess.check_output(['docker', 'exec', self.api, 'python', '-c',
+            _LIST_OUTPUTS, client.uid, conv], text=True, timeout=stack._remaining(client.release_by)))
+    def health(self, target='pico-api'):
+        _, base = self._target(target)
         deadline = monotonic() + 60
         while True:
             try:
-                r = httpx.get(self.base + '/health', timeout=5, trust_env=False)
+                r = httpx.get(base + '/health', timeout=5, trust_env=False)
                 r.raise_for_status()
                 if r.status_code != 200: raise RuntimeError('isolated API health must be 200')
                 return
-            except (httpx.TransportError, httpx.HTTPStatusError):
+            except (httpx.TransportError, httpx.HTTPStatusError, RuntimeError):
                 if monotonic() >= deadline: raise
                 threading.Event().wait(.1)
     def read_file(self, client, conv, name):
@@ -73,7 +92,7 @@ def capture_missing(ops, client, conv, paths, restored, save):
 
 @contextmanager
 def session(case, client, e, out, stop, ops):
-    if not supported(case):
+    if not supported(case) or case.get('restart_target'):
         yield; return
     original = ops._inspect(); server = thread = None
     config = case.get('fault_config'); uid = client.uid
@@ -119,6 +138,69 @@ def finish(case, out, e, bills):
         e['billed_millipoints'] = float(sum(Decimal(b['points']) * 1000 for b in bills.values()))
     if case['id'] == 'CAP3':
         e['auto_continue_count'] = sum(ev.get('type', ev.get('kind')) == 'run.resume' and
-            ev.get('payload', {}).get('reason') != 'api_restart' for ev in events)
+            ev.get('payload', {}).get('reason') != 'api.restart' for ev in events)
+    if case['id'] == 'CAP4': e['auto_resume_count'] = _resume_count(events)
     if case['id'].endswith('RECOVER'):
         e['recovered'] = e.get('fault_injected_count', 0) >= 2 and e['status'] == 'succeeded'
+
+def _resume_count(events):
+    return sum(ev.get('type', ev.get('kind')) == 'run.resume' and
+               ev.get('payload', {}).get('reason') == 'api.restart' for ev in events)
+
+@contextmanager
+def restarting(case, client, conv, e, out, stop, ops, deadline):
+    if not case.get('restart_target'):
+        yield None; return
+    target = case['restart_target']; done = threading.Event(); lock = threading.Lock(); errors = []
+    e.update(restart_target=target, restart_count=0, restart_performed=False,
+             service_healthy_after_restart=False)
+    def runs():
+        return [t['latest_run'] for t in client.monitor.tasks(conv) if t.get('latest_run')]
+    def active(run): return run['status'] in {'queued', 'preparing', 'running'}
+    def watch():
+        try:
+            while not done.is_set() and not stop.is_set() and monotonic() < deadline:
+                with lock:
+                    rows = runs()
+                    if rows and not active(rows[-1]): return
+                    if rows:
+                        rid = rows[-1]['id']; count = e['restart_count']; ready = False
+                        if count == 0:
+                            paths = {f['path'] for f in ops.list_outputs(client, conv)['files']}
+                            names = ('progress.docx', 'progress.xlsx')
+                            if all('outputs/' + name in paths for name in names):
+                                for name in names:
+                                    raw = ops.read_file(client, conv, 'outputs/' + name)
+                                    for directory in (out / 'artifacts', out / 'artifacts/turns/R01'):
+                                        directory.mkdir(parents=True, exist_ok=True)
+                                        (directory / name).write_bytes(raw)
+                                ready = True
+                        else:
+                            ready = _resume_count(client.monitor.events(rid)) >= count
+                        if (ready and active(client.monitor.run(rid)) and not done.is_set()
+                                and not stop.is_set() and monotonic() < deadline):
+                            e['restart_performed'] = True
+                            ops.restart(target); e['restart_count'] += 1
+                            try: ops.health(target)
+                            except Exception:
+                                e['service_healthy_after_restart'] = False; stop.set(); raise
+                            e['service_healthy_after_restart'] = True
+                            if e['restart_count'] >= case.get('restart_count', 1): return
+                done.wait(.1)
+        except Exception as exc:  # noqa: BLE001 — propagate monitor failures and stop the batch
+            errors.append(exc); stop.set(); client.client.close()
+    def follow():
+        started = monotonic()
+        while not stop.is_set() and monotonic() < deadline:
+            with lock:
+                rows = runs()
+                if rows and all(r['status'] in stack._TERMINAL for r in rows):
+                    return '', monotonic() - started
+            done.wait(.1)
+        raise TimeoutError('restart follow deadline or batch stopped')
+    thread = threading.Thread(target=watch, name=f'deep-restart-{client.uid}')
+    thread.start()
+    try: yield follow
+    finally:
+        done.set(); thread.join()
+        if errors: raise errors[0]
