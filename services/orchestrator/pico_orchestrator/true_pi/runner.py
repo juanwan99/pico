@@ -319,7 +319,8 @@ class RunnerTransport(SubprocessTransport):
             ".pi/settings.json": settings,
         }
         if self.runner.session_seed is not None:
-            seed[f".pico/agent/{self.session_file.name}"] = self.runner.session_seed
+            # Pi migrates agent-root *.jsonl before processing --fork.
+            seed[f".pico/agent/seed/{self.session_file.name}"] = self.runner.session_seed
         system_text = (self.system_prompt_text or "").strip()
         if system_text:
             seed[".pico/agent/SYSTEM.md"] = system_text + "\n"
@@ -349,7 +350,7 @@ class RunnerTransport(SubprocessTransport):
         # Official fork relocates cwd; later turns resume the same official session id.
         if self.runner.session_id is not None:
             if self.runner.session_seed is not None:
-                args.extend(["--fork", f"{WS_AGENT}/{self.session_file.name}"])
+                args.extend(["--fork", f"{WS_AGENT}/seed/{self.session_file.name}"])
             args.extend(["--session-id", self.runner.session_id])
         elif self.session_file is not None:
             args.extend(["--session", f"{WS_SESSION}/{self.session_file.name}"])

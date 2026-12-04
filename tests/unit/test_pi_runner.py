@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from typing import Any
 
@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "services"))
 
 from pi_runner.app import Runner, build_control_app
-from pi_runner.policy import RunnerSettings
+from pi_runner.policy import SEED_PREFIXES, RunnerSettings, safe_relpath
 from pi_runner.policy import WorkspaceKey as ControlWorkspaceKey
 from pico_orchestrator.true_pi import runner as tp_runner
 from pico_orchestrator.true_pi.runner import (
@@ -156,6 +156,24 @@ def test_transport_turns_builtins_on_in_box(tmp_path: Path, monkeypatch) -> None
     assert args[args.index("--session-dir") + 1] == "/workspace/.pico/session"
     assert args[args.index("--session") + 1] == "/workspace/.pico/session/tree.jsonl"
     assert args[args.index("-e") + 1] == "/opt/pico/true_pi_bridge/pico-gateway-tools.ts"
+
+
+@pytest.mark.parametrize("sidebar", [False, True])
+def test_transport_without_session_seed_does_not_fork(tmp_path: Path, sidebar: bool) -> None:
+    t = _transport(tmp_path, session_file=tmp_path / "pico.jsonl")
+    if sidebar:
+        t.runner.session_id = t.runner.key.conv
+    assert t.runner.session_seed is None
+    t.prepare_agent_home()
+    assert not any(path.endswith(".jsonl") for path in t._seed)
+    args = t.pi_args()
+    assert "--fork" not in args
+    if sidebar:
+        assert "--session" not in args
+        assert args[args.index("--session-id") + 1] == t.runner.key.conv
+    else:
+        assert "--session-id" not in args
+        assert args[args.index("--session") + 1] == "/workspace/.pico/session/pico.jsonl"
 
 
 def test_transport_box_env_has_no_real_key(tmp_path: Path, monkeypatch) -> None:
@@ -835,8 +853,20 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
                 if any(isinstance(peer, RunnerTransport) for peer in peers[:-1]):
                     assert "--fork" not in command  # Keep the box's newer official session.
                     assert self.runner.session_seed is None
+                    assert "--session" not in command
+                    assert not any(path.endswith(".jsonl") for path in self._seed)
                 else:
                     rel = command[command.index("--fork") + 1].removeprefix("/workspace/")
+                    seed_path = PurePosixPath(rel)
+                    # Pi migrates agent-root *.jsonl before processing --fork.
+                    assert seed_path.is_relative_to(".pico/agent")
+                    assert seed_path.parent != PurePosixPath(".pico/agent")
+                    assert rel == f".pico/agent/seed/{self.session_file.name}"
+                    assert safe_relpath(rel, prefixes=SEED_PREFIXES) == seed_path
+                    assert not any(
+                        PurePosixPath(path).parent == PurePosixPath(".pico/agent")
+                        for path in self._seed if path.endswith(".jsonl")
+                    )
                     assert self._seed.get(rel) == host_session.read_text()
                     assert "蓝色主题" in self._seed[rel]
             if active_failure == "queue":
