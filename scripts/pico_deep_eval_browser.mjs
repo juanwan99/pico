@@ -12,7 +12,7 @@ export async function executeBrowserCase(payload, deps = {}) {
   const now = deps.now ?? (() => performance.now()), started = now(), deadline = started + payload.timeout_s * 1000;
   const secrets = [password], abort = new AbortController(), tracker = createSseProxyTracker(payload.pico_ui_base);
   const root = path.join(payload.out_dir, 'browser'), output = path.join(payload.out_dir, 'artifacts');
-  let browser, context, page, rawHarPath, token, conversation_id, expectDisconnect, monitor, contextNo = 0;
+  let browser, context, page, rawHarPath, token, conversation_id, expectDisconnect, monitor, contextNo = 0, stage = 'launch', failureSaved = false;
   const run_statuses = {}, versions = [], sent = [], entries = [], pages = [], evidence = {};
   const terminal = new Set(['succeeded', 'failed', 'paused', 'cancelled', 'canceled', 'stopped', 'aborted', 'interrupted']);
   const workDeadline = deadline - Math.min(30000, payload.timeout_s * 200);
@@ -41,6 +41,14 @@ export async function executeBrowserCase(payload, deps = {}) {
   const api = (suffix, binary = false) => request(new URL(`/api/pico/v1/${suffix}`, payload.pico_ui_base),
     { headers: { authorization: `Bearer ${token}` } }, binary);
   const artifacts = async () => (await api(`artifacts?conversation_id=${encodeURIComponent(conversation_id)}`)).artifacts;
+  async function saveFailure(error, screenshot = false) {
+    const report = sanitizeHar({ ...evidence, ...tracker.snapshot(), status: 'failed', stage, message: error.message, conversation_id, run_ids: Object.keys(run_statuses), run_statuses }, secrets);
+    if (screenshot && page && context) {
+      try { await bounded(() => page.screenshot({ path: path.join(root, `${payload.case_id}-failed.png`), fullPage: true, timeout: Math.min(5000, left(true) / 4) }), true); }
+      catch (captureError) { report.screenshot_error = sanitizeHar(captureError.message, secrets); }
+    }
+    await fs.writeFile(path.join(root, 'failure.json'), JSON.stringify(report)); failureSaved = true;
+  }
   async function closeContext() {
     const closing = context; context = undefined;
     await bounded(async () => { try { await closing.close(); } finally { try {
@@ -50,6 +58,7 @@ export async function executeBrowserCase(payload, deps = {}) {
     } finally { await fs.unlink(rawHarPath); } } }, true);
   }
   async function openContext() {
+    stage = 'sso';
     rawHarPath = path.join(root, `raw-${++contextNo}.har`);
     context = await bounded(() => browser.newContext({ recordHar: { path: rawHarPath, content: 'omit' } }));
     context.setDefaultTimeout(left()); page = await bounded(() => context.newPage());
@@ -96,29 +105,28 @@ export async function executeBrowserCase(payload, deps = {}) {
     await bounded(() => page.locator('[data-testid="main-delivery-item"]').first().waitFor({ state: 'visible' }));
   }
   async function snapshot() {
-    await showDelivery();
+    stage = 'history'; await showDelivery();
     const close = page.getByRole('button', { name: '关闭预览', exact: true });
     if (await bounded(() => close.count())) await bounded(() => close.click());
     const chains = page.locator('[data-testid="pico-thinking-chain"][data-expanded="false"]');
     for (let i = await bounded(() => chains.count()); i > 0; i--) await bounded(() => chains.first().click());
     const view = await bounded(() => page.evaluate(() => ({
       messages: [...document.querySelectorAll('.message-render:has(.agent-turn)')].map(e => [e.id, e.querySelector('.text-message')?.textContent.trim() || '']),
-      steps: [
-        ...[...document.querySelectorAll('section[aria-label="执行步骤"] li p:first-child, .tool-status-text')].map(e => e.textContent.trim()),
-        ...[...document.querySelectorAll('[data-testid="pico-thinking-chain-body"]')].flatMap(e => e.textContent.split('\n').map(line => line.trim())),
-      ].filter(Boolean),
+      steps: ['section[aria-label="执行步骤"] li p:first-child', '.tool-status-text', '[data-testid="pico-thinking-chain-body"]'].flatMap(source => [...document.querySelectorAll(source)].flatMap(e =>
+        (source.includes('thinking-chain') && e.children.length ? [...e.children] : [e]).flatMap(node => node.textContent.split('\n').map(line => line.trim()).filter(Boolean).map(line => JSON.stringify([source, e.closest('.message-render')?.id || '', line]))))),
       files: [...document.querySelectorAll('[data-testid="main-delivery-item"] p[title]')].map(e => e.title),
     })));
     view.events = []; for (const rid of Object.keys(run_statuses)) view.events.push(...(await api(`runs/${encodeURIComponent(rid)}/events`)).events.map(e => JSON.stringify(e)));
     view.ids = (await artifacts()).map(a => a.id); return view;
   }
   async function history(before) {
+    stage = 'history';
     if (new URL(page.url()).pathname !== `/c/${conversation_id}`) throw new Error('conversation changed');
     for (const prompt of sent) await bounded(() => page.getByText(prompt, { exact: true }).first().waitFor({ state: 'visible' }));
     if (!before.messages.length || !before.steps.length || !before.files.length || !before.events.length) throw new Error('recovered history incomplete');
     while (left() > 0) {
       const after = await snapshot();
-      if (!before.messages.some(([id, text]) => !after.messages.some(([other, content]) => id === other && content.startsWith(text))) && !['steps', 'files', 'events', 'ids'].some(k => before[k].some((v, i) => k === 'steps' ? after[k][i] !== v : !after[k].includes(v)))) { evidence.history_intact = true; return; }
+      if (!before.messages.some(([id, text]) => !after.messages.some(([other, content]) => id === other && content.startsWith(text))) && !['steps', 'files', 'events', 'ids'].some(k => before[k].some(v => k === 'steps' ? after[k].filter(x => x === v).length < before[k].filter(x => x === v).length : !after[k].includes(v)))) { evidence.history_intact = true; return; }
       await pause();
     }
     throw new Error('recovered history incomplete');
@@ -134,6 +142,7 @@ export async function executeBrowserCase(payload, deps = {}) {
   async function capture(rows, folder, historical = false) {
     await fs.mkdir(folder, { recursive: true });
     for (const artifact of rows) {
+      stage = 'preview';
       const content = `artifacts/${encodeURIComponent(artifact.id)}/content`, pathname = `/api/pico/v1/${content}`, pane = historical || /\.(py|csv|json)$/.test(artifact.title);
       await showDelivery();
       if (await page.getByRole('button', { name: '关闭预览', exact: true }).count()) await bounded(() => page.getByRole('button', { name: '关闭预览', exact: true }).click());
@@ -155,6 +164,7 @@ export async function executeBrowserCase(payload, deps = {}) {
       } finally { if (inline) page.off('response', observe); }
       if (await bounded(() => page.locator('[data-testid="artifact-action-error"]').isVisible())) throw new Error('artifact preview failed');
       if (pane && !/\.(docx|xlsx|pptx)$/.test(artifact.title) && !(await bounded(() => page.locator('[data-testid="artifact-inline-preview"]').textContent())).trim()) throw new Error('empty text preview');
+      stage = 'download';
       const [{ response: downloaded }] = await bounded(() => Promise.all([Promise.race([
         page.waitForResponse(r => new URL(r.url()).pathname === pathname && new URL(r.url()).searchParams.get('download') === 'true', { timeout: left() }).then(response => ({ response })),
         page.waitForEvent('download', { timeout: left() }).then(download => ({ download })),
@@ -176,12 +186,14 @@ export async function executeBrowserCase(payload, deps = {}) {
         const before = new Set((await api(`tasks${conversation_id ? `?conversation_id=${encodeURIComponent(conversation_id)}` : ''}`)).tasks.map(t => t.latest_run?.id));
         await bounded(async () => (await messageInput(page)).waitFor({ state: 'visible' }));
         if (turn.attachments?.length) {
+          stage = 'upload';
           await bounded(() => page.locator('input[type="file"]').setInputFiles(turn.attachments));
           await bounded(() => page.waitForFunction(names => names.every(name => { const chip = [...document.querySelectorAll('[data-testid="composer-attached-file"]')].find(e => e.dataset.filename === name); return chip && !chip.querySelector('svg.spinner'); }), turn.attachments.map(file => path.basename(file))));
         }
-        await bounded(() => sendPrompt(page, turn.prompt)); sent.push(turn.prompt);
+        stage = 'send'; await bounded(() => sendPrompt(page, turn.prompt)); sent.push(turn.prompt);
         const roundIds = new Set(); let stopping = false;
         while (true) {
+          stage = 'run';
           await monitor();
           const urlId = new URL(page.url()).pathname.match(/^\/c\/([^/]+)$/)?.[1];
           if (!conversation_id && urlId && urlId !== 'new') { conversation_id = urlId; await ack({ type: 'session', conversation_id }); }
@@ -196,7 +208,7 @@ export async function executeBrowserCase(payload, deps = {}) {
           const done = roundIds.size > 0 && [...roundIds].every(rid => terminal.has(run_statuses[rid]));
           if (payload.case_id === 'E3' && !done && roundIds.size && !evidence.refreshed_mid_run &&
               (await artifacts()).some(a => a.title === 'progress.docx')) {
-            const beforeRefresh = await snapshot(); expectDisconnect(); await bounded(() => page.reload({ waitUntil: 'domcontentloaded' }));
+            const beforeRefresh = await snapshot(); expectDisconnect(); await bounded(() => page.goto(new URL(`/c/${conversation_id}`, payload.pico_ui_base).href, { waitUntil: 'domcontentloaded' }));
             await history(beforeRefresh); evidence.refreshed_mid_run = evidence.same_session_reconnected = true;
           }
           if (payload.case_id === 'E5' && index === 0 && !stopping && roundIds.size && !done) {
@@ -235,6 +247,7 @@ export async function executeBrowserCase(payload, deps = {}) {
         evidence.versions_verified = ['v1', 'v2', 'v3', 'v4'];
       }
       evidence.preview_ok = evidence.download_ok = true;
+      stage = 'events';
       const records = [];
       for (const rid of Object.keys(run_statuses)) records.push({ events: (await api(`runs/${encodeURIComponent(rid)}/events`)).events });
       await monitor(); Object.assign(evidence, summarizeRunEvents(records), tracker.snapshot(), { conversation_id, run_ids: Object.keys(run_statuses),
@@ -242,13 +255,17 @@ export async function executeBrowserCase(payload, deps = {}) {
       const screenshot = path.join(root, `${payload.case_id}-final.png`);
       await bounded(() => page.screenshot({ path: screenshot, fullPage: true }));
       if (!(await fs.stat(screenshot)).size) throw new Error('empty final screenshot');
+      stage = 'network'; await monitor(); Object.assign(evidence, tracker.snapshot());
+      if (evidence.sse_disconnects || evidence.proxy_errors) throw new Error('unexpected SSE disconnect or proxy error');
+    } catch (error) { await saveFailure(error, true); throw error;
     } finally {
+      stage = 'cleanup';
       try { if (context) await closeContext(); }
       finally { if (browser) await bounded(() => browser.close(), true); }
     }
     if (left(true) <= 0) throw new Error('browser deadline exceeded');
     return sanitizeHar({ ...evidence, elapsed_seconds: (now() - started) / 1000 }, secrets);
-  } catch { throw new Error('browser case execution failed'); }
+  } catch (error) { if (!failureSaved) await saveFailure(error); throw new Error(sanitizeHar(error.message, secrets)); }
 }
 if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity }), lines = input[Symbol.asyncIterator]();
