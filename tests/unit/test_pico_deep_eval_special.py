@@ -393,3 +393,39 @@ def test_restart_independent_rounds(restart_harness, doc):
     assert report['ok'] and h.ops.restarts == ['pico-api'] * 2
     rows = list(Path(report['archive']).glob('runs/*/*/evidence.json'))
     assert len(rows) == 2 and all(json.loads(p.read_text())['restart_count'] == 1 for p in rows)
+
+@pytest.fixture
+def restart_timing_events():
+    from pico_orchestrator.true_pi.timing import TurnTiming
+    def build(timed):
+        events = []
+        def emit(kind, seconds, **payload):
+            events.append({**event(kind, **payload), 'created_at': (at('22:00') + base.timedelta(seconds=seconds)).isoformat()})
+        for n, complete in enumerate(timed):
+            start = n * 100
+            if n: emit('run.resume', start, reason='api.restart')
+            timing = TurnTiming(start); timing.see('turn_start', {}, start)
+            emit('agent.step', start + 3, phase='model')
+            emit('agent.settled', start + 10)
+            if complete: emit('run.timing', start + 10, **timing.payload(start + 10))
+        return events
+    return build
+
+@pytest.mark.parametrize('timed,expected', [([False, True], None), ([True, True], 20), ([True, False], None), ([False, False, True], None), ([True], 10)])
+def test_review_restart_timing_segments(driver, restart_timing_events, timed, expected):
+    assert driver.stack._active_seconds(restart_timing_events(timed)) == expected
+
+@pytest.mark.parametrize('timed,expected', [([False, True], None), ([True, True], 20)])
+def test_review_restart_timing_keeps_queue(restart_harness, doc, restart_timing_events, timed, expected):
+    h = restart_harness; configure = h.ops.configure_client
+    def setup(c):
+        configure(c)
+        if c.case['id'] == 'DR1': c.events_list = restart_timing_events(timed)
+    h.ops.configure_client = setup
+    report = h.run_restart([case(doc, 'DR1', rounds=2, outcome='succeeded')])
+    e = evidence(report)
+    assert report['ok'], e
+    rows = [json.loads(p.read_text()) for p in Path(report['archive']).glob('runs/*/*/evidence.json')]
+    assert len(rows) == 2 and all(not row.get('crashes') and row['active_work_seconds'] == expected for row in rows)
+    out = next(Path(report['archive']).glob('runs/DR1/*/observations.json'))
+    assert json.loads(out.read_text())['1']['events'] == restart_timing_events(timed)
