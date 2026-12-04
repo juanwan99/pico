@@ -1,16 +1,23 @@
-# Pico 深度测试 V2.1 · A2（Refs #1506）
+# Pico 深度测试 V2.1（Refs #1506）
 
 本目录只定义题库与匿名合成输入，不执行模型请求、浏览器访问或账本写入。
 `cases.json` 是新增题的执行定义真源；`generators.py` 产出输入及隐藏的 `truth.json`；验收在 `tests/unit/test_pico_deep_eval_cases.py`。旧题继续读 `testdata/pico-ruler/` 与 `testdata/longtask-eval/`，不复制旧题数据。
 
 | 组 / 夜 | 新增变体（共29题） |
 |---|---|
-| C / 5 | XL30、XL60_MULTI、XL60_SINGLE、XL_TTL |
+| C / 5 | XL30、XL60_MULTI |
+| C / 6 | XL60_SINGLE、XL_TTL |
 | CAP / 1 | CAP1–CAP4 |
 | D_FAULT / 1 | DF1_RECOVER、DF1_EXHAUST、DF2_RECOVER、DF2_EXHAUST、DF3_RECOVER、DF3_EXHAUST |
 | D_RESTART / 1 | DR1–DR3 |
 | F / 2 | FB1–FB3、FB_CONC |
 | E / 2 | E1–E8 |
+
+6 晚排程：第1晚 CAP/DF/DR；第2晚 F/E；第3晚已有 R/A/B；第4晚已有 N 50 run（并发固定2）；第5晚 XL30/XL60_MULTI/已有 LX；第6晚 XL60_SINGLE/XL_TTL。旧题读取与执行驱动留给 B1-2，此处不复制定义。
+
+`python3 scripts/pico-deep-eval.py --night 6 --dry-run` 可离线预览新增题排程及当前守门结果。
+支持 `--night 1–6`、`--cases ID1,ID2`（与夜次取交集，保持题库顺序）、`--archive-dir PATH`、`--min-mem-mb INT`（默认8192）、`--precheck-cmd CMD`（可选，非shell执行，30秒超时）。外部前置命令负责确认无阅卷任务及宿主负载正常，退出非0即拒绝。
+时间统一为 `Asia/Shanghai`；纯函数接受带时区的datetime。dry-run展示每题预计时长对应的当前守门结果，即使拒绝也退出0，不创建归档或执行任务；未知ID/空题单报错。实际入口守门失败退出非0，通过也明确提示B1-2执行驱动待接入并退出非0，不伪造成功。未配外部命令时仅跳过该项，不代表已核查阅卷队列。
 
 系统可靠性零容忍：崩溃、卡死、僵尸/锁残留、损坏/丢产物、假交付、断线/刷新/重启丢结果且无明确说明、失败/中止误扣、compaction_failed，任何一次均留run_id与原始证据，不能被复跑覆盖。`fail_clean` 要明确人话失败、保留中间产物、失败轮零扣费且可续问；`pause_or_fail_clean` 也允许有清晰暂停提示且能续做；`pass_or_fail_clean` 两种结局均需满足可靠性红线。
 题目做对率另报：R+A≥90%、B≥85%、C≥83%且压缩100%成功、N每题≥9/10且无连续两败、F功能≥5/6且并发/满员100%、E≥7/8且链路零异常与对账零误差。期望干净失败不等于交付成功，按预先定义的故障题验收单列统计。
@@ -28,4 +35,4 @@
 A3/A4接口：新增checkers.py公开 `grade_case`，接收本题定义、产物目录、隐藏truth与执行证据，返回逐项硬验结果；本步不实现checker。`required_artifacts` 为路径/通配模式；XL30诊断须精确覆盖truth中的18班，不能只匹配一份文件。失败题验证中间成果及收尾证据，不要求完整成品。每轮版本快照、四格式条款与数字由后续checker核验。
 B接口：只把生成的CSV/XLSX与按turns声明的附件交给模型，绝不上传truth；XL30首轮发scores.csv，E1首轮发e1_scores.xlsx，E6首轮发三份dirty CSV。CAP2从 `testdata/pico-ruler/R04.json` 读取原始prompt再执行，不让模型猜题或复制另一份题源；CAP1将实际入口的PICO_RUN_MAX_SECONDS（delivery）与PICO_RUN_DURABLE_MAX_SECONDS（durable）均设300，不使用仅服务直接短答的short配置。实测必须证明命中对应墙钟/spend_cap/续跑次数上限，未撞到不能算过。
 B须在DR/CAP重启前捕获已落中间文件，故障桩每题使用独立reset_token；DF均先放行5次并拦截全模型；各状态题结束恢复配置后才能开下题。FB_CONC的3路会话与第4路拒绝在题内执行，外层仍单跑；E3/E4/E5交互、E8含自身结算后的个人账逐行对账与reconciliation.csv均由执行器采证，不把账本或凭据交给模型。
-B严格使用北京时间22:00–06:00，预计结束超过05:45不开跑，N并发固定2；开跑前无阅卷任务、MemAvailable≥8GB。XL30/XL60按实际活跃制作时间验≥30m/≥60m（非等待凑时）。XL_TTL静置2400秒跨浏览器SESSION_TTL_S=1800，期间不发浏览器保活；第二轮以首轮session_id/window_id续用原policy_url任务，经正常沙箱入口自然回收过期会话并重建浏览器。B独立采集静置时间、TTL配置、旧会话过期/回收日志、旧/新session_id与window_id、原URL再次浏览成功回执及截图路径到ttl_browser.json，A3据原始证据硬验；仅文件续改或模型自述、手动销毁/重启模拟过期均不算过。证据归档ECS `/data/pico-deep-eval/<时间戳>/`，统筹复核前不销毁。A3/A4/B合入前禁止开任何实测轮次。
+B严格使用北京时间22:00–03:45，03:30起停止派发新run，预计结束超过03:50也不开跑，最迟03:50释放全部进程与资源；避开04:00–05:55维护窗。结束跨过03:50或落入维护窗标记`window_overlap`并停止后续队列，不计入主可靠性统计（执行/报表由后续步接入）。N并发固定2；开跑前无阅卷任务、MemAvailable≥8GB。XL30/XL60按实际活跃制作时间验≥30m/≥60m（非等待凑时）。XL_TTL静置2400秒跨浏览器SESSION_TTL_S=1800，期间不发浏览器保活；第二轮以首轮session_id/window_id续用原policy_url任务，经正常沙箱入口自然回收过期会话并重建浏览器。B独立采集静置时间、TTL配置、旧会话过期/回收日志、旧/新session_id与window_id、原URL再次浏览成功回执及截图路径到ttl_browser.json，A3据原始证据硬验；仅文件续改或模型自述、手动销毁/重启模拟过期均不算过。证据归档ECS `/data/pico-deep-eval/<时间戳>/`，统筹复核前不销毁。A3/A4/B合入前禁止开任何实测轮次。

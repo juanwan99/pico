@@ -31,7 +31,7 @@ def load_cases(path=None):
             raise ValueError("empty or duplicate case id")
         seen.add(cid)
         integers = [case[k] for k in ("night", "rounds", "concurrency", "estimated_minutes")]
-        if any(type(v) is not int or v <= 0 for v in integers) or case["night"] > 5:
+        if any(type(v) is not int or v <= 0 for v in integers) or case["night"] > 6:
             raise ValueError(f"{cid}: invalid scheduling fields")
         if type(case["state_mutating"]) is not bool or (case["state_mutating"]
                                                        and case["concurrency"] != 1):

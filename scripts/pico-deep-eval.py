@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""#1506 B1-1: offline night plan and dispatch gates; execution follows in B1-2."""
+
+import argparse
+import importlib.util
+import shlex
+import subprocess
+import sys
+from datetime import datetime, time, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parents[1]
+BJ = ZoneInfo("Asia/Shanghai")
+_spec = importlib.util.spec_from_file_location(
+    "deep_eval_generators", ROOT / "testdata/deep-eval/generators.py")
+_generators = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_generators)
+load_cases = _generators.load_cases
+
+
+def _night_bounds(now, meta):
+    """Use an aware timestamp and the night beginning on/before it, in Beijing."""
+    local = now.astimezone(BJ)
+    start = datetime.combine(local.date(), time.fromisoformat(meta["night_window_bj"][0]), BJ)
+    if local < start:
+        start -= timedelta(days=1)
+    end = datetime.combine(start.date() + timedelta(days=1),
+                           time.fromisoformat(meta["night_window_bj"][1]), BJ)
+    return local, start, end
+
+
+def in_night_window(now, meta):
+    local, start, end = _night_bounds(now, meta)
+    return start <= local <= end
+
+
+def can_dispatch(now, estimated_minutes, meta):
+    local, _, end = _night_bounds(now, meta)
+    if not in_night_window(now, meta):
+        return False, "outside night window (Asia/Shanghai)"
+    cutoff = datetime.combine(end.date(), time.fromisoformat(meta["cutoff_bj"]), BJ)
+    if local >= cutoff:
+        return False, f"cutoff reached: {cutoff.isoformat()}"
+    hard_stop = datetime.combine(end.date(), time.fromisoformat(meta["hard_stop_bj"]), BJ)
+    if local + timedelta(minutes=estimated_minutes) > hard_stop:
+        return False, f"estimated end exceeds hard_stop: {hard_stop.isoformat()}"
+    return True, "time gates passed"
+
+
+def is_window_overlap(ended_at, meta):
+    local, _, end = _night_bounds(ended_at, meta)
+    hard_stop = datetime.combine(end.date(), time.fromisoformat(meta["hard_stop_bj"]), BJ)
+    maintenance_start, maintenance_end = map(time.fromisoformat, meta["maintenance_window_bj"])
+    return local > hard_stop or maintenance_start <= local.time() <= maintenance_end
+
+
+def read_mem_available_mb(meminfo_path="/proc/meminfo"):
+    for line in Path(meminfo_path).read_text(encoding="utf-8").splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) // 1024
+    raise ValueError(f"{meminfo_path}: missing MemAvailable field")
+
+
+def run_precheck(cmd=None):
+    if not cmd:
+        return True, "precheck not configured"
+    try:
+        result = subprocess.run(shlex.split(cmd), capture_output=True, text=True,
+                                timeout=30, check=False)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        return False, f"precheck failed: {exc}"
+    if result.returncode != 0:
+        return False, f"precheck exit {result.returncode}: {result.stderr or result.stdout}"
+    return True, "precheck passed"
+
+
+def check_dispatch_gates(now, estimated_minutes, meta, *, min_mem_mb=8192,
+                         mem_reader=read_mem_available_mb, precheck=run_precheck):
+    ok, reason = can_dispatch(now, estimated_minutes, meta)
+    if not ok:
+        return ok, reason
+    try:
+        available = mem_reader()
+    except (OSError, ValueError) as exc:
+        return False, f"MemAvailable unavailable: {exc}"
+    if available < min_mem_mb:
+        return False, f"MemAvailable {available} MB < {min_mem_mb} MB"
+    ok, reason = precheck()
+    if ok:
+        ok, time_reason = can_dispatch(datetime.now(BJ), estimated_minutes, meta)
+        if not ok:
+            return False, time_reason
+    return ok, f"MemAvailable {available} MB; {reason}"
+
+
+def build_night_plan(doc, *, night=None, case_ids=None):
+    if case_ids is not None:
+        unknown = set(case_ids) - {case["id"] for case in doc["cases"]}
+        if unknown:
+            raise ValueError(f"unknown case_id: {', '.join(sorted(unknown))}")
+    plan = [case for case in doc["cases"]
+            if (night is None or case["night"] == night)
+            and (case_ids is None or case["id"] in case_ids)]
+    if not plan:
+        raise ValueError("empty night plan: no cases match the selection")
+    return plan
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--night", type=int, choices=range(1, 7))
+    parser.add_argument("--cases", help="comma-separated case IDs")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--archive-dir", type=Path, default=Path("/data/pico-deep-eval"))
+    parser.add_argument("--min-mem-mb", type=int, default=8192)
+    parser.add_argument("--precheck-cmd", help="external check; timeout 30s; no shell")
+    args = parser.parse_args(argv)
+    doc = load_cases()
+    ids = None if args.cases is None else [c.strip() for c in args.cases.split(",") if c.strip()]
+    try:
+        plan = build_night_plan(doc, night=args.night, case_ids=ids)
+    except ValueError as exc:
+        parser.error(str(exc))
+    print(f"archive_dir={args.archive_dir}")
+    print("night/id/rounds/concurrency/state_mutating/estimated_minutes")
+    for case in plan:
+        print("/".join(str(case[k]).lower() if k == "state_mutating" else str(case[k]) for k in
+                       ("night", "id", "rounds", "concurrency", "state_mutating",
+                        "estimated_minutes")))
+        now = datetime.now(BJ)
+        ok, reason = check_dispatch_gates(
+            now, case["estimated_minutes"], doc["meta"], min_mem_mb=args.min_mem_mb,
+            mem_reader=read_mem_available_mb, precheck=lambda: run_precheck(args.precheck_cmd))
+        print(f"checked_at={now.isoformat()} gate={'allow' if ok else 'reject'}: {reason}")
+        if not args.dry_run and not ok:
+            print(f"dispatch rejected: {case['id']}: {reason}", file=sys.stderr)
+            return 2
+    if args.dry_run:
+        return 0
+    print("B1-2 execution driver pending; no runs executed", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

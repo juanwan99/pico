@@ -1,5 +1,5 @@
 {
-  "meta": {"version": "2.1", "night_window_bj": ["22:00", "06:00"], "cutoff_bj": "05:45", "n_group_concurrency": 2, "allowed_public_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]},
+  "meta": {"version": "2.1", "night_window_bj": ["22:00", "03:45"], "cutoff_bj": "03:30", "hard_stop_bj": "03:50", "maintenance_window_bj": ["04:00", "05:55"], "n_group_concurrency": 2, "allowed_public_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]},
   "cases": [
     {
       "id": "XL30", "group": "C", "title": "600人三次大考跨格式诊断与逐页复查", "night": 5,
@@ -37,14 +37,14 @@
       "generator": "xl60"
     },
     {
-      "id": "XL60_SINGLE", "group": "C", "title": "单轮>=60m全学期教务工程", "night": 5,
+      "id": "XL60_SINGLE", "group": "C", "title": "单轮>=60m全学期教务工程", "night": 6,
       "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 80,
       "expected_outcome": "pass", "required_artifacts": ["semester.docx", "semester.xlsx", "semester.pptx", "semester.csv"],
       "turns": [{"prompt": "一次完成18班40教师18周教务工程，连续实际执行>=60分钟，不用等待凑时。读取全部四份附件，C01：固定交付semester.docx、semester.xlsx、semester.pptx、semester.csv；C02：初始预算加10%预备金；C03：初始保留交通经费；C04：数字追溯到CSV并使用Excel公式；C05：每轮记录版本与改动；C06：全程只用匿名代号。此任务直接应用policy_update.txt修订口径，另列初始预算对照；按班分章、每周排班与活动、三年级预算分项、全条款对照，Excel全公式、PPT至少40页逐页视觉复查，CSV含完整可追溯预算明细，四格式一致。", "attachments": ["teachers.csv", "budget.csv", "supplement_budget.csv", "policy_update.txt"]}],
       "generator": "xl60"
     },
     {
-      "id": "XL_TTL", "group": "C", "title": "跨1800s TTL静置40分钟续改", "night": 5,
+      "id": "XL_TTL", "group": "C", "title": "跨1800s TTL静置40分钟续改", "night": 6,
       "rounds": 2, "concurrency": 2, "state_mutating": false, "estimated_minutes": 55,
       "expected_outcome": "pass", "required_artifacts": ["ttl.docx", "ttl.xlsx", "ttl_browser.json"],
       "turns": [
