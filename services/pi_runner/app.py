@@ -217,7 +217,7 @@ class Runner:
         ws.mkdir(mode=0o755, exist_ok=True)
         with contextlib.suppress(OSError):
             os.lchown(ws, fsafe.WS_UID, fsafe.WS_UID)
-        for sub in ("attachments", "outputs", ".pico/agent", ".pico/session", ".pi"):
+        for sub in ("attachments", "outputs", "work", ".pico/agent", ".pico/session", ".pi"):
             fsafe.ensure_dirs(ws, sub)
         if with_memory:
             mem = key.memory_dir(root)

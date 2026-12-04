@@ -143,37 +143,6 @@ function visibleAllowlist(): Set<ToolName> {
   return new Set(ALLOWED.filter((name) => want.has(name)));
 }
 
-function registerTool(
-  pi: ExtensionAPI,
-  name: ToolName,
-  description: string,
-  parameters: ReturnType<typeof Type.Object>,
-  ends?: (args: Record<string, unknown>) => boolean,
-) {
-  if (!visibleAllowlist().has(name)) {
-    return;
-  }
-  pi.registerTool({
-    name,
-    label: name,
-    description,
-    parameters,
-    // Upstream compat shim: some models send `null` for a no-arg call, which
-    // Pi's schema check rejects before execute ("root: must be object").
-    prepareArguments: (args: unknown) =>
-      (args && typeof args === "object" ? args : {}) as any,
-    async execute(_toolCallId, params, signal) {
-      const args = (params || {}) as Record<string, unknown>;
-      const out = await callGateway(name, args, signal);
-      if (!out.ok) {
-        return textResult({ error: out.error, code: out.code, tool: name });
-      }
-      const result = toolResult(out.result ?? {});
-      return ends?.(args) ? { ...result, terminate: true } : result;
-    },
-  });
-}
-
 // #1342: page hands are no use before a page is open. They stay registered (the
 // gateway contract is unchanged) but off the model's tool list until
 // sandbox_browser_open succeeds in this session. Mirror of
@@ -238,7 +207,7 @@ const JUMP_ONLY_TOOLS = new Set<string>([
   "edu_query_list",
 ]);
 
-type Call = { type?: string; name?: string; arguments?: Record<string, unknown> };
+type Call = { type?: string; id?: string; name?: string; arguments?: Record<string, unknown> };
 
 // No tab = not a jump yet: the gateway sends it back (page.params_required) and the
 // model fills it in the same turn — no 「这就去」 line for a call that goes nowhere (edu-core#5680).
@@ -279,6 +248,85 @@ function jumpEndsTurn(pi: ExtensionAPI) {
 export default function (pi: ExtensionAPI) {
   lazyPageHands(pi);
   const jumpEnds = jumpEndsTurn(pi);
+  // Pi terminates only if EVERY finalized result in the assistant's batch
+  // terminates. Keep fast siblings in execute() until workspace entry is known;
+  // Pi still owns parallel execution, result persistence and the agent loop.
+  let workspaceBatch: {
+    calls: Set<string | undefined>;
+    entries: Set<string | undefined>;
+    entered: Promise<boolean>;
+    settle: (entered: boolean) => void;
+  } | undefined;
+  const resetBatch = () => {
+    workspaceBatch?.settle(false);
+    workspaceBatch = undefined;
+  };
+  pi.on("before_agent_start", async () => { resetBatch(); });
+  pi.on("message_end", async (event) => {
+    const msg = event.message as { role?: string; content?: unknown };
+    if (msg.role !== "assistant") return;
+    resetBatch();
+    const calls = Array.isArray(msg.content)
+      ? (msg.content as Call[]).filter((part) => part.type === "toolCall") : [];
+    const entries = new Set(calls.filter((call) => call.name === "enter_workspace").map((call) => call.id));
+    if (!entries.size) return;
+    let settle!: (entered: boolean) => void;
+    const entered = new Promise<boolean>((resolve) => { settle = resolve; });
+    workspaceBatch = { calls: new Set(calls.map((call) => call.id)), entries, entered, settle };
+  });
+  pi.on("tool_execution_end", async (event) => {
+    // A preflight rejection or thrown gateway request never returns through
+    // execute's success/error branch; it must release waiting siblings too.
+    if (event.toolName !== "enter_workspace" || !workspaceBatch) return;
+    workspaceBatch.entries.delete(event.toolCallId);
+    if (!workspaceBatch.entries.size) workspaceBatch.settle(false);
+  });
+
+  function registerTool(
+    pi: ExtensionAPI,
+    name: ToolName,
+    description: string,
+    parameters: ReturnType<typeof Type.Object>,
+    ends?: (args: Record<string, unknown>) => boolean,
+  ) {
+    if (!visibleAllowlist().has(name)) {
+      return;
+    }
+    pi.registerTool({
+      name,
+      label: name,
+      description,
+      parameters,
+      // Upstream compat shim: some models send `null` for a no-arg call, which
+      // Pi's schema check rejects before execute ("root: must be object").
+      prepareArguments: (args: unknown) =>
+        (args && typeof args === "object" ? args : {}) as any,
+      async execute(toolCallId, params, signal) {
+        const batch = workspaceBatch?.calls.has(toolCallId) ? workspaceBatch : undefined;
+        const args = (params || {}) as Record<string, unknown>;
+        const out = await callGateway(name, args, signal);
+        if (name === "enter_workspace" && batch) {
+          batch.entries.delete(toolCallId);
+          if (out.ok || !batch.entries.size) batch.settle(out.ok);
+        }
+        const result = out.ok
+          ? toolResult(out.result ?? {})
+          : textResult({ error: out.error, code: out.code, tool: name });
+        let terminate = out.ok && ends?.(args);
+        if (batch) {
+          const aborted = () => batch.settle(false);
+          signal?.addEventListener("abort", aborted, { once: true });
+          try {
+            if (signal?.aborted) aborted();
+            terminate = await batch.entered;
+          } finally {
+            signal?.removeEventListener("abort", aborted);
+          }
+        }
+        return terminate ? { ...result, terminate: true } : result;
+      },
+    });
+  }
   // Free-form object args — Pico gateway validates per tool.
   const AnyArgs = Type.Object({}, { additionalProperties: true });
 

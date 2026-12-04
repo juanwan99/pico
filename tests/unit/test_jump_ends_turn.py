@@ -19,7 +19,8 @@ from test_lazy_page_hands import _HOOKS, BRIDGE, _node_strips_types
 _RUN = """
 import { register } from "node:module";
 register(process.argv[2]);
-globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, result: { proposed: true } }) });
+let gateway = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, result: { proposed: true } }) });
+globalThis.fetch = (...args) => gateway(...args);
 const mod = await import(process.argv[3]);
 const handlers = {}; const tools = {};
 const pi = {
@@ -31,6 +32,59 @@ const pi = {
 };
 mod.default(pi);
 const fire = async (e, ev) => { let out; for (const h of handlers[e] ?? []) out = (await h(ev, { sessionManager: { getBranch: () => [] } })) ?? out; return out; };
+// Pi 0.84.4 preflights in source order, executes concurrently, then writes
+// all finalized results to the session in source order before testing every
+// result's terminate flag. Control gateway completion order without timers.
+const batch = async (cfg) => {
+  const calls = cfg.names.map((name, i) => ({ type: "toolCall", id: `c${i}`, name, arguments: {} }));
+  await fire("message_end", { message: { role: "assistant", content: calls } });
+  const abort = new AbortController();
+  const gates = {}; const executed = []; const completed = []; const session = [];
+  let allStarted;
+  const started = new Promise((resolve) => { allStarted = resolve; });
+  const skipped = cfg.skipEnter || cfg.omitEnter;
+  const count = calls.length - (skipped ? 1 : 0);
+  gateway = async (_url, options) => {
+    const { tool } = JSON.parse(options.body);
+    executed.push(tool);
+    const gate = new Promise((resolve) => { gates[tool] = resolve; });
+    if (executed.length === count) allStarted();
+    await gate;
+    completed.push(tool);
+    if (cfg.throwEnter && tool === "enter_workspace") throw new Error("connection lost");
+    const fail = (cfg.failed ?? []).includes(tool);
+    return { ok: !fail, status: fail ? 403 : 200, json: async () => fail
+      ? { ok: false, code: tool === "enter_workspace" ? "workspace.unavailable" : "kb.unavailable", error: "denied" }
+      : { ok: true, result: { tool, value: `saved:${tool}` } } };
+  };
+  // A blocked/aborted preflight never calls execute().
+  if (cfg.skipEnter) {
+    const call = calls.find((c) => c.name === "enter_workspace");
+    await fire("tool_execution_end", { toolName: call.name, toolCallId: call.id, isError: true, result: {} });
+  }
+  const pending = calls.filter((c) => !(skipped && c.name === "enter_workspace")).map(async (call) => {
+    let result; let isError = false;
+    try { result = await tools[call.name].execute(call.id, {}, abort.signal); }
+    catch (error) { isError = true; result = { content: [{ type: "text", text: error.message }] }; }
+    await fire("tool_execution_end", { toolName: call.name, toolCallId: call.id, isError, result });
+    return { call, result, isError };
+  });
+  if (count) await started;
+  for (const name of cfg.order ?? cfg.names) {
+    gates[name]?.();
+    await new Promise(setImmediate);
+  }
+  if (cfg.abort) abort.abort();
+  if (cfg.reset === "start") await fire("before_agent_start", {});
+  if (cfg.reset === "message") await fire("message_end", { message: { role: "assistant", content: [] } });
+  const finalized = await Promise.all(pending);
+  for (const { call, result, isError } of finalized) {
+    const message = { role: "toolResult", toolName: call.name, toolCallId: call.id, content: result.content, details: result.details, isError };
+    await fire("message_end", { message });
+    session.push(message);
+  }
+  return { executed, completed, session, terminating: finalized.map(({ result }) => result.terminate === true) };
+};
 const out = [];
 for (const [kind, ...rest] of JSON.parse(process.argv[4])) {
   if (kind === "start") await fire("before_agent_start", {});
@@ -38,7 +92,8 @@ for (const [kind, ...rest] of JSON.parse(process.argv[4])) {
   else if (kind === "say") {
     const r = await fire("message_end", { message: { role: "assistant", content: rest[0] } });
     out.push(r ? r.message.content : null);
-  } else out.push(!!(await tools[rest[0]].execute("c1", rest[1])).terminate);
+  } else if (kind === "batch") out.push(await batch(rest[0]));
+  else out.push(!!(await tools[rest[0]].execute("c1", rest[1])).terminate);
 }
 console.log(JSON.stringify(out));
 """

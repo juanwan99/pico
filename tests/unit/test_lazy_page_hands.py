@@ -202,3 +202,68 @@ def test_enter_workspace_ends_the_lightweight_pi_phase(tmp_path: Path) -> None:
     from test_jump_ends_turn import _run
 
     assert _run(tmp_path, [["start"], ["call", "enter_workspace", {}]]) == [True]
+
+
+@pytest.mark.skipif(not _node_strips_types(), reason="needs node >= 22.18 (type stripping)")
+@pytest.mark.parametrize("enter_first", [False, True])
+@pytest.mark.parametrize("failed", [[], ["kb_search"], ["enter_workspace"]])
+def test_enter_workspace_terminates_whole_gateway_batch(tmp_path, enter_first, failed) -> None:
+    from test_jump_ends_turn import _run
+
+    names = ["read_office_skill", "enter_workspace", "kb_search"]
+    order = (
+        ["enter_workspace", "kb_search", "read_office_skill"] if enter_first
+        else ["kb_search", "read_office_skill", "enter_workspace"]
+    )
+    (batch,) = _run(tmp_path, [["start"], ["batch", {
+        "names": names, "order": order, "failed": failed,
+    }]])
+    assert batch["executed"] == names
+    assert batch["completed"] == order
+    assert batch["terminating"] == ["enter_workspace" not in failed] * len(names)
+    assert [message["toolName"] for message in batch["session"]] == names
+    for message in batch["session"]:
+        name = message["toolName"]
+        payload = json.loads(message["content"][0]["text"])
+        if name in failed:
+            assert payload == {
+                "error": "denied", "tool": name,
+                "code": "workspace.unavailable" if name == "enter_workspace" else "kb.unavailable",
+            }
+        else:
+            assert payload == message["details"] == {"tool": name, "value": f"saved:{name}"}
+
+
+@pytest.mark.skipif(not _node_strips_types(), reason="needs node >= 22.18 (type stripping)")
+def test_workspace_batch_single_normal_empty_and_resets(tmp_path) -> None:
+    from test_jump_ends_turn import _run
+
+    normal = {"names": ["read_office_skill", "kb_search"]}
+    single, next_message, again, next_run, empty = _run(tmp_path, [
+        ["start"], ["batch", {"names": ["enter_workspace"]}], ["batch", normal],
+        ["batch", {"names": ["enter_workspace"]}], ["start"], ["batch", normal],
+        ["batch", {"names": []}],
+    ])
+    assert single["terminating"] == again["terminating"] == [True]
+    assert next_message["terminating"] == next_run["terminating"] == [False, False]
+    assert empty == {"executed": [], "completed": [], "session": [], "terminating": []}
+
+
+@pytest.mark.skipif(not _node_strips_types(), reason="needs node >= 22.18 (type stripping)")
+@pytest.mark.parametrize("interruption", [
+    {"skipEnter": True}, {"omitEnter": True, "abort": True}, {"throwEnter": True},
+    {"omitEnter": True, "reset": "start"}, {"omitEnter": True, "reset": "message"},
+])
+def test_unexecuted_workspace_entry_never_holds_siblings(tmp_path, interruption) -> None:
+    from test_jump_ends_turn import _run
+
+    names = ["read_office_skill", "enter_workspace", "kb_search"]
+    interrupted, normal = _run(tmp_path, [
+        ["start"], ["batch", {"names": names, **interruption}],
+        ["batch", {"names": ["read_office_skill", "kb_search"]}],
+    ])
+    assert not any(interrupted["terminating"])
+    assert normal["terminating"] == [False, False]
+    assert [m["toolName"] for m in interrupted["session"] if not m["isError"]] == [
+        "read_office_skill", "kb_search",
+    ]
