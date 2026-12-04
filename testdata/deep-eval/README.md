@@ -74,5 +74,5 @@ B2b-3：`scripts/pico_deep_eval_browser.mjs` 接入 E1–E8 Playwright 全链路
 离线单测：`TZ=UTC node --test scripts/pico_deep_eval_browser_lib.test.mjs scripts/pico_deep_eval_browser.test.mjs`；注入假页面/接口及真实子进程协议，不访问线上、不调用模型。
 产物存 `out_dir/artifacts/`，E7 四版存 `artifacts/versions/v1–v4/`，E8 对账仍由 Python 协调器结算后生成；产物名单读现有 `cases.json`；文本及各旧版通过结果区现有预览入口核对实际请求的产物ID。
 独立证据存 `out_dir/browser/<case_id>-final.png` 与 `browser/network.har`；上下文关闭后立即脱敏 HAR 并删除原始文件，口令、edu/Pico token、ticket 不进入错误、日志或回执；XHR流复用前端同一 `sse.js` 解析器（需已有LibreChat依赖），final后主动收流记预期断开。
-小文本兼容 inline 预览与浏览器 Blob 下载事件，仍独立核验 content API；E3/E4 关闭预览、展开处理过程后采集非空步骤，并在原截止内等待消息、步骤及产物完整恢复。
+小文本兼容 inline 预览与浏览器 Blob 下载事件，仍独立核验 content API；E3/E4 关闭预览、展开处理过程后采集非空步骤，并在原截止内等待消息、步骤及产物完整恢复；服务端按 run + 事件 ID/seq/位置核对全部事件，页面按来源和消息分组有序核验，只允许有同工具事件支持的末步草拟更新和运行态 8 行窗口滑动。
 全部 E 题遇非预期 SSE 断连或代理错误均失败退出；`browser/failure.json` 留脱敏阶段、原因、run 与监控指标，失败现场存 `<case_id>-failed.png`，HAR 仍在关闭上下文后脱敏落盘。

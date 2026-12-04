@@ -64,7 +64,7 @@ async function fixture(t, id = 'E1', options = {}) {
     if (url.pathname.endsWith('/web-ticket')) { assert.equal(init.headers.authorization, `Bearer ${secrets[1]}`); return response({ ticket: secrets[2] }); }
     assert.equal(init.headers.authorization, `Bearer ${state.renewed ? secrets[4] : secrets[3]}`); if (options.expires && state.turn && (!state.renewed || options.retry401)) return new Response('', { status: 401 });
     if (url.pathname.endsWith('/tasks')) return response({ tasks: state.turn && !options.emptyTasks ? [{ conversation_id: cid, latest_run: { id: `r${state.turn}`, status: 'running' } }] : [] });
-    if (url.pathname.endsWith('/events')) return response({ events: [
+    if (url.pathname.endsWith('/events')) return response({ events: options.historyCase ? options.historyCase[state.recovered ? 'eventsAfter' : 'eventsBefore'] : [
       { type: 'agent.step', created_at: new Date(0).toISOString(), payload: { phase: 'model' } }, { type: 'agent.settled', created_at: new Date(900000).toISOString() }, { type: 'run.timing', created_at: new Date(900000).toISOString(), payload: { ms: { done: 900000 }, rounds_ms: [[0, 900000]] } }, { type: 'run.look_check' }, { type: 'compaction.end' }, { type: 'sandbox.session', payload: { url: 'https://public.example/policy?token=synthetic-pico-token' } },
     ] });
     if (url.pathname.includes('/runs/')) {
@@ -89,13 +89,16 @@ async function fixture(t, id = 'E1', options = {}) {
         let steps = options.emptyBefore || lost === 'steps' || (state.recovered && state.historyPolls <= (options.stepsDelay ?? 0)) ? [] : ['已读取附件', '已核对数据'];
         if (lost === 'partialSteps') steps = steps.slice(0, 1);
         if (options.blankSteps) steps = [' ', '\t'];
+        if (options.historyCase) steps = options.historyCase[state.recovered ? 'after' : 'before'];
+        const running = options.historyCase?.[state.recovered ? 'runningAfter' : 'runningBefore'] ?? false;
+        const closest = selector => selector === '.message-render' ? { id: state.recovered && options.historyOtherMessage ? 'assistant-2' : 'assistant-1' } : { getAttribute: () => String(running) };
         const document = { querySelectorAll(selector) {
           state.actions.push(['snapshot-selector', selector]);
           if (selector === '.message-render:has(.agent-turn)') return lost === 'assistant' ? [] : [{ id: 'assistant-1', querySelector: () => ({ textContent: '已完成的分析' }) }];
           if (selector === '[data-testid="main-delivery-item"] p[title]') return (lost === 'files' ? [] : names).map(title => ({ title }));
           if (selector.includes('执行步骤')) return ctx.preview || options.processView === 'chain' ? [] : [...steps, ...(state.recovered && options.growingTimeline ? ['已生成报告'] : [])].map(textContent => ({ textContent, closest: () => null }));
           if (selector === '.tool-status-text') return [];
-          if (selector === '[data-testid="pico-thinking-chain-body"]') return ctx.chainExpanded ? [{ textContent: steps.join(options.chainTransition && !state.recovered ? '' : '\n'), children: options.chainTransition && !state.recovered ? steps.map(textContent => ({ textContent })) : [], closest: () => ({ id: 'assistant-1' }) }] : [];
+          if (selector === '[data-testid="pico-thinking-chain-body"]') return ctx.chainExpanded ? [{ textContent: steps.join(options.chainTransition && !state.recovered ? '' : '\n'), children: (running || options.chainTransition && !state.recovered) ? steps.map(textContent => ({ textContent })) : [], closest }] : [];
           throw Error('unexpected snapshot selector: ' + selector);
         } };
         return JSON.parse(JSON.stringify(runInNewContext('(' + fn.toString() + ')()', { document })));
@@ -252,4 +255,28 @@ for (const [id, options, stage, reason] of [['E6', { uploadFailed: true }, 'uplo
 test('r3.4 unavailable screenshot records its redacted error without hiding preview failure', async t => {
   const f = await fixture(t, 'E1', { previewMissing: true, screenshotFail: true }); await assert.rejects(executeBrowserCase(f.p, f.deps));
   const raw = await fs.readFile(path.join(f.p.out_dir, 'browser/failure.json'), 'utf8'), failure = JSON.parse(raw); assert.match(failure.message, /preview missing/); assert.match(failure.screenshot_error, /capture failed/); for (const s of secrets) assert.ok(!raw.includes(s));
+});
+
+const historyEvent = (id, type, line, tool = 'write') => ({ id, type, payload: { tool, step_line: line } });
+const doneLines = Array.from({ length: 7 }, (_, i) => `▸ 已完成步骤${i + 1}`), draft = '▸ 正在写文件（已写 12 KB）';
+const oldEvents = [...doneLines.map((line, i) => historyEvent(`done-${i}`, 'tool.call', line.slice(2))), historyEvent('draft', 'tool.drafting', draft.slice(2))];
+for (const variant of ['progress', 'call', 'rolling', 'rolling-progress', 'rolling-all', 'completed-full', 'no-event', 'wrong-tool', 'wrong-line', 'lost-top', 'changed-done', 'reordered', 'lost-id', 'lost-seq', 'lost-index', 'changed-event', 'empty', 'finished-loss', 'other-message']) test(`r4.1 E3 stable history ${variant}`, async t => {
+  const next = variant === 'call' ? '正在写 summary.xlsx' : '正在写文件（已写 24 KB）';
+  const h = { before: [...doneLines, draft], after: [...doneLines, `▸ ${next}`], eventsBefore: oldEvents, eventsAfter: [...oldEvents, historyEvent('advance', variant === 'call' ? 'tool.call' : 'tool.drafting', next)], runningBefore: true, runningAfter: true };
+  if (variant.startsWith('rolling')) { h.after = [...(variant === 'rolling' ? h.before : h.after).slice(1), '▸ 已生成报告']; h.eventsAfter = [...(variant === 'rolling' ? oldEvents : h.eventsAfter), historyEvent('new', 'tool.call', '已生成报告', 'report')]; }
+  if (variant === 'rolling-all') { h.after = Array.from({ length: 8 }, (_, i) => `▸ 新增步骤${i}`); h.eventsAfter = [...oldEvents, historyEvent('finish-call', 'tool.call', draft.slice(2)), historyEvent('finish-result', 'tool.result', ''), ...h.after.map((line, i) => historyEvent(`new-${i}`, 'tool.call', line.slice(2)))]; }
+  if (variant === 'completed-full') { h.runningAfter = false; h.after.unshift('▸ 更早步骤'); }
+  if (variant === 'no-event') h.eventsAfter = oldEvents;
+  if (variant === 'wrong-tool') h.eventsAfter.at(-1).payload.tool = 'read';
+  if (variant === 'wrong-line') h.after[7] = '▸ 无故改写';
+  if (variant === 'lost-top') { h.after = h.before.slice(1).concat('▸ 无故新增'); h.eventsAfter = oldEvents; }
+  if (variant === 'changed-done') h.after[2] = '▸ 无故改写';
+  if (variant === 'reordered') [h.after[1], h.after[2]] = [h.after[2], h.after[1]];
+  if (variant.startsWith('lost-') && variant !== 'lost-top') { const key = variant.slice(5); h.eventsBefore = oldEvents.map((e, seq) => key === 'id' ? e : { ...e, id: undefined, ...(key === 'seq' ? { seq } : {}) }); h.eventsAfter = h.eventsBefore.slice(1); h.after = h.before; }
+  if (variant === 'changed-event') h.eventsAfter = h.eventsAfter.map((e, i) => i === 0 ? { ...e, payload: { tool: 'read', step_line: '篡改事件' } } : e);
+  if (variant === 'empty') h.after = [];
+  if (variant === 'finished-loss') { h.runningBefore = h.runningAfter = false; h.after = h.before.slice(1); h.eventsAfter = oldEvents; }
+  const f = await fixture(t, 'E3', { historyCase: h, historyClock: true, processView: 'chain', historyOtherMessage: variant === 'other-message' });
+  if (['progress', 'call', 'rolling', 'rolling-progress', 'rolling-all', 'completed-full'].includes(variant)) assert.ok((await executeBrowserCase(f.p, f.deps)).history_intact);
+  else await assert.rejects(executeBrowserCase(f.p, f.deps), /recovered history incomplete/);
 });

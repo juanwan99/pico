@@ -113,11 +113,32 @@ export async function executeBrowserCase(payload, deps = {}) {
     const view = await bounded(() => page.evaluate(() => ({
       messages: [...document.querySelectorAll('.message-render:has(.agent-turn)')].map(e => [e.id, e.querySelector('.text-message')?.textContent.trim() || '']),
       steps: ['section[aria-label="执行步骤"] li p:first-child', '.tool-status-text', '[data-testid="pico-thinking-chain-body"]'].flatMap(source => [...document.querySelectorAll(source)].flatMap(e =>
-        (source.includes('thinking-chain') && e.children.length ? [...e.children] : [e]).flatMap(node => node.textContent.split('\n').map(line => line.trim()).filter(Boolean).map(line => JSON.stringify([source, e.closest('.message-render')?.id || '', line]))))),
+        (source.includes('thinking-chain') && e.children.length ? [...e.children] : [e]).flatMap(node => node.textContent.split('\n').map(line => line.trim()).filter(Boolean).map(line => ({ source, msgId: e.closest('.message-render')?.id || '', line, running: e.closest('[data-testid="pico-thinking-chain"]')?.getAttribute('data-submitting') === 'true' }))))),
       files: [...document.querySelectorAll('[data-testid="main-delivery-item"] p[title]')].map(e => e.title),
     })));
-    view.events = []; for (const rid of Object.keys(run_statuses)) view.events.push(...(await api(`runs/${encodeURIComponent(rid)}/events`)).events.map(e => JSON.stringify(e)));
+    view.events = []; for (const rid of Object.keys(run_statuses)) view.events.push(...(await api(`runs/${encodeURIComponent(rid)}/events`)).events.map((e, index) => ({ key: JSON.stringify([rid, e.id ?? e.seq ?? index]), rid, type: e.type, tool: e.payload?.tool ?? e.payload?.name, content: e.payload })));
     view.ids = (await artifacts()).map(a => a.id); return view;
+  }
+  function stepsIntact(before, after) {
+    if (!after.steps.length) return false;
+    const oldKeys = new Set(before.events.map(e => e.key)), fresh = after.events.filter(e => !oldKeys.has(e.key));
+    for (const key of new Set(before.steps.map(s => JSON.stringify([s.source, s.msgId])))) {
+      const group = view => view.steps.filter(s => JSON.stringify([s.source, s.msgId]) === key);
+      const old = group(before), current = group(after), lines = old.map(s => s.line), last = lines.at(-1), candidates = [lines];
+      const draft = before.events.findLast(e => e.type === 'tool.drafting' && e.content?.step_line?.trim() === last.replace(/^▸ /, ''));
+      if (draft) {
+        const later = after.events.slice(after.events.findIndex(e => e.key === draft.key) + 1).filter(e => e.rid === draft.rid);
+        const stop = later.findIndex(e => e.type.startsWith('tool.') && !(e.tool === draft.tool && ['tool.drafting', 'tool.call'].includes(e.type)));
+        for (const e of (stop < 0 ? later : later.slice(0, stop))) if (e.tool === draft.tool && ['tool.drafting', 'tool.call'].includes(e.type) && e.content?.step_line) candidates.push([...lines.slice(0, -1), (last.startsWith('▸ ') ? '▸ ' : '') + e.content.step_line.trim()]);
+      }
+      const kept = candidates.some(expected => Array.from({ length: expected.length + 1 }, (_, offset) => offset).some(offset => {
+        const tail = expected.slice(offset), sliding = offset > 0;
+        if (sliding && !(old[0].running && current[0]?.running && current.length === 8)) return false;
+        return current.some((_, start) => (!sliding || start === 0) && tail.every((line, i) => current[start + i]?.line === line) && (!sliding || current.slice(tail.length).length >= offset && current.slice(tail.length).every(s => fresh.some(e => e.content?.step_line?.trim() === s.line.replace(/^▸ /, '')))));
+      }));
+      if (!kept) return false;
+    }
+    return true;
   }
   async function history(before) {
     stage = 'history';
@@ -126,7 +147,7 @@ export async function executeBrowserCase(payload, deps = {}) {
     if (!before.messages.length || !before.steps.length || !before.files.length || !before.events.length) throw new Error('recovered history incomplete');
     while (left() > 0) {
       const after = await snapshot();
-      if (!before.messages.some(([id, text]) => !after.messages.some(([other, content]) => id === other && content.startsWith(text))) && !['steps', 'files', 'events', 'ids'].some(k => before[k].some(v => k === 'steps' ? after[k].filter(x => x === v).length < before[k].filter(x => x === v).length : !after[k].includes(v)))) { evidence.history_intact = true; return; }
+      if (!before.messages.some(([id, text]) => !after.messages.some(([other, content]) => id === other && content.startsWith(text))) && stepsIntact(before, after) && !['files', 'ids'].some(k => before[k].some(v => !after[k].includes(v))) && before.events.every(e => after.events.some(other => other.key === e.key && JSON.stringify(other) === JSON.stringify(e)))) { evidence.history_intact = true; return; }
       await pause();
     }
     throw new Error('recovered history incomplete');
