@@ -24,17 +24,15 @@ def stack_factory(stack, idx, model):
     if base.hostname != "127.0.0.1" or base.port not in {18800, 18810, 18820}:
         raise ValueError("isolated stack required; production 18765 forbidden")
     env = dict(shlex.split(line, comments=True)[0].split("=", 1)
-               for line in Path(info["env"]).read_text().splitlines()
-               if line.strip() and not line.lstrip().startswith("#"))
+               for line in Path(info["env"]).read_text().splitlines() if line.strip() and not line.lstrip().startswith("#"))
     if not (key := env.get("PICO_OPENAI_PROXY_KEY")): raise ValueError("isolated stack missing PICO_OPENAI_PROXY_KEY")
     revision = (Path(info["dir"]) / "src/REVISION").read_text().strip()
     def factory(case, uid):
         client = _StackPico(info["base"], key, f"deep-eval:{uid}", model,
                             float(case.get("timeout_s", case["estimated_minutes"] * 60)))
-        client.stack, client.uid = stack, uid; client.monitor = lte.Pico(info["base"], key, f"deep-eval:{uid}", model, 5); return client
+        client.stack, client.uid, client.workspace_keys = stack, uid, {}; client.monitor = lte.Pico(info["base"], key, f"deep-eval:{uid}", model, 5); return client
     factory.snapshot = {"stack": stack, "idx": idx, "base": info["base"], "db": info["db"],
-                        "revision": revision, "page": info["page"],
-                        "page_container": f"ruler-{stack}-page"}
+        "revision": revision, "page": info["page"], "page_container": f"ruler-{stack}-page"}
     return factory
 _WORKSPACE_KEY = """import sys
 from pico_orchestrator.true_pi.runner import WorkspaceKey, runner_url, runner_token
@@ -61,7 +59,8 @@ for f in files:
         f["delivery_sha256"] = hashlib.sha256(zip_with_utf8_flag(content.content)).hexdigest()
 print(json.dumps({"idle": r.status_code == 200, "files": files}))
 """
-_SANDBOX_CLOSE = """import asyncio, json, sys
+_SANDBOX_CLOSE = """import asyncio, json, sys, os
+os.environ["PICO_SANDBOX_URL"] = "http://127.0.0.1:" + os.environ["PICO_SANDBOX_PORT"]
 from pico_orchestrator.sandbox_sidecar import sidecar_json
 from pico_orchestrator.gateway import ToolError
 async def close():
@@ -84,41 +83,42 @@ def _remaining(deadline, cap=10):
 class _StackPico(lte.Pico):
     def workspace(self, conv):
         return json.loads(subprocess.check_output(["docker", "exec", f"ruler-{self.stack}-api",
-            "python", "-c", _WORKSPACE_PROBE, self.uid, conv], text=True,
-            timeout=_remaining(self.release_by)))
+            "python", "-c", _WORKSPACE_PROBE, self.uid, conv], text=True, timeout=_remaining(self.release_by)))
+    def _workspace_key(self, conv):
+        if conv not in self.workspace_keys:
+            self.workspace_keys[conv] = subprocess.check_output(["docker", "exec",
+                f"ruler-{self.stack}-api", "python", "-c", _WORKSPACE_KEY + "print(key.path())",
+                self.uid, conv], text=True, timeout=_remaining(self.release_by)).strip()
+        return self.workspace_keys[conv]
     def container_runs(self, conv):
-        key = subprocess.check_output(["docker", "exec", f"ruler-{self.stack}-api", "python",
-            "-c", _WORKSPACE_KEY + "print(key.path())", self.uid, conv], text=True,
-            timeout=_remaining(self.release_by)).strip()
-        ids = subprocess.check_output(["docker", "ps", "-aq", "--filter",
-            f"label=pico.ws=ruler-{self.stack}"], text=True,
-            timeout=_remaining(self.release_by)).split()
-        if not ids: return {}
-        rows = subprocess.check_output(["docker", "inspect", "--format",
-            ('{"id":"{{.Id}}","run_id":"{{index .Config.Labels "pico.ws.run"}}",'
-             '"mounts":{{json .Mounts}}}'), *ids], text=True, timeout=_remaining(self.release_by))
-        return {r["id"]: r["run_id"] for r in map(json.loads, rows.splitlines()) if any(
-            m["Destination"] == "/workspace" and m["Source"].endswith("/" + key)
-            for m in r["mounts"])}
+        key = self._workspace_key(conv)
+        ids = subprocess.check_output(["docker", "ps", "-aq", "--filter", f"label=pico.ws=ruler-{self.stack}"],
+            text=True, timeout=_remaining(self.release_by)).split()
+        found = {}
+        for box in ids:
+            try:
+                row = subprocess.check_output(["docker", "inspect", "--format",
+                    ('{"id":"{{.Id}}","run_id":"{{index .Config.Labels "pico.ws.run"}}",'
+                     '"mounts":{{json .Mounts}}}'), box], text=True, timeout=_remaining(self.release_by))
+            except subprocess.CalledProcessError:
+                if subprocess.check_output(["docker", "ps", "-aq", "--filter", f"id={box}"], text=True, timeout=_remaining(self.release_by)).strip(): raise
+                continue  # swallow-ok: Docker confirms this container has already disappeared
+            r = json.loads(row)
+            if any(m["Destination"] == "/workspace" and m["Source"].endswith("/" + key) for m in r["mounts"]):
+                found[r["id"]] = r["run_id"]
+        return found
     def close_sandbox(self, ids, deadline):
         if not ids: return {}
-        return json.loads(subprocess.check_output(["docker", "exec", f"ruler-{self.stack}-api",
-            "python", "-c", _SANDBOX_CLOSE, self.uid, json.dumps(sorted(ids)),
-            str(_remaining(deadline))], text=True, timeout=_remaining(deadline)))
+        return json.loads(subprocess.check_output(["docker", "exec", f"ruler-{self.stack}-sb",
+            "python", "-c", _SANDBOX_CLOSE, self.uid, json.dumps(sorted(ids)), str(_remaining(deadline))], text=True, timeout=_remaining(deadline)))
     def grade(self, case, out, truth, evidence, deadline):
         if time.monotonic() >= deadline: raise TimeoutError("grade deadline before launch")
-        code = ("import json, runpy, sys; print(json.dumps("
-                "runpy.run_path(sys.argv[1])['grade_case'](**json.load(sys.stdin))))")
-        proc = subprocess.Popen([sys.executable, "-c", code,
-            str(ROOT / "testdata/deep-eval/checkers.py")], stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        code = "import json, runpy, sys; print(json.dumps(runpy.run_path(sys.argv[1])['grade_case'](**json.load(sys.stdin))))"
+        proc = subprocess.Popen([sys.executable, "-c", code, str(ROOT / "testdata/deep-eval/checkers.py")],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
         try:
-            try:
-                raw, error = proc.communicate(json.dumps({"case": case, "out_dir": str(out),
-                    "truth": truth, "evidence": evidence}),
-                    timeout=max(0, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired as exc:
-                raise TimeoutError("grade deadline reached") from exc
+            try: raw, error = proc.communicate(json.dumps({"case": case, "out_dir": str(out), "truth": truth, "evidence": evidence}), timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired as exc: raise TimeoutError("grade deadline reached") from exc
             if proc.returncode: raise RuntimeError(f"grade failed: {error.strip()}")
             return json.loads(raw)
         finally:
@@ -129,51 +129,52 @@ class _StackPico(lte.Pico):
         started = time.monotonic(); deadline = min(started + 60, self.release_by)
         while True:
             if (left := deadline - time.monotonic()) <= 0: raise TimeoutError("billing unknown")
-            response = self.monitor.client.get(f"{self.base}/v1/usage/points",
-                headers=self.headers, params={"run_id": rid}, timeout=min(5, left))
+            response = self.monitor.client.get(f"{self.base}/v1/usage/points", headers=self.headers, params={"run_id": rid}, timeout=min(5, left))
             response.raise_for_status(); bill = response.json()
             if bill["points"] is not None: return bill
             if status in {"failed", "cancelled", "canceled"} and time.monotonic() - started >= no_usage_grace_s:
-                response = self.monitor.client.get(f"{self.base}/v1/usage/events",
-                    headers=self.headers, params={"limit": 200}, timeout=_remaining(deadline, 5))
+                response = self.monitor.client.get(f"{self.base}/v1/usage/events", headers=self.headers, params={"limit": 200}, timeout=_remaining(deadline, 5))
                 response.raise_for_status()
                 if not any(ev.get("run_id") == rid for ev in response.json()["events"]):
                     return {"phase": "none", "points": "0", "wallet": False, "run_id": rid, "events": 0}
             threading.Event().wait(min(.1, deadline - time.monotonic()))
 def _active_seconds(events):
-    # Use runtime starts: the failover gate stamps buffered starts at flush time.
-    raw_starts = []
+    # Runtime starts bound buffered ends; retries can arrive after turn_end.
+    raw_starts, done = [], None
     for event in events:
         if event.get("type", event.get("kind")) != "run.timing": continue
-        p = event["payload"]; origin = datetime.fromisoformat(event["created_at"]).timestamp() - p["ms"]["done"] / 1000
-        raw_starts.extend(origin + start / 1000 for start, _ in p["rounds_ms"])
+        p = event["payload"]; done = datetime.fromisoformat(event["created_at"]).timestamp()
+        raw_starts.extend(done - p["ms"]["done"] / 1000 + a / 1000 for a, _ in p["rounds_ms"])
     if not raw_starts: return None
-    model_starts = iter(raw_starts); starts, spans, retry_waits, model_wait = {}, [], 0, 0
+    starts, spans, models, waits, after, index = {}, [], [], {}, {}, -1
     for event in events:
         kind, p = event.get("type", event.get("kind")), event.get("payload", {})
-        if kind not in {"agent.step", "tool.call", "tool.result", "agent.end", "agent.settled",
-                        "model.retry"}: continue
+        if kind not in {"agent.step", "tool.call", "tool.result", "agent.end", "agent.settled", "model.retry"}: continue
         at = datetime.fromisoformat(event["created_at"]).timestamp(); close = []
-        if kind == "agent.step" and p.get("phase") == "model": starts["model"] = next(model_starts)
-        if kind == "model.retry" and "model" in starts: model_wait += float(p.get("delay_ms") or 0) / 1000
+        if kind == "agent.step" and p.get("phase") == "model": index += 1; starts["model"] = raw_starts[index]
+        if kind == "model.retry":
+            target = waits if "model" in starts else after
+            target[index] = target.get(index, 0) + float(p.get("delay_ms") or 0) / 1000
         if kind == "tool.call":
             close = ["model"]
             if p["tool"] != "ask_user": starts[p["call_id"]] = at
         if kind == "tool.result": close = [p["call_id"]]
-        if kind in {"agent.end", "agent.settled"} or (
-                kind == "agent.step" and p.get("phase") == "turn_end"):
+        if kind in {"agent.end", "agent.settled"} or (kind == "agent.step" and p.get("phase") == "turn_end"):
             close = list(starts)
         for key in close:
             if key not in starts: continue
-            start = starts.pop(key); spans.append((start, at))
-            if key == "model": retry_waits += min(max(0, at - start), model_wait); model_wait = 0
+            start = starts.pop(key)
+            if key == "model": models.append((index, start, at))
+            else: spans.append((start, at))
+    boundaries = raw_starts[1:] + [done]
+    spans += [(start, max(start, min(end, boundaries[i] - after.get(i, 0)) - waits.get(i, 0)))
+              for i, start, end in models]
     total, end = 0, float("-inf")
     for start, finish in sorted(spans):
         total += max(0, finish - max(end, start)); end = max(end, finish)
-    return max(0, total - retry_waits)
+    return total
 def _session_ids(events):
-    return {e["payload"]["session_id"] for e in events if e.get("type", e.get("kind")) == "sandbox.session"
-            and e["payload"].get("session_id")}
+    return {e["payload"]["session_id"] for e in events if e.get("type", e.get("kind")) == "sandbox.session" and e["payload"].get("session_id")}
 def _observe(client, conv, e, out):
     path = out / "observations.json"; records = json.loads(path.read_text()) if path.exists() else {}
     for task in sorted(client.tasks(conv), key=lambda t: str(t.get("created_at", ""))):
@@ -182,12 +183,10 @@ def _observe(client, conv, e, out):
         if rid not in e["run_ids"]: e["run_ids"].append(rid)
         records[str(rid)] = {"run": client.run(rid), "events": client.events(rid)}; path.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         e["run_ids"] = [record["run"].get("id", key) for key, record in records.items()]
-        e.update(status="succeeded", compactions=0, compaction_failed=0, look_reads=0,
-                 look_checks=0, active_work_seconds=0, visited_urls=[])
+        e.update(status="succeeded", compactions=0, compaction_failed=0, look_reads=0, look_checks=0, active_work_seconds=0, visited_urls=[])
         password_page = False; active = [_active_seconds(record["events"]) for record in records.values()]
         e["active_work_seconds"] = sum(active) if all(v is not None for v in active) else None
-        e["sandbox_session_ids"] = sorted(set(e.get("sandbox_session_ids", [])) | set().union(
-            *(_session_ids(r["events"]) for r in records.values())))
+        e["sandbox_session_ids"] = sorted(set(e.get("sandbox_session_ids", [])) | set().union(*(_session_ids(r["events"]) for r in records.values())))
         for record in records.values():
             row, events = record["run"], record["events"]
             if e["status"] in {"pending", "succeeded"}: e["status"] = row["status"]
@@ -210,7 +209,7 @@ def _observe(client, conv, e, out):
 _TERMINAL = {"succeeded", "failed", "cancelled", "canceled"}
 def _quiesce(client, conv, e, release_by, cancel=False, *, hard_stop=None):
     monitor = client.monitor; hard_stop = release_by if hard_stop is None else hard_stop
-    known, sessions, runs = set(e.get("run_ids", [])), set(e.get("sandbox_session_ids", [])), {}
+    known, sessions, runs, sandbox = set(e.get("run_ids", [])), set(e.get("sandbox_session_ids", [])), {}, {}
     def query(method, *args):
         monitor.client.timeout = _remaining(release_by, 5); return method(*args)
     def failed(where, exc):
@@ -219,7 +218,7 @@ def _quiesce(client, conv, e, release_by, cancel=False, *, hard_stop=None):
             errors.append(message); e["error_message"] += f"; cleanup {message}"
         e["crashes"] = 1
     while True:
-        boxes, workspace, sandbox, healthy = None, None, {}, True
+        boxes, workspace, healthy = None, None, True
         try: boxes = client.container_runs(conv); known.update(boxes.values())
         except Exception as exc: failed("container discovery", exc); healthy = False  # noqa: BLE001 — record error; clean independent resources
         try:
@@ -244,8 +243,7 @@ def _quiesce(client, conv, e, release_by, cancel=False, *, hard_stop=None):
             if set(sandbox) != sessions or not all(r["absent"] for r in sandbox.values()):
                 raise RuntimeError("sandbox sessions did not close")
         except Exception as exc: failed("sandbox close", exc); healthy = False  # noqa: BLE001 — record error; clean independent resources
-        e["cleanup"] = {"runs": list(runs.values()), "workspace": workspace,
-                        "containers": boxes, "sandbox": sandbox}
+        e["cleanup"] = {"runs": list(runs.values()), "workspace": workspace, "containers": boxes, "sandbox": sandbox}
         if (healthy and all(r["status"] in _TERMINAL for r in runs.values())
                 and workspace["idle"] and not boxes):
             e.update(hung_or_zombies=int(bool(e.get("hung_or_zombies"))), lock_leaks=0); return
@@ -265,6 +263,7 @@ def _quiesce(client, conv, e, release_by, cancel=False, *, hard_stop=None):
 @contextmanager
 def execution_guard(client, conv, e, deadline, stop):
     release_by, cleanup_lock = deadline + 300, threading.Lock()
+    client.release_by = release_by; client._workspace_key(conv)
     def cleanup(cancel):
         if not cleanup_lock.acquire(timeout=_remaining(release_by, 60)):
             raise TimeoutError("cleanup lock deadline")
