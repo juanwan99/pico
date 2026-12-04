@@ -153,6 +153,7 @@ def main(argv=None):
     try:
         report = driver.run_plan(plan, doc["meta"], args.archive_dir, stack_name=args.stack,
             idx=args.idx, model=args.model, seed=args.seed, clock=clock,
+            mem_reader=read_mem_available_mb, min_mem_mb=args.min_mem_mb,
             gate=lambda now, minutes, meta: check_dispatch_gates(now, minutes, meta,
                 min_mem_mb=args.min_mem_mb, mem_reader=read_mem_available_mb,
                 precheck=lambda: run_precheck(args.precheck_cmd), clock=clock))

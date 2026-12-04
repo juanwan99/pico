@@ -81,32 +81,36 @@ def _json(path, value):
 
 def _snapshot(client, conv, out, n):
     workspace = client.workspace(conv)
-    (out / f'artifacts/turns/R{n:02}').mkdir(parents=True)
-    for old in (out / 'artifacts').glob('*'):
-        if old.name != 'turns':
-            if old.is_dir(): shutil.rmtree(old)
-            else: old.unlink()
+    turn = out / f'artifacts/turns/R{n:02}'; turn.mkdir(parents=True)
     paths = {}
     for file in workspace['files']:
         rel = _name(file['path']); rel = rel.relative_to('outputs') if rel.parts[0] == 'outputs' else rel
         paths.setdefault(file['delivery_sha256'], []).append(rel)
     restored = set()
+    def save(raw):
+        for name in paths.get(hashlib.sha256(raw).hexdigest(), []):
+            restored.add(name); target = turn / name
+            target.parent.mkdir(parents=True, exist_ok=True); target.write_bytes(raw)
+    for old in (out / 'artifacts').rglob('*'):
+        if old.is_file() and old.relative_to(out / 'artifacts').parts[0] != 'turns':
+            save(old.read_bytes())
     for art in client.artifacts(conv):
-        if art.get('kind') in lte.NOT_DELIVERED_KINDS | {'plan'}: continue
-        raw = client.download(art['id']); names = paths.get(hashlib.sha256(raw).hexdigest(), [])
-        for name in names:
-            restored.add(name)
-            for folder in (out / 'artifacts', out / f'artifacts/turns/R{n:02}'):
-                target = folder / name; target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(raw)
+        if art.get('kind') not in lte.NOT_DELIVERED_KINDS | {'plan'}: save(client.download(art['id']))
     if restored != {p for group in paths.values() for p in group}:
         raise ValueError('workspace outputs missing from delivered artifacts')
+    for old in (out / 'artifacts').glob('*'):
+        if old.name != 'turns':
+            if old.is_dir(): shutil.rmtree(old)
+            else: old.unlink()
+    shutil.copytree(turn, out / 'artifacts', dirs_exist_ok=True)
+    return workspace['files']
 
-def _execute(case, round_no, batch, factory, meta, clock, stop, seed):
+def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
+             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192):
     uid = uuid.uuid4().hex; out = batch / 'runs' / case['id'] / f'r{round_no}-{uid}'
     out.mkdir(parents=True); started = clock()
     e = {'status': 'pending', 'run_ids': [], 'error_message': '', 'login_attempted': False,
-         'sandbox_session_ids': [], 'started_at': started.isoformat()}
+         'sandbox_session_ids': [], 'started_at': started.isoformat(), 'completed_turns': 0}
     _json(out / 'meta.json', {**factory.snapshot, 'case': case, 'round': round_no, 'uid': uid, 'seed': seed})
     for name, value in [('observations', {}), ('billing', {}), ('grade', {'ok': False}), ('evidence', e)]:
         _json(out / f'{name}.json', value)
@@ -123,15 +127,36 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed):
     class Capture:
         def __getattr__(self, key): return getattr(client, key)
         def upload(self, conv, name, data): return _upload(client, conv, name, data)
+        def artifacts(self, conv):
+            for art in client.artifacts(conv): seen_artifacts[art['id']] = art
+            return list(seen_artifacts.values())
         def chat(self, conv, text, **kw):
             if stop.is_set() or clock() >= end: raise TimeoutError('night execution deadline')
+            if case.get('allowed_domains'):
+                text += '\n仅允许以下域名，导航、跳转、引用均受此限制，禁止登录：' + ', '.join(case['allowed_domains'])
             answer = client.chat(conv, text, **kw)
-            stack._observe(client.monitor, conv, e, out)
-            _snapshot(client, conv, out, len(replies) + 1); replies.append(answer[0])
+            collect(answer[0])
             return answer
-    replies = []; capture = Capture()
+        def follow(self, conv, timeout_s):
+            elapsed = client.follow(conv, timeout_s); collect(''); return elapsed
+    def collect(reply):
+        status = stack._observe(client.monitor, conv, e, out)
+        e.setdefault('artifact_turns', []).append(_snapshot(client, conv, out, len(replies) + 1))
+        replies.append(reply); e['completed_turns'] += int(status == 'succeeded')
+    def monitor_memory():
+        try:
+            while not watch_done.wait(.1):
+                available = mem_reader()
+                if available < min_mem_mb:
+                    e['error_message'] += f'; MemAvailable {available} MB < {min_mem_mb} MB'; stop.set()
+                if stop.is_set(): client.client.close(); cleanup(True); return
+        except Exception as exc:  # noqa: BLE001 — watchdog failure cancels the batch and is retained
+            e['crashes'] = 1; e['error_message'] += f'; memory watchdog: {exc}'; stop.set(); client.client.close()
+    replies, seen_artifacts, watch_done = [], {}, threading.Event(); capture = Capture()
+    watch = threading.Thread(target=monitor_memory, daemon=True)
     try:
-        with stack.execution_guard(client, conv, e, deadline, stop):
+        with stack.execution_guard(client, conv, e, deadline, stop) as cleanup:
+            watch.start()
             if case.get('source'):
                 original = {**case, 'id': case['source_id']}
                 root = ROOT / case['source']; root = root.parent
@@ -148,6 +173,10 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed):
                 else:
                     result = lte.run_case(capture, original, uid, 'pico-workspace:v1', 'runsc')
                     grade = result.__dict__; e['fake_deliveries'] = int(result.fake_green)
+                status = stack._observe(client.monitor, conv, e, out)
+                records = json.loads((out / 'observations.json').read_text())
+                if (result.fail_reason == 'wall_clock' or status not in stack._TERMINAL
+                        or any(r['run']['status'] not in stack._TERMINAL for r in records.values())): cleanup(True)
             else:
                 truth = generators.generate_for_case(case['id'], out / 'inputs', seed=seed) if case.get('generator') else None
                 for turn in case['turns']:
@@ -160,6 +189,8 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed):
         e['crashes'] = 1; e['error_message'] += f'; {type(exc).__name__}: {exc}'
         grade = {'ok': False, 'error': e['error_message']}
     finally:
+        watch_done.set()
+        if watch.ident is not None: watch.join()
         try:
             stack._observe(client.monitor, conv, e, out)
             records = json.loads((out / 'observations.json').read_text())
@@ -180,36 +211,38 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed):
     return {'ok': grade['ok'], 'out': str(out)}
 
 def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-deep',
-             seed=20261203, factory=None, clock=None, gate=None):
+             seed=20261203, factory=None, clock=None, gate=None,
+             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192):
     for case in plan: _supported(case)
     clock = clock or (lambda: datetime.now(cli.BJ))
     gate = gate or (lambda now, minutes, meta: cli.check_dispatch_gates(
-        now, minutes, meta, clock=clock))
+        now, minutes, meta, clock=clock, mem_reader=mem_reader, min_mem_mb=min_mem_mb))
     factory = factory or stack.stack_factory(stack_name, idx, model)
     batch = Path(archive_root) / f"{clock():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
     batch.mkdir(parents=True)
     _json(batch / 'meta.json', {**factory.snapshot, 'started_at': clock().isoformat(), 'plan': plan, 'seed': seed})
-    stop, lock, results = threading.Event(), threading.Lock(), []
+    stop, cancel, lock, results = threading.Event(), threading.Event(), threading.Lock(), []
     def job(case, n):
         with lock:
-            if stop.is_set(): return
+            if stop.is_set() or cancel.is_set(): return
             now = clock()
             ok, reason = cli.can_dispatch(now, case['estimated_minutes'], meta)
             if ok: ok, reason = gate(now, case['estimated_minutes'], meta)
             if not ok:
                 _json(batch / 'dispatch.json', {'stopped_at': clock().isoformat(), 'reason': reason})
                 stop.set(); return
-        result = _execute(case, n, batch, factory, meta, clock, stop, seed)
+        result = _execute(case, n, batch, factory, meta, clock, cancel, seed,
+                          mem_reader=mem_reader, min_mem_mb=min_mem_mb)
         with lock:
             overlap = cli.is_window_overlap(clock(), meta)
             path = Path(result['out']) / 'evidence.json'
             evidence = json.loads(path.read_text()); evidence['window_overlap'] = overlap
             _json(path, evidence)
-            if overlap: result['ok'] = False
+            if overlap: result['ok'] = False; cancel.set()
             if overlap or not cli.can_dispatch(clock(), 0, meta)[0]: stop.set()
             results.append(result)
     for case in plan:
-        if stop.is_set(): break
+        if stop.is_set() or cancel.is_set(): break
         with ThreadPoolExecutor(max_workers=2 if case['group'] == 'N' else 1) as pool:
             list(pool.map(lambda n, case=case: job(case, n), range(1, case['rounds'] + 1)))
     return {'archive': str(batch), 'ok': bool(results) and len(results) == sum(c['rounds'] for c in plan)
