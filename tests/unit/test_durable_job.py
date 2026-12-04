@@ -7,6 +7,7 @@ import importlib.util
 import json
 import sys
 import types
+from contextlib import suppress
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -85,7 +86,7 @@ def test_settings_detach_default_true() -> None:
 @pytest.fixture
 async def stream_runs(tmp_path, monkeypatch):
     """Real handler, ledger and finalizer; gate the runtime without model calls."""
-    from app import db
+    from app import db, run_service
     from app import openai_compat as oc
     from app.auth import issue_test_token
     from app.settings import get_settings
@@ -105,6 +106,14 @@ async def stream_runs(tmp_path, monkeypatch):
     get_settings.cache_clear()
     await db.init_db()
     controls = []
+    bg_tasks = []
+    real_track = run_service._track_inflight
+
+    def track(task):
+        bg_tasks.append(task)
+        real_track(task)
+
+    monkeypatch.setattr(run_service, "_track_inflight", track)
 
     async def fake_runtime(*, principal, emit, is_cancelled, caps, run_id, **kwargs):
         control = next(c for c in controls if c.member == principal.membership_id)
@@ -116,14 +125,27 @@ async def stream_runs(tmp_path, monkeypatch):
             if control.transport is not None:
                 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 
-                return await run_true_pi_agent(
+                result = await run_true_pi_agent(
                     prompt="继续说明", principal=principal, emit=emit, is_cancelled=is_cancelled,
                     caps=caps, run_id=run_id, transport=control.transport,
                 )
+                control.cancel_seen = await is_cancelled()
+                return result
             # Existing live-spend ledger: a model call finished before the stop.
             await emit("agent.step", {"phase": "turn_end", "usage": control.usage})
             await emit("message.stream", {"text": "第一段"})
-            await control.release.wait()
+            released = asyncio.create_task(control.release.wait())
+            try:
+                while not released.done():
+                    if await is_cancelled():
+                        control.cancel_seen = True
+                        return RunResult(status="cancelled", final_text="",
+                                         token_usage=control.usage)
+                    await asyncio.wait({released}, timeout=0.01)
+            finally:
+                released.cancel()
+                with suppress(asyncio.CancelledError):
+                    await released
             control.steps.append("next model/tool")
             await emit("message.stream", {"text": "第二段"})
             return RunResult(status="succeeded", final_text="第一段第二段",
@@ -144,7 +166,7 @@ async def stream_runs(tmp_path, monkeypatch):
     async def open_stream(*, sidebar=True, member="member-a", detach=True, transport=None):
         control = SimpleNamespace(
             member=member, release=asyncio.Event(), task=None, run_id=None,
-            steps=[], cancel_seen=False, cleaned=False, transport=transport,
+            steps=[], cancel_seen=False, cleaned=False, transport=transport, bg_tasks=bg_tasks,
             usage={"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
         )
         controls.append(control)
@@ -167,18 +189,26 @@ async def stream_runs(tmp_path, monkeypatch):
         control.release.set()
         if control.transport is not None and control.task and not control.task.done():
             control.task.cancel()
-    results = await asyncio.gather(*(c.task for c in controls if c.task), return_exceptions=True)
+    results = await asyncio.gather(*bg_tasks, return_exceptions=True)
     assert all(result is None or isinstance(result, asyncio.CancelledError) for result in results)
     for control in controls:
-        await control.stream.aclose()
+        # A shutdown-cancelled workbench task is re-awaited by generator teardown.
+        with suppress(asyncio.CancelledError):
+            await control.stream.aclose()
     await db._engine.dispose()
     get_settings.cache_clear()
 
 
 async def _first_delta(control):
     assert b'"role": "assistant"' in await anext(control.stream)
-    wire = await asyncio.wait_for(anext(control.stream), timeout=5)
-    assert "第一段" in wire.decode()
+
+    async def read_text():
+        async for wire in control.stream:
+            if "第一段" in wire.decode():
+                return
+        pytest.fail("stream ended before the first model text")
+
+    await asyncio.wait_for(read_text(), timeout=5)
 
 
 async def _disconnect(control, mode):
@@ -230,7 +260,7 @@ async def test_sidebar_disconnect_cancels_and_waits_for_cleanup(stream_runs, mod
     assert not any(kind == "run.client_detached" for kind, _ in events)
     assert run.cancel_requested and run.status == "cancelled"
     assert ("run.client_gone", {"source": "stream"}) in events
-    assert control.task.done() and control.task.cancelled()
+    assert control.task.done() and control.bg_tasks[0].cancelled()
     assert control.cancel_seen and await control.is_cancelled()
     assert control.cleaned and control.steps == []
     assert len(usage) == 1
@@ -295,7 +325,7 @@ async def test_disconnect_after_completion_preserves_success_and_is_idempotent(s
     control = await stream_runs(sidebar=sidebar)
     await _first_delta(control)
     control.release.set()
-    await asyncio.wait_for(control.task, timeout=5)
+    await asyncio.wait_for(control.bg_tasks[0], timeout=5)
     await control.stream.aclose()
     await control.stream.aclose()
     run, events, _ = await _stream_rows(control)
@@ -360,3 +390,115 @@ async def test_sidebar_disconnect_closes_true_pi_and_keeps_spent_usage(stream_ru
     assert run.status == "cancelled" and run.cancel_requested
     assert len(usage) == 1 and usage[0].prompt_tokens == 120
     assert usage[0].completion_tokens == 30 and not usage[0].tokens_unknown
+
+
+def _mid_tool_transport():
+    from pico_orchestrator.true_pi.client import FakeTransport
+
+    call = {
+        "role": "assistant", "content": [],
+        "usage": {"input": 50_000, "output": 1_000, "totalTokens": 51_000},
+    }
+    return FakeTransport(scripted=[
+        {"type": "agent_start"},
+        {"type": "turn_start"},
+        {"type": "message_end", "message": call},
+        {"type": "turn_end", "message": call},
+        {"type": "turn_start"},
+        {"type": "message_end", "message": call},
+        {"type": "tool_execution_start", "toolCallId": "t2", "toolName": "bash",
+         "args": {"command": "python build_ppt.py"}},
+        {"type": "text_delta", "delta": "第一段"},
+    ])
+
+
+async def test_disconnect_during_runtime_close_waits_for_all_cleanup(stream_runs, monkeypatch):
+    from app import run_service
+
+    transport = _mid_tool_transport()
+    close_started, release_close, bg_cancelled = (asyncio.Event() for _ in range(3))
+    cleanup = []
+    real_close = transport.close
+    real_request_cancel = run_service.request_cancel
+
+    async def close(*, kill=True):
+        close_started.set()
+        try:
+            await release_close.wait()
+        except asyncio.CancelledError:
+            cleanup.append("interrupted")
+            raise
+        await real_close(kill=kill)
+        cleanup.extend(["transport closed", "remaining cleanup"])
+
+    async def request_cancel(session, run):
+        result = await real_request_cancel(session, run)
+        # Deterministically let the runtime's own stop poll enter finally first.
+        await asyncio.wait_for(close_started.wait(), timeout=5)
+        return result
+
+    monkeypatch.setattr(transport, "close", close)
+    monkeypatch.setattr(run_service, "request_cancel", request_cancel)
+    control = await stream_runs(transport=transport)
+    closing = None
+    try:
+        await _first_delta(control)
+        bg_task = control.bg_tasks[0]
+        real_bg_cancel = bg_task.cancel
+
+        def cancel(*args, **kwargs):
+            bg_cancelled.set()
+            return real_bg_cancel(*args, **kwargs)
+
+        monkeypatch.setattr(bg_task, "cancel", cancel)
+        closing = asyncio.create_task(control.stream.aclose())
+        await asyncio.wait_for(bg_cancelled.wait(), timeout=5)
+        assert close_started.is_set() and not transport._closed
+    finally:
+        release_close.set()
+        if closing is not None:
+            await asyncio.wait_for(closing, timeout=5)
+    assert cleanup == ["transport closed", "remaining cleanup"]
+    assert transport._closed and control.cleaned and bg_task.done()
+    run, _, _ = await _stream_rows(control)
+    assert run.status == "cancelled" and run.cancel_requested
+
+
+@pytest.mark.parametrize("mode", ["close", "cancel", "asgi"])
+async def test_disconnect_mid_tool_bills_current_message_usage(stream_runs, mode):
+    transport = _mid_tool_transport()
+    control = await stream_runs(transport=transport)
+    await _disconnect(control, mode)
+    run, _, usage = await _stream_rows(control)
+    assert run.status == "cancelled" and run.cancel_requested
+    assert transport._closed and control.cleaned
+    assert len(usage) == 1 and not usage[0].tokens_unknown
+    assert usage[0].prompt_tokens == 100_000
+    assert usage[0].completion_tokens == 2_000
+    assert json.loads(run.token_usage_json)["total_tokens"] == 102_000
+
+
+@pytest.mark.parametrize("sidebar", [True, False])
+async def test_shutdown_cancellation_waits_for_cleanup_before_resume(
+    stream_runs, monkeypatch, sidebar
+):
+    from app import run_resume
+
+    control = await stream_runs(sidebar=sidebar)
+    await _first_delta(control)
+    kept = []
+
+    async def keep_for_resume(run_id):
+        assert control.cleaned
+        kept.append(run_id)
+        return True
+
+    monkeypatch.setattr(run_resume, "shutting_down", lambda: True)
+    monkeypatch.setattr(run_resume, "keep_for_resume", keep_for_resume)
+    bg_task = control.bg_tasks[0]
+    bg_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(bg_task, timeout=5)
+    run, _, usage = await _stream_rows(control)
+    assert kept == [control.run_id]
+    assert run.status == "running" and not run.cancel_requested and usage == []

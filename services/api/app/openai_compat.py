@@ -2759,6 +2759,8 @@ async def chat_completions(
                 return bool(run and (run.cancel_requested or run.status == "cancelled"))
 
         async def run() -> None:
+            runtime_task: asyncio.Task[Any] | None = None
+            result = None
             try:
                 from app.artifact_store import LedgerArtifactStore
 
@@ -2840,7 +2842,7 @@ async def chat_completions(
                 from pico_orchestrator.llm_file_pass import remember_turn_files
 
                 remember_turn_files(run_id, native_files)
-                result = await run_agent_runtime(
+                runtime_work = run_agent_runtime(
                     use_pi_agent=settings.pico_pi_agent_runtime,
                     pi_agent_canary_principals=settings.pi_agent_canary_principal_set,
                     pi_agent_allow_all=settings.pi_agent_default_all,
@@ -2866,6 +2868,13 @@ async def chat_completions(
                     persist_pi_session=True,
                     run_id=run_id,
                 )
+                if detach:
+                    result = await runtime_work
+                else:
+                    # The owner is cancelled immediately; the runtime observes the
+                    # committed stop flag and returns usage after its own cleanup.
+                    runtime_task = asyncio.create_task(runtime_work)
+                    result = await asyncio.shield(runtime_task)
                 await _finalize_run(
                     run_id,
                     status=result.status,
@@ -2881,19 +2890,22 @@ async def chat_completions(
             except asyncio.CancelledError:
                 # Stream disconnect / explicit stop / shutdown drain cancels this task.
                 from app import run_resume
-                from app.usage_ledger import _spent_usage_so_far
 
+                if runtime_task is not None:
+                    if not await is_cancelled():
+                        # Shutdown without a stop flag retains task cancellation.
+                        runtime_task.cancel()
+                    with suppress(asyncio.CancelledError):
+                        result = await runtime_task
                 if run_resume.shutting_down() and await run_resume.keep_for_resume(run_id):
                     raise
-                async with factory() as session:
-                    spent_usage = await _spent_usage_so_far(session, run_id)
                 await asyncio.shield(
                     _finalize_run(
                         run_id,
                         status="cancelled",
                         error="run cancelled",
                         task_id=task_id,
-                        token_usage=spent_usage,
+                        token_usage=getattr(result, "token_usage", None),
                         bill_to=_bill_to_for_turn(principal),
                     )
                 )
