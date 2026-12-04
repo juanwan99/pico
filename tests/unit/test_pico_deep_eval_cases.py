@@ -45,7 +45,9 @@ def test_cases_contract(gen):
         "E1": "e1_scores", "E6": "e6_dirty"}
     meta = doc["meta"]
     assert (meta["version"], meta["night_window_bj"], meta["cutoff_bj"],
-            meta["n_group_concurrency"]) == ("2.1", ["22:00", "06:00"], "05:45", 2)
+            meta["n_group_concurrency"]) == ("2.1", ["22:00", "03:45"], "03:30", 2)
+    assert meta["hard_stop_bj"] == "03:50"
+    assert meta["maintenance_window_bj"] == ["04:00", "05:55"]
     domains = {"www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"}
     assert set(meta["allowed_public_domains"]) == domains
     required = {"id", "group", "title", "night", "rounds", "concurrency", "state_mutating",
@@ -58,8 +60,8 @@ def test_cases_contract(gen):
         assert set(case.get("allowed_domains", [])) <= domains
         assert not case["state_mutating"] or case["concurrency"] == 1
         group = case["group"]
-        assert case["night"] == (5 if group == "C" else 1 if group.startswith("D")
-                                 or group == "CAP" else 2)
+        assert case["night"] == (6 if cid in {"XL60_SINGLE", "XL_TTL"} else 5 if group == "C"
+                                 else 1 if group.startswith("D") or group == "CAP" else 2)
         assert case["rounds"] == (2 if cid in {"XL30", "XL_TTL"} or group in {"F", "D_RESTART"}
                                   else 1)
         assert case["concurrency"] == (2 if cid in {"XL30", "XL_TTL"} else 1)
@@ -119,6 +121,19 @@ def test_loader_rejects_invalid_cases(gen, tmp_path, mutation):
     path.write_text(json.dumps(doc), encoding="utf-8")
     with pytest.raises(ValueError):
         gen.load_cases(path)
+
+
+@pytest.mark.parametrize("night", [6, 7])
+def test_six_nights(gen, tmp_path, night):
+    doc = gen.load_cases()
+    doc["cases"][0]["night"] = night
+    path = tmp_path / "nights.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    if night == 6:
+        assert gen.load_cases(path)["cases"][0]["night"] == 6
+    else:
+        with pytest.raises(ValueError, match="invalid scheduling fields"):
+            gen.load_cases(path)
 
 
 @pytest.mark.parametrize("cid", ["XL30", "XL60_MULTI", "E1", "E6"])
