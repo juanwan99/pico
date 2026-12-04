@@ -69,3 +69,10 @@ B2b-1：E组实跑须提供 `--edu-ledger-cmd '<只读账本适配器>'` 与 `--
 B2b-2：`scripts/pico_deep_eval_browser_lib.mjs` 提供演练校/附件守门、HAR脱敏、同源API的SSE与代理指标、run事件汇总及NDJSON握手纯函数；Node 22 ESM，零外部依赖，不发网络请求。
 离线单测：`TZ=UTC node --test scripts/pico_deep_eval_browser_lib.test.mjs`。须将CDP `Network.requestWillBeSent`的`requestId`与`request.url`传入`onRequest`，以登记响应头前的传输失败；CDP回调的`ts`统一为毫秒（接线时将CDP秒值乘1000）；SSE跨度按有效事件首尾时间差计，主动刷新/停止须传`expectedDisconnect=true`，预期取消同时传`canceled=true`才豁免代理错误。
 活跃耗时逐段对齐`pico_deep_eval_stack.py`的`run.timing`算法，按`api.restart`分段、扣重试等待、排除ask_user等待、合并重叠区间；缺任何段计时返回null。URL汇总只留origin+pathname；HAR另保留非敏感query。库不含Playwright主流程，真实E1–E8执行由后续B2b-3接入。
+
+B2b-3：`scripts/pico_deep_eval_browser.mjs` 接入 E1–E8 Playwright 全链路与逐步 NDJSON 握手；口令仅读 `EDU_ACCEPT_PASSWORD`，工作阶段预留最多30秒在硬截止前关闭并脱敏，401共用原截止刷新；超时或宿主拒绝即失败退出。
+离线单测：`TZ=UTC node --test scripts/pico_deep_eval_browser_lib.test.mjs scripts/pico_deep_eval_browser.test.mjs`；注入假页面/接口及真实子进程协议，不访问线上、不调用模型。
+产物存 `out_dir/artifacts/`，E7 四版存 `artifacts/versions/v1–v4/`，E8 对账仍由 Python 协调器结算后生成；产物名单读现有 `cases.json`；文本及各旧版通过结果区现有预览入口核对实际请求的产物ID。
+独立证据存 `out_dir/browser/<case_id>-final.png` 与 `browser/network.har`；上下文关闭后立即脱敏 HAR 并删除原始文件，口令、edu/Pico token、ticket 不进入错误、日志或回执；XHR流复用前端同一 `sse.js` 解析器（需已有LibreChat依赖），final后主动收流记预期断开。
+小文本兼容 inline 预览与浏览器 Blob 下载事件，仍独立核验 content API；E3/E4 关闭预览、展开处理过程后采集非空步骤，并在原截止内等待消息、步骤及产物完整恢复；服务端按 run + 事件 ID/seq/位置核对全部事件，页面按来源和消息分组，分开核对思考文本与工具步骤，只允许有同工具事件支持的末步草拟更新和运行态 8 行窗口滑动。
+全部 E 题遇非预期 SSE 断连或代理错误均失败退出；`browser/failure.json` 留脱敏阶段、原因、run 与监控指标，失败现场存 `<case_id>-failed.png`，HAR 仍在关闭上下文后脱敏落盘。
