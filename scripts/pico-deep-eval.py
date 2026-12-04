@@ -10,6 +10,8 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+import pico_deep_eval_runner as driver
+
 ROOT = Path(__file__).resolve().parents[1]
 BJ = ZoneInfo("Asia/Shanghai")
 _spec = importlib.util.spec_from_file_location(
@@ -17,10 +19,7 @@ _spec = importlib.util.spec_from_file_location(
 _generators = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_generators)
 load_cases = _generators.load_cases
-_spec = importlib.util.spec_from_file_location(
-    "deep_driver", ROOT / "scripts/pico_deep_eval_runner.py")
-driver = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(driver)
+
 
 
 def _night_bounds(now, meta):

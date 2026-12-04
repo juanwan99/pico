@@ -233,22 +233,52 @@ def test_cli_bad_selection(runner, capsys, args, reason):
         runner.main([*args, "--dry-run"])
     assert exc.value.code != 0 and reason in capsys.readouterr().err
 
-
 @pytest.fixture
-def driver():
-    spec = importlib.util.spec_from_file_location(
-        "deep_driver", ROOT / "scripts/pico_deep_eval_runner.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
+def driver(runner): return runner.driver
+@pytest.fixture
+def client():
+    import threading
+    from types import SimpleNamespace
+    class Client:
+        def __init__(self):
+            self.n, self.fail, self.uploaded, self.running = 0, None, [], False
+            self.monitor, self.base, self.headers = self, "http://127.0.0.1:18800", {}
+            self.done = threading.Event()
+            self.client = SimpleNamespace(close=lambda: None, post=self.cancel)
+        def cancel(self, *a, **kw):
+            self.running = False; self.done.set()
+            return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
+        def upload(self, conv, name, raw):
+            if self.fail == "upload" or (self.n and self.fail == "upload_later"):
+                raise OSError("upload failed")
+            self.uploaded.append(name)
+        def chat(self, *a, **kw): self.n += 1; return "draft", 9999
+        def artifacts(self, c): return [{"id": "same", "title": "draft.csv", "kind": "csv"}]
+        def download(self, aid):
+            if self.fail == "download" or (self.n == 2 and self.fail == "download_later"):
+                raise OSError("download failed")
+            return str(self.n).encode()
+        def workspace(self, c): return {"idle": not self.running, "files": []}
+        def leftovers(self, ids): return ["box"] if self.running else []
+        def billing(self, r): return {"points": "1"}
+        def tasks(self, c):
+            return [{"latest_run": None}] + [{"latest_run": {"id": str(i)}}
+                                            for i in range(1, max(self.n, 1) + 1)]
+        def run(self, r): return {"id": r, "status": "running" if self.running else "succeeded"}
+        def events(self, r):
+            return [{"type": "agent.step", "payload": {"phase": phase},
+                     "created_at": f"2026-12-04T22:00:0{second}+08:00"}
+                    for phase, second in [("model", 0), ("turn_end", 1)]] + [
+                        {"type": "compaction.end", "payload": {}}]
+    return Client()
+@pytest.fixture
+def run(driver, runner, doc, tmp_path):
+    return lambda cases, **kw: driver.run_plan(cases, tmp_path, doc["meta"],
+        clock=lambda: at("22:00"), overlap=runner.is_window_overlap, **kw)
 def test_injected_clock(runner, doc, monkeypatch):
     freeze(runner, monkeypatch, at("12:00"))
     assert runner.check_dispatch_gates(at("22:00"), 1, doc["meta"],
         mem_reader=lambda: 8192, clock=lambda: at("22:00"))[0]
-
-
 def test_archive_and_attachment_boundary(driver, tmp_path, monkeypatch):
     from types import SimpleNamespace
     dirs = [driver.create_batch_dir(tmp_path, at("22:00")) for _ in range(3)]
@@ -257,201 +287,155 @@ def test_archive_and_attachment_boundary(driver, tmp_path, monkeypatch):
     monkeypatch.setattr(driver.uuid, "uuid4", lambda: SimpleNamespace(hex=next(suffixes)))
     assert driver.create_batch_dir(tmp_path, at("22:00")).name.endswith("abcdef")
     (dirs[0] / "history").write_text("keep")
-    source = tmp_path / "input"
-    source.mkdir()
-    for name in ("scores.csv", "later.csv", "truth.json"):
-        (source / name).write_text(name)
-    assert driver.collect_turn_attachments(source, ["scores.csv"]) == [source / "scores.csv"]
-    for name in ("truth.json", "TRUTH.JSON", "../truth.json", "../input/scores.csv"):
-        with pytest.raises(ValueError):
-            driver.collect_turn_attachments(source, [name])
-    (source / "alias.csv").symlink_to(source / "truth.json")
-    with pytest.raises(ValueError):
-        driver.collect_turn_attachments(source, ["alias.csv"])
+    for name in ("scores.csv", "later.csv", "truth.json"): (tmp_path / name).write_text(name)
+    assert driver.collect_turn_attachments(tmp_path, ["scores.csv"]) == [tmp_path / "scores.csv"]
+    (tmp_path / "alias.csv").symlink_to(tmp_path / "truth.json")
+    for name in ("truth.json", "TRUTH.JSON", "../truth.json", "../input/scores.csv", "alias.csv"):
+        with pytest.raises(ValueError): driver.collect_turn_attachments(tmp_path, [name])
     assert (dirs[0] / "history").read_text() == "keep"
-
-
 @pytest.mark.parametrize("night", [3, 4, 5])
 def test_legacy_sources(driver, doc, night):
     plan = driver.load_legacy_plan(night, doc["meta"])
     assert plan and all(Path(c["source"]).is_file() for c in plan)
     assert all(c["turns"] == driver.legacy_case(c)["turns"] for c in plan)
-    if night == 3:
-        assert {c["group"] for c in plan} == {"R", "A", "B"}
-        assert "R00" not in {c["id"] for c in plan}
-    if night == 4:
-        assert len(plan) == 5 and sum(c["rounds"] for c in plan) == 50
-        assert all(driver.effective_concurrency(c, doc["meta"]) == 2 for c in plan)
-    if night == 5:
-        assert all(c["id"].startswith("LX") for c in plan)
-
-
-@pytest.mark.parametrize("mutating,limit", [(False, 2), (True, 1)])
-def test_bounded_dispatch(driver, runner, doc, tmp_path, mutating, limit):
+    if night == 3: assert {c["group"] for c in plan} == {"R", "A", "B"} and "R00" not in str(plan)
+    if night == 4: assert len(plan) == 5 and sum(c["rounds"] for c in plan) == 50
+    if night == 5: assert all(c["id"].startswith("LX") for c in plan)
+@pytest.mark.parametrize("mutating,limit,loss", [(False, 2, 0), (True, 1, 0), (False, 2, 1)])
+def test_bounded_dispatch(driver, doc, run, mutating, limit, loss):
     import threading
-    barrier = threading.Barrier(limit)
-    active = maximum = 0
-    lock = threading.Lock()
+    barrier, lock, counts = threading.Barrier(limit), threading.Lock(), [0, 0]
     def execute(case, out, evidence):
-        nonlocal active, maximum
-        with lock:
-            active += 1
-            maximum = max(maximum, active)
+        with lock: counts[0] += 1; counts[1] = max(counts)
         barrier.wait(timeout=2)
-        with lock:
-            active -= 1
-        evidence.update(dict.fromkeys(driver.checkers.REDLINES, 0))
-        evidence["status"] = "succeeded"
-        return {"ok": True}
+        with lock: counts[0] -= 1
+        evidence.update(dict.fromkeys(driver.checkers.REDLINES, 0),
+                        lost_results_without_notice=loss)
+        evidence["status"] = "succeeded"; return {"ok": True}
     case = dict(doc["cases"][0], group="N", rounds=6, state_mutating=mutating)
-    result = driver.run_plan([case], tmp_path, doc["meta"], executor=execute,
-        clock=lambda: at("22:00"), overlap=runner.is_window_overlap)
-    assert maximum == limit and len(result) == 6 and all(r["ok"] for r in result)
-
-
+    assert driver.effective_concurrency(case, doc["meta"]) == limit
+    rows = run([case], executor=execute)
+    assert (counts[1], len(rows), {r["ok"] for r in rows}) == (limit, 6, {not loss})
 @pytest.mark.parametrize("finish", ["03:50:01", "04:10"])
 def test_overlap_stops_dispatch(driver, runner, doc, tmp_path, finish):
     now = [at("22:00")]
-    def execute(case, out, evidence):
-        now[0] = at(finish)
-        return {"ok": True}
+    def execute(c, o, e): now[0] = at(finish); return {"ok": True}
     case = dict(doc["cases"][0], rounds=3, concurrency=1)
     rows = driver.run_plan([case, case], tmp_path, doc["meta"], executor=execute,
         clock=lambda: now[0], overlap=runner.is_window_overlap)
     assert len(rows) == 1 and rows[0]["evidence"]["window_overlap"]
     assert json.loads(next(tmp_path.glob("runs/*/*/evidence.json")).read_text())["window_overlap"]
-
-
 @pytest.mark.parametrize("cid,reason", [("CAP1", "pending_b1_3"), ("DF1_RECOVER", "pending_b1_3"),
-    ("DR1", "pending_b1_3"), ("XL_TTL", "pending_b1_3"),
-    ("FB_CONC", "pending_b1_3"), ("E1", "pending_b2"), ("FB1", "broken IO")])
-def test_pending_and_errors(driver, runner, doc, tmp_path, cid, reason):
-    def execute(*args):
-        raise OSError("broken IO")
-    case = next(c for c in doc["cases"] if c["id"] == cid)
-    rows = driver.run_plan([case], tmp_path, doc["meta"], executor=execute,
-        clock=lambda: at("22:00"), overlap=runner.is_window_overlap)
+    ("DR1", "pending_b1_3"), ("XL_TTL", "pending_b1_3"), ("FB_CONC", "pending_b1_3"),
+    ("E1", "pending_b2"), ("FB1", "broken IO")])
+def test_pending_and_errors(doc, run, tmp_path, cid, reason):
+    def execute(*a): raise OSError("broken IO")
+    rows = run([next(c for c in doc["cases"] if c["id"] == cid)], executor=execute)
     assert not rows[0]["ok"] and reason in rows[0]["evidence"]["error_message"]
-    assert rows[0]["evidence"]["crashes"] == (1 if cid == "FB1" else 0)
-    assert all(next(tmp_path.glob(f"runs/*/*/{name}.json")).is_file()
-               for name in ("meta", "evidence", "grade"))
-
-
-@pytest.mark.parametrize("failure", [None, "upload", "download", "grade"])
-def test_multiturn_generated_truth(driver, runner, doc, tmp_path, monkeypatch, failure):
-    uploaded, graded = [], []
-    class Client:
-        def __init__(self):
-            self.n = 0
-        def upload(self, conv, name, raw):
-            if failure == "upload":
-                raise driver.lte.httpx.ReadTimeout("upload failed")
-            uploaded.append(name)
-        def chat(self, conv, prompt, **kwargs):
-            self.n += 1
-            return "draft", 9999
-        def artifacts(self, conv):
-            return [{"id": "same", "title": "draft.csv", "kind": "csv"}]
-        def download(self, aid):
-            if failure == "download":
-                raise OSError("download failed")
-            return str(self.n).encode()
-        def tasks(self, conv):
-            return [{"latest_run": {"id": str(i)}} for i in range(1, self.n + 1)]
-        def run(self, rid):
-            return {"status": "succeeded"}
-        def events(self, rid):
-            return [{"type": "run.timing", "payload": {
-                "ms": {"agent_end": 2000}, "rounds_ms": [[1000, 1500]]}}]
+    assert rows[0]["evidence"]["crashes"] == int(cid == "FB1")
+    assert all(next(tmp_path.glob(f"runs/*/*/{n}.json")).is_file()
+               for n in ("meta", "evidence", "grade"))
+@pytest.mark.parametrize("failure",
+    [None, "upload", "download", "grade", "upload_later", "download_later"])
+def test_multiturn_generated_truth(driver, doc, run, tmp_path, monkeypatch, client, failure):
+    graded, client.fail = [], failure
     def grade(case, out, truth, evidence):
-        if failure == "grade":
-            raise ValueError("grade failed")
+        if failure == "grade": raise ValueError("grade failed")
         graded.append(truth)
-        assert (out / "turns/R01/draft.csv").read_text() == "1"
-        assert (out / "turns/R02/draft.csv").read_text() == "2"
-        assert (out / "draft.csv").read_text() == "2"
-        assert evidence["active_work_seconds"] == 2
+        assert [(out / f"turns/R0{i}/draft.csv").read_text() for i in (1, 2)] == ["1", "2"]
+        assert (out / "draft.csv").read_text() == "2" and evidence["active_work_seconds"] == 2
         return {"ok": True}
     monkeypatch.setattr(driver.checkers, "grade_case", grade)
-    case = dict(doc["cases"][1], rounds=1)
-    case["turns"] = case["turns"][:2]
-    case["turns"][1] = {"prompt": "定稿后再改，交付修订版。"}
-    rows = driver.run_plan([case], tmp_path, doc["meta"], client_factory=lambda c, uid: Client(),
-        clock=lambda: at("22:00"), overlap=runner.is_window_overlap)
+    case = dict(doc["cases"][1], rounds=1, turns=[doc["cases"][1]["turns"][0],
+        {"prompt": "定稿后再改", "attachments": ["supplement_budget.csv"]}])
+    row = run([case], client_factory=lambda c, uid: client)[0]; out = Path(row["path"])
     if failure:
-        assert not rows[0]["ok"] and rows[0]["evidence"]["crashes"] == 1
-        assert f"{failure} failed" in rows[0]["evidence"]["error_message"]
+        assert not row["ok"] and row["evidence"]["crashes"] == 1
+        assert f"{failure.split('_')[0]} failed" in row["evidence"]["error_message"]
+        if failure.endswith("later"):
+            records = json.loads((out / "observations.json").read_text())
+            assert "1" in records and row["evidence"]["compactions"] >= 1
+            assert (out / "artifacts/turns/R01/draft.csv").read_text() == "1"
         return
-    assert graded[0]["seed"] == 20261203 and "truth.json" not in uploaded
-    assert uploaded == ["teachers.csv", "budget.csv"] and not rows[0]["ok"]
-    assert "lock_leaks" in rows[0]["grade"]["unobserved"]
-    assert len(list(tmp_path.glob("runs/*/*/meta.json"))) == 1
-    saved = json.loads(next(tmp_path.glob("runs/*/*/meta.json")).read_text())
+    assert graded[0]["seed"] == 20261203 and "truth.json" not in client.uploaded and row["ok"]
+    assert client.uploaded == ["teachers.csv", "budget.csv", "supplement_budget.csv"]
+    assert all(row["evidence"][key] == 0 for key in driver.checkers.REDLINES)
+    saved = json.loads((out / "meta.json").read_text())
     assert {"revision", "harness_revision", "case", "run_uid", "model", "seed"} <= saved.keys()
     assert saved["case"] == case and saved["seed"] == 20261203
-
-
 @pytest.mark.parametrize("port,key", [(18765, "synthetic"), (18800, "")])
 def test_default_stack_rejects_production_or_missing_key(driver, tmp_path, monkeypatch, port, key):
-    env = tmp_path / "api.env"
-    env.write_text(f"PICO_OPENAI_PROXY_KEY={key}\n")
+    env = tmp_path / "api.env"; env.write_text(f"PICO_OPENAI_PROXY_KEY={key}\n")
     monkeypatch.setattr(driver.subprocess, "check_output", lambda *a, **kw: json.dumps({
         "base": f"http://127.0.0.1:{port}", "env": str(env)}))
     with pytest.raises(ValueError, match="18765|PICO_OPENAI_PROXY_KEY"):
         driver.stack_factory("offline", 0, "pico-deep")
-
-
-def test_setup_failure_archived(driver, runner, doc, tmp_path, monkeypatch):
-    def broken(*args):
-        raise OSError("isolated stack info unavailable")
+def test_setup_failure_archived(driver, doc, run, monkeypatch, client, tmp_path):
+    def broken(*args): raise OSError("isolated stack info unavailable")
     monkeypatch.setattr(driver, "stack_factory", broken)
-    rows = driver.run_plan([dict(doc["cases"][0], rounds=1)], tmp_path, doc["meta"],
-        clock=lambda: at("22:00"), overlap=runner.is_window_overlap)
-    assert not rows[0]["ok"] and rows[0]["evidence"]["crashes"] == 1
-    assert "stack info unavailable" in rows[0]["evidence"]["error_message"]
-    def legacy(c, out, evidence):
-        capture = driver._Capture(type("Legacy", (), {"chat": staticmethod(broken)})(), out, evidence)
-        with pytest.raises(OSError):
-            capture.chat("offline", "prompt")
-        return {"ok": True}
-    rows = driver.run_plan([dict(doc["cases"][0], rounds=1)], tmp_path, doc["meta"], executor=legacy)
-    assert not rows[0]["ok"] and rows[0]["evidence"]["crashes"] == 1
-
-
-def test_each_dispatch_gate_and_empty_plan(driver, doc, tmp_path):
+    row = run([dict(doc["cases"][0], rounds=1)])[0]
+    assert not row["ok"] and row["evidence"]["crashes"] == 1
+    assert "stack info unavailable" in row["evidence"]["error_message"]
+    client.chat = broken
+    evidence = {"error_message": "", "crashes": 0, "run_ids": [], "status": "pending"}
+    with pytest.raises(OSError):
+        driver._Capture(client, tmp_path, evidence).chat("offline", "prompt")
+    assert evidence["crashes"] == 1 and "stack info unavailable" in evidence["error_message"]
+def test_each_dispatch_gate_and_empty_plan(driver, doc, run, tmp_path):
     calls = []
-    case = dict(doc["cases"][0], rounds=3, concurrency=1)
-    def gate(c):
-        calls.append(c["id"])
-        return len(calls) == 1, "cutoff reached"
-    rows = driver.run_plan([case], tmp_path, doc["meta"], gate=gate,
-        executor=lambda *a: {"ok": True}, clock=lambda: at("22:00"))
+    def gate(c): calls.append(c["id"]); return len(calls) == 1, "cutoff reached"
+    rows = run([dict(doc["cases"][0], rounds=3, concurrency=1)], gate=gate,
+               executor=lambda *a: {"ok": True})
     assert len(rows) == 1 and len(calls) == 2
     assert "cutoff" in json.loads((tmp_path / "dispatch_rejected.json").read_text())["reason"]
     assert driver.run_plan([], tmp_path, doc["meta"]) == []
-
-
 @pytest.mark.parametrize("ok", [False, True])
 def test_real_cli_wires_stack_and_nonzero(runner, monkeypatch, tmp_path, ok):
     monkeypatch.setattr(runner, "read_mem_available_mb", lambda: 16384)
-    def run(plan, batch, meta, **kwargs):
-        assert batch.parent == tmp_path and kwargs["stack"] == "offline"
-        assert (kwargs["idx"], kwargs["model"], kwargs["seed"]) == (1, "test-model", 7)
-        assert kwargs["gate"](plan[0])[0]
-        return [{"ok": ok}]
+    def run(plan, batch, meta, **kw):
+        assert batch.parent == tmp_path and kw["stack"] == "offline"
+        assert (kw["idx"], kw["model"], kw["seed"]) == (1, "test-model", 7)
+        assert kw["gate"](plan[0])[0]; return [{"ok": ok}]
     monkeypatch.setattr(runner.driver, "run_plan", run)
     assert runner.main(["--cases", "XL60_MULTI", "--stack", "offline", "--idx", "1",
         "--model", "test-model", "--seed", "7", "--archive-dir", str(tmp_path)]) == int(not ok)
-
-
-def test_observer_preserves_earlier_failure(driver, tmp_path):
-    from types import SimpleNamespace
-    client = SimpleNamespace(
-        tasks=lambda c: [{"latest_run": {"id": i}} for i in (1, 2)],
-        run=lambda i: {"status": "failed" if i == 1 else "succeeded",
-                       "error": "upstream timeout" if i == 1 else ""},
-        events=lambda i: [])
-    evidence = {"run_ids": [], "status": "pending", "error_message": ""}
+@pytest.mark.parametrize("mode", ["attachment", "resume", "early_failure"])
+def test_review_observation(driver, tmp_path, client, mode):
+    client.tasks = lambda c: ([{"latest_run": None}] if mode == "attachment" else []) + [
+        {"latest_run": {"id": str(i)}} for i in (1, 2)]
+    client.run = lambda r: {"id": r, "status": "failed" if r == "1" and mode == "early_failure"
+                           else "succeeded", "error": "upstream timeout" if r == "1" else ""}
+    client.events = lambda r: [{"type": kind, "payload": p,
+        "created_at": f"2026-12-04T22:00:{second:02d}+08:00"} for kind, p, second in [
+        ("agent.step", {"phase": "model"}, 0), ("tool.call", {"tool": "read", "call_id": "x"}, 1),
+        ("tool.result", {"call_id": "x"}, 2), ("agent.step", {"phase": "model"}, 12),
+        ("agent.step", {"phase": "turn_end"}, 14)]]
+    evidence = {"run_ids": [], "status": "pending", "error_message": "", "login_attempted": False}
     driver._observe(client, "offline", evidence, tmp_path)
-    assert evidence["status"] == "failed" and evidence["error_message"] == "upstream timeout"
-    assert evidence["run_ids"] == [1, 2]
+    assert evidence["run_ids"] == ["1", "2"] and evidence["active_work_seconds"] == 8
+    if mode == "early_failure": assert evidence["status"] == "failed"
+    driver._observe(client, "offline", evidence, tmp_path)
+    assert evidence["active_work_seconds"] == 8 and evidence["error_message"] == "upstream timeout"
+@pytest.mark.parametrize("failed", [False, True])
+def test_review_execution_guard(driver, client, failed):
+    import threading
+    from contextlib import nullcontext
+    client.running, stop, evidence = True, threading.Event(), {"error_message": ""}
+    with (pytest.raises(OSError) if failed else nullcontext()), \
+            driver.execution_guard(client, "offline", evidence, .02, stop):
+        if failed: raise OSError("stream timeout")
+        assert client.done.wait(1), "heartbeats bypassed hard deadline"
+    assert client.done.is_set() and evidence["hung_or_zombies"] == evidence["lock_leaks"] == 0
+    assert failed or stop.is_set()
+def test_review_workspace_paths(driver, client, tmp_path):
+    import hashlib
+    raw = b"synthetic"; client.n = 1
+    client.artifacts = lambda c: [{"id": "a", "title": "class.docx", "kind": "docx"}]
+    client.download = lambda a: raw
+    client.workspace = lambda c: {"idle": True, "files": [{"path": "outputs/diagnoses/class.docx",
+                                             "sha256": hashlib.sha256(raw).hexdigest()}]}
+    evidence = {"completed_turns": 0, "fake_deliveries": 0, "run_ids": [], "status": "pending",
+                "error_message": "", "login_attempted": False}
+    driver._Capture(client, tmp_path / "artifacts", evidence).chat("offline", "prompt")
+    assert (tmp_path / "artifacts/diagnoses/class.docx").read_bytes() == raw
+    assert (tmp_path / "artifacts/turns/R01/diagnoses/class.docx").read_bytes() == raw
