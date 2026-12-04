@@ -63,7 +63,9 @@ def harness(special, driver, offline, monkeypatch, tmp_path):
         c.chat = chat; c.billing = lambda rid, **kw: {'points': case.get('points', '0')}
         def grade(case, out, truth, evidence, deadline):
             result = checks.grade_case(case, out, truth, evidence); grades.append(result); return {'ok': True} if case.get('merge_only') else result
-        c.grade = grade; return c
+        c.grade = grade
+        if hasattr(ops, 'configure_client'): ops.configure_client(c)
+        return c
     factory.snapshot = original.snapshot
     def run(cases):
         return driver.run_plan(cases, driver.cli.load_cases()['meta'], tmp_path / 'archive', factory=factory, ops=ops, clock=lambda: at('22:00'), mem_reader=lambda: 16384)
@@ -184,3 +186,45 @@ def test_health_exact_200(special, monkeypatch, status):
     if status == 200: ops.health()
     else:
         with pytest.raises((RuntimeError, httpx.HTTPStatusError)): ops.health()
+
+@pytest.mark.parametrize('cid', ['CAP1', 'CAP2', 'CAP3', *[f'DF{i}_{end}' for i in range(1, 4) for end in ('RECOVER', 'EXHAUST')]])
+@pytest.mark.parametrize('delivery', [False, True])
+def test_real_guard_final_snapshot(harness, driver, offline, doc, monkeypatch, cid, delivery):
+    real_stack = driver._module('special_real_guard', 'scripts/pico_deep_eval_stack.py')
+    monkeypatch.setattr(driver.stack, 'execution_guard', real_stack.execution_guard)
+    requests = []
+    def configure(c):
+        def handle(request):
+            requests.append((c.client.is_closed, request.url.path))
+            if request.url.path == '/v1/artifacts':
+                return httpx.Response(200, json={'artifacts': [{'id': 'doc', 'kind': 'docx'}] if delivery else []})
+            assert request.url.path == '/v1/artifacts/doc/content'
+            return httpx.Response(200, content=harness.ops.files['progress.docx'])
+        c.base, c.headers = 'http://offline', {}
+        c.client = httpx.Client(transport=httpx.MockTransport(handle))
+        monitor = NS(base=c.base, headers=c.headers, client=httpx.Client(transport=httpx.MockTransport(handle)), tasks=c.tasks, run=c.run, events=c.events)
+        for target in (c, monitor):
+            target.artifacts = lambda conv, target=target: driver.lte.Pico.artifacts(target, conv)
+            target.download = lambda aid, target=target: driver.lte.Pico.download(target, aid)
+        c.monitor = monitor; c._workspace_key = lambda conv: 'offline'
+        c.container_runs = lambda conv: {}; c.close_sandbox = lambda ids, deadline: {}
+        billing, grade = c.billing, c.grade
+        def bill(rid, **kw):
+            assert c.client.is_closed and not monitor.client.is_closed
+            c.bills.append((rid, kw['status'])); return billing(rid, **kw)
+        def graded(*args):
+            assert c.client.is_closed and not monitor.client.is_closed
+            return grade(*args)
+        c.billing, c.grade = bill, graded
+    harness.ops.configure_client = configure
+    events = [event('run.status', code='wall.stop')] if cid == 'CAP1' else [event('run.spend', millipoints=50000)] if cid == 'CAP2' else [event('run.resume', reason='upstream')] * 3
+    report = harness.run([case(doc, cid, events=events, chat_elapsed=300, rounds=2)])
+    assert report['ok'], evidence(report)['error_message']
+    assert len(offline.clients) == len(harness.grades) == 2
+    assert all(c.bills and c.client.is_closed and c.monitor.client.is_closed for c in offline.clients)
+    assert (True, '/v1/artifacts') in requests
+    assert ((True, '/v1/artifacts/doc/content') in requests) is delivery
+    for out in Path(report['archive']).glob('runs/*/*'):
+        assert json.loads((out / 'billing.json').read_text())
+        assert (out / 'artifacts/progress.docx').read_bytes() == harness.ops.files['progress.docx']
+        assert (out / 'artifacts/progress.xlsx').read_bytes() == harness.ops.files['progress.xlsx']

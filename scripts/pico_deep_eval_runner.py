@@ -96,8 +96,8 @@ def _snapshot(client, conv, out, n, ops=None):
     for old in (out / 'artifacts').rglob('*'):
         if old.is_file() and old.relative_to(out / 'artifacts').parts[0] != 'turns':
             save(old.read_bytes())
-    for art in client.artifacts(conv):
-        if art.get('kind') not in lte.NOT_DELIVERED_KINDS | {'plan'}: save(client.download(art['id']))
+    for art in client.monitor.artifacts(conv):
+        if art.get('kind') not in lte.NOT_DELIVERED_KINDS | {'plan'}: save(client.monitor.download(art['id']))
     if ops: special.capture_missing(ops, client, conv, paths, restored, save)
     if restored != {p for group in paths.values() for p in group}:
         raise ValueError('workspace outputs missing from delivered artifacts')
