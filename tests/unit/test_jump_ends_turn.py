@@ -31,6 +31,9 @@ const pi = {
   setActiveTools: () => {},
 };
 mod.default(pi);
+const gatewayNames = new Set(Object.keys(tools));
+const memory = await import(new URL("./vendor/pi-mem-1.2.0/index.ts", process.argv[3]));
+memory.default(pi);
 const fire = async (e, ev) => { let out; for (const h of handlers[e] ?? []) out = (await h(ev, { sessionManager: { getBranch: () => [] } })) ?? out; return out; };
 // Pi 0.84.4 preflights in source order, executes concurrently, then writes
 // all finalized results to the session in source order before testing every
@@ -44,13 +47,16 @@ const batch = async (cfg) => {
   const started = new Promise((resolve) => { allStarted = resolve; });
   const skipped = cfg.skipEnter || cfg.omitEnter;
   const count = calls.length - (skipped ? 1 : 0);
-  gateway = async (_url, options) => {
-    const { tool } = JSON.parse(options.body);
+  const waitForTool = async (tool) => {
     executed.push(tool);
     const gate = new Promise((resolve) => { gates[tool] = resolve; });
     if (executed.length === count) allStarted();
     await gate;
     completed.push(tool);
+  };
+  gateway = async (_url, options) => {
+    const { tool } = JSON.parse(options.body);
+    await waitForTool(tool);
     if (cfg.throwEnter && tool === "enter_workspace") throw new Error("connection lost");
     const fail = (cfg.failed ?? []).includes(tool);
     return { ok: !fail, status: fail ? 403 : 200, json: async () => fail
@@ -64,7 +70,10 @@ const batch = async (cfg) => {
   }
   const pending = calls.filter((c) => !(skipped && c.name === "enter_workspace")).map(async (call) => {
     let result; let isError = false;
-    try { result = await tools[call.name].execute(call.id, {}, abort.signal); }
+    try {
+      if (!gatewayNames.has(call.name)) await waitForTool(call.name);
+      result = await tools[call.name].execute(call.id, cfg.args?.[call.name] ?? {}, abort.signal);
+    }
     catch (error) { isError = true; result = { content: [{ type: "text", text: error.message }] }; }
     await fire("tool_execution_end", { toolName: call.name, toolCallId: call.id, isError, result });
     return { call, result, isError };
@@ -100,6 +109,9 @@ console.log(JSON.stringify(out));
 
 
 def _run(tmp_path: Path, steps: list[list[object]]) -> list[object]:
+    memory = tmp_path / "memory"
+    memory.mkdir(exist_ok=True)
+    (memory / "MEMORY.md").write_text("Lesson preference: use tables.\n")
     (tmp_path / "hooks.mjs").write_text(_HOOKS)
     (tmp_path / "run.mjs").write_text(_RUN)
     run = subprocess.run(
@@ -117,6 +129,7 @@ def _run(tmp_path: Path, steps: list[list[object]]) -> list[object]:
             "PATH": "/usr/bin:/bin:" + str(Path(shutil.which("node") or "node").parent),
             "PICO_TRUE_PI_TOOL_URL": "http://127.0.0.1:1",
             "PICO_TRUE_PI_TOOL_TOKEN": "t",
+            "PI_MEMORY_DIR": str(memory),
         },
         check=True,
     )

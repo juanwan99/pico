@@ -275,11 +275,20 @@ export default function (pi: ExtensionAPI) {
     workspaceBatch = { calls: new Set(calls.map((call) => call.id)), entries, entered, settle };
   });
   pi.on("tool_execution_end", async (event) => {
+    const batch = workspaceBatch?.calls.has(event.toolCallId) ? workspaceBatch : undefined;
+    if (!batch) return;
     // A preflight rejection or thrown gateway request never returns through
     // execute's success/error branch; it must release waiting siblings too.
-    if (event.toolName !== "enter_workspace" || !workspaceBatch) return;
-    workspaceBatch.entries.delete(event.toolCallId);
-    if (!workspaceBatch.entries.size) workspaceBatch.settle(false);
+    if (event.toolName === "enter_workspace") {
+      batch.entries.delete(event.toolCallId);
+      if (!batch.entries.size) batch.settle(false);
+    }
+    // Pi 0.84.4 passes the finalized result by reference, including memory
+    // extension results. Do not await here: preflight can emit this event
+    // before any sibling executes. Pi checks termination after the whole batch.
+    void batch.entered.then((entered) => {
+      if (entered) event.result.terminate = true;
+    });
   });
 
   function registerTool(

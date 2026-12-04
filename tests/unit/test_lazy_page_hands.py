@@ -267,3 +267,35 @@ def test_unexecuted_workspace_entry_never_holds_siblings(tmp_path, interruption)
     assert [m["toolName"] for m in interrupted["session"] if not m["isError"]] == [
         "read_office_skill", "kb_search",
     ]
+
+
+@pytest.mark.skipif(not _node_strips_types(), reason="needs node >= 22.18 (type stripping)")
+@pytest.mark.parametrize("enter_first", [False, True])
+@pytest.mark.parametrize("failure", [None, "kb_search", "enter_workspace"])
+def test_workspace_batch_includes_real_memory_results(tmp_path, enter_first, failure) -> None:
+    from test_jump_ends_turn import _run
+
+    names = ["memory_read", "enter_workspace", "memory_search", "kb_search"]
+    order = names[1:] + names[:1] if enter_first else names[2:] + names[:2]
+    config = {
+        "names": names, "order": order, "failed": [failure] if failure else [],
+        "args": {
+            "memory_read": {"target": "long_term"}, "memory_search": {"query": "Lesson"},
+        },
+    }
+    batch, next_message, entered, next_run = _run(tmp_path, [
+        ["start"], ["batch", config],
+        ["batch", {**config, "names": ["memory_read", "memory_search"]}],
+        ["batch", {**config, "failed": []}], ["start"],
+        ["batch", {**config, "names": ["memory_read", "memory_search"]}],
+    ])
+    assert batch["executed"] == names
+    assert batch["completed"] == order
+    assert batch["terminating"] == [failure != "enter_workspace"] * len(names)
+    assert entered["terminating"] == [True] * len(names)
+    assert next_message["terminating"] == next_run["terminating"] == [False, False]
+    assert [m["toolName"] for m in batch["session"]] == names
+    for message in batch["session"]:
+        if message["toolName"].startswith("memory_"):
+            assert not message["isError"]
+            assert "Lesson preference: use tables." in message["content"][0]["text"]
