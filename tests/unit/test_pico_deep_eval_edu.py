@@ -186,8 +186,20 @@ def test_cli_config_only_for_live_edu(edu, cfg, monkeypatch, tmp_path):
     monkeypatch.setattr(runner, 'run_plan', lambda *a, **kw: seen.append(kw) or {'ok': True, 'archive': str(tmp_path)})
     assert runner.cli.main(['--cases', 'E1', '--dry-run']) == 0 and not seen
     with pytest.raises(SystemExit): runner.cli.main(['--cases', 'E1'])
-    assert runner.cli.main(['--cases', 'E1', '--edu-base', cfg.edu_base, '--pico-ui-base', cfg.pico_ui_base, '--edu-login', cfg.login_name]) == 0
+    args = ['--cases', 'E1', '--edu-base', cfg.edu_base, '--pico-ui-base', cfg.pico_ui_base, '--edu-login', cfg.login_name]
+    for extra in ([], ['--edu-ledger-cmd', 'synthetic-ledger'], ['--pico-probe-cmd', 'synthetic-probe']):
+        with pytest.raises(SystemExit): runner.cli.main(args + extra)
+    assert runner.cli.main(args + ['--edu-ledger-cmd', 'synthetic-ledger', '--pico-probe-cmd', 'synthetic-probe']) == 0
     assert seen[0]['edu_config'] == cfg
+    assert seen[0]['edu_ledger_client'] and callable(seen[0]['residual_checker'])
+    seen.clear()
+    monkeypatch.setenv('PICO_DEEP_EVAL_EDU_LEDGER_CMD', 'synthetic-ledger')
+    monkeypatch.setenv('PICO_DEEP_EVAL_PICO_PROBE_CMD', 'synthetic-probe')
+    assert runner.cli.main(args) == 0 and seen[0]['edu_ledger_client']
+    assert runner.cli.main(['--cases', 'E1', '--dry-run']) == 0
+    seen.clear()
+    assert runner.cli.main(['--cases', 'FB1', '--stack', 'synthetic']) == 0
+    assert seen[0]['edu_config'] is None
 def test_failure_does_not_archive_secret_exception(edu, cfg, samples, tmp_path):
     def fail(spec, **kw): raise RuntimeError('secret-password Bearer secret-token private ledger')
     result = execute(edu, cfg, tmp_path, [samples['E1'][3]], fail)
