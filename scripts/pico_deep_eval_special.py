@@ -4,7 +4,8 @@ import json
 import re
 import subprocess
 import threading
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from decimal import Decimal
 from time import monotonic
 from urllib.parse import urlparse
@@ -15,7 +16,7 @@ import pico_deep_eval_stack as stack
 spec = importlib.util.spec_from_file_location('deep_fault', stack.ROOT / 'scripts/pico-fault-upstream.py')
 fault = importlib.util.module_from_spec(spec); spec.loader.exec_module(fault)
 def supported(case):
-    return case['id'] in {'CAP1', 'CAP2', 'CAP3', 'CAP4', 'DR1', 'DR2', 'DR3'} or case['id'] in {
+    return case['id'] in {'XL_TTL', 'FB_CONC', 'CAP1', 'CAP2', 'CAP3', 'CAP4', 'DR1', 'DR2', 'DR3'} or case['id'] in {
         f'DF{i}_{end}' for i in range(1, 4) for end in ('RECOVER', 'EXHAUST')}
 def accepts(case, status):
     return status in {'pass': {'succeeded'}, 'pause_or_fail_clean': {'paused', 'failed'},
@@ -40,6 +41,20 @@ r = httpx.get(f"{runner_url()}/v1/ws/{key.path()}/outputs",
 r.raise_for_status()
 print(json.dumps(r.json()))
 '''
+_SANDBOX_HTTP = '''import json, os, sys, httpx
+r = httpx.request(sys.argv[3], "http://127.0.0.1:" + os.environ["PICO_SANDBOX_PORT"] +
+    "/v1/internal/sessions/" + sys.argv[2] + sys.argv[4],
+    params={"school_id": "deep-eval", "membership_id": sys.argv[1]},
+    headers={"x-pico-sandbox-token": os.environ["PICO_SANDBOX_TOKEN"]},
+    json=json.loads(sys.argv[5]) if sys.argv[4] == "/focus" else None,
+    timeout=5, trust_env=False)
+if (sys.argv[4] in {"", "/destroy"} and r.status_code == 404 and
+        r.json().get("detail", {}).get("code") == "sandbox.session_not_found"):
+    sys.stdout.buffer.write(b"null")
+else:
+    r.raise_for_status()
+    sys.stdout.buffer.write(r.content)
+'''
 class StackOps:
     def __init__(self, snapshot):
         name = snapshot['stack']
@@ -52,12 +67,29 @@ class StackOps:
                           base_url='http://docker', timeout=30, trust_env=False) as client:
             r = client.request(method, path, **kw); r.raise_for_status()
             return r.json() if r.content else None
-    def _inspect(self): return self._docker('GET', f'/containers/{self.api}/json')
-    def _replace(self, original):
-        self._docker('DELETE', f'/containers/{self.api}', params={'force': True})
-        self._docker('POST', '/containers/create', params={'name': self.api}, json={
+    def _inspect(self, target='pico-api'):
+        if target not in {'pico-api', 'sandbox-worker'}: raise ValueError(target)
+        return self._docker('GET', f'/containers/{self._target(target)[0]}/json')
+    def _replace(self, original, target='pico-api'):
+        if target not in {'pico-api', 'sandbox-worker'}: raise ValueError(target)
+        container, _ = self._target(target)
+        self._docker('DELETE', f'/containers/{container}', params={'force': True})
+        self._docker('POST', '/containers/create', params={'name': container}, json={
             **original['Config'], 'HostConfig': original['HostConfig']})
-        self._docker('POST', f'/containers/{self.api}/start')
+        self._docker('POST', f'/containers/{container}/start')
+    def sandbox_ttl_seconds(self):
+        env = dict(s.split('=', 1) for s in self._inspect('sandbox-worker')['Config']['Env'])
+        return int(env.get('PICO_SANDBOX_TTL_S') or 1800)
+    def _sandbox(self, uid, sid, method, suffix='', body=None):
+        return subprocess.check_output(['docker', 'exec', self._target('sandbox-worker')[0],
+            'python', '-c', _SANDBOX_HTTP, uid, sid, method, suffix,
+            *([json.dumps(body)] if body is not None else [])], timeout=10)
+    def sandbox_get(self, uid, sid): return json.loads(self._sandbox(uid, sid, 'GET'))
+    def sandbox_png(self, uid, sid): return self._sandbox(uid, sid, 'GET', '/png')
+    def sandbox_destroy(self, uid, sid): self._sandbox(uid, sid, 'POST', '/destroy')
+    def sandbox_focus(self, uid, sid, window):
+        return json.loads(self._sandbox(uid, sid, 'POST', '/focus',
+            {'school_id': 'deep-eval', 'membership_id': uid, 'window_id': window}))
     def _target(self, target):
         targets = {'pico-api': ('api', 0), 'sandbox-worker': ('sb', 1), 'pi-runner': ('runner', 2)}
         if target not in targets: raise ValueError(f'unsupported restart target: {target}')
@@ -92,6 +124,18 @@ def capture_missing(ops, client, conv, paths, restored, save):
 
 @contextmanager
 def session(case, client, e, out, stop, ops):
+    if case['id'] == 'XL_TTL':
+        yield; return
+    if case['id'] == 'FB_CONC':
+        original = ops._inspect('sandbox-worker'); changed = json.loads(json.dumps(original))
+        changed['Config']['Env'] = [s for s in original['Config']['Env'] if not s.startswith('PICO_SANDBOX_MAX_SESSIONS=')] + [f"PICO_SANDBOX_MAX_SESSIONS={case['max_sessions']}"]
+        try:
+            ops._replace(changed, 'sandbox-worker'); ops.health('sandbox-worker'); yield
+        finally:
+            try: ops._replace(original, 'sandbox-worker'); ops.health('sandbox-worker')
+            except Exception:
+                stop.set(); raise
+        return
     if not supported(case) or case.get('restart_target'):
         yield; return
     original = ops._inspect(); server = thread = None
@@ -204,3 +248,139 @@ def restarting(case, client, conv, e, out, stop, ops, deadline):
     finally:
         done.set(); thread.join()
         if errors: raise errors[0]
+
+
+def _events(out):
+    return [ev for r in json.loads((out / 'observations.json').read_text()).values() for ev in r['events']]
+def _payloads(events, kind):
+    return [ev.get('payload', {}) for ev in events if ev.get('type', ev.get('kind')) == kind]
+def _browser_sessions(events):
+    return [p for p in _payloads(events, 'sandbox.session') if
+            urlparse(p.get('url', '')).scheme in {'http', 'https'}]
+def _window(p):
+    return p.get('focused_window_id') or next((w['window_id'] for w in p.get('windows', [])), '')
+def _domain(url, domains):
+    return urlparse(url).scheme in {'http', 'https'} and urlparse(url).hostname in domains
+
+def ttl_idle(case, out, clock, stop, deadline, wait_fn=None):
+    events = _events(out); old = _browser_sessions(events)[-1]
+    state = {'old_session_id': old['session_id'], 'old_window_id': _window(old),
+             'policy_url': next(p['url'] for p in reversed(_browser_sessions(events)) if
+                                _domain(p['url'], case['allowed_domains']))}
+    state['idle_started_at'] = clock().isoformat(); started = monotonic()
+    seconds = case['wait_seconds']
+    if stop.is_set() or started + seconds >= deadline: raise TimeoutError('TTL idle deadline')
+    (wait_fn or stop.wait)(seconds)
+    state.update(idle_ended_at=clock().isoformat(), idle_seconds=monotonic() - started)
+    if stop.is_set() or monotonic() >= deadline: raise TimeoutError('TTL idle interrupted')
+    return state, len(events)
+
+def ttl_capture(case, client, out, ops, idle):
+    state, offset = idle; events = _events(out)[offset:]; sessions = _browser_sessions(events)
+    new = sessions[-1] if sessions else {}; old_id = state['old_session_id']
+    new_id = new.get('session_id', ''); reclaimed = []
+    if ops.sandbox_get(client.uid, old_id) is None:
+        reclaimed.append({'session_id': old_id, 'code': 'sandbox.session_not_found', 'source': 'GET'})
+        reclaimed += [p for p in _payloads(events, 'tool.result') if
+                      old_id in json.dumps(p) and 'sandbox.session_not_found' in json.dumps(p)]
+    calls = {p['call_id'] for p in _payloads(events, 'tool.call') if p['tool'] == 'sandbox_browser_open'}
+    results = [p for p in _payloads(events, 'tool.result') if p.get('ok') is True]
+    opened = any(p.get('call_id') in calls and json.loads(p['result']).get('session_id') == new_id for p in results)
+    files = {}
+    if new_id and new_id != old_id:
+        ops.sandbox_focus(client.uid, new_id, _window(new))
+        pane = ops.sandbox_get(client.uid, new_id)
+        if (not pane or pane['session_id'] != new_id or _window(pane) != _window(new) or
+                pane['kind'] != 'browser' or not _domain(pane['url'], case['allowed_domains'])):
+            raise ValueError('TTL screenshot window is not the recorded browser')
+        files['ttl_browser.png'] = ops.sandbox_png(client.uid, new_id)
+    state.update(session_ttl_seconds=ops.sandbox_ttl_seconds(), keepalive_sent=False,
+        manual_destroy_or_restart=False, new_session_id=new_id, new_window_id=_window(new),
+        expiry_reclaim_log=reclaimed, rebuilt_via='sandbox_browser_open' if opened else '',
+        turn2_browse_ok=any(r.get('session_id') == new_id and _domain(r.get('url', ''), case['allowed_domains'])
+                           for r in (json.loads(p['result']) for p in results)), screenshot_path='ttl_browser.png')
+    files['ttl_browser.json'] = json.dumps(state, ensure_ascii=False).encode()
+    return files
+
+def browser_capacity(case, factory, uid, out, e, bills, ops, stop, deadline):
+    files, actors, records = {}, [], {}
+    artifacts = out / 'artifacts'; artifacts.mkdir(exist_ok=True)
+    done = threading.Event()
+    def cancel_on_stop():
+        while not done.wait(.1):
+            if stop.is_set():
+                for c, _, _, _ in actors: c.client.close()
+                return
+    watcher = threading.Thread(target=cancel_on_stop); watcher.start()
+    def merge():
+        for c, conv, state, directory in actors:
+            stack._observe(c.monitor, conv, state, directory)
+            rows = json.loads((directory / 'observations.json').read_text()); records.update(rows)
+            for rid, row in rows.items(): bills[rid] = c.billing(rid, status=row['run']['status'])
+            e['login_attempted'] |= state['login_attempted']
+            for key in ('run_ids', 'sandbox_session_ids', 'visited_urls'):
+                e[key] = sorted(set(e.get(key, [])) | set(state.get(key, [])))
+            for key in ('crashes', 'compaction_failed', 'billing_overcharges', 'hung_or_zombies', 'lock_leaks'):
+                if state.get(key): e[key] = state[key]
+        (out / 'observations.json').write_text(json.dumps(records, ensure_ascii=False))
+    try:
+        with ExitStack() as guards:
+            for i, domain in enumerate(case['allowed_domains'], 1):
+                c = factory({**case, 'allowed_domains': [domain]}, f'{uid}-u{i}')
+                conv = f'deep-{c.uid}'; directory = out / f'u{i}'; directory.mkdir()
+                (directory / 'observations.json').write_text('{}')
+                state = {'status': 'pending', 'run_ids': [], 'sandbox_session_ids': [], 'login_attempted': False, 'error_message': ''}
+                actors.append((c, conv, state, directory))
+                guards.enter_context(stack.execution_guard(c, conv, state, deadline, stop))
+            def browse(index):
+                actor = actors[index]
+                c, conv, state, directory = actor
+                if stop.is_set() or monotonic() >= deadline: raise TimeoutError('browser capacity deadline')
+                try:
+                    reply, _ = c.chat(conv, f"只用沙箱浏览器打开https://{case['allowed_domains'][index]}/，仅允许此域名，翻阅至少2个不同公开页，禁止登录，保持会话占用，不要释放。")
+                except Exception:
+                    stop.set(); raise
+                stack._observe(c.monitor, conv, state, directory)
+                return reply
+            with ThreadPoolExecutor(max_workers=3) as pool: list(pool.map(browse, range(3)))
+            if any(actor[2]['status'] != 'succeeded' for actor in actors[:3]):
+                raise RuntimeError('three browser runs did not succeed')
+            sessions = []
+            for i, (c, conv, state, directory) in enumerate(actors[:3], 1):
+                sid = _browser_sessions(_events(directory))[-1]['session_id']
+                pane = ops.sandbox_get(c.uid, sid); url = pane['url'] if pane else ''
+                domain = case['allowed_domains'][i - 1]; history = [url, *state['visited_urls']]
+                sessions.append({'session_id': sid, 'url': url,
+                    'pages_visited': len({p['url'] for p in _browser_sessions(_events(directory)) if p['session_id'] == sid and _domain(p['url'], [domain])}),
+                    'cross_contamination': any(not _domain(u, [domain]) or any(d in u for d in case['allowed_domains'][:3] if d != domain) for u in history)})
+                files[f'session{i}.png'] = ops.sandbox_png(c.uid, sid)
+                (artifacts / f'session{i}.png').write_bytes(files[f'session{i}.png'])
+            reply = browse(3); fourth = {'rejected': False, 'reason': reply}
+            fourth_events = _events(actors[3][3])
+            calls = {p['call_id'] for p in _payloads(fourth_events, 'tool.call') if p['tool'] == 'sandbox_browser_open'}
+            for p in _payloads(fourth_events, 'tool.result'):
+                result = json.loads(p.get('result', '{}'))
+                if (p.get('call_id') in calls and p.get('tool') == 'sandbox_browser_open' and
+                        (p.get('code') == 'sandbox.quota' or result.get('code') == 'sandbox.quota')):
+                    fourth.update(rejected=True, reason=result.get('error') or p.get('message'))
+            if (actors[3][2]['sandbox_session_ids'] or any(p.get('call_id') in calls and
+                    p.get('ok') is True for p in _payloads(fourth_events, 'tool.result'))):
+                fourth['rejected'] = False
+            panes = [ops.sandbox_get(actor[0].uid, s['session_id']) for actor, s in zip(actors, sessions)]
+            fourth['affected_active_sessions'] = any(not p or urlparse(p['url']).hostname !=
+                urlparse(s['url']).hostname for p, s in zip(panes, sessions))
+            capacity = {'sessions': sessions, 'fourth_attempt': fourth}
+            (artifacts / 'capacity.json').write_text(json.dumps(capacity, ensure_ascii=False))
+            known = [(c.uid, sid) for c, _, state, _ in actors for sid in state['sandbox_session_ids']]
+            for owner, sid in known: ops.sandbox_destroy(owner, sid)
+            after = sum(ops.sandbox_get(owner, sid) is not None for owner, sid in known)
+            capacity.update(released_all=after == 0, active_sessions_after=after)
+            files['capacity.json'] = json.dumps(capacity, ensure_ascii=False).encode()
+            (artifacts / 'capacity.json').write_bytes(files['capacity.json'])
+            e.update(status='succeeded', completed_turns=1)
+    finally:
+        done.set(); watcher.join()
+        try: merge()
+        finally:
+            for c, _, _, _ in actors: c.monitor.client.close()
+    return files
