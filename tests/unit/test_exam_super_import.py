@@ -172,15 +172,16 @@ def test_invalid_inputs_do_not_call(env, action, body):
         assert response.json()["detail"]["code"] == "import.invalid"
     assert env[3] == []
 @pytest.mark.parametrize("number", [p + "1" + "38" + "0" * 8 for p in ("", "86", "+86")] + [
-                                    "990000" + "20000101" + "001X", "990000" + "20000101" + "0011"])
+    "99000020000101001X", "990000200001010011", 990000200001010000.0, 13800000000.0])
 @pytest.mark.parametrize("field", ["rows", "text_preview", "header_preview"])
 def test_privacy_rejects_before_model(env, number, field, caplog):
+    number = number if field == "rows" or isinstance(number, str) else f"{number:.0f}"
     body = {"filename": "合成.xlsx", "rows": [["合成甲", number]]} if field == "rows" else {
         "files": [{**FILES[0], field:
                    [number] if field == "header_preview" else "字" * 601 + number}]}
     response = post(env, "excel-map" if field == "rows" else "triage", body)
     assert (response.status_code, response.json()["detail"]["code"]) == (422, "privacy.rejected")
-    assert env[3] == [] and number not in caplog.text and number not in response.text
+    assert env[3] == [] and str(number) not in caplog.text and str(number) not in response.text
 @pytest.mark.parametrize("action", ["triage", "excel-map"])
 def test_permissions(env, action):
     body = TRIAGE if action == "triage" else excel_case("total")[0]
@@ -328,21 +329,23 @@ async def test_concurrent_usage_does_not_replace_answer_model(env, monkeypatch, 
         assert usage == {"content_sha": "synthetic", "calls": 5, "total_tokens": 22,
                          "prompt_tokens": 10, "completion_tokens": 5,
                          "input_tokens": 10, "output_tokens": 5}
-@pytest.mark.parametrize("action", ["triage", "excel-map"])
-@pytest.mark.parametrize("calls", [None, 2])
+@pytest.mark.parametrize("action,calls", [(a, c) for a in ("triage", "excel-map")
+                         for c in (None, 2)] + [("triage", -1), ("triage", -2)])
 def test_missing_tokens_still_counts_call_without_estimate(
     env, monkeypatch, tmp_path, action, calls):
     body, answer = (TRIAGE, triage_result()) if action == "triage" else excel_case("total")
     async def complete(messages, *, usage_out, model_out, **kw):
-        if calls:
-            usage_out.update(total_tokens=30, calls=calls)
+        if calls and (calls > 0 or len(messages) == (2 if calls == -1 else 4)):
+            usage_out.update(total_tokens=30 if calls > 0 else 15, calls=abs(calls))
         model_out["model"] = "synthetic-answer-model"
-        return json.dumps(answer)
+        return json.dumps({**answer, "items": answer["items"][:-1]}
+                          if calls and calls < 0 and len(messages) == 2 else answer)
     monkeypatch.setattr(env[1].ex, "model_complete", complete)
     assert post(env, action, body).status_code == 200
     row = ledger(tmp_path)[0]
-    assert (row["tokens_unknown"], row["total_tokens"]) == ((0, 30) if calls else (1, None))
-    assert json.loads(row["extra_json"])["calls"] == (calls or 1)
+    assert (row["tokens_unknown"], row["total_tokens"]) == (
+        (0, 30) if calls == 2 else (1, 15 if calls else None))
+    assert json.loads(row["extra_json"])["calls"] == (2 if calls else 1)
 @pytest.mark.parametrize("action", ["triage", "excel-map"])
 @pytest.mark.parametrize("code,status", [("model.unconfigured", 503), ("skill.invalid", 500)])
 def test_pre_call_failure_has_no_ledger(env, monkeypatch, tmp_path, action, code, status):

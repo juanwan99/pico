@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import sys
 import uuid
@@ -32,15 +33,19 @@ PRIVATE_NUMBER = re.compile(r"(?<!\d)(?:[1-9]\d{16}[\dXx]|(?:\+?86)?1[3-9]\d{9})
 def bad(code: str, message: str, status: int) -> HTTPException:
     return HTTPException(status_code=status, detail={"code": code, "message": message})
 
-
 class PrivateInput(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def privacy_gate(cls, value):
-        if PRIVATE_NUMBER.search(json.dumps(value, ensure_ascii=False)):
+        def _has_private(v):
+            if isinstance(v, (dict, list, tuple)):
+                return any(map(_has_private, (*v, *v.values()) if isinstance(v, dict) else v))
+            if isinstance(v, float) and math.isfinite(v) and v.is_integer():
+                v = f"{v:.0f}"
+            return type(v) in (str, int) and PRIVATE_NUMBER.search(str(v))
+        if _has_private(value):
             raise bad("privacy.rejected", "请先移除身份证号、手机号并脱敏后再提交。", 422)
         return value
-
 
 class TriageFileIn(BaseModel):
     file_id: str = Field(min_length=1, max_length=80, pattern=r"\S")
@@ -62,12 +67,10 @@ class TriageFileIn(BaseModel):
     def cap_headers(cls, value):
         return [s[:120] for s in value] if value else value
 
-
 class TriageIn(PrivateInput):
     archive_name: str | None = Field(default=None, max_length=200)
     known_subjects: list[str] | None = Field(default=None, max_length=40)
     files: list[TriageFileIn] = Field(min_length=1, max_length=200)
-
 
 class ExcelMapIn(PrivateInput):
     filename: str = Field(max_length=200)
@@ -107,7 +110,7 @@ async def dispatch(action: str, body: PrivateInput, principal: Principal) -> dic
                 prompt_tokens=spent.get("prompt_tokens"),
                 completion_tokens=spent.get("completion_tokens"),
                 total_tokens=spent.get("total_tokens"),
-                tokens_unknown=spent.get("total_tokens") is None,
+                tokens_unknown=spent.get("tokens_unknown") or spent.get("total_tokens") is None,
                 bill_to=payer_for(principal),
                 idempotency_key=f"exam_super_import:{principal.school_id}:{uuid.uuid4().hex}",
                 extra={"action": action, "content_sha": content_sha, "calls": spent.get("calls"),

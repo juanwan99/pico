@@ -13,7 +13,6 @@ SKILL_PATH = Path(__file__).with_name("SKILL.md")
 ENGINE = "exam-super-import/1"
 class SuperImportError(ex.ExtractError):
     pass
-
 def load_prompts(skill_text: str | None = None) -> dict[str, str]:
     text = SKILL_PATH.read_text(encoding="utf-8") if skill_text is None else skill_text
     prompts = {}
@@ -108,10 +107,8 @@ class ExcelMap(Output):
     ignored_columns: list[IgnoredColumn] = Field(default_factory=list)
     needs_review: bool = True
     warnings: list[str] = Field(default_factory=list)
-
 def empty() -> SuperImportError:
     return SuperImportError("import.empty", "没有识别出有效内容，请核对文件或脱敏表头后重试。")
-
 def clean_excel(value: dict, rows: list[list]) -> dict:
     result = ExcelMap.model_validate(value).model_dump(by_alias=True)
     warnings = result["warnings"]
@@ -126,7 +123,6 @@ def clean_excel(value: dict, rows: list[list]) -> dict:
                 columns(val, f"{path}.{key}")
             elif key != "subject":
                 obj[key] = index(val, max_cols, f"{path}.{key}")
-
     max_cols = max(map(len, rows))
     for key in ("header_rows", "skip_rows"):
         result[key] = sorted({n for n in result[key] if index(n, len(rows), key) is not None})
@@ -146,14 +142,12 @@ def clean_excel(value: dict, rows: list[list]) -> dict:
     def has_index(obj):
         return any(has_index(v) if isinstance(v, dict) else type(v) is int
                    for k, v in obj.items() if k != "subject")
-
     if result["sheet_kind"] != "unknown" and not (
         has_index(result["identity_columns"]) or has_index(result["total_columns"])
         or any(has_index(s) for s in result["subject_columns"]) or result["question_columns"]
     ):
         raise empty()
     return result
-
 async def run(action: str, payload: dict, spent: dict[str, Any]) -> dict:
     prompts = load_prompts()
     messages = [{"role": "system", "content": prompts[f"system_{action}"]},
@@ -166,8 +160,8 @@ async def run(action: str, payload: dict, spent: dict[str, Any]) -> dict:
         res = await ex.model_complete(messages, **kwargs)
         if int(spent.get("calls") or 0) == before:
             spent["calls"] = before + 1
+            spent["tokens_unknown"] = True
         return res
-
     try:
         for attempt in range(2 if action == "triage" else 1):
             try:
