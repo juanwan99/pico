@@ -1052,17 +1052,19 @@ async def model_complete(
     from pico_orchestrator.usage_parse import add_usage
 
     sent = [0]
+    failed = None
     for i, model in enumerate(models):
         budget = upstream.CALL_BUDGET - sent[0]  # three requests across both models
         if i + 1 < len(models) and budget > 1:
             budget -= 1  # the head leaves the backup one request
         call_usage = {} if (usage_out is not None or model_out is not None) else None
-        before = sent[0]
+        before, done = sent[0], False
         try:
             text = await _complete_once(
                 P, cfg, model, messages, sent, budget=budget,
                 max_tokens=max_tokens, thinking=thinking, usage_out=call_usage,
             )
+            done = True
         except Exception as exc:
             dead = _brain_dead(exc)
             if i + 1 >= len(models) or upstream.CALL_BUDGET - sent[0] < 1 or not (dead or _brain_busy(exc)):
@@ -1073,6 +1075,7 @@ async def model_complete(
                 "exam brain %s %s, next %s: %s",
                 model, "dead" if dead else "busy", models[i + 1], str(exc)[:200],
             )
+            done = True
             continue
         finally:
             # A failed read may already have spent tokens (thinking cap / broken stream).
@@ -1085,8 +1088,11 @@ async def model_complete(
                     usage_out["calls"] = calls
                     if call_usage.get("tokens_unknown"):
                         usage_out["tokens_unknown"] = True
-                if model_out is not None:
-                    model_out.setdefault("model", model)
+                known = bool(call_usage.get("total_tokens") or not call_usage.get("tokens_unknown"))
+                if failed is None or known or not failed[1]:
+                    failed = (model, known)
+            if not done and model_out is not None and failed:
+                model_out.setdefault("model", failed[0])
         if model_out is not None:
             model_out["model"] = model  # bill the model that answered
         return text
@@ -1261,6 +1267,7 @@ async def hedged(
         for task in (first, second):
             if not task.done():
                 task.cancel()
+        await asyncio.gather(first, second, return_exceptions=True)
 
 
 def _preview(text: str) -> str:

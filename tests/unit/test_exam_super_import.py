@@ -2,12 +2,17 @@
 import asyncio
 import json
 import sqlite3
+from types import SimpleNamespace
 
 import pytest
 from app.auth import issue_test_token
+from app.exam_super_import import TriageIn, dispatch
 from app.main import app
 from app.settings import get_settings
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from pico_orchestrator import brain_ha
+from pico_orchestrator import provider as P
 
 BASE = "/v1/exam/super-import/"
 ROLES = ["paper", "answer", "analysis", "paper_with_answer", "scores_total",
@@ -43,14 +48,11 @@ def excel_case(kind):
         rows[1][4:8] = ["1", "2", "3", "满分"]
         rows.insert(2, [None, None, None, None, 2, 4, 6, None, None])
         out.update(full_mark_row=2, data_start_row=3, question_columns=[
-            {"col": c, "subject": "数学", "question_no": str(c - 3), "title": "合成题",
-             "type": t, "max_score": score}
-            for c, t, score in zip([4, 5, 6], ["single_choice", "objective", "subjective"],
-                                   [2, 4, 6])])
+            {"col": c, "subject": "数学", "question_no": str(c - 3), "title": "合成题", "type": t,
+             "max_score": s} for c, t, s in zip([4, 5, 6], ["single_choice", "objective", "subjective"], [2, 4, 6])])
     if kind == "questions":
-        rows = [row[:9] for row in rows]
-        out = {k: v for k, v in out.items() if k not in ("total_columns", "subject_columns")}
-        out["subject"] = "数学"
+        rows, out["subject"] = [row[:9] for row in rows], "数学"
+        del out["total_columns"], out["subject_columns"]
     return {"filename": "合成成绩.xlsx", "rows": rows, "total_rows": 100,
             "known_subjects": ["数学"] if kind == "questions" else ["数学", "物理"],
             "merges": [{"r1": 0, "c1": 4, "r2": 0, "c2": 7}]}, out
@@ -105,8 +107,7 @@ def test_skill(env):
     prompts = env[1].load_prompts()
     assert set(prompts) == {"system_triage", "user_triage", "system_excel_map", "user_excel_map"}
     for action in ("triage", "excel_map"):
-        assert "脱敏" in prompts[f"system_{action}"]
-        assert "{{payload}}" in prompts[f"user_{action}"]
+        assert "脱敏" in prompts[f"system_{action}"] and "{{payload}}" in prompts[f"user_{action}"]
     assert all(role in prompts["system_triage"] for role in ROLES)
     assert "max_score" in prompts["system_excel_map"] and "禁止猜分" in prompts["system_excel_map"]
     for name in prompts:
@@ -117,15 +118,13 @@ def test_skill(env):
 @pytest.mark.parametrize("date,want", [("2026-12", None), ("", None), (None, None),
                                      (" 2026-12-03 ", "2026-12-03"), ("2026-12-03", "2026-12-03")])
 def test_triage_all_roles_order_and_single_excel(env, date, want):
-    expected = triage_result()
-    expected["exam_meta"]["suggested_date"] = date
-    expected["items"].reverse()
-    expected["items"].append({**expected["items"][0], "file_id": "invented"})
-    got = result(env, "分拣结果：" + json.dumps(expected) + "\n请核对。")
-    assert got["exam_meta"]["suggested_date"] == want
-    assert (got["engine"], got["action"]) == ("exam-super-import/1", "triage")
+    exp = triage_result()
+    exp["exam_meta"]["suggested_date"] = date
+    exp["items"] = [*reversed(exp["items"]), {**exp["items"][0], "file_id": "invented"}]
+    got = result(env, "分拣结果：" + json.dumps(exp) + "\n请核对。")
+    assert got["exam_meta"]["suggested_date"] == want and got["action"] == "triage"
+    assert got["engine"] == "exam-super-import/1" and [i["role"] for i in got["items"]] == ROLES
     assert [i["file_id"] for i in got["items"]] == [f["file_id"] for f in FILES]
-    assert [i["role"] for i in got["items"]] == ROLES
     assert got["items"][0]["subjects"] == ["语文"]
     assert got["items"][4]["subjects"] == TRIAGE["known_subjects"]
     assert "known_subjects" in env[3][0][1]["content"]
@@ -145,10 +144,9 @@ def test_excel_maps_and_no_guessed_score(env, kind):
     if kind != "total":
         assert [q["max_score"] for q in got["question_columns"]] == [2, 4, 6]
         body["rows"].pop(2)
-        expected["data_start_row"] = 2
-        for question in expected["question_columns"]:
-            question["max_score"] = None
         expected.pop("full_mark_row")
+        expected["data_start_row"] = 2
+        expected["question_columns"] = [{**q, "max_score": None} for q in expected["question_columns"]]
         got = result(env, expected, "excel-map", body)
         assert all(q["max_score"] is None for q in got["question_columns"])
 @pytest.mark.parametrize("action,body", [
@@ -196,13 +194,11 @@ def test_excel_bounds_and_empty_mapping(env):
     out["question_columns"].append({**out["question_columns"][0], "col": 300})
     out["ignored_columns"].append({"col": -1, "header": "x", "reason": "x"})
     got = result(env, out, "excel-map", body)
-    assert got["header_rows"] == [0, 1] and got["skip_rows"] == [2]
-    assert got["data_start_row"] is None and got["full_mark_row"] is None
-    assert got["identity_columns"]["name"] is None and got["total_columns"]["raw"] is None
-    assert len(got["question_columns"]) == 3 and len(got["ignored_columns"]) == 1
-    assert len(got["warnings"]) >= 10
-    result(env, {"sheet_kind": "total", "identity_columns": {"name": -1},
-                 "total_columns": {"raw": 99}}, "excel-map", body, 422, "import.empty")
+    assert got["header_rows"] == [0, 1] and got["skip_rows"] == [2] and got["data_start_row"] is None
+    assert got["full_mark_row"] is None and got["identity_columns"]["name"] is None and got["total_columns"]["raw"] is None
+    assert len(got["question_columns"]) == 3 and len(got["ignored_columns"]) == 1 and len(got["warnings"]) >= 10
+    result(env, {"sheet_kind": "total", "identity_columns": {"name": -1}, "total_columns": {"raw": 99}},
+           "excel-map", body, 422, "import.empty")
     result(env, {"sheet_kind": "unknown", "needs_review": True}, "excel-map", body)
 @pytest.mark.parametrize("action", ["triage", "excel-map"])
 def test_school_ledger_actor_and_failure(env, action, tmp_path):
@@ -218,18 +214,14 @@ def test_school_ledger_actor_and_failure(env, action, tmp_path):
     assert [r["membership_id"] for r in rows] == ["member-1", "member-2", "member-1"]
     for row in rows:
         extra = json.loads(row["extra_json"])
-        assert row["source"] == "exam_super_import" and row["kind"] == "api"
-        assert row["model"] == "synthetic-answer-model" and extra["bill_to"] == "school"
-        assert extra["calls"] >= 1 and len(extra["content_sha"]) == 64
-        keys = ("cached_tokens", "cache_write_tokens", "reasoning_tokens")
-        assert [extra.get(k) for k in keys] == [2, 1, 1]
-@pytest.mark.parametrize("action,answer", [ *[("triage", a) for a in ["not JSON", {}, {"items": []},
-      {"items": [{"file_id": "invented", "role": "paper"}]},
-      {"items": [{"file_id": "f0", "role": "invented"}]}]],
-    ("triage", {"items": None}), ("triage", {**triage_result(), "warnings": {}}),
-    ("triage", "结果：{broken}"), ("excel-map", "结果：{broken}"),
-    ("excel-map", "not JSON"), ("excel-map", {}),
-    ("excel-map", {"sheet_kind": "questions"}), ("excel-map", {"sheet_kind": "mixed"})])
+        assert (row["source"], row["kind"], row["model"]) == ("exam_super_import", "api", "synthetic-answer-model")
+        assert extra["bill_to"] == "school" and extra["calls"] >= 1 and len(extra["content_sha"]) == 64
+        assert [extra.get(k) for k in ("cached_tokens", "cache_write_tokens", "reasoning_tokens")] == [2, 1, 1]
+@pytest.mark.parametrize("action,answer", [
+    *[("triage", a) for a in ["not JSON", {}, {"items": []}, {"items": [{"file_id": "invented", "role": "paper"}]},
+                              {"items": [{"file_id": "f0", "role": "invented"}]}, {"items": None},
+                              {**triage_result(), "warnings": {}}, "结果：{broken}"]],
+    *[("excel-map", a) for a in ["结果：{broken}", "not JSON", {}, {"sheet_kind": "questions"}, {"sheet_kind": "mixed"}]]])
 def test_invalid_model_contract(env, action, answer, tmp_path):
     body = TRIAGE if action == "triage" else excel_case("total")[0]
     result(env, answer, action, body, 422, "import.empty")
@@ -240,13 +232,11 @@ def test_full_batch_preview_caps_and_json_fences(env):
     answer = {"items": [{**triage_result()["items"][0], "file_id": f["file_id"]} for f in files]}
     got = result(env, "```json\n" + json.dumps(answer) + "\n```", body={"files": files})
     assert len(got["items"]) == 200
-    sent = json.loads(env[3][0][1]["content"].split("\n")[1])
-    assert len(sent["files"][0]["text_preview"]) == 600
-    assert len(sent["files"][0]["header_preview"][0]) == 120
+    sent = json.loads(env[3][0][1]["content"].split("\n")[1])["files"][0]
+    assert (len(sent["text_preview"]), len(sent["header_preview"][0])) == (600, 120)
 @pytest.mark.parametrize("action", ["triage", "excel-map"])
 @pytest.mark.parametrize("failure", [None, "stream", "timeout", "correction"])
 def test_partial_failure_keeps_spent_and_actor(env, monkeypatch, tmp_path, action, failure):
-    from pico_orchestrator import provider as P
     from test_exam_answer_extract import _fake_brain
     fake, _ = _fake_brain("length", {"prompt_tokens": 100, "completion_tokens": 15996,
                                     "completion_tokens_details": {"reasoning_tokens": 15358}})
@@ -266,62 +256,62 @@ def test_partial_failure_keeps_spent_and_actor(env, monkeypatch, tmp_path, actio
         except RuntimeError:
             return await fn()
     if failure:
-        fake.uses_openai_responses_brain = lambda _: True
-        fake._iter_openai_responses = stream
+        fake.__dict__.update(uses_openai_responses_brain=lambda _: True, _iter_openai_responses=stream)
         if failure == "stream":
             fake.call_once = twice
     for name, value in vars(fake).items():
         monkeypatch.setattr(P, name, value)
     cfg = P.ProviderConfig("synthetic", "synthetic", "http://127.0.0.1:3000/v1", "head-model")
-    monkeypatch.setattr(P, "resolve_provider", lambda: cfg)
-    monkeypatch.setattr(P, "exam_read_model", lambda: "deepseek-flash")
+    for k, v in [("resolve_provider", lambda: cfg), ("exam_read_model", lambda: "deepseek-flash")]:
+        monkeypatch.setattr(P, k, v)
     monkeypatch.setattr(env[1].ex, "model_complete", env[4])
-    monkeypatch.setenv("PICO_EXAM_EXTRACT_ATTEMPTS", "1")
-    monkeypatch.setenv("PICO_EXAM_EXTRACT_PAGE_SECONDS", "1")
-    body = TRIAGE if action == "triage" else excel_case("total")[0]
-    assert post(env, action, body).status_code == 502
-    row = ledger(tmp_path)[0]
-    correction = failure == "correction" and action == "triage"
-    assert row["total_tokens"] == (15 if correction else None if failure else 16096)
-    assert json.loads(row["extra_json"])["calls"] == (2 if correction or failure == "stream" else 1)
-    assert row["tokens_unknown"] == bool(failure)
-    assert row["membership_id"] == "member-1" and row["model"] == "deepseek-flash"
+    for k in ("PICO_EXAM_EXTRACT_ATTEMPTS", "PICO_EXAM_EXTRACT_PAGE_SECONDS"):
+        monkeypatch.setenv(k, "1")
+    assert post(env, action, TRIAGE if action == "triage" else excel_case("total")[0]).status_code == 502
+    row, corr = ledger(tmp_path)[0], failure == "correction" and action == "triage"
+    assert row["total_tokens"] == (15 if corr else None if failure else 16096)
+    assert json.loads(row["extra_json"])["calls"] == (2 if corr or failure == "stream" else 1)
+    assert (row["tokens_unknown"], row["membership_id"], row["model"]) == (bool(failure), "member-1", "deepseek-flash")
 @pytest.mark.asyncio
 async def test_missing_actor_guard_and_body_cannot_raise_bill(env, tmp_path):
-    from types import SimpleNamespace
-
-    from app.exam_super_import import TriageIn, dispatch
-    from fastapi import HTTPException
     with pytest.raises(HTTPException) as caught:
         await dispatch("triage", TriageIn(**TRIAGE), SimpleNamespace(membership_id=""))
     assert (caught.value.status_code, caught.value.detail["code"]) == (403, "auth.member_required")
     assert env[3] == []
-    assert post(env, body={**TRIAGE, "bill": "school"},
-                headers=headers(bill="member")).status_code == 200
+    assert post(env, body={**TRIAGE, "bill": "school"}, headers=headers(bill="member")).status_code == 200
     assert json.loads(ledger(tmp_path)[0]["extra_json"])["bill_to"] == "member"
 @pytest.mark.asyncio
 @pytest.mark.parametrize("collect_usage", [True, False])
 async def test_concurrent_usage_does_not_replace_answer_model(env, monkeypatch, collect_usage):
-    from pico_orchestrator import brain_ha
-    from pico_orchestrator import provider as P
-    ex = env[1].ex
     cfg = P.ProviderConfig("deepseek", "synthetic", "http://127.0.0.1:3000/v1", "head")
-    monkeypatch.setattr(P, "resolve_provider", lambda: cfg)
-    monkeypatch.setattr(P, "exam_read_model", lambda: "head")
-    monkeypatch.setattr(P, "uses_new_api_openai_overlay", lambda _: True)
+    for k, v in [("resolve_provider", lambda: cfg), ("exam_read_model", lambda: "head"),
+                 ("uses_new_api_openai_overlay", lambda _: True)]:
+        monkeypatch.setattr(P, k, v)
     monkeypatch.setattr(brain_ha, "brain_candidates", lambda _: ["head", "backup"])
     started, answered = asyncio.Event(), asyncio.Event()
     async def once(_p, _cfg, model, messages, sent, *, usage_out, **kw):
         sent[0] += 1
-        if messages[0]["content"] == "B":
+        msg = messages[0]["content"]
+        if msg == "B":
             started.set()
             await answered.wait()
             raise TimeoutError("synthetic zero-spend timeout")
+        if msg in ("H", "H2"):
+            if msg == "H":
+                usage_out.update(prompt_tokens=10, completion_tokens=5, total_tokens=15, calls=1)
+                try:
+                    await asyncio.Future()
+                finally:
+                    await asyncio.sleep(0)
+            usage_out.update(prompt_tokens=20, completion_tokens=10, total_tokens=30, calls=1)
+            return "fast"
         if model == "head":
             raise RuntimeError("no available channel")
         usage_out.update(prompt_tokens=10, completion_tokens=5, total_tokens=15, calls=2)
+        if msg == "C":
+            raise RuntimeError("synthetic broken stream")
         return "synthetic answer"
-    monkeypatch.setattr(ex, "_complete_once", once)
+    monkeypatch.setattr(env[1].ex, "_complete_once", once)
     usage, model = {"content_sha": "synthetic", "calls": 3, "total_tokens": 7}, {}
     kwargs = {"usage_out": usage if collect_usage else None, "model_out": model}
     async def page_a():
@@ -332,28 +322,30 @@ async def test_concurrent_usage_does_not_replace_answer_model(env, monkeypatch, 
             answered.set()
     b = env[4]([{"role": "user", "content": "B"}], **kwargs)
     results = await asyncio.wait_for(asyncio.gather(page_a(), b, return_exceptions=True), timeout=2)
-    assert results[0] == "synthetic answer" and isinstance(results[1], TimeoutError)
-    assert model["model"] == "backup"
+    assert results[0] == "synthetic answer" and isinstance(results[1], TimeoutError) and model["model"] == "backup"
     if collect_usage:
-        assert usage == {"content_sha": "synthetic", "calls": 7, "total_tokens": 22,
-                         "prompt_tokens": 10, "completion_tokens": 5, "tokens_unknown": True,
-                         "input_tokens": 10, "output_tokens": 5}
+        assert usage == {"content_sha": "synthetic", "calls": 7, "total_tokens": 22, "prompt_tokens": 10,
+                         "completion_tokens": 5, "tokens_unknown": True, "input_tokens": 10, "output_tokens": 5}
+    m2, hu, it = {}, {}, iter(["H", "H2"])
+    with pytest.raises(RuntimeError, match="broken stream"):
+        await env[4]([{"role": "user", "content": "C"}], usage_out={}, model_out=m2)
+    assert m2["model"] == "backup"
+    async def make_h():
+        return await env[4]([{"role": "user", "content": next(it)}], usage_out=hu)
+    assert await env[1].ex.hedged(make_h, after=0.01) == "fast" and hu["total_tokens"] == 45 and hu["calls"] == 2
 @pytest.mark.parametrize("action,calls", [(a, c) for a in ("triage", "excel-map")
                          for c in (None, 2)] + [("triage", -1), ("triage", -2)])
-def test_missing_tokens_still_counts_call_without_estimate(
-    env, monkeypatch, tmp_path, action, calls):
+def test_missing_tokens_still_counts_call_without_estimate(env, monkeypatch, tmp_path, action, calls):
     body, answer = (TRIAGE, triage_result()) if action == "triage" else excel_case("total")
     async def complete(messages, *, usage_out, model_out, **kw):
         if calls and (calls > 0 or len(messages) == (2 if calls == -1 else 4)):
             usage_out.update(total_tokens=30 if calls > 0 else 15, calls=abs(calls))
         model_out["model"] = "synthetic-answer-model"
-        return json.dumps({**answer, "items": answer["items"][:-1]}
-                          if calls and calls < 0 and len(messages) == 2 else answer)
+        return json.dumps({**answer, "items": answer["items"][:-1]} if calls and calls < 0 and len(messages) == 2 else answer)
     monkeypatch.setattr(env[1].ex, "model_complete", complete)
     assert post(env, action, body).status_code == 200
     row = ledger(tmp_path)[0]
-    assert (row["tokens_unknown"], row["total_tokens"]) == (
-        (0, 30) if calls == 2 else (1, 15 if calls else None))
+    assert (row["tokens_unknown"], row["total_tokens"]) == ((0, 30) if calls == 2 else (1, 15 if calls else None))
     assert json.loads(row["extra_json"])["calls"] == (2 if calls else 1)
 @pytest.mark.parametrize("action", ["triage", "excel-map"])
 @pytest.mark.parametrize("code,status", [("model.unconfigured", 503), ("skill.invalid", 500)])
@@ -363,7 +355,6 @@ def test_pre_call_failure_has_no_ledger(env, monkeypatch, tmp_path, action, code
     if code == "skill.invalid":
         monkeypatch.setattr(env[1], "load_prompts", invalid_skill)
     else:
-        from pico_orchestrator import provider as P
         monkeypatch.setattr(P, "resolve_provider", lambda: None)
         monkeypatch.setattr(env[1].ex, "model_complete", env[4])
     response = post(env, action, None if action == "triage" else excel_case("total")[0])
@@ -372,8 +363,7 @@ def test_pre_call_failure_has_no_ledger(env, monkeypatch, tmp_path, action, code
 @pytest.mark.parametrize("score", [None, -2, 0, 4])
 def test_question_numbers_and_nonpositive_full_marks(env, score):
     body, answer = excel_case("questions")
-    answer["question_columns"][0].update(
-        question_no="1" if score is not None and score <= 0 else 1, max_score=score)
+    answer["question_columns"][0].update(question_no="1" if score is not None and score <= 0 else 1, max_score=score)
     got = result(env, answer, "excel-map", body)
     assert got["question_columns"][0]["question_no"] == "1"
     assert got["question_columns"][0]["max_score"] == (score if score and score > 0 else None)
