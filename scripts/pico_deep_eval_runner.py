@@ -16,6 +16,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import httpx
+import pico_deep_eval_edu as edu_driver
 import pico_deep_eval_report as report_mod
 import pico_deep_eval_special as special
 import pico_deep_eval_stack as stack
@@ -53,7 +54,7 @@ def load_legacy_plan(night, meta):
     return plan
 
 def _supported(case):
-    if special.supported(case): return
+    if special.supported(case) or edu_driver.supported(case): return
     if (case['group'] not in {'R', 'A', 'B', 'C', 'N', 'F'} or case['state_mutating']
             or case['id'].startswith(('CAP', 'DF', 'DR', 'E'))):
         raise ValueError(f"{case['id']}: B1-2b unsupported case; later driver required")
@@ -111,7 +112,12 @@ def _snapshot(client, conv, out, n, ops=None):
     return workspace['files']
 
 def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
-             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, ops=None, wait_fn=None):
+             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, ops=None, wait_fn=None,
+             edu_config=None, browser_runner=None, edu_ledger_client=None, residual_checker=None):
+    if edu_driver.supported(case):
+        return edu_driver.execute_edu_case(case, round_no, batch, meta, clock, stop, seed,
+            edu_config=edu_config, browser_runner=browser_runner,
+            edu_ledger_client=edu_ledger_client, residual_checker=residual_checker)
     uid = uuid.uuid4().hex; out = batch / 'runs' / case['id'] / f'r{round_no}-{uid}'
     out.mkdir(parents=True); started = clock()
     e = {'status': 'pending', 'run_ids': [], 'error_message': '', 'login_attempted': False,
@@ -238,15 +244,20 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
 
 def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-deep',
              seed=20261203, factory=None, clock=None, gate=None, ops=None,
-             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, wait_fn=None):
+             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, wait_fn=None,
+             edu_config=None, browser_runner=None, edu_ledger_client=None, residual_checker=None):
     for case in plan: _supported(case)
+    if any(edu_driver.supported(c) for c in plan):
+        try: edu_driver.validate_edu_config(edu_config)
+        except ValueError as exc:
+            raise ValueError(f"{','.join(c['id'] for c in plan if edu_driver.supported(c))}: {exc}") from exc
     clock = clock or (lambda: datetime.now(cli.BJ))
     gate = gate or (lambda now, minutes, meta: cli.check_dispatch_gates(
         now, minutes, meta, clock=clock, mem_reader=mem_reader, min_mem_mb=min_mem_mb))
-    factory = factory or stack.stack_factory(stack_name, idx, model)
+    factory = factory or (None if all(edu_driver.supported(c) for c in plan) else stack.stack_factory(stack_name, idx, model))
     batch = Path(archive_root) / f"{clock():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
     batch.mkdir(parents=True)
-    _json(batch / 'meta.json', {**factory.snapshot, 'started_at': clock().isoformat(), 'plan': plan, 'seed': seed})
+    _json(batch / 'meta.json', {**(factory.snapshot if factory is not None else {}), 'started_at': clock().isoformat(), 'plan': plan, 'seed': seed})
     stop, cancel, lock, results = threading.Event(), threading.Event(), threading.Lock(), []
     def job(case, n):
         with lock:
@@ -258,7 +269,9 @@ def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-de
                 _json(batch / 'dispatch.json', {'stopped_at': clock().isoformat(), 'reason': reason})
                 stop.set(); return
         result = _execute(case, n, batch, factory, meta, clock, cancel, seed,
-                          mem_reader=mem_reader, min_mem_mb=min_mem_mb, ops=ops, wait_fn=wait_fn)
+                          mem_reader=mem_reader, min_mem_mb=min_mem_mb, ops=ops, wait_fn=wait_fn,
+                          edu_config=edu_config, browser_runner=browser_runner,
+                          edu_ledger_client=edu_ledger_client, residual_checker=residual_checker)
         with lock:
             overlap = cli.is_window_overlap(clock(), meta)
             path = Path(result['out']) / 'evidence.json'
