@@ -23,23 +23,20 @@ def triage_result():
         {"file_id": f["file_id"], "role": r, "subject": s, "subjects": [s, s] if s else [],
          "needs_review": r == "ignore", "reason": "合成文件内容",
          **({"subjects": ["语文", "数学", "物理"]} if r in ("scores_total", "scores_mixed") else {})}
-        for f, r, s in zip(FILES, ROLES, ["语文", "语文", "数学", "数学", None, "物理", None, None])],
-        "warnings": []}
+        for f, r, s in zip(FILES, ROLES, ["语文", "语文", "数学", "数学", None, "物理", None, None])]}
 def excel_case(kind):
     rows = [["姓名", "班级", "方向", "选科", "数学", None, None, None, "备注"],
             [None, None, None, None, "原始分", "赋分", "等级", "校名次", None],
-            ["合成甲", "合成班", "合成方向", "数学", 80, 85, "A", 1, "合成备注"]]
+            ["合成甲", "合成班", "合成方向", "数学", 80, 85, "A", 1, "合成备注", 80, 85, 1, 1, 80, 85, 40, 40]]
     rows[0] += ["全科总分", None, None, None, "物理", None, None, None]
     rows[1] += ["原始分", "赋分", "全体名次", "区域名次", "原始分", "赋分", "客观", "主观"]
-    rows[2] += [80, 85, 1, 1, 80, 85, 40, 40]
     out = {"sheet_kind": kind, "header_rows": [0, 1], "data_start_row": 2,
            "identity_columns": {"name": 0, "class": 1, "track": 2, "combo": 3},
            "total_columns": {"raw": 9, "scaled": 10,
                              "ranks": {"raw": {"all": 11}, "scaled": {"region": 12}}},
            "subject_columns": [{"subject": "数学", "raw": 4, "scaled": 5, "level": 6,
                                 "ranks": {"raw": {"school": 7}}}],
-           "ignored_columns": [{"col": 8, "header": "备注", "reason": "非成绩"}],
-           "needs_review": False, "warnings": []}
+           "ignored_columns": [{"col": 8, "header": "备注", "reason": "非成绩"}], "needs_review": False}
     out["subject_columns"] += [{"subject": "物理", "raw": 13, "scaled": 14,
                                 "objective": 15, "subjective": 16}]
     if kind != "total":
@@ -52,8 +49,7 @@ def excel_case(kind):
                                    [2, 4, 6])])
     if kind == "questions":
         rows = [row[:9] for row in rows]
-        out.pop("total_columns")
-        out.pop("subject_columns")
+        out = {k: v for k, v in out.items() if k not in ("total_columns", "subject_columns")}
         out["subject"] = "数学"
     return {"filename": "合成成绩.xlsx", "rows": rows, "total_rows": 100,
             "known_subjects": ["数学"] if kind == "questions" else ["数学", "物理"],
@@ -87,10 +83,9 @@ def env(tmp_path, monkeypatch):
     get_settings.cache_clear()
     db._engine = db._Session = None
 def headers(member="member-1", scopes=None, bill="school"):
+    scopes = (scopes or ["ai:run"]) + (["ai:school-run"] if bill == "school" else [])
     token = issue_test_token(school_id="school-a", membership_id=member,
-                             scopes=[*(scopes or ["ai:run"]),
-                                     *(["ai:school-run"] if bill == "school" else [])],
-                             bill=bill, settings=get_settings())
+                             scopes=scopes, bill=bill, settings=get_settings())
     return {"authorization": f"Bearer {token}"}
 def post(env, action="triage", body=None, **kw):
     return env[0].post(BASE + action, json=body if body is not None else TRIAGE,
@@ -99,17 +94,15 @@ def result(env, value, action="triage", body=None, status=200, code=None):
     env[2](value)
     response = post(env, action, body)
     assert response.status_code == status, response.text
-    got = response.json()
     if code:
-        assert got["detail"]["code"] == code
-    return got
+        assert response.json()["detail"]["code"] == code
+    return response.json()
 def ledger(tmp_path):
     with sqlite3.connect(tmp_path / "usage.db") as conn:
         conn.row_factory = sqlite3.Row
         return [dict(r) for r in conn.execute("SELECT * FROM usage_events")]
 def test_skill(env):
-    module = env[1]
-    prompts = module.load_prompts()
+    prompts = env[1].load_prompts()
     assert set(prompts) == {"system_triage", "user_triage", "system_excel_map", "user_excel_map"}
     for action in ("triage", "excel_map"):
         assert "脱敏" in prompts[f"system_{action}"]
@@ -117,9 +110,9 @@ def test_skill(env):
     assert all(role in prompts["system_triage"] for role in ROLES)
     assert "max_score" in prompts["system_excel_map"] and "禁止猜分" in prompts["system_excel_map"]
     for name in prompts:
-        text = module.SKILL_PATH.read_text().replace(f"<!-- prompt:{name} -->", "")
-        with pytest.raises(module.SuperImportError, match="提示块") as caught:
-            module.load_prompts(text)
+        text = env[1].SKILL_PATH.read_text().replace(f"<!-- prompt:{name} -->", "")
+        with pytest.raises(env[1].SuperImportError, match="提示块") as caught:
+            env[1].load_prompts(text)
         assert caught.value.code == "skill.invalid"
 @pytest.mark.parametrize("date,want", [("2026-12", None), ("", None), (None, None),
                                      (" 2026-12-03 ", "2026-12-03"), ("2026-12-03", "2026-12-03")])
@@ -162,9 +155,7 @@ def test_excel_maps_and_no_guessed_score(env, kind):
     ("triage", {"files": []}), ("triage", {"files": FILES * 26}),
     ("triage", {"files": [FILES[0], FILES[0]]}),
     ("triage", {"files": [{**FILES[0], "file_id": ""}]}),
-    ("excel-map", {"filename": "x", "rows": []}),
-    ("excel-map", {"filename": "x", "rows": [[0]] * 21}),
-    ("excel-map", {"filename": "x", "rows": [[0] * 301]})])
+    *[("excel-map", {"filename": "x", "rows": r}) for r in ([], [[0]] * 21, [[0] * 301])]])
 def test_invalid_inputs_do_not_call(env, action, body):
     response = post(env, action, body)
     assert response.status_code in (400, 422)
@@ -187,13 +178,11 @@ def test_permissions(env, action):
     body = TRIAGE if action == "triage" else excel_case("total")[0]
     assert env[0].post(BASE + action, json=body).status_code == 401
     assert post(env, action, body, headers=headers(scopes=["ai:read"])).status_code == 403
-    resp = post(env, action, body,
-                    headers=headers(member="", scopes=["ai:run", "ai:steward-public"]))
-    assert resp.status_code == 403 and resp.json()["detail"]["code"] == "auth.member_required"
+    r = post(env, action, body, headers=headers(member="", scopes=["ai:run", "ai:steward-public"]))
+    assert r.status_code == 403 and r.json()["detail"]["code"] == "auth.member_required"
     assert env[3] == []
 def test_missing_triage_retries_once_and_never_drops(env):
-    full = triage_result()
-    short = {**full, "items": full["items"][:-1]}
+    full, short = triage_result(), {"items": triage_result()["items"][:-1]}
     env[2](short, full)
     assert len(post(env).json()["items"]) == len(FILES) and len(env[3]) == 2
     env[3].clear()
@@ -201,11 +190,9 @@ def test_missing_triage_retries_once_and_never_drops(env):
     assert post(env).json()["detail"]["code"] == "import.empty" and len(env[3]) == 2
 def test_excel_bounds_and_empty_mapping(env):
     body, out = excel_case("mixed")
-    out.update(header_rows=[1, 0, -1, 20], data_start_row=99,
-               full_mark_row=-1, skip_rows=[-1, 2, 20])
-    out["identity_columns"]["name"] = 300
+    out.update(header_rows=[1, 0, -1, 20], data_start_row=9, full_mark_row=-1, skip_rows=[-1, 2, 9])
+    out["subject_columns"][0]["raw"] = out["identity_columns"]["name"] = 300
     out["total_columns"] = {"raw": -1, "ranks": {"scaled": {"class": 300}}}
-    out["subject_columns"][0]["raw"] = 300
     out["question_columns"].append({**out["question_columns"][0], "col": 300})
     out["ignored_columns"].append({"col": -1, "header": "x", "reason": "x"})
     got = result(env, out, "excel-map", body)
@@ -221,9 +208,8 @@ def test_excel_bounds_and_empty_mapping(env):
 def test_school_ledger_actor_and_failure(env, action, tmp_path):
     body, answer = (TRIAGE, triage_result()) if action == "triage" else excel_case("total")
     env[2](answer)
-    for member in ("member-1", "member-2"):
-        response = post(env, action, {**body, "bill": "member"}, headers=headers(member))
-        assert response.status_code == 200
+    for m in ("member-1", "member-2"):
+        assert post(env, action, {**body, "bill": "member"}, headers=headers(m)).status_code == 200
     env[2](env[1].SuperImportError("model.failed", "gemini upstream failed"))
     failed = post(env, action, body)
     assert failed.status_code == 502 and "gemini" not in failed.text
@@ -251,19 +237,39 @@ def test_invalid_model_contract(env, action, answer, tmp_path):
 def test_full_batch_preview_caps_and_json_fences(env):
     files = [{**FILES[0], "file_id": f"synthetic-{i}", "text_preview": "文" * 700,
               "header_preview": ["列" * 150]} for i in range(200)]
-    item = triage_result()["items"][0]
-    answer = {"items": [{**item, "file_id": f["file_id"]} for f in files]}
+    answer = {"items": [{**triage_result()["items"][0], "file_id": f["file_id"]} for f in files]}
     got = result(env, "```json\n" + json.dumps(answer) + "\n```", body={"files": files})
     assert len(got["items"]) == 200
     sent = json.loads(env[3][0][1]["content"].split("\n")[1])
     assert len(sent["files"][0]["text_preview"]) == 600
     assert len(sent["files"][0]["header_preview"][0]) == 120
 @pytest.mark.parametrize("action", ["triage", "excel-map"])
-def test_partial_failure_keeps_spent_and_actor(env, monkeypatch, tmp_path, action):
+@pytest.mark.parametrize("failure", [None, "stream", "timeout", "correction"])
+def test_partial_failure_keeps_spent_and_actor(env, monkeypatch, tmp_path, action, failure):
     from pico_orchestrator import provider as P
     from test_exam_answer_extract import _fake_brain
     fake, _ = _fake_brain("length", {"prompt_tokens": 100, "completion_tokens": 15996,
                                     "completion_tokens_details": {"reasoning_tokens": 15358}})
+    async def stream(_cfg, _mid, messages, *, usage_out, **kw):
+        env[3].append(messages)
+        if failure == "correction" and len(env[3]) == 1 and action == "triage":
+            usage_out.update(total_tokens=15)
+            yield json.dumps({"items": triage_result()["items"][:-1]})
+            return
+        yield '{"items":'
+        if failure == "timeout":
+            await asyncio.Future()
+        raise RuntimeError("synthetic stream interrupted")
+    async def twice(_cfg, _purpose, fn, **kw):
+        try:
+            return await fn()
+        except RuntimeError:
+            return await fn()
+    if failure:
+        fake.uses_openai_responses_brain = lambda _: True
+        fake._iter_openai_responses = stream
+        if failure == "stream":
+            fake.call_once = twice
     for name, value in vars(fake).items():
         monkeypatch.setattr(P, name, value)
     cfg = P.ProviderConfig("synthetic", "synthetic", "http://127.0.0.1:3000/v1", "head-model")
@@ -271,10 +277,14 @@ def test_partial_failure_keeps_spent_and_actor(env, monkeypatch, tmp_path, actio
     monkeypatch.setattr(P, "exam_read_model", lambda: "deepseek-flash")
     monkeypatch.setattr(env[1].ex, "model_complete", env[4])
     monkeypatch.setenv("PICO_EXAM_EXTRACT_ATTEMPTS", "1")
+    monkeypatch.setenv("PICO_EXAM_EXTRACT_PAGE_SECONDS", "1")
     body = TRIAGE if action == "triage" else excel_case("total")[0]
     assert post(env, action, body).status_code == 502
     row = ledger(tmp_path)[0]
-    assert row["total_tokens"] == 16096 and json.loads(row["extra_json"])["calls"] == 1
+    correction = failure == "correction" and action == "triage"
+    assert row["total_tokens"] == (15 if correction else None if failure else 16096)
+    assert json.loads(row["extra_json"])["calls"] == (2 if correction or failure == "stream" else 1)
+    assert row["tokens_unknown"] == bool(failure)
     assert row["membership_id"] == "member-1" and row["model"] == "deepseek-flash"
 @pytest.mark.asyncio
 async def test_missing_actor_guard_and_body_cannot_raise_bill(env, tmp_path):
@@ -312,16 +322,15 @@ async def test_concurrent_usage_does_not_replace_answer_model(env, monkeypatch, 
         return "synthetic answer"
     monkeypatch.setattr(ex, "_complete_once", once)
     usage, model = {"content_sha": "synthetic", "calls": 3, "total_tokens": 7}, {}
+    kwargs = {"usage_out": usage if collect_usage else None, "model_out": model}
     async def page_a():
         await started.wait()
         try:
-            return await env[4]([{"role": "user", "content": "A"}],
-                                usage_out=usage if collect_usage else None, model_out=model)
+            return await env[4]([{"role": "user", "content": "A"}], **kwargs)
         finally:
             answered.set()
-    results = await asyncio.wait_for(asyncio.gather(page_a(), env[4](
-        [{"role": "user", "content": "B"}],
-        usage_out=usage if collect_usage else None, model_out=model),
+    results = await asyncio.wait_for(asyncio.gather(page_a(),
+        env[4]([{"role": "user", "content": "B"}], **kwargs),
         return_exceptions=True), timeout=2)
     assert results[0] == "synthetic answer" and isinstance(results[1], TimeoutError)
     assert model["model"] == "backup"
@@ -357,8 +366,7 @@ def test_pre_call_failure_has_no_ledger(env, monkeypatch, tmp_path, action, code
         from pico_orchestrator import provider as P
         monkeypatch.setattr(P, "resolve_provider", lambda: None)
         monkeypatch.setattr(env[1].ex, "model_complete", env[4])
-    body = TRIAGE if action == "triage" else excel_case("total")[0]
-    response = post(env, action, body)
+    response = post(env, action, None if action == "triage" else excel_case("total")[0])
     assert response.status_code == status and response.json()["detail"]["code"] == code
     assert env[3] == [] and ledger(tmp_path) == []
 @pytest.mark.parametrize("score", [None, -2, 0, 4])

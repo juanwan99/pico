@@ -28,11 +28,8 @@ import super_import
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["exam-super-import"])
 PRIVATE_NUMBER = re.compile(r"(?<!\d)(?:[1-9]\d{16}[\dXx]|(?:\+?86)?1[3-9]\d{9})(?!\d)")
-
-
 def bad(code: str, message: str, status: int) -> HTTPException:
     return HTTPException(status_code=status, detail={"code": code, "message": message})
-
 class PrivateInput(BaseModel):
     @model_validator(mode="before")
     @classmethod
@@ -56,22 +53,18 @@ class TriageFileIn(BaseModel):
     header_preview: list[str] | None = Field(default=None, max_length=40)
     text_preview: str | None = None
     page_count: int | None = None
-
     @field_validator("text_preview")
     @classmethod
     def cap_text(cls, value):
         return value[:600] if value else value
-
     @field_validator("header_preview")
     @classmethod
     def cap_headers(cls, value):
         return [s[:120] for s in value] if value else value
-
 class TriageIn(PrivateInput):
     archive_name: str | None = Field(default=None, max_length=200)
     known_subjects: list[str] | None = Field(default=None, max_length=40)
     files: list[TriageFileIn] = Field(min_length=1, max_length=200)
-
 class ExcelMapIn(PrivateInput):
     filename: str = Field(max_length=200)
     sheet_name: str | None = Field(default=None, max_length=100)
@@ -80,8 +73,6 @@ class ExcelMapIn(PrivateInput):
         min_length=1, max_length=20)
     total_rows: int | None = None
     merges: list[dict[str, int]] | None = Field(default=None, max_length=200)
-
-
 async def dispatch(action: str, body: PrivateInput, principal: Principal) -> dict[str, Any]:
     if not principal.membership_id or is_steward_public(principal):
         raise bad("auth.member_required", "请由学校成员发起导入。", 403)
@@ -116,13 +107,9 @@ async def dispatch(action: str, body: PrivateInput, principal: Principal) -> dic
                 extra={"action": action, "content_sha": content_sha, "calls": spent.get("calls"),
                        **usage_extra_bits(spent)},
             )
-
-
 @router.post("/v1/exam/super-import/triage")
 async def post_triage(body: TriageIn, principal: Principal = Depends(require_scope("ai:run"))):
     return await dispatch("triage", body, principal)
-
-
 @router.post("/v1/exam/super-import/excel-map")
 async def post_excel_map(body: ExcelMapIn, principal: Principal = Depends(require_scope("ai:run"))):
     return await dispatch("excel_map", body, principal)

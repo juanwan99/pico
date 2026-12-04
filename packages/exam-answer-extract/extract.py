@@ -1057,6 +1057,7 @@ async def model_complete(
         if i + 1 < len(models) and budget > 1:
             budget -= 1  # the head leaves the backup one request
         call_usage = {} if (usage_out is not None or model_out is not None) else None
+        before = sent[0]
         try:
             text = await _complete_once(
                 P, cfg, model, messages, sent, budget=budget,
@@ -1075,11 +1076,15 @@ async def model_complete(
             continue
         finally:
             # A failed read may already have spent tokens (thinking cap / broken stream).
+            if call_usage is not None and sent[0] - before > int(call_usage.get("calls") or 0):
+                call_usage.update(calls=sent[0] - before, tokens_unknown=True)
             if call_usage:
                 if usage_out is not None:
                     calls = int(usage_out.get("calls") or 0) + int(call_usage.get("calls") or 0)
                     usage_out.update(add_usage(usage_out, call_usage))
                     usage_out["calls"] = calls
+                    if call_usage.get("tokens_unknown"):
+                        usage_out["tokens_unknown"] = True
                 if model_out is not None:
                     model_out["model"] = model
         if model_out is not None:
