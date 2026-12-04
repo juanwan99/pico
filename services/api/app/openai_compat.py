@@ -2764,6 +2764,7 @@ async def chat_completions(
 
         async def run() -> None:
             runtime_task: asyncio.Task[Any] | None = None
+            true_pi_selected = False
             result = None
             try:
                 from app.artifact_store import LedgerArtifactStore
@@ -2846,6 +2847,31 @@ async def chat_completions(
                 from pico_orchestrator.llm_file_pass import remember_turn_files
 
                 remember_turn_files(run_id, native_files)
+                if getattr(run_agent_runtime, "__wrapped__", run_agent_runtime).__module__ == (
+                    "pico_orchestrator.runtime"
+                ):
+                    from pico_orchestrator import runtime as orch_runtime
+                    from pico_orchestrator.true_pi.config import (
+                        should_use_true_pi,
+                        true_pi_available,
+                    )
+
+                    # run.status may still be buffered before the first model output.
+                    true_pi_selected = (
+                        orch_runtime._PI_IMPL is None
+                        and orch_runtime.should_use_pi_agent(
+                            use_pi_agent=settings.pico_pi_agent_runtime,
+                            school_id=principal.school_id,
+                            membership_id=principal.membership_id,
+                            canary_principals=settings.pi_agent_canary_principal_set,
+                            pi_agent_allow_all=settings.pi_agent_default_all,
+                        )
+                        and should_use_true_pi(
+                            school_id=principal.school_id,
+                            membership_id=principal.membership_id,
+                        )
+                        and true_pi_available()
+                    )
                 runtime_work = run_agent_runtime(
                     use_pi_agent=settings.pico_pi_agent_runtime,
                     pi_agent_canary_principals=settings.pi_agent_canary_principal_set,
@@ -2899,11 +2925,20 @@ async def chat_completions(
                 from app import run_resume
 
                 if runtime_task is not None:
-                    if runtime_label != RUNTIME_LABEL or not await is_cancelled():
-                        # Cancel active execution once, then await its async cleanup.
-                        runtime_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        result = await runtime_task
+                    is_true_pi = runtime_label == RUNTIME_LABEL or (
+                        runtime_label is None and true_pi_selected
+                    )
+                    stop_checked = False
+                    while not runtime_task.done():
+                        with suppress(asyncio.CancelledError):
+                            if not stop_checked:
+                                if not is_true_pi or not await is_cancelled():
+                                    # Interrupt execution once; later cancels only end this wait.
+                                    runtime_task.cancel()
+                                stop_checked = True
+                            await asyncio.shield(runtime_task)
+                    if not runtime_task.cancelled():
+                        result = runtime_task.result()
                 if run_resume.shutting_down() and await run_resume.keep_for_resume(run_id):
                     raise
                 token_usage = getattr(result, "token_usage", None)
@@ -2926,6 +2961,31 @@ async def chat_completions(
                             )
                             for raw in rows:
                                 token_usage = add_usage(token_usage, json.loads(raw))
+                        elif runtime_label == "kimi-agent" and not token_usage:
+                            from pico_orchestrator.usage_parse import add_usage
+                            from sqlalchemy import select
+
+                            from app.db import EventRow
+
+                            # Kimi stores run totals on each step's usage event.
+                            rows = await session.scalars(
+                                select(EventRow.payload_json).where(
+                                    EventRow.run_id == run_id, EventRow.type == "run.usage"
+                                ).order_by(EventRow.seq.desc())
+                            )
+                            for raw in rows:
+                                usage = json.loads(raw)
+                                if "cumulative_total_tokens" in usage:
+                                    token_usage = add_usage(None, {
+                                        "input_tokens": usage.get("cumulative_input_tokens"),
+                                        "output_tokens": usage.get("cumulative_output_tokens"),
+                                        "total_tokens": usage.get("cumulative_total_tokens"),
+                                        "cached_tokens": usage.get("cumulative_input_cache_read"),
+                                        "cache_write_tokens": usage.get(
+                                            "cumulative_input_cache_creation"
+                                        ),
+                                    })
+                                    break
                 await asyncio.shield(
                     _finalize_run(
                         run_id,

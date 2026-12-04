@@ -171,12 +171,16 @@ async def stream_runs(tmp_path, monkeypatch):
     monkeypatch.setattr(runtime, "_edu_sidebar_pi_hint", True, raising=False)
 
     async def open_stream(
-        *, sidebar=True, member="member-a", detach=True, transport=None, hosted=False
+        *, sidebar=True, member="member-a", detach=True, transport=None, hosted=False,
+        real_dispatch=False,
     ):
+        if real_dispatch:
+            # Preserve the real selector identity through the fixture's observer.
+            fake_runtime.__wrapped__ = real_runtime
         control = SimpleNamespace(
             member=member, release=asyncio.Event(), task=None, run_id=None,
             steps=[], cancel_seen=False, cleaned=False, transport=transport, bg_tasks=bg_tasks,
-            hosted=hosted,
+            hosted=hosted or real_dispatch,
             usage={"input_tokens": 120, "output_tokens": 30, "total_tokens": 150},
         )
         controls.append(control)
@@ -652,3 +656,172 @@ async def test_shutdown_without_resume_bills_committed_usage(
     if known_usage:
         assert usage[0].prompt_tokens == 120 and usage[0].completion_tokens == 30
         assert json.loads(run.token_usage_json)["total_tokens"] == 150
+
+
+@pytest.mark.parametrize("second_cancel", [False, True])
+@pytest.mark.parametrize("cleanup_phase", ["client", "tool_server"])
+async def test_true_pi_disconnect_before_first_output_protects_cleanup(
+    stream_runs, monkeypatch, tmp_path, second_cancel, cleanup_phase
+):
+    from app import run_service
+    from pico_orchestrator import provider, runtime
+    from pico_orchestrator.true_pi import config
+    from pico_orchestrator.true_pi import runtime as true_runtime
+    from pico_orchestrator.true_pi.client import FakeTransport
+
+    monkeypatch.setenv("PICO_HOSTED_LOOP", "0")
+    monkeypatch.setenv("PICO_TRUE_PI_DEFAULT", "1")
+    monkeypatch.setenv("PICO_TRUE_PI_SESSION_ROOT", str(tmp_path / "sessions"))
+    monkeypatch.setenv("PICO_TRUE_PI_MEMORY_ROOT", str(tmp_path / "memory"))
+    monkeypatch.setattr(runtime, "_PI_IMPL", None)
+    monkeypatch.setattr(config, "true_pi_available", lambda: True)
+    monkeypatch.setattr(provider, "resolve_provider", lambda: provider.ProviderConfig(
+        name="deepseek", api_key="offline-test", base_url="http://127.0.0.1:1/v1",
+        model="deepseek-flash",
+    ))
+    monkeypatch.setattr(true_runtime, "resolve_provider", provider.resolve_provider)
+    transport = FakeTransport(scripted=[
+        {"type": "agent_start"}, {"type": "turn_start"},
+        {"type": "message_end", "message": {
+            "role": "assistant", "content": [],
+            "usage": {"input": 120, "output": 30, "totalTokens": 150},
+        }},
+        {"type": "turn_end"},
+    ])
+    monkeypatch.setattr(transport, "prepare_agent_home", lambda: None, raising=False)
+    monkeypatch.setattr(true_runtime, "SubprocessTransport", lambda **kwargs: transport)
+    buffered, disconnect, close_started, stop_started, bg_cancelled = (
+        asyncio.Event() for _ in range(5)
+    )
+    release_close, release_stop = asyncio.Event(), asyncio.Event()
+    gates, servers, cleanup, cancel_calls = [], [], [], []
+    real_gate_emit = true_runtime._FailoverGate.emit
+    real_close = transport.close
+    real_stop = true_runtime.ToolServer.stop
+    real_request_cancel = run_service.request_cancel
+
+    async def gate_emit(gate, kind, payload):
+        await real_gate_emit(gate, kind, payload)
+        if kind == "agent.step" and payload.get("phase") == "turn_end":
+            gates.append(gate)
+            buffered.set()
+
+    async def close(*, kill=True):
+        close_started.set()
+        await release_close.wait()
+        await real_close(kill=kill)
+        cleanup.append("client.close")
+
+    async def stop(server):
+        servers.append(server)
+        stop_started.set()
+        await release_stop.wait()
+        await real_stop(server)
+        cleanup.append("tool_server.stop")
+
+    async def request_cancel(session, run):
+        result = await real_request_cancel(session, run)
+        # Stop poll reaches finally while run.status is still held by the gate.
+        await asyncio.wait_for(close_started.wait(), timeout=5)
+        return result
+
+    monkeypatch.setattr(true_runtime._FailoverGate, "emit", gate_emit)
+    monkeypatch.setattr(transport, "close", close)
+    monkeypatch.setattr(true_runtime.ToolServer, "stop", stop)
+    monkeypatch.setattr(run_service, "request_cancel", request_cancel)
+    control = await stream_runs(real_dispatch=True)
+
+    async def receive():
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        return None
+
+    closing = asyncio.create_task(control.response(
+        {"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send
+    ))
+    try:
+        await asyncio.wait_for(buffered.wait(), timeout=5)
+        assert len(gates) == 1 and not gates[0].live
+        _, events, _ = await _stream_rows(control)
+        assert not any(kind == "run.status" for kind, _ in events)
+        real_runtime_cancel = control.task.cancel
+        real_bg_cancel = control.bg_tasks[0].cancel
+
+        def cancel_runtime(*args, **kwargs):
+            cancel_calls.append("runtime")
+            return real_runtime_cancel(*args, **kwargs)
+
+        def cancel_bg(*args, **kwargs):
+            bg_cancelled.set()
+            return real_bg_cancel(*args, **kwargs)
+
+        monkeypatch.setattr(control.task, "cancel", cancel_runtime)
+        monkeypatch.setattr(control.bg_tasks[0], "cancel", cancel_bg)
+        disconnect.set()
+        await asyncio.wait_for(bg_cancelled.wait(), timeout=5)
+        if cleanup_phase == "tool_server":
+            release_close.set()
+            await asyncio.wait_for(stop_started.wait(), timeout=5)
+        if second_cancel:
+            # A second shutdown/drain cancel must not propagate into cleanup.
+            control.bg_tasks[0].cancel()
+            await asyncio.wait({control.bg_tasks[0]}, timeout=0.05)
+        assert not closing.done()
+    finally:
+        release_close.set()
+        release_stop.set()
+        await asyncio.wait_for(closing, timeout=5)
+    assert cancel_calls == []
+    assert cleanup == ["client.close", "tool_server.stop"]
+    assert transport._closed and control.cleaned and control.task.done()
+    assert len(servers) == 1 and servers[0]._server is None
+    run, _, usage = await _stream_rows(control)
+    assert run.status == "cancelled" and run.cancel_requested
+    assert len(usage) == 1 and not usage[0].tokens_unknown
+    assert usage[0].prompt_tokens == 120 and usage[0].completion_tokens == 30
+
+
+@pytest.mark.parametrize("mode", ["close", "cancel", "asgi"])
+async def test_kimi_disconnect_bills_last_cumulative_usage(stream_runs, monkeypatch, mode):
+    from app.settings import get_settings
+    from pico_orchestrator import runtime
+
+    monkeypatch.setenv("PICO_PI_AGENT_RUNTIME", "0")
+    monkeypatch.setenv("PICO_LEGACY_KIMI_AGENT_RUNTIME", "1")
+    monkeypatch.setenv("PICO_KIMI_AGENT_CANARY_MEMBERSHIP_IDS", "")
+    get_settings.cache_clear()
+    interrupted = asyncio.Event()
+
+    async def kimi(*, emit, **kwargs):
+        await emit("run.status", {"status": "running", "runtime": "kimi-agent"})
+        for step, multiple in enumerate((1, 2), start=1):
+            await emit("agent.step", {"phase": "model", "step": step})
+            await emit("run.usage", {
+                "input_tokens": 120, "output_tokens": 30, "total_tokens": 150,
+                "cumulative_input_tokens": 120 * multiple,
+                "cumulative_output_tokens": 30 * multiple,
+                "cumulative_total_tokens": 150 * multiple,
+                "cumulative_input_cache_read": 20 * multiple,
+                "cumulative_input_cache_creation": 10 * multiple,
+            })
+        # Kimi also emits context-only StatusUpdates without cumulative counters.
+        await emit("run.usage", {"context_usage": 0.2})
+        await emit("message.delta", {"text": "第一段"})
+        try:
+            await asyncio.Event().wait()
+        finally:
+            interrupted.set()
+
+    monkeypatch.setattr(runtime, "_KIMI_IMPL", kimi)
+    control = await stream_runs(real_dispatch=True)
+    await _disconnect(control, mode)
+    assert interrupted.is_set() and control.cleaned and control.task.cancelled()
+    run, _, usage = await _stream_rows(control)
+    assert run.status == "cancelled" and run.cancel_requested
+    assert len(usage) == 1 and not usage[0].tokens_unknown
+    assert usage[0].prompt_tokens == 240 and usage[0].completion_tokens == 60
+    assert usage[0].total_tokens == 300
+    extra = json.loads(usage[0].extra_json)
+    assert extra["cached_tokens"] == 40 and extra["cache_write_tokens"] == 20
