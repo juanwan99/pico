@@ -477,12 +477,18 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
             return pane
         def sandbox_png(self, uid, sid):
             assert (uid, sid) in sessions
+            if mode[0] == 'office_focus': assert sessions[uid, sid]['kind'] == 'browser'
             calls.append(('png', uid, sid)); b = io.BytesIO()
             Image.new('RGB', (2, 2), (sum(uid.encode()) % 255, len(sid), 30)).save(b, 'PNG')
             return b.getvalue()
         def sandbox_destroy(self, uid, sid):
             calls.append(('destroy', uid, sid))
+            if mode[0] == 'destroy_error': raise OSError('release failed')
             if mode[0] != 'residual': sessions.pop((uid, sid), None)
+        def sandbox_focus(self, uid, sid, window):
+            calls.append(('focus', uid, sid, window))
+            sessions[uid, sid].update(kind='browser', focused_window_id=window, url='https://www.gov.cn/p')
+            return sessions[uid, sid]
         def read_file(self, client, conv, name): return client.files[Path(name).name]
     ops = Ops(); original = offline.factory
     def factory(case, uid):
@@ -492,7 +498,7 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
         c.tasks = lambda conv: [{'latest_run': {'id': rid}} for rid in c.rows]
         c.events = lambda rid: c.rows[rid]
         def chat(conv, text, **kw):
-            c.n += 1; rid = uid + str(c.n); domain = case['allowed_domains'][0]
+            c.n += 1; rid = uid + str(c.n); domain = case['allowed_domains'][0]; prior = []
             if case['id'] == 'FB_CONC':
                 assert len(case['allowed_domains']) == 1 and domain in text
                 index = int(uid[-1])
@@ -501,13 +507,19 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
                     assert len(sessions) == 3
                     tool = 'sandbox_document_open' if mode[0] == 'document_quota' else 'sandbox_browser_open'
                     c.rows[rid] = [event('tool.call', tool=tool, call_id=rid), event('tool.result', tool=tool, call_id=rid, ok=False, code='sandbox.quota', result=json.dumps({'code': 'sandbox.quota', 'error': '沙箱已满'}))]
-                    return ('沙箱已满', .01)
+                    if mode[0] != 'quota_retry': return ('沙箱已满', .01)
+                    prior = c.rows[rid]
                 if mode[0] == 'empty': c.rows[rid] = []; return ('未打开', .01)
             sid = 'sbox_' + (uid if c.n == 1 or mode[0] == 'reuse' else uid + '-new')
             if c.n == 2 and not mode[0].startswith('not_reclaimed'): sessions.pop((uid, 'sbox_' + uid), None)
             url = 'https://' + domain + '/p'
             sessions[uid, sid] = {'session_id': sid, 'url': url}
-            c.rows[rid] = [event('tool.call', tool='sandbox_browser_open', call_id=rid), event('tool.result', tool='sandbox_browser_open', call_id=rid, ok=True, result=json.dumps({'session_id': sid, 'url': url}))] + [event('sandbox.session', session_id=sid, focused_window_id='w' + str(c.n), url=u) for u in [url + '/a', url]]
+            c.rows[rid] = prior + [event('tool.call', tool='sandbox_browser_open', call_id=rid), event('tool.result', tool='sandbox_browser_open', call_id=rid, ok=True, result=json.dumps({'session_id': sid, 'url': url}))] + [event('sandbox.session', session_id=sid, focused_window_id='w' + str(c.n), url=u) for u in [url + '/a', url]]
+            if mode[0] == 'history_cross' and uid.endswith('-u1'):
+                c.rows[rid].insert(2, event('sandbox.session', session_id=sid, url='https://www.stats.gov.cn/cross'))
+            if mode[0] == 'office_focus' and c.n == 2:
+                sessions[uid, sid].update(kind='docx', focused_window_id='office', url='sandbox://docx/ttl.docx')
+                c.rows[rid].append({'type': 'sandbox.session', 'payload': dict(sessions[uid, sid])})
             if mode[0] == 'no_open' and c.n == 2: c.rows[rid] = c.rows[rid][2:]
             if mode[0] == 'windows':
                 for ev in c.rows[rid][2:]: ev['payload']['windows'] = [{'window_id': ev['payload'].pop('focused_window_id')}]
@@ -536,6 +548,7 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
             for key in list(sessions):
                 if key[0] == c.uid: sessions.pop(key)
             calls.append(('cleanup', c.uid)); c.client.close()
+            if mode[0] == 'cleanup_error' and c.uid.endswith('-u4'): raise OSError('cleanup failed')
     monkeypatch.setattr(driver.stack, 'execution_guard', guard)
     monkeypatch.setattr(special, 'monotonic', lambda: ticks[0])
     def wait(seconds):
@@ -549,23 +562,23 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
         return driver.run_plan([selected], doc['meta'], tmp_path / 'archive', factory=factory, ops=ops, clock=lambda: now[0], wait_fn=wait, mem_reader=lambda: 16384)
     return NS(run=run, mode=mode, calls=calls, clients=clients, sessions=sessions, guards=guards, ops=ops, stops=stops)
 
-@pytest.mark.parametrize('mode', ['ok', 'windows', 'reuse', 'short', 'not_reclaimed', 'not_reclaimed_log', 'no_open'])
+@pytest.mark.parametrize('mode', ['ok', 'windows', 'office_focus', 'reuse', 'short', 'not_reclaimed', 'not_reclaimed_log', 'no_open'])
 def test_ttl_browser_real_grader(browser_harness, mode):
     h = browser_harness; h.mode[0] = mode; report = h.run('XL_TTL')
     out = next(Path(report['archive']).glob('runs/*/*')); e = json.loads((out / 'evidence.json').read_text())
-    assert report['ok'] is (mode in {'ok', 'windows'}), e
+    assert report['ok'] is (mode in {'ok', 'windows', 'office_focus'}), e
     b = json.loads((out / 'artifacts/ttl_browser.json').read_text())
     assert b['keepalive_sent'] is False and b['manual_destroy_or_restart'] is False
     assert b['idle_seconds'] == (2300 if mode == 'short' else 2400)
     assert not any(c[0] in {'replace', 'destroy'} for c in h.calls)
     assert all((out / f'artifacts/turns/R{n:02}/ttl.{ext}').is_file() for n in (1, 2) for ext in ('docx', 'xlsx'))
-    if mode in {'ok', 'windows'}:
+    if mode in {'ok', 'windows', 'office_focus'}:
         assert b['expiry_reclaim_log'] and b['rebuilt_via'] == 'sandbox_browser_open'
         assert (out / 'artifacts/ttl_browser.png').read_bytes().startswith(b'\x89PNG')
         assert next(i for i, c in enumerate(h.calls) if c[0] == 'png') < next(i for i, c in enumerate(h.calls) if c[0] == 'cleanup')
     if mode.startswith('not_reclaimed'): assert b['expiry_reclaim_log'] == []
 
-@pytest.mark.parametrize('mode', ['ok', 'accepted', 'document_quota', 'residual', 'restore', 'cross', 'one_page', 'affected'])
+@pytest.mark.parametrize('mode', ['ok', 'accepted', 'quota_retry', 'document_quota', 'residual', 'restore', 'cross', 'history_cross', 'one_page', 'affected'])
 def test_browser_capacity_real_grader_and_restore(browser_harness, mode):
     h = browser_harness; h.mode[0] = mode; report = h.run('FB_CONC')
     out = next(Path(report['archive']).glob('runs/*/*')); e = json.loads((out / 'evidence.json').read_text())
@@ -577,7 +590,7 @@ def test_browser_capacity_real_grader_and_restore(browser_harness, mode):
     assert len(json.loads((out / 'observations.json').read_text())) == len(json.loads((out / 'billing.json').read_text())) == 4
     if mode != 'restore':
         b = json.loads((out / 'artifacts/capacity.json').read_text())
-        assert b['fourth_attempt']['rejected'] is (mode not in {'accepted', 'document_quota'})
+        assert b['fourth_attempt']['rejected'] is (mode not in {'accepted', 'document_quota', 'quota_retry'})
         assert b['fourth_attempt']['affected_active_sessions'] is (mode == 'affected')
         assert b['active_sessions_after'] == (3 if mode == 'residual' else 0)
     else: assert 'restore failed' in e['error_message'] and all(s.is_set() for s in h.stops)
@@ -596,17 +609,19 @@ def test_browser_ops_targets_and_ttl(special, monkeypatch, target):
     assert ops.sandbox_ttl_seconds() == 900
     config['Config']['Env'] = []; assert ops.sandbox_ttl_seconds() == 1800
 
-@pytest.mark.parametrize('method,suffix,status,code', [('GET', '', 200, ''), ('GET', '', 404, 'sandbox.session_not_found'), ('POST', '/destroy', 404, 'sandbox.session_not_found'), ('GET', '', 404, 'other'), ('GET', '/png', 200, ''), ('GET', '/png', 503, '')])
+@pytest.mark.parametrize('method,suffix,status,code', [('GET', '', 200, ''), ('GET', '', 404, 'sandbox.session_not_found'), ('POST', '/destroy', 404, 'sandbox.session_not_found'), ('GET', '', 404, 'other'), ('GET', '/png', 200, ''), ('GET', '/png', 503, ''), ('POST', '/focus', 200, ''), ('POST', '/focus', 404, 'sandbox.session_not_found')])
 def test_browser_http_probe(special, monkeypatch, capsys, method, suffix, status, code):
     def request(verb, url, **kw):
         assert verb == method and url == 'http://127.0.0.1:18801/v1/internal/sessions/own' + suffix
         assert kw['params'] == {'school_id': 'deep-eval', 'membership_id': 'uid'}
         assert kw['headers'] == {'x-pico-sandbox-token': 'synthetic'} and kw['trust_env'] is False
+        if suffix == '/focus': assert kw['json'] == {'school_id': 'deep-eval', 'membership_id': 'uid', 'window_id': 'browser'}
         return httpx.Response(status, request=httpx.Request(verb, url), **({'content': b'PNG'} if suffix == '/png' and status == 200 else {'json': {'detail': {'code': code}}}))
     monkeypatch.setattr(special.httpx, 'request', request)
     monkeypatch.setenv('PICO_SANDBOX_PORT', '18801'); monkeypatch.setenv('PICO_SANDBOX_TOKEN', 'synthetic')
     monkeypatch.setattr(sys, 'argv', ['probe', 'uid', 'own', method, suffix])
-    if status >= 400 and not (status == 404 and code == 'sandbox.session_not_found'):
+    if suffix == '/focus': sys.argv.append(json.dumps({'school_id': 'deep-eval', 'membership_id': 'uid', 'window_id': 'browser'}))
+    if status >= 400 and not (status == 404 and code == 'sandbox.session_not_found' and suffix in {'', '/destroy'}):
         with pytest.raises(httpx.HTTPStatusError): exec(special._SANDBOX_HTTP, {})  # noqa: S102 — offline repository HTTP probe
     else:
         exec(special._SANDBOX_HTTP, {})  # noqa: S102 — offline repository HTTP probe
@@ -627,3 +642,28 @@ def test_ttl_idle_stop_and_deadline(special, tmp_path, stop_now, deadline, monke
     (tmp_path / 'observations.json').write_text(json.dumps({'1': {'events': [event('sandbox.session', session_id='old', focused_window_id='w', url='https://www.gov.cn/p')]}}))
     def forbidden(seconds): pytest.fail('interrupted/deadline idle must not start waiting')
     with pytest.raises(TimeoutError): special.ttl_idle({'wait_seconds': 2400, 'allowed_domains': ['www.gov.cn']}, tmp_path, lambda: at('22:00'), stop, deadline, forbidden)
+
+@pytest.mark.parametrize('mode', ['destroy_error', 'cleanup_error'])
+def test_review_capacity_retains_screenshots(browser_harness, mode):
+    h = browser_harness; h.mode[0] = mode; report = h.run('FB_CONC')
+    out = next(Path(report['archive']).glob('runs/*/*'))
+    assert not report['ok'] and not h.sessions and len(h.guards) == 4
+    assert len([c for c in h.calls if c[0] == 'cleanup']) == 4
+    assert all((out / f'artifacts/session{i}.png').read_bytes().startswith(b'\x89PNG') for i in (1, 2, 3))
+    b = json.loads((out / 'artifacts/capacity.json').read_text())
+    assert b['fourth_attempt']['rejected'] and h.calls[-1] == ('health', 'sandbox-worker')
+
+def test_review_ttl_rejects_wrong_focus(browser_harness, monkeypatch):
+    h = browser_harness
+    monkeypatch.setattr(h.ops, 'sandbox_focus', lambda *args: None)
+    report = h.run('XL_TTL')
+    assert not report['ok'] and not any(c[0] == 'png' for c in h.calls)
+
+def test_review_focus_transport(special, monkeypatch):
+    def docker(args, **kw):
+        assert args[:3] == ['docker', 'exec', 'ruler-offline-sb']
+        assert args[6:10] == ['uid', 'sid', 'POST', '/focus'] and kw['timeout'] == 10
+        assert json.loads(args[-1]) == {'school_id': 'deep-eval', 'membership_id': 'uid', 'window_id': 'browser'}
+        return b'{"focused_window_id":"browser"}'
+    monkeypatch.setattr(special.subprocess, 'check_output', docker)
+    assert special.StackOps({'stack': 'offline', 'base': 'http://127.0.0.1:18800'}).sandbox_focus('uid', 'sid', 'browser') == {'focused_window_id': 'browser'}

@@ -46,8 +46,9 @@ r = httpx.request(sys.argv[3], "http://127.0.0.1:" + os.environ["PICO_SANDBOX_PO
     "/v1/internal/sessions/" + sys.argv[2] + sys.argv[4],
     params={"school_id": "deep-eval", "membership_id": sys.argv[1]},
     headers={"x-pico-sandbox-token": os.environ["PICO_SANDBOX_TOKEN"]},
+    json=json.loads(sys.argv[5]) if sys.argv[4] == "/focus" else None,
     timeout=5, trust_env=False)
-if (sys.argv[4] != "/png" and r.status_code == 404 and
+if (sys.argv[4] in {"", "/destroy"} and r.status_code == 404 and
         r.json().get("detail", {}).get("code") == "sandbox.session_not_found"):
     sys.stdout.buffer.write(b"null")
 else:
@@ -79,12 +80,16 @@ class StackOps:
     def sandbox_ttl_seconds(self):
         env = dict(s.split('=', 1) for s in self._inspect('sandbox-worker')['Config']['Env'])
         return int(env.get('PICO_SANDBOX_TTL_S') or 1800)
-    def _sandbox(self, uid, sid, method, suffix=''):
+    def _sandbox(self, uid, sid, method, suffix='', body=None):
         return subprocess.check_output(['docker', 'exec', self._target('sandbox-worker')[0],
-            'python', '-c', _SANDBOX_HTTP, uid, sid, method, suffix], timeout=10)
+            'python', '-c', _SANDBOX_HTTP, uid, sid, method, suffix,
+            *([json.dumps(body)] if body is not None else [])], timeout=10)
     def sandbox_get(self, uid, sid): return json.loads(self._sandbox(uid, sid, 'GET'))
     def sandbox_png(self, uid, sid): return self._sandbox(uid, sid, 'GET', '/png')
     def sandbox_destroy(self, uid, sid): self._sandbox(uid, sid, 'POST', '/destroy')
+    def sandbox_focus(self, uid, sid, window):
+        return json.loads(self._sandbox(uid, sid, 'POST', '/focus',
+            {'school_id': 'deep-eval', 'membership_id': uid, 'window_id': window}))
     def _target(self, target):
         targets = {'pico-api': ('api', 0), 'sandbox-worker': ('sb', 1), 'pi-runner': ('runner', 2)}
         if target not in targets: raise ValueError(f'unsupported restart target: {target}')
@@ -282,7 +287,13 @@ def ttl_capture(case, client, out, ops, idle):
     results = [p for p in _payloads(events, 'tool.result') if p.get('ok') is True]
     opened = any(p.get('call_id') in calls and json.loads(p['result']).get('session_id') == new_id for p in results)
     files = {}
-    if new_id and new_id != old_id: files['ttl_browser.png'] = ops.sandbox_png(client.uid, new_id)
+    if new_id and new_id != old_id:
+        ops.sandbox_focus(client.uid, new_id, _window(new))
+        pane = ops.sandbox_get(client.uid, new_id)
+        if (not pane or pane['session_id'] != new_id or _window(pane) != _window(new) or
+                pane['kind'] != 'browser' or not _domain(pane['url'], case['allowed_domains'])):
+            raise ValueError('TTL screenshot window is not the recorded browser')
+        files['ttl_browser.png'] = ops.sandbox_png(client.uid, new_id)
     state.update(session_ttl_seconds=ops.sandbox_ttl_seconds(), keepalive_sent=False,
         manual_destroy_or_restart=False, new_session_id=new_id, new_window_id=_window(new),
         expiry_reclaim_log=reclaimed, rebuilt_via='sandbox_browser_open' if opened else '',
@@ -293,6 +304,7 @@ def ttl_capture(case, client, out, ops, idle):
 
 def browser_capacity(case, factory, uid, out, e, bills, ops, stop, deadline):
     files, actors, records = {}, [], {}
+    artifacts = out / 'artifacts'; artifacts.mkdir(exist_ok=True)
     done = threading.Event()
     def cancel_on_stop():
         while not done.wait(.1):
@@ -337,10 +349,12 @@ def browser_capacity(case, factory, uid, out, e, bills, ops, stop, deadline):
             for i, (c, conv, state, directory) in enumerate(actors[:3], 1):
                 sid = _browser_sessions(_events(directory))[-1]['session_id']
                 pane = ops.sandbox_get(c.uid, sid); url = pane['url'] if pane else ''
+                domain = case['allowed_domains'][i - 1]; history = [url, *state['visited_urls']]
                 sessions.append({'session_id': sid, 'url': url,
-                    'pages_visited': len({p['url'] for p in _browser_sessions(_events(directory)) if p['session_id'] == sid and _domain(p['url'], [case['allowed_domains'][i - 1]])}),
-                    'cross_contamination': not _domain(url, [case['allowed_domains'][i - 1]]) or any(d in url for d in case['allowed_domains'][:3] if d != case['allowed_domains'][i - 1])})
+                    'pages_visited': len({p['url'] for p in _browser_sessions(_events(directory)) if p['session_id'] == sid and _domain(p['url'], [domain])}),
+                    'cross_contamination': any(not _domain(u, [domain]) or any(d in u for d in case['allowed_domains'][:3] if d != domain) for u in history)})
                 files[f'session{i}.png'] = ops.sandbox_png(c.uid, sid)
+                (artifacts / f'session{i}.png').write_bytes(files[f'session{i}.png'])
             reply = browse(3); fourth = {'rejected': False, 'reason': reply}
             fourth_events = _events(actors[3][3])
             calls = {p['call_id'] for p in _payloads(fourth_events, 'tool.call') if p['tool'] == 'sandbox_browser_open'}
@@ -349,14 +363,20 @@ def browser_capacity(case, factory, uid, out, e, bills, ops, stop, deadline):
                 if (p.get('call_id') in calls and p.get('tool') == 'sandbox_browser_open' and
                         (p.get('code') == 'sandbox.quota' or result.get('code') == 'sandbox.quota')):
                     fourth.update(rejected=True, reason=result.get('error') or p.get('message'))
+            if (actors[3][2]['sandbox_session_ids'] or any(p.get('call_id') in calls and
+                    p.get('ok') is True for p in _payloads(fourth_events, 'tool.result'))):
+                fourth['rejected'] = False
             panes = [ops.sandbox_get(actor[0].uid, s['session_id']) for actor, s in zip(actors, sessions)]
             fourth['affected_active_sessions'] = any(not p or urlparse(p['url']).hostname !=
                 urlparse(s['url']).hostname for p, s in zip(panes, sessions))
+            capacity = {'sessions': sessions, 'fourth_attempt': fourth}
+            (artifacts / 'capacity.json').write_text(json.dumps(capacity, ensure_ascii=False))
             known = [(c.uid, sid) for c, _, state, _ in actors for sid in state['sandbox_session_ids']]
             for owner, sid in known: ops.sandbox_destroy(owner, sid)
             after = sum(ops.sandbox_get(owner, sid) is not None for owner, sid in known)
-            files['capacity.json'] = json.dumps({'sessions': sessions, 'fourth_attempt': fourth,
-                'released_all': after == 0, 'active_sessions_after': after}, ensure_ascii=False).encode()
+            capacity.update(released_all=after == 0, active_sessions_after=after)
+            files['capacity.json'] = json.dumps(capacity, ensure_ascii=False).encode()
+            (artifacts / 'capacity.json').write_bytes(files['capacity.json'])
             e.update(status='succeeded', completed_turns=1)
     finally:
         done.set(); watcher.join()
