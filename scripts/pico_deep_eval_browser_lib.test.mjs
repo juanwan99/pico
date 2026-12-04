@@ -53,9 +53,29 @@ test('nested HAR redacts headers, cookies, URL, bodies and custom secrets withou
   const escaped = sanitizeHar({ response: { content: { text: JSON.stringify({ password: 'quoted"value', token: 'line1\nline2' }) } } });
   assert.deepEqual(JSON.parse(escaped.response.content.text), { password: '[REDACTED]', token: '[REDACTED]' });
 });
+for (const [canceled, expectedDisconnect, errors] of [[false, false, 1], [true, false, 1], [true, true, 0], [false, true, 1]])
+  test(`pre-header API failure canceled=${canceled} expected=${expectedDisconnect}`, () => {
+    const t = createSseProxyTracker(base);
+    t.onRequest({ requestId: 'first', url: `${base}/api/events` });
+    t.onEventSourceMessage({ requestId: 'first', ts: 0 });
+    t.onLoadingFailed({ requestId: 'first', canceled, expectedDisconnect, errorText: 'synthetic timeout' });
+    t.onRequest({ requestId: 'retry', url: `${base}/api/events` });
+    t.onResponse({ requestId: 'retry', url: `${base}/api/events`, status: 200 });
+    t.onLoadingFinished({ requestId: 'retry' });
+    assert.deepEqual(t.snapshot(), { sse_events: 0, sse_span_seconds: 0, sse_disconnects: 0, proxy_errors: errors });
+  });
+for (const url of [`${base}/asset`, 'https://third.example/api/events'])
+  test(`pre-header failure excludes ${url}`, () => {
+    const t = createSseProxyTracker(base);
+    t.onRequest({ requestId: 'outside', url }); t.onLoadingFailed({ requestId: 'outside', canceled: false });
+    t.onRequest({ requestId: 'redirect', url: `${base}/api/events` }); t.onRequest({ requestId: 'redirect', url });
+    t.onLoadingFailed({ requestId: 'redirect', canceled: false });
+    assert.deepEqual(t.snapshot(), { sse_events: 0, sse_span_seconds: 0, sse_disconnects: 0, proxy_errors: 0 });
+  });
 test('SSE spans use ms, only same-origin API traffic and registered streams count', () => {
   const tracker = createSseProxyTracker(base), other = createSseProxyTracker(base);
   assert.deepEqual(tracker.snapshot(), { sse_events: 0, sse_span_seconds: 0, sse_disconnects: 0, proxy_errors: 0 });
+  tracker.onRequest({ requestId: 's', url: `${base}/api/events` });
   tracker.onResponse({ requestId: 's', url: `${base}/api/events`, status: 200, ts: 0 });
   for (let i = 9; i >= 0; i--) tracker.onEventSourceMessage({ requestId: 's', ts: i * 100000, eventName: 'message', data: '{}' });
   tracker.onLoadingFinished({ requestId: 's', ts: 900001 });

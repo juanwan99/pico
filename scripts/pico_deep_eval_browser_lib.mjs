@@ -61,13 +61,20 @@ export function sanitizeHar(har, secrets = []) {
 export function createSseProxyTracker(picoUiBase) {
   const origin = httpUrl(picoUiBase).origin, requests = new Map();
   let sse_events = 0, sse_disconnects = 0, proxy_errors = 0, min = Infinity, max = -Infinity;
+  function register(requestId, url) {
+    requests.delete(requestId);
+    if (!URL.canParse(url)) return;
+    const parsed = new URL(url);
+    if (parsed.origin !== origin || !parsed.pathname.startsWith('/api/')) return;
+    const request = { sse: false, finished: false }; requests.set(requestId, request);
+    return request;
+  }
   return {
+    onRequest({ requestId, url }) { register(requestId, url); },
     onResponse({ requestId, url, status, contentType = '' }) {
-      if (!URL.canParse(url)) return;
-      const parsed = new URL(url);
-      if (parsed.origin !== origin || !parsed.pathname.startsWith('/api/')) return;
-      requests.set(requestId, { sse: /text\/event-stream/i.test(contentType) ||
-        /\/(events|stream)(\/|$)/.test(parsed.pathname), finished: false });
+      const request = register(requestId, url); if (!request) return;
+      request.sse = /text\/event-stream/i.test(contentType) ||
+        /\/(events|stream)(\/|$)/.test(new URL(url).pathname);
       if (status >= 500) proxy_errors++;
     },
     onEventSourceMessage({ requestId, ts }) {
