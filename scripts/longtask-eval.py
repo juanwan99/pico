@@ -619,7 +619,8 @@ def _unzip_into(raw: bytes, dest: Path) -> None:
 
 
 def run_checker(
-    case: dict[str, Any], out_dir: Path, res: CaseResult, image: str, runtime: str
+    case: dict[str, Any], out_dir: Path, res: CaseResult, image: str, runtime: str,
+    *, deadline: float | None = None,
 ) -> tuple[int, bool]:
     """Run the case's hidden checker on delivered files in a no-network container."""
     spec = case["expect"]["check"]
@@ -639,18 +640,42 @@ def run_checker(
         for path in w.rglob("*"):
             path.chmod(0o755 if path.is_dir() else 0o644)
         w.chmod(0o755)
+        name = f"lt-check-{uuid.uuid4().hex}"
         cmd = [
             "docker", "run", "--rm", "--network", "none", "--runtime", runtime,
+            "--name", name, "--label", f"pico.deep-eval.checker={name}",
             "--memory", "1g", "--cpus", "1", "--pids-limit", "256", "--shm-size", "256m",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
             "-v", f"{w}:/w:ro", "-w", "/tmp", "--entrypoint", "",
             image, "timeout", "300", "python3", f"/w/check/{spec['script']}",
         ]
+        timeout = 420 if deadline is None else min(420, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError("checker deadline reached before launch")
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=420, check=False)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+            # subprocess.run kills and waits for the Docker CLI on timeout; the
+            # daemon's container has its own lifecycle and is removed below.
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
+            if deadline is not None and timeout < 420:
+                raise TimeoutError("checker deadline reached") from exc
             res.notes.append(f"check: {type(exc).__name__}")
             return 0, False
+        except OSError as exc:
+            res.notes.append(f"check: {type(exc).__name__}")
+            return 0, False
+        finally:
+            if deadline is not None:
+                def remaining():
+                    left = deadline + 300 - time.monotonic()
+                    if left <= 0: raise TimeoutError("checker cleanup deadline reached")
+                    return min(10, left)
+                boxes = subprocess.run(["docker", "ps", "-aq", "--filter",
+                    f"label=pico.deep-eval.checker={name}"], capture_output=True, text=True,
+                    timeout=remaining(), check=True).stdout.split()
+                if boxes:
+                    subprocess.run(["docker", "rm", "-f", *boxes], capture_output=True,
+                                   text=True, timeout=remaining(), check=True)
     lines = (proc.stdout or "").strip().splitlines()
     try:
         verdict = json.loads(lines[-1])
@@ -668,6 +693,7 @@ def score_code(
     image: str,
     runtime: str,
     turn_files: list[dict[str, bytes]] | None = None,
+    *, deadline: float | None = None,
 ) -> None:
     """Coding case: required files landed + hidden checker passes."""
     expect = case.get("expect") or {}
@@ -689,7 +715,10 @@ def score_code(
                 tdir.mkdir(parents=True)
                 for name, raw in delivered.items():
                     (tdir / name).write_bytes(raw)
-            got, passed = run_checker(case, Path(tmp), res, image, runtime)
+            if deadline is None:
+                got, passed = run_checker(case, Path(tmp), res, image, runtime)
+            else:
+                got, passed = run_checker(case, Path(tmp), res, image, runtime, deadline=deadline)
         points += got
     res.auto_score = points
     res.max_score = max_points(expect)
@@ -717,7 +746,8 @@ def score_case(
                 {title: pico.download(a["id"]) for title, a in _latest_by_title(new).items() if a.get("id")}
                 for new in turn_arts or []
             ]
-        score_code(case, files, res, image, runtime, turn_files)
+        score_code(case, files, res, image, runtime, turn_files,
+                   deadline=getattr(pico, "checker_deadline", None))
         return
     kinds = [str(k).lower() for k in expect.get("kinds") or []]
     produced = _produced(arts, any_kind=not kinds)

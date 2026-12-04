@@ -269,7 +269,9 @@ def client():
             return [{"type": "agent.step", "payload": {"phase": phase},
                      "created_at": f"2026-12-04T22:00:0{second}+08:00"}
                     for phase, second in [("model", 0), ("turn_end", 1)]] + [
-                        {"type": "compaction.end", "payload": {}}]
+                        {"type": "compaction.end", "payload": {}},
+                        {"type": "run.timing", "payload": {"ms": {"done": 1000},
+                         "rounds_ms": [[0, 100]]}, "created_at": "2026-12-04T22:00:01+08:00"}]
     return Client()
 @pytest.fixture
 def run(driver, runner, doc, tmp_path):
@@ -409,7 +411,8 @@ def test_review_observation(driver, tmp_path, client, mode):
         "created_at": f"2026-12-04T22:00:{second:02d}+08:00"} for kind, p, second in [
         ("agent.step", {"phase": "model"}, 0), ("tool.call", {"tool": "read", "call_id": "x"}, 1),
         ("tool.result", {"call_id": "x"}, 2), ("agent.step", {"phase": "model"}, 12),
-        ("agent.step", {"phase": "turn_end"}, 14)]]
+        ("agent.step", {"phase": "turn_end"}, 14), ("run.timing", {
+            "ms": {"done": 14000}, "rounds_ms": [[0, 500], [12000, 13000]]}, 14)]]
     evidence = {"run_ids": [], "status": "pending", "error_message": "", "login_attempted": False}
     driver._observe(client, "offline", evidence, tmp_path)
     assert evidence["run_ids"] == ["1", "2"] and evidence["active_work_seconds"] == 8
@@ -419,10 +422,11 @@ def test_review_observation(driver, tmp_path, client, mode):
 @pytest.mark.parametrize("failed", [False, True])
 def test_review_execution_guard(driver, client, failed):
     import threading
+    import time
     from contextlib import nullcontext
     client.running, stop, evidence = True, threading.Event(), {"error_message": ""}
     with (pytest.raises(OSError) if failed else nullcontext()), \
-            driver.execution_guard(client, "offline", evidence, .02, stop):
+            driver.execution_guard(client, "offline", evidence, time.monotonic() + .02, stop):
         if failed: raise OSError("stream timeout")
         assert client.done.wait(1), "heartbeats bypassed hard deadline"
     assert client.done.is_set() and evidence["hung_or_zombies"] == evidence["lock_leaks"] == 0
@@ -433,9 +437,187 @@ def test_review_workspace_paths(driver, client, tmp_path):
     client.artifacts = lambda c: [{"id": "a", "title": "class.docx", "kind": "docx"}]
     client.download = lambda a: raw
     client.workspace = lambda c: {"idle": True, "files": [{"path": "outputs/diagnoses/class.docx",
-                                             "sha256": hashlib.sha256(raw).hexdigest()}]}
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "delivery_sha256": hashlib.sha256(raw).hexdigest()}]}
     evidence = {"completed_turns": 0, "fake_deliveries": 0, "run_ids": [], "status": "pending",
                 "error_message": "", "login_attempted": False}
     driver._Capture(client, tmp_path / "artifacts", evidence).chat("offline", "prompt")
     assert (tmp_path / "artifacts/diagnoses/class.docx").read_bytes() == raw
     assert (tmp_path / "artifacts/turns/R01/diagnoses/class.docx").read_bytes() == raw
+
+
+@pytest.mark.parametrize("cid", ["LH1", "LX2"])
+def test_revision_checker_shares_execution_deadline(driver, doc, tmp_path, client, monkeypatch, cid):
+    import io
+    import zipfile
+    from types import SimpleNamespace
+    calls = []
+    case = next(c for c in driver.load_legacy_plan(5 if cid == "LX2" else 3, doc["meta"])
+                if c["id"] == cid)
+    original = driver.legacy_case(case)
+    # One turn reaches the same hidden checker without spending time generating attachments.
+    original = dict(original, turns=[{"prompt": "synthetic project"}])
+    monkeypatch.setattr(driver, "legacy_case", lambda c: original)
+    client.timeout_s = 1
+    name = original["expect"]["files"][0]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf: zf.writestr("project/readme.txt", "synthetic")
+    client.artifacts = lambda c: [{"id": "a", "title": name, "kind": "zip"}]
+    client.download = lambda a: buf.getvalue()
+    def docker(args, **kw):
+        calls.append((args, kw))
+        if args[:2] == ["docker", "run"]:
+            assert 0 < kw["timeout"] < 1, "checker kept its old 420-second timeout"
+            import threading
+            threading.Event().wait(kw["timeout"])
+            raise subprocess.TimeoutExpired(args, kw["timeout"])
+        if args[:2] == ["docker", "ps"]:
+            return SimpleNamespace(stdout="checker-container\n", returncode=0)
+        return SimpleNamespace(stdout="", returncode=0)
+    monkeypatch.setattr(driver.lte.subprocess, "run", docker)
+    rows = driver.run_plan([dict(case, rounds=2, concurrency=1)], tmp_path, doc["meta"],
+        client_factory=lambda c, uid: client, clock=lambda: at("03:44:59.9"))
+    assert len(rows) == 1 and not rows[0]["ok"]
+    assert "checker deadline" in rows[0]["evidence"]["error_message"]
+    launch = next(args for args, _ in calls if args[:2] == ["docker", "run"])
+    assert "--name" in launch and "--label" in launch
+    assert any(args[:3] == ["docker", "rm", "-f"] for args, _ in calls)
+    assert next(tmp_path.glob("runs/*/*/observations.json")).is_file()
+
+
+@pytest.mark.parametrize("expired,count", [(False, 1), (False, 2), (True, 1)])
+def test_revision_checker_process_and_container_cleanup(driver, tmp_path, monkeypatch, expired,
+                                                      count):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    lte = driver.lte
+    out = tmp_path / "out"; out.mkdir()
+    case = {"expect": {"check": {"script": "lh1_gradebook.py"}}}
+    calls, processes = [], []
+    real_run, real_popen = subprocess.run, subprocess.Popen
+    def launch(args, **kw):
+        if args[:2] != ["docker", "run"]: return real_popen(args, **kw)
+        p = real_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kw)
+        processes.append(p); return p
+    def docker(args, **kw):
+        calls.append(args)
+        if args[:2] == ["docker", "run"]: return real_run(args, **kw)
+        return SimpleNamespace(stdout=args[-1].split("=")[-1], returncode=0)
+    monkeypatch.setattr(lte.subprocess, "run", docker)
+    monkeypatch.setattr(lte.subprocess, "Popen", launch)
+    started = time.monotonic()
+    def check(_):
+        with pytest.raises(TimeoutError, match="checker deadline"):
+            lte.run_checker(case, out, lte.CaseResult(case="LH1"), "image", "runsc",
+                            deadline=started + (-1 if expired else .3))
+    with ThreadPoolExecutor(max_workers=count) as pool: list(pool.map(check, range(count)))
+    assert time.monotonic() - started < 2
+    assert all(p.poll() is not None for p in processes)
+    assert bool(processes) is not expired
+    assert expired or any(args[:3] == ["docker", "rm", "-f"] for args in calls)
+    names = [args[args.index("--name") + 1] for args in calls if args[:2] == ["docker", "run"]]
+    assert len(set(names)) == len(names) == (0 if expired else count)
+    assert sorted(args[-1] for args in calls if args[:3] == ["docker", "rm", "-f"]) == sorted(names)
+
+
+@pytest.mark.parametrize("tamper", [False, True])
+def test_revision_infozip_normalization(driver, doc, run, client, tmp_path, monkeypatch, tamper,
+                                      capsys):
+    import hashlib
+    import io
+    import struct
+    import zipfile
+    from types import SimpleNamespace
+
+    import httpx
+    from pico_orchestrator.artifact_types import zip_with_utf8_flag
+    from pico_orchestrator.true_pi import runner as workspace_runner
+    # Info-ZIP emits UTF-8 bytes but leaves bit 11 clear in both ZIP headers.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf: zf.writestr("classfund/春游.csv", "synthetic,100\n")
+    raw = bytearray(buf.getvalue())
+    for signature, offset in ((b"PK\x03\x04", 6), (b"PK\x01\x02", 8)):
+        pos = raw.index(signature) + offset
+        struct.pack_into("<H", raw, pos, struct.unpack_from("<H", raw, pos)[0] & ~0x800)
+    raw = bytes(raw); delivered = zip_with_utf8_flag(raw)
+    assert hashlib.sha256(raw).digest() != hashlib.sha256(delivered).digest()
+    file = {"path": "outputs/projects/classfund.zip", "sha256": hashlib.sha256(raw).hexdigest()}
+    def get(url, **kw):
+        assert kw["trust_env"] is False and kw["timeout"] <= 5
+        return httpx.Response(200, request=httpx.Request("GET", url), **(
+            {"json": {"files": [dict(file)]}} if url.endswith("/outputs") else {"content": raw}))
+    monkeypatch.setattr(httpx, "get", get)
+    monkeypatch.setattr(workspace_runner, "WorkspaceKey", SimpleNamespace(
+        for_run=lambda **kw: SimpleNamespace(path=lambda: "synthetic/workspace")))
+    monkeypatch.setattr(workspace_runner, "runner_url", lambda: "http://offline")
+    monkeypatch.setattr(workspace_runner, "runner_token", lambda: "synthetic")
+    monkeypatch.setattr(sys, "argv", ["probe", "synthetic", "conversation"])
+    exec(driver._WORKSPACE_PROBE, {})  # noqa: S102 — repository probe, HTTP is stubbed above
+    workspace = json.loads(capsys.readouterr().out)
+    assert workspace["files"][0]["sha256"] == file["sha256"]
+    assert workspace["files"][0]["delivery_sha256"] == hashlib.sha256(delivered).hexdigest()
+    client.workspace = lambda c: workspace
+    client.artifacts = lambda c: [{"id": "a", "title": "classfund.zip", "kind": "zip"}]
+    client.download = lambda a: delivered + (b"corrupt" if tamper else b"")
+    monkeypatch.setattr(driver.checkers, "grade_case", lambda *args: {"ok": True})
+    case = dict(doc["cases"][0], generator=None, rounds=1,
+                turns=[{"prompt": "synthetic project", "attachments": []}])
+    row = run([case], client_factory=lambda c, uid: client)[0]
+    assert row["evidence"]["lost_results_without_notice"] == int(tamper)
+    assert row["ok"] is not tamper
+    if not tamper:
+        for prefix in ("", "turns/R01/"):
+            assert (Path(row["path"]) / f"artifacts/{prefix}projects/classfund.zip").read_bytes() == delivered
+
+
+@pytest.mark.parametrize("seconds,resume", [(1850, False), (3650, False), (1850, True),
+                                           (1850, "retry")])
+@pytest.mark.asyncio
+async def test_revision_raw_model_timing(driver, tmp_path, client, seconds, resume):
+    from datetime import timedelta
+
+    from pico_orchestrator.true_pi.runtime import _FailoverGate
+    from pico_orchestrator.true_pi.timing import TurnTiming
+    events, now = [], [0]
+    def stamp(t): return (at("22:00") + timedelta(seconds=t)).isoformat()
+    async def emit(kind, payload):
+        events.append({"type": kind, "payload": payload, "created_at": stamp(now[0])})
+    gate, timing = _FailoverGate(emit, ""), TurnTiming(0)
+    timing.see("turn_start", {}, 0)
+    await gate.emit("agent.step", {"phase": "model"})
+    now[0] = 90; timing.see("text_delta", {}, now[0])
+    await gate.emit("message.delta", {"text": "draft"})
+    now[0] = seconds; timing.see("agent_end", {}, now[0])
+    await gate.emit("agent.end" if resume == "retry" else "agent.settled", {"will_retry": True})
+    if resume:
+        await gate.emit("model.retry" if resume == "retry" else "run.resume",
+                        {"delay_ms": 120000} if resume == "retry" else {"wait_seconds": 120})
+        now[0] += 120; timing.see("turn_start", {}, now[0])
+        await gate.emit("agent.step", {"phase": "model"})
+        now[0] += 20; timing.see("text_delta", {}, now[0])
+        now[0] += 80; timing.see("agent_end", {}, now[0])
+        await gate.emit("agent.settled", {})
+    now[0] += 5
+    await gate.emit("run.timing", timing.payload(now[0]))
+    client.tasks = lambda c: [{"latest_run": {"id": "1"}}]
+    client.events = lambda r: events
+    evidence = {"run_ids": [], "status": "pending", "error_message": "", "login_attempted": False}
+    driver._observe(client, "offline", evidence, tmp_path)
+    assert evidence["active_work_seconds"] == seconds + (100 if resume else 0)
+    assert json.loads((tmp_path / "observations.json").read_text())["1"]["events"] == events
+
+
+def test_revision_missing_raw_timing_stays_unknown(driver):
+    assert driver._active_seconds([]) is None
+
+
+def test_revision_deadline_stops_dispatch_even_if_timer_is_delayed(driver, client, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    monkeypatch.setattr(driver.threading, "Timer", lambda *a: SimpleNamespace(
+        start=lambda: None, cancel=lambda: None, join=lambda: None))
+    monkeypatch.setattr(driver.time, "monotonic", lambda: 2)
+    stop = threading.Event()
+    with driver.execution_guard(client, "offline", {"error_message": ""}, 1, stop): pass
+    assert stop.is_set()

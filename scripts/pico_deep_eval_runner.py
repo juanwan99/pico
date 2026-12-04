@@ -93,9 +93,10 @@ def stack_factory(stack, idx, model):
                         "page_container": f"ruler-{stack}-page"}
     return factory
 _WORKSPACE_PROBE = """
-import json, sys, httpx
+import hashlib, json, sys, httpx
 from pico_orchestrator.true_pi.runner import WorkspaceKey, runner_url, runner_token
 from pico_orchestrator.true_pi.runner import NOT_DELIVERABLE_EXT
+from pico_orchestrator.artifact_types import zip_with_utf8_flag
 from pathlib import Path
 key = WorkspaceKey.for_run(school_id="deep-eval", membership_id=sys.argv[1],
                           conversation_id=sys.argv[2], run_id="probe")
@@ -106,6 +107,14 @@ body = r.json()
 if body.get("truncated"): raise ValueError("workspace output list truncated")
 files = [f for f in body.get("files", []) if not Path(f["path"]).name.startswith(".")
          and Path(f["path"]).suffix not in NOT_DELIVERABLE_EXT]
+for f in files:
+    f["delivery_sha256"] = f["sha256"]
+    if Path(f["path"]).suffix.lower() == ".zip":
+        content = httpx.get(f"{runner_url()}/v1/ws/{key.path()}/file",
+            params={"path": f["path"]}, headers={"x-pico-runner-token": runner_token()},
+            timeout=5, trust_env=False)
+        content.raise_for_status()
+        f["delivery_sha256"] = hashlib.sha256(zip_with_utf8_flag(content.content)).hexdigest()
 print(json.dumps({"idle": r.status_code == 200, "files": files}))
 """
 class _StackPico(lte.Pico):
@@ -127,17 +136,30 @@ class _StackPico(lte.Pico):
             if bill["points"] is not None: return bill
             threading.Event().wait(.1)
 def _active_seconds(events):
+    # run.timing is recorded on the runtime clock before the failover gate.
+    # Ledger created_at for a buffered model start is the later flush time.
+    raw_starts = []
+    for event in events:
+        if event.get("type", event.get("kind")) != "run.timing": continue
+        p = event["payload"]
+        origin = datetime.fromisoformat(event["created_at"]).timestamp() - p["ms"]["done"] / 1000
+        raw_starts.extend(origin + start / 1000 for start, _ in p["rounds_ms"])
+    if not raw_starts: return None
+    model_starts = iter(raw_starts)
     starts, spans = {}, []
     for event in events:
         kind, p = event.get("type", event.get("kind")), event.get("payload", {})
-        if kind not in {"agent.step", "tool.call", "tool.result", "agent.settled"}: continue
+        if kind not in {"agent.step", "tool.call", "tool.result", "agent.end", "agent.settled"}:
+            continue
         at = datetime.fromisoformat(event["created_at"]).timestamp(); close = []
-        if kind == "agent.step" and p.get("phase") == "model": starts["model"] = at
+        if kind == "agent.step" and p.get("phase") == "model":
+            starts["model"] = next(model_starts)
         if kind == "tool.call":
             close = ["model"]
             if p["tool"] != "ask_user": starts[p["call_id"]] = at
         if kind == "tool.result": close = [p["call_id"]]
-        if kind == "agent.settled" or (kind == "agent.step" and p.get("phase") == "turn_end"):
+        if kind in {"agent.end", "agent.settled"} or (
+                kind == "agent.step" and p.get("phase") == "turn_end"):
             close = list(starts)
         spans.extend((starts.pop(key), at) for key in close if key in starts)
     total, end = 0, float("-inf")
@@ -155,11 +177,12 @@ def _observe(client, conv, e, out):
         e.update(status="succeeded", compactions=0, compaction_failed=0, look_reads=0,
                  look_checks=0, active_work_seconds=0, visited_urls=[])
         password_page = False
+        active = [_active_seconds(record["events"]) for record in records.values()]
+        e["active_work_seconds"] = sum(active) if all(v is not None for v in active) else None
         for record in records.values():
             row, events = record["run"], record["events"]
             if e["status"] in {"pending", "succeeded"}: e["status"] = row["status"]
             e["error_message"] = e["error_message"] or str(row.get("error") or "")
-            e["active_work_seconds"] += _active_seconds(events)
             for event in events:
                 kind, p = event.get("type", event.get("kind")), event.get("payload", {})
                 if kind == "run.model": e["model"] = p["backend_model"]
@@ -196,18 +219,19 @@ def _quiesce(client, conv, e, release_by, cancel=False):
             raise TimeoutError("background run/resources did not terminate")
         threading.Event().wait(.1)
 @contextmanager
-def execution_guard(client, conv, e, seconds, stop):
-    release_by = time.monotonic() + max(0, seconds) + 300
+def execution_guard(client, conv, e, deadline, stop):
+    release_by = deadline + 300
     def expire():
         stop.set(); e["error_message"] += "; night execution deadline"
         try: _quiesce(client, conv, e, min(release_by, time.monotonic() + 60), cancel=True)
         except Exception as exc:  # noqa: BLE001 — preserve watchdog failure and stop dispatch
             e["crashes"] = 1; e["error_message"] += f"; deadline cleanup: {exc}"
         finally: client.client.close()
-    timer = threading.Timer(max(0, seconds), expire); timer.start()
+    timer = threading.Timer(max(0, deadline - time.monotonic()), expire); timer.start()
     try: yield
     finally:
         timer.cancel()
+        if time.monotonic() >= deadline: stop.set()
         try:
             _quiesce(client, conv, e, min(release_by, time.monotonic() + 60),
                      cancel=bool(sys.exc_info()[0]) or bool(e.get("crashes")) or stop.is_set())
@@ -236,7 +260,7 @@ class _Capture:
         for art in lte._latest_by_title(self.__getattr__("artifacts")(conv)).values():
             raw = self.__getattr__("download")(art["id"]); digest = hashlib.sha256(raw).hexdigest()
             names = [str(Path(f["path"]).relative_to("outputs")) for f in workspace["files"]
-                     if f["sha256"] == digest and Path(f["path"]).name == art["title"]]
+                     if f["delivery_sha256"] == digest and Path(f["path"]).name == art["title"]]
             name = names[0] if len(names) == 1 else art["title"]; path = self.out / name
             if not path.resolve().is_relative_to(self.out.resolve()):
                 raise ValueError(f"artifact outside archive: {name}")
@@ -251,12 +275,13 @@ class _Capture:
             self.e["fake_deliveries"] += 1
         return reply
 def _execute(case, out, e, factory, uid, seed, seconds, stop):
+    deadline = time.monotonic() + max(0, seconds)
     client = factory(case, uid); capture = _Capture(client, out / "artifacts", e)
-    client.release_by = time.monotonic() + max(0, seconds) + 300
+    client.release_by, client.checker_deadline = deadline + 300, deadline
     prefix = "ruler" if case.get("legacy") == "ruler" else "longtask"
     conv = f"{prefix}-{case['id'].lower()}-{uid}" if case.get("legacy") else f"deep-{uid}"
     try:
-        with execution_guard(client, conv, e, seconds, stop):
+        with execution_guard(client, conv, e, deadline, stop):
             if case.get("legacy"):
                 original = legacy_case(case)
                 result = ruler.run_case(capture, original, uid, factory.snapshot) if (
@@ -280,7 +305,7 @@ def _execute(case, out, e, factory, uid, seed, seconds, stop):
             e["billing_overcharges"] = sum(client.monitor.run(rid)["status"] != "succeeded"
                 and Decimal(bill["points"]) > 0 for rid, bill in bills.items())
             workspace = client.workspace(conv)
-            missing = [f["path"] for f in workspace["files"] if f["sha256"] not in {
+            missing = [f["path"] for f in workspace["files"] if f["delivery_sha256"] not in {
                 digest for _, digest in capture.hashes.values()}]
             e["lost_results_without_notice"] = len(missing) if e["status"] == "succeeded" else 0
         finally: client.monitor.client.close()
@@ -330,7 +355,7 @@ def run_plan(plan, batch_dir, meta, *, stack=None, idx=0, model="pico-deep", see
                 e["revision"] = snapshot["revision"]
                 grade = executor(case, out, e) if executor else _execute(
                     case, out, e, client_factory, uid, seed,
-                    (end - started).total_seconds(), stop)
+                    (end - clock().astimezone(BJ)).total_seconds(), stop)
                 unknown = [k for k in REDLINES if e[k] is None]
                 if unknown: grade.update(ok=False, reliability_ok=False, unobserved=unknown)
                 if any(e[k] for k in REDLINES) or e["status"] != "succeeded": grade["ok"] = False
