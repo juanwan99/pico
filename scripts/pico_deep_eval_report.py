@@ -29,6 +29,7 @@ def _run(batch, path):
     case = meta.get('case', {})
     redlines = [f'{k}={"unknown" if e[k] is None else e[k]}' for k in REDLINES
                 if k in e and (e[k] is None or e[k] > 0)]
+    redlines += grade.get('reliability_failures', [])
     redlines += [f'{k}={e[k]}' for k in ('login_attempted', 'cleanup_errors') if e.get(k)]
     if e.get('reconciliation_error', 0) > 0:
         redlines.append(f'reconciliation_error={e["reconciliation_error"]}')
