@@ -10,6 +10,7 @@ import time
 import uuid
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
@@ -53,8 +54,7 @@ def load_legacy_plan(night, meta):
 def _supported(case):
     if special.supported(case): return
     if (case['group'] not in {'R', 'A', 'B', 'C', 'N', 'F'} or case['state_mutating']
-            or case['id'].startswith(('CAP', 'DF', 'DR', 'E'))
-            or case['id'] in {'XL_TTL', 'FB_CONC'}):
+            or case['id'].startswith(('CAP', 'DF', 'DR', 'E'))):
         raise ValueError(f"{case['id']}: B1-2b unsupported case; later driver required")
 
 def _name(name):
@@ -110,7 +110,7 @@ def _snapshot(client, conv, out, n, ops=None):
     return workspace['files']
 
 def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
-             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, ops=None):
+             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, ops=None, wait_fn=None):
     uid = uuid.uuid4().hex; out = batch / 'runs' / case['id'] / f'r{round_no}-{uid}'
     out.mkdir(parents=True); started = clock()
     e = {'status': 'pending', 'run_ids': [], 'error_message': '', 'login_attempted': False,
@@ -119,7 +119,7 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
     for name, value in [('observations', {}), ('billing', {}), ('grade', {'ok': False}), ('evidence', e)]:
         _json(out / f'{name}.json', value)
     ops = (ops or special.StackOps(factory.snapshot)) if special.supported(case) else None
-    client = factory(case, uid); conv = f'deep-{uid}'; grade = {'ok': False}; bills = {}
+    client = factory(case, uid); conv = f'deep-{uid}'; grade = {'ok': False}; bills = {}; browser_files = {}
     if case.get('source'):
         prefix = 'ruler' if case['source_id'].startswith('R') else 'longtask'
         conv = f"{prefix}-{case['source_id'].lower()}-{uid}"
@@ -167,7 +167,8 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
     replies, seen_artifacts, watch_done = [], {}, threading.Event(); capture = Capture()
     watch = threading.Thread(target=monitor_memory, daemon=True)
     try:
-        with special.session(case, client, e, out, stop, ops), stack.execution_guard(client, conv, e, deadline, stop) as cleanup:
+        guard = nullcontext(lambda cancel: client.client.close()) if case['id'] == 'FB_CONC' else stack.execution_guard(client, conv, e, deadline, stop)
+        with special.session(case, client, e, out, stop, ops), guard as cleanup:
             watch.start()
             if case.get('source'):
                 original = {**case, 'id': case['source_id']}
@@ -189,6 +190,8 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
                 records = json.loads((out / 'observations.json').read_text())
                 if (result.fail_reason == 'wall_clock' or status not in stack._TERMINAL
                         or any(r['run']['status'] not in stack._TERMINAL for r in records.values())): cleanup(True)
+            elif case['id'] == 'FB_CONC':
+                browser_files = special.browser_capacity(case, factory, uid, out, e, bills, ops, stop, deadline)
             else:
                 truth = generators.generate_for_case(case['id'], out / 'inputs', seed=seed) if case.get('generator') else None
                 for turn in special.turns(case):
@@ -196,6 +199,10 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
                     for name in turn.get('attachments', []):
                         path = _source(out / 'inputs', name); capture.upload(conv, name, path.read_bytes())
                     capture.chat(conv, turn['prompt'])
+                    if case['id'] == 'XL_TTL' and len(replies) == 1 and e['status'] == 'succeeded':
+                        idle = special.ttl_idle(case, out, clock, stop, deadline, wait_fn)
+                if case['id'] == 'XL_TTL' and len(replies) == 2:
+                    browser_files = special.ttl_capture(case, client, out, ops, idle)
                 if not special.supported(case): grade = client.grade(case, out / 'artifacts', truth, e, deadline)
     except Exception as exc:  # noqa: BLE001 — preserve failed run evidence, never a fake pass
         e['crashes'] = 1; e['error_message'] += f'; {type(exc).__name__}: {exc}'
@@ -206,9 +213,11 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
         try:
             stack._observe(client.monitor, conv, e, out)
             records = json.loads((out / 'observations.json').read_text())
-            if special.supported(case): _snapshot(client, conv, out, max(1, len(replies)), ops)
+            if special.supported(case) and case['id'] != 'FB_CONC': _snapshot(client, conv, out, max(1, len(replies)), ops)
+            for name, data in browser_files.items():
+                (out / 'artifacts').mkdir(exist_ok=True); (out / 'artifacts' / name).write_bytes(data)
             for rid, record in records.items():
-                bills[rid] = client.billing(rid, status=record['run']['status'])
+                if case['id'] != 'FB_CONC': bills[rid] = client.billing(rid, status=record['run']['status'])
                 if record['run']['status'] in {'failed', 'cancelled', 'canceled'}:
                     e['billing_overcharges'] = int(bool(e.get('billing_overcharges')) or Decimal(bills[rid]['points']) != 0)
             if special.supported(case):
@@ -228,7 +237,7 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
 
 def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-deep',
              seed=20261203, factory=None, clock=None, gate=None, ops=None,
-             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192):
+             mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, wait_fn=None):
     for case in plan: _supported(case)
     clock = clock or (lambda: datetime.now(cli.BJ))
     gate = gate or (lambda now, minutes, meta: cli.check_dispatch_gates(
@@ -248,7 +257,7 @@ def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-de
                 _json(batch / 'dispatch.json', {'stopped_at': clock().isoformat(), 'reason': reason})
                 stop.set(); return
         result = _execute(case, n, batch, factory, meta, clock, cancel, seed,
-                          mem_reader=mem_reader, min_mem_mb=min_mem_mb, ops=ops)
+                          mem_reader=mem_reader, min_mem_mb=min_mem_mb, ops=ops, wait_fn=wait_fn)
         with lock:
             overlap = cli.is_window_overlap(clock(), meta)
             path = Path(result['out']) / 'evidence.json'

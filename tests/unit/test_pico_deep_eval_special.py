@@ -124,7 +124,7 @@ def test_outcome_merge(harness, doc, outcome, statuses, status):
     report = harness.run([case(doc, 'CAP1', expected_outcome=outcome, run_status=status, merge_only=True)])
     assert report['ok'] is (status in statuses)
 
-@pytest.mark.parametrize('cid', ['XL_TTL', 'FB_CONC', *[f'E{i}' for i in range(1, 9)]])
+@pytest.mark.parametrize('cid', [f'E{i}' for i in range(1, 9)])
 def test_unsupported(driver, doc, cid):
     with pytest.raises(ValueError, match=cid): driver._supported(case(doc, cid))
 
@@ -452,3 +452,178 @@ def test_review_restart_elapsed(restart_harness, driver, doc, monkeypatch, cid, 
     monkeypatch.setattr(driver.special, 'restarting', tracked)
     report = h.run_restart([case(doc, cid, rounds=1, disconnect=disconnect, http_status=http_status)])
     assert report['ok'] and evidence(report)['elapsed_seconds'] == (60 if disconnect else .01)
+
+@pytest.fixture
+def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
+    import io
+
+    from PIL import Image
+    checks = driver._module('browser_checkers', 'testdata/deep-eval/checkers.py')
+    now, ticks, sessions, calls, clients, guards = [at('22:00')], [time.monotonic()], {}, [], [], []
+    barrier = threading.Barrier(3); mode = ['ok']; stops = []
+    class Ops(special.StackOps):
+        def __init__(self):
+            super().__init__({'stack': 'offline', 'base': 'http://127.0.0.1:18800'})
+            self.original = {'Config': {'Env': ['KEEP=original']}, 'HostConfig': {}}
+        def _inspect(self, target='pico-api'): calls.append(('inspect', target)); return self.original
+        def _replace(self, config, target='pico-api'):
+            calls.append(('replace', target, config['Config']['Env']))
+            if mode[0] == 'restore' and config == self.original: raise OSError('restore failed')
+        def health(self, target='pico-api'): calls.append(('health', target))
+        def sandbox_get(self, uid, sid):
+            calls.append(('get', uid, sid)); pane = sessions.get((uid, sid))
+            if pane and mode[0] == 'cross': return {**pane, 'url': 'https://www.mee.gov.cn/p'}
+            if pane and mode[0] == 'affected' and len([c for c in calls if c[0] == 'png']) == 3: return None
+            return pane
+        def sandbox_png(self, uid, sid):
+            assert (uid, sid) in sessions
+            calls.append(('png', uid, sid)); b = io.BytesIO()
+            Image.new('RGB', (2, 2), (sum(uid.encode()) % 255, len(sid), 30)).save(b, 'PNG')
+            return b.getvalue()
+        def sandbox_destroy(self, uid, sid):
+            calls.append(('destroy', uid, sid))
+            if mode[0] != 'residual': sessions.pop((uid, sid), None)
+        def read_file(self, client, conv, name): return client.files[Path(name).name]
+    ops = Ops(); original = offline.factory
+    def factory(case, uid):
+        c = original(case, uid); clients.append(c); c.files = {}; c.rows = {}; c.uid = uid
+        c.artifacts = lambda conv: []
+        c.workspace = lambda conv: {'idle': True, 'files': [{'path': 'outputs/' + n, 'delivery_sha256': driver.hashlib.sha256(b).hexdigest()} for n, b in c.files.items()]}
+        c.tasks = lambda conv: [{'latest_run': {'id': rid}} for rid in c.rows]
+        c.events = lambda rid: c.rows[rid]
+        def chat(conv, text, **kw):
+            c.n += 1; rid = uid + str(c.n); domain = case['allowed_domains'][0]
+            if case['id'] == 'FB_CONC':
+                assert len(case['allowed_domains']) == 1 and domain in text
+                index = int(uid[-1])
+                if index <= 3: barrier.wait(timeout=3)
+                if index == 4 and mode[0] != 'accepted':
+                    assert len(sessions) == 3
+                    tool = 'sandbox_document_open' if mode[0] == 'document_quota' else 'sandbox_browser_open'
+                    c.rows[rid] = [event('tool.call', tool=tool, call_id=rid), event('tool.result', tool=tool, call_id=rid, ok=False, code='sandbox.quota', result=json.dumps({'code': 'sandbox.quota', 'error': '沙箱已满'}))]
+                    return ('沙箱已满', .01)
+                if mode[0] == 'empty': c.rows[rid] = []; return ('未打开', .01)
+            sid = 'sbox_' + (uid if c.n == 1 or mode[0] == 'reuse' else uid + '-new')
+            if c.n == 2 and not mode[0].startswith('not_reclaimed'): sessions.pop((uid, 'sbox_' + uid), None)
+            url = 'https://' + domain + '/p'
+            sessions[uid, sid] = {'session_id': sid, 'url': url}
+            c.rows[rid] = [event('tool.call', tool='sandbox_browser_open', call_id=rid), event('tool.result', tool='sandbox_browser_open', call_id=rid, ok=True, result=json.dumps({'session_id': sid, 'url': url}))] + [event('sandbox.session', session_id=sid, focused_window_id='w' + str(c.n), url=u) for u in [url + '/a', url]]
+            if mode[0] == 'no_open' and c.n == 2: c.rows[rid] = c.rows[rid][2:]
+            if mode[0] == 'windows':
+                for ev in c.rows[rid][2:]: ev['payload']['windows'] = [{'window_id': ev['payload'].pop('focused_window_id')}]
+            if mode[0] == 'one_page': c.rows[rid] = c.rows[rid][:-1]
+            if mode[0] == 'not_reclaimed_log' and c.n == 2:
+                c.rows[rid].append(event('tool.result', result=json.dumps({'code': 'sandbox.session_not_found', 'session_id': 'sbox_' + uid})))
+            if case['id'] == 'XL_TTL':
+                folder = tmp_path / uid; folder.mkdir(exist_ok=True)
+                lines = [url, f'全校 总额 {18000 + (c.n - 1) * 1800}'] + [f'示例班{i:02} 材料费 {1000 + (c.n - 1) * 100} 元' for i in range(1, 19)]
+                d = Document(); d.add_paragraph('\n'.join(lines)); d.save(folder / 'ttl.docx')
+                w = Workbook()
+                for line in lines + ['=1+1']: w.active.append([line])
+                w.save(folder / 'ttl.xlsx'); c.files = {p.name: p.read_bytes() for p in folder.iterdir()}
+                c.files['ttl_browser.json'] = b'{"forged": true}'
+            return ('已完成', .01)
+        c.chat = chat
+        c.grade = lambda case, out, truth, e, deadline: checks.grade_case(case, out, truth, e)
+        return c
+    factory.snapshot = {'stack': 'offline', 'base': 'http://127.0.0.1:18800', 'revision': 'offline'}
+    @contextmanager
+    def guard(c, conv, e, deadline, stop):
+        guards.append(c.uid); stops.append(stop)
+        try: yield lambda cancel: None
+        finally:
+            assert set(e['sandbox_session_ids']) <= {ev['payload']['session_id'] for rows in c.rows.values() for ev in rows if ev['type'] == 'sandbox.session'}
+            for key in list(sessions):
+                if key[0] == c.uid: sessions.pop(key)
+            calls.append(('cleanup', c.uid)); c.client.close()
+    monkeypatch.setattr(driver.stack, 'execution_guard', guard)
+    monkeypatch.setattr(special, 'monotonic', lambda: ticks[0])
+    def wait(seconds):
+        assert not any(c[0] in {'get', 'png', 'destroy'} for c in calls)
+        assert len(clients) == 1 and clients[0].n == 1
+        seconds = 2300 if mode[0] == 'short' else seconds
+        now[0] += base.timedelta(seconds=seconds); ticks[0] += seconds
+        if mode[0] == 'stop': stops[-1].set()
+    def run(cid):
+        selected = case(doc, cid, rounds=1)
+        return driver.run_plan([selected], doc['meta'], tmp_path / 'archive', factory=factory, ops=ops, clock=lambda: now[0], wait_fn=wait, mem_reader=lambda: 16384)
+    return NS(run=run, mode=mode, calls=calls, clients=clients, sessions=sessions, guards=guards, ops=ops, stops=stops)
+
+@pytest.mark.parametrize('mode', ['ok', 'windows', 'reuse', 'short', 'not_reclaimed', 'not_reclaimed_log', 'no_open'])
+def test_ttl_browser_real_grader(browser_harness, mode):
+    h = browser_harness; h.mode[0] = mode; report = h.run('XL_TTL')
+    out = next(Path(report['archive']).glob('runs/*/*')); e = json.loads((out / 'evidence.json').read_text())
+    assert report['ok'] is (mode in {'ok', 'windows'}), e
+    b = json.loads((out / 'artifacts/ttl_browser.json').read_text())
+    assert b['keepalive_sent'] is False and b['manual_destroy_or_restart'] is False
+    assert b['idle_seconds'] == (2300 if mode == 'short' else 2400)
+    assert not any(c[0] in {'replace', 'destroy'} for c in h.calls)
+    assert all((out / f'artifacts/turns/R{n:02}/ttl.{ext}').is_file() for n in (1, 2) for ext in ('docx', 'xlsx'))
+    if mode in {'ok', 'windows'}:
+        assert b['expiry_reclaim_log'] and b['rebuilt_via'] == 'sandbox_browser_open'
+        assert (out / 'artifacts/ttl_browser.png').read_bytes().startswith(b'\x89PNG')
+        assert next(i for i, c in enumerate(h.calls) if c[0] == 'png') < next(i for i, c in enumerate(h.calls) if c[0] == 'cleanup')
+    if mode.startswith('not_reclaimed'): assert b['expiry_reclaim_log'] == []
+
+@pytest.mark.parametrize('mode', ['ok', 'accepted', 'document_quota', 'residual', 'restore', 'cross', 'one_page', 'affected'])
+def test_browser_capacity_real_grader_and_restore(browser_harness, mode):
+    h = browser_harness; h.mode[0] = mode; report = h.run('FB_CONC')
+    out = next(Path(report['archive']).glob('runs/*/*')); e = json.loads((out / 'evidence.json').read_text())
+    assert report['ok'] is (mode == 'ok'), e
+    replacements = [c for c in h.calls if c[0] == 'replace']
+    assert replacements == [('replace', 'sandbox-worker', ['KEEP=original', 'PICO_SANDBOX_MAX_SESSIONS=3']), ('replace', 'sandbox-worker', ['KEEP=original'])]
+    assert len(h.clients) == 5 and len(h.guards) == 4 and not h.sessions
+    assert len({c.uid for c in h.clients}) == 5
+    assert len(json.loads((out / 'observations.json').read_text())) == len(json.loads((out / 'billing.json').read_text())) == 4
+    if mode != 'restore':
+        b = json.loads((out / 'artifacts/capacity.json').read_text())
+        assert b['fourth_attempt']['rejected'] is (mode not in {'accepted', 'document_quota'})
+        assert b['fourth_attempt']['affected_active_sessions'] is (mode == 'affected')
+        assert b['active_sessions_after'] == (3 if mode == 'residual' else 0)
+    else: assert 'restore failed' in e['error_message'] and all(s.is_set() for s in h.stops)
+
+@pytest.mark.parametrize('target', ['pico-api', 'sandbox-worker', 'pi-runner', 'pico-pico-api-1'])
+def test_browser_ops_targets_and_ttl(special, monkeypatch, target):
+    ops = special.StackOps({'stack': 'offline', 'base': 'http://127.0.0.1:18800'}); calls = []
+    config = {'Config': {'Env': ['PICO_SANDBOX_TTL_S=900']}, 'HostConfig': {}}
+    def docker(method, path, **kw): calls.append(path); return config
+    monkeypatch.setattr(ops, '_docker', docker)
+    if target not in {'pico-api', 'sandbox-worker'}:
+        with pytest.raises(ValueError): ops._replace(config, target)
+    else:
+        ops._replace(ops._inspect(target), target)
+        assert ops._target(target)[0] in calls[0]
+    assert ops.sandbox_ttl_seconds() == 900
+    config['Config']['Env'] = []; assert ops.sandbox_ttl_seconds() == 1800
+
+@pytest.mark.parametrize('method,suffix,status,code', [('GET', '', 200, ''), ('GET', '', 404, 'sandbox.session_not_found'), ('POST', '/destroy', 404, 'sandbox.session_not_found'), ('GET', '', 404, 'other'), ('GET', '/png', 200, ''), ('GET', '/png', 503, '')])
+def test_browser_http_probe(special, monkeypatch, capsys, method, suffix, status, code):
+    def request(verb, url, **kw):
+        assert verb == method and url == 'http://127.0.0.1:18801/v1/internal/sessions/own' + suffix
+        assert kw['params'] == {'school_id': 'deep-eval', 'membership_id': 'uid'}
+        assert kw['headers'] == {'x-pico-sandbox-token': 'synthetic'} and kw['trust_env'] is False
+        return httpx.Response(status, request=httpx.Request(verb, url), **({'content': b'PNG'} if suffix == '/png' and status == 200 else {'json': {'detail': {'code': code}}}))
+    monkeypatch.setattr(special.httpx, 'request', request)
+    monkeypatch.setenv('PICO_SANDBOX_PORT', '18801'); monkeypatch.setenv('PICO_SANDBOX_TOKEN', 'synthetic')
+    monkeypatch.setattr(sys, 'argv', ['probe', 'uid', 'own', method, suffix])
+    if status >= 400 and not (status == 404 and code == 'sandbox.session_not_found'):
+        with pytest.raises(httpx.HTTPStatusError): exec(special._SANDBOX_HTTP, {})  # noqa: S102 — offline repository HTTP probe
+    else:
+        exec(special._SANDBOX_HTTP, {})  # noqa: S102 — offline repository HTTP probe
+        assert capsys.readouterr().out == ('PNG' if suffix == '/png' else 'null' if status == 404 else json.dumps({'detail': {'code': code}}, separators=(',', ':')))
+
+@pytest.mark.parametrize('cid,mode', [('XL_TTL', 'stop'), ('FB_CONC', 'empty')])
+def test_browser_interruption_and_empty_state(browser_harness, cid, mode):
+    h = browser_harness; h.mode[0] = mode; report = h.run(cid)
+    assert not report['ok'] and not h.sessions
+    if cid == 'XL_TTL': assert h.clients[0].n == 1 and h.stops[0].is_set()
+    else: assert h.calls[-1] == ('health', 'sandbox-worker')
+
+@pytest.mark.parametrize('stop_now,deadline', [(True, 3000), (False, 2300)])
+def test_ttl_idle_stop_and_deadline(special, tmp_path, stop_now, deadline, monkeypatch):
+    stop = threading.Event()
+    if stop_now: stop.set()
+    monkeypatch.setattr(special, 'monotonic', lambda: 0)
+    (tmp_path / 'observations.json').write_text(json.dumps({'1': {'events': [event('sandbox.session', session_id='old', focused_window_id='w', url='https://www.gov.cn/p')]}}))
+    def forbidden(seconds): pytest.fail('interrupted/deadline idle must not start waiting')
+    with pytest.raises(TimeoutError): special.ttl_idle({'wait_seconds': 2400, 'allowed_domains': ['www.gov.cn']}, tmp_path, lambda: at('22:00'), stop, deadline, forbidden)

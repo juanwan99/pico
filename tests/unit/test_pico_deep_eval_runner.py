@@ -127,7 +127,7 @@ def test_truth_symlink_and_zip(driver, tmp_path):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w') as z: z.writestr(name, '{}')
         with pytest.raises(ValueError, match='truth|path'): driver._upload(None, 'conv', 'input.zip', buf.getvalue())
-@pytest.mark.parametrize('cid,group', [('XL_TTL', 'C'), ('FB_CONC', 'F'), ('E1', 'E')])
+@pytest.mark.parametrize('cid,group', [(f'E{i}', 'E') for i in range(1, 9)])
 def test_unsupported_before_any_dispatch(driver, offline, tmp_path, doc, cid, group):
     bad = {**regular(), 'id': cid, 'group': group}
     with pytest.raises(ValueError, match=cid): execute(driver, offline, tmp_path, doc, [regular(), bad])
