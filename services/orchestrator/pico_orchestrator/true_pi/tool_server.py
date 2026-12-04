@@ -168,11 +168,6 @@ class ToolServer:
             if not self.allow_enter_workspace:
                 await self._write(writer, 403, {"ok": False, "code": "workspace.unavailable"})
                 return
-            from pico_orchestrator.true_pi.runner import remember_workspace
-
-            remember_workspace(
-                self.principal.school_id, self.principal.membership_id, self.conversation_id
-            )
             self.workspace_requested = True
             result = {"entering_workspace": True}
             self.invocations.append((name, args, True))

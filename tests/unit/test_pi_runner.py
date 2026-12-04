@@ -631,8 +631,8 @@ def test_sidebar_box_conditions_and_durable_tenant_marker(tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize(
-    "mode",
-    [
+    "mode,failure",
+    [(mode, None) for mode in (
         "light",
         "no_affordances",
         "upgrade",
@@ -648,20 +648,35 @@ def test_sidebar_box_conditions_and_durable_tenant_marker(tmp_path, monkeypatch)
         "image_diagram",
         "upgrade_pending",
         "late_upgrade",
+    )] + [
+        (mode, failure)
+        for mode in ("history_upgrade", "history_files")
+        for failure in ("queue", "start", "prompt")
     ],
 )
-async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch) -> None:
+async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, monkeypatch) -> None:
+    import asyncio
+
     import httpx
     from pico_orchestrator.llm_file_pass import NativeFile, remember_turn_files
     from pico_orchestrator.run_types import RunCaps
     from pico_orchestrator.true_pi import runtime as rt
-    from pico_orchestrator.true_pi.client import FakeTransport, SubprocessTransport
+    from pico_orchestrator.true_pi.client import (
+        FakeTransport,
+        SubprocessTransport,
+        TruePiClientError,
+    )
     from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 
     monkeypatch.setenv("PICO_RUNNER_URL", "http://runner")
     monkeypatch.delenv("PICO_RUNNER_MEMBERSHIPS", raising=False)
     monkeypatch.setenv("PICO_TRUE_PI_SESSION_ROOT", str(tmp_path))
     monkeypatch.setenv("PICO_TRUE_PI_MEMORY_ROOT", str(tmp_path / "memory"))
+    active_failure = failure
+    queued = asyncio.Event()
+    before_prompt_ack = []
+    if failure:
+        monkeypatch.setattr(rt, "_QUEUE_CANCEL_POLL", 0.001)
     if mode == "runner_off":
         monkeypatch.delenv("PICO_RUNNER_URL")
     principal = SimpleNamespace(school_id="s", membership_id="m", scopes=["*"], role="teacher")
@@ -790,6 +805,12 @@ async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch)
                     rel = command[command.index("--fork") + 1].removeprefix("/workspace/")
                     assert self._seed.get(rel) == host_session.read_text()
                     assert "蓝色主题" in self._seed[rel]
+            if active_failure == "queue":
+                await self.on_queued(1)
+                queued.set()
+                await asyncio.Event().wait()
+            if active_failure == "start":
+                raise TruePiClientError("runner start failed")
             if mode.startswith("image_"):
                 name = f"generated-a0.{image_kind}"
                 assert (name, picture) in self.runner.attachments
@@ -915,20 +936,26 @@ async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch)
                 + "\n"
             )
 
+    async def wait_response(self, command_type, **kwargs):
+        response = await self.peer.wait_response(command_type, **kwargs)
+        if isinstance(self, RunnerTransport) and command_type == "prompt":
+            before_prompt_ack.append(tp_runner.has_workspace("s", "m", "c"))
+            if active_failure == "prompt":
+                return {**response, "success": False}
+        return response
+
     for cls in (SubprocessTransport, RunnerTransport):
         monkeypatch.setattr(cls, "start", start)
         monkeypatch.setattr(cls, "send", send)
         monkeypatch.setattr(cls, "events", lambda self: self.peer.events())
-        monkeypatch.setattr(
-            cls, "wait_response", lambda self, *a, **kw: self.peer.wait_response(*a, **kw)
-        )
+        monkeypatch.setattr(cls, "wait_response", wait_response)
         monkeypatch.setattr(cls, "close", close)
 
     async def emit(kind, payload):
         events.append((kind, payload))
 
     async def cancelled():
-        return False
+        return queued.is_set()
 
     result = await run_true_pi_agent(
         prompt="请完成",
@@ -941,7 +968,32 @@ async def test_sidebar_transport_and_single_upgrade(mode, tmp_path, monkeypatch)
         artifact_store=store,
         persist_pi_session=persisted,
     )
+    if failure:
+        assert result.status == ("cancelled" if failure == "queue" else "failed"), result
+        assert not tp_runner.has_workspace("s", "m", "c")
+        assert not list((tmp_path / "_workspaces").rglob("entered"))
+        tp_runner._CONV_WORKSPACES.clear()  # Retry also checks the persisted marker.
+        active_failure = None
+        queued.clear()
+        peers.clear()
+        lifecycle.clear()
+        events.clear()
+        if mode == "history_files":
+            remember_turn_files("retry", [NativeFile("sheet.xlsx", b"sheet")])
+        result = await run_true_pi_agent(
+            prompt="按刚才方案生成文件",
+            principal=principal,
+            emit=emit,
+            is_cancelled=cancelled,
+            caps=caps,
+            conversation_id="c",
+            run_id="retry",
+            artifact_store=store,
+            persist_pi_session=True,
+        )
     assert result.status == "succeeded", result
+    if mode != "remembered":
+        assert not any(before_prompt_ack)
     assert len(peers) == (2 if upgrading else 1)
     expected_box = mode not in {"light", "no_affordances", "runner_off"}
     assert isinstance(peers[-1], RunnerTransport) == expected_box

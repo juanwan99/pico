@@ -890,10 +890,6 @@ async def _run_true_pi_once(
             if not start_task.done():
                 start_task.cancel()
         start_task.result()
-        if ws_on and caps.edu_sidebar:
-            from pico_orchestrator.true_pi.runner import remember_workspace
-
-            remember_workspace(school_key, member_key, conversation_id)
         timing.mark("ready", loop.time())
         if not shadow:
             # pico#1318: the teacher's next message steers this turn instead of stopping it.
@@ -1093,6 +1089,10 @@ async def _run_true_pi_once(
                 timing.mark("prompt_sent", loop.time())
                 await client.prompt(prompt_text, images=images)
                 timing.mark("prompt_ack", loop.time())
+                if ws_on and caps.edu_sidebar:
+                    from pico_orchestrator.true_pi.runner import remember_workspace
+
+                    remember_workspace(school_key, member_key, conversation_id)
                 while not state.settled and not stop.is_set():
                     if _hitl_ask_timed_out(transport):
                         await client.abort()
