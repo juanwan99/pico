@@ -236,7 +236,7 @@ def test_cli_bad_selection(runner, capsys, args, reason):
 @pytest.fixture
 def driver(runner): return runner.driver
 @pytest.fixture
-def client():
+def client(driver):
     import threading
     from types import SimpleNamespace
     class Client:
@@ -260,6 +260,10 @@ def client():
             return str(self.n).encode()
         def workspace(self, c): return {"idle": not self.running, "files": []}
         def leftovers(self, ids): return ["box"] if self.running else []
+        def container_runs(self, conv): return {box: "1" for box in self.leftovers([])}
+        def close_sandbox(self, ids, deadline): return {sid: {"absent": True} for sid in ids}
+        def grade(self, case, out, truth, evidence, deadline):
+            return driver.checkers.grade_case(case, out, truth, evidence)
         def billing(self, r): return {"points": "1"}
         def tasks(self, c):
             return [{"latest_run": None}] + [{"latest_run": {"id": str(i)}}
@@ -621,3 +625,227 @@ def test_revision_deadline_stops_dispatch_even_if_timer_is_delayed(driver, clien
     stop = threading.Event()
     with driver.execution_guard(client, "offline", {"error_message": ""}, 1, stop): pass
     assert stop.is_set()
+
+
+@pytest.fixture
+def evidence(driver):
+    e = dict.fromkeys(driver.REDLINES, 0)
+    e.update(status="pending", error_message="", run_ids=[], login_attempted=False,
+             sandbox_session_ids=[], completed_turns=0, visited_urls=[])
+    return e
+
+
+@pytest.mark.parametrize("failure", ["tasks", "run", "cancel"])
+def test_round3_1_monitor_failure_still_cleans(driver, client, evidence, monkeypatch, failure):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    client.running = True
+    now = [0]
+    monkeypatch.setattr(driver.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(driver.threading, "Event", lambda: SimpleNamespace(
+        wait=lambda seconds: now.__setitem__(0, now[0] + seconds)))
+    def broken(*a, **kw): raise OSError("monitor 502/timeout")
+    if failure == "cancel": client.client.post = broken
+    else: setattr(client, failure, broken)
+    removed = []
+    def remove(args, **kw): removed.extend(args[3:]); client.running = False; return b""
+    monkeypatch.setattr(driver.subprocess, "check_output", remove)
+    with (nullcontext() if failure == "cancel" else pytest.raises(TimeoutError)):
+        driver._quiesce(client, "offline", evidence, .3, cancel=True)
+    assert client.done.is_set() is (failure != "cancel") and removed == ["box"]
+    assert "monitor 502/timeout" in str(evidence["cleanup_errors"])
+    assert evidence["crashes"] == 1
+
+
+def test_round3_1_watchdog_survives_cleanup(driver, client, evidence, monkeypatch):
+    import threading
+    import time
+    from types import SimpleNamespace
+    cancelled, checks = [], []
+    monkeypatch.setattr(driver.threading, "Timer", lambda *a: SimpleNamespace(
+        start=lambda: None, cancel=lambda: cancelled.append(True), join=lambda: None))
+    def quiesce(*a, **kw): checks.append(not cancelled)
+    monkeypatch.setattr(driver, "_quiesce", quiesce)
+    with driver.execution_guard(client, "offline", evidence, time.monotonic() + 1,
+                                threading.Event()): pass
+    assert checks == [True]
+
+
+def test_round3_2_close_only_observed_sessions(driver, client, evidence, tmp_path):
+    import time
+    sessions = {"sbox_browser": True, "sbox_office": True, "sbox_other": True}
+    original = client.events
+    client.events = lambda rid: original(rid) + [
+        {"type": "sandbox.session", "payload": {"session_id": sid, "url": url}}
+        for sid, url in [("sbox_browser", "https://www.gov.cn/a"),
+                         ("sbox_office", "sandbox://docx/report")]]
+    def close(ids, deadline):
+        assert deadline > time.monotonic()
+        for sid in ids: sessions[sid] = False
+        return {sid: {"absent": not sessions[sid]} for sid in ids}
+    client.close_sandbox = close
+    driver._observe(client, "offline", evidence, tmp_path)
+    driver._quiesce(client, "offline", evidence, time.monotonic() + 1)
+    assert sessions == {"sbox_browser": False, "sbox_office": False, "sbox_other": True}
+    assert set(evidence["cleanup"]["sandbox"]) == {"sbox_browser", "sbox_office"}
+
+
+def test_round3_3_grade_is_inside_guard(driver, doc, run, client, monkeypatch):
+    closed = []
+    client.client.close = lambda: closed.append(True)
+    def grade(*args):
+        assert not closed, "new-case grading escaped execution_guard"
+        return {"ok": True}
+    monkeypatch.setattr(driver.checkers, "grade_case", grade)
+    case = dict(doc["cases"][0], rounds=1, generator=None, turns=[{"prompt": "synthetic"}])
+    assert run([case], client_factory=lambda *a: client)[0]["ok"]
+
+
+def test_round3_3_grade_kills_recalc_process_group(driver, client, tmp_path, monkeypatch):
+    import os
+    import select
+    import time
+    real_popen, children, pidfds = subprocess.Popen, [], []
+    code = ("import subprocess, sys, time; "
+            "p=subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            "print(p.pid, flush=True); time.sleep(30)")
+    def launch(args, **kw):
+        p = real_popen([sys.executable, "-c", code], **kw); children.append(p)
+        pidfds.append(os.pidfd_open(int(p.stdout.readline()))); return p
+    monkeypatch.setattr(driver.subprocess, "Popen", launch)
+    with pytest.raises(TimeoutError, match="grade deadline"):
+        driver._StackPico.grade(client, {}, tmp_path, None, {}, time.monotonic() + .4)
+    assert children and all(p.poll() is not None for p in children)
+    for fd in pidfds:
+        try:
+            poll = select.poll(); poll.register(fd, select.POLLIN)
+            assert poll.poll(1000), "LibreOffice descendant survived grading deadline"
+        finally: os.close(fd)
+    assert os.getpgrp() != children[0].pid
+
+
+@pytest.mark.parametrize("delays", [[120], [120, 60]])
+def test_round3_4_native_retry_within_one_turn(driver, delays):
+    from datetime import timedelta
+    events = [{"type": "agent.step", "payload": {"phase": "model"},
+               "created_at": at("22:00").isoformat()}]
+    elapsed = 100
+    for delay in delays:
+        events.append({"type": "model.retry", "payload": {"delay_ms": delay * 1000},
+                       "created_at": (at("22:00") + timedelta(seconds=elapsed)).isoformat()})
+        elapsed += delay + 100
+    events += [{"type": "agent.step", "payload": {"phase": "turn_end"},
+                "created_at": (at("22:00") + timedelta(seconds=1850)).isoformat()},
+               {"type": "run.timing", "payload": {"ms": {"done": 1850000},
+                "rounds_ms": [[0, 1000]]},
+                "created_at": (at("22:00") + timedelta(seconds=1850)).isoformat()}]
+    assert driver._active_seconds(events) == 1850 - sum(delays)
+
+
+@pytest.mark.parametrize("same_content", [False, True])
+def test_round3_5_archive_by_path_before_basename(driver, client, evidence, tmp_path, same_content):
+    import hashlib
+    old, final = b"old", b"old" if same_content else b"final"
+    client.artifacts = lambda c: [
+        {"id": aid, "title": "semester.csv", "kind": "csv", "created_at": str(i)}
+        for i, aid in enumerate(["final", "old"])]
+    client.download = lambda aid: final if aid == "final" else old
+    client.workspace = lambda c: {"idle": True, "files": [
+        {"path": f"outputs/{name}", "delivery_sha256": hashlib.sha256(raw).hexdigest()}
+        for name, raw in [("semester.csv", final), ("versions/v01/semester.csv", old)]]}
+    driver._Capture(client, tmp_path / "artifacts", evidence).chat("offline", "synthetic")
+    for prefix in ("", "turns/R01/"):
+        assert (tmp_path / f"artifacts/{prefix}semester.csv").read_bytes() == final
+        assert (tmp_path / f"artifacts/{prefix}versions/v01/semester.csv").read_bytes() == old
+
+
+@pytest.mark.parametrize("status,reply,count", [
+    ("succeeded", "semester.xlsx 暂不调整金额", 0),
+    ("failed", "已生成 semester.xlsx，但执行失败，文件未能交付", 0),
+    ("succeeded", "已更新并交付 semester.xlsx", 1),
+    ("succeeded", "semester.xlsx", 0)])
+def test_round3_6_explicit_delivery_only(driver, client, evidence, tmp_path, status, reply, count):
+    client.chat = lambda *a, **kw: (reply, 1)
+    client.run = lambda rid: {"id": rid, "status": status}
+    client.artifacts = lambda c: []
+    driver._Capture(client, tmp_path / "artifacts", evidence).chat("offline", "synthetic")
+    assert evidence["fake_deliveries"] == count
+
+
+def test_round3_7_only_http_browsing_urls(driver, client, evidence, tmp_path):
+    original = client.events
+    client.events = lambda rid: original(rid) + [{"type": "sandbox.session", "payload": {
+        "session_id": "sbox_preview", "url": "sandbox://docx/report", "windows": [
+            {"url": "https://www.gov.cn/a"}, {"url": "sandbox://xlsx/budget"},
+            {"url": "about:blank"}, {"url": "http://www.stats.gov.cn/b"}]}}]
+    driver._observe(client, "offline", evidence, tmp_path)
+    assert evidence["visited_urls"] == ["https://www.gov.cn/a", "http://www.stats.gov.cn/b"]
+
+
+def test_round3_8_prompt_includes_declared_domains(driver, doc, run, client, monkeypatch):
+    prompts = []
+    client.chat = lambda conv, prompt, **kw: (prompts.append(prompt) or "draft", 1)
+    monkeypatch.setattr(driver.checkers, "grade_case", lambda *a: {"ok": True})
+    case = dict(next(c for c in doc["cases"] if c["id"] == "FB1"), rounds=1)
+    row = run([case], client_factory=lambda *a: client)[0]
+    assert row["ok"] and prompts
+    assert all(domain in prompt for domain in case["allowed_domains"] for prompt in prompts)
+
+
+def test_round3_1_container_discovery_is_conversation_scoped(driver, client, monkeypatch):
+    import time
+    client.stack, client.uid, client.release_by = "offline", "synthetic", time.monotonic() + 2
+    def docker(args, **kw):
+        if args[1] == "exec": return "school/member/conversation\n"
+        if args[1] == "ps":
+            assert "label=pico.ws=ruler-offline" in args
+            return "own\nforeign\n"
+        return "\n".join(json.dumps({"id": box, "run_id": rid, "mounts": [{
+            "Destination": "/workspace", "Source": f"/data/ws/school/member/{conv}"}]})
+            for box, rid, conv in [("own", "run-1", "conversation"),
+                                  ("foreign", "run-2", "other")])
+    monkeypatch.setattr(driver.subprocess, "check_output", docker)
+    assert driver._StackPico.container_runs(client, "offline") == {"own": "run-1"}
+
+
+@pytest.mark.parametrize("closes", [True, False])
+def test_round3_2_sidecar_destruction_is_verified(driver, monkeypatch, capsys, closes):
+    from pico_orchestrator import sandbox_sidecar
+    from pico_orchestrator.gateway import ToolError
+    calls = []
+    async def sidecar(method, path, **kw):
+        assert kw["params"] == {"school_id": "deep-eval", "membership_id": "synthetic"}
+        calls.append((method, path))
+        if method == "GET" and closes:
+            raise ToolError("sandbox.session_not_found", "closed")
+        return {"ok": True}
+    monkeypatch.setattr(sandbox_sidecar, "sidecar_json", sidecar)
+    monkeypatch.setattr(sys, "argv", ["close", "synthetic", '["sbox_own"]', "1"])
+    if closes:
+        exec(driver._SANDBOX_CLOSE, {})  # noqa: S102 — repository probe with stubbed sidecar
+        assert json.loads(capsys.readouterr().out) == {"sbox_own": {"absent": True}}
+    else:
+        with pytest.raises(RuntimeError, match="still present"):
+            exec(driver._SANDBOX_CLOSE, {})  # noqa: S102 — repository probe with stubbed sidecar
+    assert calls == [("POST", "/v1/internal/sessions/sbox_own/destroy"),
+                     ("GET", "/v1/internal/sessions/sbox_own")]
+
+
+def test_round3_3_real_grader_protocol(driver, client, doc, evidence, tmp_path):
+    import time
+    case = next(c for c in doc["cases"] if c["id"] == "FB1")
+    evidence["status"] = "succeeded"
+    report = driver._StackPico.grade(client, case, tmp_path, None, evidence, time.monotonic() + 5)
+    assert report["case_id"] == "FB1" and report["ok"] is False
+    assert any(c["name"] == "artifact readable" for c in report["checks"])
+
+
+def test_round3_1_monitor_calls_respect_remaining_time(driver, client, evidence, monkeypatch):
+    import time
+    calls = []
+    def tasks(conv):
+        calls.append(client.client.timeout)
+        return [{"latest_run": {"id": "1"}}]
+    client.tasks = tasks
+    driver._quiesce(client, "offline", evidence, time.monotonic() + .03)
+    assert calls and all(0 < value <= .03 for value in calls)
