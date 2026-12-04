@@ -1,0 +1,344 @@
+"""Synthetic, anonymized contracts for exam-super-import (#1515)."""
+import importlib
+import json
+import sqlite3
+
+import pytest
+from app.auth import issue_test_token
+from app.main import app
+from app.settings import get_settings
+from fastapi.testclient import TestClient
+
+BASE = "/v1/exam/super-import/"
+ROLES = ["paper", "answer", "analysis", "paper_with_answer", "scores_total",
+         "scores_detail", "scores_mixed", "ignore"]
+PATHS = ["语文试卷.docx", "语文答案.pdf", "数学解析.pdf", "数学教师版.pdf",
+         "全科总分.xlsx", "物理小题分.xlsx", "全科总分小题.xlsx", "考务说明.txt"]
+FILES = [{"file_id": f"f{i}", "path": p, "ext": p.split(".")[-1], "size_bytes": 1}
+         for i, p in enumerate(PATHS)]
+TRIAGE = {"archive_name": "合成考试.zip", "known_subjects": ["语文", "数学", "物理"],
+          "files": FILES}
+
+
+def triage_result():
+    return {"exam_meta": {"suggested_name": "合成考试", "suggested_date": "2026-12-03",
+                          "grade_hint": "高二"}, "items": [
+        {"file_id": f["file_id"], "role": r, "subject": s, "subjects": [s, s] if s else [],
+         "needs_review": r == "ignore", "reason": "合成文件内容",
+         **({"subjects": ["语文", "数学", "物理"]} if r in
+            ("scores_total", "scores_mixed") else {})}
+        for f, r, s in zip(FILES, ROLES, ["语文", "语文", "数学", "数学", None, "物理", None, None])],
+        "warnings": []}
+
+
+def excel_case(kind):
+    rows = [["姓名", "班级", "方向", "选科", "数学", None, None, None, "备注"],
+            [None, None, None, None, "原始分", "赋分", "等级", "校名次", None],
+            ["合成甲", "合成班", "合成方向", "数学", 80, 85, "A", 1, "合成备注"]]
+    for row, values in zip(rows, [["全科总分", None, None, None, "物理", None, None, None],
+                                 ["原始分", "赋分", "全体名次", "区域名次", "原始分", "赋分", "客观", "主观"],
+                                 [80, 85, 1, 1, 80, 85, 40, 40]]):
+        row.extend(values)
+    out = {"sheet_kind": kind, "header_rows": [0, 1], "data_start_row": 2,
+           "identity_columns": {"name": 0, "class": 1, "track": 2, "combo": 3},
+           "total_columns": {"raw": 9, "scaled": 10,
+                             "ranks": {"raw": {"all": 11}, "scaled": {"region": 12}}},
+           "subject_columns": [{"subject": "数学", "raw": 4, "scaled": 5, "level": 6,
+                                "ranks": {"raw": {"school": 7}}}],
+           "ignored_columns": [{"col": 8, "header": "备注", "reason": "非成绩"}],
+           "needs_review": False, "warnings": []}
+    out["subject_columns"].append({"subject": "物理", "raw": 13, "scaled": 14,
+                                   "objective": 15, "subjective": 16})
+    if kind != "total":
+        rows[1][4:8] = ["1", "2", "3", "满分"]
+        rows.insert(2, [None, None, None, None, 2, 4, 6, None, None])
+        out.update(full_mark_row=2, data_start_row=3, question_columns=[
+            {"col": c, "subject": "数学", "question_no": str(c - 3), "title": "合成题",
+             "type": t, "max_score": score}
+            for c, t, score in zip([4, 5, 6], ["single_choice", "objective", "subjective"],
+                                   [2, 4, 6])])
+    if kind == "questions":
+        rows = [row[:9] for row in rows]
+        out.pop("total_columns")
+        out.pop("subject_columns")
+        out["subject"] = "数学"
+    return {"filename": "合成成绩.xlsx", "rows": rows, "total_rows": 100,
+            "known_subjects": ["数学"] if kind == "questions" else ["数学", "物理"],
+            "merges": [{"r1": 0, "c1": 4, "r2": 0, "c2": 7}]}, out
+
+
+@pytest.fixture()
+def env(tmp_path, monkeypatch):
+    api = importlib.import_module("app.exam_super_import")
+    from app import db
+    monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'usage.db'}")
+    monkeypatch.setenv("PICO_JWT_SECRET", "synthetic-secret-at-least-32-bytes-long")
+    monkeypatch.setenv("PICO_ENV", "development")
+    get_settings.cache_clear()
+    db._engine = db._Session = None
+    calls = []
+
+    def stub(*answers):
+        async def complete(messages, *, thinking, usage_out, model_out):
+            assert thinking is False
+            calls.append(json.loads(json.dumps(messages)))
+            usage_out.update(prompt_tokens=10 * len(calls), completion_tokens=5 * len(calls),
+                             total_tokens=15 * len(calls), calls=len(calls))
+            model_out["model"] = "synthetic-answer-model"
+            answer = answers[min(len(calls) - 1, len(answers) - 1)]
+            if isinstance(answer, Exception):
+                raise answer
+            return answer if isinstance(answer, str) else json.dumps(answer, ensure_ascii=False)
+        monkeypatch.setattr(api.super_import.ex, "model_complete", complete)
+    stub(triage_result())
+    with TestClient(app) as client:
+        yield client, api.super_import, stub, calls
+    get_settings.cache_clear()
+    db._engine = db._Session = None
+
+
+def headers(member="member-1", scopes=None, bill="school"):
+    token = issue_test_token(school_id="school-a", membership_id=member,
+                             scopes=[*(scopes or ["ai:run"]),
+                                     *(["ai:school-run"] if bill == "school" else [])],
+                             bill=bill, settings=get_settings())
+    return {"authorization": f"Bearer {token}"}
+
+
+def post(env, action="triage", body=None, **kw):
+    return env[0].post(BASE + action, json=body if body is not None else TRIAGE,
+                       headers=kw.pop("headers", headers()), **kw)
+
+
+def ledger(tmp_path):
+    with sqlite3.connect(tmp_path / "usage.db") as conn:
+        conn.row_factory = sqlite3.Row
+        return [dict(r) for r in conn.execute("SELECT * FROM usage_events")]
+
+
+def test_skill(env):
+    module = env[1]
+    prompts = module.load_prompts()
+    assert set(prompts) == {"system_triage", "user_triage", "system_excel_map", "user_excel_map"}
+    for action in ("triage", "excel_map"):
+        assert "脱敏" in prompts[f"system_{action}"]
+        assert "{{payload}}" in prompts[f"user_{action}"]
+    assert all(role in prompts["system_triage"] for role in ROLES)
+    assert "max_score" in prompts["system_excel_map"] and "禁止猜分" in prompts["system_excel_map"]
+    for name in prompts:
+        text = module.SKILL_PATH.read_text().replace(f"<!-- prompt:{name} -->", "")
+        with pytest.raises(module.SuperImportError, match="提示块") as caught:
+            module.load_prompts(text)
+        assert caught.value.code == "skill.invalid"
+
+
+def test_triage_all_roles_order_and_single_excel(env):
+    expected = triage_result()
+    expected["items"].reverse()
+    expected["items"].append({**expected["items"][0], "file_id": "invented"})
+    env[2](expected)
+    response = post(env)
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["engine"] == "exam-super-import/1" and result["action"] == "triage"
+    assert [i["file_id"] for i in result["items"]] == [f["file_id"] for f in FILES]
+    assert [i["role"] for i in result["items"]] == ROLES
+    assert result["items"][0]["subjects"] == ["语文"]
+    assert result["items"][4]["subjects"] == TRIAGE["known_subjects"]
+    assert "known_subjects" in env[3][0][1]["content"]
+    single = {"items": [triage_result()["items"][4]], "exam_meta": {}}
+    env[2](single)
+    assert post(env, body={"files": [FILES[4]]}).json()["items"][0]["role"] == "scores_total"
+
+
+@pytest.mark.parametrize("kind", ["total", "questions", "mixed"])
+def test_excel_maps_and_no_guessed_score(env, kind):
+    body, expected = excel_case(kind)
+    env[2](expected)
+    response = post(env, "excel-map", body)
+    assert response.status_code == 200, response.text
+    got = response.json()
+    assert got["action"] == "excel_map" and got["sheet_kind"] == kind
+    assert got["header_rows"] == [0, 1] and got["identity_columns"]["track"] == 2
+    if kind == "questions":
+        assert got["subject"] == "数学"
+    else:
+        assert got["subject_columns"][0]["ranks"]["raw"]["school"] == 7
+        assert got["total_columns"]["scaled"] == 10
+    if kind != "total":
+        assert [q["max_score"] for q in got["question_columns"]] == [2, 4, 6]
+        body["rows"].pop(2)
+        expected["data_start_row"] = 2
+        for question in expected["question_columns"]:
+            question["max_score"] = None
+        expected.pop("full_mark_row")
+        env[2](expected)
+        got = post(env, "excel-map", body).json()
+        assert all(q["max_score"] is None for q in got["question_columns"])
+
+
+@pytest.mark.parametrize("action,body", [
+    ("triage", {"files": []}), ("triage", {"files": FILES * 26}),
+    ("triage", {"files": [FILES[0], FILES[0]]}),
+    ("triage", {"files": [{**FILES[0], "file_id": ""}]}),
+    ("excel-map", {"filename": "x", "rows": []}),
+    ("excel-map", {"filename": "x", "rows": [[0]] * 21}),
+    ("excel-map", {"filename": "x", "rows": [[0] * 301]})])
+def test_invalid_inputs_do_not_call(env, action, body):
+    response = post(env, action, body)
+    assert response.status_code in (400, 422)
+    if body.get("files") == [FILES[0], FILES[0]]:
+        assert response.json()["detail"]["code"] == "import.invalid"
+    assert env[3] == []
+
+
+@pytest.mark.parametrize("number", ["1" + "38" + "0" * 8,
+                                    "990000" + "20000101" + "001X",
+                                    "990000" + "20000101" + "0011"])
+@pytest.mark.parametrize("field", ["rows", "text_preview", "header_preview"])
+def test_privacy_rejects_before_model(env, number, field, caplog):
+    body = {"filename": "合成.xlsx", "rows": [["合成甲", number]]} if field == "rows" else {
+        "files": [{**FILES[0], field:
+                   [number] if field == "header_preview" else "字" * 601 + number}]}
+    response = post(env, "excel-map" if field == "rows" else "triage", body)
+    assert response.status_code == 422
+    assert response.json()["detail"]["code"] == "privacy.rejected"
+    assert env[3] == [] and number not in caplog.text and number not in response.text
+
+
+@pytest.mark.parametrize("action", ["triage", "excel-map"])
+def test_permissions(env, action):
+    body = TRIAGE if action == "triage" else excel_case("total")[0]
+    assert env[0].post(BASE + action, json=body).status_code == 401
+    assert post(env, action, body, headers=headers(scopes=["ai:read"])).status_code == 403
+    response = post(env, action, body,
+                    headers=headers(member="", scopes=["ai:run", "ai:steward-public"]))
+    assert response.status_code == 403
+    assert response.json()["detail"]["code"] == "auth.member_required"
+    assert env[3] == []
+
+
+def test_missing_triage_retries_once_and_never_drops(env):
+    full = triage_result()
+    short = {**full, "items": full["items"][:-1]}
+    env[2](short, full)
+    assert len(post(env).json()["items"]) == len(FILES) and len(env[3]) == 2
+    env[3].clear()
+    env[2](short)
+    assert post(env).json()["detail"]["code"] == "import.empty" and len(env[3]) == 2
+
+
+@pytest.mark.parametrize("answer", ["not JSON", {}, {"items": []},
+    {"items": [{"file_id": "invented", "role": "paper"}]},
+    {"items": [{"file_id": "f0", "role": "invented"}]}])
+def test_bad_triage_is_empty_and_bills(env, answer, tmp_path):
+    env[2](answer)
+    response = post(env)
+    assert response.status_code == 422 and response.json()["detail"]["code"] == "import.empty"
+    assert ledger(tmp_path)[0]["total_tokens"] == 15
+
+
+def test_excel_bounds_and_empty_mapping(env):
+    body, out = excel_case("mixed")
+    out.update(header_rows=[1, 0, -1, 20], data_start_row=99,
+               full_mark_row=-1, skip_rows=[-1, 2, 20])
+    out["identity_columns"]["name"] = 300
+    out["total_columns"] = {"raw": -1, "ranks": {"scaled": {"class": 300}}}
+    out["subject_columns"][0]["raw"] = 300
+    out["question_columns"].append({**out["question_columns"][0], "col": 300})
+    out["ignored_columns"].append({"col": -1, "header": "x", "reason": "x"})
+    env[2](out)
+    response = post(env, "excel-map", body)
+    assert response.status_code == 200, response.text
+    got = response.json()
+    assert got["header_rows"] == [0, 1] and got["skip_rows"] == [2]
+    assert got["data_start_row"] is None and got["full_mark_row"] is None
+    assert got["identity_columns"]["name"] is None and got["total_columns"]["raw"] is None
+    assert len(got["question_columns"]) == 3 and len(got["ignored_columns"]) == 1
+    assert len(got["warnings"]) >= 10
+    env[2]({"sheet_kind": "total", "identity_columns": {"name": -1}, "total_columns": {"raw": 99}})
+    assert post(env, "excel-map", body).json()["detail"]["code"] == "import.empty"
+    env[2]({"sheet_kind": "unknown", "needs_review": True})
+    assert post(env, "excel-map", body).status_code == 200
+
+
+@pytest.mark.parametrize("action", ["triage", "excel-map"])
+def test_school_ledger_actor_and_failure(env, action, tmp_path):
+    body, answer = (TRIAGE, triage_result()) if action == "triage" else excel_case("total")
+    env[2](answer)
+    for member in ("member-1", "member-2"):
+        response = post(env, action, {**body, "bill": "member"}, headers=headers(member))
+        assert response.status_code == 200
+    env[2](env[1].SuperImportError("model.failed", "gemini upstream failed"))
+    failed = post(env, action, body)
+    assert failed.status_code == 502 and "gemini" not in failed.text
+    rows = ledger(tmp_path)
+    assert len(rows) == 3 and len({r["idempotency_key"] for r in rows}) == 3
+    assert [r["membership_id"] for r in rows] == ["member-1", "member-2", "member-1"]
+    for row in rows:
+        extra = json.loads(row["extra_json"])
+        assert row["source"] == "exam_super_import" and row["kind"] == "api"
+        assert row["model"] == "synthetic-answer-model" and extra["bill_to"] == "school"
+        assert extra["calls"] >= 1 and len(extra["content_sha"]) == 64
+
+
+@pytest.mark.parametrize("action,answer", [
+    ("triage", {"items": None}), ("triage", {**triage_result(), "warnings": {}}),
+    ("excel-map", "not JSON"), ("excel-map", {}),
+    ("excel-map", {"sheet_kind": "questions"}), ("excel-map", {"sheet_kind": "mixed"})])
+def test_invalid_model_contract(env, action, answer):
+    env[2](answer)
+    body = TRIAGE if action == "triage" else excel_case("total")[0]
+    response = post(env, action, body)
+    assert response.status_code == 422 and response.json()["detail"]["code"] == "import.empty"
+
+
+def test_full_batch_preview_caps_and_json_fences(env):
+    files = [{**FILES[0], "file_id": f"synthetic-{i}", "text_preview": "文" * 700,
+              "header_preview": ["列" * 150]} for i in range(200)]
+    item = triage_result()["items"][0]
+    answer = {"items": [{**item, "file_id": f["file_id"]} for f in files]}
+    env[2]("```json\n" + json.dumps(answer) + "\n```")
+    response = post(env, body={"files": files})
+    assert response.status_code == 200 and len(response.json()["items"]) == 200
+    sent = json.loads(env[3][0][1]["content"].split("\n")[1])
+    assert len(sent["files"][0]["text_preview"]) == 600
+    assert len(sent["files"][0]["header_preview"][0]) == 120
+
+
+def test_partial_failure_keeps_spent_and_actor(env, tmp_path):
+    full = triage_result()
+    env[2]({**full, "items": full["items"][:-1]}, env[1].SuperImportError("model.failed", "失败"))
+    assert post(env).status_code == 502
+    row = ledger(tmp_path)[0]
+    assert row["total_tokens"] == 30 and json.loads(row["extra_json"])["calls"] == 2
+    assert row["membership_id"] == "member-1" and row["model"] == "synthetic-answer-model"
+
+
+@pytest.mark.asyncio
+async def test_missing_actor_guard_and_body_cannot_raise_bill(env, tmp_path):
+    from types import SimpleNamespace
+
+    from app.exam_super_import import TriageIn, dispatch
+    from fastapi import HTTPException
+
+    with pytest.raises(HTTPException) as caught:
+        await dispatch("triage", TriageIn(**TRIAGE), SimpleNamespace(membership_id=""))
+    assert caught.value.status_code == 403
+    assert caught.value.detail["code"] == "auth.member_required"
+    assert env[3] == []
+    assert post(env, body={**TRIAGE, "bill": "school"},
+                headers=headers(bill="member")).status_code == 200
+    assert json.loads(ledger(tmp_path)[0]["extra_json"])["bill_to"] == "member"
+
+
+def test_missing_tokens_still_counts_call_without_estimate(env, monkeypatch, tmp_path):
+    async def complete(messages, *, model_out, **kwargs):
+        model_out["model"] = "synthetic-answer-model"
+        return json.dumps(triage_result())
+
+    monkeypatch.setattr(env[1].ex, "model_complete", complete)
+    assert post(env).status_code == 200
+    row = ledger(tmp_path)[0]
+    assert row["tokens_unknown"] == 1 and row["total_tokens"] is None
+    assert json.loads(row["extra_json"])["calls"] == 1
