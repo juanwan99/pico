@@ -1049,17 +1049,18 @@ async def model_complete(
         ][:2] or [mid]
     from pico_orchestrator import upstream
     from pico_orchestrator.brain_ha import mark_down
+    from pico_orchestrator.usage_parse import add_usage
 
     sent = [0]
     for i, model in enumerate(models):
         budget = upstream.CALL_BUDGET - sent[0]  # three requests across both models
         if i + 1 < len(models) and budget > 1:
             budget -= 1  # the head leaves the backup one request
-        before = dict(usage_out or {})
+        call_usage = {} if (usage_out is not None or model_out is not None) else None
         try:
             text = await _complete_once(
                 P, cfg, model, messages, sent, budget=budget,
-                max_tokens=max_tokens, thinking=thinking, usage_out=usage_out,
+                max_tokens=max_tokens, thinking=thinking, usage_out=call_usage,
             )
         except Exception as exc:
             dead = _brain_dead(exc)
@@ -1074,8 +1075,13 @@ async def model_complete(
             continue
         finally:
             # A failed read may already have spent tokens (thinking cap / broken stream).
-            if model_out is not None and usage_out and usage_out != before:
-                model_out["model"] = model
+            if call_usage:
+                if usage_out is not None:
+                    calls = int(usage_out.get("calls") or 0) + int(call_usage.get("calls") or 0)
+                    usage_out.update(add_usage(usage_out, call_usage))
+                    usage_out["calls"] = calls
+                if model_out is not None:
+                    model_out["model"] = model
         if model_out is not None:
             model_out["model"] = model  # bill the model that answered
         return text

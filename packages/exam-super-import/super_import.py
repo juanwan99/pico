@@ -2,19 +2,17 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Literal
 
 import extract as ex
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 SKILL_PATH = Path(__file__).with_name("SKILL.md")
 ENGINE = "exam-super-import/1"
-
-
 class SuperImportError(ex.ExtractError):
     pass
-
 
 def load_prompts(skill_text: str | None = None) -> dict[str, str]:
     text = SKILL_PATH.read_text(encoding="utf-8") if skill_text is None else skill_text
@@ -30,18 +28,16 @@ def load_prompts(skill_text: str | None = None) -> dict[str, str]:
                 raise SuperImportError("skill.invalid", f"SKILL.md 缺少提示块 {name}")
             prompts[name] = block
     return prompts
-
-
 class Output(BaseModel):
     model_config = ConfigDict(strict=True)
-
-
 class ExamMeta(Output):
     suggested_name: str | None = None
-    suggested_date: str | None = Field(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$")
+    suggested_date: str | None = None
     grade_hint: str | None = None
-
-
+    @field_validator("suggested_date")
+    @classmethod
+    def normalize_date(cls, v):
+        return v.strip() if v and re.fullmatch(r"\d{4}-\d{2}-\d{2}", v.strip()) else None
 class TriageItem(Output):
     file_id: str
     role: Literal["paper", "answer", "analysis", "paper_with_answer", "scores_total",
@@ -50,26 +46,18 @@ class TriageItem(Output):
     subjects: list[str] = Field(default_factory=list)
     needs_review: bool
     reason: str
-
-
 class TriageResult(Output):
     exam_meta: ExamMeta = Field(default_factory=ExamMeta)
     items: list[dict[str, Any]]
     warnings: list[str] = Field(default_factory=list)
-
-
 class Ranks(Output):
     all: int | None = None
     region: int | None = None
     school: int | None = None
     class_: int | None = Field(default=None, alias="class")
-
-
 class RankColumns(Output):
     raw: Ranks = Field(default_factory=Ranks)
     scaled: Ranks = Field(default_factory=Ranks)
-
-
 class Identity(Output):
     name: int | None = None
     exam_no: int | None = None
@@ -78,37 +66,31 @@ class Identity(Output):
     school: int | None = None
     combo: int | None = None
     track: int | None = None
-
-
 class Totals(Output):
     raw: int | None = None
     scaled: int | None = None
     ranks: RankColumns = Field(default_factory=RankColumns)
-
-
 class SubjectColumns(Totals):
     subject: str
     level: int | None = None
     objective: int | None = None
     subjective: int | None = None
-
-
 class QuestionColumn(Output):
     col: int
     subject: str | None = None
-    question_no: str | int | None = None
+    question_no: str | None = None
     title: str | None = None
     type: Literal["single_choice", "multi_choice", "fill_in_blank", "short_answer",
                   "objective", "subjective"]
     max_score: int | float | None = None
-
-
+    @field_validator("question_no", mode="before")
+    @classmethod
+    def normalize_number(cls, value):
+        return str(value) if type(value) is int else value
 class IgnoredColumn(Output):
     col: int
     header: str
     reason: str
-
-
 class ExcelMap(Output):
     sheet_kind: Literal["total", "questions", "mixed", "unknown"]
     exam_name_hint: str | None = None
@@ -127,21 +109,17 @@ class ExcelMap(Output):
     needs_review: bool = True
     warnings: list[str] = Field(default_factory=list)
 
-
 def empty() -> SuperImportError:
     return SuperImportError("import.empty", "没有识别出有效内容，请核对文件或脱敏表头后重试。")
-
 
 def clean_excel(value: dict, rows: list[list]) -> dict:
     result = ExcelMap.model_validate(value).model_dump(by_alias=True)
     warnings = result["warnings"]
-
     def index(n, limit, path):
         if n is None or 0 <= n < limit:
             return n
         warnings.append(f"{path}={n} 越界，已剔除，请核对。")
         return None
-
     def columns(obj, path):
         for key, val in obj.items():
             if isinstance(val, dict):
@@ -161,7 +139,10 @@ def clean_excel(value: dict, rows: list[list]) -> dict:
     for key in ("question_columns", "ignored_columns"):
         result[key] = [obj for obj in result[key]
                        if index(obj["col"], max_cols, f"{key}.col") is not None]
-
+    for obj in result["question_columns"]:
+        if obj["max_score"] is not None and obj["max_score"] <= 0:
+            obj["max_score"] = None
+            warnings.append(f"question_columns.col={obj['col']} 满分非正数，已置空，请核对。")
     def has_index(obj):
         return any(has_index(v) if isinstance(v, dict) else type(v) is int
                    for k, v in obj.items() if k != "subject")
@@ -173,7 +154,6 @@ def clean_excel(value: dict, rows: list[list]) -> dict:
         raise empty()
     return result
 
-
 async def run(action: str, payload: dict, spent: dict[str, Any]) -> dict:
     prompts = load_prompts()
     messages = [{"role": "system", "content": prompts[f"system_{action}"]},
@@ -181,12 +161,12 @@ async def run(action: str, payload: dict, spent: dict[str, Any]) -> dict:
                  .replace("{{payload}}", json.dumps(payload, ensure_ascii=False))
                  .replace("{{missing}}", "[]")}]
     model_out = {}
-    calls = 0
-
     async def complete(messages, **kwargs):
-        nonlocal calls
-        calls += 1
-        return await ex.model_complete(messages, **kwargs)
+        before = int(spent.get("calls") or 0)
+        res = await ex.model_complete(messages, **kwargs)
+        if int(spent.get("calls") or 0) == before:
+            spent["calls"] = before + 1
+        return res
 
     try:
         for attempt in range(2 if action == "triage" else 1):
@@ -194,8 +174,16 @@ async def run(action: str, payload: dict, spent: dict[str, Any]) -> dict:
                 raw = await ex._complete_with_retry(complete, messages, thinking=False,
                                                     usage=spent, model_out=model_out)
             finally:
-                spent.update(model_out, calls=calls)
-            value = json.loads(ex.escape_latex(ex.strip_fence(raw)))
+                if model_out:
+                    spent.update(model_out)
+            raw_json = ex.escape_latex(ex.strip_fence(raw))
+            try:
+                value = json.loads(raw_json)
+            except ValueError:
+                start, end = raw_json.find("{"), raw_json.rfind("}")
+                if not 0 <= start < end:
+                    raise empty()
+                value = json.loads(raw_json[start:end + 1])
             if not isinstance(value, dict) or not value:
                 raise empty()
             if action == "excel_map":

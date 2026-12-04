@@ -99,18 +99,20 @@ async def dispatch(action: str, body: PrivateInput, principal: Principal) -> dic
         logger.warning("exam super import failed: %s", type(exc).__name__)
         raise bad("model.failed", "这次没读成，请再试一次。", 502) from exc
     finally:
-        await record_usage_event(
-            school_id=principal.school_id, membership_id=principal.membership_id,
-            kind="api", source="exam_super_import", model=spent.get("model"),
-            prompt_tokens=spent.get("prompt_tokens"),
-            completion_tokens=spent.get("completion_tokens"),
-            total_tokens=spent.get("total_tokens"),
-            tokens_unknown=spent.get("total_tokens") is None,
-            bill_to=payer_for(principal),
-            idempotency_key=f"exam_super_import:{principal.school_id}:{uuid.uuid4().hex}",
-            extra={"action": action, "content_sha": content_sha, "calls": spent.get("calls"),
-                   **usage_extra_bits(spent)},
-        )
+        if getattr(principal, "school_id", None) and (spent.get("calls")
+                or spent.get("total_tokens") is not None or spent.get("model")):
+            await record_usage_event(
+                school_id=principal.school_id, membership_id=principal.membership_id,
+                kind="api", source="exam_super_import", model=spent.get("model"),
+                prompt_tokens=spent.get("prompt_tokens"),
+                completion_tokens=spent.get("completion_tokens"),
+                total_tokens=spent.get("total_tokens"),
+                tokens_unknown=spent.get("total_tokens") is None,
+                bill_to=payer_for(principal),
+                idempotency_key=f"exam_super_import:{principal.school_id}:{uuid.uuid4().hex}",
+                extra={"action": action, "content_sha": content_sha, "calls": spent.get("calls"),
+                       **usage_extra_bits(spent)},
+            )
 
 
 @router.post("/v1/exam/super-import/triage")
