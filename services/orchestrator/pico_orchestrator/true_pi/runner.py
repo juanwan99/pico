@@ -124,6 +124,43 @@ def take_conversation_files(membership_id: str, conversation_id: str | None) -> 
     return _CONV_FILES.pop((str(membership_id or ""), str(conversation_id or "")), [])
 
 
+def has_conversation_files(membership_id: str, conversation_id: str | None) -> bool:
+    return bool(_CONV_FILES.get((str(membership_id or ""), str(conversation_id or ""))))
+
+
+_CONV_WORKSPACES: set[Path] = set()
+
+
+def _workspace_marker(school_id: str, membership_id: str, conversation_id: str | None) -> Path | None:
+    from pico_orchestrator.true_pi.config import session_root
+
+    if not (school_id.strip() and membership_id.strip() and conversation_id):
+        return None
+    key = WorkspaceKey.for_run(
+        school_id=school_id, membership_id=membership_id, conversation_id=conversation_id, run_id=""
+    )
+    return session_root() / "_workspaces" / key.path() / "entered"
+
+
+def remember_workspace(school_id: str, membership_id: str, conversation_id: str | None) -> None:
+    marker = _workspace_marker(school_id, membership_id, conversation_id)
+    if marker is not None:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+        _CONV_WORKSPACES.add(marker)
+
+
+def has_workspace(school_id: str, membership_id: str, conversation_id: str | None) -> bool:
+    marker = _workspace_marker(school_id, membership_id, conversation_id)
+    if marker is None:
+        return False
+    if marker in _CONV_WORKSPACES:
+        return True
+    if marker.is_file():
+        _CONV_WORKSPACES.add(marker)
+        return True
+    return False
+
 
 def runner_enabled(membership_id: str | None = None) -> bool:
     """Runner armed, and (if ``PICO_RUNNER_MEMBERSHIPS`` is set) this member is in it.
@@ -245,6 +282,8 @@ class RunnerSpec:
     llm_key: str
     with_memory: bool = False
     attachments: list[tuple[str, bytes]] = field(default_factory=list)
+    session_id: str | None = None
+    session_seed: str | None = None
 
 
 class RunnerTransport(SubprocessTransport):
@@ -279,6 +318,8 @@ class RunnerTransport(SubprocessTransport):
             ".pico/agent/settings.json": settings,
             ".pi/settings.json": settings,
         }
+        if self.runner.session_seed is not None:
+            seed[f".pico/agent/{self.session_file.name}"] = self.runner.session_seed
         system_text = (self.system_prompt_text or "").strip()
         if system_text:
             seed[".pico/agent/SYSTEM.md"] = system_text + "\n"
@@ -305,7 +346,12 @@ class RunnerTransport(SubprocessTransport):
             "--thinking",
             normalize_pi_thinking_level(self.thinking_level, thinking=self.thinking),
         ]
-        if self.session_file is not None:
+        # Official fork relocates cwd; later turns resume the same official session id.
+        if self.runner.session_id is not None:
+            if self.runner.session_seed is not None:
+                args.extend(["--fork", f"{WS_AGENT}/{self.session_file.name}"])
+            args.extend(["--session-id", self.runner.session_id])
+        elif self.session_file is not None:
             args.extend(["--session", f"{WS_SESSION}/{self.session_file.name}"])
         elif self.continue_session:
             args.append("--continue")

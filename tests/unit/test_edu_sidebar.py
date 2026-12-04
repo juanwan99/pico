@@ -105,24 +105,24 @@ def test_sidebar_enters_pi_helpers() -> None:
     assert edu_sidebar_tool_ceiling(None) == list(EDU_SIDEBAR_DEFAULT_TOOLS)
     assert edu_sidebar_tool_ceiling([]) == list(EDU_SIDEBAR_DEFAULT_TOOLS)
     assert edu_sidebar_tool_ceiling(["web_search", "web_fetch"]) == list(EDU_SIDEBAR_DEFAULT_TOOLS)
-    # edu-core#5324: school hands only; office / files out / browser / web stay
-    # on the workbench. edu-core#3728: no ask_user (the rail cannot answer it).
-    assert EDU_SIDEBAR_DEFAULT_TOOLS == (
-        *EDU_AGENT_TOOLS,
-        "kb_search",
-        "workspace_list_files",
-        "workspace_read_file",
-    )
+    # Sidebar shares school and workbench hands; streaming cannot park ask_user.
+    assert set(EDU_AGENT_TOOLS) <= set(EDU_SIDEBAR_DEFAULT_TOOLS)
+    assert {
+        "kb_search", "workspace_list_files", "workspace_read_file",
+        "web_search", "web_fetch", "sandbox_browser_open", "generate_html_document",
+        "generate_image", "generate_diagram", "read_office_skill", "sandbox_document_open",
+    } <= set(EDU_SIDEBAR_DEFAULT_TOOLS)
+    assert "ask_user" not in EDU_SIDEBAR_DEFAULT_TOOLS
     hinted = with_sidebar_workbench_hint("附属，不是用户要求")
     assert SIDEBAR_WORKBENCH_HINT in hinted
     assert "不得调用" not in hinted
     assert "同一套手" not in hinted
     assert "inspect_document" not in hinted
     assert "sandbox_office_lib" not in hinted
-    # Files out / web fill: one line pointing at the rail's 工作台 link.
-    assert "右上角「工作台」" in hinted
+    assert "右上角「工作台」" not in hinted
+    assert "enter_workspace" in hinted
     assert "workspace_read_file" in hinted
-    assert "工具结果回来后再决定下一手" in hinted
+    assert "根据工具结果继续" in hinted
     assert "只认当前页名" in hinted
     assert "不要声称已读完全文" in hinted
     assert with_sidebar_workbench_hint(hinted) == hinted

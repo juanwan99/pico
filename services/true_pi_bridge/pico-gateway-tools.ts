@@ -30,6 +30,7 @@ const ALLOWED = [
   "web_fetch",
   "kb_search",
   "ask_user",
+  "enter_workspace",
   "sandbox_preview_inspect",
   "sandbox_browser_open",
   "sandbox_browser_screenshot",
@@ -281,6 +282,13 @@ export default function (pi: ExtensionAPI) {
   // Free-form object args — Pico gateway validates per tool.
   const AnyArgs = Type.Object({}, { additionalProperties: true });
 
+  registerTool(
+    pi,
+    "enter_workspace",
+    "Enter an isolated workspace when files, scripts or office libraries are needed. This ends the lightweight phase; continue the same task in the workspace with prior tool results available.",
+    Type.Object({}, { additionalProperties: true }),
+    () => true,
+  );
   registerTool(
     pi,
     "workspace_list_files",

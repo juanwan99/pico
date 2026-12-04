@@ -581,3 +581,561 @@ def test_box_prompt_keeps_tool_calls_small() -> None:
     assert "150 lines" in WORKSPACE_SYSTEM
     assert "several data files" in WORKSPACE_SYSTEM
     assert "short build script" in WORKSPACE_SYSTEM
+
+
+def test_sidebar_box_conditions_and_durable_tenant_marker(tmp_path, monkeypatch) -> None:
+    from pico_orchestrator.llm_file_pass import NativeFile, forget_turn_files, remember_turn_files
+    from pico_orchestrator.run_types import RunCaps
+    from pico_orchestrator.true_pi.runtime import box_mode_for
+
+    monkeypatch.setenv("PICO_RUNNER_URL", "http://runner")
+    monkeypatch.setenv("PICO_TRUE_PI_SESSION_ROOT", str(tmp_path))
+    monkeypatch.delenv("PICO_RUNNER_MEMBERSHIPS", raising=False)
+    caps = RunCaps(edu_sidebar=True)
+
+    def boxed(s="s", m="m", c="c", force=False):
+        return box_mode_for(caps, s, m, conversation_id=c, run_id="r", force_box=force)
+
+    assert not boxed()
+    assert not list(tmp_path.iterdir())
+    remember_turn_files("r", [NativeFile("sheet.xlsx", b"sheet")])
+    assert boxed()
+    forget_turn_files("r")
+    tp_runner.remember_conversation_files("m", "c", [("notes.txt", b"notes")])
+    assert tp_runner.has_conversation_files("m", "c")
+    assert boxed()  # read-only predicate must not pop the attachments
+    assert tp_runner.take_conversation_files("m", "c") == [("notes.txt", b"notes")]
+    assert not boxed()
+    tp_runner.remember_workspace("s", "m", "c")
+    assert boxed()
+    tp_runner._CONV_WORKSPACES.clear()
+    import subprocess
+
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "from pico_orchestrator.true_pi.runner import has_workspace; "
+                "assert has_workspace('s', 'm', 'c'); assert not has_workspace('s', 'other', 'c')"
+            ),
+        ],
+        env={**os.environ, "PYTHONPATH": str(ROOT / "services" / "orchestrator")},
+        check=True,
+    )
+    assert boxed()
+    assert not boxed(m="other") and not boxed(s="other") and not boxed(c="other")
+    assert not boxed(s="", force=True) and not boxed(m="", force=True)
+    monkeypatch.setenv("PICO_RUNNER_MEMBERSHIPS", "other")
+    assert not boxed(force=True)
+
+
+@pytest.mark.parametrize(
+    "mode,failure",
+    [(mode, None) for mode in (
+        "light",
+        "no_affordances",
+        "upgrade",
+        "turn_files",
+        "conversation_files",
+        "remembered",
+        "lesson",
+        "runner_off",
+        "history_upgrade",
+        "history_files",
+        "image_png",
+        "image_jpg",
+        "image_diagram",
+        "image_previous",
+        "image_read",
+        "image_previous_files",
+        "image_deleted",
+        "image_blank_history",
+        "image_title_suffix",
+        "upgrade_pending",
+        "late_upgrade",
+    )] + [
+        (mode, failure)
+        for mode in ("history_upgrade", "history_files")
+        for failure in ("queue", "start", "prompt")
+    ] + [(mode, "handoff") for mode in ("upgrade", "history_upgrade")],
+)
+async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, monkeypatch) -> None:
+    import asyncio
+
+    import httpx
+    from pico_orchestrator.llm_file_pass import NativeFile, remember_turn_files
+    from pico_orchestrator.run_types import RunCaps
+    from pico_orchestrator.true_pi import runtime as rt
+    from pico_orchestrator.true_pi.client import (
+        FakeTransport,
+        SubprocessTransport,
+        TruePiClientError,
+    )
+    from pico_orchestrator.true_pi.runtime import run_true_pi_agent
+
+    monkeypatch.setenv("PICO_RUNNER_URL", "http://runner")
+    monkeypatch.delenv("PICO_RUNNER_MEMBERSHIPS", raising=False)
+    monkeypatch.setenv("PICO_TRUE_PI_SESSION_ROOT", str(tmp_path))
+    monkeypatch.setenv("PICO_TRUE_PI_MEMORY_ROOT", str(tmp_path / "memory"))
+    active_failure = failure
+    queued = asyncio.Event()
+    before_prompt_ack = []
+    if failure:
+        monkeypatch.setattr(rt, "_QUEUE_CANCEL_POLL", 0.001)
+    if mode == "runner_off":
+        monkeypatch.delenv("PICO_RUNNER_URL")
+    principal = SimpleNamespace(school_id="s", membership_id="m", scopes=["*"], role="teacher")
+    caps = RunCaps(
+        edu_sidebar=mode != "lesson",
+        sidebar_box=mode == "lesson",
+        allowed_tools=[] if mode == "lesson" else None,
+        page_affordances=[] if mode == "no_affordances" else [{"id": "cell:1"}],
+    )
+    if mode in {"turn_files", "history_files", "image_previous_files"}:
+        remember_turn_files("r", [NativeFile("sheet.xlsx", b"sheet")])
+    if mode == "conversation_files":
+        tp_runner.remember_conversation_files("m", "c", [("notes.txt", b"notes")])
+    if mode == "remembered":
+        tp_runner.remember_workspace("s", "m", "c")
+    monkeypatch.setattr(
+        rt,
+        "resolve_provider",
+        lambda: SimpleNamespace(
+            name="personal", base_url="https://model.example/v1", model="test-model", api_key="test"
+        ),
+    )
+    if mode == "remembered":
+        principal.role = "school_admin"  # Role changes preserve the same tenant workspace.
+    upgrading = mode in {
+        "upgrade",
+        "history_upgrade",
+        "upgrade_pending",
+        "late_upgrade",
+    } or (mode.startswith("image_") and mode != "image_previous_files")
+    previous_image = mode in {
+        "image_previous", "image_read", "image_previous_files",
+        "image_deleted", "image_blank_history", "image_title_suffix",
+    }
+    persisted = mode.startswith("history_") or previous_image
+    session_text = (
+        json.dumps(
+            {
+                "type": "session",
+                "version": 3,
+                "id": "chat",
+                "timestamp": "2026-01-01T00:00:00Z",
+                "cwd": str(tmp_path / "host-only"),
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "type": "message",
+                "id": "plan",
+                "parentId": None,
+                "message": {"role": "user", "content": "按之前约定使用蓝色主题"},
+            },
+            ensure_ascii=False,
+        )
+        + "\n"
+    )
+    if persisted:
+        from pico_orchestrator.true_pi.config import persist_session_file
+
+        host_session = persist_session_file(school_id="s", membership_id="m", conversation_id="c")
+        host_session.parent.mkdir(parents=True, exist_ok=True)
+        host_session.write_text(session_text)
+    peers = []
+    snapshots = []
+    lifecycle = []
+    events = []
+    store = _Store()
+    picture = b"original picture bytes"
+    image_kind = "jpg" if mode == "image_jpg" else "png"
+    image_tool = "generate_diagram" if mode == "image_diagram" else "generate_image"
+    if mode.startswith("image_"):
+        import base64
+
+        from pico_orchestrator.gateway import ToolSpec
+
+        async def read(principal, *, artifact_id, title):
+            assert principal.membership_id == "m" and title is None
+            assert artifact_id == "a0"
+            if mode == "image_deleted":
+                return None  # DELETE /v1/artifacts removed the old image, not its Pi receipt.
+            return {
+                "artifact_id": artifact_id,
+                "title": f"picture.{image_kind}",
+                "kind": "file" if mode == "image_title_suffix" else image_kind,
+                "content_base64": base64.b64encode(picture).decode(),
+            }
+
+        store.read = read
+        if previous_image:
+            old = await store.write(
+                principal, title=f"picture.{image_kind}", content=picture, kind=image_kind
+            )
+            # The original lives in the ledger; the official session only has its receipt.
+            if mode != "image_read":
+                session_text += json.dumps({
+                    "type": "message",
+                    "id": "picture",
+                    "parentId": "plan",
+                    "message": {"role": "toolResult", "toolName": "generate_image",
+                                "details": old, "isError": False},
+                }) + "\n"
+                if mode == "image_blank_history":
+                    session_text += "\n  \n"
+                host_session.write_text(session_text)
+        original_gateway = rt.build_default_gateway
+
+        def gateway(*args, **kwargs):
+            gw = original_gateway(*args, **kwargs)
+
+            async def generate(principal, args):
+                return await store.write(
+                    principal, title=f"picture.{image_kind}", content=picture, kind=image_kind
+                )
+
+            gw.register(ToolSpec(image_tool, "Test image", generate))
+            return gw
+
+        monkeypatch.setattr(rt, "build_default_gateway", gateway)
+    await _fake_listing(monkeypatch, {"outputs/result.txt": b"done"})
+
+    async def snapshot(key):
+        snapshots.append(key)
+        return {}
+
+    monkeypatch.setattr(tp_runner, "list_outputs", snapshot)
+
+    # Landing sees the newly written file after the pre-turn snapshot.
+    async def land(**kwargs):
+        await _fake_listing(monkeypatch, {"outputs/result.txt": b"done"})
+        return await land_outputs(**kwargs)
+
+    monkeypatch.setattr(tp_runner, "land_outputs", land)
+
+    async def self_check(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(rt, "_self_check_now", self_check)
+
+    async def start(self):
+        self.peer = FakeTransport()
+        peers.append(self)
+        lifecycle.append("box-start" if isinstance(self, RunnerTransport) else "light-start")
+        if isinstance(self, RunnerTransport):
+            if upgrading:
+                assert lifecycle[:2] == ["light-start", "light-close"]
+            if persisted:
+                command = self.spawn_command()
+                assert command[command.index("--session-id") + 1] == self.runner.key.conv
+                if any(isinstance(peer, RunnerTransport) for peer in peers[:-1]):
+                    assert "--fork" not in command  # Keep the box's newer official session.
+                    assert self.runner.session_seed is None
+                else:
+                    rel = command[command.index("--fork") + 1].removeprefix("/workspace/")
+                    assert self._seed.get(rel) == host_session.read_text()
+                    assert "蓝色主题" in self._seed[rel]
+            if active_failure == "queue":
+                await self.on_queued(1)
+                queued.set()
+                await asyncio.Event().wait()
+            if active_failure == "start":
+                raise TruePiClientError("runner start failed")
+            if mode.startswith("image_") and self.run_id != "next":
+                name = f"generated-a0.{image_kind}"
+                if mode == "image_deleted":
+                    assert not self.runner.attachments
+                    assert "a0" in self.system_prompt_text
+                    assert "已删除/不可用" in self.system_prompt_text
+                    assert "重传或重画" in self.system_prompt_text
+                    assert f"/workspace/attachments/{name}" not in self.system_prompt_text
+                else:
+                    assert (name, picture) in self.runner.attachments
+                    assert f"/workspace/attachments/{name}" in self.system_prompt_text
+        await self.peer.start()
+
+    async def send(self, command):
+        if command["type"] == "prompt":
+            boxed = isinstance(self, RunnerTransport)
+            visible = self._env_extra["PICO_TRUE_PI_VISIBLE_TOOLS"].split(",")
+            assert not {"ask_user", "bash", "read", "write", "edit"} & set(visible)
+            if boxed or mode != "runner_off":
+                assert not tp_runner.BOX_HIDDEN_TOOLS & set(visible)
+            assert ("enter_workspace" in visible) == (not boxed and mode != "runner_off")
+            assert ("--no-builtin-tools" in self.spawn_command()) == (not boxed)
+            assert ("propose_page_mutation" in visible) == (mode != "no_affordances")
+            if mode != "lesson":
+                assert {"web_search", "web_fetch", "generate_image", "sandbox_browser_open"} <= set(
+                    visible
+                )
+            script = [{"type": "agent_start"}, {"type": "turn_start"}]
+            prompts = sum(c["type"] == "prompt" for c in self.peer.sent)
+            if mode in {"upgrade_pending", "late_upgrade"} and not boxed and prompts == 0:
+                from pico_orchestrator.true_pi import steer
+
+                assert await steer.steer(("s", "m", "c"), "按刚才方案生成文件，使用横向布局")
+            if upgrading and not boxed and (mode != "late_upgrade" or prompts > 0):
+                async with httpx.AsyncClient() as client:
+                    headers = {"authorization": f"Bearer {self.tool_token}"}
+                    if mode.startswith("image_") and not previous_image:
+                        made = await client.post(
+                            self.tool_url + "/v1/tool",
+                            headers=headers,
+                            json={"tool": image_tool, "arguments": {}},
+                        )
+                        assert made.status_code == 200
+                    if mode == "image_read":
+                        read_image = await client.post(
+                            self.tool_url + "/v1/tool",
+                            headers=headers,
+                            json={"tool": "workspace_read_file",
+                                  "arguments": {"artifact_id": "a0"}},
+                        )
+                        assert read_image.status_code == 200, read_image.text
+                        assert "content_base64" not in read_image.json()["result"]["artifact"]
+                    proposal = await client.post(
+                        self.tool_url + "/v1/tool",
+                        headers=headers,
+                        json={
+                            "tool": "propose_page_mutation",
+                            "arguments": {
+                                "affordance_id": "cell:1",
+                                "params": {"value": "ok"},
+                                "label": "填格",
+                            },
+                        },
+                    )
+                    assert proposal.status_code == 200, proposal.text
+                    for _ in range(2):
+                        entered = await client.post(
+                            self.tool_url + "/v1/tool",
+                            headers=headers,
+                            json={"tool": "enter_workspace", "arguments": {}},
+                        )
+                        assert entered.status_code == 200, entered.text
+                script += [
+                    {
+                        "type": "tool_execution_end",
+                        "toolName": "enter_workspace",
+                        "result": {"details": entered.json()["result"]},
+                    }
+                ]
+            elif boxed:
+                if mode in {"upgrade_pending", "late_upgrade"}:
+                    assert "按刚才方案生成文件，使用横向布局" in command["message"]
+                if upgrading and self.run_id == "r":
+                    assert "propose_page_mutation" in self.system_prompt_text
+                    assert "cell:1" in self.system_prompt_text
+                script += [
+                    {
+                        "type": "tool_execution_start",
+                        "toolName": "bash",
+                        "args": {"command": "make result"},
+                    },
+                    {
+                        "type": "tool_execution_end",
+                        "toolName": "bash",
+                        "result": {"content": [{"type": "text", "text": "done"}]},
+                    },
+                ]
+            script += [
+                {
+                    "type": "agent_end",
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "content": [{"type": "text", "text": "完成"}],
+                            "usage": {"input": 10, "output": 2, "totalTokens": 12},
+                        }
+                    ],
+                }
+            ]
+            for raw in script:
+                from pico_orchestrator.true_pi.client import RpcEvent
+
+                await self.peer._event_q.put(RpcEvent(raw))
+        await self.peer.send(command)
+
+    async def close(self, **kwargs):
+        if mode == "upgrade_pending" and not isinstance(self, RunnerTransport):
+            assert any(c["type"] == "clear_queue" for c in self.peer.sent)
+        if not self.peer._closed:
+            lifecycle.append("box-close" if isinstance(self, RunnerTransport) else "light-close")
+        await self.peer.close(**kwargs)
+        if persisted and not isinstance(self, RunnerTransport):
+            host_session.write_text(
+                session_text
+                + json.dumps(
+                    {
+                        "type": "message",
+                        "id": "flushed",
+                        "parentId": (
+                            "picture" if previous_image and mode != "image_read" else "plan"
+                        ),
+                        "timestamp": "2026-01-01T00:01:00Z",
+                        "message": {
+                            "role": "user",
+                            "content": "按刚才方案生成文件",
+                            "timestamp": 1,
+                        },
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+        if not isinstance(self, RunnerTransport) and active_failure == "handoff":
+            queued.set()  # Stop after the lightweight process closes, before the box entry.
+
+    async def wait_response(self, command_type, **kwargs):
+        response = await self.peer.wait_response(command_type, **kwargs)
+        if isinstance(self, RunnerTransport) and command_type == "prompt":
+            before_prompt_ack.append(tp_runner.has_workspace("s", "m", "c"))
+            if active_failure == "prompt":
+                return {**response, "success": False}
+        return response
+
+    for cls in (SubprocessTransport, RunnerTransport):
+        monkeypatch.setattr(cls, "start", start)
+        monkeypatch.setattr(cls, "send", send)
+        monkeypatch.setattr(cls, "events", lambda self: self.peer.events())
+        monkeypatch.setattr(cls, "wait_response", wait_response)
+        monkeypatch.setattr(cls, "close", close)
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+
+    async def cancelled():
+        return queued.is_set()
+
+    result = await run_true_pi_agent(
+        prompt="请生成与旧图无关的文本文件" if mode == "image_deleted" else "请完成",
+        principal=principal,
+        emit=emit,
+        is_cancelled=cancelled,
+        caps=caps,
+        conversation_id="c",
+        run_id="r",
+        artifact_store=store,
+        persist_pi_session=persisted,
+    )
+    if failure:
+        assert result.status == ("cancelled" if failure in {"queue", "handoff"} else "failed")
+        if failure == "handoff":
+            assert result.token_usage is not None
+            assert result.token_usage["total_tokens"] == 12
+            assert not any(isinstance(peer, RunnerTransport) for peer in peers)
+        assert not tp_runner.has_workspace("s", "m", "c")
+        assert not list((tmp_path / "_workspaces").rglob("entered"))
+        tp_runner._CONV_WORKSPACES.clear()  # Retry also checks the persisted marker.
+        active_failure = None
+        queued.clear()
+        peers.clear()
+        lifecycle.clear()
+        events.clear()
+        if mode == "history_files":
+            remember_turn_files("retry", [NativeFile("sheet.xlsx", b"sheet")])
+        result = await run_true_pi_agent(
+            prompt="按刚才方案生成文件",
+            principal=principal,
+            emit=emit,
+            is_cancelled=cancelled,
+            caps=caps,
+            conversation_id="c",
+            run_id="retry",
+            artifact_store=store,
+            persist_pi_session=True,
+        )
+    assert result.status == "succeeded", result
+    if mode != "remembered":
+        assert not any(before_prompt_ack)
+    assert len(peers) == (2 if upgrading else 1)
+    expected_box = mode not in {"light", "no_affordances", "runner_off"}
+    assert isinstance(peers[-1], RunnerTransport) == expected_box
+    assert result.token_usage["total_tokens"] == (
+        36 if mode == "late_upgrade" else 24 if upgrading else 12
+    )
+    if expected_box:
+        assert [row["title"] for row in store.rows] == (
+            [f"picture.{image_kind}"] if mode.startswith("image_") else []
+        ) + ["result.txt"]
+        assert tp_runner.has_workspace("s", "m", "c") == (mode != "lesson")
+    else:
+        assert not tp_runner.has_workspace("s", "m", "c")
+        assert snapshots == []  # No runner request on a lightweight turn.
+    if mode in {"upgrade_pending", "late_upgrade"}:
+        assert (
+            sum(
+                kind == "run.steer" and payload["text"] == "按刚才方案生成文件，使用横向布局"
+                for kind, payload in events
+            )
+            == 1
+        )
+    if upgrading:
+        assert len(result.page_mutations) == 1
+    if mode in {"turn_files", "conversation_files"}:
+        assert peers[0].runner.attachments
+    assert len([p for k, p in events if k == "run.status" and p["status"] == "succeeded"]) == 1
+    if persisted:
+        previous = peers[-1].spawn_command()
+        again = await run_true_pi_agent(
+            prompt="继续修改",
+            principal=principal,
+            emit=emit,
+            is_cancelled=cancelled,
+            caps=caps,
+            conversation_id="c",
+            run_id="next",
+            artifact_store=store,
+            persist_pi_session=True,
+        )
+        assert again.status == "succeeded"
+        current = peers[-1].spawn_command()
+        assert (
+            current[current.index("--session-id") + 1]
+            == previous[previous.index("--session-id") + 1]
+        )
+
+
+async def test_enter_workspace_denied_outside_lightweight_sidebar(tmp_path, monkeypatch) -> None:
+    import httpx
+    from pico_orchestrator.gateway import AllowlistGateway
+    from pico_orchestrator.true_pi.tool_server import ToolServer
+
+    monkeypatch.setenv("PICO_TRUE_PI_SESSION_ROOT", str(tmp_path))
+    server = ToolServer(
+        principal=SimpleNamespace(school_id="s", membership_id="m"),
+        gateway=AllowlistGateway(),
+        run_id="r",
+        conversation_id="c",
+    )
+    url = await server.start()
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                url + "/v1/tool",
+                headers={"authorization": f"Bearer {server.token}"},
+                json={"tool": "enter_workspace", "arguments": {}},
+            )
+        assert response.status_code == 403
+        assert not server.workspace_requested
+        assert not tp_runner.has_workspace("s", "m", "c")
+    finally:
+        await server.stop()
+
+
+async def test_land_outputs_delivers_revision_after_final_version(monkeypatch) -> None:
+    import hashlib
+
+    key = WorkspaceKey.for_run(school_id="s", membership_id="m", conversation_id="c", run_id="r")
+    before = {"outputs/report.txt": {"sha256": hashlib.sha256(b"final version").hexdigest()}}
+    await _fake_listing(monkeypatch, {"outputs/report.txt": b"revised version"})
+    store = _Store()
+    results = await land_outputs(
+        key=key, before=before, since=0, artifact_store=store, principal=object()
+    )
+    assert [result["title"] for _, result in results] == ["report.txt"]
+    assert store.rows[0]["content"] == b"revised version"

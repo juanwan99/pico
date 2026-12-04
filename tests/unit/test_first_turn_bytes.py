@@ -2,8 +2,9 @@
 
 What Pi gets before the teacher's words: the system text plus every visible
 tool's description and parameters in ``pico-gateway-tools.ts``. Two entries:
-the workbench (box mode, full CORE) and the edu sidebar (school hands + the
-page hand). Each may grow at most 10% over the bytes recorded here; a PR that
+the workbench (box mode, full CORE) and the edu sidebar (shared capabilities +
+school hands + the page hand). Each may grow at most 10% over the bytes
+recorded here; a PR that
 really needs more raises the number in this file, so the growth shows in diff.
 
 Tool bytes are the TS source of the description and parameters arguments, not
@@ -28,8 +29,8 @@ from pico_orchestrator.true_pi.runtime import pico_system_text
 
 TS = ROOT / "services" / "true_pi_bridge" / "pico-gateway-tools.ts"
 
-# Bytes at 2026-11-11 (pico main 097a3916). Gate = ×1.10.
-RECORDED = {"workbench": 15_977, "sidebar": 5_655}
+# Workbench baseline unchanged; sidebar expanded capabilities in #1522. Gate = ×1.10.
+RECORDED = {"workbench": 15_977, "sidebar": 17_638}
 GROWTH = 1.10
 
 
@@ -97,7 +98,8 @@ def entry_bytes() -> dict[str, int]:
         return len(system.encode("utf-8")) + sum(tools[n] for n in names)
 
     workbench = [n for n in resolve_visible_tools(None) if n not in BOX_HIDDEN_TOOLS]
-    sidebar = [*EDU_SIDEBAR_DEFAULT_TOOLS, PAGE_TOOL]
+    sidebar = [n for n in EDU_SIDEBAR_DEFAULT_TOOLS if n not in BOX_HIDDEN_TOOLS]
+    sidebar += [PAGE_TOOL, "enter_workspace"]
     return {
         "workbench": size(f"{pico_system_text()}\n\n{WORKSPACE_SYSTEM}", workbench),
         "sidebar": size(f"{with_sidebar_workbench_hint('')}\n{SIDEBAR_PAGE_HANDS_HINT}", sidebar),

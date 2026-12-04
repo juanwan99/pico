@@ -34,6 +34,8 @@ class ToolServer:
     emit: Any = None
     ask_timeout_hook: Any = None
     ask_timed_out: bool = False
+    allow_enter_workspace: bool = False
+    workspace_requested: bool = False
     _server: asyncio.AbstractServer | None = None
     invocations: list[tuple[str, dict[str, Any], bool]] = field(default_factory=list)
     # Results as Pico's gateway returned them. Delivery evidence in a
@@ -161,6 +163,16 @@ class ToolServer:
                     "error": f"tool denied by true-pi bridge: {name}",
                 },
             )
+            return
+        if name == "enter_workspace":
+            if not self.allow_enter_workspace:
+                await self._write(writer, 403, {"ok": False, "code": "workspace.unavailable"})
+                return
+            self.workspace_requested = True
+            result = {"entering_workspace": True}
+            self.invocations.append((name, args, True))
+            self.trusted_results.append((name, result))
+            await self._write(writer, 200, {"ok": True, "tool": name, "result": result})
             return
         if name == "ask_user":
             from pico_orchestrator.ask_user import park as park_ask

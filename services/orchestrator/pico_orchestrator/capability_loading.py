@@ -67,6 +67,7 @@ PAGE_HAND_TOOLS: tuple[str, ...] = tuple(
 # propose_page_mutation, the edu page in view reported affordances (#975);
 # for the school catalog (edu_agent_tools), the run is the edu sidebar (#1342).
 EXTENDED_TOOLS: tuple[str, ...] = (
+    "enter_workspace",
     "publish_html_page",
     "unpublish_html_page",
     "verify_html_document",

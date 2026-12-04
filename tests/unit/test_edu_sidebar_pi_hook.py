@@ -93,7 +93,7 @@ def test_boot_patches_openai_compat_sidebar_route() -> None:
         assert oc._normalize_allowed_tools(None) == list(EDU_SIDEBAR_DEFAULT_TOOLS)
         assert oc._normalize_allowed_tools([]) == list(EDU_SIDEBAR_DEFAULT_TOOLS)
         assert oc._normalize_allowed_tools(["web_search", "web_fetch"]) == list(EDU_SIDEBAR_DEFAULT_TOOLS)
-        assert "generate_html_document" not in EDU_SIDEBAR_DEFAULT_TOOLS
+        assert "generate_html_document" in EDU_SIDEBAR_DEFAULT_TOOLS
     finally:
         EDU_SIDEBAR_PI.reset(token)
 
