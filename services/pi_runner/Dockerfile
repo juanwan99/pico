@@ -26,7 +26,9 @@ RUN set -eux; \
     docker --version; \
     apt-get purge -y curl; apt-get autoremove -y; rm -rf /var/lib/apt/lists/*
 
+# fastapi 0.165.1: opentelemetry-api 1.46.0 has an incompatible get_logger signature.
 RUN pip install --no-cache-dir -i https://mirrors.aliyun.com/pypi/simple/ \
+      "opentelemetry-api<1.46" \
       "fastapi>=0.115,<1" "uvicorn[standard]>=0.32,<1" "httpx>=0.27,<1"
 
 WORKDIR /app
