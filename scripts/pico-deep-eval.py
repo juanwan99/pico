@@ -10,6 +10,8 @@ from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from pico_deep_eval_edu import DRILL_SCHOOL_ID, EduConfig, supported, validate_edu_config
+
 ROOT = Path(__file__).resolve().parents[1]
 BJ = ZoneInfo("Asia/Shanghai")
 _spec = importlib.util.spec_from_file_location(
@@ -123,6 +125,10 @@ def main(argv=None):
     parser.add_argument("--report-only", action="store_true")
     parser.add_argument("--baseline", type=Path)
     parser.add_argument("--report-out", type=Path)
+    parser.add_argument("--edu-base")
+    parser.add_argument("--pico-ui-base")
+    parser.add_argument("--edu-school", default=DRILL_SCHOOL_ID)
+    parser.add_argument("--edu-login")
     args = parser.parse_args(argv)
     if args.report_only:
         from pico_deep_eval_report import write_report
@@ -160,13 +166,18 @@ def main(argv=None):
             return 2
     if args.dry_run:
         return 0
-    if not args.stack:
+    edu_config = None
+    if any(supported(c) for c in plan):
+        edu_config = EduConfig(args.edu_base or '', args.pico_ui_base or '', args.edu_school, args.edu_login or '')
+        try: validate_edu_config(edu_config)
+        except ValueError as exc: parser.error(str(exc))
+    if not args.stack and any(not supported(c) for c in plan):
         print("B1-2b execution requires --stack (isolated stack)", file=sys.stderr)
         return 2
     clock = lambda: datetime.now(BJ)
     try:
         report = driver.run_plan(plan, doc["meta"], args.archive_dir, stack_name=args.stack,
-            idx=args.idx, model=args.model, seed=args.seed, clock=clock,
+            idx=args.idx, model=args.model, seed=args.seed, clock=clock, edu_config=edu_config,
             mem_reader=read_mem_available_mb, min_mem_mb=args.min_mem_mb,
             gate=lambda now, minutes, meta: check_dispatch_gates(now, minutes, meta,
                 min_mem_mb=args.min_mem_mb, mem_reader=read_mem_available_mb,

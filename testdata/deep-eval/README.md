@@ -39,7 +39,7 @@ B严格使用北京时间22:00–03:45，03:30起停止派发新run，预计结�
 
 B1-2b常规执行：`python3 scripts/pico-deep-eval.py --stack base --idx 0 --model pico-deep --seed 20261203 --include-legacy --cases R00,R16,LC5,FB1 --precheck-cmd "<无阅卷及负载核查命令>"`；可加`--night 1–6`取交集，未传夜次加载全部常规旧题。N题号为`N_R04/N_R16/N_LH2`，各10轮、并发固定2；其余常规题串行。
 归档为`<archive-dir>/<YYYYMMDD-HHMMSS>-<6hex>/runs/<case>/r<round>-<uid>/`，目录独立且永不覆写；每run存`meta/evidence/grade/observations/billing.json`及`artifacts/turns/RNN/`版本快照，按工作区outputs内相对路径还原。隐藏truth仅留本地inputs供离线判分，大小写、符号链接、穿越及压缩包中的truth均拒绝上传。
-B1-3c已接XL_TTL/FB_CONC，以及CAP1–CAP4、DF1–DF3的RECOVER/EXHAUST、DR1–DR3和R/A/B/C/N/F；仅E1–E8仍显式拒绝。03:30停派、03:45主动取消、03:50释放资源；越界run标`window_overlap`立即停派。运行期间内存低于阈值即取消本批在途任务；03:30只停派，在途用例可续轮至03:45。断流恢复同样采证；历史归档按工作区哈希补齐快照，避免最近80条列表截断。仅在编排/单测合入且获准后执行真实上游，当前离线测试不代表深测已开跑或通过。
+B1-3c已接XL_TTL/FB_CONC，以及CAP1–CAP4、DF1–DF3的RECOVER/EXHAUST、DR1–DR3和R/A/B/C/N/F。03:30停派、03:45主动取消、03:50释放资源；越界run标`window_overlap`立即停派。运行期间内存低于阈值即取消本批在途任务；03:30只停派，在途用例可续轮至03:45。断流恢复同样采证；历史归档按工作区哈希补齐快照，避免最近80条列表截断。仅在编排/单测合入且获准后执行真实上游，当前离线测试不代表深测已开跑或通过。
 
 B1-3a状态题独占隔离栈，临时覆写仅限`ruler-<stack>-api`；每题finally无条件恢复原容器配置并复核`/health`为200，恢复失败立即停队。故障桩仅绑回环且每run独立state/log与reset_token，题毕mode=off并精确统计本轮注入；失败/暂停同样从工作区取中间产物，真实事件和账单判上限与零扣费，按expected_outcome合并终态。
 
@@ -51,3 +51,8 @@ FB_CONC仅临时替换`ruler-<stack>-sb`的MAX_SESSIONS=3并复核健康；三�
 B1-4：每批结束自动写`summary.json`、`runs.csv`、`report.md`，保留每次复跑；可靠性事故零容忍，`window_overlap`独立列出且排除主统计/做对率分母，故障/撞上限/重启题单列，空组标`na`。
 离线重报：`python3 scripts/pico-deep-eval.py --report-only --archive-dir <批次或归档根目录> [--report-out <输出目录>] [--baseline <上次summary.json或逐题基线.json>]`；无需栈、时间窗、内存或前置检查，无网络/Docker调用。
 基线交集逐题比较通过率、P50倍数与翻红；报告含全量明细，三份文件可重复生成；退出0=门槛全过，1=未过/空归档，2=路径或JSON错误。线性分位数只取有效run，积分以Decimal精确累加，越界积分不混入有效题目统计。
+
+B2a接入E1–E8协调器：`--cases E1 --edu-base <edu> --pico-ui-base <pico> --edu-login drill.<教师>`；仅E组无需`--stack`，固定演练校ID并拒绝非`drill.*`账号；dry-run/report-only无需身份参数。
+浏览器采用stdin/stdout逐行JSON：先接收spec，登录后发`session/conversation_id`、逐run发`run/run_id/status`，E5停止后发`stopped/run_id`，每步等待`{continue:true}`才续做，最后发`{type:result,evidence:回执}`；注入runner接受`checkpoint`回调及`stop`事件。口令仅走环境，令牌/个人账不入提示词或meta/evidence，隐藏truth不上传。
+每run的`billing.json`含`case_id/runs`，账本客户端提供`pico_billing(run_id,status=...)`、`edu_ledger(run_id)`及`lifecycle(conversation_id,cfg)`（复用现有stack执行守卫兼容客户端）；内存/截止/异常均取消服务端并核实释放、回收浏览器进程组；E5检查点须核零残留才放行，finally逐run采账，失败侧记unknown及脱敏异常类型；浏览器脚本由B2b提供，缺依赖绝不伪绿。
+E8在自身结算、下载后汇总同批全部E题与停止轮，Decimal逐行核账并覆盖模型同名`reconciliation.csv`；unknown不当0、缺题/差额/中止扣费均判红，截图PNG与HAR必须独立存在且非空。
