@@ -17,7 +17,7 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 
 | 句 | 现行 | 作废（禁止再当现网） |
 |----|------|----------------------|
-| 产品 | 通用 LLM，用法 = Grok。主线 = 真 Word/Excel/HTML/PPT | 编程产品；教务 SaaS；场景考卷 |
+| 产品 | 通用 LLM，用法 = Grok。办公与编程等复杂任务并列（TRUTH-FREEZE P0e · 业主 2026-09-30） | 代码 IDE；生产机宿主 shell；自制 jail；教务 SaaS；场景考卷 |
 | 编排 | 默认真 Pi（`health.default_runtime=pi-true`） | hosted `pi_runtime` 是默认；Kimi Agent 是唯一核 |
 | 模型 | 聊天/出图统一 New API（`openai-responses` / Gemini 渠道）；对外只叫 Pico | 「DeepSeek 聊天核」当现网；为厂牌再造直连核 |
 | 计量 | New API 管渠道/密钥/统计；Pico 记 `usage_events`→积分；edu 钱包只认 export | Pico 做钱；edu 另接模型第二账 |

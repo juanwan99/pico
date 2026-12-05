@@ -3,7 +3,7 @@
 | In Pico | In edu-cloud |
 |---------|----------------|
 | AI workspace UI | School membership, exams, grades, deploy |
-| Kimi Agent hosting/adapters (**target runtime**; transitional tool-loop until wired) | Business APIs and data owners |
+| 默认唯一编排核 = 上游真 Pi；hosted loop / Kimi Agent 只回滚（TRUTH-FREEZE O1；选路：`services/orchestrator/pico_orchestrator/runtime.py:215`、`services/orchestrator/pico_orchestrator/true_pi/config.py:390`） | Business APIs and data owners |
 | Model API keys & providers (AI) | Production OneFlow for school app |
 | Generic artifacts | Domain tables (students, exams, …) |
 | Tool interface | Tool implementations that read/write school DB |

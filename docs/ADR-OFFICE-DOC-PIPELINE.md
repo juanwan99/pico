@@ -26,8 +26,8 @@ OVERRIDE: 2026-09-08 · 北极星 v1.4 + TRUTH-FREEZE v1.9 压过下文「spec �
 快路 = 结构化中间稿（spec）→ generate_* 渲染。不是天花板。
 天花板 = 隔离面上真跑 python-docx / openpyxl / python-pptx。
 检查 = OOXML 合法 + 能打开。
-Pi 只调白名单工具；不在宿主写 python-docx，不跑公网 bash。
-隔离面上真跑办公库 = 天花板执行层，不是开放编程产品。
+Pico 网关仍用白名单；隔离工作区内的上游 Pi 内建 read/write/edit/bash 开放，不碰生产机宿主 shell（TRUTH-FREEZE P0e · 业主 2026-09-28 / 09-30）。
+隔离面上真跑办公库 = 天花板执行层；办公与编程等复杂长任务并列，不做代码 IDE（同 P0e）。
 ```
 
 覆盖（Excel / 批注 / 模板）只扩 spec 字段，不换核。**产品只两张卡：核 → 覆盖。**
@@ -54,7 +54,7 @@ Pi 只调白名单工具；不在宿主写 python-docx，不跑公网 bash。
 | **检查** | `is_valid_ooxml` 失败关；沙箱打开 = 内容框预览（`GET …/content?preview=1`），不是 Writer 整窗 | LibreOffice 当排版引擎；坏包装绿 |
 | **Pi 看见** | `pico-gateway-tools.ts` + `SYSTEM.md`；动词少、spec 富 | 给 Pi **宿主** bash / 任意代码执行；MCP 办公室栈；Pi 市场办公包 / .NET ONLYOFFICE |
 | **图** | `generate_image` 产物 **插入** spec（进 Word/PPT） | 图和文档两张皮 |
-| **天花板** | 文档 skill 工艺 + 隔离面真跑 `python-docx` / `python-pptx` / `openpyxl`（`sandbox_office_lib`） | 把 v1 spec 焊成唯一核、加厚自研 DSL；用 bash 当办公能力；`generate_*` 当上限 |
+| **天花板** | 文档 skill 工艺 + 隔离面真跑 `python-docx` / `python-pptx` / `openpyxl`（`sandbox_office_lib`） | 把 v1 spec 焊成唯一核、加厚自研 DSL；用生产机宿主 bash / 自制 jail 当办公能力；`generate_*` 当上限 |
 | **升级** | 只改适配层（spec 字段 + 三个模块） | 桥内再造 Office OS |
 
 ### 两条路径（快路仍成立；天花板是隔离库）
@@ -126,12 +126,12 @@ pico.office.spec/v1
 **为什么两张可行、一张不行：**  
 卡 1 是换核（旧「吐字成文件」退役）。卡 2 是加字段。捏成一张 = 核和覆盖一起翻，黄、难回滚、假绿风险。拆回四张 = 碎。两张是底。
 
-每张验收：还是不是**唯一** spec/inspect/render。第二套生成器 / Pi bash / MCP 办公室栈 = 打回。
+每张验收：还是不是**唯一** spec/inspect/render。第二套生成器 / 生产机宿主 bash / MCP 办公室栈 = 打回；隔离工作区内的上游 Pi 内建工具按 P0e 开放。
 
 ## 6. 禁区（违法或必落后）
 
-1. 让 Pi / DeepSeek **在宿主机即兴写 python-docx**（Codex 社区已证明文件常坏）。隔离面真跑办公库是天花板执行层，不是开放编程产品，也不是本 ADR 的矮天花板。  
-2. 公网默认 host bash / Pi 内建 bash / 任意脚本当办公能力。  
+1. 让模型 **在生产机宿主即兴写 python-docx**。隔离面真跑办公库是天花板执行层，办公与编程等复杂长任务并列（TRUTH-FREEZE P0e），不以本 ADR 限低天花板。
+2. 用生产机宿主 bash / 自制 jail 当办公能力仍禁；隔离工作区内的上游 Pi 内建 read/write/edit/bash 与脚本执行按 P0e 开放（业主 2026-09-28 / 09-30）。
 3. 自研 MCP 协议栈或「四十个细工具」办公室服务器。  
 4. 自研 OOXML / 排版引擎 / 第二套账本。  
 5. 只加 `font`/`color` 旋钮、不建 spec——做完仍是旧形态。  

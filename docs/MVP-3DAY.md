@@ -1,7 +1,9 @@
 # Pico — 3-Day MVP Plan **v1.2（已固定）**
 
 ```
-STATUS: FIXED / BINDING
+STATUS: ARCHIVED · 三日 MVP 历史计划，不作现行施工清单
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md §1.1 / §4 · docs/TRUTH-FREEZE.md O1–O4
+VOID_NOTE: 「编排目标 = 开源 Kimi Agent」作废；默认唯一编排核按 O1 为上游真 Pi，hosted loop / Kimi Agent 只回滚。下文固定叙事仅保留历史。
 VERSION: v1.2
 REPO: juanwan99/pico
 SUPERSEDES: v1 @ d8fee789 · v1.1 @ 5b2140b

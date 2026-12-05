@@ -2,7 +2,9 @@
 
 ```
 DOC: docs/DEBT-BACKLOG.md
-STATUS: LIVING
+STATUS: ARCHIVED · 历史借债快照，不作现行待办清单
+SUPERSEDED_BY: docs/TRUTH-FREEZE.md O1–O4 · docs/WHAT-IS-PICO.md §1.1 / §4
+VOID_NOTE: D8「目标/唯一路径=开源 Kimi Agent 真接入」「现状自研环」「禁预埋其它运行时」作废；编排默认唯一为上游真 Pi，hosted loop / Kimi Agent 只回滚。其他债项仅代表写作时快照，未重新核实。
 ```
 
 | ID | 债 | 来源 | 目标窗口 |

@@ -2,7 +2,9 @@
 
 ```
 DOC: docs/KIMI-AGENT-GAP.md
-STATUS: LIVING inventory（唯一目标路径 = Kimi Agent；**生产默认已切** · #278 ACCEPT · **ENGINEERING complete** @ #295 · 全球 product PASS 未宣称）
+STATUS: ARCHIVED · Kimi 阶段历史差距与验收快照
+SUPERSEDED_BY: docs/TRUTH-FREEZE.md O1–O4 · docs/WHAT-IS-PICO.md §1.1 / §4
+VOID_NOTE: 「唯一目标路径 = Kimi Agent」「今日默认执行核 = run_kimi_agent」「非 KA 多步 fail-closed」均作废；#278 / #295 完成态只代表当时版本，不代表现行默认核。
 DATE: 2026-08-05
 TRUTH: docs/TRUTH-FREEZE.md O1–O4 · docs/WHAT-IS-PICO.md §4 · docs/STATE-NOW.md · docs/PRODUCT-PASS-CONTRACT.md · docs/KIMI-OPERATIONS.md · docs/OPS-RUNBOOK-STABILIZE.md
 SCOPE: 差距与切片状态；不预埋其它 harness / Plan B；runner 已 HARD 删除

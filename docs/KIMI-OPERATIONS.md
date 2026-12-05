@@ -1,15 +1,17 @@
 # Kimi Agent 日常运维短表
 
 ```
-STATUS: BINDING runbook
+STATUS: ARCHIVED · Kimi 阶段历史运维记录，不作现行操作指令
+SUPERSEDED_BY: docs/TRUTH-FREEZE.md O1–O4 · docs/WHAT-IS-PICO.md §4 · docs/OPS-TRUE-PI-ROLLBACK.md「常态」「事故回滚」
+VOID_NOTE: 「多步仅 Kimi Agent 或 fail-closed」「有意空 canary 默认 Kimi」「回滚只能 redeploy 旧 tip」均作废；正文旧字段只作考古。当前回滚只读 docs/OPS-TRUE-PI-ROLLBACK.md。
 SCOPE: Pico production only
 SECRETS: never print, copy to GitHub, or commit
 UPDATED: 2026-08-05 (#295 residual mega F)
 ```
 
 1. **先核版本。** 优先 `curl -sS https://pico.aivia.asia/api/pico/tip`（见 `docs/TIP-PROBE.md`），
-   或 `bash scripts/remote-health.sh`；`git_sha` 必须等于拟验证的
-   40 位 main SHA。再从生产 loopback health 核 `kimi_agent_scope`、
+   或 `bash scripts/remote-health.sh`；版本一致性核验已移至
+   [OPS-TRUE-PI-ROLLBACK.md「版本一致性核验」](./OPS-TRUE-PI-ROLLBACK.md#版本一致性核验)。再从生产 loopback health 核 `kimi_agent_scope`、
    `kimi_agent_runtime_enabled`、`kimi_agent_canary_configured`、
    `kimi_agent_canary_membership_count`、`kimi_agent_canary_batch` 与
    **`legacy_loop_unavailable`（须为 true）**。#295 起 **不再** 暴露 raw

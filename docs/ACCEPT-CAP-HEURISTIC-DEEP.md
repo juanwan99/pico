@@ -1,3 +1,7 @@
+> STATUS: ARCHIVED · 历史验收，不作现行过门标准。
+> SUPERSEDED_BY: docs/TRUTH-FREEZE.md P0 / P0b · docs/DIRECTION-NOW.md §0-star · docs/LAW-NO-SELF-BUILD-THIN-ADAPTER.md §2.11。
+> VOID_NOTE: 「min 主要来自结构列举」「同结构换领域名词仍 multi」作废；不再按正文结构强制多交件。下文仅保留历史。
+
 # ACCEPT · T-CAP-HEURISTIC-DEEP
 
 ```text

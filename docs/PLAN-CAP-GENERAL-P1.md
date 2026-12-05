@@ -1,7 +1,9 @@
 # PLAN · T-CAP-GENERAL-P1
 
 ```text
-STATUS: BINDING · 主线续 · 深度优化
+STATUS: ARCHIVED · 历史能力补强计划，不作现行施工清单
+SUPERSEDED_BY: docs/TRUTH-FREEZE.md P0 / P0b · docs/DIRECTION-NOW.md §0-star · docs/LAW-NO-SELF-BUILD-THIN-ADAPTER.md §2.11
+VOID_NOTE: 「不报数字也触发多产物计划与 min_artifacts≥2」「强制工程环补漏」作废；禁止读正文猜任务、force_agent 和强制交件。下文只作考古。
 DATE: 2026-08-08
 PARENT: #335 T-CAP-GENERAL-P0 PASS @ fffb34d
 GOAL: 隐式多交付 / 中性意图 / 完成可机读 / 可运行更真 · 仍禁捷径

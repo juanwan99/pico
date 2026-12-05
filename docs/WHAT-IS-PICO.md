@@ -32,7 +32,7 @@ TRUTH: 本页「是/不是/现状/目标」；代码与 DEPLOYED/TEST REPORT 可
 
 | 维度 | 定义 |
 |------|------|
-| **品类** | **通用 LLM**（用法对齐 Grok）+ 任务型工作台壳（对话 + 可挂载工具办事 + 产物账本）；办事优先 = 办公文件（Word/Excel/HTML/PPT）；办事程度对标 WorkBuddy 六条；**不是**编程产品 |
+| **品类** | **通用 LLM**（用法对齐 Grok）+ 任务型工作台壳（对话 + 可挂载工具办事 + 产物账本）；办公与编程等复杂任务并列（业主 2026-09-30 · TRUTH-FREEZE P0e）；办事程度对标 WorkBuddy 六条；不做代码 IDE，不碰生产机宿主 shell，不自制 jail |
 | **用户** | 教师/管理者等（学校场景），先独立可试用 |
 | **壳** | **`apps/librechat`（MIT）** 中文工作台；禁止回潮 web/nextchat/workbench；禁止拆闭源 WorkBuddy |
 | **智能** | **统一 New API**（现网聊天 = `openai-responses`，出图 = 同一网关 Gemini 渠道；见 EXPERIENCE §34；槽位名仍 `DEEPSEEK_*` / `PICO_IMAGE_GATEWAY_*`）。对外身份只叫 Pico。禁止厂牌直连再造核 |
