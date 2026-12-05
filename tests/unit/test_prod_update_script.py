@@ -90,6 +90,8 @@ def _fake_runtime(
     same_sha: bool = False,
     interrupted: str = "",
     api_unchanged: bool = False,
+    old_api_name: str = "/pico-pico-api-1",
+    new_api_name: str = "/pico-pico-api-2",
 ) -> Path:
     """Install fake docker/ss/curl. Login returns only the HTTP status body (curl -w).
 
@@ -107,6 +109,8 @@ def _fake_runtime(
     """
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
+    (bin_dir / "old-api-name").write_text(old_api_name)
+    (bin_dir / "new-api-name").write_text(new_api_name)
     if office_down:
         (bin_dir / "office-down").write_text("1\n")
     if inflight_health_polls:
@@ -166,8 +170,12 @@ def _fake_runtime(
         '  "inspect --format "*"pico.api.port"*" new-api")\n'
         '    if [ "$(cat "$here/old-api-port")" = 18770 ]; then echo 18769; else echo 18770; fi\n'
         '    exit 0 ;;\n'
-        '  "inspect --format {{.Name}} old-api") echo /pico-pico-api-1; exit 0 ;;\n'
-        '  "inspect --format {{.Name}} new-api") echo /pico-pico-api-2; exit 0 ;;\n'
+        '  "inspect --format {{.Name}} old-api") cat "$here/old-api-name"; exit 0 ;;\n'
+        '  "inspect --format {{.Name}} new-api") cat "$here/new-api-name"; exit 0 ;;\n'
+        '  "rename "*)\n'
+        '    current="$(cat "$here/$2-name")"\n'
+        '    [ "${current#/}" != "$3" ] || exit 1\n'
+        '    printf "/%s" "$3" >"$here/$2-name"; exit 0 ;;\n'
         '  "inspect --format "*"config-hash"*" old-api")\n'
         f'    echo "true sha256:current {"current" if api_unchanged else "previous"}"; exit 0 ;;\n'
         '  "inspect --format "*"config-hash"*" new-api") echo "true sha256:current current"; exit 0 ;;\n'
@@ -1241,3 +1249,33 @@ def test_compose_declares_edu_gateway_pair() -> None:
     assert "alpine/socat:latest" not in text
     impl = IMPL.read_text(encoding="utf-8")
     assert "pico-edu-gw-host edu-pico-gw" in impl
+
+
+@pytest.mark.parametrize(("old_port", "interrupted", "unchanged", "new_name", "rename"), [
+    ("18769", "", False, "/pico-pico-api-27", "new-api"),
+    ("18769", "", False, "/pico-pico-api-1", ""),
+    ("18769", "switched", False, "/pico-pico-api-27", "new-api"),
+    ("18769", "switched", False, "/pico-pico-api-1", ""),
+    ("18769", "", True, "/pico-pico-api-27", "old-api"),
+    (None, "", False, "/pico-pico-api-27", "new-api"),
+    (None, "", False, "/pico-pico-api-1", ""),
+])
+def test_prod_update_normalizes_compose_api_names(
+    tmp_path, old_port, interrupted, unchanged, new_name, rename,
+):
+    production, sha = _production_checkout(tmp_path)
+    bin_dir = _fake_runtime(
+        tmp_path, old_api_port=old_port, interrupted=interrupted, api_unchanged=unchanged,
+        old_api_name="/pico-pico-api-26", new_api_name=new_name,
+    )
+    result = _run_prod_update(production, sha, bin_dir)
+    assert result.returncode == 0, result.stderr
+    commands = (bin_dir / "docker-commands").read_text().splitlines()
+    assert [c for c in commands if c.startswith("rename ")] == (
+        [f"rename {rename} pico-pico-api-1"] if rename else []
+    )
+    if interrupted and rename:
+        # Recovery must normalize before deploy's no-op branch can hide the defect.
+        assert commands.index(f"rename {rename} pico-pico-api-1") < commands.index(
+            "compose -f docker-compose.host.yml config --format json pico-api"
+        )

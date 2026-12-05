@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("grading_model", ROOT / "scripts" / "grading-model.py")
@@ -33,6 +36,7 @@ def test_effective_layers_school_over_default_over_env() -> None:
 
 def test_write_drops_retired_score2(monkeypatch) -> None:
     """edu-core#5598: marking scores once; a left-over score2 key goes with the next write."""
+    monkeypatch.setattr(gm, "API", "custom-api")
     sent = {}
     monkeypatch.setattr(gm.subprocess, "run", lambda *a, **k: sent.update(k))
     gm.write_config({"default": {"score": "gemini-3.8-flash", "score2": "deepseek-flash"},
@@ -106,3 +110,70 @@ def test_apply_update_rereads_under_lock_without_clobbering(monkeypatch, tmp_pat
     gm.apply_update(cmd="set", school="", changes={"score": "gemini-3.8-flash"}, env=ENV)
     assert state["default"]["verify"] == "gpt-6.2-sol"
     assert state["default"]["score"] == "gemini-3.8-flash"
+
+
+@pytest.mark.parametrize("names", ["pico-pico-api-26\n", "pico-pico-api-26\npico-pico-api-27\n"])
+@pytest.mark.parametrize("exists", [False, True])
+def test_config_discovers_api_and_distinguishes_missing_file(monkeypatch, tmp_path, names, exists):
+    monkeypatch.setattr(gm, "API", "")
+    config = tmp_path / "grading-models.json"
+    data = {"default": {"score": "m"}}
+    if exists:
+        config.write_text(json.dumps(data))
+    monkeypatch.setattr(gm, "CONFIG", str(config))
+    calls = []
+    run = subprocess.run
+
+    def docker(cmd, **kwargs):
+        calls.append(cmd)
+        assert kwargs["check"] is True
+        if cmd[:2] == ["docker", "ps"]:
+            assert cmd == [
+                "docker", "ps", "--filter", "label=com.docker.compose.project=pico",
+                "--filter", "label=com.docker.compose.service=pico-api",
+                "--filter", "status=running", "--format", "{{.Names}}",
+            ]
+            return subprocess.CompletedProcess(cmd, 0, names)
+        container = cmd[3] if cmd[2] == "-i" else cmd[2]
+        assert container == "pico-pico-api-26"
+        return run(cmd[4:] if cmd[2] == "-i" else cmd[3:], **kwargs)
+
+    monkeypatch.setattr(gm.subprocess, "run", docker)
+    assert gm.read_config() == (data if exists else {})
+    gm.write_config(data)
+    assert json.loads(config.read_text()) == data
+    assert len(calls) == 4
+
+
+@pytest.mark.parametrize("failure", ["empty", "ps", "exec"])
+def test_read_config_propagates_docker_failure(monkeypatch, failure):
+    monkeypatch.setattr(gm, "API", "")
+
+    def docker(cmd, **kwargs):
+        if cmd[:2] == ["docker", "ps"] and failure != "ps":
+            return subprocess.CompletedProcess(cmd, 0, "api-26\n" if failure == "exec" else "")
+        if kwargs.get("check"):
+            raise subprocess.CalledProcessError(1, cmd)
+        return subprocess.CompletedProcess(cmd, 1, "")
+
+    monkeypatch.setattr(gm.subprocess, "run", docker)
+    with pytest.raises(RuntimeError if failure == "empty" else subprocess.CalledProcessError):
+        gm.read_config()
+
+
+def test_grading_env_override_skips_discovery(monkeypatch):
+    monkeypatch.setenv("PICO_GRADING_API_CONTAINER", "custom-api")
+    spec = importlib.util.spec_from_file_location(
+        "grading_override", ROOT / "scripts/grading-model.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def docker(cmd, **kwargs):
+        assert cmd[:2] == ["docker", "exec"]
+        assert (cmd[3] if cmd[2] == "-i" else cmd[2]) == "custom-api"
+        return subprocess.CompletedProcess(cmd, 0, "{}")
+
+    monkeypatch.setattr(mod.subprocess, "run", docker)
+    assert mod.read_config() == {}
+    mod.write_config({})

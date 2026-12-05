@@ -364,6 +364,24 @@ api_port() {
   docker inspect --format '{{index .Config.Labels "pico.api.port"}}' "$1"
 }
 
+canonical_api_name() {
+  local name="${1#/}"
+  if [[ "$name" =~ -pico-api-[0-9]+$ ]]; then
+    name="${name%-*}-1"
+  fi
+  printf '%s\n' "$name"
+}
+
+normalize_api_name() {
+  local container="$1" target_hint="${2:-}" current target
+  current="$(docker inspect --format '{{.Name}}' "$container")"
+  current="${current#/}"
+  target="$(canonical_api_name "${target_hint:-$current}")"
+  if [ -n "$target" ] && [ "$current" != "$target" ]; then
+    docker rename "$container" "$target"
+  fi
+}
+
 recover_api_handoff() {
   local listener="$1" id port identity active_identity active_port inactive="" inactive_name
   shift
@@ -402,9 +420,7 @@ recover_api_handoff() {
     docker start "$old_api"
   fi
   docker rm "$inactive"
-  if [[ "$inactive_name" == *-1 ]]; then
-    docker rename "$old_api" "${inactive_name#/}"
-  fi
+  normalize_api_name "$old_api" "$inactive_name"
   if [ -n "$active_port" ]; then
     record_backend_port "$active_port"
   fi
@@ -447,11 +463,7 @@ print(json.load(sys.stdin)["services"]["pico-api"]["image"])
     if [ "$current" = "true $image ${config#* }" ]; then
       new_api="$old_api"
       health_at 18765 "$CURRENT_SHA:$old_port"
-      # An interrupted deploy can leave just the promoted container to rename.
-      if [[ "$old_name" =~ -pico-api-[0-9]+$ && "$old_name" != *-1 ]]; then
-        old_name="${old_name#/}"
-        docker rename "$old_api" "${old_name%-*}-1"
-      fi
+      normalize_api_name "$old_api"
       record_backend_port "$old_port"
       return
     fi
@@ -514,9 +526,8 @@ print(json.load(sys.stdin)["services"]["pico-api"]["image"])
   if [ -n "$old_api" ]; then
     if [ "$legacy" = "0" ]; then docker stop "$old_api"; fi
     docker rm "$old_api"
-    # Existing operations scripts address the original Compose container name.
-    docker rename "$new_api" "${old_name#/}"
   fi
+  normalize_api_name "$new_api" "${old_name:-}"
 }
 
 HEALTH_FILE="$(mktemp)"

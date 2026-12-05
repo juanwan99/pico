@@ -10,7 +10,26 @@ SRC="${1:?usage: pico-brain-failover-check.sh git:<sha>|<src dir> [idx] [n]}"
 IDX="${2:-1}"; N="${3:-10}"; NAME="fo"
 RELAY_PORT=$((18800 + IDX * 10 + 7))
 WORK="$(mktemp -d "$HOME/pico-failover.XXXXXX")"
-TARGET="$(docker inspect pico-pico-api-1 --format '{{range .Config.Env}}{{println .}}{{end}}' \
+resolve_api_container() {
+  if [[ -n "${PICO_API_CONTAINER:-}" ]]; then
+    printf '%s\n' "$PICO_API_CONTAINER"
+    return 0
+  fi
+  local out line
+  out="$(docker ps --filter "label=com.docker.compose.project=pico" \
+    --filter "label=com.docker.compose.service=pico-api" --filter "status=running" \
+    --format '{{.Names}}')" || return 1
+  while IFS= read -r line; do
+    if [[ -n "$line" ]]; then
+      printf '%s\n' "$line"
+      return 0
+    fi
+  done <<< "$out"
+  return 1
+}
+
+API="$(resolve_api_container)" || { echo "no running pico-api container" >&2; exit 1; }
+TARGET="$(docker inspect "$API" --format '{{range .Config.Env}}{{println .}}{{end}}' \
   | sed -n 's/^DEEPSEEK_BASE_URL=//p' | sed 's#/v1/*$##')"
 echo '{"mode":"off"}' > "$WORK/fault.json"
 python3 "$HERE/scripts/pico-fault-upstream.py" --listen "127.0.0.1:$RELAY_PORT" --target "$TARGET" \

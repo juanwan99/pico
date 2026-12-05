@@ -31,6 +31,7 @@ import datetime as dt
 import fcntl
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import time
@@ -40,7 +41,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-API = "pico-pico-api-1"
+API = os.environ.get("PICO_GRADING_API_CONTAINER", "")
 CONFIG = "/app/data/grading-models.json"
 LOCK = Path("/tmp/pico-grading-models.lock")
 TRAIL = Path.home() / "pico-env-changes.log"
@@ -58,10 +59,29 @@ def _brain_switch():
 bs = _brain_switch()
 
 
+def resolve_api_container() -> str:
+    if API.strip():
+        return API.strip()
+    out = subprocess.run([
+        "docker", "ps", "--filter", "label=com.docker.compose.project=pico",
+        "--filter", "label=com.docker.compose.service=pico-api",
+        "--filter", "status=running", "--format", "{{.Names}}",
+    ], capture_output=True, text=True, check=True)
+    names = out.stdout.strip().splitlines()
+    if not names:
+        raise RuntimeError("no running pico-api container")
+    return names[0]
+
+
 def read_config() -> dict:
-    out = subprocess.run(["docker", "exec", API, "cat", CONFIG], capture_output=True, text=True, check=False)
-    if out.returncode != 0:
-        return {}  # no file yet = today's models
+    code = (
+        f"from pathlib import Path;p=Path({CONFIG!r});"
+        "print(p.read_text(encoding='utf-8') if p.is_file() else '{}')"
+    )
+    out = subprocess.run(
+        ["docker", "exec", resolve_api_container(), "python3", "-c", code],
+        capture_output=True, text=True, check=True,
+    )
     data = json.loads(out.stdout or "{}")
     return data if isinstance(data, dict) else {}
 
@@ -75,7 +95,7 @@ def write_config(data: dict) -> None:
         f"t='{CONFIG}.tmp';open(t,'w',encoding='utf-8').write(d);os.replace(t,'{CONFIG}')"
     )
     subprocess.run(
-        ["docker", "exec", "-i", API, "python3", "-c", code],
+        ["docker", "exec", "-i", resolve_api_container(), "python3", "-c", code],
         input=json.dumps(data, ensure_ascii=False, indent=2) + "\n",
         text=True,
         check=True,

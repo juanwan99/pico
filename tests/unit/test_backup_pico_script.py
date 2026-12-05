@@ -1,7 +1,11 @@
 """Daily backup, restore drill, and local retention on upload failure."""
 
+import gzip
+import hashlib
+import json
 import os
 import subprocess
+import tarfile
 from pathlib import Path
 
 import pytest
@@ -85,11 +89,25 @@ def test_backup_timeout_leaves_room() -> None:
     assert "TimeoutStartSec=6h" in unit
 
 
-def _run_backup(tmp_path: Path, fail_step: str = "") -> subprocess.CompletedProcess[str]:
+def _run_backup(
+    tmp_path: Path, fail_step: str = "", *, command="run", names="pico-pico-api-26\n",
+    override="", ps_rc=0,
+) -> subprocess.CompletedProcess[str]:
     commands = {
         "curl": "exit 0\n",
         "docker": """
 set -eu
+printf '%s\n' "$*" >>"$BACKUP_TEST_DOCKER_LOG"
+if [[ "$1" == ps ]]; then
+  printf '%s' "$BACKUP_TEST_NAMES"
+  exit "$BACKUP_TEST_PS_RC"
+fi
+if [[ "$1" == inspect ]]; then echo fixture-image; exit 0; fi
+if [[ "$*" == *'quick_check='* ]]; then echo 'quick_check=ok runs=1'; exit 0; fi
+if [[ "$*" == *'countDocuments'* ]]; then echo 'conversations=1 messages=1'; exit 0; fi
+if [[ "$*" == *'ping:1'* ]]; then echo 1; exit 0; fi
+if [[ "$*" == *'/health'* ]]; then echo available; exit 0; fi
+if [[ "$*" == *'/stats'* ]]; then echo '{"indexes":{"fixture":{"numberOfDocuments":1}}}'; exit 0; fi
 if [[ "$1" == run ]]; then
   for arg; do
     case "$arg" in
@@ -104,7 +122,11 @@ else
 fi
 """,
         "rclone": """
+if [[ "$1" == lsf ]]; then echo fixture/COMPLETE; exit 0; fi
 shift 12
+if [[ "$1" == copy && "$2" == gdrive:* ]]; then
+  cp "$BACKUP_TEST_RESTORE/"* "$3/"
+fi
 if [[ "$1" == "$BACKUP_TEST_FAIL_STEP" ]]; then
   exit 1
 fi
@@ -119,8 +141,25 @@ fi
         fake.chmod(0o755)
     env_file = tmp_path / "pico.env"
     env_file.write_text("MEILI_MASTER_KEY=test\n", encoding="utf-8")
+    restore = tmp_path / "restore"
+    restore.mkdir()
+    for name in ("mongo.archive.gz", "pico.db.gz"):
+        (restore / name).write_bytes(gzip.compress(b"fixture"))
+    for name in ("pico-data.tgz", "teacher-disks.tgz", "librechat-files.tgz"):
+        with tarfile.open(restore / name, "w:gz") as archive:
+            archive.add(env_file, arcname="fixture")
+    (restore / "SHA256SUMS").write_text("".join(
+        f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n"
+        for f in restore.iterdir()
+    ))
     env = {
         **os.environ,
+        "PICO_BACKUP_API_CONTAINER": override,
+        "PICO_BACKUP_DRILL_STATUS": str(tmp_path / "drill-status.json"),
+        "BACKUP_TEST_RESTORE": str(restore),
+        "BACKUP_TEST_NAMES": names,
+        "BACKUP_TEST_PS_RC": str(ps_rc),
+        "BACKUP_TEST_DOCKER_LOG": str(tmp_path / "docker.log"),
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "PICO_BACKUP_ENV": str(env_file),
         "PICO_BACKUP_WORK": str(tmp_path / "work"),
@@ -135,7 +174,7 @@ fi
         "BACKUP_TEST_FAIL_STEP": fail_step,
     }
     return subprocess.run(
-        ["bash", SCRIPT, "run"], env=env, capture_output=True, text=True, check=False
+        ["bash", SCRIPT, command], env=env, capture_output=True, text=True, check=False
     )
 
 
@@ -183,3 +222,45 @@ def test_failed_upload_prunes_only_oldest_kept_backup(tmp_path: Path) -> None:
     retained = sorted(path.name for path in keep.glob("20*T*"))
     assert retained[:-1] == old_stamps[1:]
     assert (keep / retained[-1] / "SHA256SUMS").is_file()
+
+
+@pytest.mark.parametrize("command", ["run", "drill"])
+@pytest.mark.parametrize("names", ["pico-pico-api-26\n", "pico-pico-api-26\npico-pico-api-27\n"])
+def test_backup_discovers_running_api(tmp_path, command, names):
+    result = _run_backup(tmp_path, command=command, names=names)
+    log = (tmp_path / "logs/pico-backup.log").read_text()
+    assert result.returncode == 0, log
+    commands = (tmp_path / "docker.log").read_text().splitlines()
+    assert commands[0] == (
+        "ps --filter label=com.docker.compose.project=pico "
+        "--filter label=com.docker.compose.service=pico-api "
+        "--filter status=running --format {{.Names}}"
+    )
+    assert any("pico-pico-api-26" in c for c in commands[1:])
+    assert not any("pico-pico-api-1" in c or "pico-pico-api-27" in c for c in commands)
+
+
+@pytest.mark.parametrize("command", ["run", "drill"])
+@pytest.mark.parametrize("ps_rc", [0, 1])
+def test_backup_missing_api_records_failure(tmp_path, command, ps_rc):
+    result = _run_backup(tmp_path, command=command, names="", ps_rc=ps_rc)
+    assert result.returncode == 1
+    path = tmp_path / ("status.json" if command == "run" else "drill-status.json")
+    status = json.loads(path.read_text())
+    assert status["state"] == "FAIL" and "no running pico-api container" in status["detail"]
+    assert len((tmp_path / "docker.log").read_text().splitlines()) == 1
+
+
+@pytest.mark.parametrize("command", ["run", "drill"])
+def test_backup_override_skips_discovery(tmp_path, command):
+    result = _run_backup(tmp_path, command=command, override="custom-api", ps_rc=1)
+    assert result.returncode == 0, (tmp_path / "logs/pico-backup.log").read_text()
+    commands = (tmp_path / "docker.log").read_text().splitlines()
+    assert not any(c.startswith("ps ") for c in commands)
+    assert any("custom-api" in c for c in commands)
+
+
+def test_backup_watch_does_not_call_docker(tmp_path):
+    result = _run_backup(tmp_path, command="watch", names="", ps_rc=1)
+    assert result.returncode == 0
+    assert not (tmp_path / "docker.log").exists()

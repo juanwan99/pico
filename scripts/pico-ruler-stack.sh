@@ -34,7 +34,7 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 ROOT_DIR="${PICO_RULER_ROOT:-$HOME/pico-ruler}"
-LIVE_API="${PICO_RULER_LIVE_API:-pico-pico-api-1}"
+LIVE_API="${PICO_RULER_LIVE_API:-}"
 LIVE_REPO="${PICO_RULER_LIVE_REPO:-/opt/pico}"
 PAGE_HOST="login.pico-ruler.cn"
 MIN_AVAIL_MB=8192
@@ -99,7 +99,27 @@ patch_runner() {
   sed -i "s/pico\.ws=1/pico.ws=$LABEL/" "$D/pi_runner/app.py" "$D/pi_runner/policy.py"
 }
 
+resolve_api_container() {
+  if [[ -n "$LIVE_API" ]]; then
+    printf '%s\n' "$LIVE_API"
+    return 0
+  fi
+  local out line
+  out="$(docker ps --filter "label=com.docker.compose.project=pico" \
+    --filter "label=com.docker.compose.service=pico-api" --filter "status=running" \
+    --format '{{.Names}}')" || return 1
+  while IFS= read -r line; do
+    if [[ -n "$line" ]]; then
+      printf '%s\n' "$line"
+      return 0
+    fi
+  done <<< "$out"
+  return 1
+}
+
 api_env() {
+  LIVE_API="$(resolve_api_container)" \
+    || { echo "no running pico-api container" >&2; return 1; }
   # Live pico-api env minus everything the stack owns. Secrets stay in this
   # 600 file on the host; `down` deletes it.
   ( umask 077

@@ -37,7 +37,7 @@ ALERT_BIN = Path(os.environ.get("PICO_OPS_ALERT", HOME / "scripts/edu-backup-ale
 PICO_ENV = Path(os.environ.get("PICO_OPS_ENV", "/opt/pico/.env"))
 ENV_TRAIL = Path(os.environ.get("PICO_OPS_ENV_TRAIL", HOME / "pico-env-changes.log"))
 ENV_SNAPSHOT = Path(os.environ.get("PICO_OPS_ENV_SNAPSHOT", HOME / "var/pico-ops/env.snapshot"))
-API = os.environ.get("PICO_OPS_API_CONTAINER", "pico-pico-api-1")
+API = os.environ.get("PICO_OPS_API_CONTAINER", "")
 NEWAPI = os.environ.get("PICO_OPS_NEWAPI_CONTAINER", "new-api")
 PUBLIC = os.environ.get("PICO_OPS_PUBLIC_URL", "https://pico.aivia.asia")
 LOCAL = os.environ.get("PICO_OPS_LOCAL_URL", "http://127.0.0.1:18765")
@@ -157,8 +157,22 @@ print(json.dumps(rows))
 """
 
 
+def resolve_api_container() -> str:
+    if API.strip():
+        return API.strip()
+    names = sh([
+        "docker", "ps", "--filter", "label=com.docker.compose.project=pico",
+        "--filter", "label=com.docker.compose.service=pico-api",
+        "--filter", "status=running", "--format", "{{.Names}}",
+    ]).strip().splitlines()
+    if not names:
+        raise RuntimeError("no running pico-api container")
+    return names[0]
+
+
 def fetch_runs(minutes: int) -> list[list]:
-    out = sh(["docker", "exec", "-i", API, "python3", "-", str(minutes)], stdin=RUNS_SQL)
+    api = resolve_api_container()
+    out = sh(["docker", "exec", "-i", api, "python3", "-", str(minutes)], stdin=RUNS_SQL)
     return json.loads(out)
 
 
