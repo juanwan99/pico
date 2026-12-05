@@ -4,7 +4,7 @@ import csv
 import io
 import json
 import random
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -145,7 +145,8 @@ def generate_xl60(out_dir, seed=20261203):
 def _xlsx(path, rows):
     # openpyxl writes OOXML; normalize container timestamps for byte-for-byte fixtures.
     wb = Workbook()
-    wb.properties.created = wb.properties.modified = datetime(2026, 12, 3, tzinfo=UTC)
+    wb.properties.created = wb.properties.modified = datetime(
+        2026, 12, 3, tzinfo=timezone.utc)  # noqa: UP017 - host Python 3.10
     sheet = wb.active
     sheet.title = "合成成绩"
     sheet.append(list(rows[0]))
