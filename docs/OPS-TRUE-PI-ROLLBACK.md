@@ -63,13 +63,13 @@ true_pi_phase: p2-default | hosted-rollback | p2-canary | p2-bypass | p1-shadow 
 true_pi_package_pin: @earendil-works/pi-coding-agent@0.84.4
 ```
 
----
-
-## 事故回滚（唯一路径）
-
 ### 版本一致性核验
 
 从 `KIMI-OPERATIONS.md` 第 1 条移入：`git_sha` 必须等于拟验证的 40 位 main SHA。回滚前后均核验；此步骤不以旧 Kimi 字段证明当前选路，运行时按本页 health 字段核对。
+
+---
+
+## 事故回滚（唯一路径）
 
 ```bash
 # 1) 立即回 hosted（无需重新部署代码）
