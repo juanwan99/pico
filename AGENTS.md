@@ -2,6 +2,8 @@
 
 协作流程只认正本 `$AGENT_POLICY_ROOT/TASK-POLICY.md`（默认 `/home/liang/agent-policy`），本文只写在 pico 里怎么写代码。
 
+**北极星**（业主 2026-12-05）：Pico 是一个 AI、一套本事，坐三个位置——侧边栏（核心：跟着老师走的管家，说一句办一件）、Pico 工作台（交给它就能走开的长活，自己跑完交成品）、学校智慧大脑（没人叫也盯着全校，把该办的事送到该办的人面前）。动手前先对 `docs/WHAT-IS-PICO.md` §1.1 归位；业主讲过的定位不反问。
+
 ```text
 最高: 禁止自搞一套体系。禁止做重体系。只对成熟上游做薄适配，桥变厚=违法（docs/LAW-NO-SELF-BUILD-THIN-ADAPTER.md）
 发版: 发版目录只有 /opt/pico：PICO_DEPLOY_SHA=<40位> bash /opt/pico/scripts/prod-update.sh（合了就部，docs 也部）
