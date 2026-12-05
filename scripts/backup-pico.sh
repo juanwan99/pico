@@ -28,7 +28,7 @@ LOG_DIR="${PICO_BACKUP_LOG_DIR:-$HOME/logs}"
 STATUS_JSON="${PICO_BACKUP_STATUS_JSON:-$LOG_DIR/pico-backup-status.json}"
 ALERT_BIN="${PICO_BACKUP_ALERT:-$HOME/scripts/edu-backup-alert.py}"
 PICO_ENV="${PICO_BACKUP_ENV:-/opt/pico/.env}"
-API="${PICO_BACKUP_API_CONTAINER:-pico-pico-api-1}"
+API="${PICO_BACKUP_API_CONTAINER:-}"
 MONGO="${PICO_BACKUP_MONGO_CONTAINER:-pico-mongo-1}"
 MEILI="${PICO_BACKUP_MEILI_CONTAINER:-pico-meilisearch-1}"
 LIBRECHAT="${PICO_BACKUP_LIBRECHAT_CONTAINER:-pico-librechat-1}"
@@ -140,7 +140,26 @@ keep_failed_backup() {
     | LC_ALL=C sort -zr | tail -z -n +8 | xargs -0 -r rm -rf --
 }
 
+resolve_api_container() {
+  if [[ -n "$API" ]]; then
+    printf '%s\n' "$API"
+    return 0
+  fi
+  local out line
+  out="$(docker ps --filter "label=com.docker.compose.project=pico" \
+    --filter "label=com.docker.compose.service=pico-api" --filter "status=running" \
+    --format '{{.Names}}')" || return 1
+  while IFS= read -r line; do
+    if [[ -n "$line" ]]; then
+      printf '%s\n' "$line"
+      return 0
+    fi
+  done <<< "$out"
+  return 1
+}
+
 cmd_run() {
+  API="$(resolve_api_container)" || fail "no running pico-api container"
   trap 'fail "超时或被停（SIGTERM）"' TERM
   exec 9>"$WORK/run.lock"
   flock -n 9 || fail "another run holds the lock"
@@ -255,6 +274,7 @@ latest_complete() {
 cmd_drill() {
   local corrupt="${1:-}" latest dir img_api img_meili out n f part base
   [[ "$corrupt" == --corrupt ]] && CORRUPT=armed
+  API="$(resolve_api_container)" || drill_fail "no running pico-api container"
   export https_proxy="$PROXY" HTTPS_PROXY="$PROXY"
   latest="$(latest_complete 2>/dev/null)" || true
   [[ -n "$latest" ]] || drill_fail "no complete backup on $REMOTE"

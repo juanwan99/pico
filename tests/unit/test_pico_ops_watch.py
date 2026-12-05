@@ -34,6 +34,7 @@ print(json.dumps(rows))
 
 @pytest.fixture()
 def watch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("PICO_OPS_API_CONTAINER", raising=False)
     for name, value in {
         "PICO_OPS_STATE": tmp_path / "state.json",
         "PICO_OPS_LOG": tmp_path / "watch.log",
@@ -101,9 +102,11 @@ def watch_database(watch, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         assert (value, modifier) == ("now", "-60 minutes")
         return RUNS_CUTOFF.strftime("%Y-%m-%d %H:%M:%S")
 
-    def run_in_container(cmd, stdin):
+    def run_in_container(cmd, stdin=None):
+        if cmd[:2] == ["docker", "ps"]:
+            return "pico-pico-api-26\n"
         # Replace the Docker boundary and keep the production script and query intact.
-        assert cmd == ["docker", "exec", "-i", watch.API, "python3", "-", "60"]
+        assert cmd == ["docker", "exec", "-i", "pico-pico-api-26", "python3", "-", "60"]
         conn = sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, factory=PlannedConnection)
         with closing(conn), monkeypatch.context() as patch, redirect_stdout(StringIO()) as stdout:
             conn.create_function("datetime", 2, fixed_datetime)
@@ -389,3 +392,57 @@ def test_docker_logs_failure_alerts_and_keeps_cursor(watch, monkeypatch: pytest.
     assert "检查本身出错：CalledProcessError" in watch.sent[0][1]
     state = json.loads((tmp_path / "state.json").read_text(encoding="utf-8"))
     assert state["upstream_since"] == "2026-10-15T13:00:00+08:00"  # this window is re-read next round
+
+
+@pytest.mark.parametrize("names", ["pico-pico-api-26\n", "pico-pico-api-26\npico-pico-api-27\n"])
+def test_runs_resolves_compose_labels(watch, monkeypatch, names):
+    calls = []
+
+    def sh(cmd, stdin=None):
+        calls.append(cmd)
+        if cmd[:2] == ["docker", "ps"]:
+            assert cmd == [
+                "docker", "ps", "--filter", "label=com.docker.compose.project=pico",
+                "--filter", "label=com.docker.compose.service=pico-api",
+                "--filter", "status=running", "--format", "{{.Names}}",
+            ]
+            return names
+        assert cmd == ["docker", "exec", "-i", "pico-pico-api-26", "python3", "-", "60"]
+        assert stdin == watch.RUNS_SQL
+        return '[["succeeded", 0, "", "m"]]'
+
+    monkeypatch.setattr(watch, "sh", sh)
+    assert watch.fetch_runs(60) == [["succeeded", 0, "", "m"]]
+    assert len(calls) == 2
+
+
+def test_runs_env_override_skips_discovery(watch, monkeypatch):
+    monkeypatch.setenv("PICO_OPS_API_CONTAINER", "custom-api")
+    spec = importlib.util.spec_from_file_location("watch_override", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def sh(cmd, stdin=None):
+        assert cmd == ["docker", "exec", "-i", "custom-api", "python3", "-", "60"]
+        return "[]"
+
+    monkeypatch.setattr(mod, "sh", sh)
+    assert mod.fetch_runs(60) == []
+
+
+@pytest.mark.parametrize("ps_fails", [False, True])
+def test_runs_discovery_failure_is_an_alert(watch, monkeypatch, ps_fails):
+    def sh(cmd, stdin=None):
+        assert cmd[:2] == ["docker", "ps"]
+        if ps_fails:
+            raise watch.subprocess.CalledProcessError(1, cmd)
+        return ""
+
+    monkeypatch.setattr(watch, "sh", sh)
+    expected = watch.subprocess.CalledProcessError if ps_fails else RuntimeError
+    with pytest.raises(expected):
+        watch.fetch_runs(60)
+    monkeypatch.setattr(watch, "CHECKS", {"runs": watch.check_runs})
+    watch.cmd_check(None)
+    assert watch.sent[0][0] == "[pico] 告警：runs"
+    assert f"检查本身出错：{expected.__name__}" in watch.sent[0][1]

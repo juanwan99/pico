@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import queue
 import socket
 import subprocess
@@ -340,3 +341,72 @@ def test_ruler_limits_and_shell_syntax():
                           ("RUNNER_MAX_PER_SCHOOL", 2)):
         assert f'-e PICO_{name}="${{PICO_RULER_{name}:-{default}}}"' in source
     subprocess.run(["bash", "-n", str(script)], check=True)
+
+
+@pytest.mark.parametrize("script,variable", [
+    ("pico-ruler-stack.sh", "PICO_RULER_LIVE_API"),
+    ("pico-brain-failover-check.sh", "PICO_API_CONTAINER"),
+])
+@pytest.mark.parametrize(("names", "override", "ps_rc", "expected"), [
+    ("pico-pico-api-26\n", "", 0, "pico-pico-api-26"),
+    ("pico-pico-api-26\npico-pico-api-27\n", "", 0, "pico-pico-api-26"),
+    ("", "", 0, ""),
+    ("pico-pico-api-26\n", "", 1, ""),
+    ("", "custom-api", 1, "custom-api"),
+])
+def test_shell_ops_discovers_live_api(tmp_path, script, variable, names, override, ps_rc, expected):
+    docker = tmp_path / "docker"
+    docker.write_text(
+        '#!/bin/bash\nprintf "%s\\n" "$*" >>"$TEST_DOCKER_LOG"\n'
+        'if [[ "$1" == ps ]]; then printf "%s" "$TEST_NAMES"; exit "$TEST_PS_RC"; fi\n'
+        'echo DEEPSEEK_BASE_URL=http://fixture/v1\n'
+    )
+    docker.chmod(0o755)
+    env = {**os.environ, variable: override, "HOME": str(tmp_path),
+           "PATH": f"{tmp_path}:{os.environ['PATH']}", "TEST_NAMES": names,
+           "TEST_PS_RC": str(ps_rc), "TEST_DOCKER_LOG": str(tmp_path / "docker.log")}
+    source = (ROOT / "scripts" / script).read_text()
+    if script == "pico-ruler-stack.sh":
+        # Run api_env with its real inspection pipeline, stopping before any stack is started.
+        source = source[:source.index('case "$cmd" in')]
+        source += '\nmkdir -p "$D"\npython3() { return 0; }\napi_env\n'
+        env["PICO_RULER_ROOT"] = str(tmp_path / "stacks")
+        args = ["up", "fixture", str(ROOT)]
+    else:
+        # The rest starts a relay and stack; only exercise live env discovery here.
+        source = source[:source.index("echo '{\"mode\":\"off\"}'")]
+        source += '\nprintf "%s\n" "$TARGET"\n'
+        args = [str(ROOT)]
+    result = subprocess.run(["bash", "-c", source, str(ROOT / "scripts" / script), *args],
+                            env=env, capture_output=True, text=True, check=False)
+    commands = (tmp_path / "docker.log").read_text().splitlines()
+    assert (result.returncode == 0) == bool(expected), result.stderr
+    if not override:
+        assert commands[0] == (
+            "ps --filter label=com.docker.compose.project=pico "
+            "--filter label=com.docker.compose.service=pico-api "
+            "--filter status=running --format {{.Names}}"
+        )
+    if expected:
+        assert any(c.startswith(f"inspect {expected} --format ") for c in commands)
+    else:
+        assert len(commands) == 1 and "no running pico-api container" in result.stderr
+    if override:
+        assert len(commands) == 1
+
+
+@pytest.mark.parametrize("command", ["down", "info"])
+def test_ruler_down_info_do_not_resolve_live_api(tmp_path, command):
+    docker = tmp_path / "docker"
+    docker.write_text(
+        '#!/bin/bash\nprintf "%s\\n" "$*" >>"$TEST_DOCKER_LOG"\nexit 0\n'
+    )
+    docker.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
+           "PICO_RULER_ROOT": str(tmp_path / "stacks"), "PICO_RULER_LIVE_API": "",
+           "TEST_DOCKER_LOG": str(tmp_path / "docker.log")}
+    result = subprocess.run(["bash", ROOT / "scripts/pico-ruler-stack.sh", command, "fixture"],
+                            env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+    log = tmp_path / "docker.log"
+    assert not log.exists() or "com.docker.compose" not in log.read_text()
