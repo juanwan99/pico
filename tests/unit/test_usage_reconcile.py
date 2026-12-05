@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "usage-reconcile.py"
@@ -522,7 +525,12 @@ def test_snap_quiet_moves_edge_before_whole_run() -> None:
     assert ur.snap_quiet(_at(0), busy, quiet_s=20, lookback_s=1800) is None
 
 
-def test_main_snaps_window_off_a_straddling_run(tmp_path: Path, capsys) -> None:
+@pytest.mark.parametrize("token_args", [
+    ["--token-name", "pico-gateway"],
+    ["--token-name", "pico-gateway", "--token-name", "pico-grading"],
+    ["--token-name", "pico-gateway,pico-grading"],
+])
+def test_main_snaps_window_off_a_straddling_run(tmp_path: Path, capsys, token_args) -> None:
     """edu-core#4350 10-30 13:21: an answer-extract run of 3 calls straddled since; the
     ledger row (end of run) was in, one gateway call was out, so Pico read 1.7% high."""
     pico = tmp_path / "pico.db"
@@ -564,7 +572,9 @@ def test_main_snaps_window_off_a_straddling_run(tmp_path: Path, capsys) -> None:
     for end in (-30, 0, 30):  # three 25 s calls; the asked since (t=-10) cuts the run
         con.execute(
             "INSERT INTO logs VALUES (?,?,?,?,?,?,?)",
-            (int(_at(end).timestamp()), 25, 100, 0, "deepseek-flash", "pico-gateway", 2),
+            (int(_at(end).timestamp()), 25, 100, 0, "deepseek-flash",
+             "pico-grading" if len(token_args) > 2 or "," in token_args[-1]
+             else "pico-gateway", 2),
         )
     con.execute(
         "INSERT INTO logs VALUES (?,?,?,?,?,?,?)",
@@ -573,11 +583,9 @@ def test_main_snaps_window_off_a_straddling_run(tmp_path: Path, capsys) -> None:
     con.commit()
     con.close()
     argv = [
-        "--pico-db", str(pico), "--newapi-db", str(newapi), "--token-name", "pico-gateway",
+        "--pico-db", str(pico), "--newapi-db", str(newapi), *token_args,
         "--since", _at(-10).isoformat(), "--until", _at(900).isoformat(),
     ]
-    import json
-
     assert ur.main([*argv, "--no-snap"]) == 1
     raw = json.loads(capsys.readouterr().out)
     assert raw["spend"]["pico_calls"] == 4 and raw["spend"]["newapi_calls"] == 3
@@ -587,3 +595,145 @@ def test_main_snaps_window_off_a_straddling_run(tmp_path: Path, capsys) -> None:
     assert snapped["spend"]["pico_calls"] == snapped["spend"]["newapi_calls"] == 4
     assert snapped["window"]["snapped_to_quiet"] == {"since": True, "until": True}
     assert snapped["window"]["asked"]["since"] == _at(-10).isoformat()
+
+
+@pytest.fixture
+def multi_token_dbs(tmp_path: Path) -> tuple[Path, Path]:
+    """Chat plus grading for two members; unrelated tokens share the same time window."""
+    pico = tmp_path / "pico.db"
+    with sqlite3.connect(pico) as con:
+        con.execute("""
+            CREATE TABLE usage_events (
+                id TEXT, kind TEXT, model TEXT, prompt_tokens INT, completion_tokens INT,
+                total_tokens INT, tokens_unknown INT, idempotency_key TEXT, extra_json TEXT,
+                created_at TEXT, membership_id TEXT
+            )
+        """)
+        for event, model, tokens, calls, lane, member, end in [
+            ("chat", "gemini-3.8-flash", 200, 2, "chat", "m1", 100),
+            ("grading1", "gemini-3.8-flash", 100, 1, "grading", "m2", 200),
+            ("grading2", "gpt-6.1-terra", 100, 1, "grading", "m2", 260),
+        ]:
+            con.execute(
+                "INSERT INTO usage_events VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (event, "llm", model, tokens, 0, tokens, 0, f"llm:{event}",
+                 json.dumps({"calls": calls, "lane": lane}),
+                 _at(end).replace(tzinfo=None).isoformat(sep=" "), member),
+            )
+    newapi = tmp_path / "one-api.db"
+    with sqlite3.connect(newapi) as con:
+        con.execute("""
+            CREATE TABLE logs (
+                created_at INT, use_time INT, prompt_tokens INT, completion_tokens INT,
+                model_name TEXT, token_name TEXT, type INT
+            )
+        """)
+        for end, used, model, token in [
+            (100, 10, "gemini-3.8-flash", "pico-gateway"),
+            (100, 10, "gemini-3.8-flash", "pico-gateway"),
+            (200, 100, "gemini-3.8-flash", "pico-grading"),
+            (260, 30, "gpt-6.1-terra", "pico-grading"),
+            (400, 390, "embedding-3", "pico-kb"),
+            (500, 490, "gemini-3.8-flash", "模型测试"),
+        ]:
+            con.execute(
+                "INSERT INTO logs VALUES (?,?,?,?,?,?,?)",
+                (int(_at(end).timestamp()), used, 100, 0, model, token, 2),
+            )
+    return pico, newapi
+
+
+@pytest.mark.parametrize(("argv", "expected"), [
+    ([], []),
+    (["--token-name", "pico-gateway"], ["pico-gateway"]),
+    (["--token-name", "", "--token-name", " , "], []),
+    (["--token-name", "pico-gateway", "--token-name", "pico-grading"],
+     ["pico-gateway", "pico-grading"]),
+    (["--token-name", " pico-gateway, ,pico-grading,pico-gateway,",
+      "--token-name", "pico-grading", "--token-name", ""],
+     ["pico-gateway", "pico-grading"]),
+])
+def test_token_name_cli_parsing(argv, expected) -> None:
+    assert ur._parse_args(argv).token_name == expected
+
+
+@pytest.mark.parametrize(("token_name", "expected"), [
+    (None, ["pico-gateway", "pico-gateway", "pico-grading", "pico-grading",
+            "pico-kb", "模型测试"]),
+    ("", ["pico-gateway", "pico-gateway", "pico-grading", "pico-grading",
+          "pico-kb", "模型测试"]),
+    ([], ["pico-gateway", "pico-gateway", "pico-grading", "pico-grading",
+          "pico-kb", "模型测试"]),
+    (["", " , "], ["pico-gateway", "pico-gateway", "pico-grading", "pico-grading",
+                    "pico-kb", "模型测试"]),
+    ("pico-gateway", ["pico-gateway", "pico-gateway"]),
+    ([" pico-gateway,", "pico-gateway", ""], ["pico-gateway", "pico-gateway"]),
+    (["pico-gateway", "pico-grading"],
+     ["pico-gateway", "pico-gateway", "pico-grading", "pico-grading"]),
+    (" pico-gateway, ,pico-grading,pico-gateway,",
+     ["pico-gateway", "pico-gateway", "pico-grading", "pico-grading"]),
+])
+def test_readers_use_same_token_filter(multi_token_dbs, token_name, expected) -> None:
+    pico, newapi = multi_token_dbs
+    logs = ur.read_newapi_logs(
+        newapi, since_unix=int(_at(0).timestamp()), until_unix=int(_at(600).timestamp()),
+        token_name=token_name,
+    )
+    assert logs["ok"] is True
+    assert sorted(row["token_name"] for row in logs["rows"]) == sorted(expected)
+    spans = ur.read_busy_spans(newapi, pico, lo=_at(0), hi=_at(600), token_name=token_name)
+    durations = {100: 10, 200: 100, 260: 30, 400: 390, 500: 490}
+    assert sorted(spans) == sorted(
+        (_at(end).timestamp() - durations[end], _at(end).timestamp())
+        for row in logs["rows"]
+        for end in [int(row["created_at"] - _at(0).timestamp())]
+    )
+    if set(expected) == {"pico-gateway", "pico-grading"}:
+        # Grading is still in flight at 150; excluded long probes must not move the edge.
+        quiet = ur.snap_quiet(_at(150), spans)
+        assert _at(69.99) < quiet < _at(70)
+    elif set(expected) == {"pico-gateway"}:
+        assert ur.snap_quiet(_at(150), spans) == _at(150)
+
+
+@pytest.mark.parametrize("token_args", [
+    ["--token-name", "pico-gateway", "--token-name", "pico-grading"],
+    ["--token-name", "pico-gateway,pico-grading"],
+    ["--token-name", " pico-gateway,,pico-grading,pico-gateway, ",
+     "--token-name", "pico-grading", "--token-name", ""],
+])
+def test_main_merges_chat_and_grading(multi_token_dbs, capsys, token_args) -> None:
+    pico, newapi = multi_token_dbs
+    assert ur.main([
+        "--pico-db", str(pico), "--newapi-db", str(newapi), *token_args,
+        "--since", _at(0).isoformat(), "--until", _at(600).isoformat(),
+    ]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["ok"] is True and report["spend"]["ok"] is True
+    assert report["spend"]["token_deviation"] == report["spend"]["call_deviation"] == 0.0
+    assert report["spend"]["pico_tokens"] == report["spend"]["newapi_tokens"] == 400
+    assert report["spend"]["pico_calls"] == report["spend"]["newapi_calls"] == 4
+    assert report["newapi"]["events"] == 4  # identical chat rows remain separate calls
+    assert set(report["by_model"]) == {"gemini-3.8-flash", "gpt-6.1-terra"}
+
+
+@pytest.mark.parametrize("with_tables", [False, True])
+@pytest.mark.parametrize("token_name", [None, "", [], ["", " , "],
+                                       "pico-gateway", ["pico-gateway", "pico-grading"]])
+def test_empty_newapi_readers(tmp_path: Path, with_tables, token_name) -> None:
+    pico, newapi = tmp_path / "pico.db", tmp_path / "one-api.db"
+    with sqlite3.connect(pico):
+        pass
+    with sqlite3.connect(newapi) as con:
+        if with_tables:
+            con.execute("""
+                CREATE TABLE logs (created_at INT, use_time INT, prompt_tokens INT,
+                                   completion_tokens INT, token_name TEXT)
+            """)
+    logs = ur.read_newapi_logs(
+        newapi, since_unix=0, until_unix=100, token_name=token_name,
+    )
+    assert logs["ok"] is with_tables and logs["rows"] == []
+    assert ur.read_busy_spans(
+        newapi, pico, lo=_at(0), hi=_at(600), token_name=token_name,
+    ) == []

@@ -6,6 +6,8 @@ On ECS (pico.db lives in the pico_pico_data volume and is WAL, so mount it writa
   docker run --rm --entrypoint python -v pico_pico_data:/d -v /home/ops/new-api/data:/n \\
     -v /opt/pico/scripts:/s:ro pico-api:<ver> /s/usage-reconcile.py \\
     --pico-db /d/pico.db --newapi-db /n/one-api.db --token-name pico-gateway --hours 24
+  (include grading: --token-name pico-gateway --token-name pico-grading,
+   or --token-name pico-gateway,pico-grading; omit to keep all tokens)
   (--since / --until take ISO times, e.g. 2026-10-30T16:00:00+00:00, instead of --hours)
 
 edu 钱包实扣不在本仓。第三本 = export 行（与 usage_events 应逐行同）。
@@ -194,12 +196,28 @@ def pico_token_book(rows: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _normalize_token_names(token_name: str | list[str] | None) -> list[str]:
+    values = [token_name] if isinstance(token_name, str) else token_name or []
+    return list(dict.fromkeys(
+        name.strip() for value in values for name in value.split(",") if name.strip()
+    ))
+
+
+def _token_name_filter(token_name: str | list[str] | None) -> tuple[str, list[str]]:
+    names = _normalize_token_names(token_name)
+    if not names:
+        return "", []
+    if len(names) == 1:
+        return " AND token_name = ?", names
+    return f" AND token_name IN ({', '.join('?' for _ in names)})", names
+
+
 def read_newapi_logs(
     db: Path,
     *,
     since_unix: int,
     until_unix: int,
-    token_name: str | None = None,
+    token_name: str | list[str] | None = None,
 ) -> dict[str, Any]:
     con = _connect_ro(db)
     names = _table_names(con)
@@ -228,9 +246,10 @@ def read_newapi_logs(
         select.append("is_stream")
     sql = f"SELECT {', '.join(select)} FROM logs WHERE created_at >= ? AND created_at < ?"
     args: list[Any] = [since_unix, until_unix]
-    if token_name and "token_name" in cols:
-        sql += " AND token_name = ?"
-        args.append(token_name)
+    if "token_name" in cols:
+        clause, names = _token_name_filter(token_name)
+        sql += clause
+        args.extend(names)
     raw = con.execute(sql, args).fetchall()
     con.close()
     rows = []
@@ -254,7 +273,7 @@ def read_busy_spans(
     *,
     lo: datetime,
     hi: datetime,
-    token_name: str | None = None,
+    token_name: str | list[str] | None = None,
 ) -> list[tuple[float, float]]:
     """Unix spans something was in flight: each New API call (end − use_time → end) and each
     Pico run (started → ended). A window edge inside one cuts a run whose ledger row lands on
@@ -266,9 +285,10 @@ def read_busy_spans(
         if {"created_at", "use_time"}.issubset(cols):
             sql = "SELECT created_at, use_time FROM logs WHERE created_at >= ? AND created_at < ?"
             args: list[Any] = [int(lo.timestamp()), int(hi.timestamp()) + 3600]
-            if token_name and "token_name" in cols:
-                sql += " AND token_name = ?"
-                args.append(token_name)
+            if "token_name" in cols:
+                clause, names = _token_name_filter(token_name)
+                sql += clause
+                args.extend(names)
             for end, used in con.execute(sql, args):
                 spans.append((float(end) - float(used or 0), float(end)))
         con.close()
@@ -837,7 +857,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Reconcile New API logs with Pico usage_events")
     p.add_argument("--pico-db", type=Path, help="Pico sqlite (usage_events)")
     p.add_argument("--newapi-db", type=Path, help="New API sqlite (logs)")
-    p.add_argument("--token-name", default="", help="New API token_name filter (e.g. pico-gateway)")
+    p.add_argument(
+        "--token-name",
+        action="append",
+        help="New API token_name filter; repeat or comma-separate (e.g. pico-gateway,pico-grading)",
+    )
     p.add_argument("--hours", type=int, default=24)
     p.add_argument("--since", help="ISO start (overrides --hours)")
     p.add_argument("--until", help="ISO end (default now)")
@@ -855,7 +879,9 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="edu 用量页 GET /v1/schools/<id>/ai/usage 回包；按它的北京月逐账号对账本",
     )
     p.add_argument("--school-id", default="", help="page 所属学校（--page-json 时必填）")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    args.token_name = _normalize_token_names(args.token_name)
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -878,7 +904,7 @@ def main(argv: list[str] | None = None) -> int:
             args.pico_db,
             lo=since - timedelta(seconds=SNAP_LOOKBACK_S + 3600),
             hi=until,
-            token_name=args.token_name or None,
+            token_name=args.token_name,
         )
         for name in ("since", "until"):
             at = since if name == "since" else until
@@ -898,7 +924,7 @@ def main(argv: list[str] | None = None) -> int:
             args.newapi_db,
             since_unix=int(since.timestamp()),
             until_unix=int(until.timestamp()),
-            token_name=args.token_name or None,
+            token_name=args.token_name,
         )
         if na.get("ok"):
             newapi_rows = list(na.get("rows") or [])
