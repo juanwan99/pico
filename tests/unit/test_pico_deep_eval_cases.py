@@ -1,6 +1,7 @@
 """#1506 A2: offline contracts and independently recomputed synthetic gold data."""
 
 import csv
+import datetime
 import hashlib
 import importlib.util
 import json
@@ -30,6 +31,17 @@ def gen():
 def read_csv(path):
     with path.open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
+
+
+def test_generators_without_datetime_utc(gen, tmp_path, monkeypatch):
+    gen.generate_for_case("E1", tmp_path / "before")
+    monkeypatch.delattr(datetime, "UTC", raising=False)
+    spec = importlib.util.spec_from_file_location("deep_generators_py310", PACK / "generators.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.generate_for_case("E1", tmp_path / "after")
+    assert (tmp_path / "before/e1_scores.xlsx").read_bytes() == (
+        tmp_path / "after/e1_scores.xlsx").read_bytes()
 
 
 def test_cases_contract(gen):
