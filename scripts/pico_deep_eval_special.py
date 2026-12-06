@@ -99,7 +99,7 @@ class StackOps:
         container, _ = self._target(target)
         self._docker('POST', f'/containers/{container}/restart', params={'t': 10})
     def list_outputs(self, client, conv):
-        return json.loads(subprocess.check_output(['docker', 'exec', self.api, 'python', '-c',
+        return json.loads(subprocess.check_output(['docker', 'exec', *stack.API_PYTHON_ENV, self.api, 'python', '-c',
             _LIST_OUTPUTS, client.uid, conv], text=True, timeout=stack._remaining(client.release_by)))
     def health(self, target='pico-api'):
         _, base = self._target(target)
@@ -114,7 +114,7 @@ class StackOps:
                 if monotonic() >= deadline: raise
                 threading.Event().wait(.1)
     def read_file(self, client, conv, name):
-        return subprocess.check_output(['docker', 'exec', self.api, 'python', '-c',
+        return subprocess.check_output(['docker', 'exec', *stack.API_PYTHON_ENV, self.api, 'python', '-c',
             _READ_FILE, client.uid, conv, name], timeout=stack._remaining(client.release_by))
 
 def capture_missing(ops, client, conv, paths, restored, save):

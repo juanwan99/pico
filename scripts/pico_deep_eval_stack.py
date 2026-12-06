@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
+API_PYTHON_ENV = ["-e", "PYTHONPATH=/app/services/orchestrator"]
 spec = importlib.util.spec_from_file_location("deep_lte", ROOT / "scripts/longtask-eval.py")
 lte = importlib.util.module_from_spec(spec); sys.modules[spec.name] = lte
 spec.loader.exec_module(lte)
@@ -82,11 +83,11 @@ def _remaining(deadline, cap=10):
     return min(cap, left)
 class _StackPico(lte.Pico):
     def workspace(self, conv):
-        return json.loads(subprocess.check_output(["docker", "exec", f"ruler-{self.stack}-api",
+        return json.loads(subprocess.check_output(["docker", "exec", *API_PYTHON_ENV, f"ruler-{self.stack}-api",
             "python", "-c", _WORKSPACE_PROBE, self.uid, conv], text=True, timeout=_remaining(self.release_by)))
     def _workspace_key(self, conv):
         if conv not in self.workspace_keys:
-            self.workspace_keys[conv] = subprocess.check_output(["docker", "exec",
+            self.workspace_keys[conv] = subprocess.check_output(["docker", "exec", *API_PYTHON_ENV,
                 f"ruler-{self.stack}-api", "python", "-c", _WORKSPACE_KEY + "print(key.path())",
                 self.uid, conv], text=True, timeout=_remaining(self.release_by)).strip()
         return self.workspace_keys[conv]
