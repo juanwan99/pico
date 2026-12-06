@@ -1,10 +1,12 @@
 **Execution queue:** [docs/EXECUTION-QUEUE.md](./EXECUTION-QUEUE.md)
 
-# 快模式冲刺（BINDING · 7 日）
+# 快模式冲刺（ARCHIVED · 7 日）
 
 ```
 DOC: docs/SPRINT-FAST.md
-STATUS: BINDING
+STATUS: ARCHIVED · 旧 7 日快模式，仅供考古，不作派工依据
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: 「② 执行窗可自合」「② 可代合」「SPRINT-FAST 代合授权」及「EXECUTION-QUEUE.md」「VALIDATION-QUEUE.md」队列认领的旧 7 日快模式均作废；正文原样留作历史，不作现行协作规范。
 START: 2026-07-31
 END: 2026-08-07（到期自动降级：恢复「黄档须总管合」，除非业主续期）
 OWNER: 总管 Grok · 业主拍板采纳 2026-07-31

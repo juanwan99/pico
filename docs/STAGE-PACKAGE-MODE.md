@@ -1,8 +1,10 @@
-# Pico 工作模式 · 阶段包（BINDING）
+# Pico 工作模式 · 阶段包（ARCHIVED）
 
 ```
 DOC: docs/STAGE-PACKAGE-MODE.md
-STATUS: BINDING — 业主 2026-08-02 对齐 edu-core 阶段包
+STATUS: ARCHIVED · 2026-08-02 旧阶段包协作约定，仅供考古，不作派工依据
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: 「阶段总计划 → 本窗自治执行 → 一份阶段成果包 → 业主验收」「其它并行写码窗停止」「1～2 次」阶段内部署建议及「只审阶段成果包」的旧阶段包约定均作废；正文原样留作历史，不作现行协作规范。
 SUPERSEDES: 默认多窗碎卡调度；日常「执行完毕审查」微观循环
 KEEPS: 真源纪律、红线、不自 PASS、Pi+DeepSeek 默认、Kimi 仅遗产回滚
 SEE: docs/AUTONOMOUS-GOAL.md（总目标 A–I 仍为成功定义）
