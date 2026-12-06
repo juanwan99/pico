@@ -162,6 +162,16 @@ class LedgerArtifactStore:
         stored, encoding, byte_size, digest = encode_artifact_payload(content)
         async with self._factory() as session:
             task = await self._task_for_write(session, principal, title)
+            if self._run_id:
+                existing = await session.scalar(
+                    select(ArtifactRow).where(
+                        ArtifactRow.run_id == self._run_id,
+                        ArtifactRow.title == title,
+                        ArtifactRow.content_sha256 == digest,
+                    ).limit(1)
+                )
+                if existing is not None:
+                    return self._write_dict(existing)
             explicit_folder = folder_id is not None and str(folder_id).strip() != ""
             if explicit_folder:
                 folder_id = str(folder_id).strip()
@@ -225,20 +235,7 @@ class LedgerArtifactStore:
                     commit=False,
                 )
             await session.commit()
-            out = {
-                "artifact_id": artifact.id,
-                "task_id": task.id,
-                "run_id": artifact.run_id,
-                "title": artifact.title,
-                "user_label": artifact.title,
-                "kind": artifact.kind,
-                "size": byte_size,
-                "byte_size": byte_size,
-                "content_encoding": encoding,
-                "content_sha256": digest,
-                "download_path": f"/v1/artifacts/{artifact.id}/content?download=true",
-                "folder_id": getattr(artifact, "folder_id", "") or "",
-            }
+            out = self._write_dict(artifact)
         # pico#1298: what Pico makes is a draft, not library material. It reaches
         # kb_search only after the teacher files it into the school (转存).
         try:
@@ -255,6 +252,23 @@ class LedgerArtifactStore:
         except Exception as exc:  # noqa: BLE001 — disk projection must not swallow the ledger
             logger.warning("owner-disk persist after write failed: %s", type(exc).__name__)
         return out
+
+    @staticmethod
+    def _write_dict(artifact: ArtifactRow) -> dict[str, Any]:
+        return {
+            "artifact_id": artifact.id,
+            "task_id": artifact.task_id,
+            "run_id": artifact.run_id,
+            "title": artifact.title,
+            "user_label": artifact.title,
+            "kind": artifact.kind,
+            "size": artifact.byte_size,
+            "byte_size": artifact.byte_size,
+            "content_encoding": artifact.content_encoding,
+            "content_sha256": artifact.content_sha256,
+            "download_path": f"/v1/artifacts/{artifact.id}/content?download=true",
+            "folder_id": getattr(artifact, "folder_id", "") or "",
+        }
 
     def _owned_artifacts(self, principal: Principal):
         stmt = (
