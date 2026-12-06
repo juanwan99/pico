@@ -53,6 +53,121 @@ async def _summary(factory, run_id="run-a"):
     return next(event.payload for event in events if event.type == "delivery.summary")
 
 
+@pytest.fixture
+async def artifact_api(ledger, monkeypatch):
+    from app import db
+    from app.auth import issue_test_token
+    from app.main import app
+    from app.settings import Settings, get_settings
+    from httpx import ASGITransport, AsyncClient
+
+    factory, _principal = ledger
+    settings = Settings.model_construct()
+
+    async def session_override():
+        async with factory() as session:
+            yield session
+
+    def auth(school="school-a", member="member-a", scopes=None):
+        token = issue_test_token(
+            school_id=school, membership_id=member, scopes=scopes or ["ai:read"],
+            settings=settings,
+        )
+        return {"Authorization": f"Bearer {token}"}
+
+    monkeypatch.setitem(app.dependency_overrides, db.get_session, session_override)
+    monkeypatch.setitem(app.dependency_overrides, get_settings, lambda: settings)
+    async with factory.begin() as session:
+        task = await session.get(TaskRow, "task-a")
+        task.conversation_id = "conversation-a"
+        other = await session.get(TaskRow, "task-b")
+        other.conversation_id = task.conversation_id
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        yield client, auth
+
+
+@pytest.mark.parametrize("url", [
+    "/v1/tasks/task-a", "/v1/artifacts?conversation_id=conversation-a",
+])
+@pytest.mark.parametrize("binary", [False, True], ids=["text", "binary"])
+async def test_api_version_selection_and_download_after_restore(ledger, artifact_api, url, binary):
+    factory, principal = ledger
+    client, auth = artifact_api
+    title = "Report.bin" if binary else "Report.txt"
+    contents = [b"original", b"revision", b"new revision"] if binary else [
+        "original", "revision", "new revision",
+    ]
+    store = LedgerArtifactStore(factory, run_id="run-a")
+    original = await store.write(principal, title=title, content=contents[0], kind="txt")
+    revision = await store.write(principal, title=title, content=contents[1], kind="txt")
+    appendix = await store.write(principal, title="Appendix.txt", content="appendix", kind="txt")
+    dates = {row.id: row.created_at.isoformat() for row in await _rows(factory, ArtifactRow)}
+
+    async def check_current(expected, content, expected_ids):
+        response = await client.get(url, headers=auth())
+        assert response.status_code == 200, response.text
+        artifacts = response.json()["artifacts"]
+        assert [item["id"] for item in artifacts] == expected_ids
+        # usePicoTaskLedger's latestArtifactsByFilename keeps the first same-name item.
+        selected = next(item for item in artifacts if item["title"].strip().lower() == title.lower())
+        assert selected["id"] == expected["artifact_id"]
+        downloaded = await client.get(selected["download_path"], headers=auth())
+        assert downloaded.status_code == 200, downloaded.text
+        assert downloaded.content == (content if binary else content.encode())
+        assert downloaded.headers["x-pico-content-sha256"] == expected["content_sha256"]
+        for item in artifacts:
+            if item["id"] in dates:
+                assert item["created_at"] == dates[item["id"]]
+
+    original_id, revision_id = original["artifact_id"], revision["artifact_id"]
+    appendix_id = appendix["artifact_id"]
+    await check_current(revision, contents[1], [appendix_id, revision_id, original_id])
+    restored = await store.write(principal, title=title, content=contents[0], kind="txt")
+    assert restored == original
+    await check_current(original, contents[0], [original_id, appendix_id, revision_id])
+    # A later selection and then a new version must each become current.
+    await store.write(principal, title=title, content=contents[1], kind="txt")
+    await check_current(revision, contents[1], [revision_id, original_id, appendix_id])
+    newest = await store.write(principal, title=title, content=contents[2], kind="txt")
+    await check_current(newest, contents[2], [
+        newest["artifact_id"], revision_id, original_id, appendix_id,
+    ])
+    assert len([e for e in await _rows(factory, EventRow) if e.type == "artifact.created"]) == 4
+
+
+async def test_api_selection_is_owned_and_empty_lists_stay_empty(ledger, artifact_api):
+    factory, principal = ledger
+    client, auth = artifact_api
+    task_url = "/v1/tasks/task-a"
+    conversation_url = "/v1/artifacts?conversation_id=conversation-a"
+    for url in (task_url, conversation_url):
+        response = await client.get(url, headers=auth())
+        assert response.status_code == 200
+        assert response.json()["artifacts"] == []
+    store = LedgerArtifactStore(factory, run_id="run-a")
+    original = await store.write(principal, title="Report.txt", content="original", kind="txt")
+    await store.write(principal, title="Report.txt", content="revision", kind="txt")
+    await store.write(principal, title="Report.txt", content="original", kind="txt")
+    other = SimpleNamespace(school_id="school-a", membership_id="member-b", scopes=["ai:run"])
+    other_file = await LedgerArtifactStore(factory, run_id="other-owner").write(
+        other, title="Report.txt", content="other owner's file", kind="txt",
+    )
+    for scopes in (["ai:read"], ["ai:read", "ai:admin"]):
+        for url in (task_url, conversation_url):
+            response = await client.get(url, headers=auth(scopes=scopes))
+            assert response.status_code == 200
+            artifacts = response.json()["artifacts"]
+            assert artifacts[0]["id"] == original["artifact_id"]
+            assert other_file["artifact_id"] not in {item["id"] for item in artifacts}
+    own_other = await client.get(conversation_url, headers=auth(member="member-b"))
+    assert [item["id"] for item in own_other.json()["artifacts"]] == [other_file["artifact_id"]]
+    for headers in (auth(member="member-b"), auth(school="school-b")):
+        assert (await client.get(task_url, headers=headers)).status_code == 404
+        assert (await client.get(original["download_path"], headers=headers)).status_code == 404
+    cross_school = await client.get(conversation_url, headers=auth(school="school-b"))
+    assert cross_school.json()["artifacts"] == []
+
+
 @pytest.mark.parametrize("content", ["report body", b"report bytes"])
 async def test_same_run_title_and_digest_reuses_row_and_event(ledger, content):
     factory, principal = ledger

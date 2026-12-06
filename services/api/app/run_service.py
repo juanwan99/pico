@@ -13,7 +13,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
-from app.artifact_store import LedgerArtifactStore
+from app.artifact_store import LedgerArtifactStore, artifact_version_time
 from app.auth import Principal, payer_for
 from app.db import (
     ArtifactRow,
@@ -1083,7 +1083,7 @@ async def list_artifacts_for_task(
     result = await session.execute(
         select(ArtifactRow)
         .where(ArtifactRow.task_id == task_id)
-        .order_by(ArtifactRow.created_at.desc())
+        .order_by(artifact_version_time().desc())
     )
     return list(result.scalars().all())
 
@@ -1136,7 +1136,7 @@ async def list_artifacts_for_conversation(
             TaskRow.membership_id == principal.membership_id,
             TaskRow.conversation_id == cid,
         )
-        .order_by(ArtifactRow.created_at.desc())
+        .order_by(artifact_version_time().desc())
         .limit(max(1, min(int(limit or 80), 200)))
     )
     return list(result.scalars().all())

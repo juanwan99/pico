@@ -100,6 +100,21 @@ def decode_artifact_payload(inline: str | None, encoding: str | None) -> bytes:
     return payload.encode("utf-8")
 
 
+def artifact_version_time():
+    """Order current versions from the ledger without changing creation history."""
+    selected_at = (
+        select(func.max(EventRow.created_at))
+        .where(
+            EventRow.run_id == ArtifactRow.run_id,
+            EventRow.type == "artifact.selected",
+            func.json_extract(EventRow.payload_json, "$.artifact_id") == ArtifactRow.id,
+        )
+        .correlate(ArtifactRow)
+        .scalar_subquery()
+    )
+    return func.coalesce(selected_at, ArtifactRow.created_at)
+
+
 class LedgerArtifactStore:
     """Persist tools as tenant + membership scoped Artifact rows."""
 
@@ -181,7 +196,7 @@ class LedgerArtifactStore:
                     self._owned_artifacts(principal)
                     .with_only_columns(ArtifactRow.id)
                     .where(ArtifactRow.title == title)
-                    .order_by(self._version_time().desc())
+                    .order_by(artifact_version_time().desc())
                     .limit(1)
                 )
                 if current_id != artifact.id:
@@ -310,21 +325,6 @@ class LedgerArtifactStore:
         return stmt
 
     @staticmethod
-    def _version_time():
-        # The ledger records version selection separately from immutable creation time.
-        selected_at = (
-            select(func.max(EventRow.created_at))
-            .where(
-                EventRow.run_id == ArtifactRow.run_id,
-                EventRow.type == "artifact.selected",
-                func.json_extract(EventRow.payload_json, "$.artifact_id") == ArtifactRow.id,
-            )
-            .correlate(ArtifactRow)
-            .scalar_subquery()
-        )
-        return func.coalesce(selected_at, ArtifactRow.created_at)
-
-    @staticmethod
     def _artifact_dict(artifact: ArtifactRow, *, content: bool) -> dict[str, Any]:
         encoding = getattr(artifact, "content_encoding", None) or ENCODING_UTF8
         byte_size = int(getattr(artifact, "byte_size", 0) or 0)
@@ -388,7 +388,7 @@ class LedgerArtifactStore:
                 self._owned_artifacts(principal)
                 .where(ArtifactRow.title == title)
                 .where(ArtifactRow.kind.notin_(("edu_excerpt", "kb_text")))
-                .order_by(self._version_time().desc())
+                .order_by(artifact_version_time().desc())
             )
         async with self._factory() as session:
             result = await session.execute(statement.limit(1))
@@ -404,7 +404,7 @@ class LedgerArtifactStore:
         statement = (
             self._owned_artifacts(principal)
             .options(defer(ArtifactRow.inline, raiseload=True))
-            .order_by(self._version_time().desc())
+            .order_by(artifact_version_time().desc())
         )
         async with self._factory() as session:
             result = await session.execute(statement.limit(limit))
@@ -422,7 +422,7 @@ class LedgerArtifactStore:
                 ArtifactRow.id, ArtifactRow.title, ArtifactRow.run_id, ArtifactRow.created_at
             )
             .where(ArtifactRow.run_id == run_id)
-            .order_by(self._version_time().desc())
+            .order_by(artifact_version_time().desc())
         )
         if exclude_kinds:
             statement = statement.where(ArtifactRow.kind.notin_(exclude_kinds))
