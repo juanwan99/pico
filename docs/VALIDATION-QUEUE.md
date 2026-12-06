@@ -4,7 +4,9 @@
 
 ```
 DOC: docs/VALIDATION-QUEUE.md
-STATUS: BINDING
+STATUS: ARCHIVED · 旧验证窗派工队列，仅供考古，不作派工依据
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: 「验证窗自动任务每 N 分钟 git pull」「有 OPEN 且门槛满足」「context_reset: false」及「③ 的 inbox」旧队列派工约定均作废；正文原样留作历史，不作现行协作规范。
 ROLE: ③ 验证窗 / 本地 heartbeat **唯一派工入口**
 WRITER: ① 总管（Grok）更新本文件并合 main（或绿档代合）
 EXEC: ③ 每轮只读 **本文件 + 所列 PR**，禁止只靠聊天

@@ -71,7 +71,7 @@ Raising only `MAX_SECONDS` without detach/checkpoint is **out of scope / reject*
 ### 6. Deploy / drain
 
 - **Page close**: safe (detach).
-- **Deploy/restart 现状**：部署脚本先等在飞任务排空（默认 900s），超时仍继续切换；API 停机再等 45s，未完成的 owner 会被取消。启动时仅符合 §5 条件的工作区 run 自动续跑，其他孤儿收成 cancelled / failed，发版仍可能打断任务（`scripts/prod-update.impl.sh:251`、`scripts/prod-update.impl.sh:257`；`services/api/app/main.py:194`；`services/api/app/run_service.py:77`、`services/api/app/run_service.py:410`；`services/api/app/run_resume.py:153`）。
+- **Deploy/restart 现状**：部署脚本先等在飞任务排空（默认 900s），超时仍继续切换；API 停机再等 45s，未完成的 owner 会被取消。启动时仅符合 §5 条件的工作区 run 自动续跑，其他孤儿收成 cancelled / failed，发版仍可能打断任务（`scripts/prod-update.impl.sh:251`、`scripts/prod-update.impl.sh:267`；`services/api/app/main.py:194`；`services/api/app/run_service.py:77`、`services/api/app/run_service.py:410`；`services/api/app/run_resume.py:153`）。
 - **目标 · 未做到**：LAW §3b C / TRUTH-FREEZE P0e 的「部署不杀在飞任务；中断用 Pi `--session` 续跑」仍未全部做到。已有条件式续跑不等于部署连续性保证；实测与修复跟踪见 juanwan99/edu-core#8062 / juanwan99/edu-core#8074。
 - No multi-region HA / 8h SLA in this package.
 

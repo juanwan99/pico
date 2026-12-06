@@ -2,7 +2,9 @@
 
 ```
 DOC: docs/PARALLEL-SPRINT-PLAN.md
-STATUS: BINDING-v2 · 业主 2026-07-30 确认跳过二审并授权开跑
+STATUS: ARCHIVED · 2026-07-30 旧并行冲刺计划，仅供考古，不作派工依据
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: 「并行轨道」「共享文件 lease」「夜间 6h 卡」及「N1 / N3 / N5」旧排程部署约定均作废；正文原样留作历史，不作现行协作规范。
           执行从 N1 夜卡开始；ADR-SKILL 仍为 N2 硬前置（N1 不依赖）
 DATE: 2026-07-30
 REPO: juanwan99/pico ONLY

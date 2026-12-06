@@ -2,7 +2,9 @@
 
 ```
 DOC: docs/NIGHT-CARD-POLICY.md
-STATUS: BINDING 操作策略
+STATUS: ARCHIVED · 旧夜卡操作策略，仅供考古，不作派工依据
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: 「设计打满约 6h」「主目标 + ≥3 强制加厚包 + 储备包」「默认夜末部署」的旧夜卡规则均作废；正文原样留作历史，不作现行协作规范。
 DATE: 2026-07-30
 WHY: 原 6h 卡常 10–90min 收工；需提高吞吐，同时保留 HARD 红线
 RACI: docs/RACI-GROK-CODEX.md（总控=Grok 规划审查 · 执行=Codex）

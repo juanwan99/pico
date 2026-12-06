@@ -1,8 +1,10 @@
-# 总目标自治模式（BINDING）
+# 总目标自治模式（ARCHIVED）
 
 ```
 DOC: docs/AUTONOMOUS-GOAL.md
-STATUS: BINDING — 业主 2026-08-02 起用：agent 自跑自测，业主只管终局验收
+STATUS: ARCHIVED · 2026-08-02 旧协作约定，仅供考古，不作派工依据
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: 「窗1/4」「窗2/3」多窗分工及「自治循环」「OWNER ACCEPTANCE」旧验收包流程均作废；正文原样留作历史，不作现行协作规范。
 REPO: juanwan99/pico ONLY
 PROD: https://pico.aivia.asia
 ORG: docs/STAGE-PACKAGE-MODE.md（BINDING 单窗阶段包）

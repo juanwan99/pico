@@ -1,8 +1,10 @@
-# 上下文策略（执行/验证窗 · BINDING）
+# 上下文策略（执行/验证窗 · ARCHIVED）
 
 ```
 DOC: docs/CONTEXT-POLICY.md
-STATUS: BINDING
+STATUS: ARCHIVED · 旧协作约定，仅供考古，不作派工依据
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: 默认「不清理上下文」「context_reset: false」及「仅总管显式要求」才清理的旧约定均作废；正文原样留作历史，不作现行协作规范。
 DATE: 2026-07-31
 ```
 

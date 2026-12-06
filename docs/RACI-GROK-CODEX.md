@@ -4,7 +4,9 @@
 
 ```
 DOC: docs/RACI-GROK-CODEX.md
-STATUS: BINDING
+STATUS: ARCHIVED · 旧 RACI 协作约定，仅供考古，不作派工依据
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: 「总管（Grok）」「写入（Codex）」固定分工、「总管合」门禁、「黄档」代合及「夜间长任务（打满约 6h）」的旧 RACI 约定均作废；正文原样留作历史，不作现行协作规范。
 FAST: docs/SPRINT-FAST.md（7 日黄档代合 · 见该文 END）
 DATE: 2026-07-30
 TRUTH: GitHub PR/SHA/CI/DEPLOYED（OneFlow）
