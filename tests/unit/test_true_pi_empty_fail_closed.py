@@ -413,3 +413,87 @@ async def test_only_pico_hands_ran_no_landing_and_box_stops_after_reply(monkeypa
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     assert transport._closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settle", ["agent_end", "agent_settled"])
+async def test_first_empty_turn_fails_without_resume_or_cached_text(settle) -> None:
+    empty = {"role": "assistant", "content": [], "stopReason": "stop"}
+    events = []
+
+    async def emit(k, p):
+        events.append((k, p))
+
+    transport = FakeTransport(
+        scripted=[
+            {"type": "agent_start"},
+            {"type": "turn_start"},
+            {"type": "message_end", "message": empty},
+            {"type": "turn_end", "message": empty},
+            {"type": settle},
+        ],
+        assistant_text="上一轮缓存的回复",
+    )
+    result = await run_true_pi_agent(
+        prompt="继续", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+        transport=transport,
+    )
+    assert result.status == "failed" and result.code == "pi.empty_response"
+    assert result.error and result.final_text == ""
+    assert not [p for k, p in events if k in {"run.resume", "message.delta"}]
+
+
+@pytest.mark.asyncio
+async def test_empty_turn_waits_for_pi_retry_and_accepts_recovery() -> None:
+    state = EventMapState(tool_calls=1, final_parts=["先整理材料。"])
+    events = []
+
+    async def emit(k, p):
+        events.append((k, p))
+
+    empty = {"role": "assistant", "content": [], "stopReason": "stop"}
+    await map_event(RpcEvent({"type": "turn_end", "message": empty}), emit=emit, state=state)
+    assert not state.provider_error and not state.settled
+    await map_event(
+        RpcEvent({"type": "agent_end", "willRetry": True, "messages": [empty]}),
+        emit=emit, state=state,
+    )
+    assert not state.provider_error and not state.settled
+    done = _answer_assistant("完成。")
+    await map_event(RpcEvent({"type": "turn_end", "message": done}), emit=emit, state=state)
+    await map_event(
+        RpcEvent({"type": "agent_end", "willRetry": False, "messages": [empty, done]}),
+        emit=emit, state=state,
+    )
+    assert state.settled and state.provider_error is None
+    assert state.final_parts[-1] == "完成。"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settle", ["agent_end", "agent_settled"])
+@pytest.mark.parametrize("tool_only", [False, True])
+@pytest.mark.parametrize("explicit_error", [False, True])
+async def test_later_turn_clears_only_recovered_empty_error(
+    settle, tool_only, explicit_error
+) -> None:
+    state = EventMapState()
+
+    async def emit(_k, _p):
+        return None
+
+    empty = _usage_limit_assistant() if explicit_error else {
+        "role": "assistant", "content": [], "stopReason": "stop",
+    }
+    await map_event(RpcEvent({"type": "turn_end", "message": empty}), emit=emit, state=state)
+    await map_event(RpcEvent({"type": settle}), emit=emit, state=state)
+    assert state.provider_error
+    state.settled = False  # Plan-mode holds the first end while Execute follows.
+    done = _answer_assistant("完成。")
+    if tool_only:
+        done["content"] = [{"type": "toolCall", "id": "w1", "name": "write", "arguments": {}}]
+    await map_event(RpcEvent({"type": "message_end", "message": done}), emit=emit, state=state)
+    await map_event(
+        RpcEvent({"type": settle, "messages": [empty, done]}), emit=emit, state=state,
+    )
+    assert state.settled
+    assert state.provider_error == (_USAGE_LIMIT if explicit_error else None)
