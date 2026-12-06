@@ -22,7 +22,7 @@ set -euo pipefail
 REMOTE="${PICO_BACKUP_REMOTE:-gdrive:pico-backup}"
 PROXY="${PICO_BACKUP_PROXY:-http://127.0.0.1:7893}"
 KEEP_DAYS="${PICO_BACKUP_KEEP_DAYS:-15}"
-WORK="${PICO_BACKUP_WORK:-$HOME/var/pico-backup-work}"
+WORK="${PICO_BACKUP_WORK:-/data/ops/pico-backup-work}"
 KEEP_DIR="${PICO_BACKUP_KEEP_DIR:-/data/ops/pico-backup-keep}"
 LOG_DIR="${PICO_BACKUP_LOG_DIR:-$HOME/logs}"
 STATUS_JSON="${PICO_BACKUP_STATUS_JSON:-$LOG_DIR/pico-backup-status.json}"
@@ -272,15 +272,22 @@ latest_complete() {
 }
 
 cmd_drill() {
-  local corrupt="${1:-}" latest dir img_api img_meili out n f part base
+  local corrupt="${1:-}" latest dir img_api img_meili out n f part base api_container
+  local root_gb work_gb min_root min_work
   [[ "$corrupt" == --corrupt ]] && CORRUPT=armed
-  API="$(resolve_api_container)" || drill_fail "no running pico-api container"
+  resolve_api_container >/dev/null || drill_fail "no running pico-api container"
+  min_root="${PICO_BACKUP_DRILL_MIN_ROOT_GB:-20}"
+  min_work="${PICO_BACKUP_DRILL_MIN_WORK_GB:-30}"
+  root_gb="$(df -BG --output=avail / | tail -1 | tr -d '[:space:]G')" || drill_fail "df /"
+  [[ "$root_gb" -ge "$min_root" ]] || drill_fail "/: available ${root_gb}GB < minimum ${min_root}GB"
+  work_gb="$(df -BG --output=avail "$WORK" | tail -1 | tr -d '[:space:]G')" || drill_fail "df $WORK"
+  [[ "$work_gb" -ge "$min_work" ]] || drill_fail "$WORK: available ${work_gb}GB < minimum ${min_work}GB"
   export https_proxy="$PROXY" HTTPS_PROXY="$PROXY"
   latest="$(latest_complete 2>/dev/null)" || true
   [[ -n "$latest" ]] || drill_fail "no complete backup on $REMOTE"
   dir="$WORK/drill-$latest"
   rm -rf "$WORK"/drill-* && mkdir -p "$dir"
-  trap "$(printf 'rm -rf -- %q' "$dir"); docker rm -f pico-drill-mongo pico-drill-meili >/dev/null 2>&1 || true" EXIT
+  trap "docker rm -fv pico-drill-mongo pico-drill-meili >/dev/null 2>&1 || true; $(printf 'rm -rf -- %q' "$dir")" EXIT
   rclone_cmd copy "$REMOTE/$latest" "$dir" || drill_fail "download $latest"
   for part in "$dir"/*.part-000; do
     [[ -e "$part" ]] || continue
@@ -298,7 +305,9 @@ cmd_drill() {
   (cd "$dir" && sha256sum -c --quiet SHA256SUMS) || drill_fail "sha256 mismatch in $latest"
   log "drill $latest: sha256 ok"
 
-  docker run -d --rm --name pico-drill-mongo --network none mongo:7 >/dev/null || drill_fail "start mongo"
+  mkdir -p "$dir/mongo-db"
+  docker run -d --rm --name pico-drill-mongo --network none \
+    -v "$dir/mongo-db:/data/db" --user "$(id -u):$(id -g)" mongo:7 >/dev/null || drill_fail "start mongo"
   for _ in $(seq 1 30); do
     docker exec pico-drill-mongo mongosh --quiet --eval 'db.runCommand({ping:1}).ok' 2>/dev/null | grep -qx 1 && break
     sleep 2
@@ -312,7 +321,8 @@ cmd_drill() {
   log "drill mongo: $out"
 
   gunzip -c "$dir/pico.db.gz" >"$dir/pico.db" || drill_fail "gunzip pico.db"
-  img_api="$(docker inspect -f '{{.Config.Image}}' "$API")"
+  api_container="$(resolve_api_container)" || drill_fail "no running pico-api container"
+  img_api="$(docker inspect -f '{{.Config.Image}}' "$api_container")"
   out="$(docker run --rm --network none -v "$dir/pico.db:/x.db:ro" "$img_api" python3 -c '
 import sqlite3
 c = sqlite3.connect("file:/x.db?mode=ro", uri=True)
@@ -329,8 +339,10 @@ raise SystemExit(0 if qc == "ok" and runs > 0 else 1)')" || drill_fail "pico.db:
   done
 
   img_meili="$(docker inspect -f '{{.Config.Image}}' "$MEILI")"
+  mkdir -p "$dir/meili-db"
   docker run -d --rm --name pico-drill-meili --network none -v "$dir/meili.dump:/d.dump:ro" \
-    "$img_meili" meilisearch --import-dump /d.dump --db-path /tmp/drill-db --master-key drill-only-key >/dev/null \
+    -v "$dir/meili-db:/meili_data" --user "$(id -u):$(id -g)" \
+    "$img_meili" meilisearch --import-dump /d.dump --db-path /meili_data/db --master-key drill-only-key >/dev/null \
     || drill_fail "start meili"
   out=""
   # 72k documents took 9 min to import on 10-15; leave room for growth (30 min).

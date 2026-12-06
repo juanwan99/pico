@@ -91,15 +91,21 @@ def test_backup_timeout_leaves_room() -> None:
 
 def _run_backup(
     tmp_path: Path, fail_step: str = "", *, command="run", names="pico-pico-api-26\n",
-    override="", ps_rc=0,
+    override="", ps_rc=0, disk_gb=(100, 100), min_gb=None,
+    names_after_download=None, corrupt=False,
 ) -> subprocess.CompletedProcess[str]:
     commands = {
         "curl": "exit 0\n",
         "docker": """
 set -eu
 printf '%s\n' "$*" >>"$BACKUP_TEST_DOCKER_LOG"
+printf 'docker %s\n' "$*" >>"$BACKUP_TEST_EVENTS"
 if [[ "$1" == ps ]]; then
-  printf '%s' "$BACKUP_TEST_NAMES"
+  if [[ -f "$BACKUP_TEST_CURRENT_NAMES" ]]; then
+    cat "$BACKUP_TEST_CURRENT_NAMES"
+  else
+    printf '%s' "$BACKUP_TEST_NAMES"
+  fi
   exit "$BACKUP_TEST_PS_RC"
 fi
 if [[ "$1" == inspect ]]; then echo fixture-image; exit 0; fi
@@ -111,6 +117,9 @@ if [[ "$*" == *'/stats'* ]]; then echo '{"indexes":{"fixture":{"numberOfDocument
 if [[ "$1" == run ]]; then
   for arg; do
     case "$arg" in
+      */mongo-db:/data/db|*/meili-db:/meili_data)
+        test -d "${arg%%:*}"
+        ;;
       type=bind,source=*,target=/backup)
         dir="${arg#type=bind,source=}"
         printf 'snapshot\n' >"${dir%,target=/backup}/pico.db"
@@ -121,11 +130,28 @@ else
   printf 'fixture\n'
 fi
 """,
+        "df": """
+printf '%s\n' "$*" >>"$BACKUP_TEST_DF_LOG"
+[[ "$1 $2" == '-BG --output=avail' ]] || exit 3
+if [[ "$3" == / ]]; then available="$BACKUP_TEST_ROOT_GB"; else
+  [[ "$3" == "$PICO_BACKUP_WORK" ]] || exit 4
+  available="$BACKUP_TEST_WORK_GB"
+fi
+printf 'Avail\n%6sG\n' "$available"
+""",
+        "rm": """
+printf 'rm %s\n' "$*" >>"$BACKUP_TEST_EVENTS"
+command -p rm "$@"
+""",
         "rclone": """
+printf '%s\n' "$*" >>"$BACKUP_TEST_RCLONE_LOG"
 if [[ "$1" == lsf ]]; then echo fixture/COMPLETE; exit 0; fi
 shift 12
 if [[ "$1" == copy && "$2" == gdrive:* ]]; then
   cp "$BACKUP_TEST_RESTORE/"* "$3/"
+  if [[ "$BACKUP_TEST_SWITCH_API" == 1 ]]; then
+    printf '%s' "$BACKUP_TEST_NAMES_AFTER_DOWNLOAD" >"$BACKUP_TEST_CURRENT_NAMES"
+  fi
 fi
 if [[ "$1" == "$BACKUP_TEST_FAIL_STEP" ]]; then
   exit 1
@@ -148,6 +174,7 @@ fi
     for name in ("pico-data.tgz", "teacher-disks.tgz", "librechat-files.tgz"):
         with tarfile.open(restore / name, "w:gz") as archive:
             archive.add(env_file, arcname="fixture")
+    (restore / "meili.dump").write_text("fixture dump\n")
     (restore / "SHA256SUMS").write_text("".join(
         f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n"
         for f in restore.iterdir()
@@ -157,6 +184,16 @@ fi
         "PICO_BACKUP_API_CONTAINER": override,
         "PICO_BACKUP_DRILL_STATUS": str(tmp_path / "drill-status.json"),
         "BACKUP_TEST_RESTORE": str(restore),
+        "BACKUP_TEST_EVENTS": str(tmp_path / "events.log"),
+        "BACKUP_TEST_RCLONE_LOG": str(tmp_path / "rclone.log"),
+        "BACKUP_TEST_DF_LOG": str(tmp_path / "df.log"),
+        "BACKUP_TEST_ROOT_GB": str(disk_gb[0]),
+        "BACKUP_TEST_WORK_GB": str(disk_gb[1]),
+        "PICO_BACKUP_DRILL_MIN_ROOT_GB": str(min_gb[0]) if min_gb else "",
+        "PICO_BACKUP_DRILL_MIN_WORK_GB": str(min_gb[1]) if min_gb else "",
+        "BACKUP_TEST_CURRENT_NAMES": str(tmp_path / "current-api"),
+        "BACKUP_TEST_SWITCH_API": str(int(names_after_download is not None)),
+        "BACKUP_TEST_NAMES_AFTER_DOWNLOAD": names_after_download or "",
         "BACKUP_TEST_NAMES": names,
         "BACKUP_TEST_PS_RC": str(ps_rc),
         "BACKUP_TEST_DOCKER_LOG": str(tmp_path / "docker.log"),
@@ -174,7 +211,8 @@ fi
         "BACKUP_TEST_FAIL_STEP": fail_step,
     }
     return subprocess.run(
-        ["bash", SCRIPT, command], env=env, capture_output=True, text=True, check=False
+        ["bash", SCRIPT, command, *(["--corrupt"] if corrupt else [])],
+        env=env, capture_output=True, text=True, check=False,
     )
 
 
@@ -264,3 +302,135 @@ def test_backup_watch_does_not_call_docker(tmp_path):
     result = _run_backup(tmp_path, command="watch", names="", ps_rc=1)
     assert result.returncode == 0
     assert not (tmp_path / "docker.log").exists()
+
+
+@pytest.mark.parametrize("override", ["", "/tmp/backup-work-override"])
+def test_backup_work_default_and_override(override):
+    header = SCRIPT.read_text().split("\numask 077", 1)[0]
+    result = subprocess.run(
+        ["bash", "-c", header + '\nprintf "%s" "$WORK"'],
+        env={**os.environ, "PICO_BACKUP_WORK": override},
+        capture_output=True, text=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == (override or "/data/ops/pico-backup-work")
+
+
+@pytest.mark.parametrize(
+    ("disk_gb", "min_gb"),
+    [((25, 35), None), ((20, 30), None), ((19, 29), (19, 29))],
+)
+def test_drill_space_at_or_above_threshold_passes(tmp_path, disk_gb, min_gb):
+    result = _run_backup(tmp_path, command="drill", disk_gb=disk_gb, min_gb=min_gb)
+    assert result.returncode == 0, (tmp_path / "logs/pico-backup.log").read_text()
+    assert json.loads((tmp_path / "drill-status.json").read_text())["state"] == "OK"
+    assert (tmp_path / "df.log").read_text().splitlines() == [
+        "-BG --output=avail /", f"-BG --output=avail {tmp_path / 'work'}",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("disk_gb", "min_gb", "short_path", "available", "minimum"),
+    [
+        ((15, 40), None, "/", 15, 20),
+        ((25, 20), None, "work", 20, 30),
+        ((25, 40), (26, 30), "/", 25, 26),
+        ((25, 40), (20, 41), "work", 40, 41),
+    ],
+)
+def test_drill_low_space_stops_before_remote_and_containers(
+    tmp_path, disk_gb, min_gb, short_path, available, minimum,
+):
+    result = _run_backup(tmp_path, command="drill", disk_gb=disk_gb, min_gb=min_gb)
+    assert result.returncode == 1
+    status = json.loads((tmp_path / "drill-status.json").read_text())
+    assert status["state"] == "FAIL"
+    path = str(tmp_path / "work") if short_path == "work" else "/"
+    assert path in status["detail"]
+    assert f"{available}GB" in status["detail"] and f"{minimum}GB" in status["detail"]
+    assert not (tmp_path / "rclone.log").exists()
+    assert not any(
+        c.startswith("run ") for c in (tmp_path / "docker.log").read_text().splitlines()
+    )
+
+
+@pytest.mark.parametrize("disk_gb", [(15, 40), (25, 20)])
+@pytest.mark.parametrize("existing_status", [False, True])
+def test_corrupt_probe_low_space_leaves_official_status_untouched(
+    tmp_path, disk_gb, existing_status,
+):
+    status_path = tmp_path / "drill-status.json"
+    previous = '{"state":"OK","detail":"previous drill"}\n'
+    if existing_status:
+        status_path.write_text(previous)
+    result = _run_backup(tmp_path, command="drill", disk_gb=disk_gb, corrupt=True)
+    assert result.returncode == 1
+    log = (tmp_path / "logs/pico-backup.log").read_text()
+    assert "CORRUPT_PROBE_ERROR" in log and "flipped one byte" not in log
+    if existing_status:
+        assert status_path.read_text() == previous
+    else:
+        assert not status_path.exists()
+    assert not (tmp_path / "rclone.log").exists()
+    assert not any(
+        c.startswith("run ") for c in (tmp_path / "docker.log").read_text().splitlines()
+    )
+
+
+@pytest.mark.parametrize("fail_step", ["", "copy"])
+def test_drill_removes_containers_and_volumes_before_work_directory(tmp_path, fail_step):
+    result = _run_backup(tmp_path, fail_step, command="drill")
+    assert result.returncode == (1 if fail_step else 0)
+    events = (tmp_path / "events.log").read_text().splitlines()
+    assert events[-2:] == [
+        "docker rm -fv pico-drill-mongo pico-drill-meili",
+        f"rm -rf -- {tmp_path / 'work/drill-fixture'}",
+    ]
+    assert not (tmp_path / "work/drill-fixture").exists()
+
+
+def test_drill_database_bind_mounts_and_user(tmp_path):
+    result = _run_backup(tmp_path, command="drill")
+    assert result.returncode == 0, (tmp_path / "logs/pico-backup.log").read_text()
+    commands = (tmp_path / "docker.log").read_text().splitlines()
+    mongo = next(c for c in commands if c.startswith("run ") and "--name pico-drill-mongo" in c)
+    meili = next(c for c in commands if c.startswith("run ") and "--name pico-drill-meili" in c)
+    directory = tmp_path / "work/drill-fixture"
+    assert f"-v {directory}/mongo-db:/data/db" in mongo
+    assert f"-v {directory}/meili-db:/meili_data" in meili
+    assert "--db-path /meili_data/db " in meili
+    assert "--db-path /tmp/drill-db" not in meili
+    assert ":/drill-db" not in meili
+    for command in (mongo, meili):
+        assert f"--user {os.getuid()}:{os.getgid()} " in command
+
+
+@pytest.mark.parametrize("names_after_download", ["pico-pico-api-27\n", ""])
+def test_drill_resolves_current_api_after_download(tmp_path, names_after_download):
+    result = _run_backup(tmp_path, command="drill", names_after_download=names_after_download)
+    commands = (tmp_path / "docker.log").read_text().splitlines()
+    assert sum(c.startswith("ps ") for c in commands) == 2
+    status = json.loads((tmp_path / "drill-status.json").read_text())
+    if names_after_download:
+        assert result.returncode == 0, (tmp_path / "logs/pico-backup.log").read_text()
+        assert status["state"] == "OK"
+        assert "inspect -f {{.Config.Image}} pico-pico-api-27" in commands
+    else:
+        assert result.returncode == 1
+        assert status["state"] == "FAIL" and "no running pico-api container" in status["detail"]
+    assert "inspect -f {{.Config.Image}} pico-pico-api-26" not in commands
+
+
+def test_drill_explicit_api_override_survives_download(tmp_path):
+    result = _run_backup(
+        tmp_path, command="drill", override="custom-api", names_after_download="", ps_rc=1,
+    )
+    assert result.returncode == 0, (tmp_path / "logs/pico-backup.log").read_text()
+    commands = (tmp_path / "docker.log").read_text().splitlines()
+    assert not any(c.startswith("ps ") for c in commands)
+    assert "inspect -f {{.Config.Image}} custom-api" in commands
+
+
+def test_drill_timer_runs_sunday_after_daily_backup():
+    timer = SCRIPT.parents[1] / "deploy/systemd/pico-backup-drill.timer"
+    assert "OnCalendar=Sun *-*-* 13:00:00" in timer.read_text()
