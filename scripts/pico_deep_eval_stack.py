@@ -13,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
+import httpx
+
 ROOT = Path(__file__).resolve().parents[1]
 API_PYTHON_ENV = ["-e", "PYTHONPATH=/app/services/orchestrator"]
 spec = importlib.util.spec_from_file_location("deep_lte", ROOT / "scripts/longtask-eval.py")
@@ -130,14 +132,23 @@ class _StackPico(lte.Pico):
         started = time.monotonic(); deadline = min(started + 60, self.release_by)
         while True:
             if (left := deadline - time.monotonic()) <= 0: raise TimeoutError("billing unknown")
-            response = self.monitor.client.get(f"{self.base}/v1/usage/points", headers=self.headers, params={"run_id": rid}, timeout=min(5, left))
-            response.raise_for_status(); bill = response.json()
-            if bill["points"] is not None: return bill
-            if status in {"failed", "cancelled", "canceled"} and time.monotonic() - started >= no_usage_grace_s:
-                response = self.monitor.client.get(f"{self.base}/v1/usage/events", headers=self.headers, params={"limit": 200}, timeout=_remaining(deadline, 5))
-                response.raise_for_status()
-                if not any(ev.get("run_id") == rid for ev in response.json()["events"]):
-                    return {"phase": "none", "points": "0", "wallet": False, "run_id": rid, "events": 0}
+            try:
+                response = self.monitor.client.get(f"{self.base}/v1/usage/points", headers=self.headers, params={"run_id": rid}, timeout=min(5, left))
+                response.raise_for_status(); bill = response.json()
+                if bill["points"] is not None: return bill
+                if status in {"failed", "cancelled", "canceled"} and time.monotonic() - started >= no_usage_grace_s:
+                    response = self.monitor.client.get(f"{self.base}/v1/usage/events", headers=self.headers, params={"limit": 200}, timeout=_remaining(deadline, 5))
+                    response.raise_for_status()
+                    matched = [ev for ev in response.json()["events"] if ev.get("run_id") == rid]
+                    if all(ev.get("points") is None and
+                           (ev.get("extra") or {}).get("fail_without_usage") is True
+                           for ev in matched):
+                        return {"phase": "none", "points": "0", "wallet": False,
+                                "run_id": rid, "events": len(matched)}
+            except (httpx.TimeoutException, TimeoutError) as exc:
+                # Include _remaining expiry between requests in the billing deadline.
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("billing unknown") from exc
             threading.Event().wait(min(.1, deadline - time.monotonic()))
 def _active_seconds(events):
     # Each restart creates a fresh TurnTiming origin for the same run_id.
