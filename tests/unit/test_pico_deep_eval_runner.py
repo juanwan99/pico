@@ -481,6 +481,112 @@ def test_n_group_cancel_interrupts_wait(driver, offline, tmp_path, doc, gate_clo
     assert dispatch['reason'] == 'cancelled while waiting for dispatch gate'
 
 
+@pytest.mark.parametrize('injected_wait', [True, False])
+def test_n_group_timeout_wakes_other_waiter(driver, offline, tmp_path, doc, gate_clock,
+                                           monkeypatch, injected_wait):
+    local = threading.local()
+    ready, waiting, mapped = threading.Event(), threading.Event(), threading.Event()
+    futures, writes, checks = [], [], {1: 0, 2: 0}
+    sleeps = {1: [], 2: []}
+    original_pool, original_wait, original_json = (
+        driver.ThreadPoolExecutor, driver.cli.wait_for_dispatch_gate, driver._json)
+
+    class Pool(original_pool):
+        def map(self, fn, items):
+            def run(n):
+                local.n = n
+                if n == 2:
+                    assert ready.wait(2)
+                return fn(n)
+            futures.extend(self.submit(run, n) for n in items)
+            mapped.set()
+            return (future.result(timeout=2) for future in futures)
+
+    def wait(seconds):
+        sleeps[local.n].append(seconds)
+        if local.n == 1:
+            gate_clock.wait(seconds)
+            if len(sleeps[1]) == 20:
+                ready.set()
+                assert waiting.wait(2)
+        elif len(sleeps[2]) == 1:
+            waiting.set()
+            assert mapped.wait(2)
+            futures[0].result(timeout=2)
+        else:
+            gate_clock.wait(seconds)
+
+    def wait_gate(*args, **kwargs):
+        if not injected_wait:
+            event_wait = kwargs['sleep_fn']
+            def fake_event_wait(seconds):
+                wait(seconds)
+                return event_wait(0)
+            kwargs['sleep_fn'] = fake_event_wait
+        return original_wait(*args, **kwargs)
+
+    def gate(*args):
+        checks[local.n] += 1
+        return False, f'{REJECT_LOAD}; run {local.n}'
+
+    def write(path, value):
+        original_json(path, value)
+        if path.name == 'dispatch.json':
+            writes.append(dict(value))
+
+    monkeypatch.setattr(driver, 'ThreadPoolExecutor', Pool)
+    monkeypatch.setattr(driver.cli, 'wait_for_dispatch_gate', wait_gate)
+    monkeypatch.setattr(driver, '_json', write)
+    report = driver.run_plan([dict(regular(), group='N', rounds=3)], doc['meta'],
+                             tmp_path, factory=offline.factory, clock=gate_clock, gate=gate,
+                             wait_fn=wait if injected_wait else None)
+    assert not report['ok'] and not offline.clients
+    assert checks == {1: 31, 2: 1}
+    assert sleeps == {1: [30] * 30, 2: [30]}
+    assert gate_clock() == at('22:15')
+    assert writes == [{'stopped_at': at('22:15').isoformat(),
+                       'reason': f'{REJECT_LOAD}; run 1 (waited 900s, 31 checks)'}]
+    assert json.loads((Path(report['archive']) / 'dispatch.json').read_text()) == writes[0]
+
+
+def test_n_group_gate_stop_preserves_inflight_run(driver, offline, tmp_path, doc,
+                                                  gate_clock, monkeypatch):
+    started, stopped = threading.Event(), threading.Event()
+    checks, completed = [], []
+    original_execute, original_json = driver._execute, driver._json
+
+    def gate(*args):
+        checks.append(args)
+        return (True, 'ok') if len(checks) == 1 else (False, REJECT_LOAD)
+
+    def execute(*args, **kwargs):
+        started.set()
+        assert stopped.wait(2)
+        result = original_execute(*args, **kwargs)
+        assert not args[6].is_set()
+        completed.append(result)
+        return result
+
+    def wait(seconds):
+        assert started.wait(2)
+        gate_clock.wait(seconds)
+
+    def write(path, value):
+        original_json(path, value)
+        if path.name == 'dispatch.json':
+            stopped.set()
+
+    monkeypatch.setattr(driver, '_execute', execute)
+    monkeypatch.setattr(driver, '_json', write)
+    report = driver.run_plan([dict(regular(), group='N', rounds=3)], doc['meta'],
+                             tmp_path, factory=offline.factory, clock=gate_clock, gate=gate,
+                             wait_fn=wait)
+    assert not report['ok'] and len(offline.clients) == len(completed) == 1
+    assert completed[0]['ok']
+    assert (Path(completed[0]['out']) / 'artifacts/nested/report.txt').read_text() == 'version2'
+    assert gate_clock.sleeps == [30] * 30 and len(checks) == 32
+
+
 @pytest.mark.parametrize('kwargs', [
     {'gate_poll_s': 0}, {'gate_poll_s': -1}, {'gate_max_wait_s': -1},
 ])

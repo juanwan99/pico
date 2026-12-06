@@ -264,20 +264,28 @@ def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-de
     batch = Path(archive_root) / f"{clock():%Y%m%d-%H%M%S}-{uuid.uuid4().hex[:6]}"
     batch.mkdir(parents=True)
     _json(batch / 'meta.json', {**(factory.snapshot if factory is not None else {}), 'started_at': clock().isoformat(), 'plan': plan, 'seed': seed})
-    stop, cancel, lock, results = threading.Event(), threading.Event(), threading.Lock(), []
+    stop, lock, results = threading.Event(), threading.Lock(), []
+    class RunCancel(threading.Event):
+        """Cancellation wakes dispatch waits; stopping dispatch lets runs finish."""
+        def set(self):
+            super().set()
+            stop.set()
+    cancel = RunCancel()
     def job(case, n):
         with lock:
             if stop.is_set() or cancel.is_set(): return
         ok, reason = cli.wait_for_dispatch_gate(
             case['estimated_minutes'], meta, gate=gate, clock=clock,
             poll_interval_s=gate_poll_s, max_wait_s=gate_max_wait_s,
-            sleep_fn=wait_fn or cancel.wait, cancel=cancel,
+            sleep_fn=wait_fn or stop.wait, cancel=stop,
             on_wait=lambda attempt, elapsed, reason: print(
                 f"case={case['id']} run={n} gate=wait attempt={attempt} "
                 f"elapsed_s={elapsed:g}: {reason}", flush=True))
         with lock:
             if not ok:
-                _json(batch / 'dispatch.json', {'stopped_at': clock().isoformat(), 'reason': reason})
+                if not (batch / 'dispatch.json').exists():
+                    _json(batch / 'dispatch.json',
+                          {'stopped_at': clock().isoformat(), 'reason': reason})
                 stop.set(); return
             if stop.is_set() or cancel.is_set(): return
             print(f"case={case['id']} run={n} gate=allow: {reason}", flush=True)
