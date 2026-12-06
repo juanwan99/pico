@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -84,12 +85,81 @@ def test_cap1(harness, doc, hit):
     assert harness.ops.env == ['KEEP=original'] and harness.ops.healths == 2
     if hit: assert (e['status'], e['stop_reason'], e['error_code'], e['elapsed_seconds']) == ('paused', 'wall.stop', 'wall.stop', 300)
     else: assert e['status'] == 'succeeded'
-@pytest.mark.parametrize('events', [[event('run.status', code='spend.stop'), event('run.spend', millipoints=49000)], [event('run.spend', millipoints=50000)], [event('run.status', code='spend.stop')]])
-def test_cap2(harness, doc, events):
-    report = harness.run([case(doc, 'CAP2', events=events, points='50')]); assert report['ok']
-    assert harness.prompts == [json.loads((Path(__file__).parents[2] / 'testdata/pico-ruler/R04.json').read_text())['turns'][0]['prompt']]
+@pytest.mark.parametrize('amount,points,stopped,after,ok', [
+    (0, '0', True, 0, False), (1, '0.001', True, 0, False),
+    (49000, '49', True, 0, False), (49999, '49.999', True, 0, False),
+    (50000, '50', True, 0, True), (50015, '50', True, 0, True),
+    (70000, '50', True, 0, True), (70001, '50', True, 0, False),
+    (150000, '50', True, 0, False), (50015, '80', True, 0, False),
+    (50000, '50', False, 0, False), (50000, '50', True, 1, False),
+    (50000, '50', True, 2, False), (None, '50', True, 0, True),
+    (None, '50', True, 1, False), (None, '50', False, 0, False),
+    (49000, '50', True, 0, True)])
+def test_cap2(harness, doc, amount, points, stopped, after, ok):
+    events = [event('agent.step', phase='model')]
+    if amount is not None: events.append(event('run.spend', millipoints=amount))
+    if stopped: events.append(event('run.status', code='spend.stop'))
+    events += [event('agent.step', phase='tool')]
+    events += [event('agent.step', phase='model') for _ in range(after)]
+    report = harness.run([case(doc, 'CAP2', events=events, points=points)])
+    assert report['ok'] is ok
+    assert harness.prompts == [json.loads((Path(__file__).parents[2] /
+        'testdata/pico-ruler/R04.json').read_text())['turns'][0]['prompt'] +
+        '\n分阶段先存一版 Word 中间成果。']
     assert 'PICO_RUN_MAX_MILLIPOINTS=50000' in harness.ops.calls[0]
-    e = evidence(report); assert e['status'] == 'paused' and 0 < e['billed_millipoints'] <= 50000
+    e = evidence(report)
+    assert e['status'] == ('paused' if stopped else 'succeeded')
+    assert e['billed_millipoints'] == max(amount or 0, int(Decimal(points) * 1000))
+    assert e['model_calls_after_spend_stop'] == after
+    if stopped:
+        assert (e['stop_reason'], e['error_code']) == ('spend_cap', 'spend.stop')
+    else:
+        assert not e.get('stop_reason') and not e.get('error_code')
+
+def test_cap2_turns_preserve_source_and_other_cases(special, doc):
+    path = Path(__file__).parents[2] / 'testdata/pico-ruler/R04.json'
+    raw = path.read_bytes(); original = json.loads(raw)['turns']
+    expected = json.loads(raw)['turns']
+    expected[0]['prompt'] += '\n分阶段先存一版 Word 中间成果。'
+    selected = case(doc, 'CAP2'); before = json.loads(json.dumps(selected))
+    assert special.turns(selected) == expected
+    assert special.turns(selected)[0]['prompt'].startswith(original[0]['prompt'])
+    assert special.turns(selected) == expected and selected == before
+    assert path.read_bytes() == raw
+    for other in doc['cases']:
+        if other['id'] != 'CAP2': assert special.turns(other) == other['turns']
+
+@pytest.mark.parametrize('spend,points,expected', [
+    (50015, '50', 50015), (50015, '80', 80000), (80000, '50', 80000),
+    (50015, None, 50015), (None, '50.015', 50015),
+    (0, None, 0), (None, '0', 0)])
+def test_cap2_finish_amount_sources(special, tmp_path, spend, points, expected):
+    events = [event('run.status', code='spend.stop')]
+    if spend is not None: events.insert(0, event('run.spend', millipoints=spend))
+    (tmp_path / 'observations.json').write_text(json.dumps({'one': {'events': events}}))
+    bills = {} if points is None else {
+        'one': {'points': str(Decimal(points) / 2)},
+        'two': {'points': str(Decimal(points) / 2)}}
+    e = {'status': 'succeeded'}
+    special.finish({'id': 'CAP2'}, tmp_path, e, bills)
+    assert e['billed_millipoints'] == expected
+
+@pytest.mark.parametrize('kind_key', ['type', 'kind'])
+@pytest.mark.parametrize('with_spend', [True, False])
+def test_cap2_finish_counts_from_first_marker(special, tmp_path, kind_key, with_spend):
+    model = {kind_key: 'agent.step', 'payload': {'phase': 'model'}}
+    stopped = {kind_key: 'run.status', 'payload': {'code': 'spend.stop'}}
+    spend = {kind_key: 'run.spend', 'payload': {'millipoints': 50015}}
+    first = [model, spend, model, stopped] if with_spend else [model, stopped, model]
+    second = [spend, stopped, model, event('agent.step', phase='tool'),
+              event('message.delta', text='done')]
+    if not with_spend: second.remove(spend)
+    (tmp_path / 'observations.json').write_text(json.dumps({
+        'one': {'events': first}, 'two': {'events': second}}))
+    e = {'status': 'succeeded'}
+    special.finish({'id': 'CAP2'}, tmp_path, e, {'one': {'points': '50'}})
+    assert e['model_calls_after_spend_stop'] == 2
+
 @pytest.mark.parametrize('points,count,ok', [('0', 3, True), ('1', 3, False), ('0', 2, False)])
 def test_cap3(harness, doc, points, count, ok):
     events = [event('run.resume', reason='upstream') for _ in range(count)] + [event('run.resume', reason='api.restart')]
@@ -221,7 +291,7 @@ def test_real_guard_final_snapshot(harness, driver, offline, doc, monkeypatch, c
             return grade(*args)
         c.billing, c.grade = bill, graded
     harness.ops.configure_client = configure
-    events = [event('run.status', code='wall.stop')] if cid == 'CAP1' else [event('run.spend', millipoints=50000)] if cid == 'CAP2' else [event('run.resume', reason='upstream')] * 3
+    events = [event('run.status', code='wall.stop')] if cid == 'CAP1' else [event('run.spend', millipoints=50000), event('run.status', code='spend.stop')] if cid == 'CAP2' else [event('run.resume', reason='upstream')] * 3
     report = harness.run([case(doc, cid, events=events, chat_elapsed=300, rounds=2)])
     assert report['ok'], evidence(report)['error_message']
     assert len(offline.clients) == len(harness.grades) == 2

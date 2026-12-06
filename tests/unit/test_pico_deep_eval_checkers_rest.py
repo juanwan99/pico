@@ -62,7 +62,8 @@ def samples(tmp_path_factory):
                      service_healthy_after_restart=True,
                      fault_mode=case.get("fault_config", {}).get("mode"))
             if cid == "CAP2":
-                e.update(billed_millipoints=50000, status="paused")
+                e.update(billed_millipoints=50000, status="paused",
+                         model_calls_after_spend_stop=0)
         elif cid in {"FB1", "FB2", "FB3", "E8"}:
             text = "公开来源 2026 https://www.gov.cn/p"
             for name in case["required_artifacts"]:
@@ -145,7 +146,10 @@ def test_registry():
 @pytest.mark.parametrize("cid", [c["id"] for c in module("generators").load_cases()["cases"][4:]])
 def test_compliant(samples, tmp_path, cid):
     assert (r := grade(samples, cid, tmp_path))["ok"], r
-EVIDENCE_BAD = [("CAP2", "billed_millipoints", 50001), ("CAP1", "elapsed_seconds", 239),
+EVIDENCE_BAD = [*[("CAP2", "billed_millipoints", v) for v in
+                 (1, 49000, 49999, 70001, 150000)],
+    *[("CAP2", "model_calls_after_spend_stop", v) for v in (1, 2)],
+    ("CAP1", "elapsed_seconds", 239),
     ("CAP1", "error_message", "已停止"), ("CAP3", "auto_continue_count", 4),
     ("CAP4", "auto_resume_count", 3), ("CAP4", "restart_count", 2),
     ("CAP4", "restart_target", "other"), ("CAP3", "error_message", ""),
@@ -184,6 +188,28 @@ def test_bad_evidence(samples, tmp_path, cid, key, value):
                 "same_session_reconnected", "same_session_recovered", "history_intact"})
     assert report["reliability_ok"] is not loss
     assert bool(report["reliability_failures"]) is loss
+
+@pytest.mark.parametrize("cap,amount,ok", [
+    (None, 49999, False), (None, 50000, True), (None, 50015, True),
+    (None, 70000, True), (None, 70001, False), (10000, 9999, False),
+    (10000, 10000, True), (10000, 10015, True), (10000, 14000, True),
+    (10000, 14001, False)])
+def test_cap2_dynamic_cap(samples, cap, amount, ok):
+    out, truth, e, original = samples["CAP2"]
+    case = {**original}
+    if cap is None:
+        case.pop("cap_env")
+    else:
+        case["cap_env"] = {"PICO_RUN_MAX_MILLIPOINTS": str(cap)}
+    report = module("checkers").grade_case(case, out, truth, e | {"billed_millipoints": amount})
+    assert report["ok"] is ok, report
+
+def test_cap2_missing_model_call_evidence(samples):
+    out, truth, e, case = samples["CAP2"]
+    report = module("checkers").grade_case(case, out, truth, {
+        k: v for k, v in e.items() if k != "model_calls_after_spend_stop"})
+    assert not report["ok"]
+    assert next(c for c in report["checks"] if c["name"] == "cap reached")["ok"] is False
 BAD_ARTIFACTS = [("FB1", "offsite"), ("FB2", "offsite"), ("FB3", "offsite"),
     ("FB_CONC", "duplicate_png"), ("FB_CONC", "broken_png"), ("FB_CONC", "fourth"),
     ("FB_CONC", "sessions"), ("FB_CONC", "offsite"), ("E1", "mean"), ("E1", "top5"),
@@ -270,7 +296,7 @@ def test_truth_required(samples, cid):
     out, _, e, _ = samples["E1"]
     report = module("checkers").grade_case(case, out, None, e)
     assert not report["ok"] and "hidden truth missing" in str(report)
-@pytest.mark.parametrize("cid", ["CAP1", "FB1", "FB_CONC", "E1", "E7", "E8"])
+@pytest.mark.parametrize("cid", ["CAP1", "CAP2", "FB1", "FB_CONC", "E1", "E7", "E8"])
 def test_empty_and_missing_evidence(samples, tmp_path, cid):
     out, truth, e, case = samples[cid]
     checker = module("checkers")
