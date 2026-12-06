@@ -191,7 +191,7 @@ def test_run_plan_auto_report_preserves_return(tmp_path, monkeypatch, dispatch):
     meta = driver.generators.load_cases()['meta']
     result = driver.run_plan(plan, meta, tmp_path, factory=NS(snapshot={}),
         clock=lambda: datetime(2026, 12, 4, 22, tzinfo=driver.cli.BJ),
-        gate=lambda *a: (dispatch, 'offline test'))
+        gate=lambda *a: (dispatch, 'offline test'), gate_max_wait_s=0)
     batch = Path(result['archive'])
     assert result == {'archive': str(batch), 'ok': dispatch}
     assert all((batch / name).exists() for name in ('summary.json', 'runs.csv', 'report.md'))
