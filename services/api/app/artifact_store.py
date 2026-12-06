@@ -19,8 +19,10 @@ from app.db import (
     PersonalFolderRow,
     RunRow,
     TaskRow,
+    _utcnow,
     append_event,
     is_teacher_material,
+    lock_sqlite_writer,
     new_id,
     session_factory,
 )
@@ -161,7 +163,10 @@ class LedgerArtifactStore:
     ) -> dict[str, Any]:
         stored, encoding, byte_size, digest = encode_artifact_payload(content)
         async with self._factory() as session:
+            if self._run_id:
+                await lock_sqlite_writer(session)
             task = await self._task_for_write(session, principal, title)
+            existing = None
             if self._run_id:
                 existing = await session.scalar(
                     select(ArtifactRow).where(
@@ -170,70 +175,73 @@ class LedgerArtifactStore:
                         ArtifactRow.content_sha256 == digest,
                     ).limit(1)
                 )
-                if existing is not None:
-                    return self._write_dict(existing)
-            explicit_folder = folder_id is not None and str(folder_id).strip() != ""
-            if explicit_folder:
-                folder_id = str(folder_id).strip()
+            if existing is not None:
+                artifact = existing
+                # Title reads and lists select the most recently written version.
+                artifact.created_at = _utcnow()
             else:
-                folder_id = ""
-            convo = self._conversation_id or getattr(task, "conversation_id", None)
-            if convo and not explicit_folder:
-                try:
-                    from app.edu_school import load_archive_folder_id
+                explicit_folder = folder_id is not None and str(folder_id).strip() != ""
+                if explicit_folder:
+                    folder_id = str(folder_id).strip()
+                else:
+                    folder_id = ""
+                convo = self._conversation_id or getattr(task, "conversation_id", None)
+                if convo and not explicit_folder:
+                    try:
+                        from app.edu_school import load_archive_folder_id
 
-                    folder_id = await load_archive_folder_id(
-                        session,
-                        principal.school_id,
-                        principal.membership_id,
-                        str(convo),
-                    )
-                except Exception as exc:  # noqa: BLE001 — folder miss must not swallow the file
-                    logger.warning("archive folder lookup failed: %s", type(exc).__name__)
-                    folder_id = ""
-            if folder_id:
-                folder = await session.get(PersonalFolderRow, folder_id)
-                if (
-                    folder is None
-                    or folder.school_id != principal.school_id
-                    or folder.membership_id != principal.membership_id
-                ):
-                    folder_id = ""
-            artifact = ArtifactRow(
-                id=new_id(),
-                task_id=task.id,
-                run_id=self._run_id,
-                kind=kind,
-                title=title,
-                inline=stored,
-                content_encoding=encoding,
-                content_sha256=digest,
-                byte_size=byte_size,
-                folder_id=folder_id,
-                origin="pico",
-            )
-            session.add(artifact)
-            await session.flush()
-            if self._run_id:
-                await append_event(
-                    session,
-                    self._run_id,
-                    "artifact.created",
-                    {
-                        "artifact_id": artifact.id,
-                        "title": artifact.title,
-                        "user_label": artifact.title,
-                        "kind": artifact.kind,
-                        "source": "workspace_write_file",
-                        "content_encoding": encoding,
-                        "byte_size": byte_size,
-                        "content_sha256": digest,
-                        "download_path": (
-                            f"/v1/artifacts/{artifact.id}/content?download=true"
-                        ),
-                    },
-                    commit=False,
+                        folder_id = await load_archive_folder_id(
+                            session,
+                            principal.school_id,
+                            principal.membership_id,
+                            str(convo),
+                        )
+                    except Exception as exc:  # noqa: BLE001 — folder miss must not swallow the file
+                        logger.warning("archive folder lookup failed: %s", type(exc).__name__)
+                        folder_id = ""
+                if folder_id:
+                    folder = await session.get(PersonalFolderRow, folder_id)
+                    if (
+                        folder is None
+                        or folder.school_id != principal.school_id
+                        or folder.membership_id != principal.membership_id
+                    ):
+                        folder_id = ""
+                artifact = ArtifactRow(
+                    id=new_id(),
+                    task_id=task.id,
+                    run_id=self._run_id,
+                    kind=kind,
+                    title=title,
+                    inline=stored,
+                    content_encoding=encoding,
+                    content_sha256=digest,
+                    byte_size=byte_size,
+                    folder_id=folder_id,
+                    origin="pico",
                 )
+                session.add(artifact)
+                await session.flush()
+                if self._run_id:
+                    await append_event(
+                        session,
+                        self._run_id,
+                        "artifact.created",
+                        {
+                            "artifact_id": artifact.id,
+                            "title": artifact.title,
+                            "user_label": artifact.title,
+                            "kind": artifact.kind,
+                            "source": "workspace_write_file",
+                            "content_encoding": encoding,
+                            "byte_size": byte_size,
+                            "content_sha256": digest,
+                            "download_path": (
+                                f"/v1/artifacts/{artifact.id}/content?download=true"
+                            ),
+                        },
+                        commit=False,
+                    )
             await session.commit()
             out = self._write_dict(artifact)
         # pico#1298: what Pico makes is a draft, not library material. It reaches

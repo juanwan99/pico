@@ -1,5 +1,6 @@
 """#1571: repeated workspace salvage must not duplicate deliveries."""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -10,15 +11,15 @@ from app.delivery_gate import apply_delivery_gate
 from pico_orchestrator.delivery_policy import count_user_artifacts
 from pico_orchestrator.gateway import ToolError
 from pico_orchestrator.run_types import RunCaps
-from pico_orchestrator.true_pi.client import FakeTransport
+from pico_orchestrator.true_pi.client import FakeTransport, TruePiClientError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 
 @pytest.fixture
-async def ledger(monkeypatch):
+async def ledger(monkeypatch, tmp_path):
     monkeypatch.delenv("PICO_SANDBOX_DISK", raising=False)
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'ledger.db'}")
     factory = async_sessionmaker(engine, expire_on_commit=False)
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
@@ -93,6 +94,46 @@ async def test_new_run_redelivers_identical_file(ledger):
     assert results[0]["artifact_id"] != results[1]["artifact_id"]
 
 
+@pytest.mark.parametrize("original, revision", [("original", "revision"), (b"original", b"revision")])
+async def test_restoring_content_selects_reused_version_and_updates_disk(
+    ledger, monkeypatch, tmp_path, original, revision,
+):
+    from pico_orchestrator.sandbox_persist import read_owner_disk_file
+
+    factory, principal = ledger
+    monkeypatch.setenv("PICO_SANDBOX_DISK", str(tmp_path / "teacher-disk"))
+    store = LedgerArtifactStore(factory, run_id="run-a")
+    first = await store.write(principal, title="Report.docx", content=original, kind="docx")
+    changed = await store.write(principal, title="Report.docx", content=revision, kind="docx")
+    restored = await store.write(principal, title="Report.docx", content=original, kind="docx")
+    assert restored == first
+    assert changed["artifact_id"] != restored["artifact_id"]
+    current = await store.read(principal, artifact_id=None, title="Report.docx")
+    assert current["artifact_id"] == restored["artifact_id"]
+    assert current["content_sha256"] == first["content_sha256"]
+    assert (await store.list(principal, limit=10))[0]["artifact_id"] == first["artifact_id"]
+    assert await store.list_run_titles(principal, run_id="run-a") == {
+        "Report.docx": first["artifact_id"],
+    }
+    assert read_owner_disk_file("school-a", "member-a", "Report.docx") == (
+        original.encode() if isinstance(original, str) else original
+    )
+    assert len(await _rows(factory, ArtifactRow)) == 2
+    assert len(await _rows(factory, EventRow)) == 2
+
+
+async def test_concurrent_duplicate_writes_share_record_and_event(ledger):
+    factory, principal = ledger
+    results = await asyncio.gather(*(
+        LedgerArtifactStore(factory, run_id="run-a").write(
+            principal, title="Report.txt", content="same content", kind="txt",
+        ) for _ in range(4)
+    ))
+    assert all(result == results[0] for result in results)
+    assert len(await _rows(factory, ArtifactRow)) == 1
+    assert [event.type for event in await _rows(factory, EventRow)] == ["artifact.created"]
+
+
 async def test_write_without_run_still_creates_each_record(ledger):
     factory, principal = ledger
     store = LedgerArtifactStore(factory, task_id="task-a")
@@ -135,15 +176,21 @@ async def test_summary_normalizes_titles_in_first_seen_order(ledger, titles, exp
     ])
 
 
-@pytest.mark.parametrize("models, live, primary_error", [
-    (["primary"], False, "upstream 503"),
-    (["primary", "backup"], False, "upstream 503"),
-    (["primary", "backup"], False, "quota exceeded"),
-    (["primary", "backup"], True, "upstream 503"),
-    (["primary", "backup"], False, "wall-stop"),
+@pytest.mark.parametrize("models, live, primary_error, failure_at", [
+    (["primary"], False, "upstream 503", None),
+    (["primary", "backup"], False, "upstream 503", None),
+    (["primary", "backup"], False, "quota exceeded", None),
+    (["primary", "backup"], True, "upstream 503", None),
+    (["primary", "backup"], False, "wall-stop", None),
+    (["primary", "backup"], False, "upstream 503", "construct"),
+    (["primary", "backup"], False, "upstream 503", "prepare"),
+    (["primary", "backup"], False, "upstream 503", "start"),
+    (["primary", "backup"], False, "upstream 503", "prompt"),
+    (["primary"], False, "upstream 503", "start"),
+    (["primary"], False, "upstream 503", "prompt"),
 ])
 async def test_failed_attempt_salvages_only_when_final(
-    ledger, monkeypatch, tmp_path, models, live, primary_error,
+    ledger, monkeypatch, tmp_path, models, live, primary_error, failure_at,
 ):
     from pico_orchestrator import brain_ha, provider
     from pico_orchestrator.true_pi import runner, runtime
@@ -175,6 +222,8 @@ async def test_failed_attempt_salvages_only_when_final(
     class Attempt(FakeTransport):
         def __init__(self, **kwargs):
             model = kwargs["model"]
+            if failure_at == "construct" and model == models[-1]:
+                raise RuntimeError("runner construction failed")
             error = primary_error if model == "primary" else "upstream 503"
             scripted = [{"type": "agent_start"}, {"type": "turn_start"}]
             if live:
@@ -190,11 +239,20 @@ async def test_failed_attempt_salvages_only_when_final(
             self.model = model
 
         def prepare_agent_home(self):
-            pass
+            if failure_at == "prepare" and self.model == models[-1]:
+                raise RuntimeError("runner preparation failed")
 
         async def start(self):
             starts.append((self.model, len(await _rows(factory, ArtifactRow))))
+            if failure_at == "start" and self.model == models[-1]:
+                raise TruePiClientError("runner start failed")
             await super().start()
+
+        async def send(self, command):
+            if (failure_at == "prompt" and self.model == models[-1]
+                    and command.get("type") == "prompt"):
+                raise TruePiClientError("prompt RPC failed")
+            await super().send(command)
 
     monkeypatch.setattr(runner, "RunnerTransport", Attempt)
 
@@ -216,12 +274,13 @@ async def test_failed_attempt_salvages_only_when_final(
 
         assert result.final_text == wall_stop_teacher_text(max_seconds=10, has_deliverable=True)
     expected_models = models[:1] if live or primary_error == "wall-stop" else models
-    assert starts == [(model, 0) for model in expected_models]
+    started_models = expected_models[:-1] if failure_at in {"construct", "prepare"} else expected_models
+    assert starts == [(model, 0) for model in started_models]
     assert len(await _rows(factory, ArtifactRow)) == 1
     events = sorted(await _rows(factory, EventRow), key=lambda event: event.seq)
     assert len([event for event in events if event.type == "artifact.created"]) == 1
-    assert [event.payload["backend_model"] for event in events if event.type == "run.model"] == [
-        expected_models[-1]
-    ]
+    assert [event.payload["backend_model"] for event in events if event.type == "run.model"] == (
+        [] if failure_at in {"construct", "prepare", "start"} else [expected_models[-1]]
+    )
     assert [event.seq for event in events] == list(range(1, len(events) + 1))
     assert fetch.await_count == 1
