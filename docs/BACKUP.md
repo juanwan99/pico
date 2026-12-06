@@ -36,7 +36,7 @@
 
 下载前用 GNU `df -BG --output=avail` 检查 `/` 和工作目录所在盘，分别至少可用 20 GB 和 30 GB（等于门槛放行）。可用 `PICO_BACKUP_DRILL_MIN_ROOT_GB`、`PICO_BACKUP_DRILL_MIN_WORK_GB` 覆盖门槛。不足时立即失败，详情包含路径、可用 GB 和门槛 GB，不调用 rclone 或启动恢复容器；`--corrupt` 在翻字节前遇到不足时以 `CORRUPT_PROBE_ERROR` 退出 1，保留正式演练状态。
 
-临时库均绑定本轮目录：MongoDB 用 `$dir/mongo-db:/data/db`，Meilisearch 用 `$dir/meili-db:/drill-db` 和 `--db-path /drill-db`。两个容器都以宿主当前用户的 `uid:gid` 运行，使恢复数据落在工作目录所在盘，宿主也能清理。退出时先 `docker rm -fv pico-drill-mongo pico-drill-meili`（同时删除匿名卷），再删除本轮目录。演练开跑前先确认有运行中的 API 容器，下载并校验后在取镜像前重新解析，避免蓝绿切换后仍查旧容器；显式设置 `PICO_BACKUP_API_CONTAINER` 时两次都使用覆盖值，不调用 `docker ps`。
+临时库均绑定本轮目录：MongoDB 用 `$dir/mongo-db:/data/db`，Meilisearch 用 `$dir/meili-db:/meili_data` 和 `--db-path /meili_data/db`。Meilisearch 挂载覆盖镜像默认工作目录 `/meili_data`，使数据库 `db/` 和按相对路径创建的 `dumps/` 都落在本轮临时目录，避免非 root 用户写工作目录时权限不足。两个容器都以宿主当前用户的 `uid:gid` 运行，使恢复数据落在工作目录所在盘，宿主也能清理。退出时先 `docker rm -fv pico-drill-mongo pico-drill-meili`（同时删除匿名卷），再删除本轮目录。演练开跑前先确认有运行中的 API 容器，下载并校验后在取镜像前重新解析，避免蓝绿切换后仍查旧容器；显式设置 `PICO_BACKUP_API_CONTAINER` 时两次都使用覆盖值，不调用 `docker ps`。
 
 合入部署后，在已安装 user unit 的主机上更新定时器（从部署目录运行）：
 

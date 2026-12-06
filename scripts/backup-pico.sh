@@ -341,8 +341,8 @@ raise SystemExit(0 if qc == "ok" and runs > 0 else 1)')" || drill_fail "pico.db:
   img_meili="$(docker inspect -f '{{.Config.Image}}' "$MEILI")"
   mkdir -p "$dir/meili-db"
   docker run -d --rm --name pico-drill-meili --network none -v "$dir/meili.dump:/d.dump:ro" \
-    -v "$dir/meili-db:/drill-db" --user "$(id -u):$(id -g)" \
-    "$img_meili" meilisearch --import-dump /d.dump --db-path /drill-db --master-key drill-only-key >/dev/null \
+    -v "$dir/meili-db:/meili_data" --user "$(id -u):$(id -g)" \
+    "$img_meili" meilisearch --import-dump /d.dump --db-path /meili_data/db --master-key drill-only-key >/dev/null \
     || drill_fail "start meili"
   out=""
   # 72k documents took 9 min to import on 10-15; leave room for growth (30 min).

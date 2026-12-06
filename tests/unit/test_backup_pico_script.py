@@ -117,7 +117,7 @@ if [[ "$*" == *'/stats'* ]]; then echo '{"indexes":{"fixture":{"numberOfDocument
 if [[ "$1" == run ]]; then
   for arg; do
     case "$arg" in
-      */mongo-db:/data/db|*/meili-db:/drill-db)
+      */mongo-db:/data/db|*/meili-db:/meili_data)
         test -d "${arg%%:*}"
         ;;
       type=bind,source=*,target=/backup)
@@ -397,9 +397,10 @@ def test_drill_database_bind_mounts_and_user(tmp_path):
     meili = next(c for c in commands if c.startswith("run ") and "--name pico-drill-meili" in c)
     directory = tmp_path / "work/drill-fixture"
     assert f"-v {directory}/mongo-db:/data/db" in mongo
-    assert f"-v {directory}/meili-db:/drill-db" in meili
-    assert "--db-path /drill-db " in meili
+    assert f"-v {directory}/meili-db:/meili_data" in meili
+    assert "--db-path /meili_data/db " in meili
     assert "--db-path /tmp/drill-db" not in meili
+    assert ":/drill-db" not in meili
     for command in (mongo, meili):
         assert f"--user {os.getuid()}:{os.getgid()} " in command
 
