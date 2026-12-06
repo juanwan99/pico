@@ -10,16 +10,16 @@ from collections.abc import Collection
 from typing import Any
 
 from pico_orchestrator.gateway import Principal, ToolError
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
 
 from app.db import (
     ArtifactRow,
+    EventRow,
     PersonalFolderRow,
     RunRow,
     TaskRow,
-    _utcnow,
     append_event,
     is_teacher_material,
     lock_sqlite_writer,
@@ -177,8 +177,19 @@ class LedgerArtifactStore:
                 )
             if existing is not None:
                 artifact = existing
-                # Title reads and lists select the most recently written version.
-                artifact.created_at = _utcnow()
+                current_id = await session.scalar(
+                    self._owned_artifacts(principal)
+                    .with_only_columns(ArtifactRow.id)
+                    .where(ArtifactRow.title == title)
+                    .order_by(self._version_time().desc())
+                    .limit(1)
+                )
+                if current_id != artifact.id:
+                    # Selecting an older version is not a new artifact creation.
+                    await append_event(
+                        session, self._run_id, "artifact.selected",
+                        {"artifact_id": artifact.id}, commit=False,
+                    )
             else:
                 explicit_folder = folder_id is not None and str(folder_id).strip() != ""
                 if explicit_folder:
@@ -299,6 +310,21 @@ class LedgerArtifactStore:
         return stmt
 
     @staticmethod
+    def _version_time():
+        # The ledger records version selection separately from immutable creation time.
+        selected_at = (
+            select(func.max(EventRow.created_at))
+            .where(
+                EventRow.run_id == ArtifactRow.run_id,
+                EventRow.type == "artifact.selected",
+                func.json_extract(EventRow.payload_json, "$.artifact_id") == ArtifactRow.id,
+            )
+            .correlate(ArtifactRow)
+            .scalar_subquery()
+        )
+        return func.coalesce(selected_at, ArtifactRow.created_at)
+
+    @staticmethod
     def _artifact_dict(artifact: ArtifactRow, *, content: bool) -> dict[str, Any]:
         encoding = getattr(artifact, "content_encoding", None) or ENCODING_UTF8
         byte_size = int(getattr(artifact, "byte_size", 0) or 0)
@@ -362,7 +388,7 @@ class LedgerArtifactStore:
                 self._owned_artifacts(principal)
                 .where(ArtifactRow.title == title)
                 .where(ArtifactRow.kind.notin_(("edu_excerpt", "kb_text")))
-                .order_by(ArtifactRow.created_at.desc())
+                .order_by(self._version_time().desc())
             )
         async with self._factory() as session:
             result = await session.execute(statement.limit(1))
@@ -378,7 +404,7 @@ class LedgerArtifactStore:
         statement = (
             self._owned_artifacts(principal)
             .options(defer(ArtifactRow.inline, raiseload=True))
-            .order_by(ArtifactRow.created_at.desc())
+            .order_by(self._version_time().desc())
         )
         async with self._factory() as session:
             result = await session.execute(statement.limit(limit))
@@ -396,7 +422,7 @@ class LedgerArtifactStore:
                 ArtifactRow.id, ArtifactRow.title, ArtifactRow.run_id, ArtifactRow.created_at
             )
             .where(ArtifactRow.run_id == run_id)
-            .order_by(ArtifactRow.created_at.desc())
+            .order_by(self._version_time().desc())
         )
         if exclude_kinds:
             statement = statement.where(ArtifactRow.kind.notin_(exclude_kinds))

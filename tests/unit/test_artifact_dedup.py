@@ -1,6 +1,7 @@
 """#1571: repeated workspace salvage must not duplicate deliveries."""
 
 import asyncio
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -119,7 +120,15 @@ async def test_restoring_content_selects_reused_version_and_updates_disk(
         original.encode() if isinstance(original, str) else original
     )
     assert len(await _rows(factory, ArtifactRow)) == 2
-    assert len(await _rows(factory, EventRow)) == 2
+    events = sorted(await _rows(factory, EventRow), key=lambda event: event.seq)
+    assert [event.type for event in events] == [
+        "artifact.created", "artifact.created", "artifact.selected",
+    ]
+    assert events[-1].payload == {"artifact_id": first["artifact_id"]}
+    assert [event.seq for event in events] == [1, 2, 3]
+    # Repeating the already selected version changes neither ledger nor selection.
+    assert await store.write(principal, title="Report.docx", content=original, kind="docx") == first
+    assert len(await _rows(factory, EventRow)) == 3
 
 
 async def test_concurrent_duplicate_writes_share_record_and_event(ledger):
@@ -132,6 +141,51 @@ async def test_concurrent_duplicate_writes_share_record_and_event(ledger):
     assert all(result == results[0] for result in results)
     assert len(await _rows(factory, ArtifactRow)) == 1
     assert [event.type for event in await _rows(factory, EventRow)] == ["artifact.created"]
+
+
+@pytest.mark.parametrize("restore", [False, True], ids=["repeat", "restore"])
+async def test_cross_day_reuse_preserves_creation_dates_and_daily_counts(
+    ledger, monkeypatch, restore,
+):
+    from app import db
+    from app.workbench_daily import school_workbench_daily
+
+    factory, principal = ledger
+    store = LedgerArtifactStore(factory, run_id="run-a")
+    first = await store.write(principal, title="Report.txt", content="original", kind="txt")
+    async with factory.begin() as session:
+        row = await session.get(ArtifactRow, first["artifact_id"])
+        row.created_at = datetime(2026, 12, 4, 4, tzinfo=UTC).replace(tzinfo=None)
+    if restore:
+        revision = await store.write(principal, title="Report.txt", content="revision", kind="txt")
+        async with factory.begin() as session:
+            row = await session.get(ArtifactRow, revision["artifact_id"])
+            row.created_at = datetime(2026, 12, 5, 4, tzinfo=UTC).replace(tzinfo=None)
+    before_dates = {row.id: row.created_at for row in await _rows(factory, ArtifactRow)}
+    async with factory() as session:
+        before_daily = await school_workbench_daily(
+            date="2026-12-06", days=3, principal=principal, session=session,
+        )
+    assert [day["artifacts_created"] for day in before_daily["by_day"]] == [1, int(restore), 0]
+
+    monkeypatch.setattr(db, "_utcnow", lambda: datetime(2026, 12, 6, 4, tzinfo=UTC).replace(tzinfo=None))
+    reused = await store.write(principal, title="Report.txt", content="original", kind="txt")
+    assert reused == first
+    assert {row.id: row.created_at for row in await _rows(factory, ArtifactRow)} == before_dates
+    async with factory() as session:
+        after_daily = await school_workbench_daily(
+            date="2026-12-06", days=3, principal=principal, session=session,
+        )
+    assert after_daily == before_daily
+    # A fresh adapter must agree with the reused ID without changing creation history.
+    store = LedgerArtifactStore(factory, run_id="run-a")
+    current = await store.read(principal, artifact_id=None, title="Report.txt")
+    assert current["artifact_id"] == first["artifact_id"]
+    assert current["created_at"] == before_dates[first["artifact_id"]].isoformat()
+    assert (await store.list(principal, limit=1))[0]["artifact_id"] == first["artifact_id"]
+    assert await store.list_run_titles(principal, run_id="run-a") == {"Report.txt": first["artifact_id"]}
+    events = await _rows(factory, EventRow)
+    assert len([event for event in events if event.type == "artifact.created"]) == 1 + int(restore)
 
 
 async def test_write_without_run_still_creates_each_record(ledger):
@@ -188,6 +242,10 @@ async def test_summary_normalizes_titles_in_first_seen_order(ledger, titles, exp
     (["primary", "backup"], False, "upstream 503", "prompt"),
     (["primary"], False, "upstream 503", "start"),
     (["primary"], False, "upstream 503", "prompt"),
+    (["primary", "backup"], False, "quota exceeded", "auto_retry"),
+    (["primary", "backup"], False, "No available channel for model", "auto_retry"),
+    (["primary"], False, "quota exceeded", "auto_retry"),
+    (["primary", "backup"], False, "upstream 503", "stall"),
 ])
 async def test_failed_attempt_salvages_only_when_final(
     ledger, monkeypatch, tmp_path, models, live, primary_error, failure_at,
@@ -207,6 +265,8 @@ async def test_failed_attempt_salvages_only_when_final(
     monkeypatch.setattr(provider, "resolve_provider", lambda: config)
     monkeypatch.setattr(runtime, "resolve_provider", lambda: config)
     monkeypatch.setattr(brain_ha, "brain_candidates", lambda *a, **kw: models)
+    if failure_at == "stall":
+        monkeypatch.setattr(brain_ha, "pi_stall_switch_s", lambda: 0.01)
     monkeypatch.setattr(runtime, "box_mode_for", lambda *a, **kw: True)
     monkeypatch.setattr(runtime, "persist_memory_dir", lambda **kw: None)
     monkeypatch.setattr(runtime.ToolServer, "start", AsyncMock(return_value="https://tools.example"))
@@ -224,7 +284,7 @@ async def test_failed_attempt_salvages_only_when_final(
             model = kwargs["model"]
             if failure_at == "construct" and model == models[-1]:
                 raise RuntimeError("runner construction failed")
-            error = primary_error if model == "primary" else "upstream 503"
+            error = primary_error if model == "primary" or failure_at == "auto_retry" else "upstream 503"
             scripted = [{"type": "agent_start"}, {"type": "turn_start"}]
             if live:
                 scripted.append({"type": "thinking_delta", "delta": "Working"})
@@ -234,6 +294,14 @@ async def test_failed_attempt_salvages_only_when_final(
                 }},
                 {"type": "agent_end", "willRetry": False, "messages": []},
             ])
+            if failure_at == "auto_retry":
+                # Pi is about to retry; runtime aborts before message_end/agent_end.
+                scripted = scripted[:2] + [{
+                    "type": "auto_retry_start", "attempt": 1, "maxAttempts": 5,
+                    "delayMs": 3000, "errorMessage": error,
+                }]
+            if failure_at == "stall" and model == "primary":
+                scripted = scripted[:2]
             super().__init__(scripted=scripted, assistant_text="")
             self.runner = kwargs["runner"]
             self.model = model
@@ -249,6 +317,10 @@ async def test_failed_attempt_salvages_only_when_final(
             await super().start()
 
         async def send(self, command):
+            if failure_at == "stall" and self.model == "primary" and command.get("type") == "prompt":
+                from pico_orchestrator import upstream
+
+                upstream.run_state("run-a").track_llm_request(lambda: None)
             if (failure_at == "prompt" and self.model == models[-1]
                     and command.get("type") == "prompt"):
                 raise TruePiClientError("prompt RPC failed")

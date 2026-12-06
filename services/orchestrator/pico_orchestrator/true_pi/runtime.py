@@ -1211,6 +1211,7 @@ async def _run_true_pi_once(
                         state.failover_error = f"{FIRST_TOKEN_STALL} after {int(stall_switch_s)}s"
                     if state.failover_error:
                         await client.abort()
+                        await salvage_failed_attempt()
                         return await _failed(
                             emit,
                             code="model.unconfigured",
