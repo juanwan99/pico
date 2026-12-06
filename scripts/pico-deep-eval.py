@@ -105,6 +105,7 @@ def wait_for_dispatch_gate(estimated_minutes, meta, *, gate, clock=None,
     clock = clock or (lambda: datetime.now(BJ))
     sleep_fn = sleep_fn or time_mod.sleep
     started, checks = clock(), 0
+    waited = 0.0
     while True:
         if cancel is not None and cancel.is_set():
             return False, 'cancelled while waiting for dispatch gate'
@@ -114,7 +115,7 @@ def wait_for_dispatch_gate(estimated_minutes, meta, *, gate, clock=None,
             return False, reason
         ok, reason = gate(now, estimated_minutes, meta)
         checks += 1
-        elapsed = (clock() - started).total_seconds()
+        elapsed = max((clock() - started).total_seconds(), waited)
         if ok:
             if checks > 1:
                 reason += f' (after {elapsed:g}s, {checks - 1} retries)'
@@ -131,7 +132,9 @@ def wait_for_dispatch_gate(estimated_minutes, meta, *, gate, clock=None,
             return False, reason
         if on_wait is not None:
             on_wait(checks, elapsed, reason)
-        if sleep_fn(step) or (cancel is not None and cancel.is_set()):
+        interrupted = sleep_fn(step)
+        waited += step
+        if interrupted or (cancel is not None and cancel.is_set()):
             return False, 'cancelled while waiting for dispatch gate'
 
 

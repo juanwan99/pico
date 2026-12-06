@@ -250,7 +250,7 @@ def test_review_n_continues_after_dispatch_cutoff(driver, offline, tmp_path, doc
     monkeypatch.setattr(driver, '_execute', execute); report = driver.run_plan([dict(regular(), group='N', rounds=2)], doc['meta'], tmp_path, factory=factory, clock=lambda: now[0], gate=lambda *a: (True, 'offline')); assert report['ok'] and [c.n for c in offline.clients] == [2, 2]
 
 
-# Refs #1506, #1562: dispatch waits use only an advancing fake clock.
+# Refs #1506, #1562: dispatch waits use fake clocks without real sleeps.
 REJECT_LOAD = 'MemAvailable 20000 MB; precheck exit 1: reject load1=8.50'
 
 
@@ -298,6 +298,27 @@ def test_wait_gate_recovery_and_budget(runner, doc, gate_clock, ready_after, bud
         assert reason == f'{REJECT_LOAD} (waited {budget}s, {len(checks)} checks)'
     else:
         assert reason == REJECT_LOAD
+
+
+@pytest.mark.parametrize('clock_step', [0, -30], ids=['frozen', 'rollback'])
+def test_wait_gate_budget_without_advancing_clock(runner, doc, gate_clock, clock_step):
+    gate_clock.value = at('23:00')
+    checks = []
+
+    def gate(*args):
+        checks.append(args)
+        assert len(checks) <= 31, 'dispatch gate exceeded its 900s wait budget'
+        return False, REJECT_LOAD
+
+    def wait(seconds):
+        gate_clock.sleeps.append(seconds)
+        gate_clock.value += timedelta(seconds=clock_step)
+
+    ok, reason = runner.wait_for_dispatch_gate(
+        1, doc['meta'], gate=gate, clock=gate_clock, sleep_fn=wait)
+    assert not ok
+    assert gate_clock.sleeps == [30] * 30 and len(checks) == 31
+    assert reason == f'{REJECT_LOAD} (waited 900s, 31 checks)'
 
 
 @pytest.mark.parametrize('start,minutes,reason,calls', [
