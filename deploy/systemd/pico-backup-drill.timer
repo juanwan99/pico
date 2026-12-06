@@ -2,7 +2,7 @@
 Description=pico backup restore drill, Sundays
 
 [Timer]
-OnCalendar=Sun *-*-* 06:10:00
+OnCalendar=Sun *-*-* 13:00:00
 Persistent=true
 
 [Install]

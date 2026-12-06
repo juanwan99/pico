@@ -4,7 +4,7 @@
 DOC: docs/WHAT-IS-PICO.md
 STATUS: BINDING · 覆盖一切冲突的产品口述与旧文档金句
 FREEZE: docs/TRUTH-FREEZE.md v3.1 · LAW §0-supreme · AGENTS 文首工作法 · HANDOFF-WB-PI（产品六条）· DIRECTION-NOW §0-star v1.6
-OWNER: 业主目标 + 总管落盘
+OWNER: Pico（juanwan99/edu-core#8350；考试阅卷通道归考试线）
 TRUTH: 本页「是/不是/现状/目标」；代码与 DEPLOYED/TEST REPORT 可更新「现状」；不可偷偷改「目标」
 ```
 
