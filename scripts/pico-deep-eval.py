@@ -7,6 +7,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time as time_mod
 from datetime import datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -97,6 +98,43 @@ def check_dispatch_gates(now, estimated_minutes, meta, *, min_mem_mb=8192,
     return ok, f"MemAvailable {available} MB; {reason}"
 
 
+def wait_for_dispatch_gate(estimated_minutes, meta, *, gate, clock=None,
+                           poll_interval_s=30, max_wait_s=900, sleep_fn=None,
+                           cancel=None, on_wait=None):
+    """Refs #1506, #1562: retry resource gates within the existing time window."""
+    clock = clock or (lambda: datetime.now(BJ))
+    sleep_fn = sleep_fn or time_mod.sleep
+    started, checks = clock(), 0
+    while True:
+        if cancel is not None and cancel.is_set():
+            return False, 'cancelled while waiting for dispatch gate'
+        now = clock()
+        ok, reason = can_dispatch(now, estimated_minutes, meta)
+        if not ok:
+            return False, reason
+        ok, reason = gate(now, estimated_minutes, meta)
+        checks += 1
+        elapsed = (clock() - started).total_seconds()
+        if ok:
+            if checks > 1:
+                reason += f' (after {elapsed:g}s, {checks - 1} retries)'
+            return True, reason
+        time_ok, time_reason = can_dispatch(clock(), estimated_minutes, meta)
+        if not time_ok:
+            return False, time_reason
+        if elapsed >= max_wait_s:
+            if checks > 1:
+                reason += f' (waited {elapsed:g}s, {checks} checks)'
+            return False, reason
+        step = min(poll_interval_s, max_wait_s - elapsed)
+        if not can_dispatch(clock() + timedelta(seconds=step), estimated_minutes, meta)[0]:
+            return False, reason
+        if on_wait is not None:
+            on_wait(checks, elapsed, reason)
+        if sleep_fn(step) or (cancel is not None and cancel.is_set()):
+            return False, 'cancelled while waiting for dispatch gate'
+
+
 def build_night_plan(doc, *, night=None, case_ids=None):
     if case_ids is not None:
         unknown = set(case_ids) - {case["id"] for case in doc["cases"]}
@@ -118,6 +156,8 @@ def main(argv=None):
     parser.add_argument("--archive-dir", type=Path, default=Path("/data/pico-deep-eval"))
     parser.add_argument("--min-mem-mb", type=int, default=8192)
     parser.add_argument("--precheck-cmd", help="external check; timeout 30s; no shell")
+    parser.add_argument("--gate-poll-seconds", type=int, default=30)
+    parser.add_argument("--gate-max-wait-seconds", type=int, default=900)
     parser.add_argument("--stack", help="existing isolated ruler stack")
     parser.add_argument("--idx", type=int, choices=range(3), default=0)
     parser.add_argument("--model", default="pico-deep")
@@ -133,6 +173,10 @@ def main(argv=None):
     parser.add_argument("--edu-ledger-cmd", default=os.environ.get("PICO_DEEP_EVAL_EDU_LEDGER_CMD"))
     parser.add_argument("--pico-probe-cmd", default=os.environ.get("PICO_DEEP_EVAL_PICO_PROBE_CMD"))
     args = parser.parse_args(argv)
+    if args.gate_poll_seconds <= 0:
+        parser.error('--gate-poll-seconds must be > 0')
+    if args.gate_max_wait_seconds < 0:
+        parser.error('--gate-max-wait-seconds must be >= 0')
     if args.report_only:
         from pico_deep_eval_report import write_report
         try:
@@ -163,17 +207,28 @@ def main(argv=None):
                 edu_ledger_cmd=args.edu_ledger_cmd, pico_probe_cmd=args.pico_probe_cmd)
             residual_checker = make_residual_checker(edu_config, pico_probe_cmd=args.pico_probe_cmd)
         except ValueError as exc: parser.error(str(exc))
+    clock = lambda: datetime.now(BJ)
+    gate = lambda now, minutes, meta: check_dispatch_gates(
+        now, minutes, meta, min_mem_mb=args.min_mem_mb, mem_reader=read_mem_available_mb,
+        precheck=lambda: run_precheck(args.precheck_cmd), clock=clock)
     print(f"archive_dir={args.archive_dir}")
     print("night/id/rounds/concurrency/state_mutating/estimated_minutes")
     for case in plan:
         print("/".join(str(case[k]).lower() if k == "state_mutating" else str(case[k]) for k in
                        ("night", "id", "rounds", "concurrency", "state_mutating",
                         "estimated_minutes")))
-        now = datetime.now(BJ)
-        ok, reason = check_dispatch_gates(
-            now, case["estimated_minutes"], doc["meta"], min_mem_mb=args.min_mem_mb,
-            mem_reader=read_mem_available_mb, precheck=lambda: run_precheck(args.precheck_cmd))
-        print(f"checked_at={now.isoformat()} gate={'allow' if ok else 'reject'}: {reason}")
+        now = clock()
+        if args.dry_run:
+            ok, reason = gate(now, case["estimated_minutes"], doc["meta"])
+        else:
+            ok, reason = wait_for_dispatch_gate(
+                case["estimated_minutes"], doc["meta"], gate=gate, clock=clock,
+                poll_interval_s=args.gate_poll_seconds, max_wait_s=args.gate_max_wait_seconds,
+                on_wait=lambda attempt, elapsed, reason, cid=case['id']: print(
+                    f"case={cid} gate=wait attempt={attempt} elapsed_s={elapsed:g}: {reason}",
+                    flush=True))
+        print(f"checked_at={now.isoformat()} gate={'allow' if ok else 'reject'}: {reason}",
+              flush=True)
         if not args.dry_run and not ok:
             print(f"dispatch rejected: {case['id']}: {reason}", file=sys.stderr)
             return 2
@@ -182,15 +237,13 @@ def main(argv=None):
     if not args.stack and any(not supported(c) for c in plan):
         print("B1-2b execution requires --stack (isolated stack)", file=sys.stderr)
         return 2
-    clock = lambda: datetime.now(BJ)
     try:
         report = driver.run_plan(plan, doc["meta"], args.archive_dir, stack_name=args.stack,
             idx=args.idx, model=args.model, seed=args.seed, clock=clock, edu_config=edu_config,
             edu_ledger_client=edu_ledger_client, residual_checker=residual_checker,
             mem_reader=read_mem_available_mb, min_mem_mb=args.min_mem_mb,
-            gate=lambda now, minutes, meta: check_dispatch_gates(now, minutes, meta,
-                min_mem_mb=args.min_mem_mb, mem_reader=read_mem_available_mb,
-                precheck=lambda: run_precheck(args.precheck_cmd), clock=clock))
+            gate=gate, gate_poll_s=args.gate_poll_seconds,
+            gate_max_wait_s=args.gate_max_wait_seconds)
     except ValueError as exc:
         parser.error(str(exc))
     print(f"archive={report['archive']}")
