@@ -467,3 +467,33 @@ async def test_empty_turn_waits_for_pi_retry_and_accepts_recovery() -> None:
     )
     assert state.settled and state.provider_error is None
     assert state.final_parts[-1] == "完成。"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settle", ["agent_end", "agent_settled"])
+@pytest.mark.parametrize("tool_only", [False, True])
+@pytest.mark.parametrize("explicit_error", [False, True])
+async def test_later_turn_clears_only_recovered_empty_error(
+    settle, tool_only, explicit_error
+) -> None:
+    state = EventMapState()
+
+    async def emit(_k, _p):
+        return None
+
+    empty = _usage_limit_assistant() if explicit_error else {
+        "role": "assistant", "content": [], "stopReason": "stop",
+    }
+    await map_event(RpcEvent({"type": "turn_end", "message": empty}), emit=emit, state=state)
+    await map_event(RpcEvent({"type": settle}), emit=emit, state=state)
+    assert state.provider_error
+    state.settled = False  # Plan-mode holds the first end while Execute follows.
+    done = _answer_assistant("完成。")
+    if tool_only:
+        done["content"] = [{"type": "toolCall", "id": "w1", "name": "write", "arguments": {}}]
+    await map_event(RpcEvent({"type": "message_end", "message": done}), emit=emit, state=state)
+    await map_event(
+        RpcEvent({"type": settle, "messages": [empty, done]}), emit=emit, state=state,
+    )
+    assert state.settled
+    assert state.provider_error == (_USAGE_LIMIT if explicit_error else None)

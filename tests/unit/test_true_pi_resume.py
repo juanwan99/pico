@@ -736,3 +736,33 @@ async def test_empty_reply_with_zero_resume_budget_fails(monkeypatch, mode) -> N
     else:
         result = await _run(transport, events)
     _assert_empty_failure(result, events, transport, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget", [0, 3])
+@pytest.mark.parametrize("shape", ["turn_end", "messages"])
+async def test_plan_empty_then_execute_final_answer_needs_no_resume(monkeypatch, budget, shape):
+    monkeypatch.setenv("PICO_RUN_RESUME_MAX", str(budget))
+    finish = _finish()
+    finish[2]["message"]["content"][0]["text"] = _RECOVERED
+    transport = FakeTransport(
+        scripted=[*_empty_reply(shape), *finish],
+        scripted_after_prompt=[finish], assistant_text="",
+    )
+    transport.plan_flag = True
+    transport.plan_execute_pending = True
+    events = []
+
+    async def emit(k, p):
+        events.append((k, p))
+
+    result = await run_true_pi_agent(
+        prompt="按确认的计划执行", principal=Principal(), emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(plan_on=True, min_artifacts=0, max_seconds=8), transport=transport,
+    )
+    assert result.status == "succeeded", result.error
+    assert result.final_text == _RECOVERED
+    assert not [p for k, p in events if k in {"run.resume", "run.error"}]
+    assert [p["text"] for k, p in events if k == "message.delta"] == [_RECOVERED]
+    assert len(_prompts(transport)) == 1

@@ -183,6 +183,8 @@ def _settle_assistant_turn(state: EventMapState) -> None:
     """An empty last turn is a provider failure only after Pi finishes retrying."""
     if state.last_assistant_empty and not state.provider_error:
         state.provider_error = EMPTY_RESPONSE_ERROR
+    elif not state.last_assistant_empty and state.provider_error == EMPTY_RESPONSE_ERROR:
+        state.provider_error = None
 
 
 def _text_from_message(message: Any) -> str:
