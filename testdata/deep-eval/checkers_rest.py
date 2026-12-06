@@ -56,8 +56,13 @@ def _caps_faults(case, out, truth, e, checks):
                    "spend_cap|积分上限|millipoints")
         core._check(checks, "cap stop reason", status in {"paused", "failed"} and
                     re.search(pattern, reason, re.IGNORECASE))
-        core._check(checks, "cap reached", 240 <= e.get("elapsed_seconds", 0) <= 420 if
-                    cid == "CAP1" else 0 < e.get("billed_millipoints", 0) <= 50000)
+        if cid == "CAP1":
+            reached = 240 <= e.get("elapsed_seconds", 0) <= 420
+        else:
+            cap = int(case.get("cap_env", {}).get("PICO_RUN_MAX_MILLIPOINTS", 50000))
+            reached = (cap <= e.get("billed_millipoints", 0) <= int(cap * 1.4) and
+                       e.get("model_calls_after_spend_stop") == 0)
+        core._check(checks, "cap reached", reached)
     elif cid == "CAP3":
         core._check(checks, "resume exhausted", status == "failed" and error and
                     e.get("auto_continue_count") == 3 and e.get("fault_injected_count", 0) >= 1)
