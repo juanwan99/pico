@@ -35,6 +35,7 @@ try:
 except ImportError:
     pass
 
+import app.workbench_daily as workbench_daily  # noqa: PLR0402
 from app import run_service, task_create, usage_page
 from app.auth import (
     Principal,
@@ -235,6 +236,7 @@ app.include_router(html_pages_router)
 app.include_router(llm_pass_router)
 app.include_router(ws_proxy_router)
 app.include_router(usage_page.router)
+app.include_router(workbench_daily.router)
 
 
 # ----- meta / auth -----
