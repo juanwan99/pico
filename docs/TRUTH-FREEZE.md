@@ -143,7 +143,7 @@ edu-cloud→ 现网服役/对账（非本仓工作区）
 | 编排默认 | 真 Pi（`health.default_runtime=pi-true` · `PICO_TRUE_PI_DEFAULT=1`）。核以生产 tip 为准 |
 | 模型默认 | New API `openai-responses`（EXPERIENCE §34）。槽位名仍 `DEEPSEEK_*`。出图同一 New API。Meili = chunk 关键词挂载；hybrid 等 New API embedding 渠道 live |
 | 计量 | Pico `usage_events` + 派生积分；edu 拉 export。渠道管理在 New API。Pico 不做钱 |
-| 办公写路径 | 天花板 = 隔离 `sandbox_office_lib`。`generate_*` / inspect = 已拆（#952）。老师聊天选路见 #944。**执行后端现状：pico-api 进程内受限解释器（自制 jail · 待拆）；目标 = `pico-office` 无网容器（#959 · PLAN-OFFICE-COMPUTER-V2）** |
+| 办公写路径 | 天花板 = 隔离 `sandbox_office_lib`。`generate_*` / inspect = 已拆（#952）。老师聊天选路见 #944。**执行后端现状：独立无网办公容器，完整 Python + 成熟办公库；API 只作调用与产物门闩，不再用进程内受限解释器隔离**（#959 / #964；`services/orchestrator/pico_orchestrator/office/sandbox_lib.py:165`、`services/orchestrator/pico_orchestrator/office/sandbox_lib.py:262`；`docker-compose.host.yml:242`）。与 WHAT-IS-PICO §4.2 的隔离办公库条目一致 |
 | 遗产 | hosted `pi_runtime`、Kimi Agent 模块仍在仓内，flag 开启才走 |
 | 自研环 | 仍删除；不得回流 |
 

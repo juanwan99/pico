@@ -15,12 +15,12 @@ NOTE: This page is a layer sketch. Frozen product/runtime sentences live in TRUT
    **Rollback only (explicit flag, not a second official kernel):** hosted `pi_runtime` (`PICO_HOSTED_LOOP=1`); Kimi Agent (`PICO_KIMI_AGENT_RUNTIME`).  
    **Removed:** self-built `run_agent_loop`. Do not revive.
 4. **Model / metering** — **New API only** (chat `openai-responses`, images on the same gateway). Slot names may still be `DEEPSEEK_*`. Outward name is Pico. No vendor-direct second ledger.
-5. **Tools** — allowlist gateway. Host shell / Pi builtins / generic `exec` off. Office write path = `sandbox_office_lib` in the `pico-office` container. HTML still uses `generate_html_document` (shortcut, not a second office kernel). `generate_docx` / `generate_pptx` / inspect projectors are unregistered.
+5. **Tools** — allowlist gateway. Production host shell and a separate generic `exec` gateway stay disabled; upstream Pi read/write/edit/bash are enabled inside the isolated workspace (TRUTH-FREEZE P0e; `services/orchestrator/pico_orchestrator/true_pi/runner.py:332`). Office write path = `sandbox_office_lib` in the isolated office backend (`services/orchestrator/pico_orchestrator/office/sandbox_lib.py:165`). HTML still uses `generate_html_document` (shortcut, not a second office kernel). `generate_docx` / `generate_pptx` / inspect projectors are unregistered.
 6. **School library** — Meili mount (chunk index; hybrid + New API embed/rerank when on). Pico does not pick an embedding vendor. Chat paperclips are not the school library.
 
 ## Tenancy
 
-- Every run requires school + membership (or an explicit platform principal).
+- Every run requires a school identity. Person tickets require membership; school public-patrol tickets with `ai:steward-public` must omit membership and use a fixed school ledger slot, billed to school. A school-run scope alone does not waive membership (`services/api/app/auth.py:284`、`services/api/app/auth.py:84`). `brain.*` is an accepted entry prefix, not a blanket membership exemption (`services/orchestrator/pico_orchestrator/usage_hook.py:51`; `services/api/app/auth.py:234`). This is the implemented school-public identity for the north-star third position; it does not claim all school-brain behavior is complete.
 - The model cannot widen scope via the prompt.
 - Cross-school tool access fail-closed.
 - Historical Task lookup applies `school_id` + `membership_id` + `conversation_id` before the bounded result window.

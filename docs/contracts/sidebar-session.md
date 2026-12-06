@@ -10,8 +10,8 @@ UPSTREAM DESIGN: edu-core#604 (壳级 Pico 拟议层 · 2026-08-15 业主锁) ·
 
 ## 0. One sentence
 
-The sidebar is the same Pico as the workbench (same true Pi, same ledger) with
-school hands only (edu-core#5324), embedded next to a school page. It sees only **this teacher,
+The sidebar is the same Pico as the workbench (same true Pi, same ledger and
+shared capabilities; see §2.4), embedded next to a school page. It sees only **this teacher,
 this page, this conversation**, and can **propose** changes to the left page
 that the school executes after the teacher confirms.
 
@@ -23,7 +23,7 @@ that the school executes after the teacher confirms.
 | `messages[0].role=system` | contains the marker `附属，不是用户要求` and the page short profile as JSON (`{"page": {"title": …, "table"?: …, "affordances"?: […]}}`) | Pico recognises a sidebar turn by this marker, nothing else |
 | `X-Conversation-Id` | **required** and **stable**; its lifetime is edu's call (today: one per teacher per browser tab, kept in sessionStorage, renewed only on 新对话 / logout / 换校 — edu-core#833 「会话跟人走，手跟页走」). Pico never generates one. | Pi memory lives in a session file keyed by `school / membership / conversation`. Pico does **not** replay `messages[]` history on the Pi path. |
 | `model` | any allowed id; a sidebar turn that is not json_only always runs on Pi | the hands are not a side effect of the SKU string |
-| `allowed_tools` | ignored for sidebar turns: Pico always gives the school hands of §2.4 | edu-core#5324 |
+| `allowed_tools` | ignored for sidebar turns: Pico uses the shared tool source in §2.4 | #1522 / #1523 |
 | `affordances[]` | optional; in `metadata.affordances`, or in the system JSON (`affordances` / `page.affordances`), or in the json_only user JSON | see §3 |
 | `"output":"json_only_no_files"` / `X-Pico-Output` | the one-shot propose contract (#577); unchanged by this document | |
 | `reasoning_effort` | OpenAI-standard, per request. `"none"` turns model thinking off on the wire (direct path **and** Pi); `low/medium/high` turns it on; absent = lane default (fast off / deep on). Sidebar turns stay off regardless. Exam transcription sends `"none"` (#1183) | #1183 |
@@ -33,7 +33,7 @@ that the school executes after the teacher confirms.
 1. **No cabinet.** SYSTEM never carries this teacher's workbench day-use block (recent ledger titles). #761.
 2. **No cross-teacher session.** Session dir is `school / membership / conversation`; two teachers on the same page-keyed conversation id never share a Pi session file.
 3. **History semantics.** Pi path ignores `messages[]` beyond the last user turn; continuity comes from the session file above. If edu omits `X-Conversation-Id`, every turn is a fresh session (allowed, but the rail is then stateless).
-4. **School hands only** (edu-core#5324, owner 11-11 via agent-policy#272「侧栏只挂 edu 发来的业务工具，浏览器沙箱 / 办公只留工作台」): `edu_catalog_*` / `edu_run_pack` / `edu_query_list` / `edu_query`, `kb_search`, `workspace_list_files` / `workspace_read_file`. No workspace box, so Pi's own bash / read / write / edit are off; no office, files out, browser sandbox or web — the model answers 「这件请点侧栏右上角「工作台」」. Attachments arrive as text in the turn (edu inlines them) plus `workspace_read_file` by Pico file id; images ride the turn as images. **Not** `ask_user`: the rail streams `content` only and has no way to show or answer a parked choice, so a question is the turn's reply and the teacher's next turn answers it (edu-core#3728). Thinking off; tool progress rides `content` so the rail can show it.
+4. **Shared capabilities** (#1522 / #1523): 侧栏与工作台共用工具（除 `ask_user`），另带学校业务手；真源是 `services/orchestrator/pico_orchestrator/edu_sidebar.py:51` 的 `EDU_SIDEBAR_DEFAULT_TOOLS` / `EDU_SIDEBAR_ALLOWED_TOOLS`，用法见同文件第 41 行 `SIDEBAR_WORKBENCH_HINT`。需要文件 / 脚本 / 办公环境时，调用 `enter_workspace` 进入隔离工作区，Pi 内建 read/write/edit/bash 在工作区内使用；入口是否提供由现有执行环境决定（`services/orchestrator/pico_orchestrator/true_pi/runtime.py:517`）。目录命令经 `edu_run_pack`，以老师本人权限调用学校原命令（`services/orchestrator/pico_orchestrator/edu_agent_tools.py:206`），不因能力大小把老师赶去工作台。11-11 原话「侧栏只挂 edu 发来的业务工具，浏览器沙箱 / 办公只留工作台」（edu-core#5324 / agent-policy#272）已被 12-03 / 12-04 放开取代（#1522）。Attachments arrive as text in the turn (edu inlines them) plus `workspace_read_file` by Pico file id; images ride the turn as images. **Not** `ask_user`: the rail streams `content` only and has no way to show or answer a parked choice, so a question is the turn's reply and the teacher's next turn answers it (edu-core#3728). Thinking off; tool progress rides `content` so the rail can show it.
 4b. **Lesson-prep box** (edu-core#5685, owner 11-15「需要有深度能力的ai」「可以」): the one exception to 4. A marked, non-json_only turn whose ticket `entry` is in `SIDEBAR_BOX_ENTRIES` (`sidebar.lesson-chat`) runs in the workspace box with Pi's own bash / read / write / edit and **no** Pico hands (no edu tools, no office, no web, no `ask_user`; the bridge registers none). Needs `X-Conversation-Id` (400 `conversation_required`) and the runner (503 `runner.unavailable`). Files come **in the request**: file parts of the last user message (`{"type":"file","file":{"filename","file_data":"data:…;base64,…"}}`) land in `/workspace/attachments/<filename>`; not via `/v1/files`. The workspace persists per conversation, so send a fresh conversation id when the files are a fresh start. Stream: the work (tool step lines, talk between calls) rides top-level `pico_progress` (a text piece; step lines are wrapped in newlines), `content` carries only the final answer. Thinking is not forced off (it rides `reasoning_content`). New / changed files under `outputs/` land as Pico files like the workbench: `GET /v1/artifacts?conversation_id=…`, then `DELETE` the same conversation when taken. Bill and entry come from the ticket as usual.
 5. **Left-page hand.** When `affordances[]` is present: one extra tool `propose_page_mutation` (contracts/tools.md §4.7). Otherwise the model has no way to touch the left page and must say so — Pico puts that sentence in SYSTEM (`SIDEBAR_NO_HANDS_HINT`): no JSON / `affordanceId` / 「请确认」 in prose pretending to be a proposal.
 
@@ -71,6 +71,6 @@ says the table is not fully read.
 ## 5. Out of scope
 
 - Page-level memory (edu-core#498 L4) — later stage.
-- Pico executing any mutation, calling school commands, or writing school data.
+- Pico directly executing left-page mutations or writing school data. Catalog commands go through `edu_run_pack` under the teacher's authority; the school executes them (`services/orchestrator/pico_orchestrator/edu_agent_tools.py:206`). Left-page proposals still follow §2.5 and §3.
 - A second proposal object: `pico_propose_change` is legacy (hosted/Kimi, `/v1/tools/invoke`), not on the true-Pi gateway.
 - Rebuilding the json_only propose path — unchanged in this stage.

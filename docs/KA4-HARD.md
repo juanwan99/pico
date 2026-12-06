@@ -2,7 +2,9 @@
 
 ```
 DOC: docs/KA4-HARD.md
-STATUS: BINDING · #288
+STATUS: ARCHIVED · #288 历史收敛记录，不作现行路由或运维指令
+SUPERSEDED_BY: docs/TRUTH-FREEZE.md O1–O4 · docs/WHAT-IS-PICO.md §1.1 / §4 · docs/OPS-TRUE-PI-ROLLBACK.md「事故回滚」
+VOID_NOTE: 「仅 run_kimi_agent」「非 KA / RUNTIME=0 多步 fail-closed」「不做 Pi / DeepSeek 默认」「回滚 = redeploy 旧 tip」均作废；删除自研环的历史事实保留。当前回滚只读 docs/OPS-TRUE-PI-ROLLBACK.md。
 DATE: 2026-08-05
 AUTH: KA4_HARD_AUTH
 ```

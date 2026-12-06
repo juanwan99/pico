@@ -1,3 +1,7 @@
+> STATUS: ARCHIVED · 历史验收，不作现行过门标准。
+> SUPERSEDED_BY: docs/TRUTH-FREEZE.md P0 / P0b · docs/DIRECTION-NOW.md §0-star · docs/LAW-NO-SELF-BUILD-THIN-ADAPTER.md §2.11。
+> VOID_NOTE: 「≥2 交付时强制/默认多 artifact」「通用意图检测识别多交付」作为强制交件门槛作废；禁止读正文猜任务、逼模型交件。下文仅保留历史。
+
 # ACCEPT · T-CAP-GENERAL-P0
 
 ```text

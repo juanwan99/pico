@@ -1,7 +1,9 @@
 # PLAN · T-CAP-HEURISTIC-DEEP
 
 ```text
-STATUS: BINDING · 修复主线（#338 严格审查未整包放行）
+STATUS: ARCHIVED · 历史启发式修复计划，不作现行施工清单
+SUPERSEDED_BY: docs/TRUTH-FREEZE.md P0 / P0b · docs/DIRECTION-NOW.md §0-star · docs/LAW-NO-SELF-BUILD-THIN-ADAPTER.md §2.11
+VOID_NOTE: 「结构列举 → min_artifacts」「min 来自结构计数」作废；禁止根据正文启发式抬高交付数量、逼模型交件。下文只作考古。
 DATE: 2026-08-08
 PARENT: #338 CAP_GENERAL_P1 自报 PASS · 总管 CONDITIONAL
 BASE: 23dc60d90fb8b63992a26279367b5f3c8c399a6d
