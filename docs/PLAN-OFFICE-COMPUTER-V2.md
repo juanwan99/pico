@@ -4,7 +4,9 @@
 
 ```text
 DOC: docs/PLAN-OFFICE-COMPUTER-V2.md
-STATUS: 方案草案 · 待业主点头 · 未开执行卡 · 不改 CLAIM
+STATUS: ARCHIVED · 历史办公计算机阶段方案，只作学习账
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「Pi 面上不需要 bash 这个动词」「不重开 B1」旧阶段边界作废；换后端不换合同的记录保留，正文不作现行施工指令。
 DATE: 2026-09-08
 REPO: juanwan99/pico ONLY
 BASE: origin/main = 公网 tip = 8260475cf53257cbdfd589071c425fce7e649d28

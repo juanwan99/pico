@@ -1,7 +1,9 @@
 # PLAN · 两阶段（已按 DIRECTION-NOW 收窄）
 
 ```text
-STATUS: BINDING
+STATUS: ARCHIVED · 历史两阶段工作台计划，不作现行派工依据
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「阶段一 · ENABLE」「阶段二 · 加压」旧阶段划分及「核：Pi + DeepSeek」旧模型口径作废；正文原样留作历史。
 DATE: 2026-08-09
 SUPERSEDES_SCOPE: 本文件旧版「P1 必上 Skill 架」类摊子
 SEE: docs/DIRECTION-NOW.md（业主四条 · 优先）

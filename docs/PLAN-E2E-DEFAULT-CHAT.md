@@ -1,7 +1,9 @@
-# PLAN · T-E2E-DEFAULT-CHAT（端到端默认路径 · BINDING）
+# PLAN · T-E2E-DEFAULT-CHAT（端到端默认路径 · ARCHIVED）
 
 ```text
-STATUS: BINDING
+STATUS: ARCHIVED · 历史默认路径阶段计划，不作现行派工依据
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「E2E-DEFAULT D1–D8 全绿」「CLAIM-WB-DEGREE-WEB = NO」旧阶段门禁与待签状态作废；正文原样留作历史。
 DATE: 2026-08-07
 TRIGGER: 业主公网截图 — 默认 kimi-k2.6 · 气泡 Kimi · 「你是什么模型」服务出错
 SUPERSEDES_FOR_ACCEPTANCE:

@@ -3,7 +3,9 @@
 ```text
 DOC: docs/PLAN-PACK2-TRUE-PI-FINAL-MATRIX.md
 DATE: 2026-08-11
-STATUS: BINDING · 大包2 专章详规
+STATUS: ARCHIVED · 大包2 历史终验详规，不作现行派工依据
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「T0–T6」终验队列及「禁止第 6 主题 PR」旧大包槽位约定作废；正文原样留作历史。
 Issue: #448
 前置: #447 PACKAGE READY · UX-HARDEN（已批）
 tip 开工重查（规划抽样 502e1f6fd5d3f5999b43303de91b16de1375f26a · 勿死抄）

@@ -1,7 +1,9 @@
-# PLAN · PUBLIC-WB-LOOP（BINDING · 业主 2026-08-07 纠偏）
+# PLAN · PUBLIC-WB-LOOP（ARCHIVED · 业主 2026-08-07 纠偏）
 
 ```text
-STATUS: BINDING
+STATUS: ARCHIVED · 历史公网工作台阶段计划，不作现行派工依据
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「H0」「H3」阶段刀序及「≥3 Skill 前台」本期必达约定作废；正文原样留作历史。
 DATE: 2026-08-07
 SUPERSEDES:
   - 「loopback API 绿 = 产品可用」

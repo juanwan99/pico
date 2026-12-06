@@ -2,7 +2,9 @@
 
 ```text
 DOC: docs/PLAN-STAGE2-WB-POLISH.md
-STATUS: BINDING · 阶段二唯一计划真源
+STATUS: ARCHIVED · 历史阶段二计划，不作现行派工真源
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「S2.0–S2.10」「S2.11」旧阶段任务队列及真源回写约定作废；正文原样留作历史。
 DATE: 2026-08-07
 CARD: T-STAGE2-WB-POLISH
 ACCEPT: docs/ACCEPT-STAGE2-WB-POLISH.md

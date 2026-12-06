@@ -3,7 +3,9 @@
 ```text
 DOC: docs/PLAN-PACK3-CLAIM-MATERIALS.md
 DATE: 2026-08-11
-STATUS: BINDING · 大包3 专章详规
+STATUS: ARCHIVED · 大包3 历史材料详规，不作现行派工依据
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「禁止第 3 主题功能 PR」「无需 prod-update」旧材料包槽位及发布约定作废；正文原样留作历史。
 Issue: #449
 前置: #448 PACKAGE READY · TRUE-PI-FINAL-MATRIX（已批）
        #447 PACKAGE READY · UX-HARDEN（已批）

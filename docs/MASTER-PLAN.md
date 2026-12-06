@@ -2,7 +2,9 @@
 
 ```
 DOC: docs/MASTER-PLAN.md
-STATUS: WORKING · 执行导航（不升格替代 MVP-3DAY v1.2）
+STATUS: ARCHIVED · 历史总体阶段规划，不作现行派工依据
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「M0」「M5」阶段队列及「MVP-3DAY v1.2」计划法作为现行执行导航作废；正文原样留作历史。
 DATE: 2026-07-30
 REPO: juanwan99/pico ONLY
 PLAN_LAW: docs/MVP-3DAY.md v1.2 FIXED（无业主授权不升 v1.3）

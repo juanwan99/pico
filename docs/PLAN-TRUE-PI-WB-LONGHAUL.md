@@ -1,7 +1,9 @@
 # PLAN · T-TRUE-PI-WB-LONGHAUL · 真核默认 · WB 复杂长任务通宵压测
 
 ```text
-STATUS: BINDING 执行方案
+STATUS: ARCHIVED · 历史真核长任务压测方案，不作现行派工依据
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「S0」「S5」串行总序及「队列 A–H」旧压测收口约定作废；正文原样留作历史。
 PARENT: #438 · 正文为准
 执行: DS（主）· 通宵自驱 · 测→修→再测
 规划真源: 本文件 + Issue #438 正文
