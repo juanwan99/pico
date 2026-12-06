@@ -313,13 +313,28 @@ def test_live_outputs_probe(special, monkeypatch, capsys):
     monkeypatch.setattr(special.httpx, 'get', get); monkeypatch.setattr(runner, 'runner_token', lambda: 'synthetic')
     monkeypatch.setattr(sys, 'argv', ['probe', 'own', 'conversation'])
     def execute(args, **kw):
-        assert args[:4] == ['docker', 'exec', 'ruler-offline-api', 'python']
+        assert args[:7] == ['docker', 'exec', '-e', 'PYTHONPATH=/app/services/orchestrator', 'ruler-offline-api', 'python', '-c']
         assert kw['timeout'] > 0
-        exec(args[5], {})  # noqa: S102 — offline repository probe
+        exec(args[7], {})  # noqa: S102 — offline repository probe
         return capsys.readouterr().out
     monkeypatch.setattr(special.subprocess, 'check_output', execute)
     ops = special.StackOps({'stack': 'offline', 'base': 'http://127.0.0.1:18800'})
     assert ops.list_outputs(NS(uid='own', release_by=time.monotonic() + 5), 'conversation')['files'][0]['path'] == 'outputs/progress.xlsx'
+
+@pytest.mark.parametrize('method', ['list_outputs', 'read_file'])
+def test_api_probe_command(special, monkeypatch, method):
+    script = special._LIST_OUTPUTS if method == 'list_outputs' else special._READ_FILE
+    extra = [] if method == 'list_outputs' else ['outputs/progress.docx']
+    def execute(args, **kw):
+        assert args == ['docker', 'exec', '-e', 'PYTHONPATH=/app/services/orchestrator',
+                        'ruler-offline-api', 'python', '-c', script, 'own', 'conversation', *extra]
+        assert 0 < kw['timeout'] <= 5
+        assert kw.get('text', False) is (method == 'list_outputs')
+        return '{"files": []}' if method == 'list_outputs' else b'synthetic'
+    monkeypatch.setattr(special.subprocess, 'check_output', execute)
+    ops = special.StackOps({'stack': 'offline', 'base': 'http://127.0.0.1:18800'})
+    result = getattr(ops, method)(NS(uid='own', release_by=time.monotonic() + 5), 'conversation', *extra)
+    assert result == ({'files': []} if method == 'list_outputs' else b'synthetic')
 
 @pytest.mark.parametrize('cid,outcome', [('CAP4', 'failed'), ('DR1', 'succeeded'), ('DR1', 'failed'), ('DR2', 'succeeded'), ('DR2', 'failed'), ('DR3', 'succeeded'), ('DR3', 'failed')])
 @pytest.mark.parametrize('disconnect', [False, True])

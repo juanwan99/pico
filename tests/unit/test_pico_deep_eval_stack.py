@@ -1,7 +1,9 @@
 """Offline regressions for #1506 B1-2a; no upstream calls or live containers."""
+import ast
 import json
 import os
 import select
+import site
 import subprocess
 import sys
 import threading
@@ -9,11 +11,51 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import httpx
 import pico_deep_eval_stack as d
 import pytest
+
+
+@pytest.mark.parametrize("method", ["workspace", "_workspace_key"])
+def test_api_probe_command(client, monkeypatch, method):
+    client.release_by = time.monotonic() + 5
+    script = d._WORKSPACE_PROBE if method == "workspace" else d._WORKSPACE_KEY + "print(key.path())"
+    def execute(args, **kw):
+        assert args == ["docker", "exec", "-e", "PYTHONPATH=/app/services/orchestrator",
+                        "ruler-offline-api", "python", "-c", script, client.uid, "conversation"]
+        assert kw["text"] is True and 0 < kw["timeout"] <= 5
+        return '{"idle": true, "files": []}' if method == "workspace" else "workspace-key\n"
+    monkeypatch.setattr(d.subprocess, "check_output", execute)
+    result = getattr(d._StackPico, method)(client, "conversation")
+    assert result == ({"idle": True, "files": []} if method == "workspace" else "workspace-key")
+
+
+@pytest.mark.parametrize("probe", ["_WORKSPACE_KEY", "_WORKSPACE_PROBE", "_LIST_OUTPUTS", "_READ_FILE"])
+@pytest.mark.parametrize("with_path", [False, True])
+def test_probe_imports_clean_subprocess(tmp_path, probe, with_path):
+    import pico_deep_eval_special as special
+    source = getattr(d if probe.startswith("_WORKSPACE") else special, probe)
+    imports = "\n".join(ast.unparse(node) for node in ast.walk(ast.parse(source))
+                        if isinstance(node, ast.ImportFrom) and node.module.startswith("pico_orchestrator"))
+    assert imports
+    # Mirror dependencies without Pico or .pth hooks: editable and wheel installs cannot leak in.
+    deps = tmp_path / "deps"; deps.mkdir()
+    entries = {p.name: p for directory in site.getsitepackages() for p in Path(directory).glob("*")
+               if p.name != "pico_orchestrator" and p.suffix != ".pth"}
+    for name, entry in entries.items():
+        (deps / name).symlink_to(entry, target_is_directory=entry.is_dir())
+    env = {**os.environ, "PYTHONPATH": str(d.ROOT / "services/orchestrator") if with_path else ""}
+    result = subprocess.run([sys.executable, "-S", "-c",
+        "import sys; sys.path.append(sys.argv[1]); exec(sys.argv[2])", str(deps), imports],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=15, check=False)
+    if with_path:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0
+        assert "ModuleNotFoundError: No module named 'pico_orchestrator'" in result.stderr
 
 
 @pytest.fixture
@@ -197,7 +239,7 @@ def test_review_container_cleanup(client, e, monkeypatch, mode):
     def docker(args, **kw):
         calls.append(args)
         if args[1] == "exec":
-            if args[2] == "ruler-offline-api":
+            if args[2:5] == ["-e", "PYTHONPATH=/app/services/orchestrator", "ruler-offline-api"]:
                 if cached: raise subprocess.CalledProcessError(1, args, stderr="API stopped")
                 return "school/member/conversation\n"
             assert args[2] == "ruler-offline-sb" and "sbox_own" in args[-2]
@@ -227,7 +269,7 @@ def test_review_container_cleanup(client, e, monkeypatch, mode):
             d._quiesce(client, "conversation", e, client.release_by, cancel=True)
         assert "own" not in alive and "other" in alive
         assert e["cleanup"]["sandbox"] == {"sbox_own": {"absent": True}}
-        assert sum(a[:3] == ["docker", "exec", "ruler-offline-api"] for a in calls) == 1
+        assert sum(a[:5] == ["docker", "exec", "-e", "PYTHONPATH=/app/services/orchestrator", "ruler-offline-api"] for a in calls) == 1
     else:
         client._workspace_key = lambda conv: "school/member/conversation"
         with pytest.raises(subprocess.CalledProcessError) if mode == "inspect_error" else nullcontext():
