@@ -246,7 +246,12 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
 def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-deep',
              seed=20261203, factory=None, clock=None, gate=None, ops=None,
              mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, wait_fn=None,
-             edu_config=None, browser_runner=None, edu_ledger_client=None, residual_checker=None):
+             edu_config=None, browser_runner=None, edu_ledger_client=None, residual_checker=None,
+             gate_poll_s=30, gate_max_wait_s=900):
+    if gate_poll_s <= 0:
+        raise ValueError('gate_poll_s must be > 0')
+    if gate_max_wait_s < 0:
+        raise ValueError('gate_max_wait_s must be >= 0')
     for case in plan: _supported(case)
     if any(edu_driver.supported(c) for c in plan):
         try: edu_driver.validate_edu_config(edu_config)
@@ -263,12 +268,19 @@ def run_plan(plan, meta, archive_root, *, stack_name=None, idx=0, model='pico-de
     def job(case, n):
         with lock:
             if stop.is_set() or cancel.is_set(): return
-            now = clock()
-            ok, reason = cli.can_dispatch(now, case['estimated_minutes'], meta)
-            if ok: ok, reason = gate(now, case['estimated_minutes'], meta)
+        ok, reason = cli.wait_for_dispatch_gate(
+            case['estimated_minutes'], meta, gate=gate, clock=clock,
+            poll_interval_s=gate_poll_s, max_wait_s=gate_max_wait_s,
+            sleep_fn=wait_fn or cancel.wait, cancel=cancel,
+            on_wait=lambda attempt, elapsed, reason: print(
+                f"case={case['id']} run={n} gate=wait attempt={attempt} "
+                f"elapsed_s={elapsed:g}: {reason}", flush=True))
+        with lock:
             if not ok:
                 _json(batch / 'dispatch.json', {'stopped_at': clock().isoformat(), 'reason': reason})
                 stop.set(); return
+            if stop.is_set() or cancel.is_set(): return
+            print(f"case={case['id']} run={n} gate=allow: {reason}", flush=True)
         result = _execute(case, n, batch, factory, meta, clock, cancel, seed,
                           mem_reader=mem_reader, min_mem_mb=min_mem_mb, ops=ops, wait_fn=wait_fn,
                           edu_config=edu_config, browser_runner=browser_runner,

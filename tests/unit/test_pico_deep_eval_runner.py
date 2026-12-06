@@ -248,3 +248,295 @@ def test_review_n_continues_after_dispatch_cutoff(driver, offline, tmp_path, doc
     factory.snapshot = original.snapshot; can_dispatch = driver.cli.can_dispatch; monkeypatch.setattr(driver.cli, 'can_dispatch', lambda t, m, meta: ended.set() or can_dispatch(t, m, meta) if t == at('03:30') else can_dispatch(t, m, meta)); execute_one = driver._execute
     def execute(*a, **kw): result = execute_one(*a, **kw); now[0] = at('03:30'); return result
     monkeypatch.setattr(driver, '_execute', execute); report = driver.run_plan([dict(regular(), group='N', rounds=2)], doc['meta'], tmp_path, factory=factory, clock=lambda: now[0], gate=lambda *a: (True, 'offline')); assert report['ok'] and [c.n for c in offline.clients] == [2, 2]
+
+
+# Refs #1506, #1562: dispatch waits use only an advancing fake clock.
+REJECT_LOAD = 'MemAvailable 20000 MB; precheck exit 1: reject load1=8.50'
+
+
+@pytest.fixture
+def gate_clock():
+    class Clock:
+        value = at('22:00')
+
+        def __init__(self):
+            self.sleeps = []
+
+        def __call__(self):
+            return self.value
+
+        def wait(self, seconds):
+            self.sleeps.append(seconds)
+            self.value += timedelta(seconds=seconds)
+
+    return Clock()
+
+
+@pytest.mark.parametrize('ready_after,budget,steps,allowed', [
+    (2, 900, [30, 30], True),
+    (99, 900, [30] * 30, False),
+    (99, 0, [], False),
+    (99, 45, [30, 15], False),
+])
+def test_wait_gate_recovery_and_budget(runner, doc, gate_clock, ready_after, budget,
+                                      steps, allowed):
+    checks, waits = [], []
+
+    def gate(*args):
+        checks.append(args)
+        return (True, 'ok') if len(checks) > ready_after else (False, REJECT_LOAD)
+
+    ok, reason = runner.wait_for_dispatch_gate(
+        1, doc['meta'], gate=gate, clock=gate_clock, sleep_fn=gate_clock.wait,
+        max_wait_s=budget, on_wait=lambda *args: waits.append(args))
+    assert ok is allowed and gate_clock.sleeps == steps
+    assert len(checks) == len(steps) + 1
+    assert waits == [(n + 1, sum(steps[:n]), REJECT_LOAD) for n in range(len(steps))]
+    if allowed:
+        assert reason == 'ok (after 60s, 2 retries)'
+    elif steps:
+        assert reason == f'{REJECT_LOAD} (waited {budget}s, {len(checks)} checks)'
+    else:
+        assert reason == REJECT_LOAD
+
+
+@pytest.mark.parametrize('start,minutes,reason,calls', [
+    ('21:59', 1, 'window', 0),
+    ('03:30', 1, 'cutoff', 0),
+    ('03:20', 35, 'hard_stop', 0),
+    ('03:29:40', 1, 'load1', 1),
+])
+def test_wait_gate_time_rejections_never_sleep(runner, doc, gate_clock, start,
+                                               minutes, reason, calls):
+    gate_clock.value = at(start)
+    checks = []
+
+    def gate(*args):
+        checks.append(args)
+        return False, REJECT_LOAD
+
+    ok, detail = runner.wait_for_dispatch_gate(
+        minutes, doc['meta'], gate=gate, clock=gate_clock, sleep_fn=gate_clock.wait)
+    assert not ok and reason in detail
+    assert len(checks) == calls and gate_clock.sleeps == []
+
+
+@pytest.mark.parametrize('ready', [True, False])
+def test_wait_gate_precheck_crosses_cutoff(runner, doc, gate_clock, ready):
+    gate_clock.value = at('03:29:50')
+
+    def precheck():
+        gate_clock.value = at('03:30:10')
+        return ready, 'ready' if ready else REJECT_LOAD
+
+    def gate(now, minutes, meta):
+        return runner.check_dispatch_gates(now, minutes, meta, mem_reader=lambda: 20000,
+                                          precheck=precheck, clock=gate_clock)
+
+    ok, reason = runner.wait_for_dispatch_gate(
+        1, doc['meta'], gate=gate, clock=gate_clock, sleep_fn=gate_clock.wait)
+    assert not ok and 'cutoff' in reason and gate_clock.sleeps == []
+
+
+@pytest.mark.parametrize('mode', ['already', 'event', 'truthy'])
+def test_wait_gate_cancel(runner, doc, gate_clock, mode):
+    cancel, checks = threading.Event(), []
+    if mode == 'already':
+        cancel.set()
+
+    def wait(seconds):
+        gate_clock.wait(seconds)
+        if mode == 'event':
+            cancel.set()
+        return mode == 'truthy'
+
+    def gate(*args):
+        checks.append(args)
+        return False, REJECT_LOAD
+
+    ok, reason = runner.wait_for_dispatch_gate(
+        1, doc['meta'], gate=gate, clock=gate_clock, sleep_fn=wait, cancel=cancel)
+    assert not ok and reason == 'cancelled while waiting for dispatch gate'
+    assert len(checks) == (0 if mode == 'already' else 1)
+    assert gate_clock.sleeps == ([] if mode == 'already' else [30])
+
+
+@pytest.mark.parametrize('second_recovers', [True, False])
+def test_run_plan_wait_budget_per_run(driver, offline, tmp_path, doc, gate_clock,
+                                     capsys, second_recovers):
+    checks = {}
+
+    def gate(*args):
+        run = len(offline.clients)
+        checks[run] = checks.get(run, 0) + 1
+        recover = run == 0 or second_recovers or run == 2
+        return (True, 'ok') if recover and checks[run] >= 3 else (False, REJECT_LOAD)
+
+    plan = [dict(regular(), rounds=3)]
+    report = driver.run_plan(plan, doc['meta'], tmp_path, factory=offline.factory,
+                             clock=gate_clock, gate=gate, wait_fn=gate_clock.wait)
+    assert report['ok'] is second_recovers
+    root = Path(report['archive'])
+    if second_recovers:
+        assert checks == {0: 3, 1: 3, 2: 3}
+        assert gate_clock.sleeps == [30] * 6
+        assert not (root / 'dispatch.json').exists()
+    else:
+        assert checks == {0: 3, 1: 31}
+        assert gate_clock.sleeps == [30] * 32
+        dispatch = json.loads((root / 'dispatch.json').read_text())
+        assert dispatch['stopped_at'] == gate_clock().isoformat()
+        assert dispatch['reason'] == f'{REJECT_LOAD} (waited 900s, 31 checks)'
+    assert len(offline.clients) == (3 if second_recovers else 1)
+    for run in root.glob('runs/*/*'):
+        assert json.loads((run / 'grade.json').read_text())['ok']
+        assert (run / 'artifacts/nested/report.txt').read_text() == 'version2'
+    output = capsys.readouterr().out
+    assert 'gate=wait' in output and 'gate=allow' in output
+    assert 'after 60s, 2 retries' in output
+
+
+def test_run_plan_initial_gate_timeout(driver, offline, tmp_path, doc, gate_clock):
+    report = driver.run_plan([regular(), dict(regular(), id='FB2')], doc['meta'],
+                             tmp_path, factory=offline.factory, clock=gate_clock,
+                             gate=lambda *args: (False, REJECT_LOAD),
+                             wait_fn=gate_clock.wait)
+    assert not report['ok'] and not offline.clients
+    assert gate_clock.sleeps == [30] * 30
+    dispatch = json.loads((Path(report['archive']) / 'dispatch.json').read_text())
+    assert dispatch['stopped_at'] == gate_clock().isoformat()
+    assert dispatch['reason'] == f'{REJECT_LOAD} (waited 900s, 31 checks)'
+
+
+@pytest.mark.parametrize('start,minutes,crosses', [
+    ('21:59', 1, False), ('03:30', 1, False), ('03:20', 35, False),
+    ('03:29:40', 1, False), ('03:29:50', 1, True),
+])
+def test_run_plan_time_rejection(driver, offline, tmp_path, doc, gate_clock,
+                                start, minutes, crosses):
+    gate_clock.value = at(start)
+
+    def gate(*args):
+        if crosses:
+            gate_clock.value = at('03:30:10')
+        return False, REJECT_LOAD
+
+    report = driver.run_plan([dict(regular(), estimated_minutes=minutes)], doc['meta'],
+                             tmp_path, factory=offline.factory, clock=gate_clock,
+                             gate=gate, wait_fn=gate_clock.wait)
+    assert not report['ok'] and not offline.clients and not gate_clock.sleeps
+    assert (Path(report['archive']) / 'dispatch.json').exists()
+
+
+def test_n_group_cancel_interrupts_wait(driver, offline, tmp_path, doc, gate_clock,
+                                       monkeypatch):
+    waiting, cancelled = threading.Event(), threading.Event()
+    calls = []
+
+    def gate(*args):
+        calls.append(args)
+        return (True, 'ok') if len(calls) == 1 else (False, REJECT_LOAD)
+
+    def execute(case, n, batch, factory, meta, clock, cancel, seed, **kwargs):
+        assert waiting.wait(2)
+        cancel.set()
+        cancelled.set()
+        out = batch / 'runs' / case['id'] / str(n)
+        out.mkdir(parents=True)
+        driver._json(out / 'evidence.json', {})
+        return {'ok': False, 'out': str(out)}
+
+    def wait(seconds):
+        gate_clock.wait(seconds)
+        waiting.set()
+        assert cancelled.wait(2)
+
+    monkeypatch.setattr(driver, '_execute', execute)
+    report = driver.run_plan([dict(regular(), group='N', rounds=3)], doc['meta'],
+                             tmp_path, factory=offline.factory, clock=gate_clock,
+                             gate=gate, wait_fn=wait)
+    assert not report['ok'] and len(calls) == 2 and gate_clock.sleeps == [30]
+    dispatch = json.loads((Path(report['archive']) / 'dispatch.json').read_text())
+    assert dispatch['reason'] == 'cancelled while waiting for dispatch gate'
+
+
+@pytest.mark.parametrize('kwargs', [
+    {'gate_poll_s': 0}, {'gate_poll_s': -1}, {'gate_max_wait_s': -1},
+])
+def test_run_plan_invalid_wait_options(driver, offline, tmp_path, doc, kwargs):
+    with pytest.raises(ValueError, match='gate_'):
+        execute(driver, offline, tmp_path, doc, **kwargs)
+    assert not list(tmp_path.iterdir()) and not offline.clients
+
+
+def install_cli_clock(runner, monkeypatch, gate_clock):
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return gate_clock().astimezone(tz)
+
+    monkeypatch.setattr(runner, 'datetime', Frozen)
+    monkeypatch.setattr(runner, 'time_mod', NS(sleep=gate_clock.wait), raising=False)
+    monkeypatch.setattr(runner, 'read_mem_available_mb', lambda: 20000)
+
+
+@pytest.mark.parametrize('custom', [False, True])
+def test_cli_wait_and_driver_options(runner, driver, monkeypatch, gate_clock,
+                                    tmp_path, capsys, custom):
+    install_cli_clock(runner, monkeypatch, gate_clock)
+    checks, calls = [], []
+
+    def precheck(cmd):
+        checks.append(cmd)
+        return (len(checks) >= 3, 'ok' if len(checks) >= 3 else REJECT_LOAD)
+
+    monkeypatch.setattr(runner, 'run_precheck', precheck)
+    monkeypatch.setattr(driver, 'run_plan', lambda *args, **kw:
+                        calls.append(kw) or {'ok': True, 'archive': str(tmp_path)})
+    options = ['--gate-poll-seconds', '10', '--gate-max-wait-seconds', '40'] if custom else []
+    assert runner.main(['--cases', 'CAP1', '--stack', 'offline', '--precheck-cmd',
+                        'offline-check', '--archive-dir', str(tmp_path), *options]) == 0
+    assert gate_clock.sleeps == ([10, 10] if custom else [30, 30])
+    assert checks == ['offline-check'] * 3
+    assert calls[0]['gate_poll_s'] == (10 if custom else 30)
+    assert calls[0]['gate_max_wait_s'] == (40 if custom else 900)
+    assert calls[0]['gate'](gate_clock(), 1, runner.load_cases()['meta'])[0]
+    output = capsys.readouterr().out
+    assert 'gate=wait' in output and 'gate=allow' in output and '2 retries' in output
+
+
+@pytest.mark.parametrize('dry,budget', [(True, 900), (False, 0), (False, 900)])
+def test_cli_rejected_precheck_wait_policy(runner, driver, monkeypatch, gate_clock,
+                                          dry, budget, tmp_path, capsys):
+    install_cli_clock(runner, monkeypatch, gate_clock)
+    checks = []
+
+    def precheck(cmd):
+        checks.append(cmd)
+        return False, REJECT_LOAD
+
+    def unexpected_run(*args, **kwargs):
+        pytest.fail('rejected startup must not run the plan')
+
+    monkeypatch.setattr(runner, 'run_precheck', precheck)
+    monkeypatch.setattr(driver, 'run_plan', unexpected_run)
+    args = ['--cases', 'CAP1', '--precheck-cmd', 'offline-check',
+            '--gate-max-wait-seconds', str(budget), '--archive-dir', str(tmp_path)]
+    result = runner.main([*args, *(['--dry-run'] if dry else [])])
+    assert result == (0 if dry else 2)
+    retries = 0 if dry or budget == 0 else 30
+    assert len(checks) == retries + 1 and gate_clock.sleeps == [30] * retries
+    output = capsys.readouterr().out
+    assert 'gate=reject:' in output
+    if dry:
+        assert 'gate=wait' not in output
+
+
+@pytest.mark.parametrize('flag,value', [
+    ('--gate-poll-seconds', '0'), ('--gate-poll-seconds', '-1'),
+    ('--gate-max-wait-seconds', '-1'),
+])
+def test_cli_invalid_wait_options(runner, capsys, flag, value):
+    with pytest.raises(SystemExit) as exc:
+        runner.main(['--cases', 'CAP1', '--dry-run', flag, value])
+    assert exc.value.code != 0 and flag in capsys.readouterr().err
