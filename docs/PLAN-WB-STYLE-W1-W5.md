@@ -1,7 +1,9 @@
 # PLAN · T-WB-STYLE-W1-W5
 
 ```text
-STATUS: BINDING
+STATUS: ARCHIVED · 历史 W1–W5 对标阶段计划，不作现行派工依据
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「W1 → 仅 EXCELLENT 晋级 W2 → … → W5」旧教程对标队列及晋级约定作废；正文原样留作历史。
 DATE: 2026-08-08
 GOAL: 公网 Pico 上用「做出有意思的东西」对标 WorkBuddy 程度（非办公填空）
 MODE: SOLO · 仅 EXCELLENT 晋级 · Grok 浏览器/脚本主测优先

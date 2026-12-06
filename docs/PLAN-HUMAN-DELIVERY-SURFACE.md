@@ -1,7 +1,9 @@
 # PLAN · T-HUMAN-DELIVERY-SURFACE
 
 ```text
-STATUS: BINDING 修复方案
+STATUS: ARCHIVED · 历史交付表面修复方案，不作现行施工清单
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「final_text 人包硬门」「自动补一行人读文件名列表」旧修复包施工约定作废；正文原样留作历史。
 PARENT: docs/RCA-HUMAN-DELIVERY-SURFACE.md
 GOAL: 用户窗只见人包与可下载成果；机审退后台；UI 交付一票否决
 MODE: 根因修复 · 禁表面话术补丁

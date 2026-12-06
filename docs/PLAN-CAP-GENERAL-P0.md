@@ -1,7 +1,9 @@
 # PLAN · T-CAP-GENERAL-P0
 
 ```text
-STATUS: BINDING · 本阶段主线核心
+STATUS: ARCHIVED · 历史能力补强阶段计划，不作现行施工清单
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「多产物默认」「流水线落盘」作为本阶段必达切片的约定作废；正文原样留作历史。
 DATE: 2026-08-08
 GOAL: 根因补强 Pico 通用能力 → 再测；禁止定向优化/捷径
 MODE: SOLO · 仅 EXCELLENT 晋级 · CLAIM-WB: NO

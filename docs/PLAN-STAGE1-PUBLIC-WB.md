@@ -2,7 +2,9 @@
 
 ```text
 DOC: docs/PLAN-STAGE1-PUBLIC-WB.md
-STATUS: BINDING · 阶段一唯一计划真源
+STATUS: ARCHIVED · 历史阶段一计划，不作现行派工真源
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md & docs/DIRECTION-NOW.md（北极星唯一正本：edu-core `docs/PICO.md`）
+VOID_NOTE: 「S1.1–S1.11」「仅 EXCELLENT」旧阶段任务队列及晋级约定作废；正文原样留作历史。
 DATE: 2026-08-07
 CARD: T-STAGE1-PUBLIC-WB
 ACCEPT: docs/ACCEPT-STAGE1-PUBLIC-WB.md

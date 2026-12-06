@@ -47,7 +47,6 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 | 0 | **[DIRECTION-NOW.md](./DIRECTION-NOW.md)** | 北极星 §0-star v1.6 · 用法 = Grok · 长任务第一 · 办公与编程并列 · 能力并列 · 隔离工作区交上游 Pi |
 | 0 | **[TRUTH-FREEZE.md](./TRUTH-FREEZE.md)** | 目标冻结 v3.0（真 Pi · 放开 A–F · New API 脑 · 知识库挂载 · 扫描件 OCR 兜底进库 · 隔离工作区） |
 | — | **[WHAT-IS-PICO.md](./WHAT-IS-PICO.md)** | 产品定义（§4 实现以 tip 为准） |
-| — | **[PLAN-OFFICE-COMPUTER-V2.md](./PLAN-OFFICE-COMPUTER-V2.md)** | 办公计算机 v2 学习账（#959 已部）。B1 取消 / 无网 / `--no-builtin-tools` 永在 已由 #1090 SUPERSEDED |
 | 0 | **[LAW-NO-SELF-BUILD-THIN-ADAPTER.md](./LAW-NO-SELF-BUILD-THIN-ADAPTER.md)** | 禁止自研 |
 | 0 | **[ADR-CAPABILITY-LOADING.md](./ADR-CAPABILITY-LOADING.md)** | 能力加载纪律（少常驻 · Skill 渐进披露 · 禁自研选工具核）· 不当在飞 |
 | 0 | **[EXPERIENCE.md](./EXPERIENCE.md)** | 经验唯一 · 按域 · 派发点名 ≤3 · 不是产品规格 |
@@ -66,6 +65,7 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 
 | Path | Note |
 |------|------|
+| [PLAN-OFFICE-COMPUTER-V2.md](./PLAN-OFFICE-COMPUTER-V2.md) | ARCHIVED · 办公计算机 v2 历史阶段方案，只作学习账 |
 | [PLAN-WORKENV-UPSTREAM.md](./PLAN-WORKENV-UPSTREAM.md) | ARCHIVED · 前一阶段方案，只作学习账；旧禁令与定位已作废（#1090 及后续纠偏） |
 | [SPRINT-3DAY-PUSH.md](./SPRINT-3DAY-PUSH.md) | COMPLETED |
 | [DAY-TASK-P0-PI-CUTOVER.md](./DAY-TASK-P0-PI-CUTOVER.md) | **不当现况** |
