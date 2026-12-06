@@ -1081,12 +1081,13 @@ async def _finalize_run(
     from sqlalchemy import case, select, update
 
     from app.db import ArtifactRow, ChangeProposalRow, EventRow, TaskRow, _utcnow
-    from app.run_service import _json_dict, _skill_s7_payload
+    from app.run_service import _allow_inflight_to_finish, _json_dict, _skill_s7_payload
 
     terminal = ("succeeded", "failed", "cancelled")
     if status not in terminal:
         raise ValueError(f"invalid terminal run status: {status}")
 
+    _allow_inflight_to_finish()
     factory = session_factory()
     async with factory() as session:
         requested_status = status
@@ -2826,6 +2827,11 @@ async def chat_completions(
                         task_id=task_id,
                     ),
                 )
+                from pico_orchestrator.true_pi.runner import runner_enabled
+
+                # Keep preparation drainable until the resume spec is durable.
+                if conversation_id and runner_enabled(principal.membership_id):
+                    _track_inflight(bg_task, cancel_on_shutdown=True)
                 if skill_snapshot:
                     await emit("skill.snapshot", skill_snapshot)
                 if delivery_plan is not None and getattr(
@@ -2920,6 +2926,8 @@ async def chat_completions(
                     # to interrupt an in-flight model/tool call.
                     runtime_task = asyncio.create_task(runtime_work)
                     result = await asyncio.shield(runtime_task)
+                if result.status == "failed" and await run_resume.should_defer_to_reconcile(run_id):
+                    return
                 await _finalize_run(
                     run_id,
                     status=result.status,
@@ -2953,7 +2961,7 @@ async def chat_completions(
                             await asyncio.shield(runtime_task)
                     if not runtime_task.cancelled():
                         result = runtime_task.result()
-                if run_resume.shutting_down() and await run_resume.keep_for_resume(run_id):
+                if await run_resume.should_defer_to_reconcile(run_id):
                     raise
                 token_usage = getattr(result, "token_usage", None)
                 if not token_usage:
@@ -3037,6 +3045,10 @@ async def chat_completions(
                         )
                     )
                 else:
+                    from app import run_resume
+
+                    if await run_resume.should_defer_to_reconcile(run_id):
+                        return
                     await _finalize_run(
                         run_id,
                         status="failed",

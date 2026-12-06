@@ -7,8 +7,10 @@ import json
 import logging
 import mimetypes
 import re
+import signal
 import sys
-from contextlib import asynccontextmanager, suppress
+import threading
+from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from urllib.parse import quote
 
@@ -119,6 +121,29 @@ def _sync_settings_to_environ() -> None:
             os.environ[k] = str(v)
 
 
+@contextmanager
+def _shutdown_on_sigterm():
+    """Chain Uvicorn's process handler; lifespan shutdown is after HTTP drain."""
+    from app import run_resume
+
+    previous = signal.getsignal(signal.SIGTERM)
+    # Uvicorn owns signals only on the main thread; TestClient does not install them.
+    if threading.current_thread() is not threading.main_thread() or not callable(previous):
+        yield
+        return
+
+    def terminate(sig, frame):
+        run_resume.mark_shutting_down()
+        run_service.cancel_shutdown_runs()
+        previous(sig, frame)
+
+    signal.signal(signal.SIGTERM, terminate)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     from app import automation_service, run_resume
@@ -166,7 +191,7 @@ async def lifespan(_app: FastAPI):
                 await asyncio.sleep(1)
 
     try:
-        with await wait_lock(lock_path(f"run-owner-{RUN_OWNER_ID}")):
+        with await wait_lock(lock_path(f"run-owner-{RUN_OWNER_ID}")), _shutdown_on_sigterm():
             takeover = asyncio.create_task(take_over_background())
             try:
                 yield
@@ -192,7 +217,7 @@ async def _stop_background(_app: FastAPI, owns_background: bool) -> None:
         await automation_service.stop_scheduler()
     # Owners cancelled from here on leave resumable runs for the next process.
     run_resume.mark_shutting_down()
-    drain = await run_service.drain_inflight_runs(timeout_s=45.0)
+    drain = await run_service.drain_inflight_runs(timeout_s=45.0, cancel_shutdown_tasks=True)
     recon = None
     if owns_background:
         async with run_service.session_factory()() as session:

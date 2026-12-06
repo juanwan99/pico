@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 import time
@@ -250,3 +251,457 @@ async def test_wall_clock_is_shared_across_resumes(db, monkeypatch) -> None:
     monkeypatch.setattr(run_resume, "_wait_runner", no_wait)
     await run_resume.resume_run(run_id)
     assert seen and 0 < seen[0] <= 600
+
+
+async def test_three_shutdowns_resume_twice_then_fail_without_billing(db, monkeypatch):
+    from app.db import UsageEventRow
+    from app.run_service import _inflight_run_tasks, _track_inflight, drain_inflight_runs
+
+    _, run_id = await _add_run(db, spec=_spec())
+    entered = asyncio.Event()
+
+    async def runtime(**_kw):
+        entered.set()
+        await asyncio.Future()
+
+    async def no_wait():
+        return None
+
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", runtime)
+    monkeypatch.setattr(run_resume, "_wait_runner", no_wait)
+    task = asyncio.create_task(run_resume.resume_run(run_id))
+    try:
+        _track_inflight(task, cancel_on_shutdown=True)
+        for restart in range(3):
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            run_resume.mark_shutting_down()
+            await asyncio.wait_for(
+                drain_inflight_runs(timeout_s=45, cancel_shutdown_tasks=True), timeout=2
+            )
+            async with db() as session:
+                run = await session.get(RunRow, run_id)
+                assert run.status == "running"
+                assert run.cancel_requested == 0
+                counts = await reconcile_orphaned_runs(session)
+            if restart < 2:
+                assert counts == {"cancelled": 0, "failed": 0, "resumable": 1}
+                entered.clear()
+                monkeypatch.setattr(run_resume, "_shutting_down", False)
+                assert await run_resume.resume_orphaned_runs() == 1
+            else:
+                assert counts == {"cancelled": 0, "failed": 1, "resumable": 0}
+                assert await run_resume.resume_orphaned_runs() == 0
+        assert [e["attempt"] for e in await _events(db, run_id, "run.resume")] == [1, 2]
+        async with db() as session:
+            run = await session.get(RunRow, run_id)
+            assert run.status == "failed"
+            assert run.error == "run owner was lost during API restart"
+            assert not (await session.scalars(select(UsageEventRow))).all()
+        assert (await _events(db, run_id, "run.status"))[-1]["code"] == "api.restart"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        for pending in list(_inflight_run_tasks):
+            pending.cancel()
+        await asyncio.gather(*list(_inflight_run_tasks), return_exceptions=True)
+
+
+@pytest.mark.parametrize("attempts", [0, 1, 2])
+@pytest.mark.parametrize("shutdown", [False, True])
+@pytest.mark.parametrize("outcome", ["cancel", "failed"])
+@pytest.mark.parametrize("user_stop", [False, True])
+async def test_resume_shutdown_outcomes(db, monkeypatch, attempts, shutdown, outcome, user_stop):
+    from app.db import UsageEventRow, append_event
+
+    _, run_id = await _add_run(db, spec=_spec(), cancel=int(user_stop))
+    async with db() as session:
+        for attempt in range(attempts):
+            await append_event(session, run_id, "run.resume", {
+                "reason": "api.restart", "attempt": attempt + 1,
+            })
+
+    async def runtime(**_kw):
+        if shutdown:
+            run_resume.mark_shutting_down()
+        if outcome == "cancel":
+            raise asyncio.CancelledError
+        return RunResult(status="failed", final_text="", error="502 proxy.upstream_unreachable")
+
+    async def no_wait():
+        return None
+
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", runtime)
+    monkeypatch.setattr(run_resume, "_wait_runner", no_wait)
+    if outcome == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await run_resume.resume_run(run_id)
+    else:
+        await run_resume.resume_run(run_id)
+    deferred = shutdown and not user_stop
+    expected = "running" if deferred else (
+        "cancelled" if user_stop or outcome == "cancel" else "failed"
+    )
+    async with db() as session:
+        run = await session.get(RunRow, run_id)
+        assert run.status == expected
+        if expected == "failed":
+            assert run.error == "502 proxy.upstream_unreachable"
+        if deferred:
+            assert not (await session.scalars(select(UsageEventRow))).all()
+            await reconcile_orphaned_runs(session)
+            assert run.status == ("failed" if attempts == 2 else "running")
+            if attempts == 2:
+                assert run.error == "run owner was lost during API restart"
+    if deferred and attempts == 2:
+        assert (await _events(db, run_id, "run.status"))[-1]["code"] == "api.restart"
+
+
+@pytest.mark.parametrize("status", ["succeeded", "failed", "cancelled"])
+async def test_shutdown_deferral_preserves_terminal_runs(db, status):
+    _, run_id = await _add_run(db, spec=_spec())
+    async with db() as session:
+        run = await session.get(RunRow, run_id)
+        run.status = status
+        await session.commit()
+    run_resume.mark_shutting_down()
+    assert not await run_resume.should_defer_to_reconcile(run_id)
+    assert not await run_resume.should_defer_to_reconcile("missing-run")
+    async with db() as session:
+        await reconcile_orphaned_runs(session)
+        assert (await session.get(RunRow, run_id)).status == status
+
+
+async def test_shutdown_does_not_defer_run_without_workspace_spec(db):
+    _, run_id = await _add_run(db, spec=None)
+    run_resume.mark_shutting_down()
+    assert not await run_resume.should_defer_to_reconcile(run_id)
+    assert not await _events(db, run_id, "run.interrupted")
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "failed", "exception", "user-stop", "upstream"])
+@pytest.mark.parametrize("exhausted", [False, True])
+@pytest.mark.parametrize("detach", [False, True])
+async def test_workspace_shutdown_defers_to_reconcile(db, monkeypatch, outcome, exhausted, detach):
+    from app.auth import issue_test_token
+    from app.db import UsageEventRow, append_event
+    from app.openai_compat import ChatCompletionRequest, ChatMessage, chat_completions
+    from app.run_service import _inflight_run_tasks, drain_inflight_runs
+
+    monkeypatch.setenv("PICO_RUN_DETACH_ON_DISCONNECT", str(detach).lower())
+    get_settings.cache_clear()
+    settings = get_settings()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    seen = []
+
+    async def runtime(**kw):
+        seen.append(kw["run_id"])
+        if exhausted:
+            async with db() as session:
+                for attempt in (1, 2):
+                    await append_event(session, kw["run_id"], "run.resume", {
+                        "reason": "api.restart", "attempt": attempt,
+                    })
+        if outcome == "user-stop":
+            async with db() as session:
+                run = await session.get(RunRow, kw["run_id"])
+                run.cancel_requested = 1
+                await session.commit()
+        entered.set()
+        await release.wait()
+        if outcome == "exception":
+            raise RuntimeError("502 proxy.upstream_unreachable")
+        return RunResult(status="failed", final_text="", error="502 proxy.upstream_unreachable")
+
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", runtime)
+    token = issue_test_token(school_id="school-a", membership_id="member-a", settings=settings)
+    response = await chat_completions(
+        ChatCompletionRequest(model="pico-deep", stream=True,
+                              messages=[ChatMessage(role="user", content="继续整理材料")]),
+        authorization=f"Bearer {token}", x_conversation_id="shutdown-conversation",
+        x_workspace_id=None, x_pico_membership_id=None, x_pico_display_name=None,
+        x_pico_output=None, x_pico_plan=None, settings=settings,
+    )
+
+    async def consume():
+        async for _chunk in response.body_iterator:
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        # Exercise the detached SSE path as well as the foreground runtime_task path.
+        if detach:
+            consumer.cancel()
+            await consumer
+        if outcome != "upstream":
+            run_resume.mark_shutting_down()
+        if outcome in {"cancel", "user-stop"}:
+            await asyncio.wait_for(
+                drain_inflight_runs(timeout_s=45, cancel_shutdown_tasks=True), timeout=2
+            )
+        else:
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*list(_inflight_run_tasks)), timeout=2)
+        await asyncio.wait_for(consumer, timeout=2)
+        async with db() as session:
+            run = await session.get(RunRow, seen[0])
+            if outcome in {"upstream", "user-stop"}:
+                assert run.status == ("cancelled" if outcome == "user-stop" else "failed")
+                if outcome == "upstream":
+                    assert run.error == "502 proxy.upstream_unreachable"
+            else:
+                assert run.status == "running"
+                assert not run.cancel_requested
+                assert not (await session.scalars(select(UsageEventRow))).all()
+                await reconcile_orphaned_runs(session)
+                assert run.status == ("failed" if exhausted else "running")
+                if exhausted:
+                    assert run.error == "run owner was lost during API restart"
+        if exhausted and outcome not in {"upstream", "user-stop"}:
+            assert (await _events(db, seen[0], "run.status"))[-1]["code"] == "api.restart"
+    finally:
+        release.set()
+        # Finish a failed test's runtime before closing its SSE consumer.
+        await asyncio.gather(*list(_inflight_run_tasks), return_exceptions=True)
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+
+
+@pytest.mark.parametrize("owner", ["workspace", "resume"])
+@pytest.mark.parametrize("status", ["succeeded", "failed"])
+async def test_shutdown_waits_for_terminal_run_usage(db, monkeypatch, owner, status):
+    from app.auth import issue_test_token
+    from app.db import UsageEventRow
+    from app.openai_compat import ChatCompletionRequest, ChatMessage, chat_completions
+    from app.run_service import _inflight_run_tasks, _track_inflight, drain_inflight_runs
+    from app.usage_ledger import emit_llm_usage_after_run
+
+    metering = asyncio.Event()
+    release = asyncio.Event()
+
+    async def delayed_meter(*args, **kwargs):
+        metering.set()
+        await release.wait()
+        await emit_llm_usage_after_run(*args, **kwargs)
+
+    async def runtime(**_kw):
+        return RunResult(status=status, final_text="处理完毕。",
+                         error="502 upstream error" if status == "failed" else None,
+                         token_usage={"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12})
+
+    async def no_wait():
+        return None
+
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", runtime)
+    monkeypatch.setattr("app.usage_ledger.emit_llm_usage_after_run", delayed_meter)
+    monkeypatch.setattr(run_resume, "_wait_runner", no_wait)
+    consumer = None
+    if owner == "resume":
+        _, run_id = await _add_run(db, spec=_spec())
+        task = asyncio.create_task(run_resume.resume_run(run_id))
+        _track_inflight(task, cancel_on_shutdown=True)
+    else:
+        settings = get_settings()
+        token = issue_test_token(school_id="school-a", membership_id="member-a", settings=settings)
+        response = await chat_completions(
+            ChatCompletionRequest(model="pico-deep", stream=True,
+                                  messages=[ChatMessage(role="user", content="继续整理材料")]),
+            authorization=f"Bearer {token}", x_conversation_id="terminal-usage",
+            x_workspace_id=None, x_pico_membership_id=None, x_pico_display_name=None,
+            x_pico_output=None, x_pico_plan=None, settings=settings,
+        )
+
+        async def consume():
+            async for _chunk in response.body_iterator:
+                pass
+
+        consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(metering.wait(), timeout=2)
+        async with db() as session:
+            run = (await session.scalars(select(RunRow))).one()
+            run_id = run.id
+            assert run.status == status  # Terminal commit already succeeded; usage is still pending.
+        run_resume.mark_shutting_down()
+        asyncio.get_running_loop().call_soon(release.set)
+        await asyncio.wait_for(
+            drain_inflight_runs(timeout_s=45, cancel_shutdown_tasks=True), timeout=2
+        )
+        if consumer is not None:
+            await asyncio.wait_for(consumer, timeout=2)
+        async with db() as session:
+            assert (await session.get(RunRow, run_id)).status == status
+            rows = (await session.scalars(select(UsageEventRow))).all()
+            assert len(rows) == 1
+            assert rows[0].run_id == run_id and rows[0].total_tokens == 12
+    finally:
+        release.set()
+        await asyncio.gather(*list(_inflight_run_tasks), return_exceptions=True)
+        if consumer is not None:
+            consumer.cancel()
+            await asyncio.gather(consumer, return_exceptions=True)
+
+
+@pytest.mark.parametrize("stage", ["ledger", "turn", "resume-spec"])
+@pytest.mark.parametrize("detach", [False, True])
+async def test_shutdown_during_preparation_hands_off_without_starting_runtime(
+    db, monkeypatch, stage, detach
+):
+    from app import openai_compat, run_service
+    from app.auth import issue_test_token
+    from app.db import UsageEventRow
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    monkeypatch.setenv("PICO_RUN_DETACH_ON_DISCONNECT", str(detach).lower())
+    get_settings.cache_clear()
+    settings = get_settings()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def runtime(**kw):
+        calls.append(kw["run_id"])
+        return RunResult(status="failed", final_text="", error="502 proxy.upstream_unreachable")
+
+    if stage == "ledger":
+        original = AsyncSession.commit
+
+        async def commit(session):
+            if any(isinstance(row, RunRow) for row in session.new):
+                entered.set()
+                await release.wait()
+            await original(session)
+
+        monkeypatch.setattr(AsyncSession, "commit", commit)
+    else:
+        owner, name = (
+            (openai_compat, "_caps_with_turn") if stage == "turn" else (run_resume, "save_spec")
+        )
+        original = getattr(owner, name)
+
+        async def prepare(*args):
+            entered.set()
+            await release.wait()
+            return await original(*args)
+
+        monkeypatch.setattr(owner, name, prepare)
+
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", runtime)
+    token = issue_test_token(school_id="school-a", membership_id="member-a", settings=settings)
+    response = await openai_compat.chat_completions(
+        openai_compat.ChatCompletionRequest(
+            model="pico-deep", stream=True,
+            messages=[openai_compat.ChatMessage(role="user", content="继续整理材料")],
+        ),
+        authorization=f"Bearer {token}", x_conversation_id="prepare-shutdown",
+        x_workspace_id=None, x_pico_membership_id=None, x_pico_display_name=None,
+        x_pico_output=None, x_pico_plan=None, settings=settings,
+    )
+
+    async def consume():
+        async for _chunk in response.body_iterator:
+            pass
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=2)
+        run_resume.mark_shutting_down()
+        run_service.cancel_shutdown_runs()
+        release.set()
+        # A connected detach-mode SSE can close with its cancelled owner.
+        results = await asyncio.wait_for(
+            asyncio.gather(consumer, return_exceptions=True), timeout=3
+        )
+        assert results[0] is None or (detach and isinstance(results[0], asyncio.CancelledError))
+        await run_service.drain_inflight_runs(timeout_s=45, cancel_shutdown_tasks=True)
+        assert calls == []  # The listener is closing; execution must wait for the next process.
+        async with db() as session:
+            run = (await session.scalars(select(RunRow))).one()
+            run_id = run.id
+            assert run.status == "running" and not run.cancel_requested
+            assert run_resume.spec_of(run) is not None
+            assert not (await session.scalars(select(UsageEventRow))).all()
+            assert await reconcile_orphaned_runs(session) == {
+                "cancelled": 0, "failed": 0, "resumable": 1,
+            }
+        assert await _events(db, run_id, "run.interrupted") == [{"reason": "api.restart"}]
+
+        async def resume(resumed_id):
+            calls.append(resumed_id)
+
+        monkeypatch.setattr(run_resume, "_shutting_down", False)
+        monkeypatch.setattr(run_resume, "resume_run", resume)
+        assert await run_resume.resume_orphaned_runs() == 1
+        await run_service.drain_inflight_runs()
+        assert calls == [run_id]
+        assert [event["attempt"] for event in await _events(db, run_id, "run.resume")] == [1]
+    finally:
+        release.set()
+        await asyncio.gather(*list(run_service._inflight_run_tasks), return_exceptions=True)
+        consumer.cancel()
+        await asyncio.gather(consumer, return_exceptions=True)
+
+
+@pytest.mark.parametrize("sidebar", [False, True])
+async def test_non_workspace_stream_reaches_success_metering(db, monkeypatch, sidebar):
+    """A tracking observer must not turn preparation into a failed, blocked meter."""
+    from app import openai_compat, run_service, usage_ledger
+    from app.auth import issue_test_token
+    from app.db import UsageEventRow
+
+    monkeypatch.delenv("PICO_RUNNER_URL")
+    metering = asyncio.Event()
+    release = asyncio.Event()
+    tracked = []
+    real_track = run_service._track_inflight
+    real_meter = usage_ledger.emit_llm_usage_after_run
+
+    def track(task):
+        tracked.append(task)
+        real_track(task)
+
+    async def meter(*args, **kwargs):
+        metering.set()
+        await release.wait()
+        await real_meter(*args, **kwargs)
+
+    async def runtime(**_kw):
+        return RunResult(status="succeeded", final_text="处理完毕。", token_usage={
+            "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+        })
+
+    monkeypatch.setattr(run_service, "_track_inflight", track)
+    monkeypatch.setattr(usage_ledger, "emit_llm_usage_after_run", meter)
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", runtime)
+    messages = [openai_compat.ChatMessage(role="user", content="继续说明")]
+    if sidebar:
+        messages.insert(0, openai_compat.ChatMessage(
+            role="system", content=openai_compat.EDU_SIDEBAR_MARK,
+        ))
+    token = issue_test_token(school_id="school-a", membership_id="member-a")
+    response = await openai_compat.chat_completions(
+        openai_compat.ChatCompletionRequest(model="pico-fast", stream=True, messages=messages),
+        authorization=f"Bearer {token}", x_conversation_id="non-workspace",
+        x_workspace_id=None, x_pico_membership_id=None, x_pico_display_name=None,
+        x_pico_output=None, x_pico_plan=None, settings=get_settings(),
+    )
+
+    async def consume():
+        return b"".join([chunk async for chunk in response.body_iterator])
+
+    consumer = asyncio.create_task(consume())
+    try:
+        await asyncio.wait_for(metering.wait(), timeout=2)
+        async with db() as session:
+            run = (await session.scalars(select(RunRow))).one()
+            assert run.status == "succeeded", run.error
+        assert len(tracked) == len(set(tracked))
+    finally:
+        # The failure path meters too; always release it so a red test cannot hang teardown.
+        release.set()
+        wire = await asyncio.wait_for(consumer, timeout=3)
+    assert wire.endswith(b"data: [DONE]\n\n")
+    async with db() as session:
+        usage = (await session.scalars(select(UsageEventRow))).one()
+        assert usage.total_tokens == 12

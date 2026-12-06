@@ -58,15 +58,23 @@ async def run_has_deliverable(session: AsyncSession, run_id: str) -> bool:
 
 # In-process run owners (Phase-1 single-node). Tracked so SIGTERM can drain.
 _inflight_run_tasks: set[asyncio.Task[Any]] = set()
+_cancel_on_shutdown_tasks: set[asyncio.Task[Any]] = set()
 
 
-def _track_inflight(task: asyncio.Task[Any]) -> None:
-    _inflight_run_tasks.add(task)
-
+def _track_inflight(task: asyncio.Task[Any], *, cancel_on_shutdown: bool = False) -> None:
     def _done(t: asyncio.Task[Any]) -> None:
         _inflight_run_tasks.discard(t)
+        _cancel_on_shutdown_tasks.discard(t)
 
-    task.add_done_callback(_done)
+    if task not in _inflight_run_tasks:
+        _inflight_run_tasks.add(task)
+        task.add_done_callback(_done)
+    if cancel_on_shutdown:
+        from app.run_resume import shutting_down
+
+        _cancel_on_shutdown_tasks.add(task)
+        if shutting_down():
+            cancel_shutdown_runs()
 
 
 def inflight_run_count() -> int:
@@ -74,7 +82,23 @@ def inflight_run_count() -> int:
     return sum(1 for t in _inflight_run_tasks if not t.done())
 
 
-async def drain_inflight_runs(*, timeout_s: float = 45.0) -> dict[str, int]:
+def _allow_inflight_to_finish() -> None:
+    """Terminal writes and metering no longer need the workspace proxy listener."""
+    _cancel_on_shutdown_tasks.discard(asyncio.current_task())
+
+
+def cancel_shutdown_runs() -> set[asyncio.Task[Any]]:
+    """Cancel workspace execution at SIGTERM, before the server closes its listener."""
+    pending = {t for t in _cancel_on_shutdown_tasks if not t.done()}
+    for task in pending:
+        if not task.cancelling():
+            task.cancel()
+    return pending
+
+
+async def drain_inflight_runs(
+    *, timeout_s: float = 45.0, cancel_shutdown_tasks: bool = False
+) -> dict[str, int]:
     """Wait for in-process run tasks before process exit (B1 soft drain).
 
     Does not invent a second worker OS: only awaits tasks already scheduled
@@ -83,7 +107,16 @@ async def drain_inflight_runs(*, timeout_s: float = 45.0) -> dict[str, int]:
     pending = {t for t in _inflight_run_tasks if not t.done()}
     if not pending:
         return {"waited": 0, "remaining": 0, "timed_out": 0}
-    done, still = await asyncio.wait(pending, timeout=max(0.0, timeout_s))
+    # The signal hook may already have cancelled execution; await its checkpoint once.
+    shutdown_tasks = cancel_shutdown_runs() if cancel_shutdown_tasks else set()
+    if shutdown_tasks:
+        for result in await asyncio.gather(*shutdown_tasks, return_exceptions=True):
+            if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                logger.error("in-flight run failed during shutdown cancellation", exc_info=result)
+    pending -= shutdown_tasks
+    done, still = (
+        await asyncio.wait(pending, timeout=max(0.0, timeout_s)) if pending else (set(), set())
+    )
     # Let cancellation finish writing checkpoints before another process takes over.
     for t in still:
         t.cancel()
@@ -92,7 +125,7 @@ async def drain_inflight_runs(*, timeout_s: float = 45.0) -> dict[str, int]:
             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
                 logger.error("in-flight run failed during shutdown cancellation", exc_info=result)
     return {
-        "waited": len(done),
+        "waited": len(done) + len(shutdown_tasks),
         "remaining": len(still),
         "timed_out": 1 if still else 0,
     }
