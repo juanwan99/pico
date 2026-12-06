@@ -51,7 +51,7 @@ Missing `ai:run` → cannot create tasks (403 `auth.forbidden`).
 
 | Claim | Type | Description |
 |-------|------|-------------|
-| `allowance_points_today` | string `"N.NNN"` or number | Points this person may still spend today (school daily grant remaining + personal top-up). Pico compares it with its own ledger (today, Asia/Shanghai, member-billed rows) plus the turn quote; over → 403 `points.exhausted` before the turn starts. Absent = no gate. Pico never stores it. |
+| `allowance_points_today` | string `"N.NNN"` or number | This person's total available limit for today: the issuer's current remaining points + today's personal deductions already synced from Pico and booked by the issuer, not just the remaining balance. Before each turn, Pico compares `used_millipoints_today + quote` from its live ledger (today, Asia/Shanghai, member-billed rows) against this limit in the same units, covering incremental consumption within the usage sync window; over → 403 `points.exhausted` before the turn starts. Absent = no gate. Pico never stores it. |
 
 ## 3. Validation rules (Pico, fail-closed)
 
