@@ -47,7 +47,12 @@ from pico_orchestrator.true_pi.config import (
     session_root,
     tool_hang_seconds,
 )
-from pico_orchestrator.true_pi.events import EventMapState, _text_from_message, map_event
+from pico_orchestrator.true_pi.events import (
+    EMPTY_RESPONSE_ERROR,
+    EventMapState,
+    _text_from_message,
+    map_event,
+)
 from pico_orchestrator.true_pi.runner import LOOK_CAP_STEER
 from pico_orchestrator.true_pi.timing import TurnTiming
 from pico_orchestrator.true_pi.tool_server import ToolServer
@@ -1583,6 +1588,8 @@ async def _run_true_pi_once(
         if state.provider_error:
             await salvage_outputs()
             reason = state.provider_error
+            if reason == EMPTY_RESPONSE_ERROR:
+                state.final_parts.clear()
             final_provider = resolve_provider()
             if final_provider is not None and final_provider.name == "personal":
                 # pico#1331: tag so user_errors.py answers 「你的接口出错了：…」
@@ -1689,7 +1696,7 @@ async def _run_true_pi_once(
             return await _failed(
                 emit,
                 code="pi.empty_response",
-                reason="Pi agent received empty model response",
+                reason=EMPTY_RESPONSE_ERROR,
                 state=state,
                 principal=principal,
                 tag=tag,
@@ -1941,6 +1948,8 @@ def _provider_fail_code(reason: str) -> str:
     low = (reason or "").lower()
     if "usage limit" in low or "quota" in low or "insufficient_quota" in low:
         return "model.usage_limit"
+    if reason == EMPTY_RESPONSE_ERROR:
+        return "pi.empty_response"
     return "true_pi.assistant_error"
 
 

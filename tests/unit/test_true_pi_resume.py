@@ -9,9 +9,12 @@ Pico re-prompts the same process to carry on instead of failing.
 from __future__ import annotations
 
 import asyncio
+import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -534,3 +537,232 @@ async def test_toolless_wall_fails_as_timeout(monkeypatch: pytest.MonkeyPatch) -
     assert result.status == "failed"
     assert "timeout" in str(result.error)
     assert not any(p.get("code") == "wall.stop" for k, p in events if k == "run.status")
+
+
+_INTERIM = "我先整理材料，再继续生成报告。"
+_RECOVERED = "核对完成。"
+
+
+def _empty_reply(
+    shape: str = "turn_end", *, thinking: bool = False, start_step: bool = True
+) -> list[dict[str, Any]]:
+    msg = {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": "继续分析"}] if thinking else [],
+        "stopReason": "stop",
+    }
+    history = {"role": "assistant", "content": [{"type": "text", "text": _INTERIM}]}
+    return [
+        {"type": "agent_start"},
+        *([{"type": "turn_start"}] if start_step else []),
+        *([{"type": "turn_end", "message": msg}] if shape != "messages" else []),
+        *([{"type": "agent_settled"}] if shape == "agent_settled" else [
+            {"type": "agent_end", "willRetry": False,
+             "messages": [history, msg] if shape == "messages" else []},
+        ]),
+    ]
+
+
+def _work_before_reply(*, commentary: bool = True) -> list[dict[str, Any]]:
+    events = [{"type": "agent_start"}]
+    for i, tool in enumerate(("write", "edit")):
+        content = [{"type": "toolCall", "id": f"w{i}", "name": tool, "arguments": {}}]
+        if commentary:
+            content.insert(0, {"type": "text", "text": _INTERIM})
+        msg = {"role": "assistant", "content": content, "stopReason": "toolUse"}
+        events.extend([
+            {"type": "turn_start"},
+            {"type": "message_end", "message": msg},
+            {"type": "tool_execution_start", "toolName": tool, "toolCallId": f"w{i}"},
+            {"type": "tool_execution_end", "toolName": tool, "toolCallId": f"w{i}",
+             "result": {"content": [{"type": "text", "text": "ok"}]}},
+            {"type": "turn_end", "message": msg},
+        ])
+    return events
+
+
+@pytest.fixture
+def empty_reply_workspace(monkeypatch):
+    from pico_orchestrator.true_pi import runner
+
+    land = AsyncMock(return_value=[])
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
+    monkeypatch.setattr(runner, "land_outputs", land)
+    return land
+
+
+def _assert_empty_failure(result, events, transport, attempts: int) -> None:
+    assert result.status == "failed"
+    assert result.code == "pi.empty_response"
+    assert result.error and "empty model response" in result.error
+    assert result.final_text == ""
+    resumes = [p for k, p in events if k == "run.resume"]
+    assert [p["attempt"] for p in resumes] == list(range(1, attempts + 1))
+    assert all(p["max"] == resume_max() for p in resumes)
+    assert all(p["reason"] not in {"api.restart", "self_check"} for p in resumes)
+    assert len(_prompts(transport)) == attempts + 1
+    assert not [p for k, p in events if k == "message.delta"]
+    assert "succeeded" not in [p["status"] for k, p in events if k == "run.status"]
+    error, = [p for k, p in events if k == "run.error"]
+    assert error["code"] == "pi.empty_response" and error["error"]
+    assert any("\u4e00" <= char <= "\u9fff" for char in error["user_message"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shape", ["turn_end", "messages", "agent_settled"])
+@pytest.mark.parametrize("start_step", [True, False])
+async def test_cap3_empty_reply_exhausts_three_resumes(
+    monkeypatch, empty_reply_workspace, shape, start_step
+) -> None:
+    monkeypatch.delenv("PICO_RUN_RESUME_MAX", raising=False)
+    assert resume_max() == 3
+    empty = _empty_reply(shape, start_step=start_step)
+    transport = FakeTransport(
+        scripted=[*_work_before_reply(), *empty],
+        scripted_after_prompt=[empty, empty, empty],
+        assistant_text=_INTERIM,
+        # Would demand a self-check round if stale commentary reached that path.
+        bash_outputs=[json.dumps({"files": [{"name": "bad.docx", "ext": ".docx",
+                                           "error": "BadZipFile"}], "names": []})],
+    )
+    transport.runner = SimpleNamespace(key="ws-key")
+    events = []
+    result = await _run(transport, events)
+    _assert_empty_failure(result, events, transport, 3)
+    assert upstream.run_state("resume-t").spare == upstream.RUN_SPARE - 3
+    assert not [c for c in transport.sent if c["type"] == "bash"]
+    empty_reply_workspace.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_df1_empty_reply_recovers_with_new_final_text(monkeypatch) -> None:
+    monkeypatch.setenv("PICO_RUN_RESUME_MAX", "3")
+    finish = _finish()
+    finish[2]["message"]["content"][0]["text"] = _RECOVERED
+    empty = _empty_reply()
+    transport = FakeTransport(
+        scripted=[*_work_before_reply(), *empty],
+        scripted_after_prompt=[empty, finish], assistant_text=_INTERIM,
+    )
+    events = []
+    result = await _run(transport, events)
+    assert result.status == "succeeded", result.error
+    assert result.final_text == _RECOVERED
+    assert [p["attempt"] for k, p in events if k == "run.resume"] == [1, 2]
+    assert [p["text"] for k, p in events if k == "message.delta"] == [_RECOVERED]
+    assert not [p for k, p in events if k == "run.error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("commentary", [True, False])
+async def test_tool_turns_then_short_final_answer_do_not_resume(commentary) -> None:
+    finish = _finish()
+    finish[2]["message"]["content"][0]["text"] = "好。"
+    transport = FakeTransport(
+        scripted=[*_work_before_reply(commentary=commentary), *finish], assistant_text="",
+    )
+    events = []
+    result = await _run(transport, events)
+    assert result.status == "succeeded", result.error
+    assert result.final_text == "好。"
+    assert not [p for k, p in events if k == "run.resume"]
+
+
+@pytest.mark.asyncio
+async def test_thinking_only_last_turn_is_empty(monkeypatch) -> None:
+    monkeypatch.setenv("PICO_RUN_RESUME_MAX", "0")
+    transport = FakeTransport(
+        scripted=[*_work_before_reply(), *_empty_reply(thinking=True)], assistant_text="",
+    )
+    events = []
+    result = await _run(transport, events)
+    _assert_empty_failure(result, events, transport, 0)
+
+
+@pytest.mark.asyncio
+async def test_empty_reply_exhaustion_salvages_saved_file(
+    monkeypatch, empty_reply_workspace, tmp_path
+) -> None:
+    monkeypatch.setenv("PICO_RUN_RESUME_MAX", "3")
+    saved = tmp_path / "draft.md"
+    saved.write_text("报告初稿", encoding="utf-8")
+
+    async def land(**kwargs):
+        assert kwargs["key"] == "ws-key"
+        assert saved.read_text(encoding="utf-8") == "报告初稿"
+        return [("workspace_output", {"artifact_id": "draft", "title": saved.name})]
+
+    empty_reply_workspace.side_effect = land
+    empty = _empty_reply()
+    transport = FakeTransport(
+        scripted=[*_work_before_reply(), *empty],
+        scripted_after_prompt=[empty, empty, empty], assistant_text="",
+    )
+    transport.runner = SimpleNamespace(key="ws-key")
+    events = []
+    result = await _run(transport, events)
+    _assert_empty_failure(result, events, transport, 3)
+    empty_reply_workspace.assert_awaited_once()
+    landed, = [p for k, p in events if k == "tool.result" and p["tool"] == "workspace_output"]
+    assert landed["ok"] and json.loads(landed["result"])["artifact_id"] == "draft"
+    assert events.index(("tool.result", landed)) < next(
+        i for i, (k, _) in enumerate(events) if k == "run.error"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["resume_off", "personal", "toolless"])
+async def test_empty_reply_with_zero_resume_budget_fails(monkeypatch, mode) -> None:
+    from pico_orchestrator.provider import ProviderConfig, personal_provider_scope
+
+    monkeypatch.setenv("PICO_RUN_RESUME_MAX", "0" if mode == "resume_off" else "3")
+    work = _work_before_reply() if mode != "toolless" else [
+        {"type": "agent_start"},
+        {"type": "turn_start"},
+        {"type": "message_end", "message": {
+            "role": "assistant", "content": [{"type": "text", "text": _INTERIM}],
+        }},
+    ]
+    transport = FakeTransport(
+        scripted=[*work, *_empty_reply()], assistant_text=_INTERIM,
+    )
+    events = []
+    if mode == "personal":
+        provider = ProviderConfig("personal", "test-key", "https://teacher.example/v1", "custom")
+        with personal_provider_scope(provider):
+            result = await _run(transport, events)
+    elif mode == "toolless":
+        result = await _run_toolless(transport, events)
+    else:
+        result = await _run(transport, events)
+    _assert_empty_failure(result, events, transport, 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("budget", [0, 3])
+@pytest.mark.parametrize("shape", ["turn_end", "messages"])
+async def test_plan_empty_then_execute_final_answer_needs_no_resume(monkeypatch, budget, shape):
+    monkeypatch.setenv("PICO_RUN_RESUME_MAX", str(budget))
+    finish = _finish()
+    finish[2]["message"]["content"][0]["text"] = _RECOVERED
+    transport = FakeTransport(
+        scripted=[*_empty_reply(shape), *finish],
+        scripted_after_prompt=[finish], assistant_text="",
+    )
+    transport.plan_flag = True
+    transport.plan_execute_pending = True
+    events = []
+
+    async def emit(k, p):
+        events.append((k, p))
+
+    result = await run_true_pi_agent(
+        prompt="按确认的计划执行", principal=Principal(), emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(plan_on=True, min_artifacts=0, max_seconds=8), transport=transport,
+    )
+    assert result.status == "succeeded", result.error
+    assert result.final_text == _RECOVERED
+    assert not [p for k, p in events if k in {"run.resume", "run.error"}]
+    assert [p["text"] for k, p in events if k == "message.delta"] == [_RECOVERED]
+    assert len(_prompts(transport)) == 1

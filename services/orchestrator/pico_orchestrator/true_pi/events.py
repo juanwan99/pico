@@ -41,6 +41,7 @@ COMPACTION_HUMAN = "在整理上文"
 COMPACTION_END_HUMAN = "已压缩"
 COMPACTION_FAIL_HUMAN = "压缩失败"
 UI_WAIT_HUMAN = "在等你选"
+EMPTY_RESPONSE_ERROR = "Pi agent received empty model response"
 _PLAN_INTERNAL_CUSTOM = frozenset(
     {"plan-todo-list", "plan-complete", "plan-mode-execute", "plan-execution-context"}
 )
@@ -60,6 +61,9 @@ class EventMapState:
     # Upstream Pi/OpenAI turn failure (stopReason=error / errorMessage).
     # Must not be painted as succeeded + empty bubble.
     provider_error: str | None = None
+    # Only the latest assistant turn counts at settle; earlier tool preambles
+    # cannot stand in for an empty final reply.
+    last_assistant_empty: bool = False
     thinking_emitted: bool = False
     text_streamed: bool = False
     # The box itself is going away (runner limit): a resume prompt has nowhere to go.
@@ -161,12 +165,26 @@ def _record_assistant_turn(state: EventMapState, *, msg: Any, raw: dict[str, Any
         state.provider_error = err
     custom = str(msg.get("customType") or raw.get("customType") or "")
     text = _text_from_message(msg)
+    if "content" in msg and custom not in _PLAN_INTERNAL_CUSTOM:
+        content = msg["content"]
+        tool_call = isinstance(content, list) and any(
+            isinstance(block, dict) and block.get("type") == "toolCall" for block in content
+        )
+        state.last_assistant_empty = not text and not tool_call
     if text and custom not in _PLAN_INTERNAL_CUSTOM:
         from pico_orchestrator.human_package import is_plan_passphrase, strip_ansi
 
         cleaned = strip_ansi(text).strip()
         if cleaned and not is_plan_passphrase(cleaned):
             state.final_parts.append(cleaned)
+
+
+def _settle_assistant_turn(state: EventMapState) -> None:
+    """An empty last turn is a provider failure only after Pi finishes retrying."""
+    if state.last_assistant_empty and not state.provider_error:
+        state.provider_error = EMPTY_RESPONSE_ERROR
+    elif not state.last_assistant_empty and state.provider_error == EMPTY_RESPONSE_ERROR:
+        state.provider_error = None
 
 
 def _text_from_message(message: Any) -> str:
@@ -576,6 +594,7 @@ async def map_event(
         state.event_kinds.append("agent.end")
         await emit("agent.end", {"will_retry": will_retry, **tag})
         if not will_retry:
+            _settle_assistant_turn(state)
             state.settled = True
             state.event_kinds.append("agent.settled")
             await emit("agent.settled", {"source": "agent_end", **tag})
@@ -583,6 +602,7 @@ async def map_event(
 
     if kind == "agent_settled":
         # Newer pi versions may emit agent_settled after retries/compactions.
+        _settle_assistant_turn(state)
         state.settled = True
         state.event_kinds.append("agent.settled")
         await emit("agent.settled", {"source": "agent_settled", **tag})
