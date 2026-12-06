@@ -230,10 +230,14 @@ edu 拉数：主机 `.env` 的 `PICO_HOOK_SERVICE_TOKEN`（`prod-update.sh` 空�
 
 ```text
 学校日发积分（不累计）+ 个人充值 → 钱包/发放/清零/充值 都在 edu
-edu 签 JWT 时带：allowance_points_today（今日可用积分，一个数）+ scopes 里的 feat:*（老师自选的开关）
+edu 签 JWT 时带：allowance_points_today（今日总可用上限，一个数）+ scopes 里的 feat:*（老师自选的开关）
 Pico：开轮前用自己账本算「今日已用 + 本轮预计」≤ allowance → 够就跑，不够 403 points.exhausted
       不存余额、不发积分、不做充值。门闩，不是钱包。
 ```
+
+`allowance_points_today` 是**今日总可用上限**：发行方计算的当前剩余 + 发行方已从 Pico 同步入账的今日个人扣分，**不是单纯的剩余额**。
+
+Pico 每次开轮前用自身实时今日账本的 `used_millipoints_today + quote`（今日个人已用 + 本轮预计，换算到同一单位）与该上限比较；实时已用包含发行方拉账同步窗口内尚未同步入账的增量消费，因此同步窗口内的消费也自然计入额度门。
 
 | 规则 | 值 |
 |------|----|
