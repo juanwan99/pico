@@ -306,7 +306,10 @@ async def run_true_pi_agent(
     rid = str(kwargs.get("run_id") or "")
     for i, mid in enumerate(models):
         # Switching models is invisible to the teacher (owner 10-14 14:28).
-        gate = _FailoverGate(emit, "")
+        if gate is None:
+            gate = _FailoverGate(emit, "")
+        else:
+            gate.discard_attempt()
         # Only the head model is cut off on a stalled first token; the next one
         # gets all the time it needs (a slow answer beats none).
         stall = pi_stall_switch_s() if i == 0 and len(models) > 1 else 0.0
@@ -315,6 +318,7 @@ async def run_true_pi_agent(
             st.relay_failure = None
         last = await _run_with_workspace(
             emit=gate.emit,
+            failover_gate=gate,
             **{**kwargs, "caps": replace(caps, backend_model=mid), "stall_switch_s": stall},
         )
         # Once the model has produced output the teacher saw it live; a
@@ -324,7 +328,7 @@ async def run_true_pi_agent(
             or last.status in {"succeeded", "cancelled"}
             or not should_failover(last, first=i == 0, relay=upstream.upstream_error(rid))
         ):
-            await gate.flush()
+            await gate.finish()
             return last
         why = f"{last.code or ''} {last.error or ''} {upstream.upstream_error(rid)}"
         if is_model_dead(why):
@@ -332,7 +336,7 @@ async def run_true_pi_agent(
         elif is_stall(why):
             record_stall(mid)
     if gate is not None:
-        await gate.flush()
+        await gate.finish()
     return last or await _run_with_workspace(emit=emit, **kwargs)
 
 
@@ -350,6 +354,17 @@ class _FailoverGate:
         self._note = note
         self._held: list[tuple[str, dict[str, Any]]] = []
         self.live = False
+        self.salvage: Callable[[], Awaitable[None]] | None = None
+
+    async def finish(self) -> None:
+        salvage, self.salvage = self.salvage, None
+        if salvage is not None:
+            await salvage()
+        await self.flush()
+
+    def discard_attempt(self) -> None:
+        # Discard a failed model's events, but keep the run's unlanded workspace files.
+        self._held.clear()
 
     async def emit(self, kind: str, payload: dict[str, Any]) -> None:
         if self.live or kind in _PASS_KINDS:
@@ -466,6 +481,7 @@ async def _run_true_pi_once(
     stall_switch_s: float = 0.0,
     force_box: bool = False,
     continuation: _WorkspaceUpgrade | None = None,
+    failover_gate: _FailoverGate | None = None,
 ) -> RunResult | _WorkspaceUpgrade:
     """Run one multi-step turn on true Pi (or fake transport).
 
@@ -580,6 +596,7 @@ async def _run_true_pi_once(
     # the box workspace, so a turn that ran nothing else has no files to land (#5227).
     ran_tools: set[str] = set()
     close_later = False
+    salvage_failed_attempt: Callable[[], Awaitable[None]] | None = None
 
     async def _watcher() -> None:
         while not stop.is_set():
@@ -890,6 +907,31 @@ async def _run_true_pi_once(
                 await emit("run.queued", {"ahead": ahead, **tag})
 
             transport.on_queued = _queued
+
+        async def salvage_outputs() -> None:
+            # A turn that stops early still delivers what it already saved.
+            if ws_on:
+                if failover_gate is not None:
+                    failover_gate.salvage = None
+                await _land_workspace_outputs(
+                    transport=transport,
+                    before=ws_before,
+                    since=ws_since,
+                    artifact_store=artifact_store,
+                    principal=principal,
+                    state=state,
+                    emit=emit,
+                    tag=tag,
+                )
+
+        async def salvage_failed_attempt() -> None:
+            if failover_gate is not None and not failover_gate.live:
+                # Ledger writes bypass event buffering. Only the final attempt may salvage.
+                if ws_on:
+                    failover_gate.salvage = salvage_outputs
+            else:
+                await salvage_outputs()
+
         # A full runner keeps the run in line; the teacher can still stop it.
         start_task = asyncio.create_task(client.start())
         try:
@@ -968,20 +1010,6 @@ async def _run_true_pi_once(
                 state.event_kinds.append("run.steer")
                 await emit("run.steer", {"text": text[:500], "late": True, **tag})
             full_prompt = "\n\n".join([full_prompt, *continuation.pending])
-
-        async def salvage_outputs() -> None:
-            # A turn that stops early still delivers what it already saved.
-            if ws_on:
-                await _land_workspace_outputs(
-                    transport=transport,
-                    before=ws_before,
-                    since=ws_since,
-                    artifact_store=artifact_store,
-                    principal=principal,
-                    state=state,
-                    emit=emit,
-                    tag=tag,
-                )
 
         # Spend cap (#1104 IN3): priced per model call from turn_end usage.
         spend_cap = max(0, int(getattr(caps, "max_millipoints", 0) or 0))
@@ -1183,6 +1211,7 @@ async def _run_true_pi_once(
                         state.failover_error = f"{FIRST_TOKEN_STALL} after {int(stall_switch_s)}s"
                     if state.failover_error:
                         await client.abort()
+                        await salvage_failed_attempt()
                         return await _failed(
                             emit,
                             code="model.unconfigured",
@@ -1237,7 +1266,7 @@ async def _run_true_pi_once(
                             "true_pi same step run_id=%s tool=%s x%s", rid, state.same_step, SAME_STEP_LIMIT
                         )
                         await client.abort()
-                        await salvage_outputs()
+                        await salvage_failed_attempt()
                         return await _failed(
                             emit,
                             code=SAME_STEP_CODE,
@@ -1282,7 +1311,7 @@ async def _run_true_pi_once(
                 )
                 if not plan_landed:
                     with suppress(Exception):
-                        await salvage_outputs()
+                        await salvage_failed_attempt()
                     raise consumer.exception()  # type: ignore[misc]
             if state.tool_hung and _provider_fail_code(state.provider_error or "") != "model.usage_limit":
                 state.provider_error = state.tool_hung
@@ -1525,7 +1554,7 @@ async def _run_true_pi_once(
 
         if _hitl_ask_timed_out(transport):
             await client.abort()
-            await salvage_outputs()
+            await salvage_failed_attempt()
             return await _failed(
                 emit,
                 code="ask.timeout",
@@ -1555,7 +1584,7 @@ async def _run_true_pi_once(
 
         if not state.settled and not state.started:
             # Stream ended with no agent_start (e.g. process died).
-            await salvage_outputs()
+            await salvage_failed_attempt()
             return await _failed(
                 emit,
                 code="true_pi.no_events",
@@ -1574,7 +1603,7 @@ async def _run_true_pi_once(
             ):
                 state.settled = True
             else:
-                await salvage_outputs()
+                await salvage_failed_attempt()
                 return await _failed(
                     emit,
                     code="timeout",
@@ -1586,7 +1615,7 @@ async def _run_true_pi_once(
 
         # Upstream said this turn failed (quota / provider). Do not succeed blank.
         if state.provider_error:
-            await salvage_outputs()
+            await salvage_failed_attempt()
             reason = state.provider_error
             if reason == EMPTY_RESPONSE_ERROR:
                 state.final_parts.clear()
@@ -1634,6 +1663,8 @@ async def _run_true_pi_once(
                 emit=emit,
                 tag=tag,
             )
+            if failover_gate is not None:
+                failover_gate.salvage = None
             timing.mark("landed", loop.time())
 
         write_basis = state.tool_results
@@ -1724,6 +1755,8 @@ async def _run_true_pi_once(
         )
 
     except TruePiClientError as exc:
+        if salvage_failed_attempt is not None:
+            await salvage_failed_attempt()
         return await _failed(
             emit,
             code="true_pi.rpc_error",
@@ -1734,6 +1767,8 @@ async def _run_true_pi_once(
         )
     except Exception as exc:
         logger.exception("true_pi runtime error run_id=%s", rid)
+        if salvage_failed_attempt is not None:
+            await salvage_failed_attempt()
         return await _failed(
             emit,
             code="true_pi.runtime_error",

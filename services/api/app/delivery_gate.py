@@ -147,11 +147,15 @@ async def apply_delivery_gate(
         ).where(ArtifactRow.run_id == run_id)
     )
     art_list = list(art_rows.all())
-    titles = [
-        str(title or "")
-        for _kind, title, _bs, _inline, _enc in art_list
-        if title and not is_bookkeeping_title(str(title))
-    ]
+    titles: list[str] = []
+    seen_titles: set[str] = set()
+    for _kind, title, _bs, _inline, _enc in art_list:
+        if not title or is_bookkeeping_title(str(title)):
+            continue
+        key = str(title).strip().lower()
+        if key not in seen_titles:
+            seen_titles.add(key)
+            titles.append(str(title))
     user_art_count = count_user_artifacts(
         [(kind, title, byte_size) for kind, title, byte_size, _inline, _enc in art_list]
     )

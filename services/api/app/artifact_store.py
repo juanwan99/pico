@@ -10,17 +10,19 @@ from collections.abc import Collection
 from typing import Any
 
 from pico_orchestrator.gateway import Principal, ToolError
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import defer
 
 from app.db import (
     ArtifactRow,
+    EventRow,
     PersonalFolderRow,
     RunRow,
     TaskRow,
     append_event,
     is_teacher_material,
+    lock_sqlite_writer,
     new_id,
     session_factory,
 )
@@ -98,6 +100,21 @@ def decode_artifact_payload(inline: str | None, encoding: str | None) -> bytes:
     return payload.encode("utf-8")
 
 
+def artifact_version_time():
+    """Order current versions from the ledger without changing creation history."""
+    selected_at = (
+        select(func.max(EventRow.created_at))
+        .where(
+            EventRow.run_id == ArtifactRow.run_id,
+            EventRow.type == "artifact.selected",
+            func.json_extract(EventRow.payload_json, "$.artifact_id") == ArtifactRow.id,
+        )
+        .correlate(ArtifactRow)
+        .scalar_subquery()
+    )
+    return func.coalesce(selected_at, ArtifactRow.created_at)
+
+
 class LedgerArtifactStore:
     """Persist tools as tenant + membership scoped Artifact rows."""
 
@@ -161,84 +178,103 @@ class LedgerArtifactStore:
     ) -> dict[str, Any]:
         stored, encoding, byte_size, digest = encode_artifact_payload(content)
         async with self._factory() as session:
-            task = await self._task_for_write(session, principal, title)
-            explicit_folder = folder_id is not None and str(folder_id).strip() != ""
-            if explicit_folder:
-                folder_id = str(folder_id).strip()
-            else:
-                folder_id = ""
-            convo = self._conversation_id or getattr(task, "conversation_id", None)
-            if convo and not explicit_folder:
-                try:
-                    from app.edu_school import load_archive_folder_id
-
-                    folder_id = await load_archive_folder_id(
-                        session,
-                        principal.school_id,
-                        principal.membership_id,
-                        str(convo),
-                    )
-                except Exception as exc:  # noqa: BLE001 — folder miss must not swallow the file
-                    logger.warning("archive folder lookup failed: %s", type(exc).__name__)
-                    folder_id = ""
-            if folder_id:
-                folder = await session.get(PersonalFolderRow, folder_id)
-                if (
-                    folder is None
-                    or folder.school_id != principal.school_id
-                    or folder.membership_id != principal.membership_id
-                ):
-                    folder_id = ""
-            artifact = ArtifactRow(
-                id=new_id(),
-                task_id=task.id,
-                run_id=self._run_id,
-                kind=kind,
-                title=title,
-                inline=stored,
-                content_encoding=encoding,
-                content_sha256=digest,
-                byte_size=byte_size,
-                folder_id=folder_id,
-                origin="pico",
-            )
-            session.add(artifact)
-            await session.flush()
             if self._run_id:
-                await append_event(
-                    session,
-                    self._run_id,
-                    "artifact.created",
-                    {
-                        "artifact_id": artifact.id,
-                        "title": artifact.title,
-                        "user_label": artifact.title,
-                        "kind": artifact.kind,
-                        "source": "workspace_write_file",
-                        "content_encoding": encoding,
-                        "byte_size": byte_size,
-                        "content_sha256": digest,
-                        "download_path": (
-                            f"/v1/artifacts/{artifact.id}/content?download=true"
-                        ),
-                    },
-                    commit=False,
+                await lock_sqlite_writer(session)
+            task = await self._task_for_write(session, principal, title)
+            existing = None
+            if self._run_id:
+                existing = await session.scalar(
+                    select(ArtifactRow).where(
+                        ArtifactRow.run_id == self._run_id,
+                        ArtifactRow.title == title,
+                        ArtifactRow.content_sha256 == digest,
+                    ).limit(1)
                 )
+            if existing is not None:
+                artifact = existing
+                current_versions = await session.execute(
+                    self._owned_artifacts(principal)
+                    .with_only_columns(ArtifactRow.id, ArtifactRow.title)
+                    .order_by(artifact_version_time().desc())
+                )
+                current_id = next(
+                    (
+                        artifact_id for artifact_id, artifact_title in current_versions
+                        if artifact_title.strip().lower() == title.strip().lower()
+                    ),
+                    None,
+                )
+                if current_id != artifact.id:
+                    # Selecting an older version is not a new artifact creation.
+                    await append_event(
+                        session, self._run_id, "artifact.selected",
+                        {"artifact_id": artifact.id}, commit=False,
+                    )
+            else:
+                explicit_folder = folder_id is not None and str(folder_id).strip() != ""
+                if explicit_folder:
+                    folder_id = str(folder_id).strip()
+                else:
+                    folder_id = ""
+                convo = self._conversation_id or getattr(task, "conversation_id", None)
+                if convo and not explicit_folder:
+                    try:
+                        from app.edu_school import load_archive_folder_id
+
+                        folder_id = await load_archive_folder_id(
+                            session,
+                            principal.school_id,
+                            principal.membership_id,
+                            str(convo),
+                        )
+                    except Exception as exc:  # noqa: BLE001 — folder miss must not swallow the file
+                        logger.warning("archive folder lookup failed: %s", type(exc).__name__)
+                        folder_id = ""
+                if folder_id:
+                    folder = await session.get(PersonalFolderRow, folder_id)
+                    if (
+                        folder is None
+                        or folder.school_id != principal.school_id
+                        or folder.membership_id != principal.membership_id
+                    ):
+                        folder_id = ""
+                artifact = ArtifactRow(
+                    id=new_id(),
+                    task_id=task.id,
+                    run_id=self._run_id,
+                    kind=kind,
+                    title=title,
+                    inline=stored,
+                    content_encoding=encoding,
+                    content_sha256=digest,
+                    byte_size=byte_size,
+                    folder_id=folder_id,
+                    origin="pico",
+                )
+                session.add(artifact)
+                await session.flush()
+                if self._run_id:
+                    await append_event(
+                        session,
+                        self._run_id,
+                        "artifact.created",
+                        {
+                            "artifact_id": artifact.id,
+                            "title": artifact.title,
+                            "user_label": artifact.title,
+                            "kind": artifact.kind,
+                            "source": "workspace_write_file",
+                            "content_encoding": encoding,
+                            "byte_size": byte_size,
+                            "content_sha256": digest,
+                            "download_path": (
+                                f"/v1/artifacts/{artifact.id}/content?download=true"
+                            ),
+                        },
+                        commit=False,
+                    )
             await session.commit()
-            out = {
-                "artifact_id": artifact.id,
-                "task_id": task.id,
-                "run_id": artifact.run_id,
-                "title": artifact.title,
-                "user_label": artifact.title,
-                "kind": artifact.kind,
-                "size": byte_size,
-                "byte_size": byte_size,
-                "content_encoding": encoding,
-                "content_sha256": digest,
-                "download_path": f"/v1/artifacts/{artifact.id}/content?download=true",
-                "folder_id": getattr(artifact, "folder_id", "") or "",
-            }
+            out = self._write_dict(artifact)
         # pico#1298: what Pico makes is a draft, not library material. It reaches
         # kb_search only after the teacher files it into the school (转存).
         try:
@@ -255,6 +291,23 @@ class LedgerArtifactStore:
         except Exception as exc:  # noqa: BLE001 — disk projection must not swallow the ledger
             logger.warning("owner-disk persist after write failed: %s", type(exc).__name__)
         return out
+
+    @staticmethod
+    def _write_dict(artifact: ArtifactRow) -> dict[str, Any]:
+        return {
+            "artifact_id": artifact.id,
+            "task_id": artifact.task_id,
+            "run_id": artifact.run_id,
+            "title": artifact.title,
+            "user_label": artifact.title,
+            "kind": artifact.kind,
+            "size": artifact.byte_size,
+            "byte_size": artifact.byte_size,
+            "content_encoding": artifact.content_encoding,
+            "content_sha256": artifact.content_sha256,
+            "download_path": f"/v1/artifacts/{artifact.id}/content?download=true",
+            "folder_id": getattr(artifact, "folder_id", "") or "",
+        }
 
     def _owned_artifacts(self, principal: Principal):
         stmt = (
@@ -340,7 +393,7 @@ class LedgerArtifactStore:
                 self._owned_artifacts(principal)
                 .where(ArtifactRow.title == title)
                 .where(ArtifactRow.kind.notin_(("edu_excerpt", "kb_text")))
-                .order_by(ArtifactRow.created_at.desc())
+                .order_by(artifact_version_time().desc())
             )
         async with self._factory() as session:
             result = await session.execute(statement.limit(1))
@@ -356,7 +409,7 @@ class LedgerArtifactStore:
         statement = (
             self._owned_artifacts(principal)
             .options(defer(ArtifactRow.inline, raiseload=True))
-            .order_by(ArtifactRow.created_at.desc())
+            .order_by(artifact_version_time().desc())
         )
         async with self._factory() as session:
             result = await session.execute(statement.limit(limit))
@@ -374,7 +427,7 @@ class LedgerArtifactStore:
                 ArtifactRow.id, ArtifactRow.title, ArtifactRow.run_id, ArtifactRow.created_at
             )
             .where(ArtifactRow.run_id == run_id)
-            .order_by(ArtifactRow.created_at.desc())
+            .order_by(artifact_version_time().desc())
         )
         if exclude_kinds:
             statement = statement.where(ArtifactRow.kind.notin_(exclude_kinds))
