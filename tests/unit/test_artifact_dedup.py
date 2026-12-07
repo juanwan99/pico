@@ -2,6 +2,7 @@
 
 import asyncio
 from datetime import UTC, datetime
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -133,6 +134,71 @@ async def test_api_version_selection_and_download_after_restore(ledger, artifact
         newest["artifact_id"], revision_id, original_id, appendix_id,
     ])
     assert len([e for e in await _rows(factory, EventRow) if e.type == "artifact.created"]) == 4
+
+
+@pytest.mark.parametrize("original_title, revision_title", [
+    ("Report.docx", "report.docx"),
+    (" Report.docx ", "report.docx"),
+    ("Report.docx", " report.docx "),
+    ("\tReport.docx\n", "\rreport.docx\t"),
+])
+@pytest.mark.parametrize("surface", ["list", "task", "conversation"])
+async def test_restoring_normalized_title_selects_original_on_all_surfaces(
+    ledger, artifact_api, original_title, revision_title, surface,
+):
+    from docx import Document
+
+    factory, principal = ledger
+    client, auth = artifact_api
+    contents = []
+    for text in ("original", "revision"):
+        document = Document()
+        document.add_paragraph(text)
+        buffer = BytesIO()
+        document.save(buffer)
+        contents.append(buffer.getvalue())
+    store = LedgerArtifactStore(factory, run_id="run-a")
+    original = await store.write(
+        principal, title=original_title, content=contents[0], kind="docx",
+    )
+    revision = await store.write(
+        principal, title=revision_title, content=contents[1], kind="docx",
+    )
+    assert revision["artifact_id"] != original["artifact_id"]
+    assert (await store.list(principal, limit=10))[0]["artifact_id"] == revision["artifact_id"]
+    restored = await store.write(
+        principal, title=original_title, content=contents[0], kind="docx",
+    )
+    assert restored == original
+    if surface == "list":
+        artifacts = await store.list(principal, limit=10)
+        assert [item["artifact_id"] for item in artifacts] == [
+            original["artifact_id"], revision["artifact_id"],
+        ]
+    else:
+        url = (
+            "/v1/tasks/task-a" if surface == "task"
+            else "/v1/artifacts?conversation_id=conversation-a"
+        )
+        response = await client.get(url, headers=auth())
+        assert response.status_code == 200, response.text
+        artifacts = response.json()["artifacts"]
+        assert [item["id"] for item in artifacts] == [
+            original["artifact_id"], revision["artifact_id"],
+        ]
+        downloaded = await client.get(artifacts[0]["download_path"], headers=auth())
+        assert downloaded.status_code == 200, downloaded.text
+        assert downloaded.content == contents[0]
+        assert downloaded.headers["x-pico-content-sha256"] == original["content_sha256"]
+    assert len(await _rows(factory, ArtifactRow)) == 2
+    events = sorted(await _rows(factory, EventRow), key=lambda event: event.seq)
+    assert [event.type for event in events] == [
+        "artifact.created", "artifact.created", "artifact.selected",
+    ]
+    assert events[-1].payload == {"artifact_id": original["artifact_id"]}
+    assert [event.seq for event in events] == [1, 2, 3]
+    await store.write(principal, title=original_title, content=contents[0], kind="docx")
+    assert len(await _rows(factory, EventRow)) == 3
 
 
 async def test_api_selection_is_owned_and_empty_lists_stay_empty(ledger, artifact_api):

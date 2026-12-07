@@ -192,12 +192,17 @@ class LedgerArtifactStore:
                 )
             if existing is not None:
                 artifact = existing
-                current_id = await session.scalar(
+                current_versions = await session.execute(
                     self._owned_artifacts(principal)
-                    .with_only_columns(ArtifactRow.id)
-                    .where(ArtifactRow.title == title)
+                    .with_only_columns(ArtifactRow.id, ArtifactRow.title)
                     .order_by(artifact_version_time().desc())
-                    .limit(1)
+                )
+                current_id = next(
+                    (
+                        artifact_id for artifact_id, artifact_title in current_versions
+                        if artifact_title.strip().lower() == title.strip().lower()
+                    ),
+                    None,
                 )
                 if current_id != artifact.id:
                     # Selecting an older version is not a new artifact creation.
