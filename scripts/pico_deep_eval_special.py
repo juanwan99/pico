@@ -23,8 +23,11 @@ def accepts(case, status):
         'fail_clean': {'failed'}, 'pass_or_fail_clean': {'succeeded', 'failed'}}[
             case.get('expected_outcome', 'pass')]
 def turns(case):
-    return json.loads((stack.ROOT / 'testdata/pico-ruler/R04.json').read_text())['turns'] if (
-        case['id'] == 'CAP2') else case['turns']
+    if case['id'] == 'CAP2':
+        rows = json.loads((stack.ROOT / 'testdata/pico-ruler/R04.json').read_text())['turns']
+        rows[0]['prompt'] += '\n分阶段先存一版 Word 中间成果。'
+        return rows
+    return case['turns']
 
 _READ_FILE = stack._WORKSPACE_KEY + '''import httpx
 from pathlib import Path
@@ -170,16 +173,26 @@ def session(case, client, e, out, stop, ops):
 
 def finish(case, out, e, bills):
     events = [ev for r in json.loads((out / 'observations.json').read_text()).values() for ev in r['events']]
-    for ev in events:
+    run_spend_milli, spend_at, status_at = 0, None, None
+    for i, ev in enumerate(events):
         kind, p = ev.get('type', ev.get('kind')), ev.get('payload', {})
         if case['id'] == 'CAP1' and kind == 'run.status' and p.get('code') == 'wall.stop':
             e.update(status='paused', stop_reason='wall.stop', error_code='wall.stop')
         if case['id'] == 'CAP2':
-            if (kind == 'run.status' and p.get('code') == 'spend.stop') or kind == 'run.spend':
+            if kind == 'run.status' and p.get('code') == 'spend.stop':
                 e.update(status='paused', stop_reason='spend_cap', error_code='spend.stop')
-            if kind == 'run.spend': e['billed_millipoints'] = p['millipoints']
-    if case['id'] == 'CAP2' and 'billed_millipoints' not in e:
-        e['billed_millipoints'] = float(sum(Decimal(b['points']) * 1000 for b in bills.values()))
+                if status_at is None: status_at = i
+            if kind == 'run.spend':
+                run_spend_milli = p['millipoints']
+                if spend_at is None: spend_at = i
+    if case['id'] == 'CAP2':
+        ledger_milli = float(sum(Decimal(b['points']) * 1000 for b in bills.values()))
+        e['billed_millipoints'] = max(run_spend_milli, ledger_milli)
+        stop_at = spend_at if spend_at is not None else status_at
+        e['model_calls_after_spend_stop'] = sum(
+            ev.get('type', ev.get('kind')) == 'agent.step' and
+            ev.get('payload', {}).get('phase') == 'model'
+            for ev in events[stop_at + 1:]) if stop_at is not None else 0
     if case['id'] == 'CAP3':
         e['auto_continue_count'] = sum(ev.get('type', ev.get('kind')) == 'run.resume' and
             ev.get('payload', {}).get('reason') != 'api.restart' for ev in events)

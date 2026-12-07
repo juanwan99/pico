@@ -171,6 +171,135 @@ def test_billing(client, monkeypatch, status, points, events):
         assert bill["points"] == (points or "0")
         if points is None: assert bill == {"phase": "none", "points": "0", "wallet": False, "run_id": "1", "events": 0}
     assert any(u.endswith("/events") for u in calls) is (points is None and status != "succeeded")
+
+
+@pytest.fixture
+def billing_clock(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(d.time, "monotonic", lambda: now[0])
+    def wait(seconds):
+        now[0] = round(now[0] + seconds, 9)
+    monkeypatch.setattr(d.threading, "Event", lambda: NS(wait=wait))
+    return now
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "canceled"])
+@pytest.mark.parametrize("count", [1, 3])
+def test_billing_only_fail_without_usage(client, billing_clock, status, count):
+    client.release_by = 90
+    event_calls = []
+    def get(url, **kw):
+        if url.endswith("/events"):
+            event_calls.append(billing_clock[0])
+            assert kw["params"] == {"limit": 200}
+            body = {"events": [
+                {"run_id": "1", "points": None, "extra": {"fail_without_usage": True}}
+                for _ in range(count)
+            ] + [{"run_id": "other", "points": "1.20"}]}
+        else:
+            assert kw["params"] == {"run_id": "1"}
+            body = {"phase": "pending", "points": None}
+        return httpx.Response(200, request=httpx.Request("GET", url), json=body)
+    client.client.get = get
+    bill = client.billing("1", status=status)
+    assert bill == {"phase": "none", "points": "0", "wallet": False,
+                    "run_id": "1", "events": count}
+    assert event_calls == [5.0]
+    assert billing_clock[0] == 5.0
+
+
+@pytest.mark.parametrize("event", [
+    {"points": None},
+    {"points": None, "extra": None},
+    {"points": None, "extra": {"fail_without_usage": False}},
+    {"points": None, "extra": {"fail_without_usage": 1}},
+    {"points": "0", "extra": {"fail_without_usage": True}},
+    {"points": "1.20", "extra": {"fail_without_usage": True}},
+], ids=["missing-extra", "null-extra", "false", "not-bool", "priced-zero", "priced"])
+@pytest.mark.parametrize("mixed", [False, True])
+def test_billing_waits_for_billable_events(client, billing_clock, event, mixed):
+    client.release_by = 90
+    matched = [{"run_id": "1", **event}]
+    if mixed:
+        matched.insert(0, {"run_id": "1", "points": None,
+                           "extra": {"fail_without_usage": True}})
+    def get(url, **kw):
+        body = {"events": matched} if url.endswith("/events") else {"points": None}
+        return httpx.Response(200, request=httpx.Request("GET", url), json=body)
+    client.client.get = get
+    with pytest.raises(TimeoutError, match="^billing unknown$"):
+        client.billing("1", status="failed")
+    assert billing_clock[0] == 60
+
+
+def test_billing_succeeded_does_not_skip_usage(client, billing_clock):
+    client.release_by = 90
+    event_calls = []
+    def get(url, **kw):
+        body = {"points": None}
+        if url.endswith("/events"):
+            event_calls.append(url)
+            body = {"events": [{"run_id": "1", "points": None,
+                                "extra": {"fail_without_usage": True}}]}
+        return httpx.Response(200, request=httpx.Request("GET", url), json=body)
+    client.client.get = get
+    with pytest.raises(TimeoutError, match="^billing unknown$"):
+        client.billing("1", status="succeeded")
+    assert billing_clock[0] == 60
+    assert event_calls == []
+
+
+@pytest.mark.parametrize("endpoint", ["points", "events"])
+@pytest.mark.parametrize("elapsed", [1, .5])
+def test_billing_timeout_near_deadline(client, billing_clock, endpoint, elapsed):
+    client.release_by = 60
+    timeouts = []
+    def get(url, **kw):
+        if url.endswith("/" + endpoint) and billing_clock[0] > 59:
+            timeouts.append(kw["timeout"])
+            assert kw["timeout"] == pytest.approx(.003)
+            billing_clock[0] += kw["timeout"] * elapsed
+            raise httpx.ReadTimeout("timed out")
+        billing_clock[0] = 59.897 if endpoint == "points" else 59.997
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"points": None})
+    client.client.get = get
+    with pytest.raises(TimeoutError, match="^billing unknown$"):
+        client.billing("1", status="failed" if endpoint == "events" else "succeeded")
+    assert len(timeouts) == 1
+    assert billing_clock[0] == 60
+
+
+@pytest.mark.parametrize("endpoint", ["points", "events"])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_billing_retries_request_timeouts(client, billing_clock, endpoint, persistent):
+    client.release_by = 60
+    attempts = []
+    def get(url, **kw):
+        if url.endswith("/" + endpoint):
+            attempts.append(billing_clock[0])
+            if persistent or len(attempts) == 1:
+                billing_clock[0] = round(billing_clock[0] + kw["timeout"], 9)
+                raise httpx.ReadTimeout("timed out")
+        points = "1.20" if attempts and not persistent else None
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"points": points})
+    client.client.get = get
+    with nullcontext() if not persistent else pytest.raises(TimeoutError, match="^billing unknown$"):
+        assert client.billing("1", status="failed", no_usage_grace_s=0)["points"] == "1.20"
+    assert attempts[:2] == ([0, 5.1] if persistent or endpoint == "points" else [0])
+    assert billing_clock[0] == (60 if persistent else 5.1)
+
+
+def test_billing_deadline_before_events(client, billing_clock):
+    client.release_by = 60
+    def get(url, **kw):
+        assert url.endswith("/points")
+        billing_clock[0] = 60
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"points": None})
+    client.client.get = get
+    with pytest.raises(TimeoutError, match="^billing unknown$"):
+        client.billing("1", status="failed")
+
+
 @pytest.mark.parametrize("seconds,retry", [(1850, 0), (3650, 0), (1850, 120), (3650, 180)])
 @pytest.mark.asyncio
 async def test_raw_timing_and_observe(tmp_path, e, client, seconds, retry):

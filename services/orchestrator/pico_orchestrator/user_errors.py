@@ -158,7 +158,15 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         or "upstream error" in low
     ):
         return "这次没连上，请再发一次。一直这样请告诉学校管理员，不是你的问题写错。"
-    if "524" in low or "等首包" in text:
+    if (
+        "524" in low
+        or "等首包" in text
+        or (c == "true_pi.rpc_error" and ("timeout" in low or "timed out" in low))
+        or (
+            not c
+            and ("timeout waiting for response" in low or "runner queue timed out" in low)
+        )
+    ):
         return "等了太久没有回应，请再发一次。不是你的问题写错。"
     # AIProxy 503 is「上游不可用」, not a first-byte timeout; do not tell the
     # teacher to keep the stream open.
@@ -181,7 +189,10 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         )
     ):
         return "回复中途断了。已经生成的文件还在，可以直接打开；需要的话再发一次。"
-    if c == "timeout" or "timeout" in low or "timed out" in low:
+    # Tool timeout codes keep their specific messages below.
+    if c not in ("diagram.timeout", "image.timeout", "office.timeout") and (
+        c == "timeout" or "timeout" in low or "timed out" in low
+    ):
         return wall_stop_teacher_text(max_seconds=0, has_deliverable=False)
     if "cancelled" in low or c == "cancelled":
         # Distinct from input-bar「停止生成」(screen-only): this is ledger cancel.

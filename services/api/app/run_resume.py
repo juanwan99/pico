@@ -150,6 +150,19 @@ async def keep_for_resume(run_id: str) -> bool:
         return False
 
 
+async def should_defer_to_reconcile(run_id: str) -> bool:
+    """Shutdown is not a user stop, even when the restart resume budget is spent."""
+    if not shutting_down():
+        return False
+    if await keep_for_resume(run_id):
+        return True
+    async with session_factory()() as session:
+        run = await session.get(RunRow, run_id)
+        return bool(
+            run and spec_of(run) is not None and run.status in _ACTIVE and not run.cancel_requested
+        )
+
+
 async def resume_orphaned_runs(*conditions: ColumnElement[bool]) -> int:
     """Startup: hand every resumable orphan back to the runtime."""
     limit = int(get_settings().pico_run_restart_resume_max)
@@ -176,7 +189,7 @@ async def resume_orphaned_runs(*conditions: ColumnElement[bool]) -> int:
             picked.append(run.id)
         await session.commit()
     for run_id in picked:
-        _track_inflight(asyncio.create_task(resume_run(run_id)))
+        _track_inflight(asyncio.create_task(resume_run(run_id)), cancel_on_shutdown=True)
     return len(picked)
 
 
@@ -264,6 +277,8 @@ async def resume_run(run_id: str) -> None:
             persist_pi_session=True,
             run_id=run_id,
         )
+        if result.status == "failed" and await should_defer_to_reconcile(run_id):
+            return
         await _finalize_run(
             run_id,
             status=result.status,
@@ -276,7 +291,7 @@ async def resume_run(run_id: str) -> None:
             bill_to=payer_for(principal),
         )
     except asyncio.CancelledError:
-        if not (shutting_down() and await keep_for_resume(run_id)):
+        if not await should_defer_to_reconcile(run_id):
             await asyncio.shield(
                 _finalize_run(run_id, status="cancelled", error="run cancelled", task_id=task_id)
             )
