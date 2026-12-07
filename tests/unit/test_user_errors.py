@@ -22,12 +22,102 @@ def test_no_key_message():
     assert "KEY" not in msg
 
 
-def test_timeout():
-    msg = user_message_for_error("Kimi Agent timeout after 14400s", code="timeout")
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        ("Kimi Agent timeout after 14400s", "timeout"),
+        (None, "timeout"),
+        ("Kimi Agent timeout after 14400s", None),
+        ("true pi timeout", None),
+        ("pi agent timeout", None),
+    ],
+)
+def test_timeout(raw, code):
+    msg = user_message_for_error(raw, code=code)
     assert "不是系统报错" in msg
     assert "继续" in msg
     assert "【错误】" not in msg
     assert "15 分钟" not in msg
+
+
+def _assert_rpc_timeout_message(msg):
+    for phrase in ("等了太久没有回应", "再发一次", "不是你的问题写错"):
+        assert phrase in msg
+    for phrase in ("时间上限", "跑了一段时间", "继续", "timeout", "prompt", "abort"):
+        assert phrase not in msg.lower()
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        ("timeout waiting for response prompt", "true_pi.rpc_error"),
+        ("RPC request timeout", "true_pi.rpc_error"),
+        ("RPC request timed out", "true_pi.rpc_error"),
+        ("timeout waiting for response prompt", None),
+        ("timeout waiting for response abort", None),
+        ("runner queue timed out", None),
+    ],
+)
+def test_rpc_timeout_is_not_run_budget(raw, code):
+    _assert_rpc_timeout_message(user_message_for_error(raw, code=code))
+
+
+@pytest.mark.parametrize("has_deliverable", [False, True])
+def test_enrich_rpc_timeout_preserves_deliverable_hint(has_deliverable):
+    payload = enrich_fail_payload(
+        {
+            "status": "failed",
+            "error": "timeout waiting for response prompt",
+            "code": "true_pi.rpc_error",
+        },
+        has_deliverable=has_deliverable,
+    )
+    _assert_rpc_timeout_message(payload["user_message"])
+    assert ("已经生成的文件还在结果里" in payload["user_message"]) is has_deliverable
+
+
+@pytest.mark.parametrize("timeout_text", ["timeout", "timed out"])
+@pytest.mark.parametrize(
+    ("raw", "code", "expected"),
+    [
+        ("mermaid render", "diagram.timeout", "结构图超时。请稍后重试，不能假装画出结构图。"),
+        ("image request", "image.timeout", "出图超时。请稍后重试，不能编造图片。"),
+        ("office command", "office.timeout", "改文档超时。请换更小的文件或稍后再试。"),
+    ],
+)
+def test_tool_timeout_keeps_specific_message(raw, code, expected, timeout_text):
+    msg = user_message_for_error(f"{raw} {timeout_text}", code=code)
+    assert msg == expected
+    assert "时间上限" not in msg
+
+
+@pytest.mark.parametrize("raw", ["request timeout", "request timed out"])
+def test_generic_timeout_keeps_existing_run_budget_message(raw):
+    assert user_message_for_error(raw) == _mod.wall_stop_teacher_text(max_seconds=0)
+
+
+def test_personal_endpoint_timeout_keeps_own_interface_message():
+    msg = user_message_for_error(_mod.PERSONAL_ENDPOINT_ERROR_TAG + "request timeout")
+    assert msg == "你的接口出错了：等待太久没有回应，请稍后再试"
+    assert "时间上限" not in msg
+
+
+def test_http_524_keeps_wait_message():
+    _assert_rpc_timeout_message(user_message_for_error("HTTP 524"))
+
+
+def test_non_timeout_rpc_error_is_not_wait_message():
+    msg = user_message_for_error("broken pipe", code="true_pi.rpc_error")
+    assert "等了太久没有回应" not in msg
+    assert msg == "未能完成：broken pipe"
+
+
+@pytest.mark.parametrize("raw", [None, ""])
+@pytest.mark.parametrize("code", [None, "true_pi.rpc_error"])
+def test_empty_error_keeps_safe_message(raw, code):
+    assert user_message_for_error(raw, code=code) == (
+        "出了点问题，请重试。若持续失败，请联系管理员。"
+    )
 
 
 @pytest.mark.parametrize(
@@ -61,14 +151,16 @@ def test_wall_stop_copy():
     assert "已经生成的文件" in text
 
 
-def test_ask_timeout_is_not_run_budget():
+@pytest.mark.parametrize("raw", ["超时未选，没有继续。请再发一次。", "question timed out"])
+def test_ask_timeout_is_not_run_budget(raw):
     msg = user_message_for_error(
-        "超时未选，没有继续。请再发一次。",
+        raw,
         code="ask.timeout",
     )
     assert "超时未选" in msg
     assert "15 分钟" not in msg
     assert "确认执行" not in msg
+    assert "时间上限" not in msg
 
 
 def test_max_steps_mentions_retry():
