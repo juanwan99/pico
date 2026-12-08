@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import pytest
 
@@ -12,11 +15,14 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "services" / "api"))
 sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
+from app.settings import millipoints_for_usage, tool_millipoints_for_run
+from app.usage_ledger import record_usage_event, run_tool_millipoints
 from pico_orchestrator.run_caps import caps_for_tier
 from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent
 from pico_orchestrator.true_pi.events import EventMapState, map_event
 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
+from pico_orchestrator.true_pi.tool_server import ToolServer
 from pico_orchestrator.user_errors import spend_stop_teacher_text
 
 
@@ -438,82 +444,113 @@ async def test_wall_timeout_toolless_still_reports_timeout() -> None:
     assert status["code"] == "timeout"
 
 
-
-async def _init_ledger_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.fixture
+async def ledger_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from app import db as dbmod
     from app.db import init_db, session_factory
     from app.settings import get_settings
 
     monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'spend.db'}")
     get_settings.cache_clear()
-    dbmod._engine = None
-    dbmod._Session = None
+    dbmod._engine = dbmod._Session = None
     await init_db()
-    return session_factory()
+    yield session_factory()
+    get_settings.cache_clear()
 
 
-async def _add_search_row(
-    run_id: str,
-    *,
-    school_id: str = "school-a",
-    membership_id: str = "member-a",
-    task_id: str | None = None,
-    ok: bool = True,
-    bill_to: str | None = None,
-) -> None:
-    from app.usage_ledger import record_usage_event
-
+async def _add_search(run_id: str, **kw: Any) -> None:
+    ok = kw.pop("ok", True)
+    kw.setdefault("school_id", "school-a")
+    kw.setdefault("membership_id", "member-a")
     await record_usage_event(
-        school_id=school_id,
-        membership_id=membership_id,
-        kind="search",
-        model="web_search",
-        tokens_unknown=True,
-        task_id=task_id,
-        run_id=run_id,
-        source="web_search",
-        bill_to=bill_to,
-        extra={"tool": "web_search", "query_count": 1, "ok": ok},
+        kind="search", model="web_search", tokens_unknown=True, run_id=run_id,
+        source="web_search", extra={"tool": "web_search", "query_count": 1, "ok": ok}, **kw,
     )
 
 
-def _collector(on_event=None):
+def _assert_stop(events: list[tuple[str, dict[str, Any]]], code: str, milli: int | None = None):
+    assert [p for k, p in events if k == "run.status"][-1]["code"] == code
+    if milli is not None:
+        assert [p for k, p in events if k == "run.spend"][-1]["millipoints"] == milli
+
+
+async def _run_cap(
+    run_id: str, turns: list[tuple[int, int]], *, cap: int, max_seconds: int = 10,
+    model: str = "gemini-3.8-flash", pricer: Any = None, principal: Any = None,
+) -> tuple[Any, list[tuple[str, dict[str, Any]]]]:
     events: list[tuple[str, dict[str, Any]]] = []
+    async def emit(k: str, p: dict[str, Any]) -> None: events.append((k, p))
+    scripted = [{"type": "agent_start"}, *(ev for i, o in turns for ev in _turn(i, o))]
+    caps = RunCaps(
+        min_artifacts=0, max_seconds=max_seconds, backend_model=model, max_millipoints=cap,
+        millipoints_for_usage=pricer or millipoints_for_usage,
+        tool_millipoints_for_run=tool_millipoints_for_run,
+    )
+    res = await run_true_pi_agent(
+        prompt=run_id, principal=principal or Principal(), emit=emit, is_cancelled=_not_cancelled,
+        caps=caps, transport=FakeTransport(scripted=scripted, assistant_text=""), run_id=run_id,
+    )
+    return res, events
 
-    async def emit(k: str, p: dict[str, Any]) -> None:
-        events.append((k, p))
-        if on_event is not None:
-            on_event(k, p)
 
-    return events, emit
-
-
-def _http_post_bytes(token: str, tool: str, args: dict[str, Any]) -> bytes:
-    import json
-
-    body = json.dumps({"tool": tool, "arguments": args}).encode("utf-8")
-    return (
+async def _send_tool(port: int, token: str, query: str):
+    body = json.dumps({"tool": "web_search", "arguments": {"query": query}}).encode()
+    hdr = (
         f"POST /v1/tool HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\n"
         f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
         f"Connection: close\r\n\r\n"
-    ).encode("latin-1") + body
-
-
-async def _post_tool(port: int, token: str, tool: str, args: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    import asyncio
-    import json
-
+    ).encode("latin-1")
     reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    writer.write(_http_post_bytes(token, tool, args))
+    writer.write(hdr + body)
     await writer.drain()
+    return reader, writer
+
+
+async def _post_tool(port: int, token: str, query: str) -> tuple[int, dict[str, Any]]:
+    reader, writer = await _send_tool(port, token, query)
     data = await reader.read(65536)
     writer.close()
     await writer.wait_closed()
-    header, _, rest = data.partition(b"\r\n\r\n")
-    return int(header.split()[1]), json.loads(rest.decode("utf-8") or "{}")
+    hdr, _, rest = data.partition(b"\r\n\r\n")
+    return int(hdr.split()[1]), json.loads(rest.decode() or "{}")
 
 
-def _patch_box_runtime(monkeypatch: pytest.MonkeyPatch, gateway: Any, transport_cls: type) -> None:
+class _StubGateway:
+    def __init__(self, *, block: bool = False, on_cancel: Any = None) -> None:
+        self.block, self.on_cancel, self.invoked = block, on_cancel, []
+        self.started, self.cancelled, self.release = (
+            asyncio.Event(), asyncio.Event(), asyncio.Event(),
+        )
+
+    def restricted_to(self, _allowed: Any) -> _StubGateway:
+        return self
+
+    async def invoke(self, _principal: Any, _name: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self.block:
+            self.started.set()
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                if self.on_cancel:
+                    self.on_cancel()
+                raise
+        self.invoked.append(str(args.get("query") or ""))
+        return {"ok": True}
+
+
+class _BoxBase(FakeTransport):
+    def __init__(self, **kw: Any) -> None:
+        super().__init__(scripted=[{"type": "agent_start"}], assistant_text="")
+        self.runner, self.model, self.tool_token, self.tool_url = (
+            kw["runner"], kw["model"], kw["tool_token"], "",
+        )
+
+    def prepare_agent_home(self) -> None:
+        return None
+
+
+def _patch_box(monkeypatch: pytest.MonkeyPatch, gateway: Any, transport_cls: type) -> None:
     from unittest.mock import AsyncMock
 
     from pico_orchestrator import brain_ha, provider
@@ -523,145 +560,76 @@ def _patch_box_runtime(monkeypatch: pytest.MonkeyPatch, gateway: Any, transport_
     cfg = provider.ProviderConfig(
         name="openai", base_url="https://gateway.example/v1", api_key="test", model="primary"
     )
-    monkeypatch.setattr(provider, "resolve_provider", lambda: cfg)
-    monkeypatch.setattr(runtime_mod, "resolve_provider", lambda: cfg)
-    monkeypatch.setattr(brain_ha, "brain_candidates", lambda *a, **kw: ["primary"])
-    monkeypatch.setattr(runtime_mod, "box_mode_for", lambda *a, **kw: True)
-    monkeypatch.setattr(runtime_mod, "persist_memory_dir", lambda **kw: None)
-    monkeypatch.setattr(runner_mod, "list_outputs", AsyncMock(return_value={}))
-    monkeypatch.setattr(runner_mod, "land_outputs", AsyncMock(return_value=[]))
-    monkeypatch.setattr(runtime_mod, "build_default_gateway", lambda *a, **kw: gateway)
-    monkeypatch.setattr(runner_mod, "RunnerTransport", transport_cls)
+    for target, attr, val in (
+        (provider, "resolve_provider", lambda: cfg),
+        (runtime_mod, "resolve_provider", lambda: cfg),
+        (brain_ha, "brain_candidates", lambda *a, **kw: ["primary"]),
+        (runtime_mod, "box_mode_for", lambda *a, **kw: True),
+        (runtime_mod, "persist_memory_dir", lambda **kw: None),
+        (runner_mod, "list_outputs", AsyncMock(return_value={})),
+        (runner_mod, "land_outputs", AsyncMock(return_value=[])),
+        (runtime_mod, "build_default_gateway", lambda *a, **kw: gateway),
+        (runner_mod, "RunnerTransport", transport_cls),
+    ):
+        monkeypatch.setattr(target, attr, val)
 
 
 def test_caps_for_tier_and_settings_wire_tool_pricer() -> None:
-    from app.settings import Settings, tool_millipoints_for_run
+    from app.settings import Settings
 
-    async def fake_tool_pricer(principal: Any, run_id: str) -> int | None:
-        del principal, run_id
+    async def fake(_p: Any, _rid: str) -> int | None:
         return 0
 
-    caps = caps_for_tier(
-        "durable",
-        max_millipoints=5_000,
-        millipoints_for_usage=_one_milli_per_token,
-        tool_millipoints_for_run=fake_tool_pricer,
-    )
-    assert caps.tool_millipoints_for_run is fake_tool_pricer
+    assert caps_for_tier("durable", max_millipoints=5_000, tool_millipoints_for_run=fake).tool_millipoints_for_run is fake
     s = Settings()
     assert s.delivery_run_caps().tool_millipoints_for_run is tool_millipoints_for_run
     assert s.durable_run_caps().tool_millipoints_for_run is tool_millipoints_for_run
 
 
 @pytest.mark.asyncio
-async def test_spend_cap_combines_llm_and_tool_rows_matching_settle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_spend_cap_combines_llm_and_tool_rows_matching_settle(ledger_db: Any) -> None:
     """#1581: LLM (< cap) + search row >= cap triggers spend.stop matching settle_points_for_run."""
     from app.db import RunRow, TaskRow
     from app.points_meter import format_millipoints
-    from app.settings import get_settings, millipoints_for_usage, tool_millipoints_for_run
-    from app.usage_ledger import record_usage_event, settle_points_for_run
+    from app.usage_ledger import settle_points_for_run
 
-    factory = await _init_ledger_db(tmp_path, monkeypatch)
-    try:
-        principal, run_id = Principal(), "spend-combo-1"
-        async with factory() as session:
-            task = TaskRow(id="task-combo-1", school_id="school-a", membership_id="member-a", title="t")
-            session.add_all(
-                (task, RunRow(id=run_id, task_id=task.id, status="running", prompt="p", model="gemini-3.8-flash"))
-            )
-            await session.commit()
-        await _add_search_row(run_id, task_id="task-combo-1")  # 14,500 millipoints
-        llm_only = millipoints_for_usage(
-            {"prompt_tokens": 60_000, "completion_tokens": 10_000, "total_tokens": 70_000},
-            "gemini-3.8-flash",
-        )
-        assert llm_only == 40_000  # below 50,000 cap alone; +14,500 = 54,500
-
-        events, emit = _collector()
-        result = await run_true_pi_agent(
-            prompt="查资料写方案",
-            principal=principal,
-            emit=emit,
-            is_cancelled=_not_cancelled,
-            caps=RunCaps(
-                min_artifacts=0,
-                max_seconds=10,
-                backend_model="gemini-3.8-flash",
-                max_millipoints=50_000,
-                millipoints_for_usage=millipoints_for_usage,
-                tool_millipoints_for_run=tool_millipoints_for_run,
-            ),
-            transport=FakeTransport(scripted=[{"type": "agent_start"}, *_turn(60_000, 10_000)], assistant_text=""),
-            run_id=run_id,
-        )
-        assert result.status == "succeeded"
-        assert [p for k, p in events if k == "run.status"][-1]["code"] == "spend.stop"
-        spend_ev = [p for k, p in events if k == "run.spend"][-1]
-        assert spend_ev["millipoints"] == 54_500 and spend_ev["cap_millipoints"] == 50_000
-        copy = "".join(str(p.get("text") or "") for k, p in events if k == "message.delta")
-        assert "54.5 点" in copy and "50 点" in copy
-
-        await record_usage_event(
-            school_id="school-a",
-            membership_id="member-a",
-            kind="llm",
-            model="gemini-3.8-flash",
-            prompt_tokens=60_000,
-            completion_tokens=10_000,
-            total_tokens=70_000,
-            tokens_unknown=False,
-            task_id="task-combo-1",
-            run_id=run_id,
-            source="test",
-            idempotency_key=f"llm:{run_id}",
-        )
-        async with factory() as session:
-            row = await session.get(RunRow, run_id)
-            assert row is not None
-            row.status = "succeeded"
-            await session.commit()
-            settled = await settle_points_for_run(session, principal, run_id)  # type: ignore[arg-type]
-        assert settled is not None and settled["phase"] == "settled"
-        assert settled["points"] == format_millipoints(spend_ev["millipoints"])
-    finally:
-        get_settings.cache_clear()
-
-
-@pytest.mark.asyncio
-async def test_pure_llm_with_tool_pricer_matches_existing_behavior(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#1581: with no tool rows in ledger, pure LLM spend_cap point is unchanged."""
-    from app.settings import get_settings, tool_millipoints_for_run
-
-    await _init_ledger_db(tmp_path, monkeypatch)
-    try:
-        events, emit = _collector()
-        result = await run_true_pi_agent(
-            prompt="纯模型长文",
-            principal=Principal(),
-            emit=emit,
-            is_cancelled=_not_cancelled,
-            caps=RunCaps(
-                min_artifacts=0,
-                max_seconds=10,
-                backend_model="gemini-3.8-flash",
-                max_millipoints=1_000,
-                millipoints_for_usage=_one_milli_per_token,
-                tool_millipoints_for_run=tool_millipoints_for_run,
-            ),
-            transport=FakeTransport(
-                scripted=[{"type": "agent_start"}, *_turn(600, 100), *_turn(600, 100)], assistant_text=""
-            ),
-            run_id="spend-pure-llm-1",
-        )
-        assert result.status == "succeeded"
-        assert [p for k, p in events if k == "run.status"][-1]["code"] == "spend.stop"
-        assert [p for k, p in events if k == "run.spend"][-1]["millipoints"] == 1_400
-    finally:
-        get_settings.cache_clear()
+    principal, run_id = Principal(), "spend-combo-1"
+    async with ledger_db() as s:
+        s.add_all((
+            TaskRow(id="task-combo-1", school_id="school-a", membership_id="member-a", title="t"),
+            RunRow(id=run_id, task_id="task-combo-1", status="running", prompt="p",
+                   model="gemini-3.8-flash"),
+        ))
+        await s.commit()
+    await _add_search(run_id, task_id="task-combo-1")  # 14,500 millipoints
+    assert millipoints_for_usage(
+        {"prompt_tokens": 60_000, "completion_tokens": 10_000, "total_tokens": 70_000},
+        "gemini-3.8-flash",
+    ) == 40_000  # below 50,000 alone; +14,500 = 54,500
+    res, events = await _run_cap(run_id, [(60_000, 10_000)], cap=50_000, principal=principal)
+    assert res.status == "succeeded"
+    _assert_stop(events, "spend.stop", 54_500)
+    assert [p for k, p in events if k == "run.spend"][-1]["cap_millipoints"] == 50_000
+    copy = "".join(str(p.get("text") or "") for k, p in events if k == "message.delta")
+    assert "54.5 点" in copy and "50 点" in copy
+    await record_usage_event(
+        school_id="school-a", membership_id="member-a", kind="llm", model="gemini-3.8-flash",
+        prompt_tokens=60_000, completion_tokens=10_000, total_tokens=70_000, tokens_unknown=False,
+        task_id="task-combo-1", run_id=run_id, source="test", idempotency_key=f"llm:{run_id}",
+    )
+    async with ledger_db() as s:
+        row = await s.get(RunRow, run_id)
+        assert row is not None
+        row.status = "succeeded"
+        await s.commit()
+        settled = await settle_points_for_run(s, principal, run_id)  # type: ignore[arg-type]
+    assert settled and settled["phase"] == "settled"
+    assert settled["points"] == format_millipoints(54_500)
+    # Pure LLM with empty tool ledger keeps existing spend_cap trigger point.
+    res_p, ev_p = await _run_cap("spend-pure-llm", [(600, 100), (600, 100)], cap=1_000,
+                                 pricer=_one_milli_per_token)
+    assert res_p.status == "succeeded"
+    _assert_stop(ev_p, "spend.stop", 1_400)
 
 
 @pytest.mark.asyncio
@@ -669,183 +637,104 @@ async def test_pure_llm_with_tool_pricer_matches_existing_behavior(
 async def test_spend_gate_blocks_tool_before_drive_poll_on_production_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, emit_agent_end_after_409: bool
 ) -> None:
-    """#1581: once message_end + prior tool rows hit cap, ToolServer rejects web_search
-    with 409 spend.stop inside _drive's 50ms poll gap before abort, never invoking gateway."""
-    import asyncio
-    from urllib.parse import urlparse
+    """#1581: ToolServer rejects web_search with 409 inside _drive's 50ms gap before abort."""
+    gw, step_seen, resp = _StubGateway(), asyncio.Event(), {}
 
-    invoked: list[tuple[str, dict[str, Any]]] = []
-    step_seen = asyncio.Event()
-    tool_resp: dict[str, Any] = {}
-
-    class _CountingGateway:
-        def restricted_to(self, allowed: Any) -> _CountingGateway:
-            return self
-
-        async def invoke(self, principal: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
-            invoked.append((name, args))
-            return {"ok": True}
-
-    class _ProbeBoxTransport(FakeTransport):
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(scripted=[{"type": "agent_start"}], assistant_text="")
-            self.runner, self.model, self.tool_token, self.tool_url = (
-                kwargs["runner"],
-                kwargs["model"],
-                kwargs["tool_token"],
-                "",
-            )
-
-        def prepare_agent_home(self) -> None:
-            return None
-
+    class _ProbeBox(_BoxBase):
         async def send(self, cmd: dict[str, Any]) -> None:
             await super().send(cmd)
             if cmd.get("type") == "prompt":
-
-                async def _hit_tool() -> None:
+                async def _hit() -> None:
                     await asyncio.sleep(0.015)
                     # Make _FailoverGate live so agent.step reaches emit before abort flushes.
-                    await self._event_q.put(RpcEvent({"type": "thinking_delta", "delta": "thinking"}))
+                    await self._event_q.put(RpcEvent({"type": "thinking_delta", "delta": "w"}))
                     for ev in _turn(600, 100):
                         await self._event_q.put(RpcEvent(ev))
                     await asyncio.wait_for(step_seen.wait(), timeout=5.0)
-                    tool_resp["aborted_before"] = any(c.get("type") == "abort" for c in self.sent)
+                    resp["aborted_before"] = any(c.get("type") == "abort" for c in self.sent)
                     port = urlparse(self.tool_url).port
                     assert port is not None
-                    st, payload = await _post_tool(port, self.tool_token, "web_search", {"query": "late"})
-                    tool_resp.update(status=st, payload=payload)
+                    st, body = await _post_tool(port, self.tool_token, "late")
+                    resp.update(status=st, payload=body)
                     if emit_agent_end_after_409:
                         await self._event_q.put(RpcEvent({"type": "agent_end", "messages": []}))
 
-                asyncio.create_task(_hit_tool())
+                asyncio.create_task(_hit())
 
-    _patch_box_runtime(monkeypatch, _CountingGateway(), _ProbeBoxTransport)
-    events, emit = _collector(lambda k, _p: step_seen.set() if k == "agent.step" else None)
+    _patch_box(monkeypatch, gw, _ProbeBox)
+    events: list[tuple[str, dict[str, Any]]] = []
 
-    async def prior_tool_spend(principal: Any, run_id: str) -> int | None:
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+        if k == "agent.step":
+            step_seen.set()
+
+    async def prior_tools(_p: Any, _rid: str) -> int | None:
         return 400
 
-    result = await run_true_pi_agent(
-        prompt="检索并汇总",
-        principal=Principal(),
-        emit=emit,
-        is_cancelled=_not_cancelled,
-        caps=RunCaps(
-            min_artifacts=0,
-            max_seconds=10,
-            backend_model="primary",
-            max_millipoints=1_000,
-            millipoints_for_usage=_one_milli_per_token,
-            tool_millipoints_for_run=prior_tool_spend,
-        ),
-        session_dir=tmp_path,
-        run_id=f"spend-gate-{emit_agent_end_after_409}",
+    caps = RunCaps(
+        min_artifacts=0, max_seconds=10, backend_model="primary", max_millipoints=1_000,
+        millipoints_for_usage=_one_milli_per_token, tool_millipoints_for_run=prior_tools,
     )
-    assert tool_resp["aborted_before"] is False
-    assert tool_resp["status"] == 409 and tool_resp["payload"]["ok"] is False
-    assert tool_resp["payload"]["code"] == "spend.stop" and invoked == []
-    assert result.status == "succeeded"
-    assert [p for k, p in events if k == "run.status"][-1]["code"] == "spend.stop"
-    assert [p for k, p in events if k == "run.spend"][-1]["millipoints"] == 1_100
+    res = await run_true_pi_agent(
+        prompt="检索", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+        caps=caps, session_dir=tmp_path, run_id=f"spend-gate-{emit_agent_end_after_409}",
+    )
+    assert resp["aborted_before"] is False and gw.invoked == []
+    assert resp["status"] == 409 and resp["payload"]["ok"] is False
+    assert resp["payload"]["code"] == "spend.stop" and res.status == "succeeded"
+    _assert_stop(events, "spend.stop", 1_100)
 
 
 @pytest.mark.asyncio
-async def test_tool_server_cancels_inflight_on_client_disconnect() -> None:
-    """#1581: closing the HTTP socket cancels an in-flight gateway.invoke without billing."""
-    import asyncio
+async def test_tool_server_cancels_inflight_on_disconnect_and_cancel_modes() -> None:
+    """#1581: disconnect cancels invoke; closing=False allows retry; closing=True locks code."""
+    gw = _StubGateway(block=True)
+    srv = ToolServer(principal=Principal(), gateway=gw, run_id="cancel-modes")  # type: ignore[arg-type]
+    await srv.start()
 
-    from pico_orchestrator.true_pi.tool_server import ToolServer
+    async def start_req(q: str) -> asyncio.Task[tuple[int, dict[str, Any]]]:
+        gw.block = True
+        gw.started.clear()
+        gw.cancelled.clear()
+        t = asyncio.create_task(_post_tool(srv.port, srv.token, q))
+        await asyncio.wait_for(gw.started.wait(), timeout=2.0)
+        return t
 
-    started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    billed: list[bool] = []
-
-    class _SlowGateway:
-        async def invoke(self, principal: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
-            started.set()
-            try:
-                await release.wait()
-            except asyncio.CancelledError:
-                cancelled.set()
-                raise
-            billed.append(True)
-            return {"ok": True}
-
-    server = ToolServer(principal=Principal(), gateway=_SlowGateway(), run_id="disc-run")  # type: ignore[arg-type]
-    await server.start()
     try:
-        _, writer = await asyncio.open_connection("127.0.0.1", server.port)
-        writer.write(_http_post_bytes(server.token, "web_search", {"query": "slow"}))
-        await writer.drain()
-        await asyncio.wait_for(started.wait(), timeout=2.0)
+        # 1) Client disconnect cancels in-flight invoke without billing.
+        _, writer = await _send_tool(srv.port, srv.token, "slow")
+        await asyncio.wait_for(gw.started.wait(), timeout=2.0)
         writer.close()
         await writer.wait_closed()
-        await asyncio.wait_for(cancelled.wait(), timeout=2.0)
-        assert billed == []
+        await asyncio.wait_for(gw.cancelled.wait(), timeout=2.0)
         for _ in range(20):
-            if server.invocations:
+            if srv.invocations:
                 break
             await asyncio.sleep(0.01)
-        assert server.invocations and server.invocations[-1][2] is False
+        assert gw.invoked == [] and srv.invocations and srv.invocations[-1][2] is False
+        # 2) closing=False keeps server open for hang resume.
+        req1 = await start_req("q1")
+        await srv.cancel_inflight(closing=False)
+        await asyncio.wait_for(gw.cancelled.wait(), timeout=2.0)
+        st1, b1 = await asyncio.wait_for(req1, timeout=2.0)
+        gw.block = False
+        st_ok, b_ok = await _post_tool(srv.port, srv.token, "q-ok")
+        assert st1 == 409 and b1["code"] == "tool.cancelled"
+        assert st_ok == 200 and b_ok["ok"] is True and gw.invoked == ["q-ok"]
+        # 3) closing=True cancels in-flight and locks the first stop code.
+        req2 = await start_req("q2")
+        await srv.cancel_inflight(closing=True, code="spend.stop")
+        await srv.cancel_inflight(closing=True, code="run.stopped")
+        await asyncio.wait_for(gw.cancelled.wait(), timeout=2.0)
+        st2, b2 = await asyncio.wait_for(req2, timeout=2.0)
+        gw.block = False
+        st3, b3 = await _post_tool(srv.port, srv.token, "q3")
+        assert st2 == 409 and b2["code"] == "spend.stop"
+        assert st3 == 409 and b3["code"] == "spend.stop" and gw.invoked == ["q-ok"]
     finally:
-        release.set()
-        await server.stop()
-
-
-@pytest.mark.asyncio
-async def test_tool_server_cancel_inflight_closing_vs_hang_retry() -> None:
-    """#1581: closing=False keeps server open for hang resume; closing=True locks stop code."""
-    import asyncio
-
-    from pico_orchestrator.true_pi.tool_server import ToolServer
-
-    started, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    billed: list[str] = []
-    block = True
-
-    class _ToggleGateway:
-        async def invoke(self, principal: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
-            if block:
-                started.set()
-                try:
-                    await release.wait()
-                except asyncio.CancelledError:
-                    cancelled.set()
-                    raise
-            billed.append(str(args.get("query") or ""))
-            return {"results": []}
-
-    server = ToolServer(principal=Principal(), gateway=_ToggleGateway(), run_id="cancel-modes")  # type: ignore[arg-type]
-    await server.start()
-    try:
-        req1 = asyncio.create_task(_post_tool(server.port, server.token, "web_search", {"query": "q1"}))
-        await asyncio.wait_for(started.wait(), timeout=2.0)
-        await server.cancel_inflight(closing=False)
-        await asyncio.wait_for(cancelled.wait(), timeout=2.0)
-        st1, body1 = await asyncio.wait_for(req1, timeout=2.0)
-        assert st1 == 409 and body1["code"] == "tool.cancelled" and billed == []
-
-        block = False
-        st_ok, body_ok = await _post_tool(server.port, server.token, "web_search", {"query": "q-ok"})
-        assert st_ok == 200 and body_ok["ok"] is True and billed == ["q-ok"]
-
-        block = True
-        started.clear()
-        cancelled.clear()
-        req2 = asyncio.create_task(_post_tool(server.port, server.token, "web_search", {"query": "q2"}))
-        await asyncio.wait_for(started.wait(), timeout=2.0)
-        await server.cancel_inflight(closing=True, code="spend.stop")
-        await server.cancel_inflight(closing=True, code="run.stopped")  # must keep first close code
-        await asyncio.wait_for(cancelled.wait(), timeout=2.0)
-        st2, body2 = await asyncio.wait_for(req2, timeout=2.0)
-        assert st2 == 409 and body2["code"] == "spend.stop"
-
-        block = False
-        st3, body3 = await _post_tool(server.port, server.token, "web_search", {"query": "q3"})
-        assert st3 == 409 and body3["code"] == "spend.stop" and billed == ["q-ok"]
-    finally:
-        release.set()
-        await server.stop()
+        gw.release.set()
+        await srv.stop()
 
 
 @pytest.mark.asyncio
@@ -853,41 +742,11 @@ async def test_runtime_cancel_aborts_inflight_tool_without_billing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """#1581: run cancel/abort cancels ToolServer in-flight invoke before client.abort."""
-    import asyncio
-    from urllib.parse import urlparse
-
     order: list[str] = []
-    started, release = asyncio.Event(), asyncio.Event()
-    billed: list[bool] = []
     req_task: list[asyncio.Task[Any]] = []
+    gw = _StubGateway(block=True, on_cancel=lambda: order.append("tool.cancelled"))
 
-    class _SlowGateway:
-        def restricted_to(self, allowed: Any) -> _SlowGateway:
-            return self
-
-        async def invoke(self, principal: Any, name: str, args: dict[str, Any]) -> dict[str, Any]:
-            started.set()
-            try:
-                await release.wait()
-            except asyncio.CancelledError:
-                order.append("tool.cancelled")
-                raise
-            billed.append(True)
-            return {"ok": True}
-
-    class _CancelBoxTransport(FakeTransport):
-        def __init__(self, **kwargs: Any) -> None:
-            super().__init__(scripted=[{"type": "agent_start"}], assistant_text="")
-            self.runner, self.model, self.tool_token, self.tool_url = (
-                kwargs["runner"],
-                kwargs["model"],
-                kwargs["tool_token"],
-                "",
-            )
-
-        def prepare_agent_home(self) -> None:
-            return None
-
+    class _CancelBox(_BoxBase):
         async def send(self, cmd: dict[str, Any]) -> None:
             if cmd.get("type") == "abort":
                 order.append("client.abort")
@@ -895,187 +754,86 @@ async def test_runtime_cancel_aborts_inflight_tool_without_billing(
             if cmd.get("type") == "prompt":
                 port = urlparse(self.tool_url).port
                 assert port is not None
-                req_task.append(
-                    asyncio.create_task(_post_tool(port, self.tool_token, "web_search", {"query": "hang"}))
-                )
+                req_task.append(asyncio.create_task(_post_tool(port, self.tool_token, "hang")))
 
-    _patch_box_runtime(monkeypatch, _SlowGateway(), _CancelBoxTransport)
-    _, emit = _collector()
-
-    async def is_cancelled() -> bool:
-        return started.is_set()
-
+    _patch_box(monkeypatch, gw, _CancelBox)
+    async def emit(_k: str, _p: dict[str, Any]) -> None: ...
+    async def is_cancelled() -> bool: return gw.started.is_set()
     try:
-        result = await asyncio.wait_for(
-            run_true_pi_agent(
-                prompt="长检索",
-                principal=Principal(),
-                emit=emit,
-                is_cancelled=is_cancelled,
-                caps=RunCaps(min_artifacts=0, max_seconds=10, backend_model="primary"),
-                session_dir=tmp_path,
-                run_id="runtime-cancel-inflight",
-            ),
-            timeout=3.0,
-        )
+        res = await asyncio.wait_for(run_true_pi_agent(
+            prompt="长检索", principal=Principal(), emit=emit, is_cancelled=is_cancelled,
+            caps=RunCaps(min_artifacts=0, max_seconds=10, backend_model="primary"),
+            session_dir=tmp_path, run_id="runtime-cancel-inflight",
+        ), timeout=3.0)
     finally:
-        release.set()
-    assert result.status == "cancelled" and billed == []
-    assert order[:2] == ["tool.cancelled", "client.abort"]
+        gw.release.set()
     st, payload = await asyncio.wait_for(req_task[0], timeout=2.0)
+    assert res.status == "cancelled" and gw.invoked == []
+    assert order[:2] == ["tool.cancelled", "client.abort"]
     assert st == 409 and payload["ok"] is False
 
 
 @pytest.mark.asyncio
-async def test_run_tool_millipoints_isolates_runs_and_tenants(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+async def test_run_tool_millipoints_isolates_runs_and_tenants(ledger_db: Any) -> None:
     """#1581: concurrent runs and tenants never leak tool spend across run_id / school / member."""
-    import asyncio
     from types import SimpleNamespace
 
-    from app.settings import get_settings, tool_millipoints_for_run
-    from app.usage_ledger import run_tool_millipoints
-
-    await _init_ledger_db(tmp_path, monkeypatch)
-    try:
-        pa = SimpleNamespace(school_id="school-a", membership_id="member-a", scopes=["ai:run"])
-        pb = SimpleNamespace(school_id="school-a", membership_id="member-b", scopes=["ai:run"])
-        pc = SimpleNamespace(school_id="school-b", membership_id="member-a", scopes=["ai:run"])
-        for school, member, rid, count in [
-            ("school-a", "member-a", "run-a", 2),
-            ("school-a", "member-b", "run-a", 3),
-            ("school-b", "member-a", "run-a", 4),
-        ]:
-            for _ in range(count):
-                await _add_search_row(rid, school_id=school, membership_id=member)
-
-        assert await run_tool_millipoints(pa, "run-a") == 29_000  # type: ignore[arg-type]
-        assert await run_tool_millipoints(pb, "run-a") == 43_500  # type: ignore[arg-type]
-        assert await run_tool_millipoints(pc, "run-a") == 58_000  # type: ignore[arg-type]
-        assert await run_tool_millipoints(pa, "run-b") is None  # type: ignore[arg-type]
-
-        events_a, emit_a = _collector()
-        events_b, emit_b = _collector()
-        caps = RunCaps(
-            min_artifacts=0,
-            max_seconds=1,
-            backend_model="gemini-3.8-flash",
-            max_millipoints=20_000,
-            millipoints_for_usage=_one_milli_per_token,
-            tool_millipoints_for_run=tool_millipoints_for_run,
-        )
-        res_a, res_b = await asyncio.gather(
-            run_true_pi_agent(
-                prompt="A", principal=pa, emit=emit_a, is_cancelled=_not_cancelled, caps=caps,
-                transport=FakeTransport(scripted=[{"type": "agent_start"}, *_turn(500, 100)], assistant_text=""),
-                run_id="run-a",
-            ),
-            run_true_pi_agent(
-                prompt="B", principal=pa, emit=emit_b, is_cancelled=_not_cancelled, caps=caps,
-                transport=FakeTransport(scripted=[{"type": "agent_start"}, *_turn(500, 100)], assistant_text=""),
-                run_id="run-b",
-            ),
-        )
-        assert res_a.status == "succeeded" and res_b.status == "succeeded"
-        assert [p for k, p in events_a if k == "run.status"][-1]["code"] == "spend.stop"
-        assert [p for k, p in events_a if k == "run.spend"][-1]["millipoints"] == 29_600
-        assert [p for k, p in events_b if k == "run.status"][-1]["code"] == "wall.stop"
-        assert not any(k == "run.spend" for k, _ in events_b)
-    finally:
-        get_settings.cache_clear()
+    del ledger_db
+    pa = SimpleNamespace(school_id="school-a", membership_id="member-a", scopes=["ai:run"])
+    pb = SimpleNamespace(school_id="school-a", membership_id="member-b", scopes=["ai:run"])
+    pc = SimpleNamespace(school_id="school-b", membership_id="member-a", scopes=["ai:run"])
+    for sc, mb, n in [("school-a", "member-a", 2), ("school-a", "member-b", 3),
+                      ("school-b", "member-a", 4)]:
+        for _ in range(n):
+            await _add_search("run-a", school_id=sc, membership_id=mb)
+    assert await run_tool_millipoints(pa, "run-a") == 29_000  # type: ignore[arg-type]
+    assert await run_tool_millipoints(pb, "run-a") == 43_500  # type: ignore[arg-type]
+    assert await run_tool_millipoints(pc, "run-a") == 58_000  # type: ignore[arg-type]
+    assert await run_tool_millipoints(pa, "run-b") is None  # type: ignore[arg-type]
+    (ra, ea), (rb, eb) = await asyncio.gather(
+        _run_cap("run-a", [(500, 100)], cap=20_000, max_seconds=1,
+                 pricer=_one_milli_per_token, principal=pa),
+        _run_cap("run-b", [(500, 100)], cap=20_000, max_seconds=1,
+                 pricer=_one_milli_per_token, principal=pa),
+    )
+    assert ra.status == "succeeded" and rb.status == "succeeded"
+    _assert_stop(ea, "spend.stop", 29_600)
+    _assert_stop(eb, "wall.stop")
+    assert not any(k == "run.spend" for k, _ in eb)
 
 
 @pytest.mark.asyncio
-async def test_spend_cap_empty_usage_unknown_tokens_failed_tool_and_unpriced_model(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+async def test_spend_cap_edge_cases_and_personal_billing(
+    ledger_db: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#1581: empty/unknown/ok=false/unpriced never crash or false-stop; paid tools still stop."""
-    from app.settings import get_settings, millipoints_for_usage, tool_millipoints_for_run
-    from app.usage_ledger import run_tool_millipoints
-
-    assert millipoints_for_usage({}, "gemini-3.8-flash") is None
-    assert millipoints_for_usage({"tokens_unknown": True, "total_tokens": 999_999}, "gemini-3.8-flash") is None
-
-    await _init_ledger_db(tmp_path, monkeypatch)
-    try:
-        principal = Principal()
-        await _add_search_row("run-fail-tool", ok=False)
-        assert await run_tool_millipoints(principal, "run-fail-tool") is None  # type: ignore[arg-type]
-
-        ev_ok, emit_ok = _collector()
-        await run_true_pi_agent(
-            prompt="failed search", principal=principal, emit=emit_ok, is_cancelled=_not_cancelled,
-            caps=RunCaps(
-                min_artifacts=0, max_seconds=1, backend_model="no-such-model-xyz", max_millipoints=10_000,
-                millipoints_for_usage=millipoints_for_usage, tool_millipoints_for_run=tool_millipoints_for_run,
-            ),
-            transport=FakeTransport(scripted=[{"type": "agent_start"}, *_turn(500, 100)], assistant_text=""),
-            run_id="run-fail-tool",
-        )
-        assert [p for k, p in ev_ok if k == "run.status"][-1]["code"] == "wall.stop"
-
-        await _add_search_row("run-unpriced-paid-tool", ok=True)  # 14,500 >= 10,000
-        ev_stop, emit_stop = _collector()
-        await run_true_pi_agent(
-            prompt="unpriced paid tool", principal=principal, emit=emit_stop, is_cancelled=_not_cancelled,
-            caps=RunCaps(
-                min_artifacts=0, max_seconds=10, backend_model="no-such-model-xyz", max_millipoints=10_000,
-                millipoints_for_usage=millipoints_for_usage, tool_millipoints_for_run=tool_millipoints_for_run,
-            ),
-            transport=FakeTransport(scripted=[{"type": "agent_start"}, *_turn(500, 100)], assistant_text=""),
-            run_id="run-unpriced-paid-tool",
-        )
-        assert [p for k, p in ev_stop if k == "run.status"][-1]["code"] == "spend.stop"
-        assert [p for k, p in ev_stop if k == "run.spend"][-1]["millipoints"] == 14_500
-    finally:
-        get_settings.cache_clear()
-
-
-@pytest.mark.asyncio
-async def test_spend_cap_bill_to_personal_vs_school(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """#1581: personal LLM bills 0 points while metered tool rows still count against spend_cap."""
-    from app.settings import get_settings, millipoints_for_usage, tool_millipoints_for_run
+    """#1581: empty/unknown/ok=false/unpriced/personal-LLM never false-stop; paid tools stop."""
     from pico_orchestrator import provider
     from pico_orchestrator.true_pi import runtime as runtime_mod
 
+    del ledger_db
     usage = {"prompt_tokens": 100_000, "completion_tokens": 20_000, "total_tokens": 120_000}
+    assert millipoints_for_usage({}, "gemini-3.8-flash") is None
+    assert millipoints_for_usage({"tokens_unknown": True, "total_tokens": 999_999},
+                                 "gemini-3.8-flash") is None
     assert millipoints_for_usage({**usage, "bill_to": "personal"}, "gemini-3.8-flash") == 0
     school_milli = millipoints_for_usage({**usage, "bill_to": "school"}, "gemini-3.8-flash")
     assert school_milli is not None and school_milli > 0
-
-    personal_cfg = provider.ProviderConfig(
-        name="personal", base_url="https://personal.example/v1", api_key="k", model="gemini-3.8-flash"
+    await _add_search("run-fail-tool", ok=False)
+    assert await run_tool_millipoints(Principal(), "run-fail-tool") is None  # type: ignore[arg-type]
+    _, ev_ok = await _run_cap("run-fail-tool", [(500, 100)], cap=10_000, max_seconds=1,
+                              model="no-such-model-xyz")
+    _assert_stop(ev_ok, "wall.stop")
+    await _add_search("run-unpriced-tool", ok=True)  # 14,500 >= 10,000
+    _, ev_stop = await _run_cap("run-unpriced-tool", [(500, 100)], cap=10_000,
+                                model="no-such-model-xyz")
+    _assert_stop(ev_stop, "spend.stop", 14_500)
+    cfg = provider.ProviderConfig(
+        name="personal", base_url="https://personal.example/v1", api_key="k",
+        model="gemini-3.8-flash",
     )
-    monkeypatch.setattr(runtime_mod, "resolve_provider", lambda: personal_cfg)
-    await _init_ledger_db(tmp_path, monkeypatch)
-    try:
-        ev_free, emit_free = _collector()
-        await run_true_pi_agent(
-            prompt="personal llm", principal=Principal(), emit=emit_free, is_cancelled=_not_cancelled,
-            caps=RunCaps(
-                min_artifacts=0, max_seconds=1, backend_model="gemini-3.8-flash", max_millipoints=10_000,
-                millipoints_for_usage=millipoints_for_usage, tool_millipoints_for_run=tool_millipoints_for_run,
-            ),
-            transport=FakeTransport(scripted=[{"type": "agent_start"}, *_turn(100_000, 20_000)], assistant_text=""),
-            run_id="run-personal-llm-only",
-        )
-        assert [p for k, p in ev_free if k == "run.status"][-1]["code"] == "wall.stop"
-
-        await _add_search_row("run-personal-with-tool", bill_to="school")  # 14,500 >= 10,000
-        ev_tool, emit_tool = _collector()
-        await run_true_pi_agent(
-            prompt="personal llm + search", principal=Principal(), emit=emit_tool, is_cancelled=_not_cancelled,
-            caps=RunCaps(
-                min_artifacts=0, max_seconds=10, backend_model="gemini-3.8-flash", max_millipoints=10_000,
-                millipoints_for_usage=millipoints_for_usage, tool_millipoints_for_run=tool_millipoints_for_run,
-            ),
-            transport=FakeTransport(scripted=[{"type": "agent_start"}, *_turn(100_000, 20_000)], assistant_text=""),
-            run_id="run-personal-with-tool",
-        )
-        assert [p for k, p in ev_tool if k == "run.status"][-1]["code"] == "spend.stop"
-        assert [p for k, p in ev_tool if k == "run.spend"][-1]["millipoints"] == 14_500
-    finally:
-        get_settings.cache_clear()
+    monkeypatch.setattr(runtime_mod, "resolve_provider", lambda: cfg)
+    _, ev_free = await _run_cap("run-personal-llm", [(100_000, 20_000)], cap=10_000, max_seconds=1)
+    _assert_stop(ev_free, "wall.stop")
+    await _add_search("run-personal-tool", bill_to="school")  # 14,500 >= 10,000
+    _, ev_tool = await _run_cap("run-personal-tool", [(100_000, 20_000)], cap=10_000)
+    _assert_stop(ev_tool, "spend.stop", 14_500)
