@@ -15,6 +15,7 @@ from app.settings import get_settings
 from fastapi.testclient import TestClient
 from PIL import Image
 from sqlalchemy import select
+from sse_starlette.sse import AppStatus
 
 
 @pytest.fixture
@@ -26,6 +27,7 @@ def client(tmp_path, monkeypatch):
     get_settings.cache_clear()
     monkeypatch.setattr(db, "_engine", None)
     monkeypatch.setattr(db, "_Session", None)
+    monkeypatch.setattr(AppStatus, "should_exit", False)
 
     async def no_background(*_args):
         pass
@@ -153,14 +155,17 @@ def test_tasks_pagination_same_timestamp_and_cursor_isolation(client):
     asyncio.run(check_legacy())
 
 
-def test_create_task_followup_conversation_and_photo_cap(client):
+def test_create_task_followup_conversation_and_photo_cap(client, monkeypatch):
     owner, other, other_school = _headers(), _headers(member="teacher-b"), _headers(school="school-b")
+    cancelled_asks: list[str] = []
+    monkeypatch.setattr("pico_orchestrator.ask_user.cancel", cancelled_asks.append)
     first = client.post(
         "/v1/tasks", headers=owner,
         json={"prompt": "第一轮", "source": "mobile", "upload_ids": [_upload_photo(client, owner)]},
     )
     assert first.status_code == 200, first.text
     cid = first.json()["task"]["conversation_id"]
+    first_run_id = first.json()["run"]["id"]
 
     dup_photo = _upload_photo(client, owner, "dup.png")
     dup = client.post(
@@ -174,6 +179,8 @@ def test_create_task_followup_conversation_and_photo_cap(client):
         json={"prompt": "继续追问", "source": "mobile", "conversation_id": cid, "upload_ids": [dup_photo]},
     )
     assert follow.status_code == 200 and follow.json()["task"]["conversation_id"] == cid
+    follow_run_id = follow.json()["run"]["id"]
+    assert first_run_id in cancelled_asks
 
     seven = [_upload_photo(client, owner, f"p{i}.png") for i in range(7)]
     cap = client.post(
@@ -182,7 +189,22 @@ def test_create_task_followup_conversation_and_photo_cap(client):
     )
     assert cap.status_code == 400 and cap.json()["detail"]["code"] == "upload.invalid"
 
-    for bad in ("   ", "new", "search", "x" * 129):
+    async def check_supersede():
+        async with session_factory()() as s:
+            r1, r2 = await s.get(RunRow, first_run_id), await s.get(RunRow, follow_run_id)
+            assert r1 is not None and r1.status == "cancelled" and r1.cancel_requested == 1
+            assert r2 is not None and r2.status == "queued"  # failed 400 upload must not cancel active run
+            evs = (
+                await s.execute(select(EventRow).where(EventRow.run_id == first_run_id).order_by(EventRow.seq))
+            ).scalars().all()
+            assert [(e.type, e.payload) for e in evs] == [
+                ("run.cancel_requested", {"source": "superseded"}),
+                ("run.status", {"status": "cancelled", "reason": "superseded"}),
+            ]
+
+    asyncio.run(check_supersede())
+
+    for bad in ("", "   "):
         r = client.post("/v1/tasks", headers=owner, json={"prompt": "坏", "source": "mobile", "conversation_id": bad})
         assert r.status_code == 400 and r.json()["detail"]["code"] == "task.invalid_conversation"
 
@@ -191,16 +213,26 @@ def test_create_task_followup_conversation_and_photo_cap(client):
             s.add_all([
                 _task("t-up-only", title="edu-read · img.png", conversation_id="pending_upload_only"),
                 _task("t-side-only", title="侧栏", source="sidebar", conversation_id="conv-sidebar-only"),
+                _task("t-desk-only", title="工作台", source=None, conversation_id="conv-desk-only"),
+                _task("t-mixed-desk", title="桌面续", source=None, conversation_id=cid),
             ])
             await s.commit()
 
     asyncio.run(seed_non_followup())
-    for hdrs, target in (
-        (other, cid), (other_school, cid), (owner, "no-such"),
-        (owner, "pending_upload_only"), (owner, "conv-sidebar-only"),
+    for hdrs, target, src in (
+        (other, cid, "mobile"), (other_school, cid, "mobile"), (owner, "no-such", "mobile"),
+        (owner, "new", "mobile"), (owner, "search", "mobile"), (owner, "x" * 129, "mobile"),
+        (owner, "pending_upload_only", "mobile"), (owner, "conv-sidebar-only", "mobile"),
+        (owner, "conv-desk-only", "mobile"), (owner, cid, None), (owner, "conv-sidebar-only", None),
     ):
-        r = client.post("/v1/tasks", headers=hdrs, json={"prompt": "越权", "source": "mobile", "conversation_id": target})
+        body = {"prompt": "越权", "conversation_id": target, **({"source": src} if src else {})}
+        r = client.post("/v1/tasks", headers=hdrs, json=body)
         assert r.status_code == 404 and r.json()["detail"]["code"] == "task.conversation_not_found"
+
+    desk_ok = client.post("/v1/tasks", headers=owner, json={"prompt": "续工作台", "conversation_id": "conv-desk-only"})
+    assert desk_ok.status_code == 200 and desk_ok.json()["task"]["source"] is None
+    mix_ok = client.post("/v1/tasks", headers=owner, json={"prompt": "续混合", "source": "mobile", "conversation_id": cid})
+    assert mix_ok.status_code == 200 and mix_ok.json()["task"]["source"] == "mobile"
 
 
 def test_sidebar_message_final_and_recent_conversations(client):
@@ -267,3 +299,32 @@ def test_sidebar_message_final_and_recent_conversations(client):
         "conversation_id": "conv-1", "turns": [],
     }
     assert client.get("/v1/conversations/recent", headers=other_school).json() == {"conversation_id": None, "turns": []}
+
+
+def test_recent_conversations_filters_blank_finals_in_sql(client):
+    owner = _headers()
+
+    async def seed():
+        await init_db()
+        async with session_factory()() as s:
+            s.add_all([
+                _task("tm-ok", source="mobile", conversation_id="cm-1", created_at=_ts(1, 0)),
+                RunRow(id="rm-ok", task_id="tm-ok", status="succeeded", prompt="有效问"),
+            ])
+            payloads = [{"text": ""}, {"text": " \t\r\n\u3000 "}, {"text": None}, {}]
+            for i in range(55):
+                tid, rid = f"tm-b-{i:02d}", f"rm-b-{i:02d}"
+                s.add_all([
+                    _task(tid, source="mobile", conversation_id="cm-1", created_at=_ts(2 + i // 60, i % 60)),
+                    RunRow(id=rid, task_id=tid, status="succeeded", prompt=f"空{i}"),
+                ])
+            await s.commit()
+            await append_event(s, "rm-ok", "message.final", {"text": "首轮答复"})
+            for i in range(55):
+                await append_event(s, f"rm-b-{i:02d}", "message.final", payloads[i % 4])
+
+    asyncio.run(seed())
+    for extra in ({}, {"conversation_id": "cm-1"}):
+        res = client.get("/v1/conversations/recent", params={"source": "mobile", "limit": 1, **extra}, headers=owner).json()
+        assert res["conversation_id"] == "cm-1"
+        assert [t["reply"] for t in res["turns"]] == ["首轮答复"]

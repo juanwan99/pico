@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pico_orchestrator.redact import redact_tenant_text
-from sqlalchemy import exists, not_, select
+from sqlalchemy import and_, exists, func, not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import Principal, require_scope
@@ -16,31 +16,40 @@ from app.run_service import ALLOWED_TASK_SOURCES
 router = APIRouter(tags=["conversations"])
 
 
+_BLANK_CHARS = " \t\r\n\x0b\x0c\u00a0\u3000"
+
+
+def _nonempty_final_text():
+    return and_(
+        func.json_type(EventRow.payload_json, "$.text") == "text",
+        func.trim(func.json_extract(EventRow.payload_json, "$.text"), _BLANK_CHARS) != "",
+    )
+
+
 async def _latest_conversation_id(
     session: AsyncSession, principal: Principal, source: str
 ) -> str | None:
-    rows = await session.execute(
-        select(TaskRow.conversation_id, EventRow)
-        .join(RunRow, RunRow.task_id == TaskRow.id)
-        .join(EventRow, EventRow.run_id == RunRow.id)
-        .where(
-            TaskRow.school_id == principal.school_id,
-            TaskRow.membership_id == principal.membership_id,
-            TaskRow.source == source,
-            TaskRow.conversation_id.is_not(None),
-            TaskRow.conversation_id != "",
-            not_(TaskRow.title.startswith(UPLOAD_TASK_PREFIX, autoescape=True)),
-            RunRow.status == "succeeded",
-            EventRow.type == "message.final",
+    cid = (
+        await session.execute(
+            select(TaskRow.conversation_id)
+            .join(RunRow, RunRow.task_id == TaskRow.id)
+            .join(EventRow, EventRow.run_id == RunRow.id)
+            .where(
+                TaskRow.school_id == principal.school_id,
+                TaskRow.membership_id == principal.membership_id,
+                TaskRow.source == source,
+                TaskRow.conversation_id.is_not(None),
+                TaskRow.conversation_id != "",
+                not_(TaskRow.title.startswith(UPLOAD_TASK_PREFIX, autoescape=True)),
+                RunRow.status == "succeeded",
+                EventRow.type == "message.final",
+                _nonempty_final_text(),
+            )
+            .order_by(TaskRow.created_at.desc(), TaskRow.id.desc(), EventRow.seq.desc())
+            .limit(1)
         )
-        .order_by(TaskRow.created_at.desc(), TaskRow.id.desc(), EventRow.seq.desc())
-        .limit(50)
-    )
-    for cid, event in rows.all():
-        payload = event.payload
-        if cid and isinstance(payload, dict) and str(payload.get("text") or "").strip():
-            return str(cid)
-    return None
+    ).scalar_one_or_none()
+    return str(cid) if cid else None
 
 
 @router.get("/v1/conversations/recent")
@@ -77,6 +86,7 @@ async def get_recent_conversation(
             RunRow.task_id == TaskRow.id,
             RunRow.status == "succeeded",
             EventRow.type == "message.final",
+            _nonempty_final_text(),
         )
     )
     task_rows = list(
@@ -124,7 +134,11 @@ async def get_recent_conversation(
             (
                 await session.execute(
                     select(EventRow)
-                    .where(EventRow.run_id.in_(run_ids), EventRow.type == "message.final")
+                    .where(
+                        EventRow.run_id.in_(run_ids),
+                        EventRow.type == "message.final",
+                        _nonempty_final_text(),
+                    )
                     .order_by(EventRow.seq.desc())
                 )
             )

@@ -3,14 +3,23 @@
 from typing import Annotated
 
 from fastapi import HTTPException
+from pico_orchestrator import ask_user
 from pydantic import BeforeValidator
 from sqlalchemy import not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import run_service
 from app.auth import Principal
-from app.db import UPLOAD_TASK_PREFIX, ArtifactRow, RunRow, TaskRow, lock_sqlite_writer, new_id
-from app.edu_files import _MAX_UPLOAD_INJECT, KIND_EXCERPT, _row_is_pixel
+from app.db import (
+    UPLOAD_TASK_PREFIX,
+    ArtifactRow,
+    RunRow,
+    TaskRow,
+    append_event,
+    lock_sqlite_writer,
+    new_id,
+)
+from app.edu_files import _MAX_UPLOAD_INJECT, KIND_EXCERPT, RESERVED_CONVO, _row_is_pixel
 
 
 def _uploads(principal: Principal):
@@ -61,30 +70,38 @@ async def create_task(
     if len(upload_ids) > _MAX_UPLOAD_INJECT:
         raise _invalid_upload(f"最多可以添加 {_MAX_UPLOAD_INJECT} 张照片")
 
-    raw_cid = conversation_id.strip() if isinstance(conversation_id, str) else ""
-    if conversation_id and not raw_cid:
-        raise HTTPException(
-            status_code=400,
-            detail={"code": "task.invalid_conversation", "message": "无效的对话编号"},
-        )
-    if raw_cid:
-        if len(raw_cid) > 128 or raw_cid in {"new", "search"}:
+    raw_cid = ""
+    if conversation_id is not None:
+        raw_cid = conversation_id.strip()
+        if not raw_cid:
             raise HTTPException(
                 status_code=400,
                 detail={"code": "task.invalid_conversation", "message": "无效的对话编号"},
             )
-        owner = await session.execute(
-            select(TaskRow.id)
-            .where(
-                TaskRow.school_id == principal.school_id,
-                TaskRow.membership_id == principal.membership_id,
-                TaskRow.conversation_id == raw_cid,
-                or_(TaskRow.source.is_(None), TaskRow.source == "mobile"),
-                not_(TaskRow.title.startswith(UPLOAD_TASK_PREFIX, autoescape=True)),
+    if raw_cid:
+        if len(raw_cid) > 128 or raw_cid in RESERVED_CONVO:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "task.conversation_not_found", "message": "找不到该对话"},
             )
-            .limit(1)
+        sources = set(
+            (
+                await session.execute(
+                    select(TaskRow.source)
+                    .where(
+                        TaskRow.school_id == principal.school_id,
+                        TaskRow.membership_id == principal.membership_id,
+                        TaskRow.conversation_id == raw_cid,
+                        not_(TaskRow.title.startswith(UPLOAD_TASK_PREFIX, autoescape=True)),
+                    )
+                    .distinct()
+                )
+            )
+            .scalars()
+            .all()
         )
-        if owner.scalar_one_or_none() is None:
+        valid_owner = source in sources if source is not None else sources == {None}
+        if not valid_owner:
             raise HTTPException(
                 status_code=404,
                 detail={"code": "task.conversation_not_found", "message": "找不到该对话"},
@@ -117,6 +134,25 @@ async def create_task(
                 raise _invalid_upload(f"照片 {aid} 不可用，请重新上传")
         for photo in photos.values():
             photo.conversation_id = resolved_cid
+
+    if raw_cid:
+        cancelled = await run_service.cancel_active_runs_for_conversation(
+            session,
+            school_id=principal.school_id,
+            membership_id=principal.membership_id,
+            conversation_id=raw_cid,
+        )
+        for result in cancelled:
+            old_id = str(result.run.id)
+            ask_user.cancel(old_id)
+            if result.request_recorded:
+                await append_event(
+                    session, old_id, "run.cancel_requested", {"source": "superseded"}
+                )
+            if result.status_changed:
+                await append_event(
+                    session, old_id, "run.status", {"status": "cancelled", "reason": "superseded"}
+                )
 
     task, run = await run_service.create_task(
         session, principal, title, prompt, skill_id, conversation_id=resolved_cid, source=source
