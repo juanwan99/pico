@@ -710,9 +710,7 @@ async def test_non_workspace_stream_reaches_success_metering(db, monkeypatch, si
 
 
 @pytest.mark.asyncio
-async def test_restart_resume_merges_pre_and_post_tool_spend_without_double_count(
-    db, monkeypatch
-) -> None:
+async def test_restart_resume_merges_pre_and_post_tool_spend_without_double_count(db, monkeypatch) -> None:
     """#1581: restart resume re-injects tool pricer and merges pre/post search rows once."""
     import pico_orchestrator.runtime as rt
     from app.run_service import _inflight_run_tasks
@@ -721,29 +719,20 @@ async def test_restart_resume_merges_pre_and_post_tool_spend_without_double_coun
     from pico_orchestrator.true_pi.client import FakeTransport
     from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 
-    caps_in = RunCaps(
-        max_seconds=21_600, min_artifacts=0, backend_model="gemini-3.8-flash",
-        max_millipoints=50_000, millipoints_for_usage=millipoints_for_usage,
-        tool_millipoints_for_run=tool_millipoints_for_run,
-    )
-    spec = run_resume.build_spec(
-        caps=caps_in, principal=_principal(), conversation_id="conv-tool-spend", task_id="t"
-    )
+    caps_in = RunCaps(max_seconds=21_600, min_artifacts=0, backend_model="gemini-3.8-flash", max_millipoints=50_000,
+                      millipoints_for_usage=millipoints_for_usage, tool_millipoints_for_run=tool_millipoints_for_run)
+    spec = run_resume.build_spec(caps=caps_in, principal=_principal(), conversation_id="conv-tool-spend", task_id="t")
     assert spec is not None and json.dumps(spec)
-    assert "tool_millipoints_for_run" not in spec["caps"]
-    assert "millipoints_for_usage" not in spec["caps"]
-
+    assert not ({"tool_millipoints_for_run", "millipoints_for_usage"} & set(spec["caps"]))
     task_id, run_id = await _add_run(db, spec=spec)
 
     async def add_search() -> None:
-        await record_usage_event(
-            school_id="school-a", membership_id="member-a", kind="search", model="web_search",
-            tokens_unknown=True, task_id=task_id, run_id=run_id, source="web_search",
-            extra={"tool": "web_search", "query_count": 1, "ok": True},
-        )
+        await record_usage_event(school_id="school-a", membership_id="member-a", kind="search", model="web_search",
+                                 tokens_unknown=True, task_id=task_id, run_id=run_id, source="web_search",
+                                 extra={"tool": "web_search", "query_count": 1, "ok": True})
 
-    for _ in range(2):
-        await add_search()  # 2 * 14,500 = 29,000 before restart
+    await add_search()
+    await add_search()  # 2 * 14,500 = 29,000 before restart
     observed: dict[str, Any] = {}
 
     async def fake_runtime(**kw: Any) -> RunResult:
@@ -751,29 +740,20 @@ async def test_restart_resume_merges_pre_and_post_tool_spend_without_double_coun
         assert caps.tool_millipoints_for_run is tool_millipoints_for_run
         observed["before"] = await caps.tool_millipoints_for_run(principal, run_id)
         await add_search()  # +14,500 = 43,500; llm row below must be skipped
-        await record_usage_event(
-            school_id="school-a", membership_id="member-a", kind="llm", model="gemini-3.8-flash",
-            prompt_tokens=20_000, completion_tokens=0, total_tokens=20_000, tokens_unknown=False,
-            task_id=task_id, run_id=run_id, source="prior-llm",
-        )
+        await record_usage_event(school_id="school-a", membership_id="member-a", kind="llm", model="gemini-3.8-flash",
+                                 prompt_tokens=20_000, completion_tokens=0, total_tokens=20_000, tokens_unknown=False,
+                                 task_id=task_id, run_id=run_id, source="prior-llm")
         observed["after_1"] = await caps.tool_millipoints_for_run(principal, run_id)
         observed["after_2"] = await caps.tool_millipoints_for_run(principal, run_id)
-        msg = {
-            "role": "assistant", "content": [{"type": "text", "text": "继续"}],
-            "usage": {"input": 20_000, "output": 0, "cacheRead": 0, "cacheWrite": 0,
-                      "totalTokens": 20_000},
-        }
-        scripted = [{"type": "agent_start"}, {"type": "turn_start"},
-                    {"type": "message_end", "message": msg}, {"type": "turn_end", "message": msg}]
-        return await run_true_pi_agent(
-            prompt=kw["prompt"], principal=principal, emit=kw["emit"],
-            is_cancelled=kw["is_cancelled"], caps=caps,
-            transport=FakeTransport(scripted=scripted, assistant_text=""), run_id=run_id,
-        )
+        usage = {"input": 20_000, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 20_000}
+        msg = {"role": "assistant", "content": [{"type": "text", "text": "继续"}], "usage": usage}
+        tr = FakeTransport(scripted=[{"type": "agent_start"}, {"type": "turn_start"},
+                                     {"type": "message_end", "message": msg}, {"type": "turn_end", "message": msg}],
+                           assistant_text="")
+        return await run_true_pi_agent(prompt=kw["prompt"], principal=principal, emit=kw["emit"],
+                                       is_cancelled=kw["is_cancelled"], caps=caps, transport=tr, run_id=run_id)
 
-    async def no_wait() -> None:
-        return None
-
+    async def no_wait() -> None: return None
     monkeypatch.setattr(rt, "run_agent_runtime", fake_runtime)
     monkeypatch.setattr(run_resume, "_wait_runner", no_wait)
     assert await run_resume.resume_orphaned_runs() == 1
