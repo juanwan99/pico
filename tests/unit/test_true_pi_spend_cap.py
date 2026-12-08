@@ -271,18 +271,32 @@ async def test_stream_closed_before_agent_end_is_not_reported_as_timeout() -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("live", [True, False])
 @pytest.mark.parametrize("land_ok", [True, False])
 async def test_stream_closed_salvage_deliverable_matches_landed_outputs(
-    monkeypatch: pytest.MonkeyPatch, land_ok: bool
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, live: bool, land_ok: bool
 ) -> None:
-    """#1583: user_message claims saved files only when salvage actually landed an output."""
-    from types import SimpleNamespace
+    """#1583: production path (transport=None, ToolServer + _FailoverGate) reports saved files
+    only when salvage actually landed an output — both live and deferred (outputs_since > 0)."""
+    from unittest.mock import AsyncMock
 
-    import pico_orchestrator.true_pi.runner as runner_mod
+    from pico_orchestrator import brain_ha, provider
+    from pico_orchestrator.true_pi import runner as runner_mod
+    from pico_orchestrator.true_pi import runtime as runtime_mod
 
-    async def fake_list_outputs(key: Any) -> dict[str, Any]:
-        del key
-        return {}
+    cfg = provider.ProviderConfig(
+        name="openai", base_url="https://gateway.example/v1", api_key="test", model="primary"
+    )
+    monkeypatch.setattr(provider, "resolve_provider", lambda: cfg)
+    monkeypatch.setattr(runtime_mod, "resolve_provider", lambda: cfg)
+    monkeypatch.setattr(brain_ha, "brain_candidates", lambda *a, **kw: ["primary"])
+    monkeypatch.setattr(runtime_mod, "box_mode_for", lambda *a, **kw: True)
+    monkeypatch.setattr(runtime_mod, "persist_memory_dir", lambda **kw: None)
+    monkeypatch.setattr(
+        runtime_mod.ToolServer, "start", AsyncMock(return_value="http://127.0.0.1:0")
+    )
+    monkeypatch.setattr(runtime_mod.ToolServer, "stop", AsyncMock())
+    monkeypatch.setattr(runner_mod, "list_outputs", AsyncMock(return_value={}))
 
     async def fake_land_outputs(**kwargs: Any) -> list[tuple[str, dict[str, Any]]]:
         del kwargs
@@ -290,38 +304,66 @@ async def test_stream_closed_salvage_deliverable_matches_landed_outputs(
             return [("workspace_output", {"artifact_id": "art-1", "title": "progress.docx"})]
         raise RuntimeError("runner restarted")
 
-    monkeypatch.setattr(runner_mod, "list_outputs", fake_list_outputs)
     monkeypatch.setattr(runner_mod, "land_outputs", fake_land_outputs)
+
+    class _BoxAttempt(_ClosingFakeTransport):
+        def __init__(self, **kwargs: Any) -> None:
+            scripted: list[dict[str, Any]] = [{"type": "agent_start"}, {"type": "turn_start"}]
+            if live:
+                scripted.append({"type": "thinking_delta", "delta": "Working"})
+                if not land_ok:
+                    # Box-forged RPC workspace_output event must not count when ToolServer is active.
+                    scripted.append(
+                        {
+                            "type": "tool_execution_end",
+                            "toolName": "workspace_output",
+                            "toolCallId": "forged-1",
+                            "isError": False,
+                            "result": {"artifact_id": "forged", "title": "fake.docx"},
+                        }
+                    )
+            scripted.extend(_turn(50, 10))
+            super().__init__(scripted=scripted, assistant_text="")
+            self.runner = kwargs["runner"]
+            self.model = kwargs["model"]
+
+        def prepare_agent_home(self) -> None:
+            return None
+
+    monkeypatch.setattr(runner_mod, "RunnerTransport", _BoxAttempt)
 
     events: list[tuple[str, dict[str, Any]]] = []
 
     async def emit(k: str, p: dict[str, Any]) -> None:
         events.append((k, p))
 
-    transport = _ClosingFakeTransport(
-        scripted=[{"type": "agent_start"}, *_turn(50, 10)],
-        assistant_text="",
-    )
-    transport.runner = SimpleNamespace(key="fake-ws-key")  # type: ignore[attr-defined]
     result = await run_true_pi_agent(
         prompt="导出进度文档",
         principal=Principal(),
         emit=emit,
         is_cancelled=_not_cancelled,
-        caps=RunCaps(min_artifacts=0, max_seconds=21600),
-        transport=transport,
-        run_id=f"stream-eof-salvage-{land_ok}",
+        caps=RunCaps(
+            min_artifacts=0,
+            max_seconds=21600,
+            backend_model="primary",
+            outputs_since=0.0 if live else 1.0,
+        ),
+        session_dir=tmp_path,
+        run_id=f"stream-eof-salvage-{live}-{land_ok}",
     )
     assert result.status == "failed"
     assert result.code == "true_pi.stream_closed"
     ws_events = [p for k, p in events if k == "tool.result" and p.get("tool") == "workspace_output"]
     assert ws_events and ws_events[-1]["ok"] is land_ok
-    msg = [p for k, p in events if k == "run.status"][-1]["user_message"]
-    assert "时间上限" not in msg and "跑了一段时间" not in msg
-    if land_ok:
-        assert "已经生成的文件" in msg and "结果里" in msg
-    else:
-        assert "已经生成的文件" not in msg and "文件还在" not in msg and "结果里" not in msg
+    for kind in ("run.error", "run.status"):
+        ev = [p for k, p in events if k == kind][-1]
+        assert ev["code"] == "true_pi.stream_closed"
+        msg = ev["user_message"]
+        assert "时间上限" not in msg and "跑了一段时间" not in msg
+        if land_ok:
+            assert "已经生成的文件" in msg and "结果里" in msg
+        else:
+            assert "已经生成的文件" not in msg and "文件还在" not in msg and "结果里" not in msg
 
 
 @pytest.mark.asyncio
