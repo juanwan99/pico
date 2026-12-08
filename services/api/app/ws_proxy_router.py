@@ -20,7 +20,7 @@ import json
 import logging
 import os
 from collections import Counter
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 
 import httpx
@@ -71,8 +71,6 @@ class _Status(Exception):
 
 
 async def _wait_disconnect(request: Request) -> None:
-    if await request.is_disconnected():
-        return
     while True:
         msg = await request.receive()
         if msg.get("type") == "http.disconnect":
@@ -81,11 +79,19 @@ async def _wait_disconnect(request: Request) -> None:
 
 async def _await_or_disconnect(
     request: Request,
-    coro: Awaitable[Any],
+    coro: Coroutine[Any, Any, Any],
     on_discard: Callable[[Any], Awaitable[None]],
 ) -> tuple[bool, Any]:
-    work = asyncio.create_task(coro)
+    try:
+        disconnected = await request.is_disconnected()
+    except BaseException:
+        coro.close()
+        raise
+    if disconnected:
+        coro.close()
+        return False, None
     disc = asyncio.create_task(_wait_disconnect(request))
+    work = asyncio.create_task(coro)
     try:
         done, _ = await asyncio.wait({work, disc}, return_when=asyncio.FIRST_COMPLETED)
         if work in done and disc not in done:
@@ -197,8 +203,6 @@ async def _stream(
 
     call = call or upstream.Call("tool", budget=1)
     run = upstream.run_state(run_id) if call.purpose != "tool" else None
-    if run is not None:
-        run.relay_failure = None
 
     def start(k: int):
         return _open(
@@ -211,6 +215,11 @@ async def _stream(
         return isinstance(exc, httpx.HTTPError)
 
     try:
+        if request is not None and await request.is_disconnected():
+            _done()
+            return Response(status_code=499)
+        if run is not None:
+            run.relay_failure = None
         race_coro = upstream.race(start, call, relaunch=relaunch)
         if request is None:
             ok, raced = True, await race_coro

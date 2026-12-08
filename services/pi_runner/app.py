@@ -28,7 +28,7 @@ import os
 import shutil
 import tempfile
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -690,8 +690,6 @@ async def read_capped(request: Request, cap: int) -> bytes | None:
 
 
 async def _wait_disconnect(request: Request) -> None:
-    if await request.is_disconnected():
-        return
     while True:
         msg = await request.receive()
         if msg.get("type") == "http.disconnect":
@@ -700,11 +698,19 @@ async def _wait_disconnect(request: Request) -> None:
 
 async def _await_or_disconnect(
     request: Request,
-    coro: Awaitable[Any],
+    coro: Coroutine[Any, Any, Any],
     on_discard: Callable[[Any], Awaitable[None]],
 ) -> tuple[bool, Any]:
-    work = asyncio.create_task(coro)
+    try:
+        disconnected = await request.is_disconnected()
+    except BaseException:
+        coro.close()
+        raise
+    if disconnected:
+        coro.close()
+        return False, None
     disc = asyncio.create_task(_wait_disconnect(request))
+    work = asyncio.create_task(coro)
     try:
         done, _ = await asyncio.wait({work, disc}, return_when=asyncio.FIRST_COMPLETED)
         if work in done and disc not in done:

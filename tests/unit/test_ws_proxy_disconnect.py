@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "services"))
 sys.path.insert(0, str(ROOT / "services" / "api"))
 sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
+from app import llm_pass_router as lp
 from app import ws_proxy_router as wpr
 from pi_runner import app as pi_app
 from pi_runner.policy import RunnerSettings
@@ -112,10 +113,9 @@ async def _send_raw_post(
 
 async def _wait_peer_eof(reader: asyncio.StreamReader, event: asyncio.Event) -> None:
     try:
-        while await reader.read(1):
-            pass
-    except OSError:
-        pass
+        with contextlib.suppress(OSError):
+            while await reader.read(1):
+                pass
     finally:
         event.set()
 
@@ -128,6 +128,7 @@ async def _proxy_stack(
     upstream.reset()
     api_app = FastAPI()
     api_app.include_router(wpr.router)
+    api_app.include_router(lp.router)
     async with _serve_asgi(api_app) as api_url:
         settings = RunnerSettings(
             token=RUNNER_TOKEN,
@@ -244,8 +245,9 @@ async def test_tool_disconnect_before_headers_cancels_tool_server_and_releases_s
         await ts.stop()
 
 
+@pytest.mark.parametrize("via_llm_pass", [False, True])
 async def test_llm_disconnect_before_first_byte_releases_entry_and_relay_slots(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via_llm_pass: bool
 ) -> None:
     monkeypatch.setenv("PICO_UPSTREAM_KEY_MAX", "1")
     seen = 0
@@ -277,15 +279,19 @@ async def test_llm_disconnect_before_first_byte_releases_entry_and_relay_slots(
 
     srv = await asyncio.start_server(fake_llm, "127.0.0.1", 0)
     llm_port = srv.sockets[0].getsockname()[1]
+    run_id = "run-llm-pass" if via_llm_pass else "run-llm-1"
     try:
         async with _proxy_stack(tmp_path, monkeypatch) as (runner, proxy_url, port):
-            session, entry = _attach_run(
-                runner, "run-llm-1", llm_upstream=f"http://127.0.0.1:{llm_port}/v1"
-            )
+            if via_llm_pass:
+                monkeypatch.setattr(lp, "_upstream_v1", lambda _s: f"http://127.0.0.1:{llm_port}/v1")
+                target_up = f"{runner.settings.upstream}/internal/llm-pass/{run_id}/v1"
+            else:
+                target_up = f"http://127.0.0.1:{llm_port}/v1"
+            session, entry = _attach_run(runner, run_id, llm_upstream=target_up)
             try:
                 payload = json.dumps({"model": MODEL, "messages": []}).encode()
                 _, writer = await _send_raw_post(
-                    port, "/l/run-llm-1/v1/chat/completions", LLM_TOKEN, payload
+                    port, f"/l/{run_id}/v1/chat/completions", LLM_TOKEN, payload
                 )
                 await asyncio.wait_for(head_sent.wait(), timeout=2.0)
                 writer.close()
@@ -293,24 +299,29 @@ async def test_llm_disconnect_before_first_byte_releases_entry_and_relay_slots(
 
                 await asyncio.wait_for(upstream_eof.wait(), timeout=2.0)
                 await _wait_until(
-                    lambda: session.proxy_slots._value == 1 and entry.slots._value == 1
+                    lambda: (
+                        session.proxy_slots._value == 1
+                        and entry.slots._value == 1
+                        and upstream.run_state(run_id).llm_started_at is None
+                    )
                 )
                 assert upstream._COUNTS.get(("pi_step", "unreachable"), 0) == 0
-                assert upstream.upstream_error("run-llm-1") == ""
-                assert upstream.llm_calls("run-llm-1") == []
+                assert upstream._COUNTS.get(("pi_pass", "unreachable"), 0) == 0
+                assert upstream.upstream_error(run_id) == ""
+                assert upstream.llm_calls(run_id) == []
                 async with httpx.AsyncClient(timeout=3.0) as client:
                     r = await client.post(
-                        f"{proxy_url}/l/run-llm-1/v1/chat/completions",
+                        f"{proxy_url}/l/{run_id}/v1/chat/completions",
                         headers={"authorization": f"Bearer {LLM_TOKEN}"},
                         json={"model": MODEL, "messages": []},
                     )
                 assert r.status_code == 200
                 assert b"data: ok" in r.content
-                assert upstream.upstream_error("run-llm-1") == ""
-                assert len(upstream.llm_calls("run-llm-1")) == 1
+                assert upstream.upstream_error(run_id) == ""
+                assert len(upstream.llm_calls(run_id)) == 1
             finally:
                 unblock.set()
-                unregister_proxy("run-llm-1")
+                unregister_proxy(run_id)
     finally:
         srv.close()
         await srv.wait_closed()
@@ -556,22 +567,56 @@ async def test_upstream_unreachable_and_concurrent_runs_isolated(
 
 
 @pytest.mark.parametrize("mod", [pi_app, wpr])
-async def test_same_tick_race_discards_opened_result(mod: Any) -> None:
-    class _DisconnectedRequest:
+async def test_predisconnected_skips_work_and_same_tick_race_discards(mod: Any) -> None:
+    class _FakeReq:
+        def __init__(self, initial: bool) -> None:
+            self._initial = initial
+
         async def is_disconnected(self) -> bool:
-            return True
+            return self._initial
 
         async def receive(self) -> dict[str, str]:
             return {"type": "http.disconnect"}
 
+    started = False
     discarded: list[str] = []
 
-    async def instant_work() -> str:
+    async def work() -> str:
+        nonlocal started
+        started = True
         return "opened-handle"
 
     async def discard(value: str) -> None:
         discarded.append(value)
 
-    ok, value = await mod._await_or_disconnect(_DisconnectedRequest(), instant_work(), discard)
-    assert (ok, value) == (False, None)
-    assert discarded == ["opened-handle"]
+    assert await mod._await_or_disconnect(_FakeReq(True), work(), discard) == (False, None)
+    assert not started and discarded == []
+    assert await mod._await_or_disconnect(_FakeReq(False), work(), discard) == (False, None)
+    assert started and discarded == ["opened-handle"]
+
+
+async def test_stream_predisconnected_preserves_relay_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    upstream.reset()
+    upstream.note_upstream_error("run-pre", 403, "forbidden")
+    done_calls: list[int] = []
+
+    async def boom(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("upstream.race must not start when already disconnected")
+
+    monkeypatch.setattr(upstream, "race", boom)
+    req = SimpleNamespace(is_disconnected=lambda: asyncio.sleep(0, result=True))
+    resp = await wpr._stream(
+        "POST",
+        "http://127.0.0.1:1/v1/chat/completions",
+        {},
+        b"{}",
+        on_done=lambda: done_calls.append(1),
+        call=upstream.Call("pi_step", run_id="run-pre"),
+        run_id="run-pre",
+        request=req,  # type: ignore[arg-type]
+    )
+    assert resp.status_code == 499 and len(done_calls) == 1
+    assert upstream.upstream_error("run-pre") == "upstream 403 forbidden"
+    upstream.reset()
