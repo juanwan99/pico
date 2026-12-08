@@ -217,3 +217,181 @@ async def test_failed_event_write_is_reported_not_called_a_wall_clock() -> None:
     status = [p for k, p in events if k == "run.status"][-1]
     assert "LedgerBusy" in status["reason"]
     assert "did not settle" not in status["reason"]
+
+
+class _ClosingFakeTransport(FakeTransport):
+    """FakeTransport whose RPC event stream hits normal EOF right after scripted events."""
+
+    async def start(self) -> None:
+        await super().start()
+        await self._event_q.put(None)
+
+
+@pytest.mark.asyncio
+async def test_stream_closed_before_agent_end_is_not_reported_as_timeout() -> None:
+    """#1583: normal EOF after agent_start with wall time remaining is stream_closed, not timeout."""
+    from pico_orchestrator.brain_ha import should_failover
+
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    transport = _ClosingFakeTransport(
+        scripted=[{"type": "agent_start"}, *_turn(50, 10)],
+        assistant_text="",
+    )
+    result = await run_true_pi_agent(
+        prompt="做一份进度文档",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=21600),
+        transport=transport,
+        run_id="stream-eof-t1",
+    )
+    assert result.status == "failed"
+    assert result.code == "true_pi.stream_closed"
+    assert result.error
+    assert "did not settle within 21600s" not in result.error
+    assert "timeout" not in result.error.lower()
+    assert not should_failover(result, first=True)
+    status = [p for k, p in events if k == "run.status"][-1]
+    err_ev = [p for k, p in events if k == "run.error"][-1]
+    assert status["code"] == "true_pi.stream_closed"
+    assert err_ev["code"] == "true_pi.stream_closed"
+    for msg in (status["user_message"], err_ev["user_message"]):
+        assert msg
+        assert "时间上限" not in msg
+        assert "跑了一段时间" not in msg
+        assert "已经生成的文件" not in msg
+        assert "文件还在" not in msg
+        assert "21600" not in msg
+        assert "Pico" not in msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("land_ok", [True, False])
+async def test_stream_closed_salvage_deliverable_matches_landed_outputs(
+    monkeypatch: pytest.MonkeyPatch, land_ok: bool
+) -> None:
+    """#1583: user_message claims saved files only when salvage actually landed an output."""
+    from types import SimpleNamespace
+
+    import pico_orchestrator.true_pi.runner as runner_mod
+
+    async def fake_list_outputs(key: Any) -> dict[str, Any]:
+        del key
+        return {}
+
+    async def fake_land_outputs(**kwargs: Any) -> list[tuple[str, dict[str, Any]]]:
+        del kwargs
+        if land_ok:
+            return [("workspace_output", {"artifact_id": "art-1", "title": "progress.docx"})]
+        raise RuntimeError("runner restarted")
+
+    monkeypatch.setattr(runner_mod, "list_outputs", fake_list_outputs)
+    monkeypatch.setattr(runner_mod, "land_outputs", fake_land_outputs)
+
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    transport = _ClosingFakeTransport(
+        scripted=[{"type": "agent_start"}, *_turn(50, 10)],
+        assistant_text="",
+    )
+    transport.runner = SimpleNamespace(key="fake-ws-key")  # type: ignore[attr-defined]
+    result = await run_true_pi_agent(
+        prompt="导出进度文档",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=21600),
+        transport=transport,
+        run_id=f"stream-eof-salvage-{land_ok}",
+    )
+    assert result.status == "failed"
+    assert result.code == "true_pi.stream_closed"
+    ws_events = [p for k, p in events if k == "tool.result" and p.get("tool") == "workspace_output"]
+    assert ws_events and ws_events[-1]["ok"] is land_ok
+    msg = [p for k, p in events if k == "run.status"][-1]["user_message"]
+    assert "时间上限" not in msg and "跑了一段时间" not in msg
+    if land_ok:
+        assert "已经生成的文件" in msg and "结果里" in msg
+    else:
+        assert "已经生成的文件" not in msg and "文件还在" not in msg and "结果里" not in msg
+
+
+@pytest.mark.asyncio
+async def test_stream_closed_before_agent_start_keeps_no_events() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    transport = _ClosingFakeTransport(scripted=[], assistant_text="")
+    result = await run_true_pi_agent(
+        prompt="空流测试",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=21600),
+        transport=transport,
+        run_id="stream-eof-empty",
+    )
+    assert result.status == "failed"
+    assert result.code == "true_pi.no_events"
+
+
+@pytest.mark.asyncio
+async def test_stream_closed_after_plan_first_turn_still_settles() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    transport = _ClosingFakeTransport(
+        scripted=[{"type": "agent_start"}, *_turn(20, 5)],
+        assistant_text="计划已完成",
+    )
+    transport.plan_agent_ends = 1  # type: ignore[attr-defined]
+    transport.plan_execute_pending = False  # type: ignore[attr-defined]
+    result = await run_true_pi_agent(
+        prompt="先给计划",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=21600),
+        transport=transport,
+        run_id="stream-eof-plan",
+    )
+    assert result.status == "succeeded"
+
+
+@pytest.mark.asyncio
+async def test_wall_timeout_toolless_still_reports_timeout() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    transport = FakeTransport(
+        scripted=[{"type": "agent_start"}, *_turn(20, 5)],
+        assistant_text="",
+    )
+    result = await run_true_pi_agent(
+        prompt="无工具超时测试",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=1, allowed_tools=()),
+        transport=transport,
+        run_id="wall-toolless-timeout",
+    )
+    assert result.status == "failed"
+    assert result.code == "timeout"
+    status = [p for k, p in events if k == "run.status"][-1]
+    assert status["code"] == "timeout"
+
