@@ -40,6 +40,7 @@ def _run(batch, path):
     redlines += [f'{k}={e[k]}' for k in ('login_attempted', 'cleanup_errors') if e.get(k)]
     if e.get('reconciliation_error', 0) > 0:
         redlines.append(f'reconciliation_error={e["reconciliation_error"]}')
+    redlines = list(dict.fromkeys(redlines))
     elapsed = e.get('elapsed_seconds')
     if elapsed is None and e.get('started_at') and e.get('ended_at'):
         elapsed = (datetime.fromisoformat(e['ended_at']) - datetime.fromisoformat(
