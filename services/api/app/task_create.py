@@ -1,5 +1,6 @@
 """Bind a mobile task and its explicitly selected photo uploads."""
 
+import logging
 from typing import Annotated
 
 from fastapi import HTTPException
@@ -18,8 +19,11 @@ from app.db import (
     append_event,
     lock_sqlite_writer,
     new_id,
+    session_factory,
 )
 from app.edu_files import _MAX_UPLOAD_INJECT, KIND_EXCERPT, RESERVED_CONVO, _row_is_pixel
+
+logger = logging.getLogger(__name__)
 
 
 def _uploads(principal: Principal):
@@ -78,12 +82,14 @@ async def create_task(
                 status_code=400,
                 detail={"code": "task.invalid_conversation", "message": "无效的对话编号"},
             )
+    if raw_cid and (len(raw_cid) > 128 or raw_cid in RESERVED_CONVO):
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "task.conversation_not_found", "message": "找不到该对话"},
+        )
+    if upload_ids or raw_cid:
+        await lock_sqlite_writer(session)
     if raw_cid:
-        if len(raw_cid) > 128 or raw_cid in RESERVED_CONVO:
-            raise HTTPException(
-                status_code=404,
-                detail={"code": "task.conversation_not_found", "message": "找不到该对话"},
-            )
         sources = set(
             (
                 await session.execute(
@@ -111,7 +117,6 @@ async def create_task(
         resolved_cid = new_id() if source == "mobile" else None
 
     if upload_ids:
-        await lock_sqlite_writer(session)
         if raw_cid:
             existing_photos = await mobile_photo_rows(session, principal, raw_cid)
             if len(existing_photos) + len(upload_ids) > _MAX_UPLOAD_INJECT:
@@ -135,28 +140,34 @@ async def create_task(
         for photo in photos.values():
             photo.conversation_id = resolved_cid
 
+    superseded: list[tuple[str, bool, bool]] = []
     if raw_cid:
         cancelled = await run_service.cancel_active_runs_for_conversation(
             session,
             school_id=principal.school_id,
             membership_id=principal.membership_id,
             conversation_id=raw_cid,
+            commit=False,
         )
-        for result in cancelled:
-            old_id = str(result.run.id)
-            ask_user.cancel(old_id)
-            if result.request_recorded:
-                await append_event(
-                    session, old_id, "run.cancel_requested", {"source": "superseded"}
-                )
-            if result.status_changed:
-                await append_event(
-                    session, old_id, "run.status", {"status": "cancelled", "reason": "superseded"}
-                )
+        superseded = [(str(r.run.id), r.request_recorded, r.status_changed) for r in cancelled]
 
     task, run = await run_service.create_task(
         session, principal, title, prompt, skill_id, conversation_id=resolved_cid, source=source
     )
+    for old_id, req_rec, status_chg in superseded:
+        ask_user.cancel(old_id)
+        try:
+            async with session_factory()() as ev_session:
+                if req_rec:
+                    await append_event(
+                        ev_session, old_id, "run.cancel_requested", {"source": "superseded"}
+                    )
+                if status_chg:
+                    await append_event(
+                        ev_session, old_id, "run.status", {"status": "cancelled", "reason": "superseded"}
+                    )
+        except Exception:
+            logger.exception("superseded cancel event failed run=%s", old_id)
     await run_service.start_run_background(run.id, principal)
     return task, run
 

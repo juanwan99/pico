@@ -234,6 +234,42 @@ def test_create_task_followup_conversation_and_photo_cap(client, monkeypatch):
     mix_ok = client.post("/v1/tasks", headers=owner, json={"prompt": "续混合", "source": "mobile", "conversation_id": cid})
     assert mix_ok.status_code == 200 and mix_ok.json()["task"]["source"] == "mobile"
 
+    # Atomic rollback: create_task failure keeps active run queued and upload_id reusable; multi-run event error stays isolated.
+    retry_photo = _upload_photo(client, owner, "atomic.png")
+    active_run_id = mix_ok.json()["run"]["id"]
+    orig_create = run_service.create_task
+
+    async def boom_create(*_a, **_kw):
+        raise RuntimeError("db boom")
+
+    monkeypatch.setattr(run_service, "create_task", boom_create)
+    with pytest.raises(RuntimeError, match="db boom"):
+        client.post("/v1/tasks", headers=owner, json={"prompt": "失败", "source": "mobile", "conversation_id": cid, "upload_ids": [retry_photo]})
+    monkeypatch.setattr(run_service, "create_task", orig_create)
+
+    async def seed_second_active():
+        async with session_factory()() as s:
+            r_act = await s.get(RunRow, active_run_id)
+            assert r_act is not None and r_act.status == "queued"
+            s.add_all([_task("t-dup-act", source="mobile", conversation_id=cid), RunRow(id="r-dup-act", task_id="t-dup-act", status="running", prompt="x")])
+            await s.commit()
+
+    asyncio.run(seed_second_active())
+    from app import task_create as tc_mod
+    orig_append, failed_once = tc_mod.append_event, False
+
+    async def flaky_append(sess, rid, etype, payload, **kw):
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("seq busy")
+        return await orig_append(sess, rid, etype, payload, **kw)
+
+    monkeypatch.setattr(tc_mod, "append_event", flaky_append)
+    ok_retry = client.post("/v1/tasks", headers=owner, json={"prompt": "重试", "source": "mobile", "conversation_id": cid, "upload_ids": [retry_photo]})
+    assert ok_retry.status_code == 200
+    assert {active_run_id, "r-dup-act"} <= set(cancelled_asks)
+
 
 def test_sidebar_message_final_and_recent_conversations(client):
     owner = _headers(entry="sidebar.propose")

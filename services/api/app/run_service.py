@@ -393,7 +393,9 @@ async def latest_runs_for_tasks(
     return out
 
 
-async def request_cancel(session: AsyncSession, run: RunRow) -> CancelResult:
+async def request_cancel(
+    session: AsyncSession, run: RunRow, *, commit: bool = True
+) -> CancelResult:
     if run.status == "cancelled":
         return CancelResult(run=run, request_recorded=False, status_changed=False)
     if run.status not in ("queued", "preparing", "running"):
@@ -414,7 +416,8 @@ async def request_cancel(session: AsyncSession, run: RunRow) -> CancelResult:
         )
         .execution_options(synchronize_session=False)
     )
-    await session.commit()
+    if commit:
+        await session.commit()
     await session.refresh(run)
     if result.rowcount == 1:
         return CancelResult(
@@ -451,6 +454,7 @@ async def cancel_active_runs_for_conversation(
     school_id: str,
     membership_id: str,
     conversation_id: str,
+    commit: bool = True,
 ) -> list[CancelResult]:
     """Cancel this teacher's non-terminal runs in one conversation (#1250).
 
@@ -475,7 +479,7 @@ async def cancel_active_runs_for_conversation(
     out: list[CancelResult] = []
     for run in rows:
         try:
-            out.append(await request_cancel(session, run))
+            out.append(await request_cancel(session, run, commit=commit))
         except ValueError:
             continue  # finished between select and update
     return out
