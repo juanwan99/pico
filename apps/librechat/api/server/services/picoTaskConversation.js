@@ -3,10 +3,13 @@ const { v5: uuidv5 } = require('uuid');
 const { Constants, EModelEndpoint } = require('librechat-data-provider');
 const { getOpenAIModels } = require('@librechat/api');
 const { logger } = require('~/config');
-const { getConvo, getMessages, saveMessage } = require('~/models');
+const { deleteMessages, getConvo, getMessages, saveMessage } = require('~/models');
 
 const endpoint = EModelEndpoint.openAI;
 const MAX_TASK_PAGES = 200;
+const TASK_PAGE_LIMIT = 100;
+const MSG_SELECT = 'messageId parentMessageId _id createdAt';
+const MSG_SORT = { sort: { createdAt: 1, _id: 1 } };
 
 class PicoUpstreamError extends Error {}
 
@@ -70,15 +73,22 @@ async function readAllTasks(read, basePath) {
       }
       out.push(row);
     }
+    if (!data?.has_more) {
+      return out;
+    }
     const next =
-      typeof data?.next_before === 'string' && data.next_before ? data.next_before : null;
-    if (!data?.has_more || !next || seenCursors.has(next)) {
-      break;
+      typeof data.next_before === 'string' && data.next_before ? data.next_before : null;
+    if (!next || seenCursors.has(next)) {
+      throw new PicoUpstreamError(`Invalid pagination cursor while reading ${basePath}`);
     }
     seenCursors.add(next);
     cursor = next;
   }
-  return out;
+  throw new PicoUpstreamError(`Exceeded ${MAX_TASK_PAGES} pages while reading ${basePath}`);
+}
+
+function taskBucketKey(row) {
+  return row?.id ? `id:${row.id}` : `run:${row?.latest_run?.id || ''}`;
 }
 
 function countPhotosByTask(conversationTasks, mobileTasks) {
@@ -86,24 +96,33 @@ function countPhotosByTask(conversationTasks, mobileTasks) {
   if (!mobileTasks.length) {
     return counts;
   }
-  const uploads = conversationTasks.filter(
-    (row) =>
-      row.latest_run === null &&
-      typeof row.title === 'string' &&
-      row.title.startsWith('edu-read · '),
-  );
-  if (mobileTasks.length === 1) {
-    counts[0] = uploads.length;
+  const boundaries = conversationTasks
+    .filter((row) => row && row.latest_run !== null)
+    .sort(compareTasksAsc);
+  if (!boundaries.length) {
     return counts;
   }
-  for (const upload of uploads) {
-    const ts = String(upload.created_at || '');
-    if (!ts) {
-      counts[0]++;
+  const mobileIndex = new Map(mobileTasks.map((task, idx) => [taskBucketKey(task), idx]));
+  for (const row of conversationTasks) {
+    if (
+      !row ||
+      row.latest_run !== null ||
+      typeof row.title !== 'string' ||
+      !row.title.startsWith('edu-read · ')
+    ) {
       continue;
     }
-    const idx = mobileTasks.findIndex((task) => compareIsoAsc(task.created_at, ts) >= 0);
-    counts[idx === -1 ? mobileTasks.length - 1 : idx]++;
+    const ts = String(row.created_at || '');
+    const target = ts
+      ? boundaries.find((task) => compareIsoAsc(task.created_at, ts) >= 0)
+      : boundaries[0];
+    if (!target) {
+      continue;
+    }
+    const idx = mobileIndex.get(taskBucketKey(target));
+    if (idx !== undefined) {
+      counts[idx]++;
+    }
   }
   return counts;
 }
@@ -115,19 +134,89 @@ function hasMessageRef(convo, messageObjectId) {
   );
 }
 
+function addMessageRefs(convo, refs) {
+  if (!Array.isArray(convo.messages)) {
+    convo.messages = [];
+  }
+  for (const ref of refs) {
+    if (!hasMessageRef(convo, ref)) {
+      convo.messages.push(ref);
+    }
+  }
+}
+
+function collectSubtreeIds(msgs, rootIds) {
+  const excluded = new Set(rootIds);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const msg of msgs) {
+      if (msg?.messageId && !excluded.has(msg.messageId) && excluded.has(msg.parentMessageId)) {
+        excluded.add(msg.messageId);
+        grew = true;
+      }
+    }
+  }
+  return excluded;
+}
+
+function pickTailMessageId(msgs, excludeIds) {
+  const prior = msgs.filter((msg) => !excludeIds.has(msg.messageId));
+  if (!prior.length) {
+    return Constants.NO_PARENT;
+  }
+  const parents = new Set(prior.map((msg) => msg.parentMessageId).filter(Boolean));
+  const leaves = prior.filter((msg) => !parents.has(msg.messageId));
+  return (leaves.length ? leaves : prior).at(-1).messageId;
+}
+
+function recordLocalMessage(msgs, entry) {
+  const idx = msgs.findIndex((msg) => msg.messageId === entry.messageId);
+  if (idx === -1) {
+    msgs.push(entry);
+  } else {
+    msgs[idx] = entry;
+  }
+}
+
 async function importConversation(read, user, conversationId, rawTasks, preferredModel, onChanged) {
   const tasks = [...rawTasks].sort(compareTasksAsc);
   const ctx = { userId: user.id };
   const convoKey = { conversationId, user: ctx.userId, tenantId: user.tenantId ?? null };
   const batches = mongoose.connection.collection('pico_task_conversation_imports');
-  const legacy = await batches.findOne({ _id: JSON.stringify([user.id, conversationId]) });
+  const legacyId = JSON.stringify([user.id, conversationId]);
+  const legacy = await batches.findOne({ _id: legacyId });
+
+  let legacyTaskIdLoaded = false;
+  let legacyTaskId = null;
+  const resolveLegacyTaskId = async () => {
+    if (legacyTaskIdLoaded) {
+      return legacyTaskId;
+    }
+    legacyTaskIdLoaded = true;
+    if (!legacy?.runId) {
+      return null;
+    }
+    const direct = tasks.find((task) => task.latest_run.id === legacy.runId);
+    if (direct?.id) {
+      legacyTaskId = direct.id;
+      return legacyTaskId;
+    }
+    const { run: legacyRun } = await read(`/v1/runs/${encodeURIComponent(legacy.runId)}`);
+    legacyTaskId = legacyRun?.task_id || null;
+    return legacyTaskId;
+  };
+
+  const loadConvoMessages = async () =>
+    (await getMessages({ conversationId, user: ctx.userId }, MSG_SELECT, MSG_SORT)) ?? [];
+  const cleanupOrphans = (messageIds) =>
+    deleteMessages({ conversationId, user: ctx.userId, messageId: { $in: messageIds } });
 
   let metaLoaded = false;
   let model;
   let photoCounts;
   let existingConvo = null;
   let existingMsgs = null;
-  let lastWrittenId = null;
   let notified = false;
   const markChanged = () => {
     if (!notified) {
@@ -143,24 +232,41 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
     }
     const taskKey = task.id || task.latest_run.id;
     const filter = { _id: JSON.stringify([user.id, conversationId, taskKey]) };
-    // Resume a failed single-run legacy import if it never reached completed=true.
-    const seedRunId =
-      !legacy?.completed && legacy?.runId && i === 0
-        ? legacy.runId
-        : task.latest_run.id;
+    const existingBatch = await batches.findOne(filter);
+    if (existingBatch?.completed) {
+      continue;
+    }
+    let seedRunId = task.latest_run.id;
+    if (!existingBatch && legacy?.runId) {
+      const matchedTaskId = await resolveLegacyTaskId();
+      if (matchedTaskId && task.id === matchedTaskId) {
+        if (legacy.completed) {
+          await batches.findOneAndUpdate(
+            filter,
+            { $setOnInsert: { runId: legacy.runId, completed: true } },
+            { upsert: true, returnDocument: 'after' },
+          );
+          continue;
+        }
+        seedRunId = legacy.runId;
+      }
+    }
     // A retry resumes the same run's message upserts even if Pico has run the task again.
-    const { runId, completed } = await batches.findOneAndUpdate(
-      filter,
-      { $setOnInsert: { runId: seedRunId } },
-      { upsert: true, returnDocument: 'after' },
-    );
+    const { runId, completed } = existingBatch
+      ? existingBatch
+      : await batches.findOneAndUpdate(
+          filter,
+          { $setOnInsert: { runId: seedRunId } },
+          { upsert: true, returnDocument: 'after' },
+        );
     if (completed) {
       continue;
     }
 
     if (!metaLoaded) {
+      const convoPath = `/v1/tasks?conversation_id=${encodeURIComponent(conversationId)}&limit=${TASK_PAGE_LIMIT}`;
       const [conversationTasks, models, loadedConvo] = await Promise.all([
-        readAllTasks(read, `/v1/tasks?conversation_id=${encodeURIComponent(conversationId)}`),
+        readAllTasks(read, convoPath),
         getOpenAIModels({ user: user.id, userObject: user }),
         getConvo(ctx.userId, conversationId),
       ]);
@@ -171,49 +277,44 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
     }
 
     const [{ run }, { events }] = await Promise.all([
-      read(`/v1/runs/${runId}`),
-      read(`/v1/runs/${runId}/events`),
+      read(`/v1/runs/${encodeURIComponent(runId)}`),
+      read(`/v1/runs/${encodeURIComponent(runId)}/events`),
     ]);
     const finalText = events.findLast((event) => event.type === 'message.final')?.payload?.text;
     if (typeof finalText !== 'string') {
       throw new PicoUpstreamError(`Pico run ${runId} is missing its final answer`);
     }
 
-    const userMessageId = uuidv5(`${runId}:user`, uuidv5.URL);
-    const assistantMessageId = uuidv5(`${runId}:assistant`, uuidv5.URL);
-    let parentMessageId = lastWrittenId;
-    if (parentMessageId === null) {
-      if (existingConvo) {
-        if (existingMsgs === null) {
-          existingMsgs =
-            (await getMessages(
-              { conversationId, user: ctx.userId },
-              'messageId _id createdAt',
-            )) ?? [];
-        }
-        // Exclude this run's own messages so retrying after a failed Conversation update never loops.
-        const prior = existingMsgs.filter(
-          (msg) => msg.messageId !== userMessageId && msg.messageId !== assistantMessageId,
-        );
-        parentMessageId = prior.at(-1)?.messageId ?? Constants.NO_PARENT;
-      } else {
-        parentMessageId = Constants.NO_PARENT;
-      }
+    if (existingConvo && existingMsgs === null) {
+      existingMsgs = await loadConvoMessages();
+    } else if (!existingConvo && existingMsgs === null) {
+      existingMsgs = [];
     }
 
-    const photoCount = photoCounts[i];
-    const text = photoCount ? `${run.prompt}\n\n（手机拍了 ${photoCount} 张照片）` : run.prompt;
-    const prevUser = existingMsgs?.find((msg) => msg.messageId === userMessageId);
-    const prevAssistant = existingMsgs?.find((msg) => msg.messageId === assistantMessageId);
-    const alreadyLinked =
-      prevUser &&
-      prevAssistant &&
-      hasMessageRef(existingConvo, prevUser._id) &&
-      hasMessageRef(existingConvo, prevAssistant._id);
+    const userMessageId = uuidv5(`${runId}:user`, uuidv5.URL);
+    const assistantMessageId = uuidv5(`${runId}:assistant`, uuidv5.URL);
+    const prevUser = existingMsgs.find((msg) => msg.messageId === userMessageId);
+    const prevAssistant = existingMsgs.find((msg) => msg.messageId === assistantMessageId);
+    const alreadyLinked = Boolean(
+      existingConvo &&
+        prevUser &&
+        prevAssistant &&
+        hasMessageRef(existingConvo, prevUser._id) &&
+        hasMessageRef(existingConvo, prevAssistant._id),
+    );
 
     if (!alreadyLinked) {
-      // Write messages first so the sidebar only sees complete turns.
-      const userMessage = await saveMessage(ctx, {
+      const subtree = collectSubtreeIds(existingMsgs, [userMessageId, assistantMessageId]);
+      let parentMessageId =
+        prevUser &&
+        typeof prevUser.parentMessageId === 'string' &&
+        !subtree.has(prevUser.parentMessageId)
+          ? prevUser.parentMessageId
+          : pickTailMessageId(existingMsgs, subtree);
+
+      const photoCount = photoCounts[i];
+      const text = photoCount ? `${run.prompt}\n\n（手机拍了 ${photoCount} 张照片）` : run.prompt;
+      const userPayload = {
         conversationId,
         endpoint,
         messageId: userMessageId,
@@ -221,7 +322,9 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
         isCreatedByUser: true,
         sender: 'User',
         text,
-      });
+      };
+      // Write messages first so the sidebar only sees complete turns.
+      let userMessage = await saveMessage(ctx, userPayload);
       const assistantMessage = await saveMessage(ctx, {
         conversationId,
         endpoint,
@@ -236,6 +339,8 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
         throw new Error(`Could not save messages for mobile task conversation ${conversationId}`);
       }
       const endedAt = parseUtcDate(run.ended_at);
+      const refs = [userMessage._id, assistantMessage._id];
+      const pairIds = [userMessageId, assistantMessageId];
       if (!existingConvo) {
         // Match the entire unique index. saveConvo omits tenantId for accounts without a tenant.
         const saved = await mongoose.models.Conversation.updateOne(
@@ -245,7 +350,7 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
               title: task.title,
               endpoint,
               model,
-              messages: [userMessage._id, assistantMessage._id],
+              messages: refs,
               createdAt: parseUtcDate(task.created_at),
               updatedAt: endedAt,
             },
@@ -254,44 +359,78 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
         );
         if (saved.upsertedCount === 1) {
           markChanged();
-          existingConvo = { conversationId, messages: [userMessage._id, assistantMessage._id] };
+          existingConvo = { conversationId, messages: [...refs] };
         } else {
           const concurrent = await getConvo(ctx.userId, conversationId);
-          existingConvo = concurrent || { conversationId, messages: [] };
-          if (
-            !hasMessageRef(existingConvo, userMessage._id) ||
-            !hasMessageRef(existingConvo, assistantMessage._id)
-          ) {
+          if (!concurrent) {
+            await cleanupOrphans(pairIds);
+            return notified;
+          }
+          existingConvo = concurrent;
+          if (!hasMessageRef(existingConvo, refs[0]) || !hasMessageRef(existingConvo, refs[1])) {
+            existingMsgs = await loadConvoMessages();
+            const linkedMsgs = existingMsgs.filter((msg) => hasMessageRef(existingConvo, msg._id));
+            const reparentId = pickTailMessageId(
+              linkedMsgs.length ? linkedMsgs : existingMsgs,
+              collectSubtreeIds(existingMsgs, pairIds),
+            );
+            if (reparentId !== parentMessageId) {
+              parentMessageId = reparentId;
+              userMessage = await saveMessage(ctx, { ...userPayload, parentMessageId });
+              if (!userMessage) {
+                throw new Error(
+                  `Could not reparent user message for mobile task conversation ${conversationId}`,
+                );
+              }
+              refs[0] = userMessage._id;
+            }
             const appended = await mongoose.models.Conversation.updateOne(
               convoKey,
-              {
-                $addToSet: { messages: { $each: [userMessage._id, assistantMessage._id] } },
-                $max: { updatedAt: endedAt },
-              },
+              { $addToSet: { messages: { $each: refs } }, $max: { updatedAt: endedAt } },
               { timestamps: false },
             );
+            if (appended.matchedCount === 0) {
+              await cleanupOrphans(pairIds);
+              return notified;
+            }
             if (appended.modifiedCount === 1) {
               markChanged();
             }
+            addMessageRefs(existingConvo, refs);
           }
         }
       } else {
         const appended = await mongoose.models.Conversation.updateOne(
           convoKey,
-          {
-            $addToSet: { messages: { $each: [userMessage._id, assistantMessage._id] } },
-            $max: { updatedAt: endedAt },
-          },
+          { $addToSet: { messages: { $each: refs } }, $max: { updatedAt: endedAt } },
           { timestamps: false },
         );
+        if (appended.matchedCount === 0) {
+          await cleanupOrphans(pairIds);
+          return notified;
+        }
         if (appended.modifiedCount === 1) {
           markChanged();
         }
+        addMessageRefs(existingConvo, refs);
       }
+      recordLocalMessage(existingMsgs, {
+        _id: userMessage._id,
+        messageId: userMessageId,
+        parentMessageId,
+      });
+      recordLocalMessage(existingMsgs, {
+        _id: assistantMessage._id,
+        messageId: assistantMessageId,
+        parentMessageId: userMessageId,
+      });
     }
 
     await batches.updateOne(filter, { $set: { completed: true } });
-    lastWrittenId = assistantMessageId;
+    if (legacy && !legacy.completed && legacy.runId === runId) {
+      await batches.updateOne({ _id: legacyId }, { $set: { completed: true } });
+      legacy.completed = true;
+    }
   }
 
   return notified;
@@ -305,7 +444,7 @@ function syncTaskConversations(picoBase, picoHeaders) {
     // Count conversations newly created or incrementally appended so the sidebar refreshes ordering.
     let created = 0;
     try {
-      const tasks = await readAllTasks(read, '/v1/tasks');
+      const tasks = await readAllTasks(read, `/v1/tasks?source=mobile&limit=${TASK_PAGE_LIMIT}`);
       const grouped = new Map();
       for (const task of tasks) {
         if (

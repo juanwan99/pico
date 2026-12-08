@@ -4,11 +4,12 @@ const { EModelEndpoint, Constants } = require('librechat-data-provider');
 const { getOpenAIModels } = require('@librechat/api');
 const mongoose = require('mongoose');
 const { version, v5: uuidv5 } = require('uuid');
-const { getConvo, getMessages, saveMessage } = require('~/models');
+const { deleteMessages, getConvo, getMessages, saveMessage } = require('~/models');
 
 jest.mock('@librechat/api', () => ({ getOpenAIModels: jest.fn() }), { virtual: true });
 
 jest.mock('~/models', () => ({
+  deleteMessages: jest.fn(),
   getConvo: jest.fn(),
   getMessages: jest.fn(),
   saveMessage: jest.fn(),
@@ -75,6 +76,7 @@ describe('Pico mobile task conversations', () => {
   function core({
     tasks = [mobile],
     taskPages = null,
+    convoTasks = null,
     uploads = [],
     olderEventsAvailable = true,
     turn2EventsAvailable = true,
@@ -82,27 +84,27 @@ describe('Pico mobile task conversations', () => {
     global.fetch = jest.fn(async (url) => {
       const { pathname, search } = new URL(url);
       const key = pathname + search;
-      const convoRows = tasks.filter((row) => row.conversation_id === conversationId);
+      const convoRows = convoTasks || tasks.filter((row) => row.conversation_id === conversationId);
       const data = {
-        ...(taskPages || { '/v1/tasks': { tasks } }),
-        [`/v1/tasks?conversation_id=${conversationId}`]: {
+        ...(taskPages || { '/v1/tasks?source=mobile&limit=100': { tasks } }),
+        [`/v1/tasks?conversation_id=${conversationId}&limit=100`]: {
           tasks: [...(convoRows.length ? convoRows : [mobile]), ...uploads],
         },
-        [`/v1/tasks?conversation_id=${olderConversationId}`]: { tasks: [olderMobile] },
+        [`/v1/tasks?conversation_id=${olderConversationId}&limit=100`]: { tasks: [olderMobile] },
         [`/v1/runs/${runId}`]: {
-          run: { id: runId, prompt: '整理备课记录', ended_at: '2026-11-27T08:30:00' },
+          run: { id: runId, task_id: 'task-1', prompt: '整理备课记录', ended_at: '2026-11-27T08:30:00' },
         },
         [`/v1/runs/${runId2}`]: {
-          run: { id: runId2, prompt: '补充重难点', ended_at: '2026-11-27T09:05:00' },
+          run: { id: runId2, task_id: 'task-2', prompt: '补充重难点', ended_at: '2026-11-27T09:05:00' },
         },
         [`/v1/runs/${runId3}`]: {
-          run: { id: runId3, prompt: '再精简成三条', ended_at: '2026-11-27T09:35:00' },
+          run: { id: runId3, task_id: 'task-3', prompt: '再精简成三条', ended_at: '2026-11-27T09:35:00' },
         },
         [`/v1/runs/${retryId}`]: {
-          run: { id: retryId, prompt: '整理备课记录', ended_at: '2026-11-27T08:45:00' },
+          run: { id: retryId, task_id: 'task-1', prompt: '整理备课记录', ended_at: '2026-11-27T08:45:00' },
         },
         [`/v1/runs/${olderRunId}`]: {
-          run: { id: olderRunId, prompt: '整理昨天的记录', ended_at: '2026-11-26T08:30:00' },
+          run: { id: olderRunId, task_id: 'task-0', prompt: '整理昨天的记录', ended_at: '2026-11-26T08:30:00' },
         },
         [`/v1/runs/${olderRunId}/events`]: olderEventsAvailable
           ? { events: [{ type: 'message.final', payload: { text: '昨天的记录已整理。' } }] }
@@ -161,6 +163,16 @@ describe('Pico mobile task conversations', () => {
       messages.set(`${userId}:${message.messageId}`, saved);
       return saved;
     });
+    deleteMessages.mockImplementation(async ({ conversationId: cid, user, messageId }) => {
+      const ids = messageId?.$in || [];
+      for (const mid of ids) {
+        const key = `${user}:${mid}`;
+        if (messages.get(key)?.conversationId === cid) {
+          messages.delete(key);
+        }
+      }
+      return { deletedCount: ids.length };
+    });
     updateConvo.mockImplementation(async (key, update) => {
       expect(key).toEqual({
         conversationId: expect.any(String),
@@ -171,17 +183,17 @@ describe('Pico mobile task conversations', () => {
       const existing = conversations.get(id);
       if (update.$setOnInsert) {
         if (existing) {
-          return { upsertedCount: 0, modifiedCount: 0 };
+          return { upsertedCount: 0, matchedCount: 1, modifiedCount: 0 };
         }
         conversations.set(id, {
           ...key,
           ...update.$setOnInsert,
           messages: [...(update.$setOnInsert.messages || [])],
         });
-        return { upsertedCount: 1, modifiedCount: 0 };
+        return { upsertedCount: 1, matchedCount: 0, modifiedCount: 0 };
       }
       if (!existing) {
-        return { upsertedCount: 0, modifiedCount: 0 };
+        return { upsertedCount: 0, matchedCount: 0, modifiedCount: 0 };
       }
       let modified = false;
       const list = Array.isArray(existing.messages) ? [...existing.messages] : [];
@@ -199,7 +211,7 @@ describe('Pico mobile task conversations', () => {
           modified = true;
         }
       }
-      return { upsertedCount: 0, modifiedCount: modified ? 1 : 0 };
+      return { upsertedCount: 0, matchedCount: 1, modifiedCount: modified ? 1 : 0 };
     });
   });
 
@@ -292,8 +304,16 @@ describe('Pico mobile task conversations', () => {
     core({
       tasks: [mobileTurn3, mobileTurn2, mobile],
       taskPages: {
-        '/v1/tasks': { tasks: [mobileTurn3, mobileTurn2], has_more: true, next_before: 'task-2' },
-        '/v1/tasks?before=task-2': { tasks: [mobile], has_more: false, next_before: null },
+        '/v1/tasks?source=mobile&limit=100': {
+          tasks: [mobileTurn3, mobileTurn2],
+          has_more: true,
+          next_before: 'task-2',
+        },
+        '/v1/tasks?source=mobile&limit=100&before=task-2': {
+          tasks: [mobile],
+          has_more: false,
+          next_before: null,
+        },
       },
     });
     await sync().expect(200, { created: 1 });
@@ -497,5 +517,91 @@ describe('Pico mobile task conversations', () => {
     await request(app).get('/api/pico/v1/artifacts?mine=true&limit=9999&offset=-1').expect(200);
     expect(urls[0]).toMatch(/\/v1\/artifacts\?mine=true&limit=200&offset=400$/);
     expect(urls[1]).toMatch(/\/v1\/artifacts\?mine=true$/);
+  });
+
+  it('buckets uploads against all non-upload tasks and drops future/desktop uploads', async () => {
+    const runningTurn2 = { ...mobileTurn2, latest_run: { id: runId2, status: 'running' } };
+    const deskTask = {
+      id: 'desk-t', source: null, conversation_id: conversationId,
+      created_at: '2026-11-27T08:40:00', latest_run: { id: 'dr', status: 'succeeded' },
+    };
+    core({
+      tasks: [mobile],
+      convoTasks: [mobile, deskTask, runningTurn2],
+      uploads: [
+        { id: 'u-desk', title: 'edu-read · doc.pdf', latest_run: null, created_at: '2026-11-27T08:39:00' },
+        { id: 'u-t2', title: 'edu-read · p2.png', latest_run: null, created_at: '2026-11-27T08:59:00' },
+        { id: 'u-late', title: 'edu-read · p3.png', latest_run: null, created_at: '2026-11-27T09:59:00' },
+      ],
+    });
+    await sync().expect(200, { created: 1 });
+    expect(Array.from(messages.values())[0].text).toBe('整理备课记录');
+  });
+
+  it('matches legacy batches by task_id across retries and filtered earlier turns', async () => {
+    batches.set(JSON.stringify(['teacher-mongo', conversationId]), { runId, completed: true });
+    core({ tasks: [{ ...mobile, latest_run: { id: retryId, status: 'succeeded' } }] });
+    await sync().expect(200, { created: 0 });
+    expect(messages.size).toBe(0);
+    expect(batches.get(JSON.stringify(['teacher-mongo', conversationId, 'task-1']))).toEqual({
+      runId, completed: true,
+    });
+
+    batches.clear();
+    batches.set(JSON.stringify(['teacher-mongo', conversationId]), { runId, completed: false });
+    core({ tasks: [mobileTurn2] });
+    await sync().expect(200, { created: 1 });
+    expect(Array.from(messages.values())[0].text).toBe('补充重难点');
+  });
+
+  it('avoids cycles with desktop replies, preserves leaf order, and cleans orphans on mid-sync delete', async () => {
+    const u1 = uuidv5(`${runId}:user`, uuidv5.URL);
+    const a1 = uuidv5(`${runId}:assistant`, uuidv5.URL);
+    const u2 = uuidv5(`${runId2}:user`, uuidv5.URL);
+    const a2 = uuidv5(`${runId2}:assistant`, uuidv5.URL);
+    // Out-of-order same-ms messages plus desktop reply under unlinked turn 2.
+    messages.set(`teacher-mongo:${a1}`, { _id: a1, messageId: a1, parentMessageId: u1, conversationId });
+    messages.set(`teacher-mongo:${u1}`, { _id: u1, messageId: u1, parentMessageId: Constants.NO_PARENT, conversationId });
+    messages.set(`teacher-mongo:${u2}`, { _id: u2, messageId: u2, parentMessageId: a1, conversationId });
+    messages.set(`teacher-mongo:${a2}`, { _id: a2, messageId: a2, parentMessageId: u2, conversationId });
+    messages.set('teacher-mongo:desk-u', { _id: 'desk-u', messageId: 'desk-u', parentMessageId: a2, conversationId });
+    conversations.set(`teacher-mongo:${conversationId}`, { conversationId, user: 'teacher-mongo', tenantId: null, messages: [u1, a1] });
+    batches.set(JSON.stringify(['teacher-mongo', conversationId, 'task-1']), { runId, completed: true });
+    core({ tasks: [mobileTurn3, mobileTurn2, mobile] });
+    await sync().expect(200, { created: 1 });
+    expect(messages.get(`teacher-mongo:${u2}`).parentMessageId).toBe(a1);
+    const u3 = uuidv5(`${runId3}:user`, uuidv5.URL);
+    expect(messages.get(`teacher-mongo:${u3}`).parentMessageId).toBe('desk-u');
+    expect(getMessages).toHaveBeenCalledWith(
+      { conversationId, user: 'teacher-mongo' },
+      'messageId parentMessageId _id createdAt',
+      { sort: { createdAt: 1, _id: 1 } },
+    );
+
+    // Mid-sync deletion drops matchedCount to 0 -> deletes newly written orphans and leaves batch incomplete.
+    conversations.set(`teacher-mongo:${olderConversationId}`, { conversationId: olderConversationId, user: 'teacher-mongo', tenantId: null, messages: [] });
+    updateConvo.mockImplementationOnce(async () => ({ upsertedCount: 0, matchedCount: 0, modifiedCount: 0 }));
+    core({ tasks: [olderMobile] });
+    await sync().expect(200, { created: 0 });
+    expect(messages.has(`teacher-mongo:${uuidv5(`${olderRunId}:user`, uuidv5.URL)}`)).toBe(false);
+    expect(batches.get(JSON.stringify(['teacher-mongo', olderConversationId, 'task-0']))?.completed).not.toBe(true);
+  });
+
+  it('reparents loser on concurrent first-create of distinct turns and throws on invalid pagination cursor', async () => {
+    const u1 = uuidv5(`${runId}:user`, uuidv5.URL);
+    const a1 = uuidv5(`${runId}:assistant`, uuidv5.URL);
+    const u2 = uuidv5(`${runId2}:user`, uuidv5.URL);
+    updateConvo.mockImplementationOnce(async () => {
+      messages.set(`teacher-mongo:${u1}`, { _id: u1, messageId: u1, parentMessageId: Constants.NO_PARENT, conversationId });
+      messages.set(`teacher-mongo:${a1}`, { _id: a1, messageId: a1, parentMessageId: u1, conversationId });
+      conversations.set(`teacher-mongo:${conversationId}`, { conversationId, user: 'teacher-mongo', tenantId: null, messages: [u1, a1] });
+      return { upsertedCount: 0, matchedCount: 1, modifiedCount: 0 };
+    });
+    core({ tasks: [mobileTurn2] });
+    await sync().expect(200, { created: 1 });
+    expect(messages.get(`teacher-mongo:${u2}`).parentMessageId).toBe(a1);
+
+    core({ taskPages: { '/v1/tasks?source=mobile&limit=100': { tasks: [mobile], has_more: true, next_before: null } } });
+    await sync().expect(502, { error: 'pico_upstream_unavailable', created: 0 });
   });
 });
