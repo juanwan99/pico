@@ -935,9 +935,15 @@ async def test_llm_pass_races_unless_the_run_proxy_already_did(
 
     def request(extra: list[tuple[bytes, bytes]]) -> Request:
         body = b'{"model":"m","stream":true}'
+        sent = False
 
         async def receive():
-            return {"type": "http.request", "body": body, "more_body": False}
+            nonlocal sent
+            if not sent:
+                sent = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await asyncio.Event().wait()
+            return {"type": "http.disconnect"}
 
         return Request(
             {
