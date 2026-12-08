@@ -3,13 +3,14 @@ const request = require('supertest');
 const { EModelEndpoint, Constants } = require('librechat-data-provider');
 const { getOpenAIModels } = require('@librechat/api');
 const mongoose = require('mongoose');
-const { version } = require('uuid');
-const { getConvo, saveMessage } = require('~/models');
+const { version, v5: uuidv5 } = require('uuid');
+const { getConvo, getMessages, saveMessage } = require('~/models');
 
 jest.mock('@librechat/api', () => ({ getOpenAIModels: jest.fn() }), { virtual: true });
 
 jest.mock('~/models', () => ({
   getConvo: jest.fn(),
+  getMessages: jest.fn(),
   saveMessage: jest.fn(),
 }));
 
@@ -24,6 +25,8 @@ const router = require('../routes/pico');
 
 const conversationId = '12345678-1234-4234-9234-123456789abc';
 const runId = '12345678-1234-4234-9234-123456789def';
+const runId2 = '12345678-1234-4234-9234-123456789df2';
+const runId3 = '12345678-1234-4234-9234-123456789df3';
 const retryId = '12345678-1234-4234-9234-123456789eee';
 const olderConversationId = '12345678-1234-4234-9234-123456789ccc';
 const olderRunId = '12345678-1234-4234-9234-123456789ddd';
@@ -34,6 +37,20 @@ const mobile = {
   title: '备课记录',
   created_at: '2026-11-27T08:15:00',
   latest_run: { id: runId, status: 'succeeded' },
+};
+const mobileTurn2 = {
+  ...mobile,
+  id: 'task-2',
+  title: '续写重点',
+  created_at: '2026-11-27T09:00:00',
+  latest_run: { id: runId2, status: 'succeeded' },
+};
+const mobileTurn3 = {
+  ...mobile,
+  id: 'task-3',
+  title: '精简版',
+  created_at: '2026-11-27T09:30:00',
+  latest_run: { id: runId3, status: 'succeeded' },
 };
 const olderMobile = {
   ...mobile,
@@ -50,19 +67,36 @@ describe('Pico mobile task conversations', () => {
   app.use('/api/pico', router);
   const sync = (body = {}) => request(app).post('/api/pico/task-conversations/sync').send(body);
   let conversations;
+  let batches;
   const updateConvo = jest.fn();
   let messages;
   const oldFetch = global.fetch;
 
-  function core({ tasks = [mobile], uploads = [], olderEventsAvailable = true } = {}) {
+  function core({
+    tasks = [mobile],
+    taskPages = null,
+    uploads = [],
+    olderEventsAvailable = true,
+    turn2EventsAvailable = true,
+  } = {}) {
     global.fetch = jest.fn(async (url) => {
       const { pathname, search } = new URL(url);
+      const key = pathname + search;
+      const convoRows = tasks.filter((row) => row.conversation_id === conversationId);
       const data = {
-        '/v1/tasks': { tasks },
-        [`/v1/tasks?conversation_id=${conversationId}`]: { tasks: [mobile, ...uploads] },
+        ...(taskPages || { '/v1/tasks': { tasks } }),
+        [`/v1/tasks?conversation_id=${conversationId}`]: {
+          tasks: [...(convoRows.length ? convoRows : [mobile]), ...uploads],
+        },
         [`/v1/tasks?conversation_id=${olderConversationId}`]: { tasks: [olderMobile] },
         [`/v1/runs/${runId}`]: {
           run: { id: runId, prompt: '整理备课记录', ended_at: '2026-11-27T08:30:00' },
+        },
+        [`/v1/runs/${runId2}`]: {
+          run: { id: runId2, prompt: '补充重难点', ended_at: '2026-11-27T09:05:00' },
+        },
+        [`/v1/runs/${runId3}`]: {
+          run: { id: runId3, prompt: '再精简成三条', ended_at: '2026-11-27T09:35:00' },
         },
         [`/v1/runs/${retryId}`]: {
           run: { id: retryId, prompt: '整理备课记录', ended_at: '2026-11-27T08:45:00' },
@@ -73,6 +107,12 @@ describe('Pico mobile task conversations', () => {
         [`/v1/runs/${olderRunId}/events`]: olderEventsAvailable
           ? { events: [{ type: 'message.final', payload: { text: '昨天的记录已整理。' } }] }
           : undefined,
+        [`/v1/runs/${runId2}/events`]: turn2EventsAvailable
+          ? { events: [{ type: 'message.final', payload: { text: '已补充三条重难点。' } }] }
+          : undefined,
+        [`/v1/runs/${runId3}/events`]: {
+          events: [{ type: 'message.final', payload: { text: '已精简为三条。' } }],
+        },
         [`/v1/runs/${retryId}/events`]: {
           events: [{ type: 'message.final', payload: { text: '重跑结果' } }],
         },
@@ -83,9 +123,9 @@ describe('Pico mobile task conversations', () => {
             { type: 'run.status', payload: { status: 'succeeded' } },
           ],
         },
-      }[pathname + search];
+      }[key];
       if (!data) {
-        throw new Error(`Unexpected core path ${pathname + search}`);
+        throw new Error(`Unexpected core path ${key}`);
       }
       return { ok: true, json: async () => data };
     });
@@ -96,34 +136,70 @@ describe('Pico mobile task conversations', () => {
     conversations = new Map();
     mongoose.models.Conversation = { updateOne: updateConvo };
     messages = new Map();
-    const batches = new Map();
+    batches = new Map();
     jest.spyOn(mongoose.connection, 'collection').mockReturnValue({
+      findOne: async ({ _id }) => (batches.has(_id) ? { ...batches.get(_id) } : null),
       findOneAndUpdate: async ({ _id }, { $setOnInsert }) => {
         if (!batches.has(_id)) {
-          batches.set(_id, $setOnInsert);
+          batches.set(_id, { ...$setOnInsert });
         }
         return { ...batches.get(_id) };
       },
       updateOne: async ({ _id }, { $set }) => Object.assign(batches.get(_id), $set),
     });
-    getConvo.mockImplementation(async (user, id) => conversations.get(`${user}:${id}`));
+    getConvo.mockImplementation(async (user, id) => {
+      const row = conversations.get(`${user}:${id}`);
+      return row ? { ...row, messages: row.messages ? [...row.messages] : undefined } : undefined;
+    });
+    getMessages.mockImplementation(async ({ conversationId: cid, user }) =>
+      Array.from(messages.entries())
+        .filter(([k, msg]) => k.startsWith(`${user}:`) && msg.conversationId === cid)
+        .map(([, msg]) => ({ ...msg })),
+    );
     saveMessage.mockImplementation(async ({ userId }, message) => {
       const saved = { ...message, _id: message.messageId };
       messages.set(`${userId}:${message.messageId}`, saved);
       return saved;
     });
-    updateConvo.mockImplementation(async (key, { $setOnInsert }) => {
+    updateConvo.mockImplementation(async (key, update) => {
       expect(key).toEqual({
         conversationId: expect.any(String),
         user: 'teacher-mongo',
         tenantId: null,
       });
       const id = `${key.user}:${key.conversationId}`;
-      if (conversations.has(id)) {
-        return { upsertedCount: 0 };
+      const existing = conversations.get(id);
+      if (update.$setOnInsert) {
+        if (existing) {
+          return { upsertedCount: 0, modifiedCount: 0 };
+        }
+        conversations.set(id, {
+          ...key,
+          ...update.$setOnInsert,
+          messages: [...(update.$setOnInsert.messages || [])],
+        });
+        return { upsertedCount: 1, modifiedCount: 0 };
       }
-      conversations.set(id, { ...key, ...$setOnInsert });
-      return { upsertedCount: 1 };
+      if (!existing) {
+        return { upsertedCount: 0, modifiedCount: 0 };
+      }
+      let modified = false;
+      const list = Array.isArray(existing.messages) ? [...existing.messages] : [];
+      for (const ref of update.$addToSet?.messages?.$each || []) {
+        if (!list.some((item) => String(item) === String(ref))) {
+          list.push(ref);
+          modified = true;
+        }
+      }
+      existing.messages = list;
+      if (update.$max?.updatedAt) {
+        const next = update.$max.updatedAt;
+        if (!existing.updatedAt || next > existing.updatedAt) {
+          existing.updatedAt = next;
+          modified = true;
+        }
+      }
+      return { upsertedCount: 0, modifiedCount: modified ? 1 : 0 };
     });
   });
 
@@ -176,6 +252,157 @@ describe('Pico mobile task conversations', () => {
     expect(messages.size).toBe(0);
   });
 
+  it('appends follow-up mobile turns in chronological order without duplicating prior turns or photos', async () => {
+    const uploads = [
+      { id: 'u1', title: 'edu-read · a.png', latest_run: null, created_at: '2026-11-27T08:14:00' },
+      { id: 'u2', title: 'edu-read · b.png', latest_run: null, created_at: '2026-11-27T09:29:00' },
+    ];
+    core({ tasks: [mobile], uploads: [uploads[0]] });
+    await sync().expect(200, { created: 1 });
+
+    core({ tasks: [mobileTurn3, mobileTurn2, mobile], uploads });
+    await sync().expect(200, { created: 1 });
+
+    const convo = conversations.get(`teacher-mongo:${conversationId}`);
+    const list = Array.from(messages.values());
+    expect(list).toHaveLength(6);
+    expect(list.map((m) => m.text)).toEqual([
+      '整理备课记录\n\n（手机拍了 1 张照片）',
+      '备课记录已整理。',
+      '补充重难点',
+      '已补充三条重难点。',
+      '再精简成三条\n\n（手机拍了 1 张照片）',
+      '已精简为三条。',
+    ]);
+    expect(list[0].parentMessageId).toBe(Constants.NO_PARENT);
+    for (let i = 1; i < list.length; i++) {
+      expect(list[i].parentMessageId).toBe(list[i - 1].messageId);
+    }
+    expect(convo.messages).toEqual(list.map((m) => m._id));
+    expect(convo.title).toBe(mobile.title);
+    expect(convo.createdAt).toEqual(new Date('2026-11-27T08:15:00Z'));
+    expect(convo.updatedAt).toEqual(new Date('2026-11-27T09:35:00Z'));
+
+    // Repeat sync is strictly idempotent.
+    await sync().expect(200, { created: 0 });
+    expect(saveMessage).toHaveBeenCalledTimes(6);
+  });
+
+  it('imports all turns in ascending order across paginated /v1/tasks on first sync', async () => {
+    core({
+      tasks: [mobileTurn3, mobileTurn2, mobile],
+      taskPages: {
+        '/v1/tasks': { tasks: [mobileTurn3, mobileTurn2], has_more: true, next_before: 'task-2' },
+        '/v1/tasks?before=task-2': { tasks: [mobile], has_more: false, next_before: null },
+      },
+    });
+    await sync().expect(200, { created: 1 });
+
+    const list = Array.from(messages.values());
+    expect(list.map((m) => m.text)).toEqual([
+      '整理备课记录',
+      '备课记录已整理。',
+      '补充重难点',
+      '已补充三条重难点。',
+      '再精简成三条',
+      '已精简为三条。',
+    ]);
+    expect(list[0].parentMessageId).toBe(Constants.NO_PARENT);
+    expect(list[2].parentMessageId).toBe(list[1].messageId);
+    expect(list[4].parentMessageId).toBe(list[3].messageId);
+    const convo = conversations.get(`teacher-mongo:${conversationId}`);
+    expect(convo.createdAt).toEqual(new Date('2026-11-27T08:15:00Z'));
+    expect(convo.updatedAt).toEqual(new Date('2026-11-27T09:35:00Z'));
+  });
+
+  it('resumes a failed follow-up turn without self-looping parentMessageId', async () => {
+    core({ tasks: [mobileTurn2, mobile], turn2EventsAvailable: false });
+    await sync().expect(502, { error: 'pico_upstream_unavailable', created: 1 });
+    expect(messages.size).toBe(2);
+
+    // Simulate Conversation.updateOne failing after turn 2 messages were already saved.
+    core({ tasks: [mobileTurn2, mobile], turn2EventsAvailable: true });
+    updateConvo.mockRejectedValueOnce(new Error('mongo timeout'));
+    await sync().expect(500, { error: 'pico_task_conversations_sync_failed', created: 0 });
+    expect(messages.size).toBe(4);
+
+    await sync().expect(200, { created: 1 });
+    const u2Id = uuidv5(`${runId2}:user`, uuidv5.URL);
+    const a1Id = uuidv5(`${runId}:assistant`, uuidv5.URL);
+    const a2Id = uuidv5(`${runId2}:assistant`, uuidv5.URL);
+    expect(messages.get(`teacher-mongo:${u2Id}`).parentMessageId).toBe(a1Id);
+    expect(messages.get(`teacher-mongo:${a2Id}`).parentMessageId).toBe(u2Id);
+    expect(conversations.get(`teacher-mongo:${conversationId}`).messages).toHaveLength(4);
+  });
+
+  it('appends after existing desktop messages without overwriting title or newer updatedAt', async () => {
+    const deskUser = {
+      _id: 'desk-u1',
+      messageId: 'desk-u1',
+      conversationId,
+      parentMessageId: Constants.NO_PARENT,
+      text: '电脑端先聊了一句',
+    };
+    const deskAsst = {
+      _id: 'desk-a1',
+      messageId: 'desk-a1',
+      conversationId,
+      parentMessageId: 'desk-u1',
+      text: '电脑端回复',
+    };
+    messages.set('teacher-mongo:desk-u1', deskUser);
+    messages.set('teacher-mongo:desk-a1', deskAsst);
+    const desktopUpdatedAt = new Date('2026-11-28T10:00:00Z');
+    conversations.set(`teacher-mongo:${conversationId}`, {
+      conversationId,
+      user: 'teacher-mongo',
+      tenantId: null,
+      title: '电脑改过的标题',
+      messages: ['desk-u1', 'desk-a1'],
+      updatedAt: desktopUpdatedAt,
+    });
+    core({
+      tasks: [
+        mobile,
+        { ...mobile, id: 't-run', conversation_id: 'running', latest_run: { id: 'rr', status: 'running' } },
+        { ...mobile, id: 't-fail', conversation_id: 'failed', latest_run: { id: 'rf', status: 'failed' } },
+        { ...mobile, id: 't-desk', source: null, conversation_id: 'desktop' },
+        { ...mobile, id: 't-none', conversation_id: null },
+      ],
+    });
+    await sync().expect(200, { created: 1 });
+    const convo = conversations.get(`teacher-mongo:${conversationId}`);
+    expect(convo.title).toBe('电脑改过的标题');
+    expect(convo.updatedAt).toEqual(desktopUpdatedAt);
+    const u1Id = uuidv5(`${runId}:user`, uuidv5.URL);
+    const a1Id = uuidv5(`${runId}:assistant`, uuidv5.URL);
+    expect(convo.messages).toEqual(['desk-u1', 'desk-a1', u1Id, a1Id]);
+    expect(messages.get(`teacher-mongo:${u1Id}`).parentMessageId).toBe('desk-a1');
+    expect(messages.get('teacher-mongo:desk-u1').text).toBe('电脑端先聊了一句');
+  });
+
+  it('respects legacy per-conversation completed batch and only appends newer turns', async () => {
+    const u1Id = uuidv5(`${runId}:user`, uuidv5.URL);
+    const a1Id = uuidv5(`${runId}:assistant`, uuidv5.URL);
+    batches.set(JSON.stringify(['teacher-mongo', conversationId]), { runId, completed: true });
+    messages.set(`teacher-mongo:${u1Id}`, { _id: u1Id, messageId: u1Id, conversationId, text: '旧一轮' });
+    messages.set(`teacher-mongo:${a1Id}`, { _id: a1Id, messageId: a1Id, conversationId, text: '旧一轮答' });
+    conversations.set(`teacher-mongo:${conversationId}`, {
+      conversationId,
+      user: 'teacher-mongo',
+      tenantId: null,
+      title: '老对话',
+      messages: [u1Id, a1Id],
+      updatedAt: new Date('2026-11-27T08:30:00Z'),
+    });
+    core({ tasks: [mobileTurn2, mobile] });
+    await sync().expect(200, { created: 1 });
+    expect(saveMessage).toHaveBeenCalledTimes(2);
+    const u2Id = uuidv5(`${runId2}:user`, uuidv5.URL);
+    expect(messages.get(`teacher-mongo:${u2Id}`).parentMessageId).toBe(a1Id);
+    expect(conversations.get(`teacher-mongo:${conversationId}`).messages).toHaveLength(4);
+  });
+
   it('creates only one copy across two simultaneous requests and keeps another user separate', async () => {
     conversations.set(`other-user:${conversationId}`, { title: '别人的对话' });
     core();
@@ -204,24 +431,6 @@ describe('Pico mobile task conversations', () => {
     expect(messages.size).toBe(2);
     expect(Array.from(messages.values())[0].text).toBe('整理备课记录');
     expect(conversations.get(`other-user:${conversationId}`).title).toBe('别人的对话');
-  });
-
-  it('skips running, failed, old, unbound and already opened tasks', async () => {
-    conversations.set(`teacher-mongo:${conversationId}`, { title: '电脑改过的标题' });
-    core({
-      tasks: [
-        mobile,
-        { ...mobile, conversation_id: 'running', latest_run: { status: 'running' } },
-        { ...mobile, conversation_id: 'failed', latest_run: { status: 'failed' } },
-        { ...mobile, source: null, conversation_id: 'desktop' },
-        { ...mobile, conversation_id: null },
-      ],
-    });
-    await sync().expect(200, { created: 0 });
-    expect(updateConvo).not.toHaveBeenCalled();
-    expect(saveMessage).not.toHaveBeenCalled();
-    expect(global.fetch).toHaveBeenCalledTimes(1);
-    expect(conversations.get(`teacher-mongo:${conversationId}`).title).toBe('电脑改过的标题');
   });
 
   it('creates nothing when the membership has no tasks', async () => {
