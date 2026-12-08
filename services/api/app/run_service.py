@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql import ColumnElement
 
@@ -318,10 +318,51 @@ async def list_tasks(
     return list(result.scalars().all())
 
 
-async def list_events(session: AsyncSession, run_id: str) -> list[EventRow]:
-    result = await session.execute(
-        select(EventRow).where(EventRow.run_id == run_id).order_by(EventRow.seq.asc())
+ALLOWED_TASK_SOURCES = frozenset({"mobile", "sidebar"})
+
+
+async def list_tasks_page(
+    session: AsyncSession,
+    principal: Principal,
+    *,
+    conversation_id: str | None = None,
+    source: str | None = None,
+    limit: int = 50,
+    before: str | None = None,
+) -> tuple[list[TaskRow], bool]:
+    query = select(TaskRow).where(
+        TaskRow.school_id == principal.school_id,
+        TaskRow.membership_id == principal.membership_id,
     )
+    if conversation_id:
+        query = query.where(TaskRow.conversation_id == conversation_id)
+    if source is not None:
+        query = query.where(TaskRow.source == source)
+    if before:
+        cursor = await get_task_for_principal(session, before, principal)
+        if cursor is None:
+            raise ValueError("invalid_cursor")
+        query = query.where(
+            or_(
+                TaskRow.created_at < cursor.created_at,
+                and_(TaskRow.created_at == cursor.created_at, TaskRow.id < cursor.id),
+            )
+        )
+    result = await session.execute(
+        query.order_by(TaskRow.created_at.desc(), TaskRow.id.desc()).limit(limit + 1)
+    )
+    rows = list(result.scalars().all())
+    has_more = len(rows) > limit
+    return rows[:limit], has_more
+
+
+async def list_events(
+    session: AsyncSession, run_id: str, *, after_seq: int = 0
+) -> list[EventRow]:
+    query = select(EventRow).where(EventRow.run_id == run_id)
+    if after_seq > 0:
+        query = query.where(EventRow.seq > after_seq)
+    result = await session.execute(query.order_by(EventRow.seq.asc()))
     return list(result.scalars().all())
 
 

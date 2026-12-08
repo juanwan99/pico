@@ -38,7 +38,7 @@ except ImportError:
     pass
 
 import app.workbench_daily as workbench_daily  # noqa: PLR0402
-from app import run_service, task_create, usage_page
+from app import conversations_route, run_service, task_create, usage_page
 from app.auth import (
     Principal,
     issue_test_token,
@@ -262,6 +262,7 @@ app.include_router(llm_pass_router)
 app.include_router(ws_proxy_router)
 app.include_router(usage_page.router)
 app.include_router(workbench_daily.router)
+app.include_router(conversations_route.router)
 
 
 # ----- meta / auth -----
@@ -1641,6 +1642,7 @@ class CreateTaskRequest(BaseModel):
     skill_id: str | None = None
     source: task_create.TaskSource = None
     upload_ids: list[str] = Field(default_factory=list)
+    conversation_id: str | None = None
 
 
 def _task_dict(t) -> dict:
@@ -1704,7 +1706,14 @@ async def create_task(
         session, principal, quote_milli=quote_millipoints_from_input_len(len(body.prompt))
     )
     task, run = await task_create.create_task(
-        session, principal, body.title, body.prompt.strip(), body.skill_id, body.source, body.upload_ids
+        session,
+        principal,
+        body.title,
+        body.prompt.strip(),
+        body.skill_id,
+        body.source,
+        body.upload_ids,
+        conversation_id=body.conversation_id,
     )
     return {"task": _task_dict(task), "run": _run_dict(run)}
 
@@ -1712,14 +1721,31 @@ async def create_task(
 @app.get("/v1/tasks")
 async def tasks(
     conversation_id: str | None = None,
+    source: str | None = None,
+    limit: int = Query(default=50, ge=1, le=100),
+    before: str | None = None,
     principal: Principal = Depends(require_scope("ai:read")),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    rows = await run_service.list_tasks(
-        session,
-        principal,
-        conversation_id=conversation_id,
-    )
+    if source is not None and source not in run_service.ALLOWED_TASK_SOURCES:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "task.invalid_source", "message": "source 只支持 mobile 或 sidebar"},
+        )
+    try:
+        rows, has_more = await run_service.list_tasks_page(
+            session,
+            principal,
+            conversation_id=conversation_id,
+            source=source,
+            limit=limit,
+            before=before,
+        )
+    except ValueError:
+        raise HTTPException(
+            status_code=400,
+            detail={"code": "task.invalid_cursor", "message": "无效的分页游标"},
+        ) from None
     latest = await run_service.latest_runs_for_tasks(session, [t.id for t in rows])
     out = []
     for task in rows:
@@ -1746,7 +1772,11 @@ async def tasks(
         else:
             item["latest_run"] = None
         out.append(item)
-    return {"tasks": out}
+    return {
+        "tasks": out,
+        "has_more": has_more,
+        "next_before": out[-1]["id"] if has_more and out else None,
+    }
 
 
 @app.get("/v1/tasks/{task_id}")
@@ -2305,13 +2335,14 @@ async def continue_durable_run(
 @app.get("/v1/runs/{run_id}/events")
 async def run_events(
     run_id: str,
+    after_seq: int = Query(default=0, ge=0),
     principal: Principal = Depends(require_scope("ai:read")),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     run = await run_service.get_run_for_principal(session, run_id, principal)
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
-    events = await run_service.list_events(session, run_id)
+    events = await run_service.list_events(session, run_id, after_seq=after_seq)
     return {"events": [_event_dict(e) for e in events]}
 
 
@@ -2319,15 +2350,21 @@ async def run_events(
 async def stream_run(
     run_id: str,
     request: Request,
+    after_seq: int = Query(default=0, ge=0),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
     principal: Principal = Depends(require_scope("ai:read")),
     session: AsyncSession = Depends(get_session),
 ):
     run = await run_service.get_run_for_principal(session, run_id, principal)
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
+    start_seq = after_seq
+    raw_eid = (last_event_id or "").strip()
+    if raw_eid.isascii() and raw_eid.isdigit():
+        start_seq = max(start_seq, int(raw_eid))
 
     async def gen():
-        last_seq = 0
+        last_seq = start_seq
         terminal = {"succeeded", "failed", "cancelled"}
         while True:
             if await request.is_disconnected():
@@ -2337,11 +2374,12 @@ async def stream_run(
             factory = session_factory()
             async with factory() as s:
                 r = await s.get(RunRow, run_id)
-                events = await run_service.list_events(s, run_id)
+                events = await run_service.list_events(s, run_id, after_seq=last_seq)
                 for e in events:
                     if e.seq > last_seq:
                         last_seq = e.seq
                         yield {
+                            "id": str(e.seq),
                             "event": e.type,
                             "data": json.dumps(_event_dict(e), ensure_ascii=False),
                         }

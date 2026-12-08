@@ -1,0 +1,269 @@
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+from datetime import UTC, datetime
+
+import pytest
+from app import db, openai_compat, run_service
+from app.auth import Principal, issue_test_token
+from app.db import EventRow, RunRow, TaskRow, append_event, init_db, session_factory
+from app.main import app
+from app.settings import get_settings
+from fastapi.testclient import TestClient
+from PIL import Image
+from sqlalchemy import select
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    path = tmp_path / "bridge.db"
+    monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{path}")
+    monkeypatch.setenv("PICO_JWT_SECRET", "test-secret-at-least-32-bytes-long!!")
+    monkeypatch.setenv("PICO_ENV", "development")
+    get_settings.cache_clear()
+    monkeypatch.setattr(db, "_engine", None)
+    monkeypatch.setattr(db, "_Session", None)
+
+    async def no_background(*_args):
+        pass
+
+    monkeypatch.setattr(run_service, "start_run_background", no_background)
+    with TestClient(app) as test_client:
+        yield test_client
+    get_settings.cache_clear()
+
+
+def _headers(school="school-a", member="teacher-a", entry="sidebar.test", scopes=None):
+    token = issue_test_token(school_id=school, membership_id=member, entry=entry, scopes=scopes)
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _principal(school="school-a", member="teacher-a", entry="sidebar.test") -> Principal:
+    return Principal(
+        school_id=school, membership_id=member, scopes=["ai:run", "ai:read"],
+        iss="test", aud="pico", exp=9999999999, raw={"entry": entry},
+    )
+
+
+def _ts(hour: int, minute: int = 0, day: int = 8) -> datetime:
+    return datetime(2026, 12, day, hour, minute, 0, tzinfo=UTC).replace(tzinfo=None)
+
+
+def _task(tid: str, *, school="school-a", member="teacher-a", title="t", **kw) -> TaskRow:
+    return TaskRow(id=tid, school_id=school, membership_id=member, title=title, **kw)
+
+
+def _upload_photo(client: TestClient, headers: dict, name: str = "p.png") -> str:
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode()
+    res = client.post("/v1/files", headers=headers, json={"filename": name, "content_b64": b64})
+    assert res.status_code == 200, res.text
+    return res.json()["id"]
+
+
+def _parse_sse(raw: str) -> list[dict[str, str]]:
+    out = []
+    for block in raw.replace("\r\n", "\n").split("\n\n"):
+        item = {}
+        for line in block.split("\n"):
+            if ":" in line:
+                k, v = line.split(":", 1)
+                item[k.strip()] = v.lstrip()
+        if item:
+            out.append(item)
+    return out
+
+
+def test_events_and_stream_after_seq_cursor(client):
+    owner, other, other_school = _headers(), _headers(member="teacher-b"), _headers(school="school-b")
+
+    async def seed():
+        await init_db()
+        async with session_factory()() as s:
+            s.add_all([_task("t-1", source="mobile"), RunRow(id="r-1", task_id="t-1", status="succeeded", prompt="p")])
+            await s.commit()
+            await append_event(s, "r-1", "run.status", {"status": "running"})
+            await append_event(s, "r-1", "step.note", {"text": "二"})
+            await append_event(s, "r-1", "message.final", {"text": "完成"})
+
+    asyncio.run(seed())
+    assert client.get("/v1/runs/r-1/events", headers=other).status_code == 404
+    assert client.get("/v1/runs/r-1/events", headers=other_school).status_code == 404
+    assert client.get("/v1/runs/r-1/events?after_seq=-1", headers=owner).status_code == 422
+    assert [e["seq"] for e in client.get("/v1/runs/r-1/events", headers=owner).json()["events"]] == [1, 2, 3]
+    assert [e["seq"] for e in client.get("/v1/runs/r-1/events?after_seq=1", headers=owner).json()["events"]] == [2, 3]
+    assert client.get("/v1/runs/r-1/events?after_seq=3", headers=owner).json()["events"] == []
+
+    sse1 = _parse_sse(client.get("/v1/runs/r-1/stream?after_seq=1", headers=owner).text)
+    assert [(e.get("event"), e.get("id")) for e in sse1] == [
+        ("step.note", "2"), ("message.final", "3"), ("stream.end", None),
+    ]
+    sse2 = _parse_sse(client.get("/v1/runs/r-1/stream", headers={**owner, "Last-Event-ID": "2"}).text)
+    assert [(e.get("event"), e.get("id")) for e in sse2] == [("message.final", "3"), ("stream.end", None)]
+    # Non-numeric and raw latin-1 0xb2 ("²") Last-Event-ID must not crash int().
+    sse3 = _parse_sse(
+        client.get("/v1/runs/r-1/stream?after_seq=3", headers={**owner, "Last-Event-ID": "bad"}).text
+    )
+    assert [e.get("event") for e in sse3] == ["stream.end"]
+    assert json.loads(sse3[0]["data"]) == {"status": "succeeded"}
+    latin1 = [(k.encode(), v.encode()) for k, v in owner.items()] + [(b"last-event-id", b"\xb2")]
+    assert [e.get("event") for e in _parse_sse(client.get("/v1/runs/r-1/stream?after_seq=3", headers=latin1).text)] == ["stream.end"]
+
+
+def test_tasks_pagination_same_timestamp_and_cursor_isolation(client):
+    owner = _headers()
+    same_ts, older_ts = _ts(10), _ts(9)
+
+    async def seed():
+        await init_db()
+        async with session_factory()() as s:
+            s.add_all([
+                _task("t-c", source="mobile", created_at=same_ts),
+                _task("t-b", source="mobile", created_at=same_ts),
+                _task("t-a", source="sidebar", created_at=older_ts),
+                _task("t-other", member="teacher-b", source="mobile", created_at=same_ts),
+                _task("t-school-b", school="school-b", source="mobile", created_at=same_ts),
+            ])
+            await s.commit()
+
+    asyncio.run(seed())
+    p1 = client.get("/v1/tasks", params={"limit": 2}, headers=owner).json()
+    assert [t["id"] for t in p1["tasks"]] == ["t-c", "t-b"] and p1["has_more"] is True
+    assert p1["next_before"] == "t-b"
+    p2 = client.get("/v1/tasks", params={"limit": 2, "before": p1["next_before"]}, headers=owner).json()
+    assert [t["id"] for t in p2["tasks"]] == ["t-a"] and p2["has_more"] is False
+    assert p2["next_before"] is None
+
+    assert [t["id"] for t in client.get("/v1/tasks", params={"source": "mobile"}, headers=owner).json()["tasks"]] == ["t-c", "t-b"]
+    assert [t["id"] for t in client.get("/v1/tasks", params={"source": "sidebar"}, headers=owner).json()["tasks"]] == ["t-a"]
+    assert client.get("/v1/tasks", params={"source": "bad"}, headers=owner).status_code == 400
+    for bad_cursor in ("missing-id", "t-other", "t-school-b"):
+        res = client.get("/v1/tasks", params={"before": bad_cursor}, headers=owner)
+        assert res.status_code == 400 and res.json()["detail"]["code"] == "task.invalid_cursor"
+
+    async def check_legacy():
+        async with session_factory()() as s:
+            rows = await run_service.list_tasks(s, _principal())
+            assert isinstance(rows, list) and len(rows) == 3
+
+    asyncio.run(check_legacy())
+
+
+def test_create_task_followup_conversation_and_photo_cap(client):
+    owner, other, other_school = _headers(), _headers(member="teacher-b"), _headers(school="school-b")
+    first = client.post(
+        "/v1/tasks", headers=owner,
+        json={"prompt": "第一轮", "source": "mobile", "upload_ids": [_upload_photo(client, owner)]},
+    )
+    assert first.status_code == 200, first.text
+    cid = first.json()["task"]["conversation_id"]
+
+    dup_photo = _upload_photo(client, owner, "dup.png")
+    dup = client.post(
+        "/v1/tasks", headers=owner,
+        json={"prompt": "重复图", "source": "mobile", "upload_ids": [dup_photo, dup_photo]},
+    )
+    assert dup.status_code == 400 and dup.json()["detail"]["code"] == "upload.invalid"
+
+    follow = client.post(
+        "/v1/tasks", headers=owner,
+        json={"prompt": "继续追问", "source": "mobile", "conversation_id": cid, "upload_ids": [dup_photo]},
+    )
+    assert follow.status_code == 200 and follow.json()["task"]["conversation_id"] == cid
+
+    seven = [_upload_photo(client, owner, f"p{i}.png") for i in range(7)]
+    cap = client.post(
+        "/v1/tasks", headers=owner,
+        json={"prompt": "超上限", "source": "mobile", "conversation_id": cid, "upload_ids": seven},
+    )
+    assert cap.status_code == 400 and cap.json()["detail"]["code"] == "upload.invalid"
+
+    for bad in ("   ", "new", "search", "x" * 129):
+        r = client.post("/v1/tasks", headers=owner, json={"prompt": "坏", "source": "mobile", "conversation_id": bad})
+        assert r.status_code == 400 and r.json()["detail"]["code"] == "task.invalid_conversation"
+
+    async def seed_non_followup():
+        async with session_factory()() as s:
+            s.add_all([
+                _task("t-up-only", title="edu-read · img.png", conversation_id="pending_upload_only"),
+                _task("t-side-only", title="侧栏", source="sidebar", conversation_id="conv-sidebar-only"),
+            ])
+            await s.commit()
+
+    asyncio.run(seed_non_followup())
+    for hdrs, target in (
+        (other, cid), (other_school, cid), (owner, "no-such"),
+        (owner, "pending_upload_only"), (owner, "conv-sidebar-only"),
+    ):
+        r = client.post("/v1/tasks", headers=hdrs, json={"prompt": "越权", "source": "mobile", "conversation_id": target})
+        assert r.status_code == 404 and r.json()["detail"]["code"] == "task.conversation_not_found"
+
+
+def test_sidebar_message_final_and_recent_conversations(client):
+    owner = _headers(entry="sidebar.propose")
+    other = _headers(member="teacher-b", entry="sidebar.propose")
+    other_school = _headers(school="school-b", entry="sidebar.propose")
+    assert client.get("/v1/conversations/recent", headers=owner).json() == {"conversation_id": None, "turns": []}
+    assert client.get("/v1/conversations/recent", params={"source": "evil"}, headers=owner).status_code == 400
+
+    async def seed_and_finalize():
+        p_side, p_test = _principal(entry="sidebar.propose"), _principal(entry="sidebar.test")
+        t1, r1 = await openai_compat._ledger_task_run(
+            principal=p_side, prompt="第一问 [WEB_HITS 检索]", model="m1", conversation_id="conv-1", workspace_id=None,
+        )
+        await openai_compat._finalize_run(
+            r1, status="succeeded", final_text='{"summary":"答复 school-a / teacher-a"}',
+            task_id=t1, user_prompt="第一问 [WEB_HITS 检索]", display_prompt="第一问",
+        )
+        tf, rf = await openai_compat._ledger_task_run(
+            principal=p_side, prompt="失败问", model="m1", conversation_id="conv-1", workspace_id=None,
+        )
+        await openai_compat._finalize_run(rf, status="failed", error="boom", task_id=tf, display_prompt="失败问")
+        tb, rb = await openai_compat._ledger_task_run(
+            principal=p_side, prompt="空白答", model="m1", conversation_id="conv-1", workspace_id=None,
+        )
+        await openai_compat._finalize_run(rb, status="succeeded", final_text="  \n", task_id=tb, display_prompt="空白答")
+        t2, r2 = await openai_compat._ledger_task_run(
+            principal=p_side, prompt="第二问", model="m1", conversation_id="conv-1", workspace_id=None,
+        )
+        async with session_factory()() as s:
+            s.add(RunRow(id="r2-old", task_id=t2, status="succeeded", prompt="第二问", created_at=_ts(8)))
+            await s.commit()
+            await append_event(s, "r2-old", "message.final", {"text": "旧回复"})
+        await openai_compat._finalize_run(
+            r2, status="succeeded", final_text="最新回复", task_id=t2, user_prompt="第二问", display_prompt="第二问",
+        )
+        async with session_factory()() as s:
+            r_t1, r_t2 = await s.get(TaskRow, t1), await s.get(TaskRow, t2)
+            assert r_t1 is not None and r_t2 is not None
+            r_t1.created_at, r_t2.created_at = _ts(10, 0), _ts(10, 1)
+            s.add_all([
+                _task("t-legacy", source="sidebar", conversation_id="conv-legacy", created_at=_ts(0, day=9)),
+                RunRow(id="r-legacy", task_id="t-legacy", status="succeeded", prompt="旧问"),
+            ])
+            await s.commit()
+        td, rd = await openai_compat._ledger_task_run(
+            principal=p_test, prompt="测试问", model="m1", conversation_id="conv-test", workspace_id=None,
+        )
+        await openai_compat._finalize_run(rd, status="succeeded", final_text="测试答", task_id=td)
+        async with session_factory()() as s:
+            assert (await s.get(TaskRow, t1)).source == "sidebar"
+            assert (await s.get(TaskRow, td)).source is None
+            for rid in (rd, rb):
+                evs = (await s.execute(select(EventRow).where(EventRow.run_id == rid, EventRow.type == "message.final"))).scalars().all()
+                assert evs == []
+
+    asyncio.run(seed_and_finalize())
+    recent = client.get("/v1/conversations/recent", headers=owner).json()
+    assert recent["conversation_id"] == "conv-1"
+    assert [t["prompt"] for t in recent["turns"]] == ["第一问", "第二问"]
+    assert "school-a" not in recent["turns"][0]["reply"] and "teacher-a" not in recent["turns"][0]["reply"]
+    assert recent["turns"][1]["reply"] == "最新回复"
+    assert client.get("/v1/conversations/recent", params={"conversation_id": "conv-1"}, headers=other).json() == {
+        "conversation_id": "conv-1", "turns": [],
+    }
+    assert client.get("/v1/conversations/recent", headers=other_school).json() == {"conversation_id": None, "turns": []}

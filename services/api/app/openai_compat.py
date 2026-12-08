@@ -732,6 +732,10 @@ async def _supersede_active_turns(principal: Principal, conversation_id: str | N
     return len(results)
 
 
+def _chat_task_source(principal: Principal) -> str | None:
+    return "sidebar" if entry_of(principal) == "sidebar.propose" else None
+
+
 async def _ledger_task_run(
     *,
     principal: Principal,
@@ -761,6 +765,7 @@ async def _ledger_task_run(
                 title=title,
                 conversation_id=conversation_id,
                 workspace_id=workspace_id,
+                source=_chat_task_source(principal),
             )
         )
         session.add(
@@ -1073,6 +1078,7 @@ async def _finalize_run(
     final_text: str | None = None,
     task_id: str | None = None,
     user_prompt: str | None = None,
+    display_prompt: str | None = None,
     change_proposal: dict | None = None,
     token_usage: dict[str, Any] | None = None,
     bill_to: str | None = None,
@@ -1335,6 +1341,32 @@ async def _finalize_run(
             final_text=final_text,
             user_prompt=user_prompt,
         )
+
+        if final_text and final_text.strip() and run.status == "succeeded":
+            task_row = await session.get(TaskRow, run.task_id)
+            if task_row is not None and task_row.conversation_id and task_row.source == "sidebar":
+                existing_final = await session.execute(
+                    select(EventRow.id)
+                    .where(EventRow.run_id == run_id, EventRow.type == "message.final")
+                    .limit(1)
+                )
+                if existing_final.scalar_one_or_none() is None:
+                    from pico_orchestrator.redact import redact_tenant_text
+
+                    payload: dict[str, str] = {
+                        "text": redact_tenant_text(
+                            final_text,
+                            school_id=task_row.school_id,
+                            membership_id=task_row.membership_id,
+                        )
+                    }
+                    if display_prompt and display_prompt != run.prompt:
+                        payload["prompt"] = redact_tenant_text(
+                            display_prompt,
+                            school_id=task_row.school_id,
+                            membership_id=task_row.membership_id,
+                        )
+                    await append_event(session, run_id, "message.final", payload, commit=False)
 
         await session.commit()
 
@@ -1866,7 +1898,8 @@ async def chat_completions(
     # strip ledger markers from model-visible prompt; project instruction → system
     m_proj = re.search(r"【项目指令：([^】]+)】", raw_prompt)
     project_instruction = m_proj.group(1).strip() if m_proj else ""
-    prompt = _strip_pico_markers(raw_prompt).strip() or raw_prompt
+    user_text = _strip_pico_markers(raw_prompt).strip() or raw_prompt
+    prompt = user_text
     # Left-page hands (edu-core#604): only a sidebar Pi turn whose page reported
     # affordances gets propose_page_mutation. json_only keeps its own envelope.
     page_affordances: list[dict[str, Any]] = []
@@ -2340,6 +2373,7 @@ async def chat_completions(
                     final_text=text,
                     task_id=task_id,
                     user_prompt=prompt,
+                    display_prompt=user_text,
                     token_usage=direct_usage or None,
                     bill_to=_bill_to_for_turn(principal),
                     backend_model=direct_finish.get("model"),
@@ -2414,6 +2448,7 @@ async def chat_completions(
                 final_text=result.final_text,
                 task_id=task_id,
                 user_prompt=prompt,
+                display_prompt=user_text,
                 change_proposal=getattr(result, "change_proposal", None),
                 token_usage=getattr(result, "token_usage", None),
                 bill_to=_bill_to_for_turn(principal),
@@ -2556,6 +2591,7 @@ async def chat_completions(
                     final_text="".join(parts),
                     task_id=task_id,
                     user_prompt=prompt,
+                    display_prompt=user_text,
                     token_usage=stream_usage or None,
                     bill_to=_bill_to_for_turn(principal),
                     backend_model=stream_finish.get("model"),
@@ -2621,6 +2657,7 @@ async def chat_completions(
                     title=prompt[:80],
                     conversation_id=conversation_id,
                     workspace_id=workspace_id,
+                    source=_chat_task_source(principal),
                 )
             )
             from app.db import _utcnow
@@ -2935,6 +2972,7 @@ async def chat_completions(
                     final_text=result.final_text,
                     task_id=task_id,
                     user_prompt=prompt,
+                    display_prompt=user_text,
                     change_proposal=getattr(result, "change_proposal", None),
                     token_usage=getattr(result, "token_usage", None),
                     bill_to=_bill_to_for_turn(principal),
