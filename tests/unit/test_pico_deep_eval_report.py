@@ -218,3 +218,72 @@ def test_checker_delivery_incident_survives_passes(tmp_path, cid, corrupt, overl
     assert all(f in row['redlines'] for f in grade['reliability_failures'])
     csv_row = next(csv.DictReader((tmp_path / 'runs.csv').open()))
     assert csv_row['reliability_clean'] == 'False' and str(out) in report.render_markdown(s)
+
+
+def test_redlines_dedup_preserves_order_unique_items_and_idempotency(tmp_path):
+    # 1. Duplicate billing_overcharges from evidence and grade.reliability_failures
+    dup_a = add(tmp_path, 'CAP3', 'CAP', 1, ok=False, expected='fail_clean',
+                status='failed', billing_overcharges=1)
+    dump(dup_a / 'grade.json', {'ok': False, 'reliability_failures': ['billing_overcharges=1']})
+    # 2. Mixed unique + duplicate redlines in exact first-seen order
+    mixed = add(tmp_path, 'R01', 'R', 1, ok=False, status='failed',
+                billing_overcharges=1, crashes=None, reconciliation_error=1,
+                bills={'a': {'points': 'unknown'}})
+    dump(mixed / 'grade.json', {
+        'ok': False,
+        'reliability_failures': [
+            'billing_overcharges=1',
+            "status='failed', expected succeeded",
+        ],
+    })
+    # 3. Clean run (empty redlines) + interrupted run missing grade.json
+    clean = add(tmp_path, 'R02', 'R', 1, ok=True)
+    interrupted = add(tmp_path, 'DR2', 'D_RESTART', 1, ok=False, expected='pass_or_fail_clean',
+                      status='failed', billing_overcharges=1)
+    (interrupted / 'grade.json').unlink()
+    # 4. Second distinct uid duplicate in same batch
+    dup_b = add(tmp_path, 'DR2', 'D_RESTART', 2, ok=False, expected='pass_or_fail_clean',
+                status='failed', billing_overcharges=1)
+    dump(dup_b / 'grade.json', {'ok': False, 'reliability_failures': ['billing_overcharges=1']})
+
+    raw_before = {
+        p: p.read_text(encoding='utf-8')
+        for d in (dup_a, mixed, clean, interrupted, dup_b)
+        for p in (d / 'evidence.json', d / 'grade.json') if p.exists()
+    }
+
+    cli = driver.cli
+    out_dir = tmp_path / 'out'
+    assert cli.main(['--report-only', '--archive-dir', str(tmp_path),
+                     '--report-out', str(out_dir)]) == 1
+    first_files = {n: (out_dir / n).read_text(encoding='utf-8')
+                   for n in ('summary.json', 'runs.csv', 'report.md')}
+    assert cli.main(['--report-only', '--archive-dir', str(tmp_path),
+                     '--report-out', str(out_dir)]) == 1
+    second_files = {n: (out_dir / n).read_text(encoding='utf-8')
+                    for n in ('summary.json', 'runs.csv', 'report.md')}
+    assert first_files == second_files
+    assert {p: p.read_text(encoding='utf-8') for p in raw_before} == raw_before
+
+    s = json.loads(first_files['summary.json'])
+    assert not s['ok'] and len(s['reliability_incidents']) == 4
+    by_path = {r['archive_path']: r for r in s['runs']}
+    assert by_path[str(dup_a)]['redlines'] == ['billing_overcharges=1']
+    assert by_path[str(dup_a)]['reliability_clean'] is False
+    assert by_path[str(dup_b)]['redlines'] == ['billing_overcharges=1']
+    assert by_path[str(interrupted)]['redlines'] == ['billing_overcharges=1']
+    assert by_path[str(clean)]['redlines'] == [] and by_path[str(clean)]['reliability_clean']
+    assert by_path[str(mixed)]['redlines'] == [
+        'crashes=unknown',
+        'billing_overcharges=1',
+        "status='failed', expected succeeded",
+        'billing unknown',
+        'reconciliation_error=1',
+    ]
+
+    csv_rows = csv.DictReader(first_files['runs.csv'].splitlines())
+    csv_by_path = {r['archive_path']: r for r in csv_rows}
+    assert json.loads(csv_by_path[str(dup_a)]['redlines']) == ['billing_overcharges=1']
+    md_lines = [ln for ln in first_files['report.md'].splitlines() if str(dup_a) in ln]
+    assert md_lines and all(ln.count('billing_overcharges=1') == 1 for ln in md_lines)
+
