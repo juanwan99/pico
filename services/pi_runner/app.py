@@ -689,6 +689,49 @@ async def read_capped(request: Request, cap: int) -> bytes | None:
     return bytes(buf)
 
 
+async def _wait_disconnect(request: Request) -> None:
+    if await request.is_disconnected():
+        return
+    while True:
+        msg = await request.receive()
+        if msg.get("type") == "http.disconnect":
+            return
+
+
+async def _await_or_disconnect(
+    request: Request,
+    coro: Awaitable[Any],
+    on_discard: Callable[[Any], Awaitable[None]],
+) -> tuple[bool, Any]:
+    work = asyncio.create_task(coro)
+    disc = asyncio.create_task(_wait_disconnect(request))
+    try:
+        done, _ = await asyncio.wait({work, disc}, return_when=asyncio.FIRST_COMPLETED)
+        if work in done and disc not in done:
+            disc.cancel()
+            await asyncio.gather(disc, return_exceptions=True)
+            return True, work.result()
+        if not work.done():
+            work.cancel()
+        await asyncio.gather(work, disc, return_exceptions=True)
+        if not work.cancelled() and work.exception() is None:
+            await on_discard(work.result())
+        return False, None
+    except BaseException:
+        disc.cancel()
+        if not work.done():
+            work.cancel()
+        await asyncio.gather(disc, work, return_exceptions=True)
+        if work.done() and not work.cancelled() and work.exception() is None:
+            await on_discard(work.result())
+        raise
+
+
+async def _close_response(resp: httpx.Response) -> None:
+    with contextlib.suppress(Exception):
+        await resp.aclose()
+
+
 def build_proxy_app(runner: Runner) -> FastAPI:
     settings = runner.settings
     app = FastAPI(title="pi-runner proxy", docs_url=None, redoc_url=None, openapi_url=None)
@@ -735,10 +778,18 @@ def build_proxy_app(runner: Runner) -> FastAPI:
         target = f"{settings.upstream}/internal/ws-proxy/{lane}/{run_id}/{path}"
         try:
             upstream = client.build_request(request.method, target, headers=headers, content=body)
-            resp = await client.send(upstream, stream=True)
+            ok, resp = await _await_or_disconnect(
+                request, client.send(upstream, stream=True), _close_response
+            )
         except Exception:  # noqa: BLE001 — any upstream failure is a 502 to the box
             session.proxy_slots.release()
             return _deny("proxy.upstream_unreachable", 502)
+        except BaseException:
+            session.proxy_slots.release()
+            raise
+        if not ok:
+            session.proxy_slots.release()
+            return Response(status_code=499)
 
         async def body_iter():
             try:

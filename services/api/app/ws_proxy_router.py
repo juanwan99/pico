@@ -20,6 +20,8 @@ import json
 import logging
 import os
 from collections import Counter
+from collections.abc import Awaitable, Callable
+from typing import Any
 
 import httpx
 from fastapi import APIRouter, Request, Response
@@ -68,6 +70,64 @@ class _Status(Exception):
         self.headers = headers
 
 
+async def _wait_disconnect(request: Request) -> None:
+    if await request.is_disconnected():
+        return
+    while True:
+        msg = await request.receive()
+        if msg.get("type") == "http.disconnect":
+            return
+
+
+async def _await_or_disconnect(
+    request: Request,
+    coro: Awaitable[Any],
+    on_discard: Callable[[Any], Awaitable[None]],
+) -> tuple[bool, Any]:
+    work = asyncio.create_task(coro)
+    disc = asyncio.create_task(_wait_disconnect(request))
+    try:
+        done, _ = await asyncio.wait({work, disc}, return_when=asyncio.FIRST_COMPLETED)
+        if work in done and disc not in done:
+            disc.cancel()
+            await asyncio.gather(disc, return_exceptions=True)
+            return True, work.result()
+        if not work.done():
+            work.cancel()
+        await asyncio.gather(work, disc, return_exceptions=True)
+        if not work.cancelled() and work.exception() is None:
+            await on_discard(work.result())
+        return False, None
+    except BaseException:
+        disc.cancel()
+        if not work.done():
+            work.cancel()
+        await asyncio.gather(disc, work, return_exceptions=True)
+        if work.done() and not work.cancelled() and work.exception() is None:
+            await on_discard(work.result())
+        raise
+
+
+async def _close_upstream(
+    client: httpx.AsyncClient, resp: httpx.Response | None, release: Callable[[], None]
+) -> None:
+    try:
+        try:
+            if resp is not None:
+                with contextlib.suppress(Exception):
+                    await resp.aclose()
+        finally:
+            with contextlib.suppress(Exception):
+                await client.aclose()
+    finally:
+        release()
+
+
+async def _close_opened(opened: tuple[tuple[Any, ...], int]) -> None:
+    client, resp, _first, _chunks, release = opened[0]
+    await _close_upstream(client, resp, release)
+
+
 async def _open(
     method: str,
     target: str,
@@ -107,11 +167,7 @@ async def _open(
                 break
         return client, resp, first, chunks, release
     except BaseException:
-        with contextlib.suppress(Exception):
-            if resp is not None:
-                await resp.aclose()
-        await client.aclose()
-        release()
+        await _close_upstream(client, resp, release)
         raise
 
 
@@ -126,6 +182,7 @@ async def _stream(
     key: str = "",
     run_id: str | None = None,
     bill_run: str | None = None,
+    request: Request | None = None,
 ) -> Response:
     """Stream upstream back. ``on_done`` runs once the body is fully sent (or failed).
 
@@ -154,9 +211,11 @@ async def _stream(
         return isinstance(exc, httpx.HTTPError)
 
     try:
-        (client, resp, first, chunks, release), attempt = await upstream.race(
-            start, call, relaunch=relaunch
-        )
+        race_coro = upstream.race(start, call, relaunch=relaunch)
+        if request is None:
+            ok, raced = True, await race_coro
+        else:
+            ok, raced = await _await_or_disconnect(request, race_coro, _close_opened)
     except _Status as exc:
         _done()
         logger.warning("ws-proxy upstream %s after %s attempts", exc.status, call.sent)
@@ -185,6 +244,10 @@ async def _stream(
     except BaseException:
         _done()
         raise
+    if not ok:
+        _done()
+        return Response(status_code=499)
+    (client, resp, first, chunks, release), attempt = raced
     if attempt:
         logger.info(
             "ws-proxy retry succeeded attempt=%s target=%s", attempt, target.rsplit("/", 1)[-1]
@@ -202,10 +265,8 @@ async def _stream(
             raise
         finally:
             try:
-                await resp.aclose()
-                await client.aclose()
+                await _close_upstream(client, resp, release)
             finally:
-                release()
                 _done()
 
     out = {k: v for k, v in resp.headers.items() if k.lower() not in _HOP}
@@ -352,6 +413,7 @@ async def ws_llm(run_id: str, path: str, request: Request) -> Response:
             key="" if is_llm_pass(target) else entry.llm_key,
             run_id=run_id,
             bill_run=run_id,
+            request=request,
         )
         if request.method == "POST" and resp.status_code < 400:
             # _stream returns at the relay's first body chunk (run.timing, edu-core#5227).
@@ -443,4 +505,6 @@ async def ws_tool(run_id: str, path: str, request: Request) -> Response:
     body = await request.body()
     if len(body) > MAX_BODY:
         return _deny("proxy.too_large", 413)
-    return await _stream(request.method, f"{entry.tool_url.rstrip('/')}/{path}", headers, body)
+    return await _stream(
+        request.method, f"{entry.tool_url.rstrip('/')}/{path}", headers, body, request=request
+    )
