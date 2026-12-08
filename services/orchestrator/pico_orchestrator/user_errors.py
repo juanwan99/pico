@@ -189,6 +189,8 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         )
     ):
         return "回复中途断了。已经生成的文件还在，可以直接打开；需要的话再发一次。"
+    if c == "true_pi.stream_closed" or "event stream closed before agent_end" in low:
+        return "执行中途断开，可能是服务维护或重启，请再试一次。"
     # Tool timeout codes keep their specific messages below.
     if c not in ("diagram.timeout", "image.timeout", "office.timeout") and (
         c == "timeout" or "timeout" in low or "timed out" in low

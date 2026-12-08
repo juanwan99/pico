@@ -416,3 +416,48 @@ def test_enrich_restart_payload_sets_user_message() -> None:
     assert "重新运行" in p["user_message"]
     assert "owner was lost" not in p["user_message"].lower()
 
+
+def test_true_pi_stream_closed_copy_distinguishes_deliverable_and_leaks_nothing() -> None:
+    raw = "True Pi event stream closed before agent_end"
+    msg_none = user_message_for_error(raw, code="true_pi.stream_closed", has_deliverable=False)
+    assert "断开" in msg_none and "再试一次" in msg_none
+    for forbidden in (
+        "时间上限",
+        "跑了一段时间",
+        "已经生成的文件",
+        "文件还在",
+        "结果里",
+        "Pico",
+        "timeout",
+        "21600",
+    ):
+        assert forbidden not in msg_none
+
+    msg_saved = user_message_for_error(raw, code="true_pi.stream_closed", has_deliverable=True)
+    assert "断开" in msg_saved
+    assert "已经生成的文件" in msg_saved and "结果里" in msg_saved
+    assert "时间上限" not in msg_saved and "跑了一段时间" not in msg_saved
+
+    # Without explicit code, raw stream-closed text still maps honestly.
+    assert user_message_for_error(raw, has_deliverable=False) == msg_none
+
+    # Role / tenant / model / path tokens in raw error never leak or diverge across users.
+    noisy_a = f"{raw} school-alpha member-101 gemini-3.8-flash /srv/work/out.docx"
+    noisy_b = f"{raw} school-beta member-202 deepseek-chat /tmp/box/a.xlsx"
+    assert user_message_for_error(noisy_a, code="true_pi.stream_closed") == msg_none
+    assert user_message_for_error(noisy_b, code="true_pi.stream_closed") == msg_none
+    for secret in ("school-", "member-", "gemini", "deepseek", "/srv", "/tmp"):
+        assert secret not in msg_none
+
+    p_no = enrich_fail_payload(
+        {"status": "failed", "reason": raw, "code": "true_pi.stream_closed"},
+        has_deliverable=False,
+    )
+    p_yes = enrich_fail_payload(
+        {"status": "failed", "reason": raw, "code": "true_pi.stream_closed"},
+        has_deliverable=True,
+    )
+    assert p_no["user_message"] == msg_none
+    assert p_yes["user_message"] == msg_saved
+
+

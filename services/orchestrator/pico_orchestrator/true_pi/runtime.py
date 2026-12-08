@@ -354,12 +354,25 @@ class _FailoverGate:
         self._note = note
         self._held: list[tuple[str, dict[str, Any]]] = []
         self.live = False
-        self.salvage: Callable[[], Awaitable[None]] | None = None
+        self.salvage: Callable[[], Awaitable[list[tuple[str, dict[str, Any]]] | None]] | None = None
 
     async def finish(self) -> None:
         salvage, self.salvage = self.salvage, None
-        if salvage is not None:
-            await salvage()
+        landed = await salvage() if salvage is not None else None
+        if landed and count_write_tool_successes(landed) > 0:
+            self._held = [
+                (
+                    kind,
+                    enrich_fail_payload(
+                        {k: v for k, v in payload.items() if k != "user_message"},
+                        has_deliverable=True,
+                    ),
+                )
+                if kind in {"run.error", "run.status"}
+                and payload.get("code") == "true_pi.stream_closed"
+                else (kind, payload)
+                for kind, payload in self._held
+            ]
         await self.flush()
 
     def discard_attempt(self) -> None:
@@ -908,21 +921,26 @@ async def _run_true_pi_once(
 
             transport.on_queued = _queued
 
-        async def salvage_outputs() -> None:
+        salvaged_landed: list[tuple[str, dict[str, Any]]] = []
+
+        async def salvage_outputs() -> list[tuple[str, dict[str, Any]]]:
             # A turn that stops early still delivers what it already saved.
-            if ws_on:
-                if failover_gate is not None:
-                    failover_gate.salvage = None
-                await _land_workspace_outputs(
-                    transport=transport,
-                    before=ws_before,
-                    since=ws_since,
-                    artifact_store=artifact_store,
-                    principal=principal,
-                    state=state,
-                    emit=emit,
-                    tag=tag,
-                )
+            if not ws_on:
+                return []
+            if failover_gate is not None:
+                failover_gate.salvage = None
+            landed = await _land_workspace_outputs(
+                transport=transport,
+                before=ws_before,
+                since=ws_since,
+                artifact_store=artifact_store,
+                principal=principal,
+                state=state,
+                emit=emit,
+                tag=tag,
+            )
+            salvaged_landed.extend(landed)
+            return landed
 
         async def salvage_failed_attempt() -> None:
             if failover_gate is not None and not failover_gate.live:
@@ -1604,13 +1622,19 @@ async def _run_true_pi_once(
                 state.settled = True
             else:
                 await salvage_failed_attempt()
+                write_basis = (
+                    [*tool_server.trusted_results, *salvaged_landed]
+                    if ws_on and tool_server is not None
+                    else state.tool_results
+                )
                 return await _failed(
                     emit,
-                    code="timeout",
-                    reason=f"True Pi did not settle within {caps.max_seconds}s",
+                    code="true_pi.stream_closed",
+                    reason="True Pi event stream closed before agent_end",
                     state=state,
                     principal=principal,
                     tag=tag,
+                    has_deliverable=count_write_tool_successes(write_basis) > 0,
                 )
 
         # Upstream said this turn failed (quota / provider). Do not succeed blank.
