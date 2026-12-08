@@ -8,9 +8,12 @@ Uses stdlib asyncio only (no extra dependency).
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import secrets
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
@@ -20,6 +23,14 @@ from pico_orchestrator.true_pi.config import ALLOWED_GATEWAY_TOOLS
 from pico_orchestrator.usage_hook import bind_usage_context, entry_of, reset_usage_context
 
 logger = logging.getLogger(__name__)
+
+
+async def _wait_disconnect(reader: asyncio.StreamReader) -> None:
+    try:
+        while await reader.read(1):
+            pass
+    except (OSError, ConnectionError) as exc:
+        logger.debug("true_pi tool_server client disconnect: %s", type(exc).__name__)
 
 
 @dataclass
@@ -36,7 +47,11 @@ class ToolServer:
     ask_timed_out: bool = False
     allow_enter_workspace: bool = False
     workspace_requested: bool = False
+    spend_gate: Callable[[], Awaitable[bool] | bool] | None = None
     _server: asyncio.AbstractServer | None = None
+    _inflight: set[asyncio.Task[Any]] = field(default_factory=set, init=False, repr=False)
+    _closed_code: str | None = field(default=None, init=False, repr=False)
+    _closed_event: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
     invocations: list[tuple[str, dict[str, Any], bool]] = field(default_factory=list)
     # Results as Pico's gateway returned them. Delivery evidence in a
     # workspace box comes from here, not from Pi RPC events (the box can
@@ -59,7 +74,21 @@ class ToolServer:
         logger.info("true_pi tool_server up run_id=%s url=%s", self.run_id, url)
         return url
 
+    async def cancel_inflight(
+        self, *, closing: bool = False, code: str = "run.stopped"
+    ) -> None:
+        if closing:
+            if self._closed_code is None:
+                self._closed_code = code
+            self._closed_event.set()
+        tasks = [task for task in list(self._inflight) if not task.done()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
     async def stop(self) -> None:
+        await self.cancel_inflight(closing=True)
         if self._server is not None:
             self._server.close()
             await self._server.wait_closed()
@@ -99,7 +128,7 @@ class ToolServer:
                 )
                 return
             if method == "POST" and path.startswith("/v1/tool"):
-                await self._tool(writer, headers, body)
+                await self._tool(reader, writer, headers, body)
                 return
             await self._write(writer, 404, {"ok": False, "error": "not found"})
         except Exception as exc:  # noqa: BLE001
@@ -119,6 +148,7 @@ class ToolServer:
 
     async def _tool(
         self,
+        reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
         headers: dict[str, str],
         body: bytes,
@@ -197,6 +227,41 @@ class ToolServer:
                 return
             await self._write(writer, 200, {"ok": True, "tool": name, "result": parked})
             return
+        if self._closed_event.is_set():
+            code = self._closed_code or "run.stopped"
+            self.invocations.append((name, args, False))
+            await self._write(
+                writer,
+                409,
+                {"ok": False, "code": code, "error": "run already stopped", "tool": name},
+            )
+            return
+        if callable(self.spend_gate):
+            blocked = self.spend_gate()
+            if inspect.isawaitable(blocked):
+                blocked = await blocked
+            if blocked:
+                self.invocations.append((name, args, False))
+                await self._write(
+                    writer,
+                    409,
+                    {
+                        "ok": False,
+                        "code": "spend.stop",
+                        "error": "spend cap reached",
+                        "tool": name,
+                    },
+                )
+                return
+            if self._closed_event.is_set():
+                code = self._closed_code or "run.stopped"
+                self.invocations.append((name, args, False))
+                await self._write(
+                    writer,
+                    409,
+                    {"ok": False, "code": code, "error": "run already stopped", "tool": name},
+                )
+                return
         token = bind_usage_context(
             school_id=self.principal.school_id,
             membership_id=self.principal.membership_id,
@@ -207,8 +272,40 @@ class ToolServer:
             emit=self.emit,
             entry=entry_of(self.principal),
         )
+        invoke_task = asyncio.create_task(self.gateway.invoke(self.principal, name, args))
+        self._inflight.add(invoke_task)
+        disc_task = asyncio.create_task(_wait_disconnect(reader))
+        stop_task = asyncio.create_task(self._closed_event.wait())
         try:
-            result = await self.gateway.invoke(self.principal, name, args)
+            done, _ = await asyncio.wait(
+                {invoke_task, disc_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if invoke_task not in done:
+                invoke_task.cancel()
+                await asyncio.gather(invoke_task, return_exceptions=True)
+                self.invocations.append((name, args, False))
+                if stop_task in done and disc_task not in done:
+                    code = self._closed_code or "run.stopped"
+                    with suppress(OSError, ConnectionError):
+                        await self._write(
+                            writer,
+                            409,
+                            {"ok": False, "code": code, "error": "tool cancelled", "tool": name},
+                        )
+                return
+            if invoke_task.cancelled():
+                self.invocations.append((name, args, False))
+                if disc_task not in done:
+                    code = self._closed_code or "tool.cancelled"
+                    with suppress(OSError, ConnectionError):
+                        await self._write(
+                            writer,
+                            409,
+                            {"ok": False, "code": code, "error": "tool cancelled", "tool": name},
+                        )
+                return
+            result = invoke_task.result()
             self.invocations.append((name, args, True))
             self.trusted_results.append((name, result if isinstance(result, dict) else {}))
             await self._write(writer, 200, {"ok": True, "tool": name, "result": result})
@@ -236,6 +333,14 @@ class ToolServer:
                 },
             )
         finally:
+            if not invoke_task.done():
+                invoke_task.cancel()
+                await asyncio.gather(invoke_task, return_exceptions=True)
+            self._inflight.discard(invoke_task)
+            for waiter in (disc_task, stop_task):
+                if not waiter.done():
+                    waiter.cancel()
+            await asyncio.gather(disc_task, stop_task, return_exceptions=True)
             reset_usage_context(token)
 
     async def _write(
@@ -248,6 +353,7 @@ class ToolServer:
             401: "Unauthorized",
             403: "Forbidden",
             404: "Not Found",
+            409: "Conflict",
             500: "Internal Server Error",
         }.get(status, "OK")
         header = (

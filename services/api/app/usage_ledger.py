@@ -1173,21 +1173,47 @@ async def _spent_usage_so_far(session: AsyncSession, run_id: str) -> dict[str, A
     return usage if isinstance(usage, dict) else None
 
 
+def sum_non_llm_millipoints(rows: list[UsageEventRow]) -> tuple[int, bool]:
+    """Sum metered millipoints for non-llm rows using the shared rate card."""
+    from app.points_meter import milli_from_row
+
+    milli = 0
+    saw = False
+    for row in rows:
+        if (row.kind or "").strip().lower() == "llm":
+            continue
+        one = milli_from_row(**_row_meter_kwargs(row))
+        if one is not None:
+            milli += one
+            saw = True
+    return milli, saw
+
+
+async def run_tool_millipoints(principal: Principal, run_id: str) -> int | None:
+    """Metered non-llm millipoints recorded so far for one tenant-scoped run."""
+    rid = (run_id or "").strip()
+    if not rid:
+        return None
+    school = str(getattr(principal, "school_id", "") or "").strip()
+    member = str(getattr(principal, "membership_id", "") or "").strip()
+    if not school or not member:
+        return None
+    from app.db import session_factory
+
+    factory = session_factory()
+    async with factory() as session:
+        rows = await list_usage_events_for_run(session, principal, rid)
+    milli, saw = sum_non_llm_millipoints(rows)
+    return milli if saw else None
+
+
 async def _live_points_view(
     session: AsyncSession, run: Any, rows: list[UsageEventRow]
 ) -> dict[str, Any]:
     """积分 while the run goes: model spend so far + tool rows already metered."""
     from app.points_meter import format_millipoints, milli_from_row
 
-    milli = 0
-    saw = False
-    for row in rows:
-        if (row.kind or "") == "llm":
-            continue
-        one = milli_from_row(**_row_meter_kwargs(row))
-        if one is not None:
-            milli += one
-            saw = True
+    milli, saw = sum_non_llm_millipoints(rows)
     usage = await _spent_usage_so_far(session, run.id)
     fields = extract_token_fields(usage)
     if not fields.tokens_unknown:

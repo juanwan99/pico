@@ -26,17 +26,25 @@ def millipoints_for_usage(usage: dict, model: str) -> int | None:
 
     usage = usage if isinstance(usage, dict) else {}
     return milli_from_row(
-        tokens_unknown=False,
+        tokens_unknown=bool(usage.get("tokens_unknown")),
         total_tokens=usage.get("total_tokens"),
         prompt_tokens=usage.get("prompt_tokens"),
         completion_tokens=usage.get("completion_tokens"),
         extra={
             "cached_tokens": usage.get("cached_tokens"),
             "cache_write_tokens": usage.get("cache_write_tokens"),
+            "bill_to": usage.get("bill_to"),
         },
         kind="llm",
         model=model or None,
     )
+
+
+async def tool_millipoints_for_run(principal: object, run_id: str) -> int | None:
+    """Rate-card sum of metered non-llm tool rows recorded so far for one run."""
+    from app.usage_ledger import run_tool_millipoints
+
+    return await run_tool_millipoints(principal, run_id)  # type: ignore[arg-type]
 
 
 class Settings(BaseSettings):
@@ -313,6 +321,7 @@ class Settings(BaseSettings):
             skill_instruction=skill_instruction,
             max_millipoints=self.pico_run_max_millipoints,
             millipoints_for_usage=millipoints_for_usage,
+            tool_millipoints_for_run=tool_millipoints_for_run,
         )
 
     def short_run_caps(self):
@@ -345,6 +354,7 @@ class Settings(BaseSettings):
             skill_instruction=skill_instruction,
             max_millipoints=self.pico_run_max_millipoints,
             millipoints_for_usage=millipoints_for_usage,
+            tool_millipoints_for_run=tool_millipoints_for_run,
         )
 
     def spend_caps_dict(self) -> dict:

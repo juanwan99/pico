@@ -1029,29 +1029,106 @@ async def _run_true_pi_once(
                 await emit("run.steer", {"text": text[:500], "late": True, **tag})
             full_prompt = "\n\n".join([full_prompt, *continuation.pending])
 
-        # Spend cap (#1104 IN3): priced per model call from turn_end usage.
+        # Spend cap (#1104 IN3, #1581): model usage so far + metered non-llm tool rows.
         spend_cap = max(0, int(getattr(caps, "max_millipoints", 0) or 0))
         pricer = getattr(caps, "millipoints_for_usage", None)
+        tool_pricer = getattr(caps, "tool_millipoints_for_run", None)
         spend_model = str(getattr(caps, "backend_model", "") or "") or str(
             getattr(transport, "model", "") or ""
         )
+        active_provider_now = resolve_provider()
+        personal_turn = active_provider_now is not None and active_provider_now.name == "personal"
         spend_seen = 0
+        llm_milli: int | None = None
+        tool_seen: tuple[int, int, int] | None = None
+        tool_milli: int | None = None
         spent_milli = 0
+        spend_tripped = False
+        spend_lock = asyncio.Lock()
+        spend_wake = asyncio.Event()
 
-        def _spend_exceeded() -> bool:
-            nonlocal spend_seen, spent_milli
-            if spend_cap <= 0 or pricer is None or state.spent_calls == spend_seen:
-                return spent_milli >= spend_cap > 0
-            spend_seen = state.spent_calls
-            try:
-                milli = pricer(state.spent_usage or {}, spend_model)
-            except Exception as exc:  # noqa: BLE001 — pricing must never kill a run
-                logger.warning("true_pi spend price failed: %s", type(exc).__name__)
+        def _llm_bill_to() -> str | None:
+            if personal_turn:
+                return "personal"
+            tagged = str(getattr(principal, "bill_to", "") or "").strip().lower()
+            return tagged or None
+
+        async def _spend_exceeded(*, force_tools: bool = False) -> bool:
+            nonlocal spend_seen, llm_milli, tool_seen, tool_milli, spent_milli
+            if spend_cap <= 0 or (pricer is None and tool_pricer is None):
                 return False
-            if milli is None:
-                return False
-            spent_milli = int(milli)
-            return spent_milli >= spend_cap
+            async with spend_lock:
+                cur_tool_key = (
+                    state.spent_calls,
+                    state.tool_oks,
+                    len(tool_server.invocations) if tool_server is not None else 0,
+                )
+                if (
+                    tool_pricer is not None
+                    and principal is not None
+                    and rid
+                    and (force_tools or tool_seen is None or cur_tool_key != tool_seen)
+                ):
+                    tool_seen = cur_tool_key
+                    try:
+                        tm = await tool_pricer(principal, rid)
+                    except Exception as exc:  # noqa: BLE001 — pricing must never kill a run
+                        logger.warning("true_pi spend tool price failed: %s", type(exc).__name__)
+                    else:
+                        tool_milli = int(tm) if tm is not None else None
+                if state.spent_calls != spend_seen:
+                    spend_seen = state.spent_calls
+                    bill_to = _llm_bill_to()
+                    if bill_to == "personal":
+                        llm_milli = 0
+                    elif pricer is not None:
+                        usage_arg = dict(state.spent_usage or {})
+                        if bill_to and not usage_arg.get("bill_to"):
+                            usage_arg["bill_to"] = bill_to
+                        try:
+                            milli = pricer(usage_arg, spend_model)
+                        except Exception as exc:  # noqa: BLE001 — pricing must never kill a run
+                            logger.warning("true_pi spend price failed: %s", type(exc).__name__)
+                        else:
+                            llm_milli = int(milli) if milli is not None else None
+                if llm_milli is None and tool_milli is None:
+                    spent_milli = 0
+                    return False
+                spent_milli = (llm_milli or 0) + (tool_milli or 0)
+                return spent_milli >= spend_cap
+
+        async def _abort_run(*, closing: bool = False, code: str = "run.stopped") -> None:
+            if tool_server is not None:
+                await tool_server.cancel_inflight(closing=closing, code=code)
+            await client.abort()
+
+        async def _finish_spend_stop() -> RunResult:
+            await _abort_run(closing=True, code="spend.stop")
+            await salvage_outputs()
+            await _spend_exceeded(force_tools=True)
+            return await _spend_stop(
+                emit,
+                millipoints=spent_milli,
+                cap=spend_cap,
+                state=state,
+                principal=principal,
+                tag=tag,
+            )
+
+        async def _check_spend_gate() -> bool:
+            nonlocal spend_tripped
+            if spend_tripped:
+                return True
+            if await _spend_exceeded(force_tools=True):
+                spend_tripped = True
+                spend_wake.set()
+                return True
+            return False
+
+        if tool_server is not None and spend_cap > 0 and (
+            pricer is not None or tool_pricer is not None
+        ):
+            tool_server.spend_gate = _check_spend_gate
 
         from pico_orchestrator import upstream
 
@@ -1160,7 +1237,7 @@ async def _run_true_pi_once(
                     remember_workspace(school_key, member_key, conversation_id)
                 while not state.settled and not stop.is_set():
                     if _hitl_ask_timed_out(transport):
-                        await client.abort()
+                        await _abort_run(closing=True, code="ask.timeout")
                         return await _failed(
                             emit,
                             code="ask.timeout",
@@ -1170,11 +1247,11 @@ async def _run_true_pi_once(
                             tag=tag,
                         )
                     if await is_cancelled():
-                        await client.abort()
+                        await _abort_run(closing=True, code="run.cancelled")
                         await emit("run.status", {"status": "cancelled", **tag})
                         return _result("cancelled", state, principal=principal)
                     if timed_out.is_set() or wall_expired(loop.time(), deadline):
-                        await client.abort()
+                        await _abort_run(closing=True, code="wall.stop")
                         await salvage_outputs()
                         return await _wall_stop(
                             emit,
@@ -1184,17 +1261,8 @@ async def _run_true_pi_once(
                             principal=principal,
                             tag=tag,
                         )
-                    if _spend_exceeded():
-                        await client.abort()
-                        await salvage_outputs()
-                        return await _spend_stop(
-                            emit,
-                            millipoints=spent_milli,
-                            cap=spend_cap,
-                            state=state,
-                            principal=principal,
-                            tag=tag,
-                        )
+                    if spend_tripped or await _spend_exceeded():
+                        return await _finish_spend_stop()
                     # Hung tool (Pi bash has no default timeout): abort the turn,
                     # then the same-session resume below asks for another way.
                     if hang_limit > 0 and hung_at is None:
@@ -1204,7 +1272,7 @@ async def _run_true_pi_once(
                             state.tool_hung = why
                             hung_at = loop.time()
                             open_tools.clear()
-                            await client.abort()
+                            await _abort_run(closing=False, code="tool.cancelled")
                     if hung_at is not None and loop.time() - hung_at >= _HANG_ABORT_GRACE:
                         # Pi never ended the aborted turn: a resume prompt would queue
                         # behind it with no wall clock to stop the wait. Fail instead.
@@ -1228,7 +1296,7 @@ async def _run_true_pi_once(
 
                         state.failover_error = f"{FIRST_TOKEN_STALL} after {int(stall_switch_s)}s"
                     if state.failover_error:
-                        await client.abort()
+                        await _abort_run(closing=True, code="model.unconfigured")
                         await salvage_failed_attempt()
                         return await _failed(
                             emit,
@@ -1256,7 +1324,7 @@ async def _run_true_pi_once(
                             progress_gap=progress_gap,
                             breaker_seconds=breaker_seconds,
                         ):
-                            await client.abort()
+                            await _abort_run(closing=True, code="pi.no_progress")
                             await emit(
                                 "circuit.breaker",
                                 {
@@ -1283,7 +1351,7 @@ async def _run_true_pi_once(
                         logger.warning(
                             "true_pi same step run_id=%s tool=%s x%s", rid, state.same_step, SAME_STEP_LIMIT
                         )
-                        await client.abort()
+                        await _abort_run(closing=True, code=SAME_STEP_CODE)
                         await salvage_failed_attempt()
                         return await _failed(
                             emit,
@@ -1309,7 +1377,17 @@ async def _run_true_pi_once(
                         elif loop.time() - float(transport.plan_first_held_at) >= _PLAN_FIRST_END_GRACE:
                             state.settled = True
                             break
-                    await asyncio.sleep(0.05)
+                    if spend_cap > 0 and tool_server is not None:
+                        wake_task = asyncio.create_task(spend_wake.wait())
+                        try:
+                            await asyncio.wait({wake_task}, timeout=0.05)
+                        finally:
+                            if not wake_task.done():
+                                wake_task.cancel()
+                                with suppress(asyncio.CancelledError):
+                                    await wake_task
+                    else:
+                        await asyncio.sleep(0.05)
             finally:
                 if live is not None:
                     live.open = False
@@ -1331,6 +1409,8 @@ async def _run_true_pi_once(
                     with suppress(Exception):
                         await salvage_failed_attempt()
                     raise consumer.exception()  # type: ignore[misc]
+            if spend_tripped:
+                return await _finish_spend_stop()
             if state.tool_hung and _provider_fail_code(state.provider_error or "") != "model.usage_limit":
                 state.provider_error = state.tool_hung
             return None
@@ -1344,8 +1424,6 @@ async def _run_true_pi_once(
 
         # pico#1331: a personal endpoint's error must reach the teacher at
         # once, not after a same-session retry against the same broken key.
-        active_provider_now = resolve_provider()
-        personal_turn = active_provider_now is not None and active_provider_now.name == "personal"
         budget = 0 if (toolless or personal_turn) else resume_max()
         resume_waited = 0.0
 
@@ -1441,7 +1519,7 @@ async def _run_true_pi_once(
                 can_enter_workspace and tool_server is not None and tool_server.workspace_requested
                 and state.settled and not state.provider_error
                 and not timed_out.is_set() and not wall_expired(loop.time(), deadline)
-                and not await is_cancelled() and not _spend_exceeded()
+                and not await is_cancelled() and not await _spend_exceeded()
             ):
                 pending: list[str] = []
                 if live is not None:
@@ -1499,6 +1577,7 @@ async def _run_true_pi_once(
                 and not wall_expired(loop.time(), deadline)
                 and not _hitl_ask_timed_out(transport)
                 and not await is_cancelled()
+                and not await _spend_exceeded()
             )
 
         from pico_orchestrator.true_pi.self_check import answer_claims_files
@@ -1571,7 +1650,7 @@ async def _run_true_pi_once(
             )
 
         if _hitl_ask_timed_out(transport):
-            await client.abort()
+            await _abort_run(closing=True, code="ask.timeout")
             await salvage_failed_attempt()
             return await _failed(
                 emit,
@@ -1583,13 +1662,13 @@ async def _run_true_pi_once(
             )
 
         if await is_cancelled():
-            await client.abort()
+            await _abort_run(closing=True, code="run.cancelled")
             await salvage_outputs()
             await emit("run.status", {"status": "cancelled", **tag})
             return _result("cancelled", state, principal=principal)
 
         if timed_out.is_set() or wall_expired(loop.time(), deadline):
-            await client.abort()
+            await _abort_run(closing=True, code="wall.stop")
             await salvage_outputs()
             return await _wall_stop(
                 emit,

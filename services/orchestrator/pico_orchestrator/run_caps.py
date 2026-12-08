@@ -56,6 +56,7 @@ def caps_for_tier(
     skill_instruction: str = "",
     max_millipoints: int | None = None,
     millipoints_for_usage=None,
+    tool_millipoints_for_run=None,
 ) -> RunCaps:
     """Build RunCaps for the requested tier.
 
@@ -95,6 +96,7 @@ def caps_for_tier(
         skill_instruction=skill_instruction,
         max_millipoints=max(0, int(max_millipoints or 0)),
         millipoints_for_usage=millipoints_for_usage,
+        tool_millipoints_for_run=tool_millipoints_for_run,
     )
 
 
