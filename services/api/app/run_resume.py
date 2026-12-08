@@ -24,7 +24,7 @@ from sqlalchemy.sql import ColumnElement
 from app.auth import Principal, payer_for
 from app.db import RUN_OWNER_ID, EventRow, RunRow, append_event, lock_sqlite_writer, session_factory
 from app.run_service import _json_dict, _track_inflight
-from app.settings import get_settings, millipoints_for_usage
+from app.settings import get_settings, millipoints_for_usage, tool_millipoints_for_run
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,9 @@ RESTART_PROMPT = (
 TEACHER_NOTE = "服务刚才重启，任务正在从断处接着跑。"
 RUNNER_WAIT_S = 120.0
 # Rebuilt per resume, or too big / not JSON: never stored.
-_CAPS_SKIP = frozenset({"images", "millipoints_for_usage", "outputs_since"})
+_CAPS_SKIP = frozenset(
+    {"images", "millipoints_for_usage", "tool_millipoints_for_run", "outputs_since"}
+)
 _ACTIVE = ("queued", "preparing", "running")
 
 _shutting_down = False
@@ -243,8 +245,9 @@ async def resume_run(run_id: str) -> None:
         known = {f.name for f in fields(RunCaps)}
         caps = RunCaps(**{k: v for k, v in dict(spec["caps"]).items() if k in known})
         started = float(spec.get("started") or 0)
-        # One wall for the whole run, not a fresh one per resume. The spend cap
-        # is per attempt: usage of the killed attempt never reached Pico.
+        # One wall for the whole run, not a fresh one per resume. LLM usage of
+        # the killed attempt never reached Pico; metered tool rows stay tied to
+        # the same run_id and are merged via tool_millipoints_for_run (#1581).
         left = int(caps.max_seconds) - int(time.time() - started)
         if caps.max_seconds > 0 and left <= 0:
             raise RuntimeError("run wall clock used up before restart resume")
@@ -252,6 +255,7 @@ async def resume_run(run_id: str) -> None:
             caps,
             max_seconds=left if caps.max_seconds > 0 else 0,
             millipoints_for_usage=millipoints_for_usage,
+            tool_millipoints_for_run=tool_millipoints_for_run,
             outputs_since=started,
         )
         await _wait_runner()
