@@ -283,7 +283,6 @@ class ToolServer:
             park_coro = ask_user.park(self.run_id, q, args.get("options"), self.emit)
             ok, parked = await self._await_cancellable(reader, writer, name, args, park_coro)
             if not ok:
-                ask_user.cancel(self.run_id)
                 return
             self.invocations.append((name, args, True))
             if str(parked.get("error") or "") == "timeout":
