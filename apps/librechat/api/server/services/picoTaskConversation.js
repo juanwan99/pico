@@ -163,13 +163,14 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
     }
   };
 
+  const batchFilter = (task) => ({ _id: JSON.stringify([user.id, conversationId, task.id || task.latest_run.id]) });
+
   for (let i = 0; i < tasks.length; i++) {
     const task = tasks[i];
     if (legacy?.completed && legacy.runId === task.latest_run.id) {
       continue;
     }
-    const taskKey = task.id || task.latest_run.id;
-    const filter = { _id: JSON.stringify([user.id, conversationId, taskKey]) };
+    const filter = batchFilter(task);
     const existingBatch = await batches.findOne(filter);
     if (existingBatch?.completed) {
       continue;
@@ -286,8 +287,16 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
           { timestamps: false },
         );
         if (appended.matchedCount === 0) {
-          // The conversation was deleted mid-sync: drop what was just written.
+          // The conversation was deleted mid-sync: drop what was just written, and let this turn
+          // and the listed turns after it go with the conversation instead of rebuilding it.
           await deleteByIds(refs);
+          for (const rest of tasks.slice(i)) {
+            await batches.updateOne(
+              batchFilter(rest),
+              { $set: { completed: true }, $setOnInsert: { runId: rest.latest_run.id } },
+              { upsert: true },
+            );
+          }
           return notified;
         }
         if (appended.modifiedCount === 1) markChanged();

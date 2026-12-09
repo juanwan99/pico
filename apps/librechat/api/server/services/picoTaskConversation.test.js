@@ -176,7 +176,12 @@ describe('Pico mobile task conversations', () => {
         }
         return { ...batches.get(_id) };
       },
-      updateOne: async ({ _id }, { $set }) => Object.assign(batches.get(_id), $set),
+      updateOne: async ({ _id }, { $set, $setOnInsert }, options) => {
+        if (!batches.has(_id) && options?.upsert) {
+          batches.set(_id, { ...$setOnInsert });
+        }
+        return Object.assign(batches.get(_id), $set);
+      },
     });
     getConvo.mockImplementation(async (user, id) => {
       const row = conversations.get(`${user}:${id}`);
@@ -635,13 +640,31 @@ describe('Pico mobile task conversations', () => {
       { sort: { createdAt: 1, _id: 1 } },
     );
 
-    // Mid-sync deletion drops matchedCount to 0 -> deletes newly written orphans and leaves batch incomplete.
+    // Mid-sync deletion drops matchedCount to 0 -> deletes newly written orphans and retires the turn.
     conversations.set(`teacher-mongo:${olderConversationId}`, { conversationId: olderConversationId, user: 'teacher-mongo', tenantId: null, messages: [] });
     updateConvo.mockImplementationOnce(async () => ({ upsertedCount: 0, matchedCount: 0, modifiedCount: 0 }));
     core({ tasks: [olderMobile] });
     await sync().expect(200, { created: 0 });
     expect(messages.has(`teacher-mongo:${uuidv5(`${olderRunId}:user`, uuidv5.URL)}`)).toBe(false);
-    expect(batches.get(JSON.stringify(['teacher-mongo', olderConversationId, 'task-0']))?.completed).not.toBe(true);
+    expect(batches.get(JSON.stringify(['teacher-mongo', olderConversationId, 'task-0']))?.completed).toBe(true);
+  });
+
+  it('lets every listed turn go with a conversation deleted mid-sync instead of rebuilding it', async () => {
+    conversations.set(`teacher-mongo:${conversationId}`, { conversationId, user: 'teacher-mongo', tenantId: null, messages: [] });
+    updateConvo.mockImplementationOnce(async () => {
+      conversations.delete(`teacher-mongo:${conversationId}`);
+      return { upsertedCount: 0, matchedCount: 0, modifiedCount: 0 };
+    });
+    core({ tasks: [mobileTurn2, mobile] });
+    await sync().expect(200, { created: 0 });
+    expect(messages.size).toBe(0);
+    for (const key of ['task-1', 'task-2']) {
+      expect(batches.get(JSON.stringify(['teacher-mongo', conversationId, key]))?.completed).toBe(true);
+    }
+    // The next sync must not recreate the deleted conversation rooted at a later turn.
+    await sync().expect(200, { created: 0 });
+    expect(conversations.has(`teacher-mongo:${conversationId}`)).toBe(false);
+    expect(messages.size).toBe(0);
   });
 
   it('relinks after the tail when a conversation appears during first create or an unlinked turn is retried', async () => {
