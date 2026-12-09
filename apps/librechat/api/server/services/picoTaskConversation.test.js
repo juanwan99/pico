@@ -17,7 +17,7 @@ jest.mock('~/models', () => ({
 
 jest.mock('~/server/middleware', () => ({
   requireJwtAuth: (req, _res, next) => {
-    req.user = { id: 'teacher-mongo', eduSchoolId: 'our-school', eduId: 'our-member' };
+    req.user = { id: req.get('x-test-user') || 'teacher-mongo', eduSchoolId: 'our-school', eduId: 'our-member' };
     next();
   },
 }));
@@ -133,6 +133,35 @@ describe('Pico mobile task conversations', () => {
     });
   }
 
+  // Pause the first request to `path` while `during` runs. A sync queued behind this one
+  // cannot finish meanwhile, so stop waiting after `waitMs`.
+  function pauseOnce(path, during, waitMs = 100) {
+    const inner = global.fetch;
+    let paused = false;
+    global.fetch = jest.fn(async (url) => {
+      if (!paused && new URL(url).pathname === path) {
+        paused = true;
+        let timer;
+        await Promise.race([during(), new Promise((resolve) => (timer = setTimeout(resolve, waitMs)))]);
+        clearTimeout(timer);
+      }
+      return inner(url);
+    });
+  }
+
+  function expectSingleChain() {
+    const list = Array.from(messages.entries())
+      .filter(([k, msg]) => k.startsWith('teacher-mongo:') && msg.conversationId === conversationId)
+      .map(([, msg]) => msg);
+    const ids = new Set(list.map((msg) => msg.messageId));
+    const parents = list.map((msg) => msg.parentMessageId);
+    expect(parents.filter((id) => id === Constants.NO_PARENT)).toHaveLength(1);
+    expect(parents.every((id) => id === Constants.NO_PARENT || ids.has(id))).toBe(true);
+    expect(new Set(parents).size).toBe(parents.length);
+    const refs = conversations.get(`teacher-mongo:${conversationId}`).messages.map(String);
+    expect([...refs].sort()).toEqual(list.map((msg) => String(msg._id)).sort());
+  }
+
   beforeEach(() => {
     getOpenAIModels.mockResolvedValue([model, 'other-model']);
     conversations = new Map();
@@ -166,15 +195,15 @@ describe('Pico mobile task conversations', () => {
       const saved = { ...message, _id: existing?._id || (gen === 1 ? message.messageId : `${message.messageId}#${gen}`) };
       messages.set(key, saved); return saved;
     });
-    deleteMessages.mockImplementation(async ({ conversationId: cid, user, messageId }) => {
-      const ids = messageId?.$in || [];
-      for (const mid of ids) {
-        const key = `${user}:${mid}`;
-        if (messages.get(key)?.conversationId === cid) {
+    deleteMessages.mockImplementation(async ({ conversationId: cid, user, _id }) => {
+      let deletedCount = 0;
+      for (const [key, msg] of messages) {
+        if (key.startsWith(`${user}:`) && msg.conversationId === cid && _id.$in.includes(msg._id)) {
           messages.delete(key);
+          deletedCount++;
         }
       }
-      return { deletedCount: ids.length };
+      return { deletedCount };
     });
     updateConvo.mockImplementation(async (key, update) => {
       expect(key).toEqual({
@@ -426,34 +455,59 @@ describe('Pico mobile task conversations', () => {
     expect(conversations.get(`teacher-mongo:${conversationId}`).messages).toHaveLength(4);
   });
 
-  it('creates only one copy across two simultaneous requests and keeps another user separate', async () => {
+  it('serializes concurrent syncs of one user so each turn is imported once', async () => {
     conversations.set(`other-user:${conversationId}`, { title: '别人的对话' });
-    core();
-    let bothWriting;
-    const barrier = new Promise((resolve) => {
-      bothWriting = resolve;
-    });
-    let writes = 0;
-    const arrive = async () => {
-      if (++writes === 2) {
-        bothWriting();
-      }
-      await barrier;
-    };
-    const upsert = updateConvo.getMockImplementation();
-    updateConvo.mockImplementation(async (...args) => {
-      await arrive();
-      return upsert(...args);
-    });
-
-    await Promise.all([sync().expect(200), sync().expect(200)]);
+    core({ tasks: [mobileTurn2, mobile] });
+    let second;
+    pauseOnce(`/v1/runs/${runId}`, () => (second = sync().then((res) => res)));
+    await sync().expect(200, { created: 1 });
+    expect((await second).body).toEqual({ created: 0 });
+    expect(saveMessage).toHaveBeenCalledTimes(4);
     expect(updateConvo).toHaveBeenCalledTimes(2);
     expect(updateConvo.mock.calls[0][2]).toEqual({ upsert: true, timestamps: false });
-    expect(conversations.size).toBe(2);
-    expect(conversations.has(`teacher-mongo:${conversationId}`)).toBe(true);
-    expect(messages.size).toBe(2);
-    expect(Array.from(messages.values())[0].text).toBe('整理备课记录');
+    expectSingleChain();
     expect(conversations.get(`other-user:${conversationId}`).title).toBe('别人的对话');
+  });
+
+  it('does not make another user wait behind a running sync', async () => {
+    core();
+    let otherDone = false;
+    pauseOnce(`/v1/runs/${runId}`, async () => {
+      core({ tasks: [] });
+      await sync().set('x-test-user', 'other-user').expect(200, { created: 0 });
+      otherDone = true;
+    }, 5000);
+    await sync().expect(200, { created: 1 });
+    expect(otherDone).toBe(true);
+  });
+
+  it('keeps one root when a newer sync imports the earlier turn while the first waits on Pico', async () => {
+    core({ tasks: [mobileTurn2] }); // Turn 1 is still running when the first sync lists tasks.
+    let second;
+    pauseOnce(`/v1/runs/${runId2}`, () => {
+      core({ tasks: [mobileTurn2, mobile] });
+      return (second = sync().then((res) => res));
+    });
+    await sync().expect(200);
+    expect((await second).status).toBe(200);
+    expect(messages.size).toBe(4);
+    expectSingleChain();
+  });
+
+  it('re-reads the tree each turn so a desktop reply sent mid-sync is not forked', async () => {
+    const [u1, a1, a2, u3] = [`${runId}:user`, `${runId}:assistant`, `${runId2}:assistant`, `${runId3}:user`].map((s) => uuidv5(s, uuidv5.URL));
+    messages.set(`teacher-mongo:${u1}`, { _id: u1, messageId: u1, parentMessageId: Constants.NO_PARENT, conversationId });
+    messages.set(`teacher-mongo:${a1}`, { _id: a1, messageId: a1, parentMessageId: u1, conversationId });
+    conversations.set(`teacher-mongo:${conversationId}`, { conversationId, user: 'teacher-mongo', tenantId: null, messages: [u1, a1] });
+    batches.set(JSON.stringify(['teacher-mongo', conversationId, 'task-1']), { runId, completed: true });
+    core({ tasks: [mobileTurn3, mobileTurn2, mobile] });
+    pauseOnce(`/v1/runs/${runId3}`, () => {
+      messages.set('teacher-mongo:desk-1', { _id: 'desk-1', messageId: 'desk-1', parentMessageId: a2, conversationId });
+      conversations.get(`teacher-mongo:${conversationId}`).messages.push('desk-1');
+    });
+    await sync().expect(200, { created: 1 });
+    expect(messages.get(`teacher-mongo:${u3}`).parentMessageId).toBe('desk-1');
+    expectSingleChain();
   });
 
   it('creates nothing when the membership has no tasks', async () => {
@@ -590,97 +644,49 @@ describe('Pico mobile task conversations', () => {
     expect(batches.get(JSON.stringify(['teacher-mongo', olderConversationId, 'task-0']))?.completed).not.toBe(true);
   });
 
-  it('reparents loser on concurrent first-create of distinct turns and throws on invalid pagination cursor', async () => {
-    const u1 = uuidv5(`${runId}:user`, uuidv5.URL);
-    const a1 = uuidv5(`${runId}:assistant`, uuidv5.URL);
-    const u2 = uuidv5(`${runId2}:user`, uuidv5.URL);
+  it('relinks after the tail when a conversation appears during first create or an unlinked turn is retried', async () => {
+    const [u1, a1, u2, a2, u3, a3] = [`${runId}:user`, `${runId}:assistant`, `${runId2}:user`, `${runId2}:assistant`, `${runId3}:user`, `${runId3}:assistant`].map((s) => uuidv5(s, uuidv5.URL));
+    const put = (id, parent) => messages.set(`teacher-mongo:${id}`, { _id: id, messageId: id, parentMessageId: parent, conversationId });
+    const order = () => Array.from(messages.values()).map((msg) => msg.messageId);
+    // A conversation created outside the sync between its read and the insert fails the turn.
     updateConvo.mockImplementationOnce(async () => {
-      messages.set(`teacher-mongo:${u1}`, { _id: u1, messageId: u1, parentMessageId: Constants.NO_PARENT, conversationId });
-      messages.set(`teacher-mongo:${a1}`, { _id: a1, messageId: a1, parentMessageId: u1, conversationId });
+      put(u1, Constants.NO_PARENT); put(a1, u1);
       conversations.set(`teacher-mongo:${conversationId}`, { conversationId, user: 'teacher-mongo', tenantId: null, messages: [u1, a1] });
       return { upsertedCount: 0, matchedCount: 1, modifiedCount: 0 };
     });
     core({ tasks: [mobileTurn2] });
+    await sync().expect(500, { error: 'pico_task_conversations_sync_failed', created: 0 });
     await sync().expect(200, { created: 1 });
-    const a2 = uuidv5(`${runId2}:assistant`, uuidv5.URL);
     expect(messages.get(`teacher-mongo:${u2}`).parentMessageId).toBe(a1);
-    expect(Array.from(messages.keys()).map((k) => k.split(':')[1])).toEqual([u1, a1, u2, a2]);
+    expect(order()).toEqual([u1, a1, u2, a2]);
+    expectSingleChain();
 
-    // Retrying an unlinked turn saved with NO_PARENT/dangling parent recreates it after the current tail.
-    const u3 = uuidv5(`${runId3}:user`, uuidv5.URL);
-    const a3 = uuidv5(`${runId3}:assistant`, uuidv5.URL);
-    const before = new Map([
-      [`teacher-mongo:${u3}`, { _id: u3, messageId: u3, parentMessageId: Constants.NO_PARENT, conversationId }],
-      [`teacher-mongo:${a3}`, { _id: a3, messageId: a3, parentMessageId: u3, conversationId }],
+    // Retrying an unlinked turn saved with NO_PARENT recreates it after the current tail.
+    messages = new Map([
+      [`teacher-mongo:${u3}`, { _id: 'oid-u3-old', messageId: u3, parentMessageId: Constants.NO_PARENT, conversationId }],
+      [`teacher-mongo:${a3}`, { _id: 'oid-a3-old', messageId: a3, parentMessageId: u3, conversationId }],
       ...messages,
     ]);
-    messages = before;
     core({ tasks: [mobileTurn3] });
     await sync().expect(200, { created: 1 });
     expect(messages.get(`teacher-mongo:${u3}`).parentMessageId).toBe(a2);
-    expect(Array.from(messages.keys()).map((k) => k.split(':')[1]).slice(-2)).toEqual([u3, a3]);
+    expect(messages.get(`teacher-mongo:${u3}`)._id).not.toBe('oid-u3-old');
+    expect(order().slice(-2)).toEqual([u3, a3]);
+    expectSingleChain();
 
     core({ taskPages: { '/v1/tasks?source=mobile&limit=100': { tasks: [mobile], has_more: true, next_before: null } } });
     await sync().expect(502, { error: 'pico_upstream_unavailable', created: 0 });
   });
 
-  it('reloads existingMsgs after skipping a batch completed mid-sync or matching concurrent upsert refs', async () => {
-    const u1 = uuidv5(`${runId}:user`, uuidv5.URL);
-    const a1 = uuidv5(`${runId}:assistant`, uuidv5.URL);
-    const u2 = uuidv5(`${runId2}:user`, uuidv5.URL);
-    const a2 = uuidv5(`${runId2}:assistant`, uuidv5.URL);
-    const u3 = uuidv5(`${runId3}:user`, uuidv5.URL);
-    updateConvo.mockImplementationOnce(async () => {
-      for (const [id, parent] of [[u1, Constants.NO_PARENT], [a1, u1], [u2, a1], [a2, u2]]) {
-        messages.set(`teacher-mongo:${id}`, { _id: id, messageId: id, parentMessageId: parent, conversationId });
-      }
-      conversations.set(`teacher-mongo:${conversationId}`, {
-        conversationId, user: 'teacher-mongo', tenantId: null, messages: [u1, a1, u2, a2],
-      });
-      batches.set(JSON.stringify(['teacher-mongo', conversationId, 'task-2']), { runId: runId2, completed: true });
-      return { upsertedCount: 0, matchedCount: 1, modifiedCount: 0 };
-    });
-    core({ tasks: [mobileTurn3, mobileTurn2, mobile] });
+  it('recreates an orphan turn 2 saved before turn 1 after the first create', async () => {
+    const [u1, a1, u2, a2] = [`${runId}:user`, `${runId}:assistant`, `${runId2}:user`, `${runId2}:assistant`].map((s) => uuidv5(s, uuidv5.URL));
+    messages.set(`teacher-mongo:${u2}`, { _id: 'oid-u2-old', messageId: u2, parentMessageId: Constants.NO_PARENT, conversationId });
+    messages.set(`teacher-mongo:${a2}`, { _id: 'oid-a2-old', messageId: a2, parentMessageId: u2, conversationId });
+    core({ tasks: [mobileTurn2, mobile] });
     await sync().expect(200, { created: 1 });
-    expect(messages.get(`teacher-mongo:${u3}`).parentMessageId).toBe(a2);
-  });
-
-  it('recreates orphan turn-2 after first-create, skips rebuilt linked _ids, refreshes refs[1], and invalidates cache on modifiedCount=0', async () => {
-    const [u1, a1, u2, a2, u3, a3] = [`${runId}:user`, `${runId}:assistant`, `${runId2}:user`, `${runId2}:assistant`, `${runId3}:user`, `${runId3}:assistant`].map((s) => uuidv5(s, uuidv5.URL));
-    const put = (id, _id, parent) => messages.set(`teacher-mongo:${id}`, { _id, messageId: id, parentMessageId: parent, conversationId });
-    const reset = () => { conversations.clear(); messages.clear(); batches.clear(); };
-    // 1) Orphan turn-2 saved before turn-1 is recreated after first-create of turn-1.
-    put(u2, 'oid-u2-old', Constants.NO_PARENT); put(a2, 'oid-a2-old', u2);
-    core({ tasks: [mobileTurn2, mobile] }); await sync().expect(200, { created: 1 });
     expect(messages.get(`teacher-mongo:${u2}`).parentMessageId).toBe(a1);
     expect(messages.get(`teacher-mongo:${u2}`)._id).not.toBe('oid-u2-old');
-    expect(Array.from(messages.keys()).map((k) => k.split(':')[1])).toEqual([u1, a1, u2, a2]);
-    // 2) Concurrent first-create loser checks rebuilt current _ids: skips delete/append when linked.
-    reset();
-    updateConvo.mockImplementationOnce(async () => {
-      put(u1, 'oid-u1', Constants.NO_PARENT); put(a1, 'oid-a1', u1); put(u2, 'oid-u2-r', a1); put(a2, 'oid-a2-r', u2);
-      conversations.set(`teacher-mongo:${conversationId}`, { conversationId, user: 'teacher-mongo', tenantId: null, messages: ['oid-u1', 'oid-a1', 'oid-u2-r', 'oid-a2-r'] });
-      return { upsertedCount: 0, matchedCount: 1, modifiedCount: 0 };
-    });
-    core({ tasks: [mobileTurn2] }); await sync().expect(200, { created: 0 });
-    expect(conversations.get(`teacher-mongo:${conversationId}`).messages).toEqual(['oid-u1', 'oid-a1', 'oid-u2-r', 'oid-a2-r']);
-    // 2b) curSubtree > 2 with rebuilt assistant appends live curAsst._id instead of stale deleted ref.
-    reset();
-    updateConvo.mockImplementationOnce(async () => {
-      put(u1, 'oid-u1', Constants.NO_PARENT); put(a1, 'oid-a1', u1); put(u2, 'oid-u2-l', Constants.NO_PARENT); put(a2, 'oid-a2-l', u2); put('desk-r', 'oid-dr', a2);
-      conversations.set(`teacher-mongo:${conversationId}`, { conversationId, user: 'teacher-mongo', tenantId: null, messages: ['oid-u1', 'oid-a1'] });
-      return { upsertedCount: 0, matchedCount: 1, modifiedCount: 0 };
-    });
-    core({ tasks: [mobileTurn2] }); await sync().expect(200, { created: 1 });
-    expect(conversations.get(`teacher-mongo:${conversationId}`).messages).toEqual(['oid-u1', 'oid-a1', 'oid-u2-l', 'oid-a2-l']);
-    // 3) appendRefs with modifiedCount=0 invalidates existingMsgs so turn-3 attaches to desktop tail.
-    batches.delete(JSON.stringify(['teacher-mongo', conversationId, 'task-2']));
-    conversations.get(`teacher-mongo:${conversationId}`).messages = ['oid-u1', 'oid-a1'];
-    updateConvo.mockImplementationOnce(async () => {
-      conversations.get(`teacher-mongo:${conversationId}`).messages.push('oid-u2-l', 'oid-a2-l', 'oid-d2'); put('desk-2', 'oid-d2', 'desk-r');
-      return { upsertedCount: 0, matchedCount: 1, modifiedCount: 0 };
-    });
-    core({ tasks: [mobileTurn3, mobileTurn2] }); await sync().expect(200, { created: 1 });
-    expect([messages.get(`teacher-mongo:${u3}`).parentMessageId, messages.get(`teacher-mongo:${a3}`).parentMessageId]).toEqual(['desk-2', u3]);
+    expect(Array.from(messages.values()).map((msg) => msg.messageId)).toEqual([u1, a1, u2, a2]);
+    expectSingleChain();
   });
 });
