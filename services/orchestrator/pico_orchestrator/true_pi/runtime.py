@@ -408,6 +408,9 @@ async def run_true_pi_agent(
         if (
             gate.live
             or last.status in {"succeeded", "cancelled"}
+            # pi-runner named the cause (box killed, restart, limit): the next
+            # model would land in the same place (#1595).
+            or (last.code or "").startswith("runner.")
             or not should_failover(last, first=i == 0, relay=upstream.upstream_error(rid))
         ):
             await gate.finish()

@@ -806,6 +806,67 @@ async def test_run_fails_with_the_runner_code(make: Any, fail_code: str, old_cod
             assert word not in payload["user_message"]
 
 
+async def test_runner_restart_in_line_keeps_its_code_through_the_model_loop(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """pi-runner restarts while the run waits in line: websockets raises its own
+    ConnectionClosedError, the words say "connection", and still the run ends as
+    runner.restart on the head model; a second model would hit the same restart."""
+    from unittest.mock import AsyncMock
+
+    from pico_orchestrator import brain_ha, provider
+    from pico_orchestrator.true_pi import runner, runtime
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    config = provider.ProviderConfig(
+        name="openai", base_url="https://gateway.example/v1", api_key="test", model="head",
+    )
+    monkeypatch.setattr(provider, "resolve_provider", lambda: config)
+    monkeypatch.setattr(runtime, "resolve_provider", lambda: config)
+    monkeypatch.setattr(brain_ha, "brain_candidates", lambda *a, **kw: ["head", "backup"])
+    monkeypatch.setattr(runtime, "box_mode_for", lambda *a, **kw: True)
+    monkeypatch.setattr(runtime, "persist_memory_dir", lambda **kw: None)
+    monkeypatch.setattr(runtime.ToolServer, "start", AsyncMock(return_value="https://tools.example"))
+    monkeypatch.setattr(runtime.ToolServer, "stop", AsyncMock())
+    starts: list[str] = []
+
+    class InLine(FakeTransport):
+        def __init__(self, **kwargs: Any) -> None:
+            super().__init__(scripted=[], assistant_text="")
+            self.model = kwargs["model"]
+
+        def prepare_agent_home(self) -> None:
+            return None
+
+        async def start(self) -> None:
+            starts.append(self.model)
+            exc = ConnectionClosedError(Close(1012, "service restart"), None)
+            # What RunnerTransport.start does with it while waiting for ready.
+            if runner._runner_restarted(exc):
+                self.fail_code = runner.RESTART_CODE
+            raise exc
+
+    monkeypatch.setattr(runner, "RunnerTransport", InLine)
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        return None
+
+    result = await runtime.run_true_pi_agent(
+        prompt="做一份进度文档",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(backend_model="head", min_artifacts=0, max_seconds=60),
+        session_dir=tmp_path,
+        run_id="restart-in-line",
+    )
+    assert starts == ["head"]
+    assert result.status == "failed"
+    assert result.code == "runner.restart"
+    assert "ConnectionClosedError" in (result.error or "")
+
+
 async def test_fake_transport_without_runner_keeps_old_codes() -> None:
     events: list[tuple[str, dict[str, Any]]] = []
 
@@ -898,7 +959,7 @@ async def test_upstream_error_fails_with_its_own_code(
 # --- teacher cancel: run.status says so and that it is not retryable -----------------
 
 
-def test_cancelled_status_carries_retryable_and_owner_only() -> None:
+def test_cancelled_status_carries_code_flags_and_teacher_words() -> None:
     out = ue.enrich_fail_payload({"status": "cancelled", "code": "cancelled"})
     assert out == {
         "status": "cancelled",
@@ -906,7 +967,8 @@ def test_cancelled_status_carries_retryable_and_owner_only() -> None:
         "retryable": False,
         "owner": "teacher_cancel",
     }
-    assert ue.cancelled_status() == out
+    # The timeline shows the code name when user_message is missing.
+    assert ue.cancelled_status() == {**out, "user_message": ue._CANCELLED_TEXT}
     assert ue.enrich_fail_payload({"status": "cancelled"}) == {"status": "cancelled"}
 
 
@@ -943,7 +1005,7 @@ async def test_true_pi_cancel_status_carries_code() -> None:
     assert result.status == "cancelled"
     (status,) = [p for k, p in events if k == "run.status"]
     _cancelled_flags(status)
-    assert "user_message" not in status
+    assert status["user_message"] == ue._CANCELLED_TEXT
 
 
 @pytest.fixture

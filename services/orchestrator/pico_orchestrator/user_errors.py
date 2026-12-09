@@ -203,8 +203,10 @@ FAIL_CODES: dict[str, FailCode] = {
 
 
 def cancelled_status(**extra: object) -> dict:
-    """``run.status`` for a run the teacher stopped: its code, not retryable."""
-    return enrich_fail_payload({"status": "cancelled", "code": "cancelled", **extra})
+    """``run.status`` for a run the teacher stopped: its code and words, not retryable."""
+    return enrich_fail_payload(
+        {"status": "cancelled", "code": "cancelled", "user_message": _CANCELLED_TEXT, **extra}
+    )
 
 
 def is_input_too_long(raw: str | None) -> bool:
@@ -464,7 +466,7 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
 def enrich_fail_payload(payload: dict, *, has_deliverable: bool = False) -> dict:
     """Failed run.status / run.error payloads expose user_message; a registered code
     also adds retryable / owner from FAIL_CODES (pico#1595), on a cancelled
-    run.status too (its words stay the UI's own)."""
+    run.status too."""
     from pico_orchestrator.redact import redact_tenant_text
 
     out = dict(payload)

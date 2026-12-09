@@ -538,6 +538,7 @@ async def test_runtime_stop_while_queued_cancels(monkeypatch) -> None:
             "code": "cancelled",
             "retryable": False,
             "owner": "teacher_cancel",
+            "user_message": "云端任务已停止。需要结果时可点「重新运行」。",
             "runtime": "pi-true",
         },
     ) in events
