@@ -9,6 +9,7 @@ the table turns this file red.
 from __future__ import annotations
 
 import ast
+import json
 import re
 from pathlib import Path
 
@@ -45,6 +46,10 @@ NO_RUN_CODE = (
 
 # After "ready" a runner error frame becomes the run's failure code.
 _RUNNER_FRAME = re.compile(r'\bsend\(\{"type":\s*"error",\s*"code":\s*"([^"]+)"')
+# Tool-result codes are not run codes: these hand their code to the tool server,
+# which answers the tool calls still open with it (409 ``{"code": …}``) and the
+# tool card words it. The run's own code is written on its own.
+_TOOL_RESULT_CALLS = {"_abort_run", "cancel_inflight"}
 
 OWNERS = {"infra", "model_upstream", "tool", "teacher_cancel", "budget_limit", "input"}
 CODE_LEAKS = ("超时", "时间上限", "21600", "Pico")
@@ -69,13 +74,24 @@ def _is_code_name(name: str) -> bool:
     return name == "code" or name.endswith("_CODE")
 
 
+def _call_name(node: ast.Call) -> str:
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return func.id if isinstance(func, ast.Name) else ""
+
+
 def fail_code_literals(source: str) -> set[str]:
-    """Codes a module can write: ``code=…`` arguments and defaults, ``"code": …`` keys,
-    ``code = …`` / ``*_CODE = …`` names, returns of ``*_code()`` helpers, runner frames."""
+    """Codes a module can write: ``code=…`` arguments and defaults (not of
+    ``_TOOL_RESULT_CALLS``), ``"code": …`` keys, ``code = …`` / ``*_CODE = …`` names,
+    returns of ``*_code()`` helpers, runner frames."""
     found = {m.group(1) for m in _RUNNER_FRAME.finditer(source)}
     for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.keyword) and node.arg == "code":
-            found |= _strings(node.value)
+        if isinstance(node, ast.Call):
+            if _call_name(node) not in _TOOL_RESULT_CALLS:
+                for kw in node.keywords:
+                    if kw.arg == "code":
+                        found |= _strings(kw.value)
         elif isinstance(node, ast.Dict):
             for key, value in zip(node.keys, node.values, strict=True):
                 if isinstance(key, ast.Constant) and key.value == "code":
@@ -92,7 +108,7 @@ def fail_code_literals(source: str) -> set[str]:
                 *zip(args.kwonlyargs, args.kw_defaults, strict=True),
             ]
             for arg, default in pairs:
-                if arg.arg == "code":
+                if arg.arg == "code" and node.name not in _TOOL_RESULT_CALLS:
                     found |= _strings(default)
             if node.name.endswith("_code"):
                 for ret in ast.walk(node):
@@ -150,6 +166,66 @@ async def _y(emit, transport, code: str = "made.up_six"):
         "made.up_eight",
         "made.up_nine",
     }
+
+
+def test_guard_skips_tool_result_codes() -> None:
+    source = '''
+async def _abort_run(*, closing: bool = False, code: str = "made.up_default") -> None:
+    await tool_server.cancel_inflight(closing=closing, code="made.up_forward")
+
+async def _x():
+    await _abort_run(closing=False, code="made.up_tool")
+'''
+    assert fail_code_literals(source) == set()
+
+
+async def _tool_card_message(code: str, raw: str) -> str:
+    """Words on the tool card for a failed gateway tool result ``{"error": raw, "code": code}``."""
+    from pico_orchestrator.true_pi.client import RpcEvent
+    from pico_orchestrator.true_pi.events import EventMapState, map_event
+
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind: str, payload: dict) -> None:
+        events.append((kind, payload))
+
+    state = EventMapState()
+    body = json.dumps({"error": raw, "code": code, "tool": "workspace_write_file"})
+    await map_event(RpcEvent({"type": "agent_start"}), emit=emit, state=state)
+    await map_event(
+        RpcEvent(
+            {
+                "type": "tool_execution_end",
+                "toolName": "workspace_write_file",
+                "toolCallId": "x",
+                "isError": True,
+                "result": {"content": [{"type": "text", "text": body}]},
+            }
+        ),
+        emit=emit,
+        state=state,
+    )
+    (result,) = [p for kind, p in events if kind == "tool.result"]
+    assert result["code"] == code
+    return result["user_message"]
+
+
+# _abort_run's code (spend.stop, model.unconfigured, …) or the server's own
+# tool.cancelled / run.stopped, with the tool server's own words.
+@pytest.mark.parametrize("code", ["tool.cancelled", "run.stopped", "spend.stop", "model.unconfigured"])
+async def test_tool_stopped_with_the_run_keeps_its_card_copy(code: str) -> None:
+    """The tool server answers a tool call still open when the run stops with 409
+    ``{"code": …, "error": "tool cancelled"}``; that code reaches
+    ``user_message_for_error`` from the tool card, not from a run."""
+    msg = await _tool_card_message(code, "tool cancelled")
+    assert msg == "云端任务已停止。需要结果时可点「重新运行」。"
+
+
+@pytest.mark.parametrize("code", ["spend.stop", "true_pi.assistant_error"])
+async def test_other_cancelled_words_are_still_relayed(code: str) -> None:
+    msg = await _tool_card_message(code, "request cancelled")
+    assert "request cancelled" in msg
+    assert "云端任务已停止" not in msg
 
 
 def test_modules_that_word_failures_are_all_classified() -> None:

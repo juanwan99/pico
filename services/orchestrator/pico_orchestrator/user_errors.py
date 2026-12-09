@@ -174,9 +174,6 @@ FAIL_CODES: dict[str, FailCode] = {
     "model.unconfigured": FailCode(OWNER_MODEL, False),
     "pi.empty_response": FailCode(OWNER_MODEL, True, _EMPTY_REPLY_TEXT),
     "tool.write_failed": FailCode(OWNER_TOOL, True),
-    # Answers to a tool call still open when the run stops or skips it.
-    "tool.cancelled": FailCode(OWNER_TOOL, True),
-    "run.stopped": FailCode(OWNER_TOOL, False),
     "delivery.missing_artifact": FailCode(OWNER_TOOL, True),
     "delivery.self_check": FailCode(OWNER_TOOL, True),
     "true_pi.extension_error": FailCode(OWNER_TOOL, False),
@@ -309,7 +306,9 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         and ("timeout" in low or "timed out" in low)
     ):
         return _WALL_TEXT
-    if guess and "cancelled" in low:
+    # "tool cancelled" is our tool server's own 409 for a tool open when the run
+    # stopped, whatever stop code it carries: not a guess.
+    if (guess or low == "tool cancelled") and "cancelled" in low:
         # Distinct from input-bar「停止生成」(screen-only): this is ledger cancel.
         return _CANCELLED_TEXT
     if c.startswith("diagram.") or "结构图" in text:
