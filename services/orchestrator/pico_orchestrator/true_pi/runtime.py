@@ -117,6 +117,8 @@ SAME_STEP_STEER = (
 )
 # pico#1602: Pi's overflow recovery failed, or a compaction left an empty summary.
 COMPACTION_FAIL_CODE = "context.compaction_failed"
+# pico#1604: the last reply was cut at the single-reply output limit and Pi did not retry it.
+TRUNCATED_CODE = "output.truncated"
 
 
 def _same_key(value: Any) -> str:
@@ -1715,6 +1717,8 @@ async def _run_true_pi_once(
             return (
                 state.settled
                 and not state.provider_error
+                # pico#1604: a cut reply fails below; checking it would prompt one more round.
+                and state.last_stop != "length"
                 and not timed_out.is_set()
                 and not wall_expired(loop.time(), deadline)
                 and not _hitl_ask_timed_out(transport)
@@ -1892,6 +1896,25 @@ async def _run_true_pi_once(
                 state=state,
                 principal=principal,
                 tag=tag,
+            )
+
+        if state.last_stop == "length":
+            # pico#1604: a half reply is not a delivery, and the cause of any missing
+            # file below. Its text stays in final_text, saved files stay in the results.
+            await salvage_failed_attempt()
+            write_basis = (
+                [*tool_server.trusted_results, *salvaged_landed]
+                if ws_on and tool_server is not None
+                else state.tool_results
+            )
+            return await _failed(
+                emit,
+                code=TRUNCATED_CODE,
+                reason="最后一条回复到了单次输出上限",
+                state=state,
+                principal=principal,
+                tag=tag,
+                has_deliverable=count_write_tool_successes(write_basis) > 0,
             )
 
         # Pull assistant text if event map did not capture it.
