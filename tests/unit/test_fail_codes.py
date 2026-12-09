@@ -367,3 +367,65 @@ def test_box_killed_and_restart_copy_differ() -> None:
 def test_runner_restart_copy_keeps_saved_files_hint() -> None:
     msg = ue.user_message_for_error(None, code="runner.restart", has_deliverable=True)
     assert "已经生成的文件" in msg
+
+
+# --- the main bubble of a failed run --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("code", "raw"),
+    [
+        ("true_pi.rpc_error", "Request timed out."),
+        ("true_pi.assistant_error", "terminated"),
+    ],
+)
+async def test_failed_run_main_bubble_is_worded_by_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str, raw: str
+) -> None:
+    """A failed run without text gets an error ``message.final`` (the main
+    bubble); it must say what the event stream says for the same code, not
+    guess from the raw words (#1578: a model timeout read as the time cap)."""
+    from app import db as db_mod
+    from app.auth import Principal
+    from app.db import EventRow, RunRow, TaskRow, init_db, new_id
+    from app.run_service import _finish_run
+    from app.settings import get_settings
+    from pico_orchestrator.run_types import RunResult
+    from sqlalchemy import select
+
+    monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'final.db'}")
+    get_settings.cache_clear()
+    db_mod._engine = None
+    db_mod._Session = None
+    await init_db()
+    factory = db_mod.session_factory()
+    task_id, run_id = new_id(), new_id()
+    async with factory() as session:
+        session.add(TaskRow(id=task_id, school_id="school-a", membership_id="m-a", title="t"))
+        session.add(
+            RunRow(id=run_id, task_id=task_id, status="running", prompt="写", model="pico-fast")
+        )
+        await session.commit()
+    principal = Principal(
+        school_id="school-a", membership_id="m-a", iss="edu", aud="pico",
+        scopes=["ai:run"], exp=0, raw={},
+    )
+
+    await _finish_run(
+        run_id,
+        principal,
+        RunResult(status="failed", final_text="", error=raw, code=code),
+        is_mobile=False,
+    )
+
+    async with factory() as session:
+        rows = (
+            await session.scalars(
+                select(EventRow).where(
+                    EventRow.run_id == run_id, EventRow.type == "message.final"
+                )
+            )
+        ).all()
+    texts = [json.loads(r.payload_json)["text"] for r in rows]
+    assert texts == [ue.user_message_for_error(raw, code=code)]
+    assert "时间上限" not in texts[0]
