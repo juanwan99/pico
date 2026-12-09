@@ -6,6 +6,7 @@ Internal logs/events may keep raw detail; UI should prefer `user_message`.
 from __future__ import annotations
 
 import re
+from typing import NamedTuple
 
 from pico_orchestrator.teacher_text import teacher_safe
 from pico_orchestrator.upstream import BUSY_TEXT
@@ -99,10 +100,113 @@ def wall_stop_teacher_text(*, max_seconds: int, has_deliverable: bool = False) -
     return _with_deliverable_hint(msg, has_deliverable)
 
 
+_WALL_TEXT = wall_stop_teacher_text(max_seconds=0)
+_WAIT_TEXT = "等了太久没有回应，请再发一次。不是你的问题写错。"
+_INPUT_TOO_LONG_TEXT = "输入过长。请缩短问题后重试；系统不会静默截断后继续执行。"
+_ASK_TIMEOUT_TEXT = "超时未选，没有继续。请再发一次。"
+_TOKEN_CAP_TEXT = "本次回答超出长度上限。可点「再跑一次」，或缩短问题后重试。"
+_STREAM_CLOSED_TEXT = "执行中途断开，可能是服务维护或重启，请再试一次。"
+_CANCELLED_TEXT = "云端任务已停止。需要结果时可点「重新运行」。"
+# Tool timeout codes worded by their own branch in _map_error.
+_OWN_TIMEOUT_CODES = ("diagram.timeout", "image.timeout", "office.timeout")
+_SAME_STEP_TEXT = "Pico 卡在同一步、反复得到同样的结果，已停下。"
+_EMPTY_REPLY_TEXT = "这次没有生成可见回复。请再试一次。"
+_RUNTIME_ADMIN_TEXT = "Pico 这会儿用不了，请告诉学校管理员。"
+_API_RESTART_TEXT = (
+    "服务维护或重启导致本次任务中断。"
+    "请点「重新运行」继续；刷新后侧栏与主区状态应一致。"
+)
+_STEP_LIMIT_TEXT = "步骤过多已停止。可点「再跑一次」继续，或把任务拆成更小步骤。"
+_NO_PROGRESS_TEXT = (
+    "深度模式长时间无有效进展，已自动熔断以避免空转。"
+    "可点「再跑一次」，或改用 Pico 快速档重试。"
+)
+_AGENT_FAILED_TEXT = "智能体任务未正常完成，请重试。若持续失败请联系管理员。"
+_AGENT_CRASH_TEXT = "智能体这次内部出错了，请再发一次。不是你的问题写错。"
+_NO_START_TEXT = "这次没能开始执行，请再发一次。不是你的问题写错。"
+_RUNNER_RESTART_TEXT = (
+    "这次任务在服务重启时中断，没做完的步骤结果未知。可以点「重新运行」再做一次。"
+)
+_BOX_KILLED_TEXT = (
+    "这次任务的执行环境被强制停止了（多半是占用内存太多），"
+    "没做完的步骤结果未知。可以把任务拆小一点再试。"
+)
+
+OWNER_INFRA = "infra"
+OWNER_MODEL = "model_upstream"
+OWNER_TOOL = "tool"
+OWNER_TEACHER = "teacher_cancel"
+OWNER_LIMIT = "budget_limit"
+OWNER_INPUT = "input"
+
+
+class FailCode(NamedTuple):
+    """Whose failure it is, whether retrying the same turn can help, and its copy.
+
+    ``text`` None: the code carries another layer's own words (upstream, RPC,
+    tool, runner); ``_map_error`` classifies those words.
+    """
+
+    owner: str
+    retryable: bool
+    text: str | None = None
+
+
+# pico#1595: every code a run can end with. tests/unit/test_fail_codes.py scans
+# the modules that end a run and goes red on a code missing here.
+FAIL_CODES: dict[str, FailCode] = {
+    "cancelled": FailCode(OWNER_TEACHER, False, _CANCELLED_TEXT),
+    "run.cancelled": FailCode(OWNER_TEACHER, False, _CANCELLED_TEXT),
+    "ask.timeout": FailCode(OWNER_TEACHER, False, _ASK_TIMEOUT_TEXT),
+    "timeout": FailCode(OWNER_LIMIT, False, _WALL_TEXT),
+    "wall.stop": FailCode(OWNER_LIMIT, False, _WALL_TEXT),
+    # Copy from spend_stop_teacher_text(), which needs the run's numbers.
+    "spend.stop": FailCode(OWNER_LIMIT, False),
+    "token_cap": FailCode(OWNER_LIMIT, False, _TOKEN_CAP_TEXT),
+    "pi.max_steps": FailCode(OWNER_LIMIT, False, _STEP_LIMIT_TEXT),
+    "kimi.max_steps": FailCode(OWNER_LIMIT, False, _STEP_LIMIT_TEXT),
+    "pi.no_progress": FailCode(OWNER_LIMIT, False, _NO_PROGRESS_TEXT),
+    "true_pi.no_progress": FailCode(OWNER_LIMIT, False, _SAME_STEP_TEXT),
+    # Workspace size / file count / disk / box wall: the runner's own words.
+    "runner.limit": FailCode(OWNER_LIMIT, False),
+    "prompt_too_long": FailCode(OWNER_INPUT, False, _INPUT_TOO_LONG_TEXT),
+    "true_pi.assistant_error": FailCode(OWNER_MODEL, True),
+    "model.usage_limit": FailCode(OWNER_MODEL, False),
+    # Missing key, or every model failed over on 429 / 5xx / no first token (the
+    # reason says which). The failover case is the common one and passes on retry.
+    "model.unconfigured": FailCode(OWNER_MODEL, True),
+    "pi.empty_response": FailCode(OWNER_MODEL, True, _EMPTY_REPLY_TEXT),
+    "tool.write_failed": FailCode(OWNER_TOOL, True),
+    "delivery.missing_artifact": FailCode(OWNER_TOOL, True),
+    "delivery.self_check": FailCode(OWNER_TOOL, True),
+    "true_pi.extension_error": FailCode(OWNER_TOOL, False),
+    "api.restart": FailCode(OWNER_INFRA, True, _API_RESTART_TEXT),
+    "runner.restart": FailCode(OWNER_INFRA, True, _RUNNER_RESTART_TEXT),
+    "runner.box_killed": FailCode(OWNER_INFRA, False, _BOX_KILLED_TEXT),
+    "runner.error": FailCode(OWNER_INFRA, True),
+    "true_pi.stream_closed": FailCode(OWNER_INFRA, True, _STREAM_CLOSED_TEXT),
+    "true_pi.no_events": FailCode(OWNER_INFRA, True, _NO_START_TEXT),
+    "true_pi.rpc_error": FailCode(OWNER_INFRA, True),
+    "true_pi.runtime_error": FailCode(OWNER_INFRA, False, _AGENT_CRASH_TEXT),
+    "true_pi.binary_missing": FailCode(OWNER_INFRA, False),
+    "pi.runtime_error": FailCode(OWNER_INFRA, False, _AGENT_FAILED_TEXT),
+    "kimi.runtime_error": FailCode(OWNER_INFRA, False, _AGENT_FAILED_TEXT),
+    "kimi.event_contract": FailCode(OWNER_INFRA, False, _AGENT_FAILED_TEXT),
+    "kimi.missing_terminal": FailCode(OWNER_INFRA, True),
+    "kimi.workdir_race": FailCode(OWNER_INFRA, True),
+    "runtime.loop_removed": FailCode(OWNER_INFRA, False, _RUNTIME_ADMIN_TEXT),
+    "runtime.pi_required": FailCode(OWNER_INFRA, False, _RUNTIME_ADMIN_TEXT),
+    "runtime.not_allowlisted": FailCode(OWNER_INFRA, False, _RUNTIME_ADMIN_TEXT),
+}
+
+
 def is_wall_timeout_code(code: str | None, raw: str | None = None) -> bool:
     c = (code or "").lower()
     if c == "timeout":
         return True
+    if c in FAIL_CODES:
+        # Any other registered code already says what happened (#1578).
+        return False
     low = (raw or "").lower()
     return "timeout after" in low or "true pi timeout" in low or "pi agent timeout" in low
 
@@ -127,19 +231,28 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
     text = (raw or "").strip()
     low = text.lower()
     c = (code or "").lower()
+    entry = FAIL_CODES.get(c)
+    # "tool cancelled" is our tool server's own 409 for a tool open when the run
+    # stopped, whatever stop code it carries (wall.stop, pi.no_progress, …).
+    if low == "tool cancelled":
+        return _CANCELLED_TEXT
+    if entry is not None and entry.text is not None:
+        return entry.text
+    # A registered code without fixed copy carries another layer's words: classify
+    # those, but never claim a cause only its own code may (run wall, stream cut,
+    # restart, cancel, unanswered question). Guessing is for code-less sources.
+    guess = entry is None
 
     if c == "sandbox.fetch_failed" and re.search(r"（ERR_[A-Z0-9_]+，", text):
         return f"未能完成：{text[:160]}"
-    if c == "true_pi.no_progress":
-        return "Pico 卡在同一步、反复得到同样的结果，已停下。"
-    if "输入过长" in text or "too long" in low or "max_prompt" in low or c == "prompt_too_long":
-        return "输入过长。请缩短问题后重试；系统不会静默截断后继续执行。"
-    if c == "ask.timeout" or "超时未选" in text:
-        return "超时未选，没有继续。请再发一次。"
+    if "输入过长" in text or "too long" in low or "max_prompt" in low:
+        return _INPUT_TOO_LONG_TEXT
+    if guess and "超时未选" in text:
+        return _ASK_TIMEOUT_TEXT
     if "unable to open database file" in low:
         return "服务繁忙，请稍后重试。"
-    if code == "token_cap" or "token cap" in low:
-        return "本次回答超出长度上限。可点「再跑一次」，或缩短问题后重试。"
+    if "token cap" in low:
+        return _TOKEN_CAP_TEXT
     # New API pre-hold / user quota. Live 2026-09-19: remaining ~$2.56, pre-hold
     # ~$2.86 mapped as generic new_api_error → teachers were told「网关出网」.
     if (
@@ -161,13 +274,15 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
     if (
         "524" in low
         or "等首包" in text
-        or (c == "true_pi.rpc_error" and ("timeout" in low or "timed out" in low))
+        # Any coded timeout but the tools whose own copy follows below: that layer
+        # waited too long; the run's time cap is only its own code (#1595).
+        or (c and c not in _OWN_TIMEOUT_CODES and ("timeout" in low or "timed out" in low))
         or (
             not c
             and ("timeout waiting for response" in low or "runner queue timed out" in low)
         )
     ):
-        return "等了太久没有回应，请再发一次。不是你的问题写错。"
+        return _WAIT_TEXT
     # AIProxy 503 is「上游不可用」, not a first-byte timeout; do not tell the
     # teacher to keep the stream open.
     if (
@@ -187,18 +302,17 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
             c == "true_pi.assistant_error"
             and ("eof" in low or "bad_response" in low)
         )
+        # The reply's HTTP stream was cut (undici "terminated"), not a restart here.
+        or (not guess and "terminated" in low)
     ):
         return "回复中途断了。已经生成的文件还在，可以直接打开；需要的话再发一次。"
-    if c == "true_pi.stream_closed" or "event stream closed before agent_end" in low:
-        return "执行中途断开，可能是服务维护或重启，请再试一次。"
-    # Tool timeout codes keep their specific messages below.
-    if c not in ("diagram.timeout", "image.timeout", "office.timeout") and (
-        c == "timeout" or "timeout" in low or "timed out" in low
-    ):
-        return wall_stop_teacher_text(max_seconds=0, has_deliverable=False)
-    if "cancelled" in low or c == "cancelled":
+    if guess and "event stream closed before agent_end" in low:
+        return _STREAM_CLOSED_TEXT
+    if not c and ("timeout" in low or "timed out" in low):
+        return _WALL_TEXT
+    if guess and "cancelled" in low:
         # Distinct from input-bar「停止生成」(screen-only): this is ledger cancel.
-        return "云端任务已停止。需要结果时可点「重新运行」。"
+        return _CANCELLED_TEXT
     if c.startswith("diagram.") or "结构图" in text:
         if c == "diagram.timeout" or "超时" in text:
             return "结构图超时。请稍后重试，不能假装画出结构图。"
@@ -259,31 +373,22 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         or ("quota" in low and "exceed" in low)
     ):
         return "这会儿用的人多，请稍后再问，不要连点；不是你的问题写错。"
-    if c == "pi.empty_response" or "empty model response" in low:
-        return "这次没有生成可见回复。请再试一次。"
-    if c in (
-        "runtime.emergency_noop",
-        "runtime.loop_removed",
-        "runtime.kimi_required",
-        "runtime.pi_required",
-        "runtime.not_allowlisted",
-    ):
-        return "Pico 这会儿用不了，请告诉学校管理员。"
+    if "empty model response" in low:
+        return _EMPTY_REPLY_TEXT
+    # Older runtime gates; no run writes these codes any more.
+    if c in ("runtime.emergency_noop", "runtime.kimi_required"):
+        return _RUNTIME_ADMIN_TEXT
     if "connect" in low or "connection" in low or "network" in low:
         return "这次没连上，请检查网络或稍后重试。"
-    if (
-        c == "api.restart"
-        or "owner was lost" in low
+    if guess and (
+        "owner was lost" in low
         or "api restart" in low
         or "greenlet" in low
         # LibreChat stream death after process kill (main bubble often shows this)
         or "terminated" in low
         or "processing the request: terminated" in low
     ):
-        return (
-            "服务维护或重启导致本次任务中断。"
-            "请点「重新运行」继续；刷新后侧栏与主区状态应一致。"
-        )
+        return _API_RESTART_TEXT
     if c in ("kb.miss", "kb.not_found") or "honest_miss" in low or "未在已挂载" in text:
         return "未在已挂载材料中找到依据。请先生成或上传材料后再问，或换关键词。"
     if c.startswith("mcp.") or "mcp allowlist" in low or "mcp_bridge" in low:
@@ -302,30 +407,26 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
     if "cross_school" in low or "cross-school" in low or "tenant" in low:
         return "这是别的学校的内容，跨校不能看。"
     if (
-        c in ("kimi.max_steps", "max_steps", "pi.max_steps")
+        c == "max_steps"
         or "max_steps" in low
         or "max steps" in low
         or "step limit" in low
         or "too many steps" in low
         or "reached the step limit" in low
     ):
-        return "步骤过多已停止。可点「再跑一次」继续，或把任务拆成更小步骤。"
-    if c in ("pi.no_progress", "circuit_breaker", "circuit.breaker") or "熔断" in text:
-        return (
-            "深度模式长时间无有效进展，已自动熔断以避免空转。"
-            "可点「再跑一次」，或改用 Pico 快速档重试。"
-        )
-    if "max_tokens" in low or "token cap" in low or c == "token_cap":
-        return "本次回答超出长度上限。可点「再跑一次」，或缩短问题后重试。"
+        return _STEP_LIMIT_TEXT
+    if c in ("circuit_breaker", "circuit.breaker") or "熔断" in text:
+        return _NO_PROGRESS_TEXT
+    if "max_tokens" in low or "token cap" in low:
+        return _TOKEN_CAP_TEXT
     if (
-        c in ("kimi.event_contract", "kimi.runtime_error", "pi.runtime_error")
-        or "event_contract" in low
+        "event_contract" in low
         or "kimi.runtime" in low
         or "pi.runtime" in low
         or "filenotfound" in low
         or ("no such file" in low and any(x in low for x in ("agent", "yaml", "system.md", "pico-kimi")))
     ):
-        return "智能体任务未正常完成，请重试。若持续失败请联系管理员。"
+        return _AGENT_FAILED_TEXT
     if not text or (low.startswith("error code") and "undefined" in low):
         # LibreChat shell leaks「Error Code undefined: undefined」when the body is empty.
         return "出了点问题，请重试。若持续失败，请联系管理员。"
@@ -335,7 +436,7 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         or "reading 'startswith'" in low
         or 'reading "startswith"' in low
     ):
-        return "智能体这次内部出错了，请再发一次。不是你的问题写错。"
+        return _AGENT_CRASH_TEXT
     if "an error occurred while processing" in low or (
         "403" in low and "status code" in low
     ):
@@ -347,7 +448,8 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
 
 
 def enrich_fail_payload(payload: dict, *, has_deliverable: bool = False) -> dict:
-    """Ensure failed run.status / run.error payloads expose user_message."""
+    """Failed run.status / run.error payloads expose user_message; a registered code
+    also adds retryable / owner from FAIL_CODES (pico#1595)."""
     from pico_orchestrator.redact import redact_tenant_text
 
     out = dict(payload)
@@ -359,6 +461,10 @@ def enrich_fail_payload(payload: dict, *, has_deliverable: bool = False) -> dict
             str(raw) if raw else None, code=code, has_deliverable=has_file
         )
         out.setdefault("user_message", redact_tenant_text(msg))
+        entry = FAIL_CODES.get(code or "")
+        if entry is not None:
+            out.setdefault("retryable", entry.retryable)
+            out.setdefault("owner", entry.owner)
     if "user_message" in out:
         # Whoever set it, a teacher reads it: never a model or vendor name.
         out["user_message"] = teacher_safe(str(out["user_message"] or ""))
