@@ -8,6 +8,7 @@ Uses stdlib asyncio only (no extra dependency).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -18,11 +19,82 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlparse
 
+import httpx
+
 from pico_orchestrator.gateway import AllowlistGateway, Principal, ToolError
+from pico_orchestrator.pi_runtime import _WRITE_TOOLS
+from pico_orchestrator.sandbox_session_event import SANDBOX_BROWSER_TOOLS
+from pico_orchestrator.true_pi import runner
 from pico_orchestrator.true_pi.config import ALLOWED_GATEWAY_TOOLS
 from pico_orchestrator.usage_hook import bind_usage_context, entry_of, reset_usage_context
 
 logger = logging.getLogger(__name__)
+
+# pico#1603: a successful gateway result this big goes to the box, the model
+# gets a pointer instead (same byte cutoff Pi's own tools use, truncate.js:10-11).
+# The bridge hands the model one-line JSON, so Pi's 2000-line cutoff never applies.
+SPILL_MAX_BYTES = 50 * 1024
+SPILL_HEAD_CHARS = 4096
+SPILL_TAIL_CHARS = 2048
+# Control tools handled on their own branches above never reach the spill
+# check; propose_page_mutation shares this branch and is exempt here too.
+# The rest are read back by name from the Pi event: `sources` of the search
+# tools (events.py search.sources, attach_teacher_sources), and the browser
+# tools' session fields and screenshot pixels (sandbox.session, toolResult image).
+_SPILL_EXEMPT_TOOLS = frozenset(
+    {"propose_page_mutation", "web_search", "web_fetch", "kb_search", *SANDBOX_BROWSER_TOOLS}
+)
+
+
+async def _spill_large_result(run_id: str, name: str, result: dict[str, Any]) -> dict[str, Any]:
+    """Stash a big successful result in the run's box; the model gets the
+    head, the tail and a pointer instead of the whole thing.
+
+    Delivery tools (``_WRITE_TOOLS``), the control tools and the tools the
+    host reads back by name are exempt and pass through untouched. A run
+    with no box (sidebar, legacy in-process spawn) also passes through —
+    there is nowhere to write the file. A write failure never turns a
+    successful tool call into a failure; it just says so in the pointer.
+    """
+    if name in _WRITE_TOOLS or name in _SPILL_EXEMPT_TOOLS:
+        return result
+    entry = runner.proxy_entry(run_id)
+    if entry is None or entry.workspace_key is None:
+        return result
+    blob = json.dumps(result, ensure_ascii=False)
+    data = blob.encode("utf-8")
+    if len(data) <= SPILL_MAX_BYTES:
+        return result
+    head = blob[:SPILL_HEAD_CHARS]
+    tail = blob[-SPILL_TAIL_CHARS:] if len(blob) > SPILL_TAIL_CHARS else ""
+    digest = hashlib.sha256(data).hexdigest()[:12]
+    rel_path = f"work/generated/tool-output/{name}-{digest}.json"
+    try:
+        async with httpx.AsyncClient(timeout=120.0) as client:
+            resp = await runner._put_workspace_file(
+                client, entry.workspace_key, rel_path, data, run_id=entry.run_id
+            )
+            resp.raise_for_status()
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "true_pi tool output spill failed run_id=%s tool=%s: %s",
+            run_id, name, type(exc).__name__,
+        )
+        note = f"完整结果这次没能放进工作区（{type(exc).__name__}），这里只有开头和结尾。"
+        spilled: dict[str, Any] = {
+            "content": f"{head}\n…\n{tail}\n\n{note}" if tail else f"{head}\n\n{note}",
+            "truncated": True,
+        }
+        return spilled
+    # One-line JSON: Pi's read cannot page a line over 50KB, so point at jq / python3.
+    note = (
+        f"完整结果在 {runner.WS_ROOT}/{rel_path}，共 {len(data)} 字节，是单行 JSON（read 分不了段），"
+        "用 bash 跑 jq 或 python3 取出要的字段再分段看。"
+    )
+    return {
+        "content": f"{head}\n…\n{tail}\n\n{note}" if tail else f"{head}\n\n{note}",
+        "truncated": True,
+    }
 
 
 async def _wait_disconnect(reader: asyncio.StreamReader) -> None:
@@ -311,8 +383,13 @@ class ToolServer:
             if not ok:
                 return
             self.invocations.append((name, args, True))
-            self.trusted_results.append((name, result if isinstance(result, dict) else {}))
-            await self._write(writer, 200, {"ok": True, "tool": name, "result": result})
+            trusted = result if isinstance(result, dict) else {}
+            self.trusted_results.append((name, trusted))
+            # pico#1603: trusted_results above (delivery evidence, teacher
+            # sources) always keeps the full result; only what goes out over
+            # HTTP to the model may be capped and pointed at the box.
+            sent = await _spill_large_result(self.run_id, name, trusted) if isinstance(result, dict) else result
+            await self._write(writer, 200, {"ok": True, "tool": name, "result": sent})
         except ToolError as exc:
             self.invocations.append((name, args, False))
             self.trusted_results.append((name, {"error": exc.message, "code": exc.code}))
