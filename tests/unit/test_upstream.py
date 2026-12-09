@@ -450,6 +450,8 @@ async def test_pi_resumes_after_relay_outage_with_an_empty_spare_pool(
                     msg.update(stopReason="error", errorMessage=f"{code} {body.decode()}")
                 await self._event_q.put(RpcEvent({"type": "message_end", "message": msg}))
                 await self._event_q.put(RpcEvent({"type": "agent_end", "messages": [msg]}))
+                # Pi 0.84.4 always closes a prompt with agent_settled (pico#1602).
+                await self._event_q.put(RpcEvent({"type": "agent_settled"}))
             await super().send(command)
 
     async def list_outputs(_key):

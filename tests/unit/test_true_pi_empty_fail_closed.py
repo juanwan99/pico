@@ -356,6 +356,7 @@ async def test_error_still_failing_after_retry_fails_the_run() -> None:
             {"type": "agent_end", "willRetry": True, "messages": [cut]},
             {"type": "message_end", "message": cut},
             {"type": "agent_end", "willRetry": False, "messages": [cut]},
+            {"type": "agent_settled"},
         ]
     )
     assert result.status == "failed"

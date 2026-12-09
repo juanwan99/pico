@@ -131,6 +131,9 @@ _BOX_KILLED_TEXT = (
     "这次任务的执行环境被强制停止了（多半是占用内存太多），"
     "没做完的步骤结果未知。可以把任务拆小一点再试。"
 )
+_COMPACTION_FAILED_TEXT = (
+    "上文太长，整理没成功，任务停在这里。可以把剩下的部分分开说。"
+)
 
 OWNER_INFRA = "infra"
 OWNER_MODEL = "model_upstream"
@@ -170,6 +173,8 @@ FAIL_CODES: dict[str, FailCode] = {
     # Workspace size / file count / disk / box wall: the runner's own words.
     "runner.limit": FailCode(OWNER_LIMIT, False),
     "prompt_too_long": FailCode(OWNER_INPUT, False, _INPUT_TOO_LONG_TEXT),
+    # pico#1602: Pi's overflow recovery failed, or a compaction summary came back empty.
+    "context.compaction_failed": FailCode(OWNER_INPUT, False, _COMPACTION_FAILED_TEXT),
     "true_pi.assistant_error": FailCode(OWNER_MODEL, True),
     "model.usage_limit": FailCode(OWNER_MODEL, False),
     # Missing key, or every model failed over on 429 / 5xx / no first token (the
