@@ -158,10 +158,13 @@ describe('Pico mobile task conversations', () => {
         .filter(([k, msg]) => k.startsWith(`${user}:`) && msg.conversationId === cid)
         .map(([, msg]) => ({ ...msg })),
     );
+    const oidGen = new Map();
     saveMessage.mockImplementation(async ({ userId }, message) => {
-      const saved = { ...message, _id: message.messageId };
-      messages.set(`${userId}:${message.messageId}`, saved);
-      return saved;
+      const key = `${userId}:${message.messageId}`, existing = messages.get(key);
+      const gen = existing ? 0 : (oidGen.get(key) || 0) + 1;
+      if (gen) oidGen.set(key, gen);
+      const saved = { ...message, _id: existing?._id || (gen === 1 ? message.messageId : `${message.messageId}#${gen}`) };
+      messages.set(key, saved); return saved;
     });
     deleteMessages.mockImplementation(async ({ conversationId: cid, user, messageId }) => {
       const ids = messageId?.$in || [];
@@ -640,5 +643,44 @@ describe('Pico mobile task conversations', () => {
     core({ tasks: [mobileTurn3, mobileTurn2, mobile] });
     await sync().expect(200, { created: 1 });
     expect(messages.get(`teacher-mongo:${u3}`).parentMessageId).toBe(a2);
+  });
+
+  it('recreates orphan turn-2 after first-create, skips rebuilt linked _ids, refreshes refs[1], and invalidates cache on modifiedCount=0', async () => {
+    const [u1, a1, u2, a2, u3, a3] = [`${runId}:user`, `${runId}:assistant`, `${runId2}:user`, `${runId2}:assistant`, `${runId3}:user`, `${runId3}:assistant`].map((s) => uuidv5(s, uuidv5.URL));
+    const put = (id, _id, parent) => messages.set(`teacher-mongo:${id}`, { _id, messageId: id, parentMessageId: parent, conversationId });
+    const reset = () => { conversations.clear(); messages.clear(); batches.clear(); };
+    // 1) Orphan turn-2 saved before turn-1 is recreated after first-create of turn-1.
+    put(u2, 'oid-u2-old', Constants.NO_PARENT); put(a2, 'oid-a2-old', u2);
+    core({ tasks: [mobileTurn2, mobile] }); await sync().expect(200, { created: 1 });
+    expect(messages.get(`teacher-mongo:${u2}`).parentMessageId).toBe(a1);
+    expect(messages.get(`teacher-mongo:${u2}`)._id).not.toBe('oid-u2-old');
+    expect(Array.from(messages.keys()).map((k) => k.split(':')[1])).toEqual([u1, a1, u2, a2]);
+    // 2) Concurrent first-create loser checks rebuilt current _ids: skips delete/append when linked.
+    reset();
+    updateConvo.mockImplementationOnce(async () => {
+      put(u1, 'oid-u1', Constants.NO_PARENT); put(a1, 'oid-a1', u1); put(u2, 'oid-u2-r', a1); put(a2, 'oid-a2-r', u2);
+      conversations.set(`teacher-mongo:${conversationId}`, { conversationId, user: 'teacher-mongo', tenantId: null, messages: ['oid-u1', 'oid-a1', 'oid-u2-r', 'oid-a2-r'] });
+      return { upsertedCount: 0, matchedCount: 1, modifiedCount: 0 };
+    });
+    core({ tasks: [mobileTurn2] }); await sync().expect(200, { created: 0 });
+    expect(conversations.get(`teacher-mongo:${conversationId}`).messages).toEqual(['oid-u1', 'oid-a1', 'oid-u2-r', 'oid-a2-r']);
+    // 2b) curSubtree > 2 with rebuilt assistant appends live curAsst._id instead of stale deleted ref.
+    reset();
+    updateConvo.mockImplementationOnce(async () => {
+      put(u1, 'oid-u1', Constants.NO_PARENT); put(a1, 'oid-a1', u1); put(u2, 'oid-u2-l', Constants.NO_PARENT); put(a2, 'oid-a2-l', u2); put('desk-r', 'oid-dr', a2);
+      conversations.set(`teacher-mongo:${conversationId}`, { conversationId, user: 'teacher-mongo', tenantId: null, messages: ['oid-u1', 'oid-a1'] });
+      return { upsertedCount: 0, matchedCount: 1, modifiedCount: 0 };
+    });
+    core({ tasks: [mobileTurn2] }); await sync().expect(200, { created: 1 });
+    expect(conversations.get(`teacher-mongo:${conversationId}`).messages).toEqual(['oid-u1', 'oid-a1', 'oid-u2-l', 'oid-a2-l']);
+    // 3) appendRefs with modifiedCount=0 invalidates existingMsgs so turn-3 attaches to desktop tail.
+    batches.delete(JSON.stringify(['teacher-mongo', conversationId, 'task-2']));
+    conversations.get(`teacher-mongo:${conversationId}`).messages = ['oid-u1', 'oid-a1'];
+    updateConvo.mockImplementationOnce(async () => {
+      conversations.get(`teacher-mongo:${conversationId}`).messages.push('oid-u2-l', 'oid-a2-l', 'oid-d2'); put('desk-2', 'oid-d2', 'desk-r');
+      return { upsertedCount: 0, matchedCount: 1, modifiedCount: 0 };
+    });
+    core({ tasks: [mobileTurn3, mobileTurn2] }); await sync().expect(200, { created: 1 });
+    expect([messages.get(`teacher-mongo:${u3}`).parentMessageId, messages.get(`teacher-mongo:${a3}`).parentMessageId]).toEqual(['desk-2', u3]);
   });
 });

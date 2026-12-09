@@ -99,7 +99,8 @@ function countPhotosByTask(conversationTasks, mobileTasks) {
 }
 
 function hasMessageRef(convo, messageObjectId) {
-  return Array.isArray(convo?.messages) && convo.messages.some((ref) => String(ref) === String(messageObjectId));
+  return messageObjectId != null && Array.isArray(convo?.messages) &&
+    convo.messages.some((ref) => String(ref) === String(messageObjectId));
 }
 
 function addMessageRefs(convo, refs) {
@@ -295,21 +296,14 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
           await cleanupOrphans(pairIds);
           return false;
         }
-        if (appended.modifiedCount === 1) {
-          markChanged();
-        }
+        if (appended.modifiedCount === 1) markChanged();
+        else existingMsgs = null;
         addMessageRefs(existingConvo, refs);
         return true;
       };
-      const prevUnlinked =
-        !hasMessageRef(existingConvo, prevUser?._id) &&
-        !hasMessageRef(existingConvo, prevAssistant?._id);
-      let recreated = Boolean(
-        prevUser &&
-          parentMessageId !== prevUser.parentMessageId &&
-          subtree.size === pairIds.length &&
-          prevUnlinked,
-      );
+      const prevUnlinked = !hasMessageRef(existingConvo, prevUser?._id) && !hasMessageRef(existingConvo, prevAssistant?._id);
+      const outOfOrder = Boolean(prevUser && parentMessageId !== Constants.NO_PARENT && existingMsgs.indexOf(prevUser) < existingMsgs.findIndex((msg) => msg.messageId === parentMessageId));
+      let recreated = Boolean(prevUser && (parentMessageId !== prevUser.parentMessageId || outOfOrder) && subtree.size === pairIds.length && prevUnlinked);
       // Write messages first so the sidebar only sees complete turns.
       let [userMessage, assistantMessage] = await savePair(parentMessageId, recreated);
       const endedAt = parseUtcDate(run.ended_at);
@@ -318,53 +312,47 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
         // Match the entire unique index. saveConvo omits tenantId for accounts without a tenant.
         const saved = await mongoose.models.Conversation.updateOne(
           convoKey,
-          {
-            $setOnInsert: {
-              title: task.title, endpoint, model, messages: refs,
-              createdAt: parseUtcDate(task.created_at), updatedAt: endedAt,
-            },
-          },
+          { $setOnInsert: { title: task.title, endpoint, model, messages: refs, createdAt: parseUtcDate(task.created_at), updatedAt: endedAt } },
           { upsert: true, timestamps: false },
         );
         if (saved.upsertedCount === 1) {
           markChanged();
           existingConvo = { conversationId, messages: [...refs] };
+          existingMsgs = null;
         } else {
           const concurrent = await getConvo(ctx.userId, conversationId);
-          if (!concurrent) {
-            await cleanupOrphans(pairIds);
-            return notified;
-          }
+          if (!concurrent) { await cleanupOrphans(pairIds); return notified; }
           existingConvo = concurrent;
-          const hasUserRef = hasMessageRef(existingConvo, refs[0]);
-          const hasAsstRef = hasMessageRef(existingConvo, refs[1]);
-          if (!hasUserRef || !hasAsstRef) {
-            existingMsgs = await loadConvoMessages();
+          existingMsgs = await loadConvoMessages();
+          const curUser = existingMsgs.find((msg) => msg.messageId === userMessageId);
+          const curAsst = existingMsgs.find((msg) => msg.messageId === assistantMessageId);
+          const hasUserRef = hasMessageRef(existingConvo, curUser?._id);
+          const hasAsstRef = hasMessageRef(existingConvo, curAsst?._id);
+          if (hasUserRef && hasAsstRef) {
+            existingMsgs = null;
+          } else {
             const curSubtree = collectSubtreeIds(existingMsgs, pairIds);
             const linkedMsgs = existingMsgs.filter((msg) => hasMessageRef(existingConvo, msg._id));
-            const reparentId = pickTailMessageId(
-              linkedMsgs.length ? linkedMsgs : existingMsgs,
-              curSubtree,
-            );
-            if (reparentId !== parentMessageId) {
+            const reparentId = pickTailMessageId(linkedMsgs.length ? linkedMsgs : existingMsgs, curSubtree);
+            const reparentOutOfOrder = Boolean(curUser && reparentId !== Constants.NO_PARENT && existingMsgs.indexOf(curUser) < existingMsgs.findIndex((msg) => msg.messageId === reparentId));
+            const needReparent = reparentId !== (curUser?.parentMessageId ?? parentMessageId) || reparentOutOfOrder;
+            if (needReparent || !curUser || !curAsst) {
               parentMessageId = reparentId;
               if (curSubtree.size === pairIds.length && !hasUserRef && !hasAsstRef) {
                 recreated = true;
                 [userMessage, assistantMessage] = await savePair(parentMessageId, true);
-                refs = [userMessage._id, assistantMessage._id];
               } else {
                 userMessage = await saveMessage(ctx, { ...baseUser, parentMessageId });
-                if (!userMessage) {
-                  throw new Error(`Could not reparent message for ${conversationId}`);
-                }
-                refs[0] = userMessage._id;
+                assistantMessage = curAsst || await saveMessage(ctx, baseAssistant);
+                if (!userMessage || !assistantMessage) throw new Error(`Could not reparent message for ${conversationId}`);
               }
+            } else {
+              parentMessageId = curUser.parentMessageId;
+              userMessage = curUser;
+              assistantMessage = curAsst;
             }
-            if (!(await appendRefs(refs, endedAt))) {
-              return notified;
-            }
-          } else {
-            existingMsgs = null;
+            refs = [userMessage._id, assistantMessage._id];
+            if (!(await appendRefs(refs, endedAt))) return notified;
           }
         }
       } else if (!(await appendRefs(refs, endedAt))) {
