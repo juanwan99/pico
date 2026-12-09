@@ -82,6 +82,46 @@ jobs:
           fi
           exit "$code"
 
+  replay:
+    # pico#1597: long-task replay. Real pico-api door + the pinned Pi process, model
+    # answers from testdata/replay/*/script.jsonl; nothing leaves the runner.
+    name: replay-true-pi
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # No real model upstream here: the tests point Pi at the scripted fake.
+      DEEPSEEK_API_KEY: ""
+      KIMI_API_KEY: ""
+      GEMINI_API_KEY: ""
+      PICO_REPLAY_REQUIRE_PI: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install -U pip
+          pip install -r requirements-dev.txt
+
+      - name: Install the pinned Pi (version from true_pi/config.py)
+        run: |
+          pkg=$(PYTHONPATH=services/orchestrator python -c \
+            "from pico_orchestrator.true_pi.config import pinned_package; print(pinned_package())")
+          npm i --prefix "$RUNNER_TEMP/pi" --no-audit --no-fund "$pkg"
+          echo "PICO_TRUE_PI_BIN=$RUNNER_TEMP/pi/node_modules/.bin/pi" >> "$GITHUB_ENV"
+
+      - name: Replay tests
+        run: pytest -q tests/replay
+
   product-ui:
     name: product-ui-librechat-shell
     runs-on: ubuntu-latest

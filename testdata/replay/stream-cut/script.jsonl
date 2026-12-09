@@ -1,0 +1,3 @@
+{"kind": "tool", "calls": [{"name": "workspace_write_file", "arguments": {"title": "notes.md", "content": "# 笔记\n第一段。\n", "kind": "doc"}}], "note": "has output before the cut"}
+{"kind": "cut_after_first", "text": "正在收尾", "note": "one chunk, then the connection drops: too late for the door"}
+{"kind": "text", "text": "已写好 notes.md。", "note": "same-session resume answers"}
