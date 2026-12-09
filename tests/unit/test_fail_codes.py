@@ -429,3 +429,60 @@ async def test_failed_run_main_bubble_is_worded_by_its_code(
     texts = [json.loads(r.payload_json)["text"] for r in rows]
     assert texts == [ue.user_message_for_error(raw, code=code)]
     assert "时间上限" not in texts[0]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_compat_failed_turn_is_worded_by_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """``/v1/chat/completions`` on a failed agent turn without text: the
+    reply (stream: the bubble; non-stream: ``error.message``) is worded by the
+    run's code, not guessed from the raw words."""
+    from app import db as db_mod
+    from app.auth import issue_test_token
+    from app.main import app
+    from app.settings import get_settings
+    from fastapi.testclient import TestClient
+    from pico_orchestrator.run_types import RunResult
+
+    raw, code = "Request timed out.", "true_pi.rpc_error"
+    monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'compat.db'}")
+    monkeypatch.setenv("PICO_JWT_SECRET", "test-secret-at-least-32-bytes-long!!")
+    monkeypatch.setenv("PICO_ENV", "development")
+    monkeypatch.setenv("PICO_EDU_BASE_URL", "")
+    db_mod._engine = None
+    db_mod._Session = None
+    get_settings.cache_clear()
+
+    async def failed_turn(**_kw):
+        return RunResult(status="failed", final_text="", error=raw, code=code)
+
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", failed_turn)
+    token = issue_test_token(
+        school_id="school-a", membership_id="m-a", scopes=["ai:run"], settings=get_settings()
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}", "X-Pico-Membership-Id": "school-a:m-a"},
+            json={
+                "model": "pico-fast",
+                "messages": [{"role": "user", "content": "写一份教案"}],
+                "stream": stream,
+            },
+        )
+    db_mod._engine = None
+    db_mod._Session = None
+    get_settings.cache_clear()
+
+    want = ue.user_message_for_error(raw, code=code)
+    if stream:
+        said = "".join(
+            (json.loads(line[6:])["choices"][0].get("delta") or {}).get("content") or ""
+            for line in resp.text.splitlines()
+            if line.startswith("data: {")
+        )
+    else:
+        said = resp.json()["error"]["message"]
+    assert want in said
+    assert "时间上限" not in said
