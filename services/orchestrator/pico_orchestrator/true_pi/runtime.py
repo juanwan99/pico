@@ -102,6 +102,13 @@ def track_open_tool(
 SAME_STEP_LIMIT = 3
 SAME_STEP_ROUND = 4
 SAME_STEP_CODE = "true_pi.no_progress"
+# pico#1603: at the 2nd identical round in a row (one short of the cutoff),
+# steer once instead of staying silent until the hard stop.
+SAME_STEP_WARN_LIMIT = 2
+SAME_STEP_STEER = (
+    "你刚才连着两次用同样的参数调了 {tool}，结果一样。"
+    "别再原样重复：换个做法，或者直接交付并说明卡在哪。"
+)
 
 
 def _same_key(value: Any) -> str:
@@ -123,14 +130,41 @@ class SameStep:
         self.round_max = round_max
         self.args: dict[str, str] = {}
         self.steps: list[tuple[str, str, str]] = []
+        # pico#1603: the warn-once latch for the current streak, and the tool
+        # name the caller should steer about once it reads pending_warn.
+        self.warned: bool = False
+        self.pending_warn: str = ""
+        # The reminder we steered: Pi echoes it as a user message_start, which
+        # is not new input and must not start the count over.
+        self.own_steer: str = ""
+
+    def _repeats(self, n: int) -> bool:
+        """True when the tail is some round of ``round_max`` calls or fewer,
+        repeated ``n`` times in a row."""
+        for size in range(1, self.round_max + 1):
+            tail = self.steps[-size * n :]
+            if len(tail) == size * n and tail == tail[-size:] * n:
+                return True
+        return False
 
     def see(self, event_type: str, raw: dict[str, Any]) -> bool:
-        """True when this event ends the ``limit``-th identical round in a row."""
+        """True when this event ends the ``limit``-th identical round in a row.
+
+        One short of that (``SAME_STEP_WARN_LIMIT`` identical rounds), sets
+        ``pending_warn`` to the tool name once per streak; the caller is
+        expected to read and clear it right after calling ``see``.
+        """
         msg = raw.get("message")
         if event_type == "agent_start" or (
             event_type == "message_start" and isinstance(msg, dict) and msg.get("role") == "user"
         ):
+            if event_type == "message_start" and self.own_steer and _text_from_message(msg) == self.own_steer:
+                self.own_steer = ""
+                return False
+            self.own_steer = ""
             self.steps.clear()
+            self.warned = False
+            self.pending_warn = ""
             return False
         call_id = str(raw.get("toolCallId") or raw.get("callId") or "")
         if event_type == "tool_execution_start":
@@ -150,10 +184,15 @@ class SameStep:
             )
         )
         del self.steps[: -self.limit * self.round_max]
-        for size in range(1, self.round_max + 1):
-            tail = self.steps[-size * self.limit :]
-            if len(tail) == size * self.limit and tail == tail[-size:] * self.limit:
-                return True
+        if self._repeats(self.limit):
+            return True
+        if self._repeats(SAME_STEP_WARN_LIMIT):
+            if not self.warned:
+                self.warned = True
+                self.pending_warn = str(raw.get("toolName") or raw.get("tool") or "tool")
+        else:
+            # The streak broke before the cutoff: a later new streak may warn again.
+            self.warned = False
         return False
 
 
@@ -1170,6 +1209,21 @@ async def _run_true_pi_once(
                         track_open_tool(open_tools, event.type, event.raw, loop.time(), hang_limit)
                         if same_step.see(event.type, event.raw):
                             state.same_step = str(event.raw.get("toolName") or "tool")
+                        elif same_step.pending_warn and not state.settled:
+                            # pico#1603: one steer at the 2nd identical round, before
+                            # the 3rd round's hard cutoff. A missed steer never fails
+                            # the run — the cutoff still fires on its own schedule.
+                            warn_tool = same_step.pending_warn
+                            same_step.pending_warn = ""
+                            same_step.own_steer = SAME_STEP_STEER.format(tool=warn_tool)
+                            try:
+                                await client.steer(same_step.own_steer)
+                                state.event_kinds.append("run.same_step_warn")
+                                await emit("run.same_step_warn", {"tool": warn_tool, **tag})
+                            except Exception as exc:  # noqa: BLE001 — a missed reminder never fails a run
+                                logger.warning(
+                                    "true_pi same step warn steer failed: %s", type(exc).__name__
+                                )
                     await map_event(
                         event,
                         emit=emit,

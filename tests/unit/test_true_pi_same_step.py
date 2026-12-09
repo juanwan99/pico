@@ -21,7 +21,12 @@ sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
 from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi.client import FakeTransport
-from pico_orchestrator.true_pi.runtime import SAME_STEP_CODE, SameStep, run_true_pi_agent
+from pico_orchestrator.true_pi.runtime import (
+    SAME_STEP_CODE,
+    SAME_STEP_STEER,
+    SameStep,
+    run_true_pi_agent,
+)
 
 STOP_TEXT = "Pico 卡在同一步、反复得到同样的结果，已停下。"
 
@@ -204,3 +209,106 @@ async def test_retries_that_change_something_run_on() -> None:
     steps = [ev for n in range(4) for ev in _call(n, f"python make.py --try {n}", BAD[2])]
     result, _, _ = await _run(steps)
     assert result.code != SAME_STEP_CODE
+
+
+# pico#1603: steer once at the 2nd identical round, the hard cutoff at the 3rd
+# round (SAME_STEP_LIMIT) is unchanged.
+
+
+def _warns(calls: list[tuple[str, str, str]]) -> list[str]:
+    """``SameStep.pending_warn`` right after each call, cleared like the real
+    caller clears it immediately after reading it."""
+    watch = SameStep()
+    seen: list[str] = []
+    for n, (tool, cmd, out) in enumerate(calls):
+        for ev in _call(n, cmd, out, tool):
+            watch.see(ev["type"], ev)
+        seen.append(watch.pending_warn)
+        watch.pending_warn = ""
+    return seen
+
+
+def test_pending_warn_fires_once_at_the_second_round_then_cuts_off() -> None:
+    assert _warns([BAD, BAD, BAD]) == ["", "bash", ""]
+
+
+def test_pending_warn_does_not_fire_on_the_first_call_alone() -> None:
+    assert _warns([BAD]) == [""]
+
+
+def test_a_changed_call_resets_the_warn_latch_for_a_fresh_streak() -> None:
+    other = ("read", "make.py", "def main(): ...")
+    assert _warns([BAD, BAD, other, BAD, BAD, BAD]) == ["", "bash", "", "", "bash", ""]
+
+
+def test_anything_said_in_between_clears_the_pending_warn_too() -> None:
+    watch = SameStep()
+    for n in range(2):
+        for ev in _call(n, BAD[1], BAD[2]):
+            watch.see(ev["type"], ev)
+    assert watch.pending_warn == "bash"
+    watch.see("message_start", {"type": "message_start", "message": {"role": "user", "content": "换个办法"}})
+    assert watch.pending_warn == ""
+    assert watch.warned is False
+
+
+def _steers(transport: FakeTransport) -> list[str]:
+    return [str(c.get("message")) for c in transport.sent if c.get("type") == "steer"]
+
+
+@pytest.mark.asyncio
+async def test_run_steers_once_at_the_second_round_before_the_cutoff() -> None:
+    steps = [ev for n in range(5) for ev in _call(n, BAD[1], BAD[2])]
+    result, events, transport = await _run(steps)
+    # The hard cutoff at the 3rd round is unchanged by the new warn.
+    assert result.code == SAME_STEP_CODE
+    assert _steers(transport) == [SAME_STEP_STEER.format(tool="bash")]
+    warns = [p for k, p in events if k == "run.same_step_warn"]
+    assert len(warns) == 1
+    assert warns[0]["tool"] == "bash"
+
+
+@pytest.mark.asyncio
+async def test_the_reminder_echoed_back_by_pi_does_not_start_the_count_over() -> None:
+    """Pi echoes a steer as a user message_start: our own reminder is not new
+    input, so the 3rd identical round still cuts off on schedule."""
+    echo = {
+        "type": "message_start",
+        "message": {"role": "user", "content": [{"type": "text", "text": SAME_STEP_STEER.format(tool="bash")}]},
+    }
+    rounds = [_call(n, BAD[1], BAD[2]) for n in range(3)]
+    result, _, transport = await _run([*rounds[0], *rounds[1], echo, *rounds[2]])
+    assert _steers(transport) == [SAME_STEP_STEER.format(tool="bash")]
+    assert result.code == SAME_STEP_CODE
+
+
+@pytest.mark.asyncio
+async def test_warned_then_a_changed_call_never_cuts_off() -> None:
+    """A warn at the 2nd round is not a strike toward the cutoff: once the model
+    changes args, the run keeps going, no matter that it was warned once."""
+    other = ("bash", "python fix.py", "已修好")
+    steps = [ev for n, (tool, cmd, out) in enumerate([BAD, BAD, other])
+             for ev in _call(n, cmd, out, tool)]
+    result, events, _ = await _run(steps)
+    assert result.code != SAME_STEP_CODE
+    warns = [p for k, p in events if k == "run.same_step_warn"]
+    assert len(warns) == 1
+    assert warns[0]["tool"] == "bash"
+
+
+@pytest.mark.asyncio
+async def test_warn_steer_failure_only_logs_the_cutoff_still_fires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pico_orchestrator.true_pi.client import TruePiRpcClient
+
+    async def boom(self: Any, message: str) -> None:
+        raise RuntimeError("steer channel down")
+
+    monkeypatch.setattr(TruePiRpcClient, "steer", boom)
+    steps = [ev for n in range(5) for ev in _call(n, BAD[1], BAD[2])]
+    result, events, _ = await _run(steps)
+    assert result.code == SAME_STEP_CODE
+    assert "run.same_step_warn" not in [k for k, _ in events]
+    failed = [p for k, p in events if k == "run.status" and p.get("status") == "failed"]
+    assert failed and failed[0]["code"] == SAME_STEP_CODE
