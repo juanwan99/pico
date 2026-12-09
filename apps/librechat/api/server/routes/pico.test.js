@@ -60,7 +60,7 @@ describe('Pico proxy routes', () => {
 
     await request(app).post('/api/pico/task-conversations/sync').expect(200, { created: 0 });
     expect(global.fetch).toHaveBeenCalledWith(
-      'http://127.0.0.1:18765/v1/tasks',
+      'http://127.0.0.1:18765/v1/tasks?source=mobile&limit=100',
       expect.objectContaining({
         headers: expect.objectContaining({
           Authorization: expect.stringMatching(/^Bearer /),
