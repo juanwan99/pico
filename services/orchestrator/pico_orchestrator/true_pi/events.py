@@ -595,17 +595,17 @@ async def map_event(
         await emit("agent.end", {"will_retry": will_retry, **tag})
         if not will_retry:
             _settle_assistant_turn(state)
-            state.settled = True
             state.event_kinds.append("agent.settled")
             await emit("agent.settled", {"source": "agent_end", **tag})
+            state.settled = True
         return
 
     if kind == "agent_settled":
         # Newer pi versions may emit agent_settled after retries/compactions.
         _settle_assistant_turn(state)
-        state.settled = True
         state.event_kinds.append("agent.settled")
         await emit("agent.settled", {"source": "agent_settled", **tag})
+        state.settled = True
         return
 
     if kind == "turn_end":

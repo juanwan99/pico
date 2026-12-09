@@ -16,6 +16,23 @@ Pico recognises New API by "127.0.0.1:3000" in DEEPSEEK_BASE_URL, so the stack p
 at http://127.0.0.1:<port>/127.0.0.1:3000/v1 (same code path as live); the relay drops
 that path prefix before forwarding.
 Stdlib only; one line per request goes to --log.
+
+Script mode (pico#1597, replay tests): ``--script <scenario dir>`` forwards nothing.
+Each POST to .../chat/completions consumes the next line of ``<dir>/script.jsonl``:
+
+    {"kind": "text", "text": "..."}                    answer text, finish "stop"
+    {"kind": "tool", "calls": [{"name": "...", "arguments": {...}}], "text": "..."}
+    {"kind": "empty"}                                  200, no content (same body as mode empty)
+    {"kind": "status", "status": 429}                  429 / 500 / 502 / 503 with the FAULTS body
+    {"kind": "cut_before_first"}                       200 head, then the connection drops
+    {"kind": "cut_after_first", "text": "..."}         one content chunk, then the connection drops
+    {"kind": "headers_only", "hold_s": 30}             200 head, no data until hold_s or hang-up
+
+Any line may add ``delay_s`` (slow answer: wait before the head) and ``usage``
+({"prompt_tokens", "completion_tokens"}; default 100 / 10, 0 for empty). Streams are
+chunked like New API, so a drop is an incomplete body, not a clean end. A request
+after the last line gets 500 and is recorded; ``problems()`` reports that (脚本用完)
+and lines left unused (脚本没用完).
 """
 
 from __future__ import annotations
@@ -24,6 +41,7 @@ import argparse
 import json
 import select
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -35,18 +53,64 @@ FAULTS: dict[str, tuple[int, dict]] = {
     "502": (502, {"error": {"message": "upstream 502: bad gateway", "type": "new_api_error", "code": "bad_response_status_code"}}),
     "429": (429, {"error": {"message": "当前分组上游负载已饱和，请稍后再试", "type": "new_api_error", "code": "rate_limit_exceeded"}}),
     "suspended": (403, {"error": {"message": "API密钥已被暂停，请联系管理员", "type": "permission_error", "param": "", "code": ""}}),
+    "500": (500, {"error": {"message": "upstream 500: internal server error", "type": "new_api_error", "code": "bad_response_status_code"}}),
+    "503": (503, {"error": {"message": "upstream 503: service unavailable", "type": "new_api_error", "code": "bad_response_status_code"}}),
 }
 PREFIX = "/127.0.0.1:3000"
 HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive", "accept-encoding"}
 
 
-def make_server(host, port, target, state_path, log_path) -> ThreadingHTTPServer:
-    """Build a local relay; port=0 lets tests bind a free port without a race."""
-    target = target.rstrip("/")
-    state_path, log_path = Path(state_path), Path(log_path)
+SCRIPT_KINDS = frozenset({"text", "tool", "empty", "status", "cut_before_first",
+                          "cut_after_first", "headers_only"})
+SCRIPT_KEYS = frozenset({"kind", "text", "calls", "status", "delay_s", "hold_s", "usage", "note"})
+SCRIPT_STATUS = {status: body for status, body in FAULTS.values()}
+SCRIPT_USAGE = {"prompt_tokens": 100, "completion_tokens": 10}
+
+
+def load_script(path) -> list[dict]:
+    """script.jsonl -> one step per model call; a bad line fails before any request."""
+    path = Path(path)
+    steps = []
+    for n, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not raw.strip():
+            continue
+        step = json.loads(raw)
+        if not isinstance(step, dict) or step.get("kind") not in SCRIPT_KINDS:
+            raise ValueError(f"{path.name}:{n}: kind must be one of {sorted(SCRIPT_KINDS)}")
+        if unknown := set(step) - SCRIPT_KEYS:
+            raise ValueError(f"{path.name}:{n}: unknown keys {sorted(unknown)}")
+        if step["kind"] == "status" and step.get("status") not in SCRIPT_STATUS:
+            raise ValueError(f"{path.name}:{n}: status must be one of {sorted(SCRIPT_STATUS)}")
+        if step["kind"] == "tool" and not step.get("calls"):
+            raise ValueError(f"{path.name}:{n}: tool needs calls")
+        steps.append(step)
+    return steps
+
+
+def _sse(model: str, line: int, delta: dict | None = None, finish: str | None = None,
+         usage: dict | None = None) -> str:
+    """One chat.completion.chunk; ids and created are fixed so replays are byte-identical."""
+    choices = [] if delta is None else [{"index": 0, "delta": delta, "finish_reason": finish}]
+    payload = {"id": f"chatcmpl-replay-{line}", "object": "chat.completion.chunk",
+               "created": 0, "model": model, "choices": choices}
+    if usage is not None:
+        payload["usage"] = usage
+    return "data: " + json.dumps(payload, ensure_ascii=False) + "\n\n"
+
+
+def make_server(host, port, target, state_path, log_path, *, script=None) -> ThreadingHTTPServer:
+    """Build a local relay; port=0 lets tests bind a free port without a race.
+
+    ``script`` (a scenario dir) switches to script mode: target and state are unused.
+    """
+    steps = load_script(Path(script) / "script.jsonl") if script is not None else None
+    target = (target or "").rstrip("/")
+    state_path = Path(state_path) if state_path else None
+    log_path = Path(log_path)
     lock, stopping = threading.Lock(), threading.Event()
     request_seq = matched_seq = injected_count = 0
     reset_token = ""
+    script_used = script_over = script_stray = 0
 
     class Server(ThreadingHTTPServer):
         def shutdown(self):
@@ -57,7 +121,23 @@ def make_server(host, port, target, state_path, log_path) -> ThreadingHTTPServer
             stopping.set()
             super().server_close()
 
+        def problems(self) -> list[str]:
+            """Script mode: what did not go by the script (empty = every line used once)."""
+            if steps is None:
+                return []
+            with lock:
+                out = []
+                if script_over:
+                    out.append(f"脚本用完：脚本共 {len(steps)} 行，之后又来了 {script_over} 次模型调用")
+                if script_used < len(steps):
+                    out.append(f"脚本没用完：脚本共 {len(steps)} 行，只用了 {script_used} 行")
+                if script_stray:
+                    out.append(f"脚本外请求 {script_stray} 次（不是 POST chat/completions）")
+                return out
+
     def state() -> dict | None:
+        if state_path is None:
+            return None
         try:
             return json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):  # swallow-ok: forward this request without changing case state
@@ -122,9 +202,92 @@ def make_server(host, port, target, state_path, log_path) -> ThreadingHTTPServer
                 self.row = {"seq": request_seq, "injected": injected_count,
                             "model": "", "path": self.path}
             try:
-                self._handle()
+                self._script() if steps is not None else self._handle()
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                 log({**self.row, "action": "client_closed"})
+
+        def _head(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+
+        def _chunk(self, text: str) -> None:
+            data = text.encode()
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+            self.wfile.flush()
+
+        def _drop(self) -> None:
+            # No terminating chunk: the client reads an incomplete body, as on a relay cut.
+            self.close_connection = True
+            self.connection.shutdown(socket.SHUT_RDWR)
+
+        def _script(self) -> None:
+            nonlocal script_used, script_over, script_stray
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            payload = json.loads(body or b"{}")
+            model = str(payload.get("model") or "").split("/")[-1]
+            path = self.path.removeprefix(PREFIX)
+            step, line = None, 0
+            with lock:
+                if self.command != "POST" or not path.rstrip("/").endswith("/chat/completions"):
+                    script_stray += 1
+                    action = "script_stray"
+                elif script_used < len(steps):
+                    script_used += 1
+                    line, step = script_used, steps[script_used - 1]
+                    action = f"script_{step['kind']}"
+                else:
+                    script_over += 1
+                    action = "script_exhausted"
+            self.row = {"seq": self.row["seq"], "line": line, "model": model, "path": path}
+            log({**self.row, "action": action})
+            if step is None:
+                status = 404 if action == "script_stray" else 500
+                error = {"message": f"replay {action}", "type": "new_api_error", "code": action}
+                self._send(status, json.dumps({"error": error}).encode())
+                return
+            if step.get("delay_s") and not self._timeout(float(step["delay_s"])):
+                return
+            kind = step["kind"]
+            if kind == "status":
+                status, error = step["status"], SCRIPT_STATUS[step["status"]]
+                self._send(status, json.dumps(error, ensure_ascii=False).encode())
+                return
+            if kind == "empty":
+                self._empty(payload.get("stream") is True)
+                return
+            self._head()
+            if kind == "cut_before_first":
+                self._drop()
+                return
+            if kind == "headers_only":
+                if self._timeout(float(step.get("hold_s", 30))):
+                    log({**self.row, "action": "hold_expired"})
+                self._drop()
+                return
+            delta: dict = {"role": "assistant"}
+            if step.get("text"):
+                delta["content"] = step["text"]
+            if kind == "cut_after_first":
+                self._chunk(_sse(model, line, delta))
+                self._drop()
+                return
+            calls = [{"index": i, "id": f"call_replay_{line}_{i}", "type": "function",
+                      "function": {"name": call["name"], "arguments": json.dumps(
+                          call.get("arguments") or {}, ensure_ascii=False)}}
+                     for i, call in enumerate(step.get("calls") or [])]
+            if calls:
+                delta["tool_calls"] = calls
+            usage = {**SCRIPT_USAGE, **(step.get("usage") or {})}
+            usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
+            self._chunk(_sse(model, line, delta))
+            self._chunk(_sse(model, line, {}, "tool_calls" if calls else "stop"))
+            self._chunk(_sse(model, line, usage=usage))
+            self._chunk("data: [DONE]\n\n")
+            self.wfile.write(b"0\r\n\r\n")
 
         def _handle(self) -> None:
             nonlocal matched_seq, injected_count, reset_token
@@ -213,13 +376,27 @@ def make_server(host, port, target, state_path, log_path) -> ThreadingHTTPServer
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--listen", required=True)
-    ap.add_argument("--target", required=True)
-    ap.add_argument("--state", required=True)
+    ap.add_argument("--target")
+    ap.add_argument("--state")
     ap.add_argument("--log", required=True)
+    ap.add_argument("--script", help="scenario dir with script.jsonl; forwards nothing")
     args = ap.parse_args()
+    if not args.script and not (args.target and args.state):
+        ap.error("--target and --state are required unless --script is given")
     host, port = args.listen.rsplit(":", 1)
-    with make_server(host, int(port), args.target, args.state, args.log) as server:
-        server.serve_forever()
+    with make_server(host, int(port), args.target, args.state, args.log,
+                     script=args.script) as server:
+        if not args.script:
+            server.serve_forever()
+            return
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:  # swallow-ok: Ctrl-C ends a manual replay; report below
+            pass
+    problems = server.problems()
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    sys.exit(1 if problems else 0)
 
 
 if __name__ == "__main__":
