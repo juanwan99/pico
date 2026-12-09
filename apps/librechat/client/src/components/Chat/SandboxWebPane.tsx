@@ -11,7 +11,9 @@
  * Hand back (#1238): the AI's turn ended on this page →「让 AI 接着做」(the caller's node).
  * States (#1596): connecting → live; a drop → reconnecting (over the last frame); no picture by
  * the deadline → failed + 重试 (rebuilds only the stream); 404 → dead. Each stream build gets a
- * number, and answers carrying an older number are dropped.
+ * number, and answers carrying an older number are dropped. A polled window drops only after
+ * STREAM_RETRY_MS of failing screenshots. Typing goes on while reconnecting; 交还 AI and
+ *「让 AI 接着做」stay while reconnecting or failed.
  */
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { PicoIcon } from '~/components/ui/pico-icons';
@@ -175,6 +177,11 @@ export default function SandboxWebPane({
    */
   const streamSeqRef = useRef(0);
   const streamingRef = useRef(false);
+  /** Screenshot requests are numbered as sent; one that lands only counts if it is newer. */
+  const shotSeqRef = useRef(0);
+  const shotLandedRef = useRef(0);
+  /** When a frame or screenshot last landed on screen. */
+  const pictureAtRef = useRef(0);
   const scrollRef = useRef({ dy: 0, timer: 0, running: false });
   const dragRef = useRef<PaneDrag | null>(null);
   const dragEndedRef = useRef(false);
@@ -255,6 +262,7 @@ export default function SandboxWebPane({
 
   /** A frame or screenshot of the current stream build is on screen. */
   const showPicture = useCallback(() => {
+    pictureAtRef.current = Date.now();
     if (liveRef.current !== 'live') {
       setStatus('请在此画面操作');
       setError(null);
@@ -274,10 +282,20 @@ export default function SandboxWebPane({
 
   const refreshShot = useCallback(async () => {
     const seq = streamSeqRef.current;
-    const blob = await getPicoSandboxScreenshot(sessionId);
-    if (seq !== streamSeqRef.current || streamingRef.current) {
+    const n = ++shotSeqRef.current;
+    let blob: Blob;
+    try {
+      blob = await getPicoSandboxScreenshot(sessionId);
+    } catch (err) {
+      if (n < shotLandedRef.current) {
+        return; // a newer screenshot is already on screen
+      }
+      throw err;
+    }
+    if (seq !== streamSeqRef.current || streamingRef.current || n < shotLandedRef.current) {
       return;
     }
+    shotLandedRef.current = n;
     if (objectUrlRef.current) {
       URL.revokeObjectURL(objectUrlRef.current);
     }
@@ -323,8 +341,12 @@ export default function SandboxWebPane({
           if (message.includes('404')) {
             markDead();
           } else if (!streamingRef.current) {
-            // Frames own the picture while they stream, as in refreshShot.
-            losePicture();
+            // Frames own the picture while they stream, as in refreshShot. A polled window has
+            // no stream to say it dropped: it drops when screenshots keep failing and none has
+            // landed for STREAM_RETRY_MS, not on one failing while the page navigates.
+            if (Date.now() - pictureAtRef.current >= STREAM_RETRY_MS) {
+              losePicture();
+            }
           }
         }
       }
@@ -489,7 +511,9 @@ export default function SandboxWebPane({
     try {
       const meta = await postInOrder(body);
       applyMeta(meta);
-      if (!streamingRef.current) {
+      // While reconnecting the poll brings the picture back; a failing screenshot here would
+      // read as 操作未送出 for keys that did go in.
+      if (!streamingRef.current && liveRef.current === 'live') {
         await refreshShot();
       }
       setStatus('已送进隔离浏览器');
@@ -677,8 +701,11 @@ export default function SandboxWebPane({
     }
   };
 
+  /** Keys keep going into the page while the picture reconnects; only failed / dead stop them. */
+  const typing = live === 'live' || live === 'reconnecting';
+
   const queueTyped = (text: string) => {
-    if (!text || live !== 'live') {
+    if (!text || !typing) {
       return;
     }
     const pending = typedRef.current;
@@ -688,7 +715,7 @@ export default function SandboxWebPane({
   };
 
   const onTypeKey = (ev: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (live !== 'live' || composingRef.current || ev.nativeEvent.isComposing || ev.key === 'Process') {
+    if (!typing || composingRef.current || ev.nativeEvent.isComposing || ev.key === 'Process') {
       return;
     }
     const mod = ev.ctrlKey || ev.metaKey;
@@ -783,8 +810,9 @@ export default function SandboxWebPane({
     }
   };
 
+  /** Hold and hand-back follow the session, not the picture: still there while reconnecting or failed. */
   const takeover: 'ai' | 'human' | null =
-    live !== 'live' ? null : humanHold ? 'human' : aiBusy && aiActing ? 'ai' : null;
+    live === 'connecting' ? null : humanHold ? 'human' : aiBusy && aiActing ? 'ai' : null;
 
 
   if (live === 'dead') {
@@ -865,7 +893,7 @@ export default function SandboxWebPane({
               </button>
             </div>
           </>
-        ) : live === 'live' && !humanHold ? (
+        ) : live !== 'connecting' && !humanHold ? (
           handBack
         ) : null}
         {live === 'reconnecting' ? (
@@ -1044,7 +1072,7 @@ export default function SandboxWebPane({
               打开中…
             </div>
           )}
-          {live === 'live' ? (
+          {typing ? (
             <textarea
               ref={typeRef}
               aria-label="在隔离网页里打字"
@@ -1072,7 +1100,7 @@ export default function SandboxWebPane({
           ) : null}
         </div>
       </div>
-      {live === 'live' && error ? (
+      {live !== 'connecting' && error ? (
         <p className="px-2 py-1 text-[11px] text-red-700" role="alert" data-testid="sandbox-web-error">
           {error}
         </p>

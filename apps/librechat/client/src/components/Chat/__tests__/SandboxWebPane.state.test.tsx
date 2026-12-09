@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import {
   getPicoSandboxScreenshot,
   getPicoSandboxSession,
+  holdPicoSandboxSession,
   postPicoSandboxInput,
   streamPicoSandbox,
   type PicoSandboxFrame,
@@ -216,7 +217,7 @@ describe('SandboxWebPane connection states', () => {
     expect(streams).toHaveLength(3);
   });
 
-  it('a polled window (office / files) reconnects on a failed screenshot, not on the stream ending', async () => {
+  it('a polled window (office / files): one failed screenshot is not a drop, 5 s of them is', async () => {
     shot.mockResolvedValue(png());
     render(<SandboxWebPane sessionId="sbox_s" kind="writer" />);
     await advance(0);
@@ -228,14 +229,132 @@ describe('SandboxWebPane connection states', () => {
     await endStream(streams[0]);
     expect(pane()).toHaveAttribute('data-live', 'live');
 
+    // A page in navigation misses one screenshot: nothing flashes, the typing box stays.
     shot.mockRejectedValueOnce(new Error('pico 400: sandbox.raster_failed'));
+    await advance(400);
+    expect(pane()).toHaveAttribute('data-live', 'live');
+    expect(screen.queryByTestId('sandbox-reconnecting')).not.toBeInTheDocument();
+    expect(screen.getByTestId('sandbox-web-type')).toBeInTheDocument();
+    await advance(400);
+    expect(pane()).toHaveAttribute('data-live', 'live');
+
+    // Screenshots failing with none landed for STREAM_RETRY_MS (last one at 800 ms) is a drop.
+    shot.mockRejectedValue(new Error('pico 400: sandbox.raster_failed'));
+    await advance(400);
+    await advance(4_600);
+    expect(pane()).toHaveAttribute('data-live', 'live');
     await advance(400);
     expect(pane()).toHaveAttribute('data-live', 'reconnecting');
     expect(screen.getByTestId('sandbox-reconnecting')).toBeInTheDocument();
     expect(screen.queryByTestId('sandbox-web-error')).not.toBeInTheDocument();
+
+    shot.mockResolvedValue(png());
     await advance(400);
     expect(pane()).toHaveAttribute('data-live', 'live');
     expect(screen.queryByTestId('sandbox-reconnecting')).not.toBeInTheDocument();
+  });
+
+  it('screenshots landing out of order: an older answer never replaces or undoes a newer one', async () => {
+    Object.defineProperty(URL, 'createObjectURL', {
+      configurable: true,
+      value: (blob: Blob) => `blob:${blob.size}`,
+    });
+    const pending: Array<{ resolve: (blob: Blob) => void; reject: (err: Error) => void }> = [];
+    shot.mockResolvedValueOnce(new Blob(['x'])).mockImplementation(
+      () =>
+        new Promise<Blob>((resolve, reject) => {
+          pending.push({ resolve, reject });
+        }),
+    );
+    render(<SandboxWebPane sessionId="sbox_s" kind="writer" />);
+    await advance(0);
+    expect(viewportSrc()).toBe('blob:1');
+
+    await advance(800); // two requests in flight, 400 ms apart
+    expect(pending).toHaveLength(2);
+    await act(async () => {
+      pending[1].resolve(new Blob(['xxxx']));
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(viewportSrc()).toBe('blob:4');
+    await act(async () => {
+      pending[0].resolve(new Blob(['xx']));
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(viewportSrc()).toBe('blob:4');
+
+    await advance(800);
+    expect(pending).toHaveLength(4);
+    await act(async () => {
+      pending[3].resolve(new Blob(['xxx']));
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    await act(async () => {
+      pending[2].reject(new Error('pico 502: bad gateway'));
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(viewportSrc()).toBe('blob:3');
+    expect(pane()).toHaveAttribute('data-live', 'live');
+    expect(screen.queryByTestId('sandbox-reconnecting')).not.toBeInTheDocument();
+  });
+
+  it('held by the teacher: 交还 AI stays reachable while reconnecting and after it fails', async () => {
+    const hold = holdPicoSandboxSession as jest.Mock;
+    hold
+      .mockReset()
+      .mockRejectedValueOnce(new Error('pico 500: boom'))
+      .mockResolvedValueOnce({ human_hold: false, ai_acting: false });
+    meta.mockResolvedValue({ url: 'https://example.com/', human_hold: true, ai_acting: false });
+    shot.mockRejectedValue(new Error('pico 503: unavailable'));
+    render(<SandboxWebPane sessionId="sbox_s" kind="browser" />);
+    await advance(0);
+    await frame(streams[0], 'AAA');
+    expect(screen.getByTestId('sandbox-takeover-bar')).toHaveAttribute('data-state', 'human');
+
+    await endStream(streams[0], new Error('stream stopped'));
+    expect(pane()).toHaveAttribute('data-live', 'reconnecting');
+    expect(screen.getByTestId('sandbox-handback')).toBeInTheDocument();
+
+    await advance(15_000);
+    expect(pane()).toHaveAttribute('data-live', 'failed');
+    expect(screen.getByTestId('sandbox-handback')).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('sandbox-handback'));
+    });
+    expect(screen.getByTestId('sandbox-web-error')).toHaveTextContent('交还没成功，请再点一次');
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('sandbox-handback'));
+    });
+    expect(hold.mock.calls).toEqual([
+      ['sbox_s', false],
+      ['sbox_s', false],
+    ]);
+    expect(screen.queryByTestId('sandbox-takeover-bar')).not.toBeInTheDocument();
+  });
+
+  it('idle page: 让 AI 接着做 stays while reconnecting, and typing keeps going into the page', async () => {
+    const node = <div data-testid="hand-back-node" />;
+    meta.mockResolvedValue({ url: 'https://example.com/', human_hold: false, ai_acting: false });
+    shot.mockRejectedValue(new Error('pico 503: unavailable'));
+    render(<SandboxWebPane sessionId="sbox_s" kind="browser" handBack={node} />);
+    await advance(0);
+    await frame(streams[0], 'AAA');
+    expect(screen.getByTestId('hand-back-node')).toBeInTheDocument();
+    const typer = screen.getByTestId('sandbox-web-type');
+    typer.focus();
+
+    await endStream(streams[0], new Error('stream stopped'));
+    expect(pane()).toHaveAttribute('data-live', 'reconnecting');
+    expect(screen.getByTestId('hand-back-node')).toBeInTheDocument();
+    expect(screen.getByTestId('sandbox-web-type')).toBe(typer);
+    expect(document.activeElement).toBe(typer);
+    await act(async () => {
+      fireEvent.change(typer, { target: { value: 'abc' } });
+      await jest.advanceTimersByTimeAsync(60);
+    });
+    expect(postPicoSandboxInput).toHaveBeenCalledWith('sbox_s', { text: 'abc' });
+    // The keys went in; the picture still being down is not 操作未送出.
+    expect(screen.queryByTestId('sandbox-web-error')).not.toBeInTheDocument();
   });
 
   it('404 still means the sandbox is closed: 沙箱已关闭 + 重新打开', async () => {
