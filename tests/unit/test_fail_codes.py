@@ -1,0 +1,281 @@
+"""Closed table of run failure codes (pico#1595).
+
+Every code a run can fail with is registered once in ``user_errors.FAIL_CODES``
+with who owns the failure and whether an automatic retry can help. The guard
+below scans the modules that end a run: a code written there but missing from
+the table turns this file red.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+from pathlib import Path
+
+import pytest
+from pico_orchestrator import user_errors as ue
+from pico_orchestrator.teacher_text import teacher_safe
+
+ROOT = Path(__file__).resolve().parents[2]
+ORCH = ROOT / "services" / "orchestrator" / "pico_orchestrator"
+API = ROOT / "services" / "api" / "app"
+RUNNER_APP = ROOT / "services" / "pi_runner" / "app.py"
+
+# Modules that end a run and write its failure code.
+FAIL_SOURCES = (
+    ORCH / "true_pi" / "runtime.py",
+    ORCH / "true_pi" / "events.py",
+    ORCH / "true_pi" / "runner.py",
+    ORCH / "runtime.py",
+    ORCH / "pi_runtime.py",
+    ORCH / "kimi_runtime.py",
+    API / "run_service.py",
+    API / "run_resume.py",
+    API / "delivery_gate.py",
+    API / "durable_job.py",
+)
+# Modules that turn failures into teacher words but write no run failure code:
+# HTTP-level codes, tool-result codes, or the raw error text only.
+NO_RUN_CODE = (
+    API / "main.py",
+    API / "openai_compat.py",
+    ORCH / "workbench_progress.py",
+    ORCH / "user_errors.py",
+)
+
+# After "ready" a runner error frame becomes the run's failure code.
+_RUNNER_FRAME = re.compile(r'\bsend\(\{"type":\s*"error",\s*"code":\s*"([^"]+)"')
+
+OWNERS = {"infra", "model_upstream", "tool", "teacher_cancel", "budget_limit", "input"}
+CODE_LEAKS = ("超时", "时间上限", "21600", "Pico")
+
+
+def _strings(node: ast.AST | None) -> set[str]:
+    """String literals an expression can evaluate to (``x or "a"``, ``"a" if y else "b"``).
+
+    Arguments of calls inside it (``getattr(t, "fail_code")``) are not its value.
+    """
+    if node is None or isinstance(node, ast.Call):
+        return set()
+    if isinstance(node, ast.Constant):
+        return {node.value} if isinstance(node.value, str) else set()
+    out: set[str] = set()
+    for child in ast.iter_child_nodes(node):
+        out |= _strings(child)
+    return out
+
+
+def _is_code_name(name: str) -> bool:
+    return name == "code" or name.endswith("_CODE")
+
+
+def fail_code_literals(source: str) -> set[str]:
+    """Codes a module can write: ``code=…`` arguments and defaults, ``"code": …`` keys,
+    ``code = …`` / ``*_CODE = …`` names, returns of ``*_code()`` helpers, runner frames."""
+    found = {m.group(1) for m in _RUNNER_FRAME.finditer(source)}
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.keyword) and node.arg == "code":
+            found |= _strings(node.value)
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values, strict=True):
+                if isinstance(key, ast.Constant) and key.value == "code":
+                    found |= _strings(value)
+        elif isinstance(node, ast.Assign | ast.AnnAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and _is_code_name(t.id) for t in targets):
+                found |= _strings(node.value)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            args = node.args
+            positional = [*args.posonlyargs, *args.args]
+            pairs = [
+                *zip(positional[len(positional) - len(args.defaults) :], args.defaults, strict=True),
+                *zip(args.kwonlyargs, args.kw_defaults, strict=True),
+            ]
+            for arg, default in pairs:
+                if arg.arg == "code":
+                    found |= _strings(default)
+            if node.name.endswith("_code"):
+                for ret in ast.walk(node):
+                    if isinstance(ret, ast.Return):
+                        found |= _strings(ret.value)
+    return found
+
+
+def unregistered(codes: set[str]) -> set[str]:
+    return {c for c in codes if c not in ue.FAIL_CODES}
+
+
+# --- guard -------------------------------------------------------------------
+
+
+def test_every_written_fail_code_is_registered() -> None:
+    missing: dict[str, set[str]] = {}
+    for path in FAIL_SOURCES:
+        bad = unregistered(fail_code_literals(path.read_text(encoding="utf-8")))
+        if bad:
+            missing[str(path.relative_to(ROOT))] = bad
+    runner_frames = {
+        m.group(1) for m in _RUNNER_FRAME.finditer(RUNNER_APP.read_text(encoding="utf-8"))
+    }
+    assert runner_frames, "runner error frames moved: update the guard"
+    if unregistered(runner_frames):
+        missing[str(RUNNER_APP.relative_to(ROOT))] = unregistered(runner_frames)
+    assert not missing, f"register these in user_errors.FAIL_CODES: {missing}"
+
+
+def test_guard_catches_an_unregistered_code() -> None:
+    source = '''
+async def _x(emit):
+    await _failed(emit, code="made.up_one", reason="x")
+    await emit("run.error", {"code": "made.up_two", "error": "x"})
+    await send({"type": "error", "code": "made.up_three", "message": "x"})
+
+MADE_UP_CODE = "made.up_four"
+
+def _made_up_fail_code(reason: str) -> str:
+    return "made.up_five"
+
+async def _y(emit, transport, code: str = "made.up_six"):
+    await _failed(emit, code=_runner_fail_code(transport) or "made.up_seven", reason="x")
+    code = "made.up_eight" if transport else "made.up_nine"
+'''
+    assert unregistered(fail_code_literals(source)) == {
+        "made.up_one",
+        "made.up_two",
+        "made.up_three",
+        "made.up_four",
+        "made.up_five",
+        "made.up_six",
+        "made.up_seven",
+        "made.up_eight",
+        "made.up_nine",
+    }
+
+
+def test_modules_that_word_failures_are_all_classified() -> None:
+    """A new module wording failures must be scanned or say why it writes no code."""
+    known = {p.resolve() for p in (*FAIL_SOURCES, *NO_RUN_CODE)}
+    users = {
+        path.resolve()
+        for path in (ROOT / "services").rglob("*.py")
+        if "enrich_fail_payload" in (text := path.read_text(encoding="utf-8"))
+        or "user_message_for_error" in text
+    }
+    assert users - known == set()
+
+
+# --- the table itself ----------------------------------------------------------
+
+
+def test_table_entries_are_well_formed() -> None:
+    assert ue.FAIL_CODES
+    for code, entry in ue.FAIL_CODES.items():
+        assert entry.owner in OWNERS, code
+        assert isinstance(entry.retryable, bool), code
+        if entry.text is not None:
+            assert teacher_safe(entry.text) == entry.text, code
+            assert "Pico" not in entry.text or code in _OLD_PICO_COPY, code
+
+
+# Copy that predates the table; renaming it is not this card (see report).
+_OLD_PICO_COPY = {
+    "true_pi.no_progress",
+    "pi.no_progress",
+    "runtime.loop_removed",
+    "runtime.pi_required",
+    "runtime.not_allowlisted",
+}
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "true_pi.assistant_error",  # upstream 429 / 5xx after Pi's own retries
+        "true_pi.stream_closed",
+        "runner.restart",
+        "api.restart",
+    ],
+)
+def test_retryable_codes(code: str) -> None:
+    assert ue.FAIL_CODES[code].retryable is True
+
+
+@pytest.mark.parametrize(
+    ("code", "owner"),
+    [
+        ("cancelled", "teacher_cancel"),
+        ("run.cancelled", "teacher_cancel"),
+        ("spend.stop", "budget_limit"),
+        ("wall.stop", "budget_limit"),
+        ("timeout", "budget_limit"),
+        ("prompt_too_long", "input"),
+        ("model.unconfigured", "model_upstream"),
+    ],
+)
+def test_not_retryable_codes(code: str, owner: str) -> None:
+    entry = ue.FAIL_CODES[code]
+    assert entry.retryable is False
+    assert entry.owner == owner
+
+
+# --- enrich_fail_payload ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("code", "retryable", "owner"),
+    [
+        ("runner.restart", True, "infra"),
+        ("runner.box_killed", False, "infra"),
+        ("true_pi.stream_closed", True, "infra"),
+        ("true_pi.assistant_error", True, "model_upstream"),
+        ("timeout", False, "budget_limit"),
+        ("model.unconfigured", False, "model_upstream"),
+    ],
+)
+def test_failed_status_carries_retryable_and_owner(code: str, retryable: bool, owner: str) -> None:
+    status = ue.enrich_fail_payload({"status": "failed", "code": code, "reason": "x"})
+    error = ue.enrich_fail_payload({"code": code, "error": "x"})
+    for payload in (status, error):
+        assert payload["retryable"] is retryable
+        assert payload["owner"] == owner
+        assert payload["user_message"]
+
+
+@pytest.mark.parametrize("code", [None, "image.timeout"])
+def test_unregistered_or_missing_code_adds_no_guess(code: str | None) -> None:
+    payload = ue.enrich_fail_payload({"status": "failed", "code": code, "reason": "boom"})
+    assert "retryable" not in payload and "owner" not in payload
+    assert payload["user_message"]
+
+
+# --- the two new runner codes ------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", ["runner.box_killed", "runner.restart"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "True Pi event stream closed before agent_end",
+        "True Pi produced no agent events",
+        "process ended before response prompt; stderr_tail=[]",
+        "true pi timeout after 21600s",
+        None,
+    ],
+)
+def test_runner_codes_have_their_own_copy(code: str, raw: str | None) -> None:
+    msg = ue.user_message_for_error(raw, code=code)
+    assert msg == ue.FAIL_CODES[code].text
+    for word in CODE_LEAKS:
+        assert word not in msg
+    assert msg != ue.user_message_for_error(None, code="true_pi.stream_closed")
+    assert msg != ue.user_message_for_error(None, code="api.restart")
+
+
+def test_box_killed_and_restart_copy_differ() -> None:
+    assert ue.FAIL_CODES["runner.box_killed"].text != ue.FAIL_CODES["runner.restart"].text
+    assert "重启" in ue.FAIL_CODES["runner.restart"].text
+
+
+def test_runner_restart_copy_keeps_saved_files_hint() -> None:
+    msg = ue.user_message_for_error(None, code="runner.restart", has_deliverable=True)
+    assert "已经生成的文件" in msg
