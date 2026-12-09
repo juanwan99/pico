@@ -10,13 +10,16 @@ first ``agent_end`` cut the recovery off.
 
 from __future__ import annotations
 
+import asyncio
 import time
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pico_orchestrator import upstream
 from pico_orchestrator import user_errors as ue
 from pico_orchestrator.run_types import RunCaps
+from pico_orchestrator.true_pi import runtime
 from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent
 from pico_orchestrator.true_pi.events import EventMapState, map_event
 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
@@ -111,6 +114,33 @@ async def _run(scripted, *, transport_cls=FakeTransport, is_cancelled=None, on_e
     return result, events, transport, time.monotonic() - began
 
 
+class _SlowSummary(FakeTransport):
+    """Pi compacts after agent_end: the summary is one more relayed model call, with
+    no text or thinking until it is back; ``later`` arrives once it is."""
+
+    later: list[dict[str, Any]]
+    summary_s: float
+    relay_run: str
+
+    async def start(self) -> None:
+        await super().start()
+
+        async def summary() -> None:
+            done = upstream.run_state(self.relay_run).track_llm_request(lambda: None)
+            await asyncio.sleep(self.summary_s)
+            done()
+            for item in self.later:
+                await self._event_q.put(RpcEvent(item))
+
+        self._summary = asyncio.create_task(summary())
+
+
+def _slow_summary(before, later, *, summary_s: float, relay_run: str) -> _SlowSummary:
+    transport = _SlowSummary(scripted=before, assistant_text="")
+    transport.later, transport.summary_s, transport.relay_run = later, summary_s, relay_run
+    return transport
+
+
 def _failed_status(events) -> dict[str, Any]:
     (status,) = [p for k, p in events if k == "run.status" and p.get("status") == "failed"]
     return status
@@ -200,6 +230,61 @@ async def test_other_errors_keep_their_code_without_waiting(settle: bool) -> Non
     )
     assert (result.status, result.code) == ("failed", "true_pi.assistant_error")
     assert took < 1.0
+
+
+async def test_plan_turn_overflow_waits_out_a_summary_longer_than_the_empty_plan_grace() -> None:
+    """The overflowed first plan turn: Pi summarizes for longer than the 1 s empty-plan
+    grace, then runs the plan turn again and Execute follows."""
+    cut, plan = _said(stop="error", error=OVERFLOW), _said("Plan:\n1. 写提纲\n2. 落盘")
+    done = _said("已写入教案.md")
+    transport = _slow_summary(
+        [{"type": "agent_start"}, *_turn(cut), _end(cut)],
+        [*_compacted(retry=True), {"type": "agent_start"}, *_turn(plan), _end(plan),
+         {"type": "agent_start"}, *_turn(done, *_write("教案.md")), _end(done),
+         {"type": "agent_settled"}],
+        summary_s=runtime._PLAN_FIRST_END_GRACE + 0.3, relay_run="tp-plan-slow",
+    )
+    transport.plan_flag, transport.plan_agent_ends = True, 0
+
+    async def emit(kind: str, payload: dict[str, Any]) -> None:
+        del kind, payload
+
+    async def not_cancelled() -> bool:
+        return False
+
+    result = await run_true_pi_agent(
+        prompt="教案并落盘", principal=Principal(), emit=emit, is_cancelled=not_cancelled,
+        caps=RunCaps(min_artifacts=1, max_seconds=20), transport=transport, run_id="tp-plan-slow",
+    )
+    assert result.status == "succeeded", result.error
+    assert result.final_text == "已写入教案.md"
+    assert transport.plan_agent_ends == 2
+
+
+async def test_head_model_summary_past_the_first_token_deadline_is_not_a_stall() -> None:
+    """Sidebar fast lane: the first model call of the turn overflows (nothing shown
+    yet) and Pi's summary call outlasts the head model's first-token deadline."""
+    cut, done = _said(stop="error", error=OVERFLOW), _said("报告写好了。")
+    transport = _slow_summary(
+        [{"type": "agent_start"}, *_turn(cut), _end(cut)],
+        [*_compacted(retry=True), {"type": "agent_start"}, *_turn(done), _end(done),
+         {"type": "agent_settled"}],
+        summary_s=0.6, relay_run="tp-stall-slow",
+    )
+
+    async def emit(kind: str, payload: dict[str, Any]) -> None:
+        del kind, payload
+
+    async def not_cancelled() -> bool:
+        return False
+
+    result = await runtime._run_true_pi_once(
+        prompt="接着写", principal=Principal(), emit=emit, is_cancelled=not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=20), transport=transport,
+        run_id="tp-stall-slow", stall_switch_s=0.2,
+    )
+    assert result.status == "succeeded", result.error
+    assert result.final_text == "报告写好了。"
 
 
 async def test_teacher_stop_mid_compaction_is_cancelled_not_compaction_failed() -> None:

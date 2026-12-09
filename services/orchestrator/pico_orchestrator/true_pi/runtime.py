@@ -1298,6 +1298,7 @@ async def _run_true_pi_once(
                     if event.type == "compaction_end" and event.raw.get("willRetry") and ends:
                         # Pi runs the overflowed turn again: its agent_end was not a plan end.
                         ends -= 1
+                        transport.plan_first_held_at = None
                     transport.plan_agent_ends = ends
                     if hold:
                         state.settled = False
@@ -1399,6 +1400,8 @@ async def _run_true_pi_once(
                         # with no next model (#1339). The wall clock still bounds it.
                         and not state.thinking_emitted
                         and not state.failover_error
+                        # Pi's overflow summary call: the model already answered.
+                        and not state.awaiting_settled
                         and request_at is not None
                         and loop.time() - request_at >= stall_switch_s
                     ):
@@ -1492,6 +1495,8 @@ async def _run_true_pi_once(
                     # never started, Pi is idle. Land instead of waiting 3600s.
                     if (
                         not state.settled
+                        # Pi may still compact and run the overflowed turn again.
+                        and not state.awaiting_settled
                         and int(getattr(transport, "plan_agent_ends", 0) or 0) >= 1
                         and not bool(getattr(transport, "plan_execute_pending", False))
                     ):
