@@ -287,15 +287,10 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
           { timestamps: false },
         );
         if (appended.matchedCount === 0) {
-          // The conversation was deleted mid-sync: drop what was just written, and let this turn
-          // and the listed turns after it go with the conversation instead of rebuilding it.
+          // Deleted mid-sync: drop what was just written; this and the later listed turns go with it.
           await deleteByIds(refs);
           for (const rest of tasks.slice(i)) {
-            await batches.updateOne(
-              batchFilter(rest),
-              { $set: { completed: true }, $setOnInsert: { runId: rest.latest_run.id } },
-              { upsert: true },
-            );
+            await batches.updateOne(batchFilter(rest), { $set: { completed: true }, $setOnInsert: { runId: rest.latest_run.id } }, { upsert: true });
           }
           return notified;
         }

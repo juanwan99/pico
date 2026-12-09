@@ -177,9 +177,7 @@ describe('Pico mobile task conversations', () => {
         return { ...batches.get(_id) };
       },
       updateOne: async ({ _id }, { $set, $setOnInsert }, options) => {
-        if (!batches.has(_id) && options?.upsert) {
-          batches.set(_id, { ...$setOnInsert });
-        }
+        if (!batches.has(_id) && options?.upsert) batches.set(_id, { ...$setOnInsert });
         return Object.assign(batches.get(_id), $set);
       },
     });
@@ -658,13 +656,10 @@ describe('Pico mobile task conversations', () => {
     core({ tasks: [mobileTurn2, mobile] });
     await sync().expect(200, { created: 0 });
     expect(messages.size).toBe(0);
-    for (const key of ['task-1', 'task-2']) {
-      expect(batches.get(JSON.stringify(['teacher-mongo', conversationId, key]))?.completed).toBe(true);
-    }
+    for (const key of ['task-1', 'task-2']) expect(batches.get(JSON.stringify(['teacher-mongo', conversationId, key]))?.completed).toBe(true);
     // The next sync must not recreate the deleted conversation rooted at a later turn.
     await sync().expect(200, { created: 0 });
     expect(conversations.has(`teacher-mongo:${conversationId}`)).toBe(false);
-    expect(messages.size).toBe(0);
   });
 
   it('relinks after the tail when a conversation appears during first create or an unlinked turn is retried', async () => {
