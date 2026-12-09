@@ -1,3 +1,0 @@
-{"kind": "tool", "calls": [{"name": "workspace_write_file", "arguments": {"title": "notes.md", "content": "# 笔记\n第一段。\n", "kind": "doc"}}], "note": "has output before the error"}
-{"kind": "empty", "note": "empty model reply"}
-{"kind": "text", "text": "已写好 notes.md。", "note": "same-session resume answers"}
