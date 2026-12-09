@@ -902,7 +902,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
                 {
                     "text": redact_tenant_text(
                         user_message_for_error(
-                            result.error, has_deliverable=has_file
+                            result.error, code=result.code, has_deliverable=has_file
                         ),
                         school_id=principal.school_id,
                         membership_id=principal.membership_id,
