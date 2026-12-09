@@ -19,26 +19,18 @@ function parseUtcDate(raw) {
 }
 
 function compareIsoAsc(a, b) {
-  const sa = String(a || '');
-  const sb = String(b || '');
-  if (sa === sb) {
-    return 0;
-  }
+  const sa = String(a || ''), sb = String(b || '');
+  if (sa === sb) return 0;
   const ma = sa ? parseUtcDate(sa).getTime() : Number.NaN;
   const mb = sb ? parseUtcDate(sb).getTime() : Number.NaN;
-  if (Number.isFinite(ma) && Number.isFinite(mb) && ma !== mb) {
-    return ma < mb ? -1 : 1;
-  }
+  if (Number.isFinite(ma) && Number.isFinite(mb) && ma !== mb) return ma < mb ? -1 : 1;
   return sa < sb ? -1 : 1;
 }
 
 function compareTasksAsc(a, b) {
   const timeCmp = compareIsoAsc(a.created_at, b.created_at);
-  if (timeCmp !== 0) {
-    return timeCmp;
-  }
-  const ia = String(a.id || '');
-  const ib = String(b.id || '');
+  if (timeCmp !== 0) return timeCmp;
+  const ia = String(a.id || ''), ib = String(b.id || '');
   return ia < ib ? -1 : ia > ib ? 1 : 0;
 }
 
@@ -93,56 +85,26 @@ function taskBucketKey(row) {
 
 function countPhotosByTask(conversationTasks, mobileTasks) {
   const counts = new Array(mobileTasks.length).fill(0);
-  if (!mobileTasks.length) {
-    return counts;
-  }
-  const boundaries = conversationTasks
-    .filter((row) => row && row.latest_run !== null)
-    .sort(compareTasksAsc);
-  if (!boundaries.length) {
-    return counts;
-  }
+  const boundaries = conversationTasks.filter((row) => row && row.latest_run !== null).sort(compareTasksAsc);
+  if (!mobileTasks.length || !boundaries.length) return counts;
   const mobileIndex = new Map(mobileTasks.map((task, idx) => [taskBucketKey(task), idx]));
   for (const row of conversationTasks) {
-    if (
-      !row ||
-      row.latest_run !== null ||
-      typeof row.title !== 'string' ||
-      !row.title.startsWith('edu-read · ')
-    ) {
-      continue;
-    }
+    if (!row || row.latest_run !== null || typeof row.title !== 'string' || !row.title.startsWith('edu-read · ')) continue;
     const ts = String(row.created_at || '');
-    const target = ts
-      ? boundaries.find((task) => compareIsoAsc(task.created_at, ts) >= 0)
-      : boundaries[0];
-    if (!target) {
-      continue;
-    }
-    const idx = mobileIndex.get(taskBucketKey(target));
-    if (idx !== undefined) {
-      counts[idx]++;
-    }
+    const target = ts ? boundaries.find((task) => compareIsoAsc(task.created_at, ts) >= 0) : boundaries[0];
+    const idx = target ? mobileIndex.get(taskBucketKey(target)) : undefined;
+    if (idx !== undefined) counts[idx]++;
   }
   return counts;
 }
 
 function hasMessageRef(convo, messageObjectId) {
-  return (
-    Array.isArray(convo?.messages) &&
-    convo.messages.some((ref) => String(ref) === String(messageObjectId))
-  );
+  return Array.isArray(convo?.messages) && convo.messages.some((ref) => String(ref) === String(messageObjectId));
 }
 
 function addMessageRefs(convo, refs) {
-  if (!Array.isArray(convo.messages)) {
-    convo.messages = [];
-  }
-  for (const ref of refs) {
-    if (!hasMessageRef(convo, ref)) {
-      convo.messages.push(ref);
-    }
-  }
+  if (!Array.isArray(convo.messages)) convo.messages = [];
+  for (const ref of refs) if (!hasMessageRef(convo, ref)) convo.messages.push(ref);
 }
 
 function collectSubtreeIds(msgs, rootIds) {
@@ -162,21 +124,17 @@ function collectSubtreeIds(msgs, rootIds) {
 
 function pickTailMessageId(msgs, excludeIds) {
   const prior = msgs.filter((msg) => !excludeIds.has(msg.messageId));
-  if (!prior.length) {
-    return Constants.NO_PARENT;
-  }
+  if (!prior.length) return Constants.NO_PARENT;
   const parents = new Set(prior.map((msg) => msg.parentMessageId).filter(Boolean));
   const leaves = prior.filter((msg) => !parents.has(msg.messageId));
   return (leaves.length ? leaves : prior).at(-1).messageId;
 }
 
-function recordLocalMessage(msgs, entry) {
+function recordLocalMessage(msgs, entry, moveToEnd = false) {
   const idx = msgs.findIndex((msg) => msg.messageId === entry.messageId);
-  if (idx === -1) {
-    msgs.push(entry);
-  } else {
-    msgs[idx] = entry;
-  }
+  if (idx === -1) msgs.push(entry);
+  else if (moveToEnd) { msgs.splice(idx, 1); msgs.push(entry); }
+  else msgs[idx] = entry;
 }
 
 async function importConversation(read, user, conversationId, rawTasks, preferredModel, onChanged) {
@@ -190,21 +148,13 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
   let legacyTaskIdLoaded = false;
   let legacyTaskId = null;
   const resolveLegacyTaskId = async () => {
-    if (legacyTaskIdLoaded) {
-      return legacyTaskId;
-    }
+    if (legacyTaskIdLoaded) return legacyTaskId;
     legacyTaskIdLoaded = true;
-    if (!legacy?.runId) {
-      return null;
-    }
+    if (!legacy?.runId) return null;
     const direct = tasks.find((task) => task.latest_run.id === legacy.runId);
-    if (direct?.id) {
-      legacyTaskId = direct.id;
-      return legacyTaskId;
-    }
+    if (direct?.id) return (legacyTaskId = direct.id);
     const { run: legacyRun } = await read(`/v1/runs/${encodeURIComponent(legacy.runId)}`);
-    legacyTaskId = legacyRun?.task_id || null;
-    return legacyTaskId;
+    return (legacyTaskId = legacyRun?.task_id || null);
   };
 
   const loadConvoMessages = async () =>
@@ -228,12 +178,14 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
   for (let i = 0; i < tasks.length; i++) {
     const task = tasks[i];
     if (legacy?.completed && legacy.runId === task.latest_run.id) {
+      existingMsgs = null;
       continue;
     }
     const taskKey = task.id || task.latest_run.id;
     const filter = { _id: JSON.stringify([user.id, conversationId, taskKey]) };
     const existingBatch = await batches.findOne(filter);
     if (existingBatch?.completed) {
+      existingMsgs = null;
       continue;
     }
     let seedRunId = task.latest_run.id;
@@ -246,6 +198,7 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
             { $setOnInsert: { runId: legacy.runId, completed: true } },
             { upsert: true, returnDocument: 'after' },
           );
+          existingMsgs = null;
           continue;
         }
         seedRunId = legacy.runId;
@@ -260,6 +213,7 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
           { upsert: true, returnDocument: 'after' },
         );
     if (completed) {
+      existingMsgs = null;
       continue;
     }
 
@@ -285,14 +239,13 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
       throw new PicoUpstreamError(`Pico run ${runId} is missing its final answer`);
     }
 
-    if (existingConvo && existingMsgs === null) {
-      existingMsgs = await loadConvoMessages();
-    } else if (!existingConvo && existingMsgs === null) {
-      existingMsgs = [];
+    if (existingMsgs === null) {
+      existingMsgs = existingConvo ? await loadConvoMessages() : [];
     }
 
     const userMessageId = uuidv5(`${runId}:user`, uuidv5.URL);
     const assistantMessageId = uuidv5(`${runId}:assistant`, uuidv5.URL);
+    const pairIds = [userMessageId, assistantMessageId];
     const prevUser = existingMsgs.find((msg) => msg.messageId === userMessageId);
     const prevAssistant = existingMsgs.find((msg) => msg.messageId === assistantMessageId);
     const alreadyLinked = Boolean(
@@ -304,55 +257,71 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
     );
 
     if (!alreadyLinked) {
-      const subtree = collectSubtreeIds(existingMsgs, [userMessageId, assistantMessageId]);
-      let parentMessageId =
-        prevUser &&
-        typeof prevUser.parentMessageId === 'string' &&
-        !subtree.has(prevUser.parentMessageId)
-          ? prevUser.parentMessageId
-          : pickTailMessageId(existingMsgs, subtree);
-
+      const subtree = collectSubtreeIds(existingMsgs, pairIds);
+      const priorParent = prevUser?.parentMessageId;
+      const canReuseParent =
+        typeof priorParent === 'string' &&
+        priorParent !== Constants.NO_PARENT &&
+        !subtree.has(priorParent) &&
+        existingMsgs.some((msg) => msg.messageId === priorParent);
+      let parentMessageId = canReuseParent ? priorParent : pickTailMessageId(existingMsgs, subtree);
       const photoCount = photoCounts[i];
       const text = photoCount ? `${run.prompt}\n\n（手机拍了 ${photoCount} 张照片）` : run.prompt;
-      const userPayload = {
-        conversationId,
-        endpoint,
-        messageId: userMessageId,
-        parentMessageId,
-        isCreatedByUser: true,
-        sender: 'User',
-        text,
+      const baseUser = {
+        conversationId, endpoint, messageId: userMessageId, isCreatedByUser: true, sender: 'User', text,
       };
+      const baseAssistant = {
+        conversationId, endpoint, model, messageId: assistantMessageId,
+        parentMessageId: userMessageId, isCreatedByUser: false, sender: model, text: finalText,
+      };
+      const savePair = async (nextParent, recreate) => {
+        if (recreate) {
+          await cleanupOrphans(pairIds);
+        }
+        const savedUser = await saveMessage(ctx, { ...baseUser, parentMessageId: nextParent });
+        const savedAssistant = await saveMessage(ctx, baseAssistant);
+        if (!savedUser || !savedAssistant) {
+          throw new Error(`Could not save messages for mobile task conversation ${conversationId}`);
+        }
+        return [savedUser, savedAssistant];
+      };
+      const appendRefs = async (refs, endedAt) => {
+        const appended = await mongoose.models.Conversation.updateOne(
+          convoKey,
+          { $addToSet: { messages: { $each: refs } }, $max: { updatedAt: endedAt } },
+          { timestamps: false },
+        );
+        if (appended.matchedCount === 0) {
+          await cleanupOrphans(pairIds);
+          return false;
+        }
+        if (appended.modifiedCount === 1) {
+          markChanged();
+        }
+        addMessageRefs(existingConvo, refs);
+        return true;
+      };
+      const prevUnlinked =
+        !hasMessageRef(existingConvo, prevUser?._id) &&
+        !hasMessageRef(existingConvo, prevAssistant?._id);
+      let recreated = Boolean(
+        prevUser &&
+          parentMessageId !== prevUser.parentMessageId &&
+          subtree.size === pairIds.length &&
+          prevUnlinked,
+      );
       // Write messages first so the sidebar only sees complete turns.
-      let userMessage = await saveMessage(ctx, userPayload);
-      const assistantMessage = await saveMessage(ctx, {
-        conversationId,
-        endpoint,
-        model,
-        messageId: assistantMessageId,
-        parentMessageId: userMessageId,
-        isCreatedByUser: false,
-        sender: model,
-        text: finalText,
-      });
-      if (!userMessage || !assistantMessage) {
-        throw new Error(`Could not save messages for mobile task conversation ${conversationId}`);
-      }
+      let [userMessage, assistantMessage] = await savePair(parentMessageId, recreated);
       const endedAt = parseUtcDate(run.ended_at);
-      const refs = [userMessage._id, assistantMessage._id];
-      const pairIds = [userMessageId, assistantMessageId];
+      let refs = [userMessage._id, assistantMessage._id];
       if (!existingConvo) {
         // Match the entire unique index. saveConvo omits tenantId for accounts without a tenant.
         const saved = await mongoose.models.Conversation.updateOne(
           convoKey,
           {
             $setOnInsert: {
-              title: task.title,
-              endpoint,
-              model,
-              messages: refs,
-              createdAt: parseUtcDate(task.created_at),
-              updatedAt: endedAt,
+              title: task.title, endpoint, model, messages: refs,
+              createdAt: parseUtcDate(task.created_at), updatedAt: endedAt,
             },
           },
           { upsert: true, timestamps: false },
@@ -367,63 +336,44 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
             return notified;
           }
           existingConvo = concurrent;
-          if (!hasMessageRef(existingConvo, refs[0]) || !hasMessageRef(existingConvo, refs[1])) {
+          const hasUserRef = hasMessageRef(existingConvo, refs[0]);
+          const hasAsstRef = hasMessageRef(existingConvo, refs[1]);
+          if (!hasUserRef || !hasAsstRef) {
             existingMsgs = await loadConvoMessages();
+            const curSubtree = collectSubtreeIds(existingMsgs, pairIds);
             const linkedMsgs = existingMsgs.filter((msg) => hasMessageRef(existingConvo, msg._id));
             const reparentId = pickTailMessageId(
               linkedMsgs.length ? linkedMsgs : existingMsgs,
-              collectSubtreeIds(existingMsgs, pairIds),
+              curSubtree,
             );
             if (reparentId !== parentMessageId) {
               parentMessageId = reparentId;
-              userMessage = await saveMessage(ctx, { ...userPayload, parentMessageId });
-              if (!userMessage) {
-                throw new Error(
-                  `Could not reparent user message for mobile task conversation ${conversationId}`,
-                );
+              if (curSubtree.size === pairIds.length && !hasUserRef && !hasAsstRef) {
+                recreated = true;
+                [userMessage, assistantMessage] = await savePair(parentMessageId, true);
+                refs = [userMessage._id, assistantMessage._id];
+              } else {
+                userMessage = await saveMessage(ctx, { ...baseUser, parentMessageId });
+                if (!userMessage) {
+                  throw new Error(`Could not reparent message for ${conversationId}`);
+                }
+                refs[0] = userMessage._id;
               }
-              refs[0] = userMessage._id;
             }
-            const appended = await mongoose.models.Conversation.updateOne(
-              convoKey,
-              { $addToSet: { messages: { $each: refs } }, $max: { updatedAt: endedAt } },
-              { timestamps: false },
-            );
-            if (appended.matchedCount === 0) {
-              await cleanupOrphans(pairIds);
+            if (!(await appendRefs(refs, endedAt))) {
               return notified;
             }
-            if (appended.modifiedCount === 1) {
-              markChanged();
-            }
-            addMessageRefs(existingConvo, refs);
+          } else {
+            existingMsgs = null;
           }
         }
-      } else {
-        const appended = await mongoose.models.Conversation.updateOne(
-          convoKey,
-          { $addToSet: { messages: { $each: refs } }, $max: { updatedAt: endedAt } },
-          { timestamps: false },
-        );
-        if (appended.matchedCount === 0) {
-          await cleanupOrphans(pairIds);
-          return notified;
-        }
-        if (appended.modifiedCount === 1) {
-          markChanged();
-        }
-        addMessageRefs(existingConvo, refs);
+      } else if (!(await appendRefs(refs, endedAt))) {
+        return notified;
       }
-      recordLocalMessage(existingMsgs, {
-        _id: userMessage._id,
-        messageId: userMessageId,
-        parentMessageId,
-      });
-      recordLocalMessage(existingMsgs, {
-        _id: assistantMessage._id,
-        messageId: assistantMessageId,
-        parentMessageId: userMessageId,
-      });
+      if (existingMsgs !== null) {
+        recordLocalMessage(existingMsgs, { _id: userMessage._id, messageId: userMessageId, parentMessageId }, recreated);
+        recordLocalMessage(existingMsgs, { _id: assistantMessage._id, messageId: assistantMessageId, parentMessageId: userMessageId }, recreated);
+      }
     }
 
     await batches.updateOne(filter, { $set: { completed: true } });
