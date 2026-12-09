@@ -424,6 +424,8 @@ async def run_true_pi_agent(
 
 # First sign the model channel works; before it a failed attempt is dropped.
 _LIVE_KINDS = frozenset({"tool.call", "message.stream", "thinking.delta", "message.delta"})
+# Failures whose copy says whether files were already saved; salvage decides that.
+_SALVAGE_CODES = frozenset({"true_pi.stream_closed", "runner.box_killed", "runner.restart"})
 # Shown at once: waiting in the runner's line is not a model attempt.
 _PASS_KINDS = frozenset({"run.queued"})
 
@@ -451,7 +453,7 @@ class _FailoverGate:
                     ),
                 )
                 if kind in {"run.error", "run.status"}
-                and payload.get("code") == "true_pi.stream_closed"
+                and payload.get("code") in _SALVAGE_CODES
                 else (kind, payload)
                 for kind, payload in self._held
             ]
@@ -1786,7 +1788,7 @@ async def _run_true_pi_once(
             await salvage_failed_attempt()
             return await _failed(
                 emit,
-                code="true_pi.no_events",
+                code=_runner_fail_code(transport) or "true_pi.no_events",
                 reason="True Pi produced no agent events",
                 state=state,
                 principal=principal,
@@ -1810,7 +1812,7 @@ async def _run_true_pi_once(
                 )
                 return await _failed(
                     emit,
-                    code="true_pi.stream_closed",
+                    code=_runner_fail_code(transport) or "true_pi.stream_closed",
                     reason="True Pi event stream closed before agent_end",
                     state=state,
                     principal=principal,
@@ -1824,8 +1826,14 @@ async def _run_true_pi_once(
             reason = state.provider_error
             if reason == EMPTY_RESPONSE_ERROR:
                 state.final_parts.clear()
+            # The runner stopped the box (runner.limit): not the model's words.
+            runner_code = _runner_fail_code(transport)
             final_provider = resolve_provider()
-            if final_provider is not None and final_provider.name == "personal":
+            if (
+                runner_code is None
+                and final_provider is not None
+                and final_provider.name == "personal"
+            ):
                 # pico#1331: tag so user_errors.py answers 「你的接口出错了：…」
                 # instead of the school-branded generic copy.
                 from pico_orchestrator.user_errors import PERSONAL_ENDPOINT_ERROR_TAG
@@ -1833,7 +1841,7 @@ async def _run_true_pi_once(
                 reason = f"{PERSONAL_ENDPOINT_ERROR_TAG}{reason}"
             return await _failed(
                 emit,
-                code=_provider_fail_code(state.provider_error),
+                code=runner_code or _provider_fail_code(state.provider_error),
                 reason=reason,
                 state=state,
                 principal=principal,
@@ -1964,7 +1972,7 @@ async def _run_true_pi_once(
             await salvage_failed_attempt()
         return await _failed(
             emit,
-            code="true_pi.rpc_error",
+            code=_runner_fail_code(transport) or "true_pi.rpc_error",
             reason=str(exc)[:500],
             state=state,
             principal=principal,
@@ -1976,7 +1984,7 @@ async def _run_true_pi_once(
             await salvage_failed_attempt()
         return await _failed(
             emit,
-            code="true_pi.runtime_error",
+            code=_runner_fail_code(transport) or "true_pi.runtime_error",
             reason=f"True Pi error ({type(exc).__name__})",
             state=state,
             principal=principal,
@@ -2182,6 +2190,11 @@ async def _land_workspace_outputs(
         state.event_kinds.append("tool.result")
         await emit("tool.result", payload)
     return landed
+
+
+def _runner_fail_code(transport: Any) -> str | None:
+    """Why pi-runner ended this box run early, when it said so (pico#1595)."""
+    return getattr(transport, "fail_code", None)
 
 
 def _provider_fail_code(reason: str) -> str:

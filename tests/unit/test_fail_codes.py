@@ -9,13 +9,20 @@ the table turns this file red.
 from __future__ import annotations
 
 import ast
+import asyncio
+import contextlib
 import json
 import re
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pico_orchestrator import user_errors as ue
+from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.teacher_text import teacher_safe
+from pico_orchestrator.true_pi.client import FakeTransport, TruePiClientError
+from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 
 ROOT = Path(__file__).resolve().parents[2]
 ORCH = ROOT / "services" / "orchestrator" / "pico_orchestrator"
@@ -526,3 +533,290 @@ def test_compat_failed_turn_retryable_follows_its_code(
     stream says for the same code, not what the raw words look like."""
     resp = _compat_failed_turn(tmp_path, monkeypatch, raw, code, stream=False)
     assert resp.json()["error"]["retryable"] is ue.FAIL_CODES[code].retryable
+
+
+# --- RunnerTransport records why the box run ended ----------------------------------
+
+TOKEN = "r" * 32
+
+
+def _transport(tmp_path: Path, run_id: str = "run1", conv: str = "c1"):
+    from pico_orchestrator.true_pi.runner import RunnerSpec, RunnerTransport, WorkspaceKey
+
+    key = WorkspaceKey.for_run(
+        school_id="s1", membership_id="m1", conversation_id=conv, run_id=run_id
+    )
+    return RunnerTransport(
+        runner=RunnerSpec(key=key, llm_upstream="http://127.0.0.1:3000/v1", llm_key="K"),
+        session_dir=tmp_path,
+        tool_url="http://127.0.0.1:5555",
+        tool_token="t",
+        run_id=run_id,
+        provider="openai",
+        model="m",
+        ext=ROOT / "services" / "true_pi_bridge" / "pico-gateway-tools.ts",
+    )
+
+
+class _FrameWs:
+    """Server frames, then how the socket ended."""
+
+    def __init__(self, frames: list[dict[str, Any]], end: BaseException | None = None) -> None:
+        self._frames = [json.dumps(f) for f in frames]
+        self._end = end
+
+    def __aiter__(self) -> _FrameWs:
+        return self
+
+    async def __anext__(self) -> str:
+        if self._frames:
+            return self._frames.pop(0)
+        if self._end is not None:
+            raise self._end
+        raise StopAsyncIteration
+
+
+def _closed(code: int | None):
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    return ConnectionClosedError(None if code is None else Close(code, ""), None)
+
+
+@pytest.mark.parametrize(
+    ("frames", "end", "expected"),
+    [
+        ([{"type": "exit", "code": 137}], None, "runner.box_killed"),
+        ([{"type": "exit", "code": 0}], None, None),
+        ([{"type": "exit", "code": 1}], None, None),
+        ([], 1012, "runner.restart"),
+        ([], 1011, None),
+        ([], "abrupt", None),
+        ([{"type": "error", "code": "runner.limit", "message": "工作区超过容量上限，已停止。"}],
+         None, "runner.limit"),
+        ([{"type": "error", "message": "x"}], None, "runner.error"),
+    ],
+)
+async def test_read_ws_records_fail_code(
+    tmp_path: Path, frames: list[dict[str, Any]], end: Any, expected: str | None
+) -> None:
+    tr = _transport(tmp_path)
+    exc = _closed(None) if end == "abrupt" else (_closed(end) if end is not None else None)
+    tr._ws = _FrameWs(frames, exc)
+    await tr._read_ws()
+    assert tr.fail_code == expected
+
+
+async def test_runner_error_frame_still_ends_the_turn_with_its_code(tmp_path: Path) -> None:
+    tr = _transport(tmp_path)
+    tr._ws = _FrameWs([{"type": "error", "code": "runner.limit", "message": "已停止。"}])
+    await tr._read_ws()
+    ev = await tr._queue.get()
+    assert ev.raw["type"] == "agent_end" and ev.raw["runnerCode"] == "runner.limit"
+
+
+# --- against a real pi-runner (uvicorn) --------------------------------------------
+
+
+@contextlib.asynccontextmanager
+async def _live_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, box: list[str], **settings: Any
+) -> AsyncIterator[Any]:
+    """pi-runner control app on a loopback port; ``box`` stands in for docker run."""
+    import uvicorn
+    from pi_runner import app as runner_app
+    from pi_runner.app import Runner, build_control_app
+    from pi_runner.policy import RunnerSettings
+
+    runner = Runner(
+        RunnerSettings(
+            token=TOKEN, workspace_root=tmp_path / "ws", min_free_mb=0, min_avail_mb=0, **settings
+        )
+    )
+
+    async def docker(*args: Any, **_k: Any) -> tuple[int, str]:
+        if args[:1] == ("kill",):
+            for session in list(runner.sessions.values()):
+                if session.proc.returncode is None:
+                    session.proc.kill()
+        return 0, ""
+
+    async def gone(_name: str) -> bool:
+        return False
+
+    monkeypatch.setattr(runner_app, "docker_run_argv", lambda *_a, **_k: list(box))
+    monkeypatch.setattr(runner_app, "_container_exists", gone)
+    monkeypatch.setattr(runner_app, "_docker", docker)
+    monkeypatch.setattr(runner_app, "QUEUE_TICK_S", 0.02)
+    server = uvicorn.Server(
+        uvicorn.Config(
+            build_control_app(runner),
+            host="127.0.0.1",
+            port=0,
+            log_level="warning",
+            lifespan="off",
+        )
+    )
+    serving = asyncio.create_task(server.serve())
+    while not server.started:
+        if serving.done():
+            serving.result()
+        await asyncio.sleep(0.01)
+    port = server.servers[0].sockets[0].getsockname()[1]
+    monkeypatch.setenv("PICO_RUNNER_URL", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("PICO_RUNNER_TOKEN", TOKEN)
+    try:
+        yield server
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(serving, timeout=30)
+
+
+async def test_runner_shutdown_reports_restart_running_and_queued(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stopping pi-runner closes every session with 1012: running and queued both see it."""
+    from websockets.exceptions import ConnectionClosed
+
+    async with _live_runner(
+        tmp_path, monkeypatch, ["sh", "-c", "read line"], max_sessions=1
+    ) as server:
+        running = _transport(tmp_path / "a", run_id="run1", conv="c1")
+        await running.start()
+        waiting = _transport(tmp_path / "b", run_id="run2", conv="c2")
+        in_line = asyncio.Event()
+
+        async def queued(_ahead: int) -> None:
+            in_line.set()
+
+        waiting.on_queued = queued
+        pending = asyncio.create_task(waiting.start())
+        await asyncio.wait_for(in_line.wait(), timeout=10)
+        server.should_exit = True
+        await asyncio.wait_for(running._reader_task, timeout=20)
+        with pytest.raises(ConnectionClosed):
+            await asyncio.wait_for(pending, timeout=20)
+        await running.close()
+    assert running.fail_code == "runner.restart"
+    assert waiting.fail_code == "runner.restart"
+
+
+@pytest.mark.parametrize(("exit_code", "expected"), [(137, "runner.box_killed"), (0, None)])
+async def test_box_exit_code_reaches_the_transport(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int, expected: str | None
+) -> None:
+    async with _live_runner(tmp_path, monkeypatch, ["sh", "-c", f"exit {exit_code}"]):
+        tr = _transport(tmp_path / "a")
+        await tr.start()
+        await asyncio.wait_for(tr._reader_task, timeout=20)
+        await tr.close()
+    assert tr.fail_code == expected
+
+
+# --- the run reports the runner's code on every way it can end ----------------------
+
+
+class Principal:
+    def __init__(self) -> None:
+        self.school_id = "school-a"
+        self.membership_id = "member-a"
+        self.scopes = ["ai:run"]
+
+
+async def _not_cancelled() -> bool:
+    return False
+
+
+class _ClosingFakeTransport(FakeTransport):
+    """Event stream hits EOF right after the scripted events (box gone)."""
+
+    async def start(self) -> None:
+        await super().start()
+        await self._event_q.put(None)
+
+
+class _DeadAckTransport(FakeTransport):
+    """Box died while the prompt waited for its ack."""
+
+    async def wait_response(self, command_type: str, **_k: Any) -> dict[str, Any]:
+        raise TruePiClientError(f"process ended before response {command_type}; stderr_tail=[]")
+
+
+class _StartBlowsUp(FakeTransport):
+    async def start(self) -> None:
+        raise RuntimeError("socket gone")
+
+
+def _limit_turn() -> list[dict[str, Any]]:
+    from pico_orchestrator.true_pi.runner import _runner_error_event
+
+    return [
+        {"type": "agent_start"},
+        _runner_error_event("runner.limit", "工作区超过容量上限，已停止。").raw,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("make", "fail_code", "old_code"),
+    [
+        (lambda: _ClosingFakeTransport(scripted=[{"type": "agent_start"}], assistant_text=""),
+         "runner.box_killed", "true_pi.stream_closed"),
+        (lambda: _ClosingFakeTransport(scripted=[{"type": "agent_start"}], assistant_text=""),
+         "runner.restart", "true_pi.stream_closed"),
+        (lambda: _ClosingFakeTransport(scripted=[], assistant_text=""),
+         "runner.box_killed", "true_pi.no_events"),
+        (lambda: _DeadAckTransport(assistant_text=""), "runner.box_killed", "true_pi.rpc_error"),
+        (lambda: _StartBlowsUp(assistant_text=""), "runner.restart", "true_pi.runtime_error"),
+        (lambda: FakeTransport(scripted=_limit_turn(), assistant_text=""),
+         "runner.limit", "true_pi.assistant_error"),
+    ],
+)
+async def test_run_fails_with_the_runner_code(make: Any, fail_code: str, old_code: str) -> None:
+    from pico_orchestrator.brain_ha import should_failover
+
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    transport = make()
+    transport.fail_code = fail_code
+    result = await run_true_pi_agent(
+        prompt="做一份进度文档",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=21600),
+        transport=transport,
+        run_id="fail-code-t",
+    )
+    assert result.status == "failed"
+    assert result.code == fail_code, f"was {old_code} before #1595"
+    assert not should_failover(result, first=True)
+    status = [p for k, p in events if k == "run.status"][-1]
+    err_ev = [p for k, p in events if k == "run.error"][-1]
+    entry = ue.FAIL_CODES[fail_code]
+    for payload in (status, err_ev):
+        assert payload["code"] == fail_code
+        assert payload["retryable"] is entry.retryable
+        assert payload["owner"] == entry.owner
+        for word in CODE_LEAKS:
+            assert word not in payload["user_message"]
+
+
+async def test_fake_transport_without_runner_keeps_old_codes() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    result = await run_true_pi_agent(
+        prompt="做一份进度文档",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=21600),
+        transport=_ClosingFakeTransport(scripted=[{"type": "agent_start"}], assistant_text=""),
+        run_id="fail-code-old",
+    )
+    assert result.code == "true_pi.stream_closed"
