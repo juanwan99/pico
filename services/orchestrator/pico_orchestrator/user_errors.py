@@ -200,6 +200,13 @@ FAIL_CODES: dict[str, FailCode] = {
 }
 
 
+def is_input_too_long(raw: str | None) -> bool:
+    """Words that mean the request was over the input limit (``prompt_too_long``)."""
+    text = raw or ""
+    low = text.lower()
+    return "输入过长" in text or "too long" in low or "max_prompt" in low
+
+
 def is_wall_timeout_code(code: str | None, raw: str | None = None) -> bool:
     c = (code or "").lower()
     if c == "timeout":
@@ -245,7 +252,7 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
 
     if c == "sandbox.fetch_failed" and re.search(r"（ERR_[A-Z0-9_]+，", text):
         return f"未能完成：{text[:160]}"
-    if "输入过长" in text or "too long" in low or "max_prompt" in low:
+    if is_input_too_long(text):
         return _INPUT_TOO_LONG_TEXT
     if guess and "超时未选" in text:
         return _ASK_TIMEOUT_TEXT
@@ -449,18 +456,21 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
 
 def enrich_fail_payload(payload: dict, *, has_deliverable: bool = False) -> dict:
     """Failed run.status / run.error payloads expose user_message; a registered code
-    also adds retryable / owner from FAIL_CODES (pico#1595)."""
+    also adds retryable / owner from FAIL_CODES (pico#1595), on a cancelled
+    run.status too (its words stay the UI's own)."""
     from pico_orchestrator.redact import redact_tenant_text
 
     out = dict(payload)
     raw = out.get("reason") or out.get("error") or out.get("message")
     code = out.get("code") if isinstance(out.get("code"), str) else None
     has_file = has_deliverable or bool(out.get("has_deliverable"))
-    if out.get("status") == "failed" or "error" in out or out.get("reason"):
+    failed = out.get("status") == "failed" or "error" in out or out.get("reason")
+    if failed:
         msg = user_message_for_error(
             str(raw) if raw else None, code=code, has_deliverable=has_file
         )
         out.setdefault("user_message", redact_tenant_text(msg))
+    if failed or out.get("status") == "cancelled":
         entry = FAIL_CODES.get(code or "")
         if entry is not None:
             out.setdefault("retryable", entry.retryable)

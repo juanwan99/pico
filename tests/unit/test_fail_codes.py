@@ -51,7 +51,9 @@ NO_RUN_CODE = (
     ORCH / "user_errors.py",
 )
 
-# After "ready" a runner error frame becomes the run's failure code.
+# pi-runner's send() runs only after "ready": RunnerTransport keeps an error
+# frame's code as fail_code and the run fails with it. Frames before "ready"
+# (ws.send_text) make start() raise "runner refused" and are not run codes.
 _RUNNER_FRAME = re.compile(r'\bsend\(\{"type":\s*"error",\s*"code":\s*"([^"]+)"')
 # Tool-result codes are not run codes: these hand their code to the tool server,
 # which answers the tool calls still open with it (409 ``{"code": …}``) and the
@@ -820,3 +822,208 @@ async def test_fake_transport_without_runner_keeps_old_codes() -> None:
         run_id="fail-code-old",
     )
     assert result.code == "true_pi.stream_closed"
+
+
+# --- the upstream's own reason, not a retryable model error ------------------------
+
+
+def _error_turn(message: str) -> list[dict[str, Any]]:
+    return [
+        {"type": "agent_start"},
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [],
+                "stopReason": "error",
+                "errorMessage": message,
+            },
+        },
+        {"type": "agent_end", "willRetry": False, "messages": []},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("relay", "error", "code", "retryable", "owner"),
+    [
+        (401, "401 无效的令牌", "model.unconfigured", False, "model_upstream"),
+        (
+            400,
+            "400 prompt is too long: 300000 tokens > 200000 maximum",
+            "prompt_too_long",
+            False,
+            "input",
+        ),
+        # Not the run's own reason: Pi's retries are spent, the next turn may work.
+        (503, "503 upstream temporarily unavailable", "true_pi.assistant_error", True, "model_upstream"),
+        # A bare 401 the relay never sent is our own run proxy's, not the key's.
+        (None, "401 proxy.no_run", "true_pi.assistant_error", True, "model_upstream"),
+    ],
+)
+async def test_upstream_error_fails_with_its_own_code(
+    relay: int | None, error: str, code: str, retryable: bool, owner: str
+) -> None:
+    from pico_orchestrator import upstream
+
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    run_id = f"upstream-{relay}-{code}"
+    if relay is not None:
+        upstream.note_upstream_error(run_id, relay, error)
+    result = await run_true_pi_agent(
+        prompt="做一份进度文档",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=21600),
+        transport=FakeTransport(scripted=_error_turn(error), assistant_text=""),
+        run_id=run_id,
+    )
+    assert result.status == "failed" and result.code == code
+    status = [p for k, p in events if k == "run.status"][-1]
+    err_ev = [p for k, p in events if k == "run.error"][-1]
+    for payload in (status, err_ev):
+        assert payload["code"] == code
+        assert payload["retryable"] is retryable
+        assert payload["owner"] == owner
+        # The teacher reads what the old code gave them.
+        assert payload["user_message"] == ue.user_message_for_error(
+            error, code="true_pi.assistant_error"
+        )
+
+
+# --- teacher cancel: run.status says so and that it is not retryable -----------------
+
+
+def test_cancelled_status_carries_retryable_and_owner_only() -> None:
+    out = ue.enrich_fail_payload({"status": "cancelled", "code": "cancelled"})
+    assert out == {
+        "status": "cancelled",
+        "code": "cancelled",
+        "retryable": False,
+        "owner": "teacher_cancel",
+    }
+    assert ue.enrich_fail_payload({"status": "cancelled"}) == {"status": "cancelled"}
+
+
+def _cancelled_flags(payload: dict[str, Any]) -> None:
+    assert payload["status"] == "cancelled"
+    assert payload["code"] == "cancelled"
+    assert payload["retryable"] is False
+    assert payload["owner"] == "teacher_cancel"
+
+
+async def _cancelled() -> bool:
+    return True
+
+
+async def test_true_pi_cancel_status_carries_code() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    result = await run_true_pi_agent(
+        prompt="做一份进度文档",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=21600),
+        transport=FakeTransport(scripted=[], assistant_text=""),
+        run_id="cancel-t",
+    )
+    assert result.status == "cancelled"
+    (status,) = [p for k, p in events if k == "run.status"]
+    _cancelled_flags(status)
+    assert "user_message" not in status
+
+
+@pytest.fixture
+async def ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[Any]:
+    from app import db as dbmod
+    from app.settings import get_settings
+
+    monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'codes.db'}")
+    get_settings.cache_clear()
+    dbmod._engine = None
+    dbmod._Session = None
+    await dbmod.init_db()
+    yield dbmod.session_factory()
+    get_settings.cache_clear()
+
+
+async def _ledger_run(factory: Any, *, status: str = "running", cancel: int = 0) -> str:
+    from app.db import RunRow, TaskRow, new_id
+
+    async with factory() as session:
+        task = TaskRow(id=new_id(), school_id="school-a", membership_id="member-a", title="t")
+        run = RunRow(
+            id=new_id(), task_id=task.id, status=status, prompt="p", cancel_requested=cancel
+        )
+        session.add_all((task, run))
+        await session.commit()
+        return run.id
+
+
+async def _statuses(factory: Any, run_id: str) -> list[dict[str, Any]]:
+    from app.db import EventRow
+    from sqlalchemy import select
+
+    async with factory() as session:
+        rows = await session.execute(
+            select(EventRow)
+            .where(EventRow.run_id == run_id, EventRow.type == "run.status")
+            .order_by(EventRow.seq)
+        )
+        return [r.payload for r in rows.scalars()]
+
+
+async def test_restart_reconcile_cancel_carries_code(ledger: Any) -> None:
+    from app.run_service import reconcile_orphaned_runs
+
+    stopped = await _ledger_run(ledger, cancel=1)
+    lost = await _ledger_run(ledger)
+    async with ledger() as session:
+        assert await reconcile_orphaned_runs(session) == {
+            "cancelled": 1,
+            "failed": 1,
+            "resumable": 0,
+        }
+    (cancelled,) = await _statuses(ledger, stopped)
+    _cancelled_flags(cancelled)
+    assert cancelled["user_message"] == ue.user_message_for_error("cancelled", code="cancelled")
+    # A failure keeps its own flags.
+    (failed,) = await _statuses(ledger, lost)
+    assert failed["code"] == "api.restart"
+    assert failed["retryable"] is True and failed["owner"] == "infra"
+
+
+async def test_run_cancelled_before_start_carries_code(ledger: Any) -> None:
+    from types import SimpleNamespace
+
+    from app.run_service import _execute_run
+
+    run_id = await _ledger_run(ledger, status="cancelled", cancel=1)
+    await _execute_run(run_id, SimpleNamespace(school_id="school-a", membership_id="member-a"))
+    (status,) = await _statuses(ledger, run_id)
+    _cancelled_flags(status)
+
+
+async def test_crash_after_cancel_carries_code(ledger: Any) -> None:
+    from types import SimpleNamespace
+
+    from app.run_service import fail_run
+
+    principal = SimpleNamespace(school_id="school-a", membership_id="member-a")
+    stopped = await _ledger_run(ledger, cancel=1)
+    await fail_run(stopped, principal, RuntimeError("database is locked"))
+    (status,) = await _statuses(ledger, stopped)
+    _cancelled_flags(status)
+    crashed = await _ledger_run(ledger)
+    await fail_run(crashed, principal, RuntimeError("database is locked"))
+    (failed,) = await _statuses(ledger, crashed)
+    assert failed["status"] == "failed" and "code" not in failed
+    assert "retryable" not in failed and "owner" not in failed
