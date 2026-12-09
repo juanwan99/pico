@@ -1,0 +1,528 @@
+"""Closed table of run failure codes (pico#1595).
+
+Every code a run can fail with is registered once in ``user_errors.FAIL_CODES``
+with who owns the failure and whether an automatic retry can help. The guard
+below scans the modules that end a run: a code written there but missing from
+the table turns this file red.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import re
+from pathlib import Path
+
+import pytest
+from pico_orchestrator import user_errors as ue
+from pico_orchestrator.teacher_text import teacher_safe
+
+ROOT = Path(__file__).resolve().parents[2]
+ORCH = ROOT / "services" / "orchestrator" / "pico_orchestrator"
+API = ROOT / "services" / "api" / "app"
+RUNNER_APP = ROOT / "services" / "pi_runner" / "app.py"
+
+# Modules that end a run and write its failure code.
+FAIL_SOURCES = (
+    ORCH / "true_pi" / "runtime.py",
+    ORCH / "true_pi" / "events.py",
+    ORCH / "true_pi" / "runner.py",
+    ORCH / "runtime.py",
+    ORCH / "pi_runtime.py",
+    ORCH / "kimi_runtime.py",
+    API / "run_service.py",
+    API / "run_resume.py",
+    API / "delivery_gate.py",
+    API / "durable_job.py",
+)
+# Modules that turn failures into teacher words but write no run failure code:
+# HTTP-level codes, tool-result codes, or the raw error text only.
+NO_RUN_CODE = (
+    API / "main.py",
+    API / "openai_compat.py",
+    ORCH / "workbench_progress.py",
+    ORCH / "user_errors.py",
+)
+
+# After "ready" a runner error frame becomes the run's failure code.
+_RUNNER_FRAME = re.compile(r'\bsend\(\{"type":\s*"error",\s*"code":\s*"([^"]+)"')
+# Tool-result codes are not run codes: these hand their code to the tool server,
+# which answers the tool calls still open with it (409 ``{"code": …}``) and the
+# tool card words it. The run's own code is written on its own.
+_TOOL_RESULT_CALLS = {"_abort_run", "cancel_inflight"}
+
+OWNERS = {"infra", "model_upstream", "tool", "teacher_cancel", "budget_limit", "input"}
+CODE_LEAKS = ("超时", "时间上限", "21600", "Pico")
+
+
+def _strings(node: ast.AST | None) -> set[str]:
+    """String literals an expression can evaluate to (``x or "a"``, ``"a" if y else "b"``).
+
+    Arguments of calls inside it (``getattr(t, "fail_code")``) are not its value.
+    """
+    if node is None or isinstance(node, ast.Call):
+        return set()
+    if isinstance(node, ast.Constant):
+        return {node.value} if isinstance(node.value, str) else set()
+    out: set[str] = set()
+    for child in ast.iter_child_nodes(node):
+        out |= _strings(child)
+    return out
+
+
+def _is_code_name(name: str) -> bool:
+    return name == "code" or name.endswith("_CODE")
+
+
+def _call_name(node: ast.Call) -> str:
+    func = node.func
+    if isinstance(func, ast.Attribute):
+        return func.attr
+    return func.id if isinstance(func, ast.Name) else ""
+
+
+def fail_code_literals(source: str) -> set[str]:
+    """Codes a module can write: ``code=…`` arguments and defaults (not of
+    ``_TOOL_RESULT_CALLS``), ``"code": …`` keys, ``code = …`` / ``*_CODE = …`` names,
+    returns of ``*_code()`` helpers, runner frames."""
+    found = {m.group(1) for m in _RUNNER_FRAME.finditer(source)}
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call):
+            if _call_name(node) not in _TOOL_RESULT_CALLS:
+                for kw in node.keywords:
+                    if kw.arg == "code":
+                        found |= _strings(kw.value)
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values, strict=True):
+                if isinstance(key, ast.Constant) and key.value == "code":
+                    found |= _strings(value)
+        elif isinstance(node, ast.Assign | ast.AnnAssign):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and _is_code_name(t.id) for t in targets):
+                found |= _strings(node.value)
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            args = node.args
+            positional = [*args.posonlyargs, *args.args]
+            pairs = [
+                *zip(positional[len(positional) - len(args.defaults) :], args.defaults, strict=True),
+                *zip(args.kwonlyargs, args.kw_defaults, strict=True),
+            ]
+            for arg, default in pairs:
+                if arg.arg == "code" and node.name not in _TOOL_RESULT_CALLS:
+                    found |= _strings(default)
+            if node.name.endswith("_code"):
+                for ret in ast.walk(node):
+                    if isinstance(ret, ast.Return):
+                        found |= _strings(ret.value)
+    return found
+
+
+def unregistered(codes: set[str]) -> set[str]:
+    return {c for c in codes if c not in ue.FAIL_CODES}
+
+
+# --- guard -------------------------------------------------------------------
+
+
+def test_every_written_fail_code_is_registered() -> None:
+    missing: dict[str, set[str]] = {}
+    for path in FAIL_SOURCES:
+        bad = unregistered(fail_code_literals(path.read_text(encoding="utf-8")))
+        if bad:
+            missing[str(path.relative_to(ROOT))] = bad
+    runner_frames = {
+        m.group(1) for m in _RUNNER_FRAME.finditer(RUNNER_APP.read_text(encoding="utf-8"))
+    }
+    assert runner_frames, "runner error frames moved: update the guard"
+    if unregistered(runner_frames):
+        missing[str(RUNNER_APP.relative_to(ROOT))] = unregistered(runner_frames)
+    assert not missing, f"register these in user_errors.FAIL_CODES: {missing}"
+
+
+def test_guard_catches_an_unregistered_code() -> None:
+    source = '''
+async def _x(emit):
+    await _failed(emit, code="made.up_one", reason="x")
+    await emit("run.error", {"code": "made.up_two", "error": "x"})
+    await send({"type": "error", "code": "made.up_three", "message": "x"})
+
+MADE_UP_CODE = "made.up_four"
+
+def _made_up_fail_code(reason: str) -> str:
+    return "made.up_five"
+
+async def _y(emit, transport, code: str = "made.up_six"):
+    await _failed(emit, code=_runner_fail_code(transport) or "made.up_seven", reason="x")
+    code = "made.up_eight" if transport else "made.up_nine"
+'''
+    assert unregistered(fail_code_literals(source)) == {
+        "made.up_one",
+        "made.up_two",
+        "made.up_three",
+        "made.up_four",
+        "made.up_five",
+        "made.up_six",
+        "made.up_seven",
+        "made.up_eight",
+        "made.up_nine",
+    }
+
+
+def test_guard_skips_tool_result_codes() -> None:
+    source = '''
+async def _abort_run(*, closing: bool = False, code: str = "made.up_default") -> None:
+    await tool_server.cancel_inflight(closing=closing, code="made.up_forward")
+
+async def _x():
+    await _abort_run(closing=False, code="made.up_tool")
+'''
+    assert fail_code_literals(source) == set()
+
+
+async def _tool_card_message(code: str, raw: str) -> str:
+    """Words on the tool card for a failed gateway tool result ``{"error": raw, "code": code}``."""
+    from pico_orchestrator.true_pi.client import RpcEvent
+    from pico_orchestrator.true_pi.events import EventMapState, map_event
+
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind: str, payload: dict) -> None:
+        events.append((kind, payload))
+
+    state = EventMapState()
+    body = json.dumps({"error": raw, "code": code, "tool": "workspace_write_file"})
+    await map_event(RpcEvent({"type": "agent_start"}), emit=emit, state=state)
+    await map_event(
+        RpcEvent(
+            {
+                "type": "tool_execution_end",
+                "toolName": "workspace_write_file",
+                "toolCallId": "x",
+                "isError": True,
+                "result": {"content": [{"type": "text", "text": body}]},
+            }
+        ),
+        emit=emit,
+        state=state,
+    )
+    (result,) = [p for kind, p in events if kind == "tool.result"]
+    assert result["code"] == code
+    return result["user_message"]
+
+
+# Every _abort_run code, including ones with fixed run copy, or the server's own
+# tool.cancelled / run.stopped, with the tool server's own words.
+@pytest.mark.parametrize(
+    "code",
+    [
+        "tool.cancelled",
+        "run.stopped",
+        "run.cancelled",
+        "spend.stop",
+        "model.unconfigured",
+        "wall.stop",
+        "pi.no_progress",
+        "true_pi.no_progress",
+        "ask.timeout",
+    ],
+)
+async def test_tool_stopped_with_the_run_keeps_its_card_copy(code: str) -> None:
+    """The tool server answers a tool call still open when the run stops with 409
+    ``{"code": …, "error": "tool cancelled"}``; that code reaches
+    ``user_message_for_error`` from the tool card, not from a run."""
+    msg = await _tool_card_message(code, "tool cancelled")
+    assert msg == "云端任务已停止。需要结果时可点「重新运行」。"
+
+
+@pytest.mark.parametrize("code", ["spend.stop", "true_pi.assistant_error"])
+async def test_other_cancelled_words_are_still_relayed(code: str) -> None:
+    msg = await _tool_card_message(code, "request cancelled")
+    assert "request cancelled" in msg
+    assert "云端任务已停止" not in msg
+
+
+def test_modules_that_word_failures_are_all_classified() -> None:
+    """A new module wording failures must be scanned or say why it writes no code."""
+    known = {p.resolve() for p in (*FAIL_SOURCES, *NO_RUN_CODE)}
+    users = {
+        path.resolve()
+        for path in (ROOT / "services").rglob("*.py")
+        if "enrich_fail_payload" in (text := path.read_text(encoding="utf-8"))
+        or "user_message_for_error" in text
+    }
+    assert users - known == set()
+
+
+# --- the table itself ----------------------------------------------------------
+
+
+def test_table_entries_are_well_formed() -> None:
+    assert ue.FAIL_CODES
+    for code, entry in ue.FAIL_CODES.items():
+        assert entry.owner in OWNERS, code
+        assert isinstance(entry.retryable, bool), code
+        if entry.text is not None:
+            assert teacher_safe(entry.text) == entry.text, code
+            assert "Pico" not in entry.text or code in _OLD_PICO_COPY, code
+
+
+# Copy that predates the table; renaming it is not this card (see report).
+_OLD_PICO_COPY = {
+    "true_pi.no_progress",
+    "pi.no_progress",
+    "runtime.loop_removed",
+    "runtime.pi_required",
+    "runtime.not_allowlisted",
+}
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "true_pi.assistant_error",  # upstream 429 / 5xx after Pi's own retries
+        "true_pi.stream_closed",
+        "runner.restart",
+        "api.restart",
+    ],
+)
+def test_retryable_codes(code: str) -> None:
+    assert ue.FAIL_CODES[code].retryable is True
+
+
+@pytest.mark.parametrize(
+    ("code", "owner"),
+    [
+        ("cancelled", "teacher_cancel"),
+        ("run.cancelled", "teacher_cancel"),
+        ("spend.stop", "budget_limit"),
+        ("wall.stop", "budget_limit"),
+        ("timeout", "budget_limit"),
+        ("prompt_too_long", "input"),
+    ],
+)
+def test_not_retryable_codes(code: str, owner: str) -> None:
+    entry = ue.FAIL_CODES[code]
+    assert entry.retryable is False
+    assert entry.owner == owner
+
+
+# --- enrich_fail_payload ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("code", "retryable", "owner"),
+    [
+        ("runner.restart", True, "infra"),
+        ("runner.box_killed", False, "infra"),
+        ("true_pi.stream_closed", True, "infra"),
+        ("true_pi.assistant_error", True, "model_upstream"),
+        ("timeout", False, "budget_limit"),
+        ("model.unconfigured", True, "model_upstream"),
+    ],
+)
+def test_failed_status_carries_retryable_and_owner(code: str, retryable: bool, owner: str) -> None:
+    status = ue.enrich_fail_payload({"status": "failed", "code": code, "reason": "x"})
+    error = ue.enrich_fail_payload({"code": code, "error": "x"})
+    for payload in (status, error):
+        assert payload["retryable"] is retryable
+        assert payload["owner"] == owner
+        assert payload["user_message"]
+
+
+@pytest.mark.parametrize("code", [None, "image.timeout"])
+def test_unregistered_or_missing_code_adds_no_guess(code: str | None) -> None:
+    payload = ue.enrich_fail_payload({"status": "failed", "code": code, "reason": "boom"})
+    assert "retryable" not in payload and "owner" not in payload
+    assert payload["user_message"]
+
+
+# --- the two new runner codes ------------------------------------------------------
+
+
+@pytest.mark.parametrize("code", ["runner.box_killed", "runner.restart"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "True Pi event stream closed before agent_end",
+        "True Pi produced no agent events",
+        "process ended before response prompt; stderr_tail=[]",
+        "true pi timeout after 21600s",
+        None,
+    ],
+)
+def test_runner_codes_have_their_own_copy(code: str, raw: str | None) -> None:
+    msg = ue.user_message_for_error(raw, code=code)
+    assert msg == ue.FAIL_CODES[code].text
+    for word in CODE_LEAKS:
+        assert word not in msg
+    assert msg != ue.user_message_for_error(None, code="true_pi.stream_closed")
+    assert msg != ue.user_message_for_error(None, code="api.restart")
+
+
+def test_box_killed_and_restart_copy_differ() -> None:
+    assert ue.FAIL_CODES["runner.box_killed"].text != ue.FAIL_CODES["runner.restart"].text
+    assert "重启" in ue.FAIL_CODES["runner.restart"].text
+
+
+def test_runner_restart_copy_keeps_saved_files_hint() -> None:
+    msg = ue.user_message_for_error(None, code="runner.restart", has_deliverable=True)
+    assert "已经生成的文件" in msg
+
+
+# --- the main bubble of a failed run --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("code", "raw"),
+    [
+        ("true_pi.rpc_error", "Request timed out."),
+        ("true_pi.assistant_error", "terminated"),
+    ],
+)
+async def test_failed_run_main_bubble_is_worded_by_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str, raw: str
+) -> None:
+    """A failed run without text gets an error ``message.final`` (the main
+    bubble); it must say what the event stream says for the same code, not
+    guess from the raw words (#1578: a model timeout read as the time cap)."""
+    from app import db as db_mod
+    from app.auth import Principal
+    from app.db import EventRow, RunRow, TaskRow, init_db, new_id
+    from app.run_service import _finish_run
+    from app.settings import get_settings
+    from pico_orchestrator.run_types import RunResult
+    from sqlalchemy import select
+
+    monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'final.db'}")
+    get_settings.cache_clear()
+    db_mod._engine = None
+    db_mod._Session = None
+    await init_db()
+    factory = db_mod.session_factory()
+    task_id, run_id = new_id(), new_id()
+    async with factory() as session:
+        session.add(TaskRow(id=task_id, school_id="school-a", membership_id="m-a", title="t"))
+        session.add(
+            RunRow(id=run_id, task_id=task_id, status="running", prompt="写", model="pico-fast")
+        )
+        await session.commit()
+    principal = Principal(
+        school_id="school-a", membership_id="m-a", iss="edu", aud="pico",
+        scopes=["ai:run"], exp=0, raw={},
+    )
+
+    await _finish_run(
+        run_id,
+        principal,
+        RunResult(status="failed", final_text="", error=raw, code=code),
+        is_mobile=False,
+    )
+
+    async with factory() as session:
+        rows = (
+            await session.scalars(
+                select(EventRow).where(
+                    EventRow.run_id == run_id, EventRow.type == "message.final"
+                )
+            )
+        ).all()
+    texts = [json.loads(r.payload_json)["text"] for r in rows]
+    assert texts == [ue.user_message_for_error(raw, code=code)]
+    assert "时间上限" not in texts[0]
+
+
+@pytest.mark.parametrize("raw", ["workspace write timed out", "workspace read timeout"])
+def test_tool_code_timeout_is_not_the_run_wall(raw: str) -> None:
+    """A tool result code with timeout words (``sandbox_s1.with_io_timeout``)
+    is that tool waiting too long, not the run's time cap: on the tool card,
+    and on the main bubble when every write failed (#1595 验收 4)."""
+    from pico_orchestrator.workbench_progress import failed_write_user_message
+
+    assert ue.user_message_for_error(raw, code="workspace.timeout") == ue._WAIT_TEXT
+    failed = {"ok": False, "error": raw, "code": "workspace.timeout"}
+    bubble = failed_write_user_message([("workspace_write_file", failed)])
+    assert bubble == ue._WAIT_TEXT
+    assert "时间上限" not in bubble
+
+
+def _compat_failed_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str, code: str, *, stream: bool
+):
+    """POST ``/v1/chat/completions`` whose agent turn fails without text."""
+    from app import db as db_mod
+    from app.auth import issue_test_token
+    from app.main import app
+    from app.settings import get_settings
+    from fastapi.testclient import TestClient
+    from pico_orchestrator.run_types import RunResult
+
+    monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'compat.db'}")
+    monkeypatch.setenv("PICO_JWT_SECRET", "test-secret-at-least-32-bytes-long!!")
+    monkeypatch.setenv("PICO_ENV", "development")
+    monkeypatch.setenv("PICO_EDU_BASE_URL", "")
+    db_mod._engine = None
+    db_mod._Session = None
+    get_settings.cache_clear()
+
+    async def failed_turn(**_kw):
+        return RunResult(status="failed", final_text="", error=raw, code=code)
+
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", failed_turn)
+    token = issue_test_token(
+        school_id="school-a", membership_id="m-a", scopes=["ai:run"], settings=get_settings()
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}", "X-Pico-Membership-Id": "school-a:m-a"},
+            json={
+                "model": "pico-fast",
+                "messages": [{"role": "user", "content": "写一份教案"}],
+                "stream": stream,
+            },
+        )
+    db_mod._engine = None
+    db_mod._Session = None
+    get_settings.cache_clear()
+    return resp
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_compat_failed_turn_is_worded_by_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """``/v1/chat/completions`` on a failed agent turn without text: the
+    reply (stream: the bubble; non-stream: ``error.message``) is worded by the
+    run's code, not guessed from the raw words."""
+    raw, code = "Request timed out.", "true_pi.rpc_error"
+    resp = _compat_failed_turn(tmp_path, monkeypatch, raw, code, stream=stream)
+    want = ue.user_message_for_error(raw, code=code)
+    if stream:
+        said = "".join(
+            (json.loads(line[6:])["choices"][0].get("delta") or {}).get("content") or ""
+            for line in resp.text.splitlines()
+            if line.startswith("data: {")
+        )
+    else:
+        said = resp.json()["error"]["message"]
+    assert want in said
+    assert "时间上限" not in said
+
+
+@pytest.mark.parametrize(
+    ("code", "raw"),
+    [
+        ("ask.timeout", "超时未选，已停止"),
+        ("timeout", "true pi timeout (timeout)"),
+        ("true_pi.runtime_error", "TypeError: boom"),
+        ("true_pi.rpc_error", "Request timed out."),
+        ("true_pi.assistant_error", "terminated"),
+    ],
+)
+def test_compat_failed_turn_retryable_follows_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str, raw: str
+) -> None:
+    """The non-stream error body's ``retryable`` says what the run's event
+    stream says for the same code, not what the raw words look like."""
+    resp = _compat_failed_turn(tmp_path, monkeypatch, raw, code, stream=False)
+    assert resp.json()["error"]["retryable"] is ue.FAIL_CODES[code].retryable

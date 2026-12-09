@@ -461,3 +461,84 @@ def test_true_pi_stream_closed_copy_distinguishes_deliverable_and_leaks_nothing(
     assert p_yes["user_message"] == msg_saved
 
 
+
+
+# --- #1595: registered codes word by code, never by another code's guess ---------
+
+is_wall_timeout_code = _mod.is_wall_timeout_code
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        "true_pi.rpc_error",
+        "true_pi.assistant_error",
+        "tool.write_failed",
+        "model.unconfigured",
+        "true_pi.extension_error",
+    ],
+)
+@pytest.mark.parametrize(
+    "raw", ["Request timed out.", "tool call timeout", "true pi timeout after 21600s"]
+)
+def test_carrier_code_timeout_words_are_not_run_budget(code, raw):
+    """#1578 for every code that carries another layer's words, not only rpc_error."""
+    _assert_rpc_timeout_message(user_message_for_error(raw, code=code))
+
+
+@pytest.mark.parametrize(
+    ("code", "expected_part"),
+    [
+        ("true_pi.stream_closed", "执行中途断开"),
+        ("api.restart", "服务维护或重启"),
+        ("ask.timeout", "超时未选"),
+        ("cancelled", "云端任务已停止"),
+        ("true_pi.no_progress", "卡在同一步"),
+        ("pi.empty_response", "没有生成可见回复"),
+    ],
+)
+@pytest.mark.parametrize("raw", ["timeout after 21600s", "Request timed out.", "terminated"])
+def test_fixed_code_copy_ignores_misleading_raw(code, expected_part, raw):
+    msg = user_message_for_error(raw, code=code)
+    assert expected_part in msg
+    assert "时间上限" not in msg and "21600" not in msg
+
+
+def test_model_unconfigured_still_points_at_admin_without_a_classified_reason():
+    for raw in ("first token stall after 25s", "True Pi requires DEEPSEEK_API_KEY"):
+        assert "管理员" in user_message_for_error(raw, code="model.unconfigured")
+
+
+def test_wall_timeout_by_words_only_without_a_registered_code():
+    assert is_wall_timeout_code("timeout")
+    assert is_wall_timeout_code(None, "Kimi Agent timeout after 14400s")
+    assert not is_wall_timeout_code("true_pi.rpc_error", "timeout after 21600s")
+    assert not is_wall_timeout_code("true_pi.stream_closed", "true pi timeout")
+    assert not is_wall_timeout_code("runner.restart", "pi agent timeout")
+
+
+def test_carrier_code_does_not_borrow_restart_or_cancel_copy():
+    cut = user_message_for_error("terminated", code="true_pi.assistant_error")
+    assert "回复中途断了" in cut
+    assert "重启" not in cut
+    stopped = user_message_for_error("request cancelled", code="true_pi.assistant_error")
+    assert "云端任务已停止" not in stopped
+
+
+def test_uncoded_sources_still_guess_from_words():
+    assert "云端任务已停止" in user_message_for_error("request cancelled")
+    assert "执行中途断开" in user_message_for_error("event stream closed before agent_end")
+    assert "超时未选" in user_message_for_error("超时未选")
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        ("True Pi produced no agent events", "true_pi.no_events"),
+        ("True Pi error (KeyError)", "true_pi.runtime_error"),
+    ],
+)
+def test_internal_failures_show_no_internal_words(raw, code):
+    msg = user_message_for_error(raw, code=code)
+    assert "Pi" not in msg and "Error" not in msg
+    assert msg.endswith("不是你的问题写错。")

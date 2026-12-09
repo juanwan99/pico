@@ -35,7 +35,11 @@ from pico_orchestrator.sse_keepalive import (
     iter_with_idle_ticks,
 )
 from pico_orchestrator.usage_hook import entry_of, use_entry_of
-from pico_orchestrator.user_errors import is_wall_timeout_code, user_message_for_error
+from pico_orchestrator.user_errors import (
+    FAIL_CODES,
+    is_wall_timeout_code,
+    user_message_for_error,
+)
 from pydantic import BaseModel
 
 from app import json_only_replay
@@ -1552,14 +1556,27 @@ def _failure_code(error: str | None, *, status: str, empty: bool = False) -> tup
 
 
 def _failure_response(
-    error: str | None, *, status: str, run_id: str, empty: bool = False
+    error: str | None,
+    *,
+    status: str,
+    run_id: str,
+    empty: bool = False,
+    run_code: str | None = None,
 ) -> JSONResponse:
     """OpenAI-style error body with a machine ``code`` and ``retryable``."""
     http, code, retryable = _failure_code(error, status=status, empty=empty)
+    entry = FAIL_CODES.get(run_code or "")
+    if entry is not None:
+        # The run's own code decides, as on its event stream (pico#1595).
+        retryable = entry.retryable
     if code == "output_exhausted":
         message = "模型把这次的额度都用在推理上，没写出内容；原样再问也一样。"
     else:
-        message = user_message_for_error(error) if error else "这次没有返回内容，请再发一次。"
+        message = (
+            user_message_for_error(error, code=run_code)
+            if error
+            else "这次没有返回内容，请再发一次。"
+        )
     return JSONResponse(
         status_code=http,
         content={
@@ -2459,6 +2476,7 @@ async def chat_completions(
                     status=result.status,
                     run_id=run_id,
                     empty=result.status == "succeeded",
+                    run_code=result.code,
                 )
         return _reply(
             text,
@@ -3184,6 +3202,7 @@ async def chat_completions(
                             # Prefer Chinese user_message for timeout / max_steps / token_cap
                             text = user_message_for_error(
                                 getattr(result, "error", None),
+                                code=getattr(result, "code", None),
                                 has_deliverable=await _deliverable(),
                             )
                         if not text:
