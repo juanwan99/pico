@@ -155,6 +155,24 @@ def _write() -> list[dict[str, Any]]:
     ]
 
 
+def _echo(tool: str = "bash") -> dict[str, Any]:
+    """Pi echoing the reminder we steered, as a user message_start."""
+    text = SAME_STEP_STEER.format(tool=tool)
+    return {"type": "message_start", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+
+
+def _stuck(rounds: int) -> list[dict[str, Any]]:
+    """``rounds`` identical rounds in the order real Pi sends them (pico#1614, Pi
+    0.84.4): the reminder steered at the 2nd round goes out with the 4th model
+    call, so its echo comes after the 3rd round's end."""
+    out: list[dict[str, Any]] = []
+    for n in range(rounds):
+        out += _call(n, BAD[1], BAD[2])
+        if n == 2:
+            out.append(_echo())
+    return out
+
+
 async def _run(steps: list[dict[str, Any]]) -> tuple[Any, list[tuple[str, dict[str, Any]]], FakeTransport]:
     events: list[tuple[str, dict[str, Any]]] = []
 
@@ -182,22 +200,21 @@ async def _run(steps: list[dict[str, Any]]) -> tuple[Any, list[tuple[str, dict[s
 
 @pytest.mark.asyncio
 async def test_run_stops_as_honest_failure_with_the_fixed_sentence() -> None:
-    steps = [ev for n in range(5) for ev in _call(n, BAD[1], BAD[2])]
-    result, events, transport = await _run(steps)
+    result, events, transport = await _run(_stuck(5))
     assert result.status == "failed"
     assert result.code == SAME_STEP_CODE
     failed = [p for k, p in events if k == "run.status" and p.get("status") == "failed"]
     assert failed and failed[0]["code"] == SAME_STEP_CODE
     assert failed[0]["user_message"] == STOP_TEXT
     assert any(c.get("type") == "abort" for c in transport.sent)
-    # Stopped at the third: the fourth and fifth calls were never read.
-    assert sum(1 for k, _ in events if k == "tool.result") == 3
+    # Reminded at the 2nd, reminder seen after the 3rd, stopped at the 4th: the
+    # fifth call was never read.
+    assert sum(1 for k, _ in events if k == "tool.result") == 4
 
 
 @pytest.mark.asyncio
 async def test_saved_files_are_pointed_to() -> None:
-    steps = [*_write(), *[ev for n in range(3) for ev in _call(n, BAD[1], BAD[2])]]
-    result, events, _ = await _run(steps)
+    result, events, _ = await _run([*_write(), *_stuck(4)])
     assert result.code == SAME_STEP_CODE
     failed = [p for k, p in events if k == "run.status" and p.get("status") == "failed"]
     assert failed[0]["user_message"].startswith(STOP_TEXT.rstrip("。"))
@@ -211,8 +228,9 @@ async def test_retries_that_change_something_run_on() -> None:
     assert result.code != SAME_STEP_CODE
 
 
-# pico#1603: steer once at the 2nd identical round, the hard cutoff at the 3rd
-# round (SAME_STEP_LIMIT) is unchanged.
+# pico#1603: steer once at the 2nd identical round. The hard cutoff stays: at the
+# 3rd round (SAME_STEP_LIMIT) when no reminder went out, else at the first
+# identical round after the model has seen the reminder.
 
 
 def _warns(calls: list[tuple[str, str, str]]) -> list[str]:
@@ -252,15 +270,39 @@ def test_anything_said_in_between_clears_the_pending_warn_too() -> None:
     assert watch.warned is False
 
 
+def _cutoffs(echo_after: int, rounds: int) -> list[bool]:
+    """``SameStep.see`` at each identical round's end, the warn handled like the
+    real caller whose steer went out; Pi echoes it after round ``echo_after``."""
+    watch = SameStep()
+    hits: list[bool] = []
+    for n in range(rounds):
+        for ev in _call(n, BAD[1], BAD[2]):
+            hit = watch.see(ev["type"], ev)
+        hits.append(hit)
+        if watch.pending_warn:
+            watch.own_steer = SAME_STEP_STEER.format(tool=watch.pending_warn)
+            watch.pending_warn = ""
+            watch.awaiting_echo = True
+        if n + 1 == echo_after:
+            watch.see("message_start", _echo())
+    return hits
+
+
+def test_a_reminder_holds_the_cutoff_until_one_more_round_after_its_echo() -> None:
+    assert _cutoffs(echo_after=3, rounds=4) == [False, False, False, True]
+    # Not echoed yet (Pi has not handed it to the model): no cutoff.
+    assert _cutoffs(echo_after=4, rounds=5) == [False, False, False, False, True]
+    # Echoed early: the round right after it still cuts off at the 3rd.
+    assert _cutoffs(echo_after=2, rounds=3) == [False, False, True]
+
+
 def _steers(transport: FakeTransport) -> list[str]:
     return [str(c.get("message")) for c in transport.sent if c.get("type") == "steer"]
 
 
 @pytest.mark.asyncio
 async def test_run_steers_once_at_the_second_round_before_the_cutoff() -> None:
-    steps = [ev for n in range(5) for ev in _call(n, BAD[1], BAD[2])]
-    result, events, transport = await _run(steps)
-    # The hard cutoff at the 3rd round is unchanged by the new warn.
+    result, events, transport = await _run(_stuck(5))
     assert result.code == SAME_STEP_CODE
     assert _steers(transport) == [SAME_STEP_STEER.format(tool="bash")]
     warns = [p for k, p in events if k == "run.same_step_warn"]
@@ -269,17 +311,14 @@ async def test_run_steers_once_at_the_second_round_before_the_cutoff() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_reminder_echoed_back_by_pi_does_not_start_the_count_over() -> None:
-    """Pi echoes a steer as a user message_start: our own reminder is not new
-    input, so the 3rd identical round still cuts off on schedule."""
-    echo = {
-        "type": "message_start",
-        "message": {"role": "user", "content": [{"type": "text", "text": SAME_STEP_STEER.format(tool="bash")}]},
-    }
-    rounds = [_call(n, BAD[1], BAD[2]) for n in range(3)]
-    result, _, transport = await _run([*rounds[0], *rounds[1], echo, *rounds[2]])
+async def test_the_reminder_reaches_the_model_before_the_cutoff() -> None:
+    """Real Pi order: the reminder steered at the 2nd round is echoed after the
+    3rd round's end. The 3rd round must not cut off before the model saw it; the
+    echo is our own reminder, not new input, so the 4th identical round does."""
+    result, events, transport = await _run(_stuck(5))
     assert _steers(transport) == [SAME_STEP_STEER.format(tool="bash")]
     assert result.code == SAME_STEP_CODE
+    assert sum(1 for k, _ in events if k == "tool.result") == 4
 
 
 @pytest.mark.asyncio
@@ -310,5 +349,7 @@ async def test_warn_steer_failure_only_logs_the_cutoff_still_fires(
     result, events, _ = await _run(steps)
     assert result.code == SAME_STEP_CODE
     assert "run.same_step_warn" not in [k for k, _ in events]
+    # No reminder went out: nothing to wait for, the 3rd round cuts off.
+    assert sum(1 for k, _ in events if k == "tool.result") == 3
     failed = [p for k, p in events if k == "run.status" and p.get("status") == "failed"]
     assert failed and failed[0]["code"] == SAME_STEP_CODE

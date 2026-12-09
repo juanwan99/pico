@@ -103,7 +103,10 @@ SAME_STEP_LIMIT = 3
 SAME_STEP_ROUND = 4
 SAME_STEP_CODE = "true_pi.no_progress"
 # pico#1603: at the 2nd identical round in a row (one short of the cutoff),
-# steer once instead of staying silent until the hard stop.
+# steer once instead of staying silent until the hard stop. Pi hands a steer to
+# the model only at a turn boundary, and ours goes Pi -> us -> Pi, so it reaches
+# the model one round late: once it went out, the cutoff waits for Pi's echo of
+# it plus one more identical round.
 SAME_STEP_WARN_LIMIT = 2
 SAME_STEP_STEER = (
     "你刚才连着两次用同样的参数调了 {tool}，结果一样。"
@@ -123,6 +126,10 @@ class SameStep:
     Any call that differs starts the count over, and so does anything the model
     is told in between (a new prompt, a resume, a teacher's steer). Args that
     change are never counted as the same step.
+
+    pico#1603: when the caller's reminder went out (``awaiting_echo``), the
+    ``limit``-th round no longer cuts off on its own: the cutoff comes at the
+    first identical round after Pi echoed the reminder, so the model has seen it.
     """
 
     def __init__(self, limit: int = SAME_STEP_LIMIT, round_max: int = SAME_STEP_ROUND) -> None:
@@ -137,18 +144,23 @@ class SameStep:
         # The reminder we steered: Pi echoes it as a user message_start, which
         # is not new input and must not start the count over.
         self.own_steer: str = ""
+        # Set by the caller once the reminder went out; cleared by its echo.
+        self.awaiting_echo: bool = False
+        # Calls since that echo; None while no reminder reached the model.
+        self.since_echo: int | None = None
 
-    def _repeats(self, n: int) -> bool:
-        """True when the tail is some round of ``round_max`` calls or fewer,
-        repeated ``n`` times in a row."""
+    def _repeats(self, n: int) -> int:
+        """The size of the round (``round_max`` calls or fewer) the tail repeats
+        ``n`` times in a row, 0 when none."""
         for size in range(1, self.round_max + 1):
             tail = self.steps[-size * n :]
             if len(tail) == size * n and tail == tail[-size:] * n:
-                return True
-        return False
+                return size
+        return 0
 
     def see(self, event_type: str, raw: dict[str, Any]) -> bool:
-        """True when this event ends the ``limit``-th identical round in a row.
+        """True when this event ends the ``limit``-th identical round in a row
+        (with a reminder out: the first such round after its echo).
 
         One short of that (``SAME_STEP_WARN_LIMIT`` identical rounds), sets
         ``pending_warn`` to the tool name once per streak; the caller is
@@ -160,8 +172,13 @@ class SameStep:
         ):
             if event_type == "message_start" and self.own_steer and _text_from_message(msg) == self.own_steer:
                 self.own_steer = ""
+                if self.awaiting_echo:
+                    self.awaiting_echo = False
+                    self.since_echo = 0
                 return False
             self.own_steer = ""
+            self.awaiting_echo = False
+            self.since_echo = None
             self.steps.clear()
             self.warned = False
             self.pending_warn = ""
@@ -184,11 +201,15 @@ class SameStep:
             )
         )
         del self.steps[: -self.limit * self.round_max]
-        if self._repeats(self.limit):
+        if self.since_echo is not None:
+            self.since_echo += 1
+        size = self._repeats(self.limit)
+        if size and not self.awaiting_echo and (self.since_echo is None or self.since_echo >= size):
             return True
         if self._repeats(SAME_STEP_WARN_LIMIT):
             if not self.warned:
                 self.warned = True
+                self.since_echo = None
                 self.pending_warn = str(raw.get("toolName") or raw.get("tool") or "tool")
         else:
             # The streak broke before the cutoff: a later new streak may warn again.
@@ -1210,14 +1231,16 @@ async def _run_true_pi_once(
                         if same_step.see(event.type, event.raw):
                             state.same_step = str(event.raw.get("toolName") or "tool")
                         elif same_step.pending_warn and not state.settled:
-                            # pico#1603: one steer at the 2nd identical round, before
-                            # the 3rd round's hard cutoff. A missed steer never fails
-                            # the run — the cutoff still fires on its own schedule.
+                            # pico#1603: one steer at the 2nd identical round. Once it
+                            # went out the cutoff waits for the model to see it; a
+                            # missed steer never fails the run and leaves the cutoff
+                            # at the 3rd round.
                             warn_tool = same_step.pending_warn
                             same_step.pending_warn = ""
                             same_step.own_steer = SAME_STEP_STEER.format(tool=warn_tool)
                             try:
                                 await client.steer(same_step.own_steer)
+                                same_step.awaiting_echo = True
                                 state.event_kinds.append("run.same_step_warn")
                                 await emit("run.same_step_warn", {"tool": warn_tool, **tag})
                             except Exception as exc:  # noqa: BLE001 — a missed reminder never fails a run
