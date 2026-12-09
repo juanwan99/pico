@@ -210,9 +210,22 @@ async def _tool_card_message(code: str, raw: str) -> str:
     return result["user_message"]
 
 
-# _abort_run's code (spend.stop, model.unconfigured, …) or the server's own
+# Every _abort_run code, including ones with fixed run copy, or the server's own
 # tool.cancelled / run.stopped, with the tool server's own words.
-@pytest.mark.parametrize("code", ["tool.cancelled", "run.stopped", "spend.stop", "model.unconfigured"])
+@pytest.mark.parametrize(
+    "code",
+    [
+        "tool.cancelled",
+        "run.stopped",
+        "run.cancelled",
+        "spend.stop",
+        "model.unconfigured",
+        "wall.stop",
+        "pi.no_progress",
+        "true_pi.no_progress",
+        "ask.timeout",
+    ],
+)
 async def test_tool_stopped_with_the_run_keeps_its_card_copy(code: str) -> None:
     """The tool server answers a tool call still open when the run stops with 409
     ``{"code": …, "error": "tool cancelled"}``; that code reaches
@@ -285,7 +298,6 @@ def test_retryable_codes(code: str) -> None:
         ("wall.stop", "budget_limit"),
         ("timeout", "budget_limit"),
         ("prompt_too_long", "input"),
-        ("model.unconfigured", "model_upstream"),
     ],
 )
 def test_not_retryable_codes(code: str, owner: str) -> None:
@@ -305,7 +317,7 @@ def test_not_retryable_codes(code: str, owner: str) -> None:
         ("true_pi.stream_closed", True, "infra"),
         ("true_pi.assistant_error", True, "model_upstream"),
         ("timeout", False, "budget_limit"),
-        ("model.unconfigured", False, "model_upstream"),
+        ("model.unconfigured", True, "model_upstream"),
     ],
 )
 def test_failed_status_carries_retryable_and_owner(code: str, retryable: bool, owner: str) -> None:

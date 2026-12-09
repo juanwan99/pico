@@ -170,8 +170,9 @@ FAIL_CODES: dict[str, FailCode] = {
     "prompt_too_long": FailCode(OWNER_INPUT, False, _INPUT_TOO_LONG_TEXT),
     "true_pi.assistant_error": FailCode(OWNER_MODEL, True),
     "model.usage_limit": FailCode(OWNER_MODEL, False),
-    # Missing key, or every model failed over (the reason says which).
-    "model.unconfigured": FailCode(OWNER_MODEL, False),
+    # Missing key, or every model failed over on 429 / 5xx / no first token (the
+    # reason says which). The failover case is the common one and passes on retry.
+    "model.unconfigured": FailCode(OWNER_MODEL, True),
     "pi.empty_response": FailCode(OWNER_MODEL, True, _EMPTY_REPLY_TEXT),
     "tool.write_failed": FailCode(OWNER_TOOL, True),
     "delivery.missing_artifact": FailCode(OWNER_TOOL, True),
@@ -229,6 +230,10 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
     low = text.lower()
     c = (code or "").lower()
     entry = FAIL_CODES.get(c)
+    # "tool cancelled" is our tool server's own 409 for a tool open when the run
+    # stopped, whatever stop code it carries (wall.stop, pi.no_progress, …).
+    if low == "tool cancelled":
+        return _CANCELLED_TEXT
     if entry is not None and entry.text is not None:
         return entry.text
     # A registered code without fixed copy carries another layer's words: classify
@@ -306,9 +311,7 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         and ("timeout" in low or "timed out" in low)
     ):
         return _WALL_TEXT
-    # "tool cancelled" is our tool server's own 409 for a tool open when the run
-    # stopped, whatever stop code it carries: not a guess.
-    if (guess or low == "tool cancelled") and "cancelled" in low:
+    if guess and "cancelled" in low:
         # Distinct from input-bar「停止生成」(screen-only): this is ledger cancel.
         return _CANCELLED_TEXT
     if c.startswith("diagram.") or "结构图" in text:
