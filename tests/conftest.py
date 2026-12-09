@@ -64,3 +64,16 @@ def _fresh_upstream_door():
     upstream.RETRY_BACKOFF_S = pause
     upstream.reset()
     provider._CLIENTS.clear()
+
+
+@pytest.fixture(autouse=True)
+def _not_shutting_down():
+    """pico#1594: one test's app shutdown must not cancel the next test's runs."""
+    try:
+        from app import run_resume
+    except ImportError:
+        yield
+        return
+    run_resume._shutting_down = False
+    yield
+    run_resume._shutting_down = False

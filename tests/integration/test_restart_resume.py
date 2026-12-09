@@ -47,7 +47,6 @@ async def db(tmp_path, monkeypatch):
     get_settings.cache_clear()
     dbmod._engine = None
     dbmod._Session = None
-    monkeypatch.setattr(run_resume, "_shutting_down", False)
     await init_db()
     yield session_factory()
     get_settings.cache_clear()
@@ -761,3 +760,264 @@ async def test_restart_resume_merges_pre_and_post_tool_spend_without_double_coun
     assert observed == {"before": 29_000, "after_1": 43_500, "after_2": 43_500}
     assert (await _events(db, run_id, "run.spend"))[-1]["millipoints"] == 53_500
     assert (await _events(db, run_id, "run.status"))[-1]["code"] == "spend.stop"
+
+
+# --- _execute_run owners: mobile task bridge / re-run / automation (#1594) ---
+
+_DONE = RunResult(
+    status="succeeded",
+    final_text="做好了，20 页。",
+    token_usage={"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+)
+# Restart bookkeeping, the cut tool call, and the retry source link differ by design.
+_SKIP_TYPES = {"run.resume", "run.interrupted", "tool.result", "run.retry_created"}
+
+
+async def _no_wait() -> None:
+    return None
+
+
+async def _start_owner(factory, origin: str, *, conversation_id: str | None = "conv-m") -> str:
+    """Start a run the way /v1/tasks (mobile), 重新运行 (retry) or automation (plain) does."""
+    from app import run_service
+
+    source = "mobile" if origin == "mobile" else None
+    async with factory() as session:
+        _task, run = await run_service.create_task(
+            session, _principal(), "长任务", "做 20 页 PPT",
+            conversation_id=conversation_id, source=source,
+        )
+        if origin == "retry":
+            run.status = "failed"
+            await session.commit()
+            run = await run_service.retry_failed_run(session, run)
+        run_id = run.id
+    await run_service.start_run_background(run_id, _principal())
+    return run_id
+
+
+async def _ending(factory, run_id: str) -> tuple[Any, ...]:
+    """What the teacher / desktop importer sees once the run is over."""
+    from app.db import UsageEventRow
+
+    async with factory() as session:
+        run = await session.get(RunRow, run_id)
+        events = (
+            await session.execute(
+                select(EventRow).where(EventRow.run_id == run_id).order_by(EventRow.seq)
+            )
+        ).scalars().all()
+        usage = (
+            await session.scalars(select(UsageEventRow).where(UsageEventRow.run_id == run_id))
+        ).all()
+        blob = json.loads(run.token_usage_json or "{}")
+    tail = [
+        (e.type, e.payload)
+        for e in events
+        if e.type not in _SKIP_TYPES and not e.type.startswith("skill.")
+    ]
+    return (
+        run.status,
+        run.error,
+        tail,
+        [(u.source, u.total_tokens) for u in usage],
+        run_resume.SPEC_KEY in blob,
+    )
+
+
+async def _shutdown_mid_tool(db, monkeypatch, origin: str, calls: list, **start: Any) -> str:
+    from app.run_service import drain_inflight_runs
+
+    entered = asyncio.Event()
+
+    async def runtime(**kw: Any) -> RunResult:
+        calls.append(kw)
+        if len(calls) == 1:
+            await kw["emit"]("tool.result", {"tool": "workspace_output", "ok": True})
+            entered.set()
+            await asyncio.Future()  # Cut by the deploy in the middle of a tool call.
+        return _DONE
+
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", runtime)
+    monkeypatch.setattr(run_resume, "_wait_runner", _no_wait)
+    run_id = await _start_owner(db, origin, **start)
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    run_resume.mark_shutting_down()
+    # Registered cancel_on_shutdown: drain cancels at once instead of waiting 45 s.
+    await asyncio.wait_for(
+        drain_inflight_runs(timeout_s=45, cancel_shutdown_tasks=True), timeout=2
+    )
+    monkeypatch.setattr(run_resume, "_shutting_down", False)
+    return run_id
+
+
+@pytest.mark.parametrize("origin", ["mobile", "retry"])
+async def test_execute_run_resumes_after_deploy_like_an_uncut_run(db, monkeypatch, origin):
+    from app.db import UsageEventRow
+    from app.run_service import _inflight_run_tasks
+
+    async def straight(**_kw: Any) -> RunResult:
+        return _DONE
+
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", straight)
+    uncut = await _start_owner(db, origin)
+    await asyncio.gather(*list(_inflight_run_tasks))
+    expected = await _ending(db, uncut)
+    assert expected[0] == "succeeded" and expected[3] == [("run_service", 12)]
+
+    calls: list[dict[str, Any]] = []
+    run_id = await _shutdown_mid_tool(db, monkeypatch, origin, calls)
+    async with db() as session:
+        run = await session.get(RunRow, run_id)
+        assert run.status == "running" and not run.cancel_requested
+        assert run_resume.spec_of(run)["via"] == run_resume.VIA_RUN_SERVICE
+        assert not (await session.scalars(
+            select(UsageEventRow).where(UsageEventRow.run_id == run_id)
+        )).all()
+        assert await reconcile_orphaned_runs(session, RunRow.id == run_id) == {
+            "cancelled": 0, "failed": 0, "resumable": 1,
+        }
+    assert await _events(db, run_id, "run.interrupted") == [{"reason": "api.restart"}]
+
+    assert await run_resume.resume_orphaned_runs() == 1
+    await asyncio.gather(*list(_inflight_run_tasks))
+    assert len(calls) == 2
+    first, again = calls
+    assert again["run_id"] == run_id and again["conversation_id"] == "conv-m"
+    assert again["prompt"].startswith(run_resume.RESTART_PROMPT)
+    assert "原任务：做 20 页 PPT" in again["prompt"]
+    assert again["caps"].tool_millipoints_for_run is not None
+    assert 0 < again["caps"].max_seconds <= first["caps"].max_seconds
+    assert await _events(db, run_id, "run.resume") == [
+        {"reason": "api.restart", "attempt": 1, "max": 2, "user_message": run_resume.TEACHER_NOTE}
+    ]
+    assert await _ending(db, run_id) == expected
+    if origin == "mobile":
+        async with db() as session:
+            assert (await session.get(TaskRow, (await session.get(RunRow, run_id)).task_id)).source == "mobile"
+
+
+@pytest.mark.parametrize("why", ["exhausted", "user-stop"])
+async def test_execute_run_restart_without_resume_left(db, monkeypatch, why):
+    from app.db import append_event
+
+    calls: list[dict[str, Any]] = []
+    run_id = await _shutdown_mid_tool(db, monkeypatch, "mobile", calls)
+    async with db() as session:
+        if why == "exhausted":
+            for attempt in (1, 2):
+                await append_event(session, run_id, "run.resume", {
+                    "reason": "api.restart", "attempt": attempt,
+                }, commit=False)
+        else:
+            run = await session.get(RunRow, run_id)
+            run.cancel_requested = 1
+        await session.commit()
+    async with db() as session:
+        counts = await reconcile_orphaned_runs(session, RunRow.id == run_id)
+    assert await run_resume.resume_orphaned_runs() == 0
+    assert len(calls) == 1
+    if why == "exhausted":
+        assert counts == {"cancelled": 0, "failed": 1, "resumable": 0}
+        assert (await _events(db, run_id, "run.status"))[-1]["code"] == "api.restart"
+    else:
+        assert counts == {"cancelled": 1, "failed": 0, "resumable": 0}
+
+
+async def test_execute_run_without_conversation_still_fails_as_restart(db, monkeypatch):
+    """Automation without a conversation has no Pi session to carry on."""
+    from app.run_service import drain_inflight_runs
+
+    entered = asyncio.Event()
+
+    async def runtime(**_kw: Any) -> RunResult:
+        entered.set()
+        await asyncio.Future()
+        return _DONE
+
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", runtime)
+    run_id = await _start_owner(db, "plain", conversation_id=None)
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    run_resume.mark_shutting_down()
+    # Not a shutdown-cancel owner: it gets the soft drain, then is cut.
+    result = await asyncio.wait_for(
+        drain_inflight_runs(timeout_s=0.05, cancel_shutdown_tasks=True), timeout=2
+    )
+    assert result["timed_out"] == 1
+    async with db() as session:
+        run = await session.get(RunRow, run_id)
+        assert run.status == "running" and run_resume.spec_of(run) is None
+        counts = await reconcile_orphaned_runs(session, RunRow.id == run_id)
+    assert counts == {"cancelled": 0, "failed": 1, "resumable": 0}
+    assert (await _events(db, run_id, "run.status"))[-1]["code"] == "api.restart"
+    assert await _events(db, run_id, "run.interrupted") == []
+
+
+async def test_mobile_resume_brings_back_photos_and_workspace_files(db, monkeypatch):
+    """Cut before Pi saw the turn: the resumed model still gets the photo."""
+    import io
+
+    from app.artifact_store import encode_artifact_payload
+    from app.db import ArtifactRow
+    from app.edu_files import UPLOAD_TASK_PREFIX
+    from app.run_service import _inflight_run_tasks
+    from pico_orchestrator.true_pi import runner
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2)).save(buf, format="PNG")
+    stored, encoding, size, digest = encode_artifact_payload(buf.getvalue())
+    async with db() as session:
+        upload = TaskRow(id=new_id(), school_id="school-a", membership_id="member-a",
+                         title=f"{UPLOAD_TASK_PREFIX}p.png", conversation_id="conv-m")
+        session.add(upload)
+        await session.flush()
+        session.add(ArtifactRow(id=new_id(), task_id=upload.id, kind="png", title="p.png",
+                                inline=stored, content_encoding=encoding, content_sha256=digest,
+                                byte_size=size, origin="upload"))
+        await session.commit()
+    seen: list[tuple[int, list]] = []
+    calls: list[dict[str, Any]] = []
+
+    async def track_files(**kw: Any) -> None:
+        seen.append((len(kw["caps"].images or []), runner.take_conversation_files("member-a", "conv-m")))
+
+    run_id = await _shutdown_mid_tool(db, monkeypatch, "mobile", calls)
+    await track_files(**calls[0])
+    assert seen[0][0] == 1 and [name for name, _ in seen[0][1]] == ["p.png"]
+    # A new process: nothing of the first start is left in memory.
+    assert not runner.has_conversation_files("member-a", "conv-m")
+    async with db() as session:
+        blob = run_resume.spec_of(await session.get(RunRow, run_id))
+        assert "images" not in blob["caps"]
+
+    real = _DONE
+
+    async def resumed(**kw: Any) -> RunResult:
+        calls.append(kw)
+        await track_files(**kw)
+        return real
+
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", resumed)
+    assert await run_resume.resume_orphaned_runs() == 1
+    await asyncio.gather(*list(_inflight_run_tasks))
+    assert seen[1][0] == 1 and [name for name, _ in seen[1][1]] == ["p.png"]
+    async with db() as session:
+        assert (await session.get(RunRow, run_id)).status == "succeeded"
+
+
+async def test_execute_run_resume_keeps_one_wall_clock(db, monkeypatch):
+    from app.run_service import _inflight_run_tasks
+
+    calls: list[dict[str, Any]] = []
+    run_id = await _shutdown_mid_tool(db, monkeypatch, "retry", calls)
+    async with db() as session:
+        run = await session.get(RunRow, run_id)
+        blob = json.loads(run.token_usage_json)
+        blob[run_resume.SPEC_KEY]["started"] -= 600  # The first start was 10 minutes ago.
+        run.token_usage_json = json.dumps(blob)
+        await session.commit()
+    assert await run_resume.resume_orphaned_runs() == 1
+    await asyncio.gather(*list(_inflight_run_tasks))
+    first, again = calls
+    assert 0 < again["caps"].max_seconds <= first["caps"].max_seconds - 600

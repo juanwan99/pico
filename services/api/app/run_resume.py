@@ -2,9 +2,11 @@
 
 Thin adapter. The Pi session (``.pico/session/pico.jsonl`` in the workspace)
 already holds the whole turn; a pico-api restart only loses the in-process
-owner. So the stream path stores what the owner was started with, and on
-startup pico-api calls the same runtime again — same run_id, same Pi
-session — asking Pi to carry on. No second runner, no state machine.
+owner. So each owner (the chat stream, and ``_execute_run`` for mobile tasks /
+re-runs) stores what it was started with, and on startup pico-api calls the
+same runtime again — same run_id, same Pi session — asking Pi to carry on,
+then ends the run the way its owner would have. No second runner, no state
+machine.
 """
 
 from __future__ import annotations
@@ -22,13 +24,25 @@ from sqlalchemy import select
 from sqlalchemy.sql import ColumnElement
 
 from app.auth import Principal, payer_for
-from app.db import RUN_OWNER_ID, EventRow, RunRow, append_event, lock_sqlite_writer, session_factory
-from app.run_service import _json_dict, _track_inflight
+from app.db import (
+    RUN_OWNER_ID,
+    EventRow,
+    RunRow,
+    TaskRow,
+    append_event,
+    lock_sqlite_writer,
+    session_factory,
+)
+from app.run_service import _json_dict, _track_inflight, fail_run, mobile_turn_caps, run_to_end
 from app.settings import get_settings, millipoints_for_usage, tool_millipoints_for_run
 
 logger = logging.getLogger(__name__)
 
 SPEC_KEY = "resume_spec"
+# Which owner started the run, so a resume ends it the same way. Specs saved
+# before this field existed came from the chat stream.
+VIA_STREAM = "stream"
+VIA_RUN_SERVICE = "run_service"
 REASON = "api.restart"
 RESTART_PROMPT = (
     "服务刚才重启，打断了这个任务。请从中断处继续完成原任务："
@@ -60,6 +74,7 @@ def build_spec(
     principal: Principal,
     conversation_id: str | None,
     task_id: str,
+    via: str = VIA_STREAM,
 ) -> dict[str, Any] | None:
     """What ``resume_run`` needs. None when the run has no workspace session."""
     from pico_orchestrator.true_pi.runner import runner_enabled
@@ -80,6 +95,7 @@ def build_spec(
         },
         "conversation_id": conversation_id,
         "task_id": task_id,
+        "via": via,
         "started": time.time(),
     }
     try:
@@ -209,8 +225,58 @@ async def _wait_runner() -> None:
             await asyncio.sleep(2.0)
 
 
-async def resume_run(run_id: str) -> None:
+def _resume_caps(spec: dict[str, Any]) -> Any:
     from pico_orchestrator.run_types import RunCaps
+
+    known = {f.name for f in fields(RunCaps)}
+    caps = RunCaps(**{k: v for k, v in dict(spec["caps"]).items() if k in known})
+    started = float(spec.get("started") or 0)
+    # One wall for the whole run, not a fresh one per resume. LLM usage of
+    # the killed attempt never reached Pico; metered tool rows stay tied to
+    # the same run_id and are merged via tool_millipoints_for_run (#1581).
+    left = int(caps.max_seconds) - int(time.time() - started)
+    if caps.max_seconds > 0 and left <= 0:
+        raise RuntimeError("run wall clock used up before restart resume")
+    return replace(
+        caps,
+        max_seconds=left if caps.max_seconds > 0 else 0,
+        millipoints_for_usage=millipoints_for_usage,
+        tool_millipoints_for_run=tool_millipoints_for_run,
+        outputs_since=started,
+    )
+
+
+async def _resume_run_service(
+    run_id: str, spec: dict[str, Any], prompt: str, *, task_id: str, is_mobile: bool
+) -> None:
+    """Mobile task / re-run started by ``_execute_run``: end it the way that path does."""
+    conversation_id = str(spec.get("conversation_id") or "")
+    principal: Principal | None = None
+    try:
+        principal = use_entry_of(Principal(**spec["principal"]))
+        caps = _resume_caps(spec)
+        await _wait_runner()
+        if is_mobile:
+            caps = await mobile_turn_caps(caps, principal, conversation_id)
+    except asyncio.CancelledError:
+        await should_defer_to_reconcile(run_id)
+        raise
+    except Exception as exc:
+        logger.exception("restart resume failed run=%s", run_id)
+        await fail_run(run_id, principal, exc)
+        return
+    await run_to_end(
+        run_id,
+        principal,
+        prompt=prompt,
+        caps=caps,
+        task_id=task_id,
+        conversation_id=conversation_id,
+        is_mobile=is_mobile,
+    )
+
+
+async def resume_run(run_id: str) -> None:
     from pico_orchestrator.runtime import run_agent_runtime
 
     from app.artifact_store import LedgerArtifactStore
@@ -224,6 +290,14 @@ async def resume_run(run_id: str) -> None:
         if run is None or spec is None:
             return
         user_prompt = run.prompt
+        task = await session.get(TaskRow, run.task_id)
+        run_task_id = run.task_id
+        is_mobile = task is not None and task.source == "mobile"
+    # The cut may come before Pi ever saw this turn: say what the task was.
+    prompt = f"{RESTART_PROMPT}\n\n原任务：{user_prompt}"
+    if spec.get("via") == VIA_RUN_SERVICE:
+        await _resume_run_service(run_id, spec, prompt, task_id=run_task_id, is_mobile=is_mobile)
+        return
     task_id = str(spec.get("task_id") or "") or None
     conversation_id = str(spec.get("conversation_id") or "")
     principal: Principal | None = None
@@ -242,22 +316,7 @@ async def resume_run(run_id: str) -> None:
 
     try:
         principal = use_entry_of(Principal(**spec["principal"]))
-        known = {f.name for f in fields(RunCaps)}
-        caps = RunCaps(**{k: v for k, v in dict(spec["caps"]).items() if k in known})
-        started = float(spec.get("started") or 0)
-        # One wall for the whole run, not a fresh one per resume. LLM usage of
-        # the killed attempt never reached Pico; metered tool rows stay tied to
-        # the same run_id and are merged via tool_millipoints_for_run (#1581).
-        left = int(caps.max_seconds) - int(time.time() - started)
-        if caps.max_seconds > 0 and left <= 0:
-            raise RuntimeError("run wall clock used up before restart resume")
-        caps = replace(
-            caps,
-            max_seconds=left if caps.max_seconds > 0 else 0,
-            millipoints_for_usage=millipoints_for_usage,
-            tool_millipoints_for_run=tool_millipoints_for_run,
-            outputs_since=started,
-        )
+        caps = _resume_caps(spec)
         await _wait_runner()
         result = await run_agent_runtime(
             use_pi_agent=settings.pico_pi_agent_runtime,
@@ -267,8 +326,7 @@ async def resume_run(run_id: str) -> None:
             kimi_agent_canary_principals=settings.kimi_agent_canary_principal_set,
             kimi_agent_allow_all=settings.kimi_agent_default_all,
             legacy_agent_loop_emergency=settings.pico_legacy_agent_loop_emergency,
-            # The cut may come before Pi ever saw this turn: say what the task was.
-            prompt=f"{RESTART_PROMPT}\n\n原任务：{user_prompt}",
+            prompt=prompt,
             principal=principal,
             emit=emit,
             is_cancelled=is_cancelled,
