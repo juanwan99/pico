@@ -270,6 +270,17 @@ export default function SandboxWebPane({
     setPane('live');
   }, [setPane]);
 
+  /**
+   * Polling takes the picture over from frames. A still page sends no new frame, so the last
+   * one can be old: the polled window starts its own STREAM_RETRY_MS from here.
+   */
+  const stopStreaming = useCallback(() => {
+    if (streamingRef.current) {
+      pictureAtRef.current = Date.now();
+    }
+    streamingRef.current = false;
+  }, []);
+
   /** The picture stopped coming; connecting keeps waiting for its own deadline. */
   const losePicture = useCallback(() => {
     if (liveRef.current !== 'live') {
@@ -280,7 +291,8 @@ export default function SandboxWebPane({
     setError(null);
   }, [setPane]);
 
-  const refreshShot = useCallback(async () => {
+  /** Resolves true only when this screenshot is the one now on screen. */
+  const refreshShot = useCallback(async (): Promise<boolean> => {
     const seq = streamSeqRef.current;
     const n = ++shotSeqRef.current;
     let blob: Blob;
@@ -288,12 +300,12 @@ export default function SandboxWebPane({
       blob = await getPicoSandboxScreenshot(sessionId);
     } catch (err) {
       if (n < shotLandedRef.current) {
-        return; // a newer screenshot is already on screen
+        return false; // a newer screenshot is already on screen
       }
       throw err;
     }
     if (seq !== streamSeqRef.current || streamingRef.current || n < shotLandedRef.current) {
-      return;
+      return false;
     }
     shotLandedRef.current = n;
     if (objectUrlRef.current) {
@@ -303,6 +315,7 @@ export default function SandboxWebPane({
     objectUrlRef.current = next;
     setImage({ src: next });
     showPicture();
+    return true;
   }, [sessionId, showPicture]);
 
   const refreshMeta = useCallback(async () => {
@@ -330,8 +343,8 @@ export default function SandboxWebPane({
     const tick = async () => {
       const seq = streamSeqRef.current;
       try {
-        await refreshShot();
-        if (!cancelled && seq === streamSeqRef.current) {
+        const landed = await refreshShot();
+        if (landed && !cancelled && seq === streamSeqRef.current) {
           setStatus('请在此画面操作');
           setError(null);
         }
@@ -409,7 +422,7 @@ export default function SandboxWebPane({
               setImage({ src, width: event.width, height: event.height });
               showPicture();
             } else if (event.poll) {
-              streamingRef.current = false;
+              stopStreaming();
             }
           },
           abort.signal,
@@ -441,7 +454,7 @@ export default function SandboxWebPane({
       window.clearTimeout(retry);
       streamingRef.current = false;
     };
-  }, [losePicture, sessionId, showPicture, stopped]);
+  }, [losePicture, sessionId, showPicture, stopStreaming, stopped]);
 
   // Connecting / reconnecting never hang: no picture by the deadline → 画面没连上 + 重试.
   useEffect(() => {
@@ -761,7 +774,7 @@ export default function SandboxWebPane({
       });
       applyMeta(meta);
       if (next.kind !== 'browser') {
-        streamingRef.current = false;
+        stopStreaming();
       }
       await refreshShot();
     } catch (err) {
@@ -893,6 +906,11 @@ export default function SandboxWebPane({
               </button>
             </div>
           </>
+        ) : live === 'reconnecting' && !humanHold ? (
+          // Above the reconnecting strip at the bottom, which would cover it and take its clicks.
+          <div className="absolute inset-x-0 bottom-10 z-20" data-testid="sandbox-handback-raised">
+            {handBack}
+          </div>
         ) : live !== 'connecting' && !humanHold ? (
           handBack
         ) : null}

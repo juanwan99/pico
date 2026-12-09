@@ -254,6 +254,68 @@ describe('SandboxWebPane connection states', () => {
     expect(screen.queryByTestId('sandbox-reconnecting')).not.toBeInTheDocument();
   });
 
+  it('frames stop on a still page, then polling takes over: its first failed screenshot is not a drop', async () => {
+    render(<SandboxWebPane sessionId="sbox_s" kind="browser" />);
+    await advance(0);
+    await frame(streams[0], 'AAA');
+    await advance(6_000); // a still page sends no new frame
+    expect(pane()).toHaveAttribute('data-live', 'live');
+
+    shot.mockRejectedValue(new Error('pico 400: sandbox.raster_failed'));
+    await act(async () => {
+      await streams[0].onEvent({ poll: true });
+    });
+    await advance(400);
+    expect(pane()).toHaveAttribute('data-live', 'live');
+    expect(screen.queryByTestId('sandbox-reconnecting')).not.toBeInTheDocument();
+
+    // The polled window counts its 5 s from the switch, not from the last frame.
+    await advance(4_400);
+    expect(pane()).toHaveAttribute('data-live', 'live');
+    await advance(400);
+    expect(pane()).toHaveAttribute('data-live', 'reconnecting');
+  });
+
+  it('an older screenshot answering late does not clear red text while reconnecting', async () => {
+    const pending: Array<{ resolve: (blob: Blob) => void; reject: (err: Error) => void }> = [];
+    shot.mockResolvedValueOnce(png()).mockImplementation(
+      () =>
+        new Promise<Blob>((resolve, reject) => {
+          pending.push({ resolve, reject });
+        }),
+    );
+    render(<SandboxWebPane sessionId="sbox_s" kind="writer" />);
+    await advance(0);
+    await advance(800);
+    expect(pending).toHaveLength(2);
+    await act(async () => {
+      pending[1].resolve(png());
+      await jest.advanceTimersByTimeAsync(0);
+    });
+
+    // pending[0] stays out (a slow screenshot); the newer ones fail for 5 s.
+    await advance(5_200);
+    await act(async () => {
+      pending.slice(2).forEach((p) => p.reject(new Error('pico 502: bad gateway')));
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(pane()).toHaveAttribute('data-live', 'reconnecting');
+
+    (postPicoSandboxInput as jest.Mock).mockRejectedValueOnce(new Error('pico 500: boom'));
+    await act(async () => {
+      fireEvent.change(screen.getByTestId('sandbox-web-type'), { target: { value: 'a' } });
+      await jest.advanceTimersByTimeAsync(60);
+    });
+    expect(screen.getByTestId('sandbox-web-error')).toHaveTextContent('操作未送出，请重试');
+
+    await act(async () => {
+      pending[0].resolve(png());
+      await jest.advanceTimersByTimeAsync(0);
+    });
+    expect(pane()).toHaveAttribute('data-live', 'reconnecting');
+    expect(screen.getByTestId('sandbox-web-error')).toHaveTextContent('操作未送出，请重试');
+  });
+
   it('screenshots landing out of order: an older answer never replaces or undoes a newer one', async () => {
     Object.defineProperty(URL, 'createObjectURL', {
       configurable: true,
@@ -340,12 +402,16 @@ describe('SandboxWebPane connection states', () => {
     await advance(0);
     await frame(streams[0], 'AAA');
     expect(screen.getByTestId('hand-back-node')).toBeInTheDocument();
+    expect(screen.queryByTestId('sandbox-handback-raised')).not.toBeInTheDocument();
     const typer = screen.getByTestId('sandbox-web-type');
     typer.focus();
 
     await endStream(streams[0], new Error('stream stopped'));
     expect(pane()).toHaveAttribute('data-live', 'reconnecting');
-    expect(screen.getByTestId('hand-back-node')).toBeInTheDocument();
+    // Raised above the reconnecting strip, which sits at the bottom and would take its clicks.
+    expect(screen.getByTestId('sandbox-handback-raised')).toContainElement(
+      screen.getByTestId('hand-back-node'),
+    );
     expect(screen.getByTestId('sandbox-web-type')).toBe(typer);
     expect(document.activeElement).toBe(typer);
     await act(async () => {
