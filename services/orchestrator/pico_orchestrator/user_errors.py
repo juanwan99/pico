@@ -175,6 +175,8 @@ FAIL_CODES: dict[str, FailCode] = {
     # Missing key, or every model failed over on 429 / 5xx / no first token (the
     # reason says which). The failover case is the common one and passes on retry.
     "model.unconfigured": FailCode(OWNER_MODEL, True),
+    # The relay itself refused this model's key (401): a retry gets the same answer.
+    "model.unauthorized": FailCode(OWNER_MODEL, False),
     "pi.empty_response": FailCode(OWNER_MODEL, True, _EMPTY_REPLY_TEXT),
     "tool.write_failed": FailCode(OWNER_TOOL, True),
     "delivery.missing_artifact": FailCode(OWNER_TOOL, True),
@@ -198,6 +200,11 @@ FAIL_CODES: dict[str, FailCode] = {
     "runtime.pi_required": FailCode(OWNER_INFRA, False, _RUNTIME_ADMIN_TEXT),
     "runtime.not_allowlisted": FailCode(OWNER_INFRA, False, _RUNTIME_ADMIN_TEXT),
 }
+
+
+def cancelled_status(**extra: object) -> dict:
+    """``run.status`` for a run the teacher stopped: its code, not retryable."""
+    return enrich_fail_payload({"status": "cancelled", "code": "cancelled", **extra})
 
 
 def is_input_too_long(raw: str | None) -> bool:
@@ -366,7 +373,7 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         or "unauthorized" in low
         or "401" in low
         or "model.unconfigured" in low
-        or c == "model.unconfigured"
+        or c in ("model.unconfigured", "model.unauthorized")
     ):
         return "Pico 这会儿用不了，请告诉学校管理员。不是你的问题写错。"
     if "rate limit" in low or "429" in low or c in ("rate_limit", "concurrency_limit"):

@@ -56,7 +56,7 @@ from pico_orchestrator.true_pi.events import (
 from pico_orchestrator.true_pi.runner import LOOK_CAP_STEER
 from pico_orchestrator.true_pi.timing import TurnTiming
 from pico_orchestrator.true_pi.tool_server import ToolServer
-from pico_orchestrator.user_errors import enrich_fail_payload, is_input_too_long
+from pico_orchestrator.user_errors import cancelled_status, enrich_fail_payload, is_input_too_long
 from pico_orchestrator.workbench_progress import failed_write_user_message
 
 logger = logging.getLogger(__name__)
@@ -592,7 +592,7 @@ async def _run_true_pi_once(
     tag = {"runtime": RUNTIME_LABEL, **({"shadow": True} if shadow else {})}
 
     if await is_cancelled():
-        await emit("run.status", _cancelled_status(tag))
+        await emit("run.status", cancelled_status(**tag))
         if continuation is not None:
             return _result("cancelled", continuation.state, principal=principal)
         return RunResult(status="cancelled", final_text="")
@@ -1046,7 +1046,7 @@ async def _run_true_pi_once(
                     await asyncio.wait({start_task})
                     if not start_task.cancelled():
                         start_task.exception()
-                    await emit("run.status", _cancelled_status(tag))
+                    await emit("run.status", cancelled_status(**tag))
                     return _result("cancelled", state, principal=principal)
         finally:
             # Shutdown cancelling this run must not leave the start orphaned.
@@ -1349,7 +1349,7 @@ async def _run_true_pi_once(
                         )
                     if await is_cancelled():
                         await _abort_run(closing=True, code="run.cancelled")
-                        await emit("run.status", _cancelled_status(tag))
+                        await emit("run.status", cancelled_status(**tag))
                         return _result("cancelled", state, principal=principal)
                     if timed_out.is_set() or wall_expired(loop.time(), deadline):
                         await _abort_run(closing=True, code="wall.stop")
@@ -1768,7 +1768,7 @@ async def _run_true_pi_once(
         if await is_cancelled():
             await _abort_run(closing=True, code="run.cancelled")
             await salvage_outputs()
-            await emit("run.status", _cancelled_status(tag))
+            await emit("run.status", cancelled_status(**tag))
             return _result("cancelled", state, principal=principal)
 
         if timed_out.is_set() or wall_expired(loop.time(), deadline):
@@ -2196,11 +2196,6 @@ async def _land_workspace_outputs(
     return landed
 
 
-def _cancelled_status(tag: dict[str, Any]) -> dict[str, Any]:
-    """The teacher stopped the run: its code, not retryable (pico#1595)."""
-    return enrich_fail_payload({"status": "cancelled", "code": "cancelled", **tag})
-
-
 def _runner_fail_code(transport: Any) -> str | None:
     """Why pi-runner ended this box run early, when it said so (pico#1595)."""
     return getattr(transport, "fail_code", None)
@@ -2215,7 +2210,7 @@ def _provider_fail_code(reason: str, relay_status: int | None = None) -> str:
         return "pi.empty_response"
     # The relay refused this model's key; our run proxy's own 401 never lands there.
     if relay_status == 401:
-        return "model.unconfigured"
+        return "model.unauthorized"
     if is_input_too_long(reason):
         return "prompt_too_long"
     return "true_pi.assistant_error"

@@ -206,6 +206,9 @@ def test_primary_model_failure_fails_over_by_code() -> None:
     odd = _Res("failed", "something new from the relay", "true_pi.assistant_error")
     assert should_failover(odd, first=True)
     assert not should_failover(odd)
+    # Split out of true_pi.assistant_error by #1595: still the model call's own failure.
+    for code in ("model.unauthorized", "prompt_too_long"):
+        assert should_failover(_Res("failed", "x", code), first=True)
     # Runner / tool faults are not the model's: another model would not help.
     assert not should_failover(_Res("failed", "write failed", "tool.write_failed"), first=True)
 

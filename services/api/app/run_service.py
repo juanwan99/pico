@@ -632,7 +632,7 @@ async def mobile_turn_caps(caps: Any, principal: Principal, conversation_id: str
 
 async def _execute_run(run_id: str, principal: Principal) -> None:
     from pico_orchestrator.run_types import provider_label
-    from pico_orchestrator.user_errors import enrich_fail_payload
+    from pico_orchestrator.user_errors import cancelled_status
 
     from app import run_resume
 
@@ -649,7 +649,7 @@ async def _execute_run(run_id: str, principal: Principal) -> None:
                     session,
                     run_id,
                     "run.status",
-                    enrich_fail_payload({"status": "cancelled", "code": "cancelled"}),
+                    cancelled_status(),
                 )
                 return
             run.status = "running"
@@ -794,7 +794,11 @@ async def run_to_end(
 
 async def fail_run(run_id: str, principal: Principal | None, exc: BaseException) -> None:
     """A crashed run: honest ``cancelled`` when stop was asked, else ``failed`` + teacher text."""
-    from pico_orchestrator.user_errors import enrich_fail_payload, user_message_for_error
+    from pico_orchestrator.user_errors import (
+        cancelled_status,
+        enrich_fail_payload,
+        user_message_for_error,
+    )
 
     from app.run_resume import SPEC_KEY
     from app.usage_ledger import emit_llm_usage_after_run
@@ -820,7 +824,7 @@ async def fail_run(run_id: str, principal: Principal | None, exc: BaseException)
                 session,
                 run_id,
                 "run.status",
-                enrich_fail_payload({"status": "cancelled", "code": "cancelled"}),
+                cancelled_status(),
             )
         else:
             run.status = "failed"

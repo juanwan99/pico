@@ -846,7 +846,7 @@ def _error_turn(message: str) -> list[dict[str, Any]]:
 @pytest.mark.parametrize(
     ("relay", "error", "code", "retryable", "owner"),
     [
-        (401, "401 无效的令牌", "model.unconfigured", False, "model_upstream"),
+        (401, "401 无效的令牌", "model.unauthorized", False, "model_upstream"),
         (
             400,
             "400 prompt is too long: 300000 tokens > 200000 maximum",
@@ -906,7 +906,12 @@ def test_cancelled_status_carries_retryable_and_owner_only() -> None:
         "retryable": False,
         "owner": "teacher_cancel",
     }
+    assert ue.cancelled_status() == out
     assert ue.enrich_fail_payload({"status": "cancelled"}) == {"status": "cancelled"}
+
+
+def test_relay_refused_key_points_at_admin_even_without_401_in_the_words() -> None:
+    assert "管理员" in ue.user_message_for_error("无效的令牌", code="model.unauthorized")
 
 
 def _cancelled_flags(payload: dict[str, Any]) -> None:

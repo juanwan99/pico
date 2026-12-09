@@ -2153,6 +2153,7 @@ async def cancel_run(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     from pico_orchestrator.ask_user import cancel as cancel_ask
+    from pico_orchestrator.user_errors import cancelled_status
 
     from app.db import append_event
 
@@ -2185,7 +2186,7 @@ async def cancel_run(
             session,
             cancelled_run_id,
             "run.status",
-            {"status": "cancelled"},
+            cancelled_status(),
         )
     # Sticky cancelled: first cancel and idempotent re-cancel both return 200 + cancelled.
     return {"run": run_payload, "cancel": "ok"}
@@ -2198,6 +2199,7 @@ async def cancel_task_active_runs(
     session: AsyncSession = Depends(get_session),
 ) -> dict:
     from pico_orchestrator.ask_user import cancel as cancel_ask
+    from pico_orchestrator.user_errors import cancelled_status
 
     from app.db import append_event
 
@@ -2224,7 +2226,7 @@ async def cancel_task_active_runs(
                 session,
                 cancelled_run_id,
                 "run.status",
-                {"status": "cancelled"},
+                cancelled_status(),
             )
         runs.append(run_payload)
     return {"runs": runs, "cancelled": len(runs)}
