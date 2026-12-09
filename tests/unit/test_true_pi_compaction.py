@@ -261,6 +261,60 @@ async def test_plan_turn_overflow_waits_out_a_summary_longer_than_the_empty_plan
     assert transport.plan_agent_ends == 2
 
 
+async def test_execute_turn_overflow_waits_for_the_rerun_not_the_empty_plan_grace() -> None:
+    """Execute was picked and its turn overflowed: the rerun outlasts the 1 s grace and
+    its answer is the product, not the plan text."""
+    plan, cut = _said("Plan:\n1. 写\n2. 存"), _said(stop="error", error=OVERFLOW)
+    done = _said("已写入教案.md")
+    transport = _slow_summary(
+        [{"type": "agent_start"}, *_turn(plan), _end(plan),
+         {"type": "agent_start"}, *_turn(cut), _end(cut), *_compacted(retry=True),
+         {"type": "agent_start"}],
+        [*_turn(done, *_write("教案.md")), _end(done), {"type": "agent_settled"}],
+        summary_s=runtime._PLAN_FIRST_END_GRACE + 0.3, relay_run="tp-exec-rerun",
+    )
+    transport.plan_flag, transport.plan_agent_ends = True, 0
+    transport.plan_execute_pending = True
+
+    async def emit(kind: str, payload: dict[str, Any]) -> None:
+        del kind, payload
+
+    async def not_cancelled() -> bool:
+        return False
+
+    result = await run_true_pi_agent(
+        prompt="教案并落盘", principal=Principal(), emit=emit, is_cancelled=not_cancelled,
+        caps=RunCaps(min_artifacts=1, max_seconds=20), transport=transport, run_id="tp-exec-rerun",
+    )
+    assert result.status == "succeeded", result.error
+    assert result.final_text == "已写入教案.md"
+    assert transport.plan_agent_ends == 2
+
+
+async def test_stream_cut_before_the_rerun_starts_is_stream_closed_not_the_old_text() -> None:
+    work, cut = _said("先写 a.md。", stop="toolUse"), _said(stop="error", error=OVERFLOW)
+    result, _, _, _ = await _run(
+        [{"type": "agent_start"}, *_turn(work, *_write("a.md")), *_turn(cut), _end(work, cut),
+         *_compacted(retry=True)],
+        transport_cls=_StreamEnds,
+    )
+    assert (result.status, result.code) == ("failed", "true_pi.stream_closed")
+
+
+async def test_overflow_check_before_the_prompt_failing_does_not_stop_the_run() -> None:
+    """Pi checks the session's last turn before a new prompt and sends the prompt anyway."""
+    done = _said("接着写好了。")
+    result, events, _, _ = await _run([
+        {"type": "compaction_start", "reason": "overflow"},
+        _compact_failed("overflow", "Context overflow recovery failed: summary request 503"),
+        {"type": "agent_start"}, *_turn(done), _end(done),
+    ])
+    assert result.status == "succeeded", result.error
+    assert result.final_text == "接着写好了。"
+    failed = _only(events, "compaction.failed")
+    assert (failed["text"], failed["fatal"]) == ("整理上文没成功，接着做", False)
+
+
 async def test_head_model_summary_past_the_first_token_deadline_is_not_a_stall() -> None:
     """Sidebar fast lane: the first model call of the turn overflows (nothing shown
     yet) and Pi's summary call outlasts the head model's first-token deadline."""
@@ -322,8 +376,11 @@ async def _mapped(*raws: dict[str, Any]) -> tuple[EventMapState, list[tuple[str,
 
 
 async def test_failed_compaction_error_is_cut_to_200_and_never_says_compacted() -> None:
-    state, events = await _mapped(_compact_failed("overflow", "Context overflow recovery failed: " + "x" * 400))
-    (kind, payload), = events
+    cut = _said(stop="error", error=OVERFLOW)
+    state, events = await _mapped(
+        _end(cut), _compact_failed("overflow", "Context overflow recovery failed: " + "x" * 400)
+    )
+    (kind, payload), = [(k, p) for k, p in events if k.startswith("compaction.")]
     assert kind == "compaction.failed" and len(payload["error"]) == 200
     assert payload["fatal"] is True and state.compaction_fatal
 
@@ -333,7 +390,7 @@ async def test_compacted_retry_clears_the_overflow_error_until_settled() -> None
     state, _ = await _mapped({"type": "message_end", "message": cut}, _end(cut))
     assert state.provider_error == OVERFLOW and not state.settled
     state, _ = await _mapped({"type": "message_end", "message": cut}, _end(cut), *_compacted(retry=True))
-    assert state.provider_error is None and not state.settled
+    assert state.provider_error is None and not state.settled and not state.awaiting_settled
 
 
 def test_code_is_registered_input_and_not_retryable() -> None:

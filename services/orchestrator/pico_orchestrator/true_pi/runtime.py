@@ -1299,6 +1299,9 @@ async def _run_true_pi_once(
                         # Pi runs the overflowed turn again: its agent_end was not a plan end.
                         ends -= 1
                         transport.plan_first_held_at = None
+                        if ends:
+                            # It was the Execute turn: wait for its end again, no empty-plan grace.
+                            transport.plan_execute_pending = True
                     transport.plan_agent_ends = ends
                     if hold:
                         state.settled = False

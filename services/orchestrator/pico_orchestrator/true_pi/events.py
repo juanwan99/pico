@@ -484,8 +484,10 @@ async def map_event(
             phase, text = "failed", COMPACTION_ABORT_HUMAN
         elif error:
             # Pi 0.84.4 reports a failed compaction as compaction_end with no result.
-            # Overflow: Pi gives up on the turn. Threshold: the turn goes on.
-            fatal = reason == "overflow"
+            # Overflow after this run's error / length agent_end: Pi gives up on the
+            # turn. Threshold, or Pi's check of the session's last turn before a
+            # prompt (the prompt is sent anyway): the run goes on.
+            fatal = reason == "overflow" and state.awaiting_settled
             phase, text = "failed", COMPACTION_FAIL_HUMAN if fatal else COMPACTION_SKIP_HUMAN
         elif "summary" in result and not str(result.get("summary") or "").strip():
             # Pi rejects only error / length summaries; an empty one replaces the past.
@@ -514,8 +516,10 @@ async def map_event(
         if "willRetry" in raw:
             payload["will_retry"] = bool(raw.get("willRetry"))
         if phase == "end" and raw.get("willRetry"):
-            # Overflow recovery: Pi dropped the failed turn and runs it again.
+            # Overflow recovery: Pi dropped the failed turn and runs it again, so
+            # nothing ended is waiting to land (a stream cut now is stream_closed).
             state.provider_error = None
+            state.awaiting_settled = False
         await emit(f"compaction.{phase}", payload)
         # Process strip / timeline already show 在整理上文 / 已压缩. Do not write
         # it into message.delta — that becomes the product bubble and looks like amnesia.
