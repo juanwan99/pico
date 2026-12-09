@@ -1,9 +1,11 @@
 """pico#1603: a big gateway tool result goes to the box, the model gets a
-pointer back instead of the whole thing (the cutoff Pi's own tools already
-use for bash/read: 50KB or 2000 lines, whichever hits first).
+pointer back instead of the whole thing (the 50KB cutoff Pi's own tools
+already use for bash/read; the model sees one-line JSON, so the 2000-line
+cutoff never applies).
 
-Delivery tools, control tools and the two tools the host reads back by name
-(web_search / web_fetch, for the visible sources footer) are exempt. A run
+Delivery tools, control tools and the tools the host reads back by name
+(the search tools' `sources`, the browser tools' session fields and
+screenshot pixels) are exempt. A run
 with no box (sidebar, legacy in-process spawn) passes everything through
 unchanged. A box write failure never fails the tool call — the model just
 gets told the full result could not be staged.
@@ -101,7 +103,10 @@ async def test_big_result_spills_and_the_box_file_matches_the_full_text_byte_for
         assert out["content"].startswith(full_text[:4096])
         assert full_text[-2048:] in out["content"]
         assert "完整结果在" in out["content"]
-        assert "用 read 分段看" in out["content"]
+        # The box file is one-line JSON: Pi's read cannot page a 50KB+ line,
+        # so the pointer must not send the model there.
+        assert "read 分不了段" in out["content"]
+        assert "jq 或 python3" in out["content"]
         assert len(written) == 1
         key_path, rel_path, data, sent_run_id = written[0]
         assert key_path == "s/m/c"
@@ -146,7 +151,17 @@ async def test_delivery_and_control_and_source_tools_are_exempt_even_when_huge()
     _register(run_id, key=WorkspaceKey(school="s", member="m", conv="c"))
     try:
         huge = {"content": "x" * 200_000}
-        for name in ("workspace_write_file", "generate_image", "propose_page_mutation", "web_search", "web_fetch"):
+        for name in (
+            "workspace_write_file",
+            "generate_image",
+            "propose_page_mutation",
+            "web_search",
+            "web_fetch",
+            "kb_search",
+            "sandbox_browser_screenshot",
+            "sandbox_browser_snapshot",
+            "sandbox_browser_page_file",
+        ):
             out = await _spill_large_result(run_id, name, huge)
             assert out is huge, name
     finally:
