@@ -2,8 +2,8 @@
 
 The model is ``scripts/pico-fault-upstream.py --script``; nothing else is reachable.
 Python and Node sockets to anything but loopback are refused and recorded, and the
-test fails on any record. Without Pi the tests skip, unless PICO_REPLAY_REQUIRE_PI=1
-(CI), where a missing or wrong-version Pi is a failure.
+test fails on any record. Without the pinned Pi (missing, or another version) the tests
+skip, unless PICO_REPLAY_REQUIRE_PI=1 (CI), where either is a failure.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import asyncio
 import importlib.util
 import ipaddress
 import json
+import logging
 import os
 import socket
 import subprocess
@@ -119,7 +120,10 @@ def pi_bin() -> str:
     got = subprocess.run([binary, "--version"], capture_output=True, text=True,
                          timeout=60, check=True).stdout.strip()
     if got != want:
-        pytest.fail(f"replay: Pi {got!r} is not the pinned {want!r} ({config.pinned_package()})")
+        why = f"replay: Pi {got!r} at {binary!r} is not the pinned {config.pinned_package()}"
+        if os.environ.get("PICO_REPLAY_REQUIRE_PI") == "1":
+            pytest.fail(why)
+        pytest.skip(f"{why}; set {config.TRUE_PI_BIN_ENV} to the pinned Pi")
     return binary
 
 
@@ -241,7 +245,11 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
         dbmod._Session = None
         from app.main import app
 
-        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on"))
+        # uvicorn's default LOGGING_CONFIG (here, or left by an earlier in-process uvicorn) stops
+        # "uvicorn" propagating: "Exception in ASGI application" would never reach caplog.
+        monkeypatch.setattr(logging.getLogger("uvicorn"), "propagate", True)
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on",
+                                               log_config=None))
         serving = asyncio.create_task(server.serve(sockets=[sock]))
         while not server.started:
             if serving.done():

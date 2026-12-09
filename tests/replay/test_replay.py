@@ -2,9 +2,9 @@
 
 Each ``testdata/replay/<scenario>/`` holds ``script.jsonl`` (one line per model call,
 see scripts/pico-fault-upstream.py) and ``events.expected.jsonl``: the normalised run
-events, the text the client's stream got, then the usage rows and points (``src``
-says which). Optional ``workspace.expected/``: files the run must have delivered,
-compared with what the store reads back (not with what the model said it wrote).
+events (racing ones last, ``"seq": "unordered"``), the text the client's stream got, then
+the usage rows and points (``src`` says which). Optional ``workspace.expected/``: files the
+run must have delivered, compared with what the store reads back (not the model's claim).
 
     pytest -q tests/replay            # compare
     pytest -q tests/replay --update   # rewrite events.expected.jsonl from this run
@@ -19,11 +19,13 @@ import importlib.util
 import json
 import logging
 import os
+import traceback
 from decimal import Decimal
 from pathlib import Path
 
+import httpx
 import pytest
-from normalize import Normalizer
+from normalize import Normalizer, split_unordered
 
 ROOT = Path(__file__).resolve().parents[2]
 SCENARIOS = ROOT / "testdata" / "replay"
@@ -53,6 +55,16 @@ def children() -> list[str]:
         if rest[1] == me:
             out.append(f"{stat.parent.name} {name} {rest[0]}")
     return out
+
+
+def _crash(r: logging.LogRecord) -> bool:
+    """A logged unhandled exception, but not the upstream cut that ws_proxy_router's streamed
+    body (_iter) re-raises on purpose: aborting is how Pi gets the cut (stream-cut)."""
+    if not r.exc_info or r.name not in CRASH_LOGGERS:
+        return False
+    return not (isinstance(r.exc_info[1], httpx.HTTPError) and any(
+        f.name == "_iter" and f.filename.endswith("ws_proxy_router.py")
+        for f in traceback.extract_tb(r.exc_info[2])))
 
 
 async def _leftover_processes() -> list[str]:
@@ -115,13 +127,9 @@ async def _check_workspace(stack, out: dict, expected_dir: Path) -> list[str]:
 def _snapshot_diff(expected: str, actual: str) -> str:
     want, got = expected.splitlines(), actual.splitlines()
     n = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), min(len(want), len(got)))
-
-    def line(rows: list[str]) -> str:
-        return rows[n][:300] if n < len(rows) else "（没有这一行）"
-
+    first = [rows[n][:300] if n < len(rows) else "（没有这一行）" for rows in (want, got)]
     diff = difflib.unified_diff(want, got, "events.expected.jsonl", "本次", n=1, lineterm="")
-    return (f"快照第 {n + 1} 行起不同\n  期望：{line(want)}\n  本次：{line(got)}\n"
-            + "\n".join(diff))
+    return f"快照第 {n + 1} 行起不同\n  期望：{first[0]}\n  本次：{first[1]}\n" + "\n".join(diff)
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -131,8 +139,7 @@ async def test_replay(name, stack_for, offline, update, caplog):
     stack = await stack_for(scenario)
     out = await stack.run(CONVERSATION, PROMPT)
     left = await _leftover_processes()
-    crashes = [f"{r.name}: {r.getMessage()}" for r in caplog.records
-               if r.exc_info and r.name in CRASH_LOGGERS]
+    crashes = [f"{r.name}: {r.getMessage()}" for r in caplog.records if _crash(r)]
 
     guard, _ = offline
     failures = list(stack.upstream.problems())
@@ -148,7 +155,7 @@ async def test_replay(name, stack_for, offline, update, caplog):
     assert not failures, "\n".join(failures)
 
     rows = Normalizer(str(stack.api_dir)).rows(
-        [("event", e) for e in out["events"]]
+        [("event", e) for e in split_unordered(out["events"])]
         + [("reply", {"text": out["reply"]})]
         + [("usage", u) for u in out["usage"]]
         + [("points", out["points"])])

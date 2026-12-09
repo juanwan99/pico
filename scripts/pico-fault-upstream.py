@@ -23,7 +23,7 @@ Each POST to .../chat/completions consumes the next line of ``<dir>/script.jsonl
     {"kind": "text", "text": "..."}                    answer text, finish "stop"
     {"kind": "tool", "calls": [{"name": "...", "arguments": {...}}], "text": "..."}
     {"kind": "empty"}                                  200, no content (same body as mode empty)
-    {"kind": "status", "status": 429}                  429 / 500 / 502 / 503 with the FAULTS body
+    {"kind": "status", "status": 503}                  SCRIPT_STATUS: 403 / 429 / 500 / 502 / 503
     {"kind": "cut_before_first"}                       200 head, then the connection drops
     {"kind": "cut_after_first", "text": "..."}         one content chunk, then the connection drops
     {"kind": "headers_only", "hold_s": 30}             200 head, no data until hold_s or hang-up
@@ -53,8 +53,6 @@ FAULTS: dict[str, tuple[int, dict]] = {
     "502": (502, {"error": {"message": "upstream 502: bad gateway", "type": "new_api_error", "code": "bad_response_status_code"}}),
     "429": (429, {"error": {"message": "当前分组上游负载已饱和，请稍后再试", "type": "new_api_error", "code": "rate_limit_exceeded"}}),
     "suspended": (403, {"error": {"message": "API密钥已被暂停，请联系管理员", "type": "permission_error", "param": "", "code": ""}}),
-    "500": (500, {"error": {"message": "upstream 500: internal server error", "type": "new_api_error", "code": "bad_response_status_code"}}),
-    "503": (503, {"error": {"message": "upstream 503: service unavailable", "type": "new_api_error", "code": "bad_response_status_code"}}),
 }
 PREFIX = "/127.0.0.1:3000"
 HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive", "accept-encoding"}
@@ -63,7 +61,10 @@ HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive"
 SCRIPT_KINDS = frozenset({"text", "tool", "empty", "status", "cut_before_first",
                           "cut_after_first", "headers_only"})
 SCRIPT_KEYS = frozenset({"kind", "text", "calls", "status", "delay_s", "hold_s", "usage", "note"})
-SCRIPT_STATUS = {status: body for status, body in FAULTS.values()}
+# Script mode only (the state-file modes keep FAULTS as it was): the FAULTS bodies + 500 / 503.
+SCRIPT_STATUS: dict[int, dict] = {status: body for status, body in FAULTS.values()} | {
+    code: {"error": {"message": f"upstream {code}: {text}", "type": "new_api_error", "code": "bad_response_status_code"}}
+    for code, text in ((500, "internal server error"), (503, "service unavailable"))}
 SCRIPT_USAGE = {"prompt_tokens": 100, "completion_tokens": 10}
 
 

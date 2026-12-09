@@ -9,14 +9,29 @@ Only what differs between two identical runs is rewritten; free text stays as it
 - times become 0: keys ending in ``_at`` (``None`` stays ``None``, an unset end time
   means something) and every number under ``ms`` / ``*_ms`` (durations).
 - the test's sandbox directory becomes ``{{cwd}}``.
+- ``split_unordered``: events whose position races (``UNORDERED``) move after the others
+  with ``"seq": "unordered"``, sorted by content; the rest are renumbered 1..N.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any
 
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# artifact.created is written by the artifact store as Pi's write lands, while the runtime
+# still holds the round's run.model ... tool.call until the model answers: its seq races.
+UNORDERED = frozenset({"artifact.created"})
+
+
+def split_unordered(events: list[dict]) -> list[dict]:
+    """Events in seq order -> the others renumbered 1..N, then UNORDERED ones by content."""
+    ordered = [{**e, "seq": n} for n, e in
+               enumerate((e for e in events if e["type"] not in UNORDERED), 1)]
+    unordered = [{**e, "seq": "unordered"} for e in events if e["type"] in UNORDERED]
+    unordered.sort(key=lambda e: UUID.sub("", json.dumps(e["payload"], sort_keys=True)))
+    return ordered + unordered
 
 
 class Normalizer:
