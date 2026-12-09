@@ -68,7 +68,7 @@ async def _spill_large_result(run_id: str, name: str, result: dict[str, Any]) ->
     head = blob[:SPILL_HEAD_CHARS]
     tail = blob[-SPILL_TAIL_CHARS:] if len(blob) > SPILL_TAIL_CHARS else ""
     digest = hashlib.sha256(data).hexdigest()[:12]
-    rel_path = f"work/tool-output/{name}-{digest}.json"
+    rel_path = f"work/generated/tool-output/{name}-{digest}.json"
     try:
         async with httpx.AsyncClient(timeout=120.0) as client:
             resp = await runner._put_workspace_file(

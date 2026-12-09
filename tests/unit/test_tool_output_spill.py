@@ -18,6 +18,7 @@ import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -26,7 +27,12 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "services" / "api"))
 sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
+sys.path.insert(0, str(ROOT / "services"))
 
+from pi_runner.app import Runner as BoxRunner
+from pi_runner.app import build_control_app
+from pi_runner.policy import RunnerSettings
+from pi_runner.policy import WorkspaceKey as BoxKey
 from pico_orchestrator.gateway import AllowlistGateway, ToolSpec
 from pico_orchestrator.true_pi import runner
 from pico_orchestrator.true_pi.runner import ProxyEntry, WorkspaceKey
@@ -111,7 +117,7 @@ async def test_big_result_spills_and_the_box_file_matches_the_full_text_byte_for
         key_path, rel_path, data, sent_run_id = written[0]
         assert key_path == "s/m/c"
         assert sent_run_id == run_id
-        assert rel_path.startswith("work/tool-output/workspace_read_file-")
+        assert rel_path.startswith("work/generated/tool-output/workspace_read_file-")
         assert rel_path.endswith(".json")
         assert data.decode("utf-8") == full_text
         assert f"{runner.WS_ROOT}/{rel_path}" in out["content"]
@@ -228,6 +234,41 @@ async def test_two_runs_spill_into_their_own_box_not_each_others() -> None:
         _unregister(run_b)
 
 
+@pytest.mark.asyncio
+async def test_spill_lands_in_a_real_box_under_a_path_the_runner_takes_for_a_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The real runner control app takes the write: a run may only write
+    under the prefix the runner allows for run writes (pico#1614 round 6)."""
+    token = "r" * 32
+    school, member, conv = "a" * 32, "b" * 32, "c" * 32
+    box = BoxRunner(RunnerSettings(token=token, workspace_root=tmp_path / "ws", min_free_mb=0))
+    box_key = BoxKey.parse(school, member, conv)
+    box.prepare_workspace(box_key, with_memory=False)
+    run_id = "spill-real-box"
+    box.sessions[run_id] = SimpleNamespace(key=box_key)
+    app = build_control_app(box)
+    real_put = runner._put_workspace_file
+
+    async def via_box(client: Any, key: WorkspaceKey, path: str, data: bytes, *, run_id: str | None = None):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as box_client:
+            return await real_put(box_client, key, path, data, run_id=run_id)
+
+    monkeypatch.setenv(runner.RUNNER_URL_ENV, "http://box")
+    monkeypatch.setenv(runner.RUNNER_TOKEN_ENV, token)
+    monkeypatch.setattr(runner, "_put_workspace_file", via_box)
+    _register(run_id, key=WorkspaceKey(school=school, member=member, conv=conv))
+    try:
+        result = {"artifact": {"title": "big.txt", "content": "字" * 200_000}}
+        out = await _spill_large_result(run_id, "workspace_read_file", result)
+        assert "没能放进工作区" not in out["content"], out["content"][-200:]
+        rel_path = out["content"].split(f"{runner.WS_ROOT}/", 1)[1].split("，", 1)[0]
+        on_disk = box_key.workspace_dir(tmp_path / "ws") / rel_path
+        assert on_disk.read_bytes() == json.dumps(result, ensure_ascii=False).encode("utf-8")
+    finally:
+        _unregister(run_id)
+
+
 # --- integration level: the real ToolServer HTTP handler --------------------
 
 
@@ -286,7 +327,7 @@ async def test_reading_a_200k_char_file_through_the_real_server_returns_a_pointe
         assert "完整结果在" in result["content"]
         assert len(written) == 1
         box_path, box_data = written[0]
-        assert box_path.startswith("work/tool-output/workspace_read_file-")
+        assert box_path.startswith("work/generated/tool-output/workspace_read_file-")
         # Byte-for-byte: what's on disk is the full result, not the trimmed pointer.
         full_text = json.dumps({"artifact": {"title": "big.txt", "kind": "file", "content": "字" * 200_000}}, ensure_ascii=False)
         assert box_data.decode("utf-8") == full_text
