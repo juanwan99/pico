@@ -107,6 +107,8 @@ _ASK_TIMEOUT_TEXT = "超时未选，没有继续。请再发一次。"
 _TOKEN_CAP_TEXT = "本次回答超出长度上限。可点「再跑一次」，或缩短问题后重试。"
 _STREAM_CLOSED_TEXT = "执行中途断开，可能是服务维护或重启，请再试一次。"
 _CANCELLED_TEXT = "云端任务已停止。需要结果时可点「重新运行」。"
+# Tool timeout codes worded by their own branch in _map_error.
+_OWN_TIMEOUT_CODES = ("diagram.timeout", "image.timeout", "office.timeout")
 _SAME_STEP_TEXT = "Pico 卡在同一步、反复得到同样的结果，已停下。"
 _EMPTY_REPLY_TEXT = "这次没有生成可见回复。请再试一次。"
 _RUNTIME_ADMIN_TEXT = "Pico 这会儿用不了，请告诉学校管理员。"
@@ -272,7 +274,9 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
     if (
         "524" in low
         or "等首包" in text
-        or (not guess and ("timeout" in low or "timed out" in low))
+        # Any coded timeout but the tools whose own copy follows below: that layer
+        # waited too long; the run's time cap is only its own code (#1595).
+        or (c and c not in _OWN_TIMEOUT_CODES and ("timeout" in low or "timed out" in low))
         or (
             not c
             and ("timeout waiting for response" in low or "runner queue timed out" in low)
@@ -304,12 +308,7 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         return "回复中途断了。已经生成的文件还在，可以直接打开；需要的话再发一次。"
     if guess and "event stream closed before agent_end" in low:
         return _STREAM_CLOSED_TEXT
-    # Tool timeout codes keep their specific messages below.
-    if (
-        guess
-        and c not in ("diagram.timeout", "image.timeout", "office.timeout")
-        and ("timeout" in low or "timed out" in low)
-    ):
+    if not c and ("timeout" in low or "timed out" in low):
         return _WALL_TEXT
     if guess and "cancelled" in low:
         # Distinct from input-bar「停止生成」(screen-only): this is ledger cancel.

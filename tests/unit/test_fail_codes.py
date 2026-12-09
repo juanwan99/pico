@@ -431,13 +431,24 @@ async def test_failed_run_main_bubble_is_worded_by_its_code(
     assert "时间上限" not in texts[0]
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_compat_failed_turn_is_worded_by_its_code(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
-) -> None:
-    """``/v1/chat/completions`` on a failed agent turn without text: the
-    reply (stream: the bubble; non-stream: ``error.message``) is worded by the
-    run's code, not guessed from the raw words."""
+@pytest.mark.parametrize("raw", ["workspace write timed out", "workspace read timeout"])
+def test_tool_code_timeout_is_not_the_run_wall(raw: str) -> None:
+    """A tool result code with timeout words (``sandbox_s1.with_io_timeout``)
+    is that tool waiting too long, not the run's time cap: on the tool card,
+    and on the main bubble when every write failed (#1595 验收 4)."""
+    from pico_orchestrator.workbench_progress import failed_write_user_message
+
+    assert ue.user_message_for_error(raw, code="workspace.timeout") == ue._WAIT_TEXT
+    failed = {"ok": False, "error": raw, "code": "workspace.timeout"}
+    bubble = failed_write_user_message([("workspace_write_file", failed)])
+    assert bubble == ue._WAIT_TEXT
+    assert "时间上限" not in bubble
+
+
+def _compat_failed_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw: str, code: str, *, stream: bool
+):
+    """POST ``/v1/chat/completions`` whose agent turn fails without text."""
     from app import db as db_mod
     from app.auth import issue_test_token
     from app.main import app
@@ -445,7 +456,6 @@ def test_compat_failed_turn_is_worded_by_its_code(
     from fastapi.testclient import TestClient
     from pico_orchestrator.run_types import RunResult
 
-    raw, code = "Request timed out.", "true_pi.rpc_error"
     monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'compat.db'}")
     monkeypatch.setenv("PICO_JWT_SECRET", "test-secret-at-least-32-bytes-long!!")
     monkeypatch.setenv("PICO_ENV", "development")
@@ -474,7 +484,18 @@ def test_compat_failed_turn_is_worded_by_its_code(
     db_mod._engine = None
     db_mod._Session = None
     get_settings.cache_clear()
+    return resp
 
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_compat_failed_turn_is_worded_by_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stream: bool
+) -> None:
+    """``/v1/chat/completions`` on a failed agent turn without text: the
+    reply (stream: the bubble; non-stream: ``error.message``) is worded by the
+    run's code, not guessed from the raw words."""
+    raw, code = "Request timed out.", "true_pi.rpc_error"
+    resp = _compat_failed_turn(tmp_path, monkeypatch, raw, code, stream=stream)
     want = ue.user_message_for_error(raw, code=code)
     if stream:
         said = "".join(
@@ -486,3 +507,22 @@ def test_compat_failed_turn_is_worded_by_its_code(
         said = resp.json()["error"]["message"]
     assert want in said
     assert "时间上限" not in said
+
+
+@pytest.mark.parametrize(
+    ("code", "raw"),
+    [
+        ("ask.timeout", "超时未选，已停止"),
+        ("timeout", "true pi timeout (timeout)"),
+        ("true_pi.runtime_error", "TypeError: boom"),
+        ("true_pi.rpc_error", "Request timed out."),
+        ("true_pi.assistant_error", "terminated"),
+    ],
+)
+def test_compat_failed_turn_retryable_follows_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str, raw: str
+) -> None:
+    """The non-stream error body's ``retryable`` says what the run's event
+    stream says for the same code, not what the raw words look like."""
+    resp = _compat_failed_turn(tmp_path, monkeypatch, raw, code, stream=False)
+    assert resp.json()["error"]["retryable"] is ue.FAIL_CODES[code].retryable

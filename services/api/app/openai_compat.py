@@ -35,7 +35,11 @@ from pico_orchestrator.sse_keepalive import (
     iter_with_idle_ticks,
 )
 from pico_orchestrator.usage_hook import entry_of, use_entry_of
-from pico_orchestrator.user_errors import is_wall_timeout_code, user_message_for_error
+from pico_orchestrator.user_errors import (
+    FAIL_CODES,
+    is_wall_timeout_code,
+    user_message_for_error,
+)
 from pydantic import BaseModel
 
 from app import json_only_replay
@@ -1561,6 +1565,10 @@ def _failure_response(
 ) -> JSONResponse:
     """OpenAI-style error body with a machine ``code`` and ``retryable``."""
     http, code, retryable = _failure_code(error, status=status, empty=empty)
+    entry = FAIL_CODES.get(run_code or "")
+    if entry is not None:
+        # The run's own code decides, as on its event stream (pico#1595).
+        retryable = entry.retryable
     if code == "output_exhausted":
         message = "模型把这次的额度都用在推理上，没写出内容；原样再问也一样。"
     else:
