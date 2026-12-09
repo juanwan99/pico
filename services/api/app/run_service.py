@@ -605,10 +605,34 @@ async def start_run_background(run_id: str, principal: Principal) -> None:
     _track_inflight(task)
 
 
+async def mobile_turn_caps(caps: Any, principal: Principal, conversation_id: str) -> Any:
+    """A mobile conversation's photos: images for the model, files for the workspace box.
+
+    Rebuilt every time the turn starts, first run and restart resume (#1133) alike.
+    """
+    from pico_orchestrator.llm_file_pass import MAX_BYTES
+    from pico_orchestrator.true_pi.runner import remember_conversation_files, runner_enabled
+    from pico_orchestrator.vision import apply_images_to_caps
+
+    from app.edu_files import images_from_upload_rows, workspace_files_from_rows
+    from app.task_create import mobile_photo_rows
+
+    async with session_factory()() as session:
+        photos = await mobile_photo_rows(session, principal, conversation_id)
+        images = await images_from_upload_rows(session, photos)
+        caps = apply_images_to_caps(caps, images)
+        if runner_enabled(principal.membership_id):
+            files = await workspace_files_from_rows(
+                session, photos, max_total=len(photos) * MAX_BYTES
+            )
+            remember_conversation_files(principal.membership_id, conversation_id, files)
+    return caps
+
+
 async def _execute_run(run_id: str, principal: Principal) -> None:
     from pico_orchestrator.run_types import provider_label
-    from pico_orchestrator.runtime import run_agent_runtime
-    from pico_orchestrator.user_errors import enrich_fail_payload, user_message_for_error
+
+    from app import run_resume
 
     settings = get_settings()
     factory = session_factory()
@@ -626,19 +650,11 @@ async def _execute_run(run_id: str, principal: Principal) -> None:
             run.model = provider_label()
             await session.commit()
 
-        async def emit(event_type: str, payload: dict[str, Any]) -> None:
-            async with factory() as session:
-                await append_event(session, run_id, event_type, payload)
-
-        async def is_cancelled() -> bool:
-            async with factory() as session:
-                run = await session.get(RunRow, run_id)
-                return bool(run and (run.cancel_requested or run.status == "cancelled"))
-
         async with factory() as session:
             run = await session.get(RunRow, run_id)
             assert run is not None
             prompt = run.prompt
+            task_id = run.task_id
             skill_snapshot = _run_skill_snapshot(run)
             task = await session.get(TaskRow, run.task_id)
             conversation_id = getattr(task, "conversation_id", None) if task else None
@@ -647,7 +663,8 @@ async def _execute_run(run_id: str, principal: Principal) -> None:
         allowed_tools = None
         skill_instruction = ""
         if skill_snapshot:
-            await emit("skill.snapshot", skill_snapshot)
+            async with factory() as session:
+                await append_event(session, run_id, "skill.snapshot", skill_snapshot)
             from pico_orchestrator.skill_policy import instruction_for_snapshot
 
             allowed_tools = list(skill_snapshot.get("tools") or [])
@@ -659,34 +676,76 @@ async def _execute_run(run_id: str, principal: Principal) -> None:
             skill_instruction=skill_instruction,
         )
         if is_mobile and conversation_id:
-            from pico_orchestrator.llm_file_pass import MAX_BYTES
-            from pico_orchestrator.true_pi.runner import remember_conversation_files, runner_enabled
-            from pico_orchestrator.vision import apply_images_to_caps
+            caps = await mobile_turn_caps(caps, principal, conversation_id)
 
-            from app.edu_files import images_from_upload_rows, workspace_files_from_rows
-            from app.task_create import mobile_photo_rows
+        spec = run_resume.build_spec(
+            caps=caps,
+            principal=principal,
+            conversation_id=conversation_id,
+            task_id=task_id,
+            via=run_resume.VIA_RUN_SERVICE,
+        )
+        await run_resume.save_spec(run_id, spec)
+        me = asyncio.current_task()
+        if spec is not None and me is not None:
+            # Same as the chat stream: shutdown cancels it, the next process resumes it.
+            _track_inflight(me, cancel_on_shutdown=True)
+    except Exception as exc:  # noqa: BLE001 — persist failure on any crash
+        await fail_run(run_id, principal, exc)
+        return
 
-            async with factory() as session:
-                photos = await mobile_photo_rows(session, principal, conversation_id)
-                images = await images_from_upload_rows(session, photos)
-                caps = apply_images_to_caps(caps, images)
-                if runner_enabled(principal.membership_id):
-                    files = await workspace_files_from_rows(
-                        session, photos, max_total=len(photos) * MAX_BYTES
-                    )
-                    remember_conversation_files(principal.membership_id, conversation_id, files)
+    await run_to_end(
+        run_id,
+        principal,
+        prompt=prompt,
+        caps=caps,
+        task_id=task_id,
+        conversation_id=conversation_id,
+        is_mobile=is_mobile,
+    )
 
-        from pico_orchestrator.capability_loading import resolve_visible_tools
 
-        from app.delivery_gate import mark_turn_writers, turn_writers
+async def run_to_end(
+    run_id: str,
+    principal: Principal,
+    *,
+    prompt: str,
+    caps: Any,
+    task_id: str,
+    conversation_id: str | None,
+    is_mobile: bool,
+) -> None:
+    """Run the agent and write how the run ended.
 
+    Shared by the first start and a restart resume (#1133), so a resumed mobile
+    task / re-run ends exactly like one that was never cut: same delivery gate,
+    auto-land, S7, ``message.final`` and one ``run_service`` usage row.
+    """
+    from pico_orchestrator.capability_loading import resolve_visible_tools
+    from pico_orchestrator.runtime import run_agent_runtime
+
+    from app.delivery_gate import mark_turn_writers, turn_writers
+    from app.run_resume import should_defer_to_reconcile
+
+    settings = get_settings()
+    factory = session_factory()
+
+    async def emit(event_type: str, payload: dict[str, Any]) -> None:
+        async with factory() as session:
+            await append_event(session, run_id, event_type, payload)
+
+    async def is_cancelled() -> bool:
+        async with factory() as session:
+            run = await session.get(RunRow, run_id)
+            return bool(run and (run.cancel_requested or run.status == "cancelled"))
+
+    try:
         mark_turn_writers(
             turn_writers(
                 resolve_visible_tools(caps.allowed_tools),
                 membership_id=getattr(principal, "membership_id", None),
             )
         )
-
         result = await run_agent_runtime(
             use_pi_agent=settings.pico_pi_agent_runtime,
             pi_agent_canary_principals=settings.pi_agent_canary_principal_set,
@@ -704,7 +763,7 @@ async def _execute_run(run_id: str, principal: Principal) -> None:
             caps=caps,
             artifact_store=LedgerArtifactStore(
                 factory,
-                task_id=run.task_id,
+                task_id=task_id,
                 run_id=run_id,
                 conversation_id=conversation_id,
             ),
@@ -712,35 +771,51 @@ async def _execute_run(run_id: str, principal: Principal) -> None:
             persist_pi_session=True,
             run_id=run_id,
         )
+    except asyncio.CancelledError:
+        # Shutdown, not a stop: a resumable run stays running for the next process.
+        await should_defer_to_reconcile(run_id)
+        raise
     except Exception as exc:  # noqa: BLE001 — persist failure on any crash
-        async with factory() as session:
-            run = await session.get(RunRow, run_id)
-            if run is None:
-                return
-            if run.status in ("succeeded", "failed", "cancelled"):
-                return
-            # Prefer honest cancel over masking a late cancel with sqlite/other crash.
-            if run.cancel_requested:
-                run.status = "cancelled"
-                run.ended_at = _utcnow()
-                run.error = None
-                await session.commit()
-                await append_event(
-                    session,
-                    run_id,
-                    "run.status",
-                    {"status": "cancelled"},
-                )
-                from app.usage_ledger import emit_llm_usage_after_run
+        if await should_defer_to_reconcile(run_id):
+            return
+        await fail_run(run_id, principal, exc)
+        return
+    if result.status == "failed" and await should_defer_to_reconcile(run_id):
+        return
+    await _finish_run(run_id, principal, result, is_mobile=is_mobile)
 
-                await emit_llm_usage_after_run(
-                    run_id,
-                    source="run_service",
-                    school_id=principal.school_id,
-                    membership_id=principal.membership_id,
-                    bill_to=payer_for(principal),
-                )
-                return
+
+async def fail_run(run_id: str, principal: Principal | None, exc: BaseException) -> None:
+    """A crashed run: honest ``cancelled`` when stop was asked, else ``failed`` + teacher text."""
+    from pico_orchestrator.user_errors import enrich_fail_payload, user_message_for_error
+
+    from app.run_resume import SPEC_KEY
+    from app.usage_ledger import emit_llm_usage_after_run
+
+    _allow_inflight_to_finish()
+    async with session_factory()() as session:
+        run = await session.get(RunRow, run_id)
+        if run is None:
+            return
+        if run.status in ("succeeded", "failed", "cancelled"):
+            return
+        usage = _json_dict(run.token_usage_json)
+        if usage.pop(SPEC_KEY, None) is not None:
+            # Terminal: nothing left to resume (#1133).
+            run.token_usage_json = json.dumps(usage, ensure_ascii=False)
+        # Prefer honest cancel over masking a late cancel with sqlite/other crash.
+        if run.cancel_requested:
+            run.status = "cancelled"
+            run.ended_at = _utcnow()
+            run.error = None
+            await session.commit()
+            await append_event(
+                session,
+                run_id,
+                "run.status",
+                {"status": "cancelled"},
+            )
+        else:
             run.status = "failed"
             run.ended_at = _utcnow()
             run.error = str(exc)
@@ -765,17 +840,22 @@ async def _execute_run(run_id: str, principal: Principal) -> None:
                     "kind": "error",
                 },
             )
-        from app.usage_ledger import emit_llm_usage_after_run
+    await emit_llm_usage_after_run(
+        run_id,
+        source="run_service",
+        school_id=principal.school_id if principal else None,
+        membership_id=principal.membership_id if principal else None,
+        bill_to=payer_for(principal) if principal else None,
+    )
 
-        await emit_llm_usage_after_run(
-            run_id,
-            source="run_service",
-            school_id=principal.school_id,
-            membership_id=principal.membership_id,
-            bill_to=payer_for(principal),
-        )
-        return
 
+async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobile: bool) -> None:
+    from pico_orchestrator.user_errors import user_message_for_error
+
+    from app.run_resume import SPEC_KEY
+
+    _allow_inflight_to_finish()
+    factory = session_factory()
     async with factory() as session:
         run = await session.get(RunRow, run_id)
         if run is None:
@@ -804,8 +884,10 @@ async def _execute_run(run_id: str, principal: Principal) -> None:
         # Pico has no billing-grade meters of its own; record provider usage
         # as-is. Missing usage stays unknown — do not stamp estimated=True.
         usage_for_store = dict(result.token_usage or {}) if result.token_usage else None
+        stored = _json_dict(run.token_usage_json)
+        stored.pop(SPEC_KEY, None)  # Terminal: nothing left to resume (#1133).
         run.token_usage_json = _merge_token_usage(
-            run.token_usage_json,
+            json.dumps(stored, ensure_ascii=False),
             usage_for_store,
             skill_snapshot,
         )
