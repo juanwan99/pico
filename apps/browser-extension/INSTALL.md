@@ -21,17 +21,12 @@
 
 ```bash
 npm ci
-PLAYWRIGHT_SKIP_BROWSER_GC=1 npx playwright install chromium
+npx playwright install chromium
 npm run build
 npm run typecheck
-openssl req -x509 -newkey rsa:2048 -nodes \
-  -keyout "$AP_GPT_SCRATCH/extension-test.key" \
-  -out "$AP_GPT_SCRATCH/extension-test.crt" -days 1 -subj '/CN=service.test'
-EXT_TEST_KEY="$AP_GPT_SCRATCH/extension-test.key" \
-EXT_TEST_CERT="$AP_GPT_SCRATCH/extension-test.crt" xvfb-run -a npm test
+xvfb-run -a npm test
 ```
 
-测试证书只在草稿目录，`service.test` 是测试假站。浏览器配置在 `$TMPDIR` 下临时创建，
-结果在仓根 `.gpt-out/browser-extension/`。如果草稿绝对路径过长导致 Chromium 的
-Unix socket 超长，可在共享缓存下建立指向本趟 `$TMPDIR` 的短软链，仅在测试命令里
-将 `TMPDIR` 设为这条软链；实际临时文件仍落在本趟草稿中。
+测试启动时自动用 OpenSSL 在系统临时目录生成一次性自签证书，结束时删除；
+无需配置证书环境变量。`service.test` 是测试假站。测试结果和截图在本目录的
+`test-results/` 下。

@@ -25,7 +25,7 @@ async function approve(env: any, user: any, pick: any) {
   expect(query.has('token')).toBe(false);
   const relay = new URL(query.get('mcpRelayUrl')!);
   expect(relay.origin).toBe(env.origin.replace('https:', 'wss:'));
-  if (env.capture) await page.screenshot({ path: '../../.gpt-out/browser-extension/02-picker.png', fullPage: true });
+  if (env.capture) await page.screenshot({ path: test.info().outputPath('02-picker.png'), fullPage: true });
   await user.allow(page, pick);
   const browser = await chromium.connectOverCDP(env.prefix.replace('http:', 'ws:') + '/client?ticket=' + relay.searchParams.get('ticket'));
   expect(env.state.method).toBe('POST');
@@ -38,7 +38,7 @@ test('ticket → manual pick → server Playwright reads, clicks, fills; disconn
   const own = await user.openTab('Teacher'); await user.openTab('Private');
   const mate = await user.openTab('Group mate');
   await configure(env); env.capture = true;
-  await env.manage.screenshot({ path: '../../.gpt-out/browser-extension/01-manage.png', fullPage: true });
+  await env.manage.screenshot({ path: test.info().outputPath('01-manage.png'), fullPage: true });
   const browser = await approve(env, user, { tabs: ['Teacher'] });
   const pages = browser.contexts()[0].pages();
   expect(await Promise.all(pages.map(p => p.title()))).toEqual(['Teacher']);
@@ -48,7 +48,7 @@ test('ticket → manual pick → server Playwright reads, clicks, fills; disconn
   await expect(own.getByLabel('Name')).toHaveValue('Teacher edits');
   await own.getByLabel('Name').fill('Teacher local revision');
   await expect(pages[0].getByLabel('Name')).toHaveValue('Teacher local revision');
-  await own.screenshot({ path: '../../.gpt-out/browser-extension/03-controlled.png' }); env.capture = false;
+  await own.screenshot({ path: test.info().outputPath('03-controlled.png') }); env.capture = false;
   await expect(browser.contexts()[0].addCookies([{ name: 'blocked', value: 'test', url: env.prefix }])).rejects.toThrow('is not allowed');
   expect(await user.tab('Teacher')).toEqual({ group: '助手', badge: '✓' });
   await env.manage.getByRole('button', { name: '断开', exact: true }).click();

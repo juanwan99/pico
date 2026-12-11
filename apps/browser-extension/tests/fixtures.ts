@@ -4,7 +4,7 @@ import { createServer as https } from 'node:https';
 import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { User, CDPPeer, RelayPeer, type Pick } from './harness';
@@ -41,7 +41,10 @@ export const test = base.extend<{ env: any, user: User, connect: any, connectCDP
         res.end(body);
       }
     };
-    const secure = https({ key: readFileSync(process.env.EXT_TEST_KEY!), cert: readFileSync(process.env.EXT_TEST_CERT!) }, handler);
+    const secure = https({
+      key: readFileSync(join(process.env.EXT_TEST_TLS_DIR!, 'key.pem')),
+      cert: readFileSync(join(process.env.EXT_TEST_TLS_DIR!, 'cert.pem')),
+    }, handler);
     const local = http(handler);
     const wss = new WebSocketServer({ noServer: true });
     for (const server of [secure, local]) server.on('upgrade', (req, socket, head) => {
