@@ -667,3 +667,15 @@ def test_cli_invalid_wait_options(runner, capsys, flag, value):
     with pytest.raises(SystemExit) as exc:
         runner.main(['--cases', 'CAP1', '--dry-run', flag, value])
     assert exc.value.code != 0 and flag in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("status,points,late,bad", [
+    ("failed", "1.000", False, True), ("failed", "0.000", False, False),
+    ("cancelled", "1.000", False, False), ("paused", "1.000", False, False),
+    ("cancelled", "1.000", True, True), ("paused", "1.000", True, True)])
+def test_outcome_billing_redline(driver, status, points, late, bad):
+    record = {"run": {"status": status}, "events": [
+        {"type": "agent.step", "payload": {"phase": "model"}},
+        {"type": "run.status", "payload": {"status": status}},
+        *([{"type": "agent.step", "payload": {"phase": "model"}}] if late else [])]}
+    assert driver.edu_driver.billing_violation(record, points, points) is bad

@@ -478,3 +478,62 @@ async def test_usage_page_filters_all_rows_before_stable_pagination(usage_db) ->
             assert second.total == 101
             assert second.previous_id == matching[50]
             assert second.next_id == matching[99]
+
+
+@pytest.mark.asyncio
+async def test_export_empty_no_run_and_unknown_run(usage_db):
+    from app.db import session_factory
+    from app.usage_ledger import export_usage_events
+    async with session_factory()() as session:
+        assert (await export_usage_events(session))["events"] == []
+    standalone = await record_usage_event(school_id="s", membership_id="m", kind="search",
+        model="web_search", extra={"ok": False}, idempotency_key="standalone")
+    await record_usage_event(school_id="s", membership_id="m", kind="search",
+        model="web_search", run_id="missing", idempotency_key="missing-run")
+    async with session_factory()() as session:
+        exported = await export_usage_events(session)
+    assert [e["id"] for e in exported["events"]] == [standalone.id]
+    assert exported["events"][0]["points"] is None  # failed tool remains unpriced
+
+
+@pytest.mark.asyncio
+async def test_failed_run_release_time_is_set_at_commit(usage_db, monkeypatch):
+    from app import run_service
+    from app.db import RunRow, TaskRow, session_factory
+    now = [datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)]
+    monkeypatch.setattr(run_service, "_utcnow", lambda: now[0])
+    async def deliverable(session, run_id):
+        now[0] += timedelta(seconds=5)
+        return False
+    monkeypatch.setattr(run_service, "run_has_deliverable", deliverable)
+    async with session_factory()() as session:
+        session.add(TaskRow(id="release-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="release-run", task_id="release-task", status="running"))
+        await session.commit()
+    await run_service.fail_run("release-run", None, RuntimeError("upstream failed"))
+    async with session_factory()() as session:
+        run = await session.get(RunRow, "release-run")
+        assert run.status == "failed" and run.ended_at == now[0]
+
+
+@pytest.mark.asyncio
+async def test_legacy_cursor_on_released_run_does_not_skip_another_teacher(usage_db):
+    from app.db import RunRow, TaskRow, session_factory
+    from app.usage_ledger import export_usage_events
+    t = datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)
+    async with session_factory()() as session:
+        session.add_all([TaskRow(id="a", school_id="s", membership_id="a"),
+                         TaskRow(id="b", school_id="s", membership_id="b")])
+        session.add_all([RunRow(id="a", task_id="a", status="failed", ended_at=t + timedelta(seconds=2)),
+                         RunRow(id="b", task_id="b", status="succeeded", ended_at=t + timedelta(seconds=1))])
+        session.add_all([UsageEventRow(id="old-anchor", idempotency_key="old-anchor",
+                            school_id="s", membership_id="a", kind="search", run_id="a", created_at=t),
+                         UsageEventRow(id="other-teacher", idempotency_key="other-teacher",
+                            school_id="s", membership_id="b", kind="llm", run_id="b", created_at=t + timedelta(seconds=1))])
+        await session.commit()
+        page = await export_usage_events(session, since=t.isoformat(), after_id="old-anchor", limit=1)
+        assert [e["id"] for e in page["events"]] == ["other-teacher"]
+        repeated = await export_usage_events(session, **page["next"], limit=1)
+        assert [e["id"] for e in repeated["events"]] == ["old-anchor"]
+        # Existing edu dedup sees the same ID; no replacement event or double debit.
+        assert {"old-anchor"} | {e["id"] for e in page["events"] + repeated["events"]} == {"old-anchor", "other-teacher"}

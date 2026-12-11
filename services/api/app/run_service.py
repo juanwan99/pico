@@ -828,9 +828,9 @@ async def fail_run(run_id: str, principal: Principal | None, exc: BaseException)
             )
         else:
             run.status = "failed"
-            run.ended_at = _utcnow()
             run.error = str(exc)
             has_file = await run_has_deliverable(session, run_id)
+            run.ended_at = _utcnow()
             await session.commit()
             await append_event(
                 session,

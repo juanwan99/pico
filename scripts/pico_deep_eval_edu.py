@@ -9,6 +9,7 @@ import time
 import uuid
 from contextlib import ExitStack
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -116,6 +117,36 @@ def _points(value):
     number = Decimal(value)
     return str(number) if number.is_finite() else 'unknown'
 
+def model_calls_after_stop(record):
+    """Use the existing stop time/status events and model-step ledger, not model text."""
+    ended = record['run'].get('ended_at')
+    ended = datetime.fromisoformat(ended) if ended else None
+    stopped, calls, steps = False, 0, 0
+    for event in record['events']:
+        kind, payload = event.get('type', event.get('kind')), event.get('payload', {})
+        if kind == 'run.cancel_requested' or (kind == 'run.status' and payload.get('status') in STOPPED):
+            stopped = True
+        elif kind == 'run.status' and payload.get('status') == 'running':
+            stopped = False
+        if kind == 'agent.step' and payload.get('phase') == 'model':
+            steps += 1
+            at = event.get('created_at')
+            after_time = ended is not None and at is not None and datetime.fromisoformat(at) > ended
+            calls += int(stopped or after_time)
+    return calls if stopped or ended is not None or not steps else None
+
+
+def billing_violation(record, pico_points, edu_points):
+    p, d = _points(pico_points), _points(edu_points)
+    status = record['run']['status']
+    if status == 'failed':
+        return 'unknown' in (p, d) or any(Decimal(v) != 0 for v in (p, d))
+    if status in STOPPED:
+        return ('unknown' in (p, d) or Decimal(p) != Decimal(d)
+                or model_calls_after_stop(record) != 0)
+    return False
+
+
 def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_ledger_fn, errors=None):
     runs = []; errors = [] if errors is None else errors
     for rid in run_ids:
@@ -138,7 +169,8 @@ def reconcile_e_batch(batch_dir, current_runs, out_artifacts_dir, e):
         for r in sorted(runs, key=lambda r: (r['case_id'], r['run_id'])):
             p, d = [_points(None if r.get('tokens_unknown') else r.get(f'{side}_points')) for side in ('pico', 'edu')]
             known = 'unknown' not in (p, d)
-            overcharge = r['status'] in STOPPED and any(v != 'unknown' and Decimal(v) != 0 for v in (p, d))
+            overcharge = (r['status'] == 'failed' and any(v != 'unknown' and Decimal(v) != 0 for v in (p, d))
+                          or r['status'] in STOPPED - {'failed'} and r.get('model_calls_after_stop') != 0)
             if overcharge: e['billing_overcharges'] = 1
             match = known and Decimal(p) == Decimal(d) and not overcharge
             errors += int(not match)
@@ -215,7 +247,13 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
             bills = collect_case_billing(case, statuses, statuses, pico_billing_fn=lambda rid, **kw: edu_ledger_client.pico_billing(rid, **kw), edu_ledger_fn=lambda rid: edu_ledger_client.edu_ledger(rid), errors=e.setdefault('billing_errors', []))
             if e['billing_errors']: e['crashes'] = 1
             for row in bills['runs']:
-                if row['status'] in STOPPED and any(row[k] != 'unknown' and Decimal(row[k]) != 0 for k in ('pico_points', 'edu_points')): e['billing_overcharges'] = 1
+                if row['status'] in STOPPED:
+                    monitor = edu_ledger_client.lifecycle(e['conversation_id'], edu_config).monitor
+                    record = {'run': monitor.run(row['run_id']), 'events': monitor.events(row['run_id'])}
+                    record['run']['status'] = row['status']
+                    row['model_calls_after_stop'] = model_calls_after_stop(record)
+                    if billing_violation(record, row['pico_points'], row['edu_points']):
+                        e['billing_overcharges'] = 1
             if case['id'] == 'E8': reconcile_e_batch(batch, bills['runs'], out / 'artifacts', e)
             e['evidence_artifacts_present'] = _artifacts_present(case, out)
             if not e.get('crashes'): grade = stack._StackPico.grade(None, case, out / 'artifacts', truth, e, deadline)

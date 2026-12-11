@@ -320,7 +320,6 @@ async def _run_stages(
                 )
                 return
             run.status = "succeeded"
-            run.ended_at = _utcnow()
             run.token_usage_json = _write_checkpoint_blob(
                 run.token_usage_json,
                 stage=stages,
@@ -342,6 +341,7 @@ async def _run_stages(
                     byte_size=len(raw),
                 )
             )
+            run.ended_at = _utcnow()
             await session.commit()
             await append_event(
                 session,

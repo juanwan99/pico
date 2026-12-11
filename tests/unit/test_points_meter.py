@@ -195,3 +195,14 @@ def test_api_row_without_model_is_not_priced(monkeypatch: pytest.MonkeyPatch) ->
     row = {"tokens_unknown": True, "prompt_tokens": None, "completion_tokens": None, "total_tokens": None}
     assert points_from_row(**row, extra={"bill_to": "member"}, kind="api", model=None) is None
     assert points_from_row(**row, extra={"query_count": 1}, kind="api", model="kb-ingest-file") == "50.000"
+
+
+@pytest.mark.parametrize("status,expected", [("failed", "0.000"), ("cancelled", "1000.000"),
+                                            ("paused", "1000.000"), ("succeeded", "1000.000")])
+def test_run_outcome_prices_without_changing_provider_tokens(status, expected):
+    row = {"tokens_unknown": False, "prompt_tokens": 1000, "completion_tokens": 0, "total_tokens": 1000}
+    assert points_from_row(**row, kind="llm", model="gpt-5.6-sol",
+                           extra={"status": status}) == expected
+    assert tokens_from_row(**row) == 1000
+    assert points_from_row(**row, kind="llm", model="gpt-5.6-sol",
+                           extra={"status": status, "bill_to": "personal"}) == "0.000"

@@ -25,7 +25,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import Principal
-from app.db import TaskRow, UsageEventRow, new_id, session_factory
+from app.db import RunRow, TaskRow, UsageEventRow, new_id, session_factory
 
 logger = logging.getLogger(__name__)
 
@@ -1250,6 +1250,11 @@ async def settle_points_for_run(
     if run is None:
         return None
     rows = await list_usage_events_for_run(session, principal, run_id)
+    if run.status == "failed":
+        # The deep runner uses this view: same zero as edu export, even when
+        # tool usage was written before the failure. Keep native token backfill.
+        await _backfill_run_tokens(session, principal, run_id, run, rows)
+        return {"phase": "settled", "points": "0.000", "wallet": False, "run_id": run_id}
     has_llm = any((row.kind or "") == "llm" for row in rows)
     if not has_llm and (run.status or "") in _ACTIVE_RUN:
         return await _live_points_view(session, run, rows)
@@ -1474,9 +1479,20 @@ async def export_usage_events(
     after_id: str | None = None,
     limit: int = 200,
 ) -> dict[str, Any]:
-    """Chronological export for edu-core. Service-token path only. No money."""
+    """Export released events for edu-core; RunRow is the outcome/time source."""
     cap = max(1, min(int(limit or 200), 1000))
-    q = select(UsageEventRow)
+    release_at = case(
+        (RunRow.ended_at > UsageEventRow.created_at, RunRow.ended_at),
+        else_=UsageEventRow.created_at,
+    )
+    q = (
+        select(UsageEventRow, RunRow.status, release_at)
+        .outerjoin(RunRow, UsageEventRow.run_id == RunRow.id)
+        .where(or_(
+            UsageEventRow.run_id.is_(None),
+            RunRow.status.in_(("succeeded", "failed", "cancelled", "paused")),
+        ))
+    )
     school = (school_id or "").strip()
     if school:
         q = q.where(UsageEventRow.school_id == school)
@@ -1492,35 +1508,39 @@ async def export_usage_events(
         q = q.where(UsageEventRow.kind == kind_n)
     since_dt = _parse_since(since)
     if since_dt is not None:
-        q = q.where(UsageEventRow.created_at >= since_dt)
+        q = q.where(release_at >= since_dt)
     after = (after_id or "").strip()
     if after:
-        anchor = await session.get(UsageEventRow, after)
+        anchor = (await session.execute(
+            select(release_at, UsageEventRow.id, UsageEventRow.created_at)
+            .outerjoin(RunRow, UsageEventRow.run_id == RunRow.id)
+            .where(UsageEventRow.id == after)
+        )).one_or_none()
         if anchor is not None:
-            q = q.where(
-                or_(
-                    UsageEventRow.created_at > anchor.created_at,
-                    and_(
-                        UsageEventRow.created_at == anchor.created_at,
-                        UsageEventRow.id > anchor.id,
-                    ),
-                )
-            )
-    q = q.order_by(UsageEventRow.created_at.asc(), UsageEventRow.id.asc()).limit(cap + 1)
-    rows = list((await session.execute(q)).scalars().all())
+            released, event_id, created = anchor
+            # Old next cursors and edu's final-page cursor carry created_at.
+            # If this run moved forward, replay from that saved boundary so
+            # intervening teachers are not skipped. Replays retain their ids.
+            anchor_at = created if since_dt == created and created < released else released
+            q = q.where(tuple_(release_at, UsageEventRow.id) > tuple_(anchor_at, event_id))
+    q = q.order_by(release_at.asc(), UsageEventRow.id.asc()).limit(cap + 1)
+    rows = list((await session.execute(q)).all())
     has_more = len(rows) > cap
     page = rows[:cap]
     next_cursor = None
     if has_more and page:
-        last = page[-1]
-        next_cursor = {
-            "after_id": last.id,
-            "since": last.created_at.isoformat() if last.created_at else None,
-        }
+        last, _, released = page[-1]
+        next_cursor = {"after_id": last.id, "since": released.isoformat()}
+    events = []
+    for row, run_status, _ in page:
+        event = usage_event_dict(row)
+        if run_status == "failed":
+            event["points"] = "0.000"
+        events.append(event)
     return {
         "schema": USAGE_EXPORT_SCHEMA,
         "billing": False,
         "count": len(page),
-        "events": [usage_event_dict(r) for r in page],
+        "events": events,
         "next": next_cursor,
     }

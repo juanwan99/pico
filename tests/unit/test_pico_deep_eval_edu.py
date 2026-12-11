@@ -20,10 +20,13 @@ def edu(): return importlib.import_module('pico_deep_eval_edu')
 @pytest.fixture
 def cfg(edu): return edu.EduConfig('https://edu.example', 'https://pico.example', edu.DRILL_SCHOOL_ID, 'drill.teacher')
 def read(path): return json.loads(path.read_text())
-def rows(): return [{'case_id': f'E{i}', 'run_id': f'run-{i}', 'status': 'succeeded', 'pico_points': '0.100000000000000001', 'edu_points': '0.100000000000000001'} for i in range(1, 9)] + [{'case_id': 'E5', 'run_id': 'stopped', 'status': 'stopped', 'pico_points': '0', 'edu_points': '0'}]
+def rows(): return [{'case_id': f'E{i}', 'run_id': f'run-{i}', 'status': 'succeeded', 'pico_points': '0.100000000000000001', 'edu_points': '0.100000000000000001'} for i in range(1, 9)] + [{'case_id': 'E5', 'run_id': 'stopped', 'status': 'stopped', 'pico_points': '0', 'edu_points': '0', 'model_calls_after_stop': 0}]
 def ledger():
     client = synthetic_client.__wrapped__(); client.tasks = lambda conv: []; post = client.client.post
     def cancel(*a, **kw): response = post(*a, **kw); response.request = runner.httpx.Request('POST', a[0]); return response
+    original_run = client.run
+    client.run = lambda rid: {'id': rid, 'status': 'cancelled'} if rid == 'stopped' else original_run(rid)
+    client.events = lambda rid: [{'type': 'run.status', 'payload': {'status': 'cancelled'}}] if rid == 'stopped' else []
     client.client.post = cancel; return NS(pico_billing=lambda rid, **kw: {'points': '0' if rid == 'stopped' else '0.100000000000000001'}, edu_ledger=lambda rid: {'points': '0' if rid == 'stopped' else '0.100000000000000001'}, lifecycle=lambda *a: client)
 def browser(samples, seen, **changes):
     def call(spec, *, checkpoint, stop):
@@ -270,3 +273,49 @@ def test_review_receipt_without_optional_statuses(edu, cfg, samples, tmp_path, c
         receipt = fake(spec, **kw); receipt.pop('run_statuses'); return receipt
     result = execute(edu, cfg, tmp_path, [samples[cid][3]], call, mem_reader=lambda: 16384)
     assert result['ok'] and not read(Path(result['out']) / 'evidence.json').get('crashes')
+
+
+@pytest.mark.parametrize("status,paid,late,bad", [
+    ("failed", "1", False, True), ("failed", "0", False, False),
+    ("cancelled", "1", False, False), ("paused", "1", False, False),
+    ("cancelled", "2", False, True), ("paused", "2", False, True),
+    ("cancelled", "1", True, True), ("paused", "1", True, True)])
+def test_stopped_usage_reconciliation(edu, status, paid, late, bad):
+    record = {"run": {"status": status}, "events": [
+        {"type": "run.status", "payload": {"status": status}},
+        *([{"type": "agent.step", "payload": {"phase": "model"}}] if late else [])]}
+    assert edu.billing_violation(record, "1" if status != "failed" else paid, paid) is bad
+
+
+@pytest.mark.parametrize("status,paid,late,bad", [
+    ("cancelled", "1", False, False), ("cancelled", "2", False, True),
+    ("cancelled", "1", True, True)])
+def test_e5_settles_spent_points_and_checks_stop_events(edu, cfg, samples, tmp_path, status, paid, late, bad):
+    account = ledger()
+    account.pico_billing = lambda rid, **kw: {"points": "1" if rid == "stopped" else "0"}
+    account.edu_ledger = lambda rid: {"points": paid if rid == "stopped" else "0"}
+    account.lifecycle().run = lambda rid: {"id": rid, "status": status if rid == "stopped" else "succeeded"}
+    account.lifecycle().events = lambda rid: ([
+        {"type": "run.status", "payload": {"status": status}},
+        *([{"type": "agent.step", "payload": {"phase": "model"}}] if late else [])] if rid == "stopped" else [])
+    result = execute(edu, cfg, tmp_path, [samples['E5'][3]], browser(samples, []), edu_ledger_client=account)
+    assert result['ok'] is not bad
+    e = read(Path(result['out']) / 'evidence.json')
+    assert bool(e.get('billing_overcharges')) is bad
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_pause_resume_only_counts_calls_while_stopped(edu, late):
+    record = {'run': {'status': 'paused'}, 'events': [
+        {'type': 'run.status', 'payload': {'status': 'paused'}},
+        {'type': 'run.status', 'payload': {'status': 'running'}},
+        {'type': 'agent.step', 'payload': {'phase': 'model'}},
+        {'type': 'run.status', 'payload': {'status': 'paused'}},
+        *([{'type': 'agent.step', 'payload': {'phase': 'model'}}] if late else [])]}
+    assert edu.billing_violation(record, '1', '1') is late
+
+
+@pytest.mark.parametrize("events,bad", [([], False),
+    ([{"type": "agent.step", "payload": {"phase": "model"}}], True)])
+def test_empty_stop_and_missing_stop_boundary(edu, events, bad):
+    assert edu.billing_violation({'run': {'status': 'paused'}, 'events': events}, '0', '0') is bad
