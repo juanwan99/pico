@@ -284,9 +284,12 @@ async def map_event(
     kind = event.type
     raw = event.raw
     if state.awaiting_start:
-        if kind != "agent_start":
+        if kind == "agent_start":
+            state.awaiting_start = False
+        # pico#1602: compaction passes. Pi may compact the session before the new
+        # prompt's agent_start; an empty summary there must still stop the run.
+        elif kind not in {"compaction_start", "compaction_end"}:
             return
-        state.awaiting_start = False
     tag = {"runtime": RUNTIME_LABEL}
     if shadow:
         tag["shadow"] = True

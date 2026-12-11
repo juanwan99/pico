@@ -30,6 +30,7 @@ STOP_TEXT = "上文太长，整理没成功，任务停在这里。可以把剩�
 # Both stopping scripts wrote a.md first: the shared file sentence follows.
 FILE_STOP = STOP_TEXT + ue.FILE_IN_RESULTS
 OVERFLOW = "prompt is too long: 213000 tokens > 200000 maximum"
+CUT = "Stream ended without finish_reason"
 RECOVERY_FAILED = (
     "Context overflow recovery failed after one compact-and-retry attempt. "
     "Try reducing context or switching to a larger-context model."
@@ -93,7 +94,8 @@ def _overflowed_after_work() -> list[dict[str, Any]]:
             *_compacted(retry=True), {"type": "agent_start"}]
 
 
-async def _run(scripted, *, transport_cls=FakeTransport, is_cancelled=None, on_event=None):
+async def _run(scripted, *, after=(), transport_cls=FakeTransport, is_cancelled=None, on_event=None):
+    """``after``: one script per follow-up prompt (same-session resume)."""
     events: list[tuple[str, dict[str, Any]]] = []
 
     async def emit(kind: str, payload: dict[str, Any]) -> None:
@@ -104,7 +106,7 @@ async def _run(scripted, *, transport_cls=FakeTransport, is_cancelled=None, on_e
     async def not_cancelled() -> bool:
         return False
 
-    transport = transport_cls(scripted=scripted, assistant_text="")
+    transport = transport_cls(scripted=scripted, scripted_after_prompt=list(after), assistant_text="")
     began = time.monotonic()
     result = await run_true_pi_agent(
         prompt="写一份长报告", principal=Principal(), emit=emit,
@@ -364,6 +366,85 @@ async def test_teacher_stop_mid_compaction_is_cancelled_not_compaction_failed() 
     assert not [p for k, p in events if p.get("code") == CODE]
 
 
+def _cut_after_work() -> list[dict[str, Any]]:
+    """A turn wrote a.md, then the stream broke: Pico resumes in the same session."""
+    work, cut = _said("先写 a.md。", stop="toolUse"), _said(stop="error", error=CUT)
+    return [{"type": "agent_start"}, *_turn(work, *_write("a.md")), *_turn(cut), _end(work, cut),
+            {"type": "agent_settled"}]
+
+
+async def test_empty_summary_before_the_resumed_turn_starts_still_stops_the_run() -> None:
+    """Pi checks the session's last turn before the resume prompt and may compact first:
+    that comes before agent_start, while the old turn's tail is being dropped."""
+    result, events, transport, _ = await _run(
+        _cut_after_work(),
+        after=[[*_compacted(retry=False, reason="threshold", summary=" "), {"type": "agent_start"},
+                *_turn(_said(stop="toolUse"), *_write("b.md", cid="w2")), _end()]],
+    )
+    assert sum(1 for c in transport.sent if c.get("type") == "prompt") == 2
+    assert (result.status, result.code) == ("failed", CODE)
+    failed = _only(events, "compaction.failed")
+    assert (failed["reason"], failed["fatal"]) == ("empty_summary", True)
+    calls = [p["arguments"].get("title") for k, p in events if k == "tool.call"]
+    assert calls == ["a.md"]  # The resumed turn never ran on the lost past.
+    assert any(c.get("type") == "abort" for c in transport.sent)
+
+
+async def test_aborted_compaction_left_before_the_resumed_turn_does_not_stop_it() -> None:
+    done = _said("已补齐 a.md。")
+    result, events, _, _ = await _run(
+        _cut_after_work(),
+        after=[[{"type": "compaction_end", "reason": "threshold", "aborted": True, "willRetry": False},
+                {"type": "agent_start"}, *_turn(done), _end(done)]],
+    )
+    assert result.status == "succeeded", result.error
+    assert result.final_text == "已补齐 a.md。"
+    assert _only(events, "compaction.failed")["fatal"] is False
+    assert not [p for k, p in events if p.get("code") == CODE]
+
+
+async def test_compaction_failure_is_not_handed_to_the_next_model(monkeypatch) -> None:
+    """The head model's overflow summary call lost its connection before any output:
+    the words match a fail-over, but the next model would face the same input."""
+    from pico_orchestrator import brain_ha
+
+    monkeypatch.setenv("PICO_BRAIN_FALLBACKS", "grok-4.6")
+    monkeypatch.setattr(brain_ha, "_down_until", {})
+    cut, done = _said(stop="error", error=OVERFLOW), _said("报告写好了。")
+    lost = "Context overflow recovery failed: Connection error."
+    scripts = [
+        [{"type": "agent_start"}, *_turn(cut), _end(cut), {"type": "compaction_start", "reason": "overflow"},
+         _compact_failed("overflow", lost), {"type": "agent_settled"}],
+        [{"type": "agent_start"}, *_turn(done), _end(done)],
+    ]
+    tried: list[str] = []
+    once = runtime._run_true_pi_once
+
+    async def fake_once(**kw: Any):
+        tried.append(kw["caps"].backend_model)
+        upstream.note_upstream_error(kw["run_id"], 502, "bad gateway")
+        return await once(**{**kw, "transport": FakeTransport(scripted=scripts.pop(0), assistant_text="")})
+
+    monkeypatch.setattr(runtime, "_run_true_pi_once", fake_once)
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(kind: str, payload: dict[str, Any]) -> None:
+        events.append((kind, payload))
+
+    async def not_cancelled() -> bool:
+        return False
+
+    result = await run_true_pi_agent(
+        prompt="写一份长报告", principal=Principal(), emit=emit, is_cancelled=not_cancelled,
+        caps=RunCaps(backend_model="gemini-3.8-flash", min_artifacts=0, max_seconds=20),
+        run_id="tp-compact-ha",
+    )
+    assert tried == ["gemini-3.8-flash"]
+    assert (result.status, result.code) == ("failed", CODE)
+    assert lost in result.error
+    assert _failed_status(events)["code"] == CODE
+
+
 async def _mapped(*raws: dict[str, Any]) -> tuple[EventMapState, list[tuple[str, dict]]]:
     state, events = EventMapState(), []
 
@@ -391,6 +472,25 @@ async def test_compacted_retry_clears_the_overflow_error_until_settled() -> None
     assert state.provider_error == OVERFLOW and not state.settled
     state, _ = await _mapped({"type": "message_end", "message": cut}, _end(cut), *_compacted(retry=True))
     assert state.provider_error is None and not state.settled and not state.awaiting_settled
+
+
+async def test_compaction_before_the_next_turn_starts_passes_the_old_tail_filter() -> None:
+    """After a follow-up prompt the old turn's tail is dropped until agent_start, but Pi's
+    check before that prompt is this run's: it is mapped, and the filter stays on."""
+    state, events = EventMapState(awaiting_start=True), []
+
+    async def emit(kind: str, payload: dict[str, Any]) -> None:
+        events.append((kind, payload))
+
+    cut = _said(stop="error", error=OVERFLOW)
+    for raw in (_end(cut), _compact_failed("overflow", "Context overflow recovery failed: 503"),
+                *_compacted(retry=False, reason="threshold", summary=""), {"type": "agent_settled"}):
+        await map_event(RpcEvent(raw), emit=emit, state=state)
+    assert [k for k, _ in events] == ["compaction.failed", "compaction.begin", "compaction.failed"]
+    assert [p["fatal"] for k, p in events if k == "compaction.failed"] == [False, True]
+    assert state.awaiting_start and not state.settled and not state.awaiting_settled
+    await map_event(RpcEvent({"type": "agent_start"}), emit=emit, state=state)
+    assert not state.awaiting_start
 
 
 def test_code_is_registered_input_and_not_retryable() -> None:

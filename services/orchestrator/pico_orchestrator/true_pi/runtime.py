@@ -413,6 +413,9 @@ async def run_true_pi_agent(
             # pi-runner named the cause (box killed, restart, limit): the next
             # model would land in the same place (#1595).
             or (last.code or "").startswith("runner.")
+            # The session lost its past (empty summary) or overflows for any model;
+            # its connection / upstream words must not read as a fail-over (pico#1602).
+            or last.code == COMPACTION_FAIL_CODE
             or not should_failover(last, first=i == 0, relay=upstream.upstream_error(rid))
         ):
             await gate.finish()
