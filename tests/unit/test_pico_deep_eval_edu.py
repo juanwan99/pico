@@ -5,7 +5,7 @@ import json
 import shutil
 import threading
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -329,6 +329,60 @@ def test_review4_buffered_step_uses_real_request_start(edu, request_ms, bad):
         {'type': 'run.timing', 'created_at': '2026-12-11T10:00:10',
          'payload': {'ms': {'done': 10000}, 'llm_ms': [[request_ms, 9000]], 'rounds_ms': [[1000, 9000]]}}]}
     assert edu.billing_violation(record, '1', '1') is bad
+
+
+@pytest.mark.asyncio
+async def test_review2_cancel_before_output_keeps_request_evidence(edu):
+    from pico_orchestrator import upstream
+    from pico_orchestrator.run_types import RunCaps
+    from pico_orchestrator.true_pi.client import FakeTransport
+    from pico_orchestrator.true_pi.runtime import _FailoverGate, run_true_pi_agent
+
+    run_id = 'review2-cancel-before-output'
+    events, cancelled = [], False
+
+    async def persist(kind, payload):
+        events.append({'type': kind, 'created_at': datetime.now(UTC).isoformat(),
+                       'payload': payload})
+
+    gate = _FailoverGate(persist, '')
+
+    async def emit(kind, payload):
+        nonlocal cancelled
+        await gate.emit(kind, payload)
+        if kind == 'agent.step' and payload.get('phase') == 'model':
+            assert not events  # The first model step is still held before output.
+            await persist('run.cancel_requested', {})
+            cancelled = True
+
+    class CancelBeforeOutput(FakeTransport):
+        async def send(self, command):
+            if command.get('type') == 'prompt':
+                # Exercise the actual relay request clock, without returning a chunk.
+                self.release_request = upstream.run_state(run_id).track_llm_request(lambda: None)
+            await super().send(command)
+
+        async def close(self, *, kill=True):
+            self.release_request()
+            await super().close(kill=kill)
+
+    async def is_cancelled():
+        return cancelled
+
+    transport = CancelBeforeOutput(scripted=[{'type': 'agent_start'}, {'type': 'turn_start'}])
+    result = await run_true_pi_agent(
+        prompt='测试停止', principal=NS(school_id='school-a', membership_id='teacher-a'),
+        emit=emit, is_cancelled=is_cancelled, transport=transport, run_id=run_id,
+        caps=RunCaps(min_artifacts=0, max_seconds=30, max_steps=4))
+    await gate.finish()
+    assert result.status == 'cancelled'
+    assert upstream.run_state(run_id).llm_started_at is None
+    assert upstream.llm_calls(run_id) == []  # No first chunk ever arrived.
+    assert any(event['type'] == 'run.timing' for event in events)
+    record = {'run': {'status': 'cancelled', 'ended_at': datetime.now(UTC).isoformat()},
+              'events': events}
+    assert edu.model_calls_after_stop(record) == 0
+    assert not edu.billing_violation(record, '1', '1')
 
 
 @pytest.mark.parametrize("late,bad", [(False, False), (True, True)])
