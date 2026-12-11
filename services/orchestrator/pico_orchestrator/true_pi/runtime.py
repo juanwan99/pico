@@ -1001,15 +1001,24 @@ async def _run_true_pi_once(
         mark_turn_writers(turn_writers(allowed, membership_id=member_key, workspace=ws_on))
         teacher_prompt = turn_teacher_prompt.get()
         asked = prompt if teacher_prompt is None else teacher_prompt
+        named_from_prompt = named_outputs(asked)
         delivery_model = continuation.delivery_model if continuation is not None else None
-        if delivery_model is None and artifact_store is not None:
-            async with cast(Any, artifact_store)._factory() as session:
+        if (
+            delivery_model is None
+            and artifact_store is not None
+            and named_from_prompt
+            and turn_can_write()
+        ):
+            from app.db import session_factory
+
+            factory = session_factory()
+            async with factory() as session:
                 delivery_model = await first_delivery_model(session, rid)
         required_outputs = (
             list(delivery_model.get("required_outputs", [])) if delivery_model is not None
             # Restart specs can contain a legacy, already augmented prompt.
             # Without recorded requirements it cannot supply the teacher's words.
-            else [] if caps.outputs_since > 0 else named_outputs(asked)
+            else [] if caps.outputs_since > 0 else named_from_prompt
         ) if turn_can_write() else []
         queued: list[int] = []
         ws_before: dict[str, Any] | None = None
@@ -1101,9 +1110,10 @@ async def _run_true_pi_once(
 
             existing_files.update(f.filename for f in turn_files(rid))
             if artifact_store is not None:
-                from app.db import RunRow
+                from app.db import RunRow, session_factory
 
-                async with cast(Any, artifact_store)._factory() as session:
+                factory = session_factory()
+                async with factory() as session:
                     run = await session.get(RunRow, rid)
                     existing_files.update(await delivery_input_titles(session, run))
             if ws_on:

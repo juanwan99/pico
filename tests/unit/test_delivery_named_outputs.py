@@ -12,12 +12,27 @@ from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi.client import FakeTransport
 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 from pico_orchestrator.true_pi.self_check import self_check_facts
-from test_delivery_gate_writers import named_gate as named_gate_fixture
 from test_openai_compat_rail_trial import rail_client as material_client_fixture
 from test_true_pi_self_check import _not_cancelled, _Principal, _report, _turn
 
-named_gate = named_gate_fixture
 material_client = material_client_fixture
+
+
+@pytest.fixture
+async def named_gate(monkeypatch):
+    from app import db
+    from app.db import Base
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    monkeypatch.setattr(db, "session_factory", lambda: factory)
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.parametrize("recorded", [None, [], ["brief.html"]])
@@ -354,6 +369,53 @@ async def test_review_resume_uses_recorded_requirements_without_recomputing(
     assert len([c for c in emit.call_args_list if c.args[0] == "run.resume"]) == int(bool(expected))
     if expected:
         assert "brief.html" in result.error and "教学要求" not in result.error
+
+
+@pytest.mark.parametrize("named", [False, True])
+async def test_runtime_accepts_public_artifact_store_without_private_factory(
+    monkeypatch, named_gate, named,
+):
+    from app import db
+    from app.db import RunRow, TaskRow, append_event
+    from pico_orchestrator.true_pi import runtime
+
+    class PublicStore:
+        async def write(self, principal, *, title, content, kind):
+            return {}
+
+        async def read(self, principal, *, artifact_id, title):
+            return None
+
+        async def list(self, principal, *, limit):
+            return []
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="run", task_id="task"))
+        if named:
+            await append_event(session, "run", "run.model", {
+                "workspace_files_before": [], "required_outputs": ["brief.html"],
+            }, commit=False)
+
+    if named:
+        monkeypatch.setattr(db, "session_factory", lambda: named_gate)
+    else:
+        monkeypatch.setattr(
+            db, "session_factory", Mock(side_effect=AssertionError("unnamed turn queried DB")),
+        )
+    monkeypatch.setattr(runtime, "_self_check_now", AsyncMock(return_value=[]))
+    emit = AsyncMock()
+    result = await run_true_pi_agent(
+        prompt="交 brief.html" if named else "普通聊天",
+        principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=PublicStore(), run_id="run", transport=FakeTransport(
+            scripted=_turn("已完成"), assistant_text="",
+        ), caps=RunCaps(allowed_tools=["sandbox_office_lib"]),
+    )
+
+    assert result.status == "succeeded"
+    models = [call.args[1] for call in emit.call_args_list if call.args[0] == "run.model"]
+    assert models[0]["required_outputs"] == (["brief.html"] if named else [])
 
 
 @pytest.mark.parametrize("name", [
@@ -747,6 +809,7 @@ async def test_real_files_land_in_ledger_and_pass_api_summary(monkeypatch, tmp_p
 
     import docx
     import openpyxl
+    from app import db
     from app.artifact_store import LedgerArtifactStore
     from app.db import Base, EventRow, RunRow, TaskRow, append_event
     from app.delivery_gate import apply_delivery_gate, mark_turn_writers
@@ -789,6 +852,7 @@ async def test_real_files_land_in_ledger_and_pass_api_summary(monkeypatch, tmp_p
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(db, "session_factory", lambda: factory)
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
@@ -850,12 +914,14 @@ async def test_review_no_box_missing_output_gets_one_correction():
 
 
 async def test_review_other_task_file_is_not_an_input(monkeypatch, tmp_path):
+    from app import db
     from app.artifact_store import LedgerArtifactStore
     from app.db import ArtifactRow, Base, RunRow, TaskRow
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(db, "session_factory", lambda: factory)
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
