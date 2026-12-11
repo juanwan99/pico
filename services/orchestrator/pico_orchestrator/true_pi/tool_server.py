@@ -115,8 +115,7 @@ class ToolServer:
     host: str = "127.0.0.1"
     port: int = 0
     emit: Any = None
-    ask_timeout_hook: Any = None
-    ask_timed_out: bool = False
+    unanswered_asks: list[str] = field(default_factory=list)
     allow_enter_workspace: bool = False
     workspace_requested: bool = False
     spend_gate: Callable[[], Awaitable[bool] | bool] | None = None
@@ -357,13 +356,8 @@ class ToolServer:
             if not ok:
                 return
             self.invocations.append((name, args, True))
-            if str(parked.get("error") or "") == "timeout":
-                self.ask_timed_out = True
-                if callable(self.ask_timeout_hook):
-                    self.ask_timeout_hook()
-                body409 = {"ok": False, "code": "ask.timeout", "error": "超时未选", "tool": name}
-                await self._write(writer, 409, body409)
-                return
+            if parked.get("answered") is False and parked.get("pending") is True:
+                self.unanswered_asks.append(parked["question"])
             await self._write(writer, 200, {"ok": True, "tool": name, "result": parked})
             return
         token = bind_usage_context(

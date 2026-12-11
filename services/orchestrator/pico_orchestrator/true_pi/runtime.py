@@ -261,10 +261,7 @@ def hung_tool(open_tools: dict[str, tuple[str, float, float]], now: float) -> st
 
 
 def _hitl_ask_timed_out(transport: Any) -> bool:
-    return bool(
-        getattr(transport, "plan_ask_timed_out", False)
-        or getattr(transport, "ask_timed_out", False)
-    )
+    return bool(getattr(transport, "plan_ask_timed_out", False))
 
 
 def want_plan_mode_extension(*, plan_on: bool) -> bool:
@@ -681,6 +678,7 @@ async def _run_true_pi_once(
     live_key = None
     live: teacher_steer.LiveTurn | None = None
     state = continuation.state if continuation is not None else EventMapState()
+    unanswered_asks: list[str] = []
     stop = asyncio.Event()
     timed_out = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -787,6 +785,7 @@ async def _run_true_pi_once(
                 emit=emit,
                 allow_enter_workspace=can_enter_workspace,
                 trusted_results=list(continuation.trusted_results) if continuation else [],
+                unanswered_asks=unanswered_asks,
             )
             persist_dir = (
                 persist_session_dir(
@@ -957,13 +956,6 @@ async def _run_true_pi_once(
             transport.prepare_agent_home()
             transport.tool_url = await url_task
 
-        if tool_server is not None:
-
-            def _mark_ask_timeout() -> None:
-                transport.ask_timed_out = True
-
-            tool_server.ask_timeout_hook = _mark_ask_timeout
-
         # Fake transport still needs a tool server if it will not invoke tools
         # via HTTP — matrix tests inject tool_results via scripted events.
         if isinstance(transport, FakeTransport) and tool_server is None:
@@ -982,6 +974,7 @@ async def _run_true_pi_once(
                     question or PLAN_NEXT_QUESTION,
                     labels,
                     emit,
+                    require_answer=True,
                 )
                 if parked.get("ok"):
                     return str(parked.get("answer") or "").strip()
@@ -1208,7 +1201,7 @@ async def _run_true_pi_once(
             await _spend_exceeded(force_tools=True)
             return await _spend_stop(
                 emit, millipoints=spent_milli, cap=spend_cap,
-                state=state, principal=principal, tag=tag,
+                state=state, unanswered_asks=unanswered_asks, principal=principal, tag=tag,
             )
 
         async def _check_spend_gate() -> bool:
@@ -1366,6 +1359,7 @@ async def _run_true_pi_once(
                             code="ask.timeout",
                             reason="超时未选，没有继续。请再发一次。",
                             state=state,
+                            unanswered_asks=unanswered_asks,
                             principal=principal,
                             tag=tag,
                         )
@@ -1381,6 +1375,7 @@ async def _run_true_pi_once(
                             toolless=toolless,
                             caps=caps,
                             state=state,
+                            unanswered_asks=unanswered_asks,
                             principal=principal,
                             tag=tag,
                         )
@@ -1429,6 +1424,7 @@ async def _run_true_pi_once(
                             code="model.unconfigured",
                             reason=state.failover_error,
                             state=state,
+                            unanswered_asks=unanswered_asks,
                             principal=principal,
                             tag=tag,
                         )
@@ -1468,6 +1464,7 @@ async def _run_true_pi_once(
                                     "可点「再跑一次」，或改用 Pico 快速档重试。"
                                 ),
                                 state=state,
+                                unanswered_asks=unanswered_asks,
                                 principal=principal,
                                 tag=tag,
                             )
@@ -1483,6 +1480,7 @@ async def _run_true_pi_once(
                             code=COMPACTION_FAIL_CODE,
                             reason=" | ".join(filter(None, [state.compaction_fatal, state.provider_error])),
                             state=state,
+                            unanswered_asks=unanswered_asks,
                             principal=principal,
                             tag=tag,
                             has_deliverable=count_write_tool_successes(state.tool_results) > 0,
@@ -1498,6 +1496,7 @@ async def _run_true_pi_once(
                             code=SAME_STEP_CODE,
                             reason=f"{state.same_step} 连续 {SAME_STEP_LIMIT} 轮同样的调用、同样的结果",
                             state=state,
+                            unanswered_asks=unanswered_asks,
                             principal=principal,
                             tag=tag,
                             has_deliverable=count_write_tool_successes(state.tool_results) > 0,
@@ -1803,6 +1802,7 @@ async def _run_true_pi_once(
                 code="ask.timeout",
                 reason="超时未选，没有继续。请再发一次。",
                 state=state,
+                unanswered_asks=unanswered_asks,
                 principal=principal,
                 tag=tag,
             )
@@ -1821,6 +1821,7 @@ async def _run_true_pi_once(
                 toolless=toolless,
                 caps=caps,
                 state=state,
+                unanswered_asks=unanswered_asks,
                 principal=principal,
                 tag=tag,
             )
@@ -1833,6 +1834,7 @@ async def _run_true_pi_once(
                 code=_runner_fail_code(transport) or "true_pi.no_events",
                 reason="True Pi produced no agent events",
                 state=state,
+                unanswered_asks=unanswered_asks,
                 principal=principal,
                 tag=tag,
             )
@@ -1861,6 +1863,7 @@ async def _run_true_pi_once(
                     code=_runner_fail_code(transport) or "true_pi.stream_closed",
                     reason="True Pi event stream closed before agent_end",
                     state=state,
+                    unanswered_asks=unanswered_asks,
                     principal=principal,
                     tag=tag,
                     has_deliverable=count_write_tool_successes(write_basis) > 0,
@@ -1894,6 +1897,7 @@ async def _run_true_pi_once(
                 ),
                 reason=reason,
                 state=state,
+                unanswered_asks=unanswered_asks,
                 principal=principal,
                 tag=tag,
             )
@@ -1912,6 +1916,7 @@ async def _run_true_pi_once(
                 code=TRUNCATED_CODE,
                 reason="最后一条回复到了单次输出上限",
                 state=state,
+                unanswered_asks=unanswered_asks,
                 principal=principal,
                 tag=tag,
                 has_deliverable=count_write_tool_successes(write_basis) > 0,
@@ -1961,6 +1966,7 @@ async def _run_true_pi_once(
                 code="tool.write_failed",
                 reason=write_fail,
                 state=state,
+                unanswered_asks=unanswered_asks,
                 principal=principal,
                 tag=tag,
             )
@@ -1974,6 +1980,7 @@ async def _run_true_pi_once(
                     "请再跑一次或明确要求用工具落盘。"
                 ),
                 state=state,
+                unanswered_asks=unanswered_asks,
                 principal=principal,
                 tag=tag,
             )
@@ -1984,33 +1991,21 @@ async def _run_true_pi_once(
                 code="delivery.self_check",
                 reason=self_check_failure(check_facts),
                 state=state,
+                unanswered_asks=unanswered_asks,
                 principal=principal,
                 tag=tag,
             )
 
-        from pico_orchestrator.human_package import (
-            sanitize_user_facing_text,
-            titles_from_tool_results,
-        )
-        from pico_orchestrator.redact import redact_tenant_text
-
-        titles = titles_from_tool_results(state.tool_results)
-        base = (state.final_parts[-1] if state.final_parts else "") or ""
-        human = sanitize_user_facing_text(base, artifact_titles=titles)
-        from pico_orchestrator.web_tools import attach_teacher_sources
-
-        human = attach_teacher_sources(human, state.tool_results)
-        final_text = redact_tenant_text(
-            human,
-            school_id=getattr(principal, "school_id", None),
-            membership_id=getattr(principal, "membership_id", None),
-        )
+        final_text = _result(
+            "succeeded", state, unanswered_asks=unanswered_asks, principal=principal,
+        ).final_text
         if not (final_text or "").strip() and writes <= 0:
             return await _failed(
                 emit,
                 code="pi.empty_response",
                 reason=EMPTY_RESPONSE_ERROR,
                 state=state,
+                unanswered_asks=unanswered_asks,
                 principal=principal,
                 tag=tag,
             )
@@ -2020,6 +2015,7 @@ async def _run_true_pi_once(
                 # Live SSE already got token deltas. Ledger the cleaned
                 # answer once; do not dump the whole bubble again.
                 payload["ledger_only"] = True
+                await _emit_unanswered_ask_note(emit, unanswered_asks, principal, tag)
             await emit("message.delta", payload)
         if page_book is not None and page_book.mutations:
             await emit(
@@ -2044,6 +2040,7 @@ async def _run_true_pi_once(
             code=_runner_fail_code(transport) or "true_pi.rpc_error",
             reason=str(exc)[:500],
             state=state,
+            unanswered_asks=unanswered_asks,
             principal=principal,
             tag=tag,
         )
@@ -2056,6 +2053,7 @@ async def _run_true_pi_once(
             code=_runner_fail_code(transport) or "true_pi.runtime_error",
             reason=f"True Pi error ({type(exc).__name__})",
             state=state,
+            unanswered_asks=unanswered_asks,
             principal=principal,
             tag=tag,
         )
@@ -2366,6 +2364,7 @@ async def _spend_stop(
     state: EventMapState,
     principal: Principal | None,
     tag: dict[str, Any],
+    unanswered_asks: list[str] | None = None,
 ) -> RunResult:
     """Hit the per-run spend cap: teacher-facing pause, same shape as the wall."""
     from pico_orchestrator.user_errors import spend_stop_teacher_text
@@ -2377,8 +2376,9 @@ async def _spend_stop(
     state.final_parts.append(text)
     await emit("run.spend", {"millipoints": millipoints, "cap_millipoints": cap, **tag})
     await emit("message.delta", {"text": text, **tag})
+    await _emit_unanswered_ask_note(emit, unanswered_asks, principal, tag)
     await emit("run.status", {"status": "succeeded", "code": "spend.stop", **tag})
-    return _result("succeeded", state, principal=principal)
+    return _result("succeeded", state, principal=principal, unanswered_asks=unanswered_asks)
 
 
 async def _wall_stop(
@@ -2389,6 +2389,7 @@ async def _wall_stop(
     principal: Principal | None,
     tag: dict[str, Any],
     toolless: bool = False,
+    unanswered_asks: list[str] | None = None,
 ) -> RunResult:
     """Hit Pico wall: teacher-facing pause, not a failed error bubble."""
     from pico_orchestrator.user_errors import wall_stop_teacher_text
@@ -2403,6 +2404,7 @@ async def _wall_stop(
             state=state,
             principal=principal,
             tag=tag,
+            unanswered_asks=unanswered_asks,
         )
 
     writes = count_write_tool_successes(state.tool_results)
@@ -2412,8 +2414,9 @@ async def _wall_stop(
     )
     state.final_parts.append(text)
     await emit("message.delta", {"text": text, **tag})
+    await _emit_unanswered_ask_note(emit, unanswered_asks, principal, tag)
     await emit("run.status", {"status": "succeeded", "code": "wall.stop", **tag})
-    return _result("succeeded", state, principal=principal)
+    return _result("succeeded", state, principal=principal, unanswered_asks=unanswered_asks)
 
 
 async def _failed(
@@ -2425,8 +2428,16 @@ async def _failed(
     principal: Principal | None = None,
     tag: dict[str, Any] | None = None,
     has_deliverable: bool = False,
+    unanswered_asks: list[str] | None = None,
 ) -> RunResult:
     tag = tag or {"runtime": RUNTIME_LABEL}
+    res = _result(
+        "failed", state or EventMapState(), error=reason, principal=principal,
+        unanswered_asks=unanswered_asks,
+    )
+    res.code = code
+    if state is not None and state.text_streamed and res.final_text:
+        await _emit_unanswered_ask_note(emit, unanswered_asks, principal, tag)
     await emit(
         "run.error",
         enrich_fail_payload({"code": code, "error": reason, **tag}, has_deliverable=has_deliverable),
@@ -2438,9 +2449,37 @@ async def _failed(
             has_deliverable=has_deliverable,
         ),
     )
-    res = _result("failed", state or EventMapState(), error=reason, principal=principal)
-    res.code = code
     return res
+
+
+def _unanswered_ask_note(unanswered_asks: list[str] | None) -> str:
+    if not unanswered_asks:
+        return ""
+    return "\n\n" + "\n".join(
+        f"过程中问过你「{question}」，没等到你选，这一处是 AI 自己定的；要改直接说。"
+        for question in unanswered_asks[:3]
+    )
+
+
+async def _emit_unanswered_ask_note(
+    emit: EventEmitter,
+    unanswered_asks: list[str] | None,
+    principal: Principal | None,
+    tag: dict[str, Any],
+) -> None:
+    from pico_orchestrator.redact import redact_tenant_text
+
+    note = _unanswered_ask_note(unanswered_asks)
+    if note:
+        # Stream only: the complete final_text already contains this note in the ledger.
+        await emit("message.stream", {
+            "text": redact_tenant_text(
+                note,
+                school_id=getattr(principal, "school_id", None),
+                membership_id=getattr(principal, "membership_id", None),
+            ),
+            **tag,
+        })
 
 
 def _result(
@@ -2449,6 +2488,7 @@ def _result(
     *,
     error: str | None = None,
     principal: Principal | None = None,
+    unanswered_asks: list[str] | None = None,
 ) -> RunResult:
     from pico_orchestrator.human_package import (
         sanitize_user_facing_text,
@@ -2462,6 +2502,8 @@ def _result(
     from pico_orchestrator.web_tools import attach_teacher_sources
 
     human = attach_teacher_sources(human, state.tool_results)
+    if status != "cancelled" and human.strip() and unanswered_asks:
+        human += _unanswered_ask_note(unanswered_asks)
     final_text = redact_tenant_text(
         human,
         school_id=getattr(principal, "school_id", None) if principal else None,

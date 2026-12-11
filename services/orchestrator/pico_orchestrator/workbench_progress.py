@@ -242,7 +242,7 @@ def sidebar_progress_delta(event_type: str, payload: dict[str, Any] | None) -> s
     if ok is None:
         result = row.get("result")
         ok = not tool_result_failed(result) if isinstance(result, dict) else True
-    line = workbench_tool_result_line(name, ok=bool(ok))
+    line = workbench_tool_result_line(name, ok=bool(ok), result=row.get("result"))
     if ok and name == "propose_page_mutation" and _result_dict(row.get("result")).get("direct") is True:
         line = "已交给左边这页"
     extra = str(row.get("user_message") or "").strip()
@@ -264,10 +264,14 @@ def _result_dict(result: Any) -> dict[str, Any]:
     return {}
 
 
-def workbench_tool_result_line(tool: str, *, ok: bool) -> str:
+def workbench_tool_result_line(tool: str, *, ok: bool, result: Any = None) -> str:
     name = (tool or "").strip()
     if not name:
         return FALLBACK_DONE if ok else FALLBACK_FAIL
+    if name == "ask_user" and ok:
+        asked = _result_dict(result)
+        if asked.get("answered") is False and asked.get("pending") is True:
+            return "没等到回答，先往下做了"
     table = _DONE if ok else _FAIL
     fallback = FALLBACK_DONE if ok else FALLBACK_FAIL
     return table.get(name, fallback)
