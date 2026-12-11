@@ -20,14 +20,12 @@ from typing import Any
 
 from pico_orchestrator.delivery_policy import (
     count_user_artifacts,
-    delivery_input_titles,
-    first_workspace_files,
+    first_delivery_model,
     is_bookkeeping_title,
     looks_like_clarification,
     looks_like_delivery_claim,
     looks_like_redelivery_claim,
     missing_named_outputs,
-    named_outputs,
 )
 from pico_orchestrator.document_generators import office_shell_reason
 
@@ -174,11 +172,10 @@ async def apply_delivery_gate(
         [(kind, title, byte_size) for kind, title, byte_size, _inline, _enc in art_list]
     )
     prior_artifact_count = await _prior_user_artifact_count(session, run)
-    existing_files: set[str] = set()
-    if turn_can_write() and named_outputs(user_prompt or ""):
-        existing_files.update(await delivery_input_titles(session, run))
-        existing_files.update(await first_workspace_files(session, run_id) or [])
-    required_outputs = named_outputs(user_prompt or "", existing_files) if turn_can_write() else []
+    delivery_model = await first_delivery_model(session, run_id)
+    required_outputs = (
+        (delivery_model or {}).get("required_outputs", []) if turn_can_write() else []
+    )
     missing = missing_named_outputs(required_outputs, titles)
 
     status = run.status

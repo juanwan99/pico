@@ -16,10 +16,15 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Collection
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 
 from pico_orchestrator.artifact_types import DEFAULT_MIME_TYPES, EXTENSION_MEDIA_TYPES
+
+# Request context follows the API's stream / background tasks, before materials
+# are injected. Non-chat entry points already pass the teacher's text as prompt.
+turn_teacher_prompt: ContextVar[str | None] = ContextVar("pico_turn_teacher_prompt", default=None)
 
 # Titles that are bookkeeping, not user deliverables.
 _SKIP_TITLES = frozenset({"回复摘要", "工具产物"})
@@ -82,7 +87,7 @@ async def delivery_input_titles(session: Any, run: Any) -> set[str]:
     return {str(title) for title in (await session.execute(stmt)).scalars() if title}
 
 
-async def first_workspace_files(session: Any, run_id: str) -> list[str] | None:
+async def first_delivery_model(session: Any, run_id: str) -> dict[str, Any] | None:
     """First run.model carrying a snapshot; skip legacy events without that field."""
     from app.db import EventRow
     from sqlalchemy import select
@@ -93,7 +98,7 @@ async def first_workspace_files(session: Any, run_id: str) -> list[str] | None:
     for payload in payloads:
         model = json.loads(payload)
         if "workspace_files_before" in model:
-            return model["workspace_files_before"]
+            return model
     return None
 
 

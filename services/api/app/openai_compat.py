@@ -1922,6 +1922,9 @@ async def chat_completions(
     m_proj = re.search(r"【项目指令：([^】]+)】", raw_prompt)
     project_instruction = m_proj.group(1).strip() if m_proj else ""
     user_text = _strip_pico_markers(raw_prompt).strip() or raw_prompt
+    from pico_orchestrator.delivery_policy import turn_teacher_prompt
+
+    turn_teacher_prompt.set(user_text)
     prompt = user_text
     # Left-page hands (edu-core#604): only a sidebar Pi turn whose page reported
     # affordances gets propose_page_mutation. json_only keeps its own envelope.

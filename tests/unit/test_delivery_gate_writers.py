@@ -129,6 +129,7 @@ async def _named_gate(factory, *, prompt, delivered=(), existing=(), workspace=(
     import openpyxl
     from app.db import ArtifactRow, EventRow, RunRow, TaskRow, append_event
     from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from pico_orchestrator.delivery_policy import delivery_input_titles, named_outputs
     from sqlalchemy import select
 
     async with factory() as session:
@@ -163,8 +164,12 @@ async def _named_gate(factory, *, prompt, delivered=(), existing=(), workspace=(
                                     inline=base64.b64encode(stream.getvalue()).decode(),
                                     content_encoding="base64"))
         await session.flush()
-        await append_event(session, "current", "run.model",
-                           {"workspace_files_before": list(workspace)}, commit=False)
+        # Model event as recorded by runtime before Pi starts; the API consumes it.
+        inputs = await delivery_input_titles(session, run)
+        required = named_outputs(prompt, inputs | set(workspace)) if writers else []
+        await append_event(session, "current", "run.model", {
+            "workspace_files_before": list(workspace), "required_outputs": required,
+        }, commit=False)
         if later_workspace is not None:
             await append_event(session, "current", "run.model",
                                {"workspace_files_before": list(later_workspace)}, commit=False)

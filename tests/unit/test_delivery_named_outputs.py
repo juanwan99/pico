@@ -13,9 +13,156 @@ from pico_orchestrator.true_pi.client import FakeTransport
 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 from pico_orchestrator.true_pi.self_check import self_check_facts
 from test_delivery_gate_writers import named_gate as named_gate_fixture
+from test_openai_compat_rail_trial import rail_client as material_client_fixture
 from test_true_pi_self_check import _not_cancelled, _Principal, _report, _turn
 
 named_gate = named_gate_fixture
+material_client = material_client_fixture
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("source", ["title", "excerpt", "upload"])
+@pytest.mark.parametrize("teacher_named", [False, True])
+async def test_review_material_names_are_not_teacher_delivery_requests(
+    material_client, monkeypatch, stream, source, teacher_named,
+):
+    from app import db, edu_files, edu_school
+    from pico_orchestrator import runtime
+    from pico_orchestrator.true_pi import runner
+    from sqlalchemy import select
+
+    excerpt = "明确教学目标，按课程标准组织课堂。" * 40
+    material = {"id": "material", "title": "教学要求.docx", "excerpt": excerpt}
+    if source == "excerpt":
+        material.update(title="教学要求", excerpt=excerpt + "附表见 教学进度.xlsx。")
+    upload = {"id": "upload", "title": "材料.pdf", "ocr_text": excerpt + "参见 参考表.csv。"}
+    monkeypatch.setattr(edu_school, "excerpts_for_conversation", AsyncMock(
+        return_value=[] if source == "upload" else [material],
+    ))
+    monkeypatch.setattr(edu_files, "uploads_for_conversation", AsyncMock(
+        return_value=[upload] if source == "upload" else [],
+    ))
+    monkeypatch.setattr(edu_files, "native_files_from_rows", AsyncMock(return_value=[]))
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
+    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
+    transports = []
+    results = []
+
+    async def scripted_runtime(*, prompt, principal, emit, is_cancelled, caps,
+                               artifact_store, run_id, **kwargs):
+        assert (upload["title"] if source == "upload" else material["title"]) in prompt
+        answer = "开始之前请确认：用哪个模板？" if teacher_named else "内容概括：按课程标准组织课堂。"
+        peer = FakeTransport(
+            scripted=_turn(answer), scripted_after_prompt=[_turn(answer)], assistant_text="",
+            bash_outputs=[json.dumps(_report())] * 4,
+        )
+        peer.runner = SimpleNamespace(key="material-box")
+        transports.append(peer)
+        result = await run_true_pi_agent(
+            prompt=prompt, principal=principal, emit=emit, is_cancelled=is_cancelled,
+            caps=caps, artifact_store=artifact_store, run_id=run_id, transport=peer,
+        )
+        results.append(result)
+        return result
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", scripted_runtime)
+    raw = "请概括勾选材料的内容" + ("，交 brief.html" if teacher_named else "")
+    response = await material_client.post("/v1/chat/completions", json={
+        "model": "pico-fast", "stream": stream, "conversation_id": "material-chat",
+        "messages": [{"role": "user", "content": raw}],
+    })
+    assert response.status_code == (200 if stream or not teacher_named else 502), response.text
+    assert len(results) == 1
+    assert results[0].status == ("failed" if teacher_named else "succeeded")
+    async with db.session_factory()() as session:
+        models = list(await session.scalars(select(db.EventRow).where(
+            db.EventRow.type == "run.model",
+        )))
+        summary = (await session.scalars(select(db.EventRow).where(
+            db.EventRow.type == "delivery.summary",
+        ))).one().payload
+        run = (await session.scalars(select(db.RunRow))).one()
+        resumes = list(await session.scalars(select(db.EventRow).where(
+            db.EventRow.type == "run.resume",
+        )))
+        assert models[0].payload["required_outputs"] == (["brief.html"] if teacher_named else [])
+        assert summary["min_required"] == int(teacher_named)
+        assert summary["ok"] is not teacher_named
+        assert run.status == results[0].status
+        assert len(resumes) == int(teacher_named)
+        if teacher_named:
+            assert "brief.html" in run.error
+            assert "教学要求" not in run.error and "参考表" not in run.error
+    assert len([c for c in transports[0].sent if c["type"] == "prompt"]) == 1 + int(teacher_named)
+
+
+@pytest.mark.parametrize("recorded", [None, [], ["brief.html"]])
+async def test_review_gate_reads_recorded_requirements_not_injected_prompt(named_gate, recorded):
+    from app.db import EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="s", membership_id="m"))
+        run = RunRow(id="run", task_id="task", status="succeeded")
+        session.add(run)
+        await session.flush()
+        await append_event(session, "run", "run.model", {"visible_tools": []}, commit=False)
+        model = {"workspace_files_before": [], "writers_visible": True}
+        if recorded is not None:
+            model["required_outputs"] = recorded
+        await append_event(session, "run", "run.model", model, commit=False)
+        # A later event cannot overwrite the original turn's delivery requirements.
+        if recorded is not None:
+            await append_event(session, "run", "run.model", {
+                **model, "required_outputs": ["later.xlsx"],
+            }, commit=False)
+        mark_turn_writers(True)
+        await apply_delivery_gate(session, run, final_text="内容概括如下。",
+                                  user_prompt="《教学要求.docx》摘录：见 教学进度.xlsx。请概括")
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.type == "delivery.summary",
+        ))).one().payload
+        assert summary["min_required"] == len(recorded or [])
+        assert summary["ok"] is not bool(recorded)
+        assert run.status == ("failed" if recorded else "succeeded")
+        if recorded:
+            assert "brief.html" in run.error and "教学要求" not in run.error
+
+
+@pytest.mark.parametrize("recorded", [None, [], ["brief.html"]])
+@pytest.mark.parametrize("has_snapshot", [False, True])
+async def test_review_resume_uses_recorded_requirements_without_recomputing(
+    named_gate, recorded, has_snapshot,
+):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import RunRow, TaskRow, append_event
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="run", task_id="task"))
+        await session.flush()
+        model = {"workspace_files_before": [], "writers_visible": True}
+        if recorded is not None:
+            model["required_outputs"] = recorded
+        await append_event(session, "run", "run.model",
+                           model if has_snapshot else {"visible_tools": []}, commit=False)
+    ask = "开始之前请确认：用哪个模板？"
+    peer = FakeTransport(scripted=_turn(ask), scripted_after_prompt=[_turn(ask)], assistant_text="")
+    emit = AsyncMock()
+    result = await run_true_pi_agent(
+        prompt="《教学要求.docx》摘录：见 教学进度.xlsx。请概括", principal=_Principal(),
+        emit=emit, is_cancelled=_not_cancelled, transport=peer, run_id="run",
+        artifact_store=LedgerArtifactStore(named_gate, run_id="run"),
+        caps=RunCaps(outputs_since=1, max_seconds=5),
+    )
+    expected = (recorded or []) if has_snapshot else []
+    assert result.status == ("failed" if expected else "succeeded")
+    models = [c.args[1] for c in emit.call_args_list if c.args[0] == "run.model"]
+    assert models[0]["required_outputs"] == expected
+    assert len([c for c in emit.call_args_list if c.args[0] == "run.resume"]) == int(bool(expected))
+    if expected:
+        assert "brief.html" in result.error and "教学要求" not in result.error
 
 
 @pytest.mark.parametrize("name", [
@@ -150,6 +297,10 @@ async def test_review_restart_skips_model_without_workspace_snapshot(monkeypatch
                                 kind="html", inline="<html>brief</html>", byte_size=18))
         await session.flush()
         await append_event(session, "resumed", "run.model", {"visible_tools": []}, commit=False)
+        # Both consumers skip the legacy event and use this first valid snapshot.
+        await append_event(session, "resumed", "run.model", {
+            "workspace_files_before": ["README.md"], "required_outputs": ["brief.html"],
+        }, commit=False)
     monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
     monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
     before = {**_report(), "others": ["README.md"]}
@@ -172,11 +323,14 @@ async def test_review_restart_skips_model_without_workspace_snapshot(monkeypatch
     )
     assert result.status == "succeeded", result.error
     async with named_gate.begin() as session:
-        assert await delivery_policy.first_workspace_files(session, "resumed") == ["README.md"]
+        first = await delivery_policy.first_delivery_model(session, "resumed")
+        assert first["workspace_files_before"] == ["README.md"]
+        assert first["required_outputs"] == ["brief.html"]
         # Further resumes must retain the first valid snapshot, not the latest one.
-        await append_event(session, "resumed", "run.model", {"workspace_files_before": []},
-                           commit=False)
-        assert await delivery_policy.first_workspace_files(session, "resumed") == ["README.md"]
+        await append_event(session, "resumed", "run.model", {
+            "workspace_files_before": [], "required_outputs": ["data.xlsx", "summary.docx"],
+        }, commit=False)
+        assert await delivery_policy.first_delivery_model(session, "resumed") == first
         run = await session.get(RunRow, "resumed")
         run.status = result.status
         mark_turn_writers(True)
@@ -549,8 +703,9 @@ async def test_review_restart_runtime_keeps_initial_input_snapshot(monkeypatch, 
         session.add(ArtifactRow(task_id="task", run_id="resumed", title="data.xlsx",
                                 kind="xlsx", byte_size=4, inline="data"))
         await session.flush()
-        await append_event(session, "resumed", "run.model", {"workspace_files_before": []},
-                           commit=False)
+        await append_event(session, "resumed", "run.model", {
+            "workspace_files_before": [], "required_outputs": ["data.xlsx", "summary.docx"],
+        }, commit=False)
     monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={
         "outputs/data.xlsx": {"sha256": "current-run"}
     }))

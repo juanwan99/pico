@@ -22,8 +22,9 @@ from typing import Any, cast
 
 from pico_orchestrator.delivery_policy import (
     delivery_input_titles,
-    first_workspace_files,
+    first_delivery_model,
     named_outputs,
+    turn_teacher_prompt,
 )
 from pico_orchestrator.gateway import ArtifactStore, Principal
 from pico_orchestrator.pi_runtime import count_write_tool_successes
@@ -501,6 +502,7 @@ class _WorkspaceUpgrade:
     session_file: Path | None
     prompt_text: str
     pending: list[str]
+    delivery_model: dict[str, Any]
     self_check_used: bool = False
 
 
@@ -997,6 +999,18 @@ async def _run_true_pi_once(
                 transport.plan_hitl = True
         ws_on = getattr(transport, "runner", None) is not None
         mark_turn_writers(turn_writers(allowed, membership_id=member_key, workspace=ws_on))
+        teacher_prompt = turn_teacher_prompt.get()
+        asked = prompt if teacher_prompt is None else teacher_prompt
+        delivery_model = continuation.delivery_model if continuation is not None else None
+        if delivery_model is None and artifact_store is not None:
+            async with cast(Any, artifact_store)._factory() as session:
+                delivery_model = await first_delivery_model(session, rid)
+        required_outputs = (
+            list(delivery_model.get("required_outputs", [])) if delivery_model is not None
+            # Restart specs can contain a legacy, already augmented prompt.
+            # Without recorded requirements it cannot supply the teacher's words.
+            else [] if caps.outputs_since > 0 else named_outputs(asked)
+        ) if turn_can_write() else []
         queued: list[int] = []
         ws_before: dict[str, Any] | None = None
         ws_since = time.time()
@@ -1008,7 +1022,7 @@ async def _run_true_pi_once(
             try:
                 ws_before = await list_outputs(transport.runner.key)
             except Exception as exc:
-                if turn_can_write() and named_outputs(prompt):
+                if required_outputs:
                     raise
                 logger.warning("true_pi runner outputs snapshot failed: %s", type(exc).__name__)
             outputs_since = float(getattr(caps, "outputs_since", 0) or 0)
@@ -1073,10 +1087,11 @@ async def _run_true_pi_once(
                 start_task.cancel()
         start_task.result()
         timing.mark("ready", loop.time())
-        required_outputs = named_outputs(prompt) if turn_can_write() else []
-        workspace_files_before: set[str] = set()
+        workspace_files_before = set(
+            delivery_model["workspace_files_before"] if delivery_model is not None else []
+        )
         existing_files: set[str] = set()
-        if required_outputs:
+        if required_outputs and delivery_model is None:
             from pico_orchestrator.llm_file_pass import turn_files
             from pico_orchestrator.true_pi.self_check import (
                 CHECK_TIMEOUT_S,
@@ -1085,17 +1100,13 @@ async def _run_true_pi_once(
             )
 
             existing_files.update(f.filename for f in turn_files(rid))
-            snapshot = None
             if artifact_store is not None:
                 from app.db import RunRow
 
                 async with cast(Any, artifact_store)._factory() as session:
                     run = await session.get(RunRow, rid)
                     existing_files.update(await delivery_input_titles(session, run))
-                    snapshot = await first_workspace_files(session, rid)
-            if snapshot is not None:
-                workspace_files_before.update(snapshot)
-            elif ws_on:
+            if ws_on:
                 data = await client.bash(box_check_command(ws_before), timeout=CHECK_TIMEOUT_S)
                 report = parse_box_report(str(data.get("output") or ""))
                 if data.get("exitCode") not in (0, None) or report is None:
@@ -1103,7 +1114,11 @@ async def _run_true_pi_once(
                 workspace_files_before.update(report.get("names") or [])
                 workspace_files_before.update(report.get("others") or [])
             existing_files.update(workspace_files_before)
-            required_outputs = named_outputs(prompt, existing_files)
+            required_outputs = named_outputs(asked, existing_files)
+        delivery_model = {
+            "workspace_files_before": sorted(workspace_files_before),
+            "required_outputs": required_outputs,
+        }
         if not shadow:
             # pico#1318: the teacher's next message steers this turn instead of stopping it.
             live_key = teacher_steer.turn_key(
@@ -1134,7 +1149,7 @@ async def _run_true_pi_once(
                 "visible_tools": list(allowed),
                 "writers_visible": turn_can_write(),
                 # Actual pre-turn workspace evidence, also read by the API gate.
-                "workspace_files_before": sorted(workspace_files_before),
+                **delivery_model,
                 **tag,
             },
         )
@@ -1717,7 +1732,7 @@ async def _run_true_pi_once(
                             await client.clear_queue()
                 return _WorkspaceUpgrade(
                     state, page_book, list(tool_server.trusted_results),
-                    getattr(transport, "session_file", None), prompt_text, pending,
+                    getattr(transport, "session_file", None), prompt_text, pending, delivery_model,
                 )
             return None
 
