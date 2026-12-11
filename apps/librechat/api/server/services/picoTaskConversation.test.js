@@ -80,6 +80,7 @@ describe('Pico mobile task conversations', () => {
     uploads = [],
     olderEventsAvailable = true,
     turn2EventsAvailable = true,
+    runEvents = {},
   } = {}) {
     global.fetch = jest.fn(async (url) => {
       const { pathname, search } = new URL(url);
@@ -125,6 +126,9 @@ describe('Pico mobile task conversations', () => {
             { type: 'run.status', payload: { status: 'succeeded' } },
           ],
         },
+        ...Object.fromEntries(Object.entries(runEvents).map(([id, events]) => [
+          `/v1/runs/${id}/events`, { events },
+        ])),
       }[key];
       if (!data) {
         throw new Error(`Unexpected core path ${key}`);
@@ -253,6 +257,61 @@ describe('Pico mobile task conversations', () => {
   afterEach(() => {
     global.fetch = oldFetch;
     delete mongoose.models.Conversation;
+  });
+
+  it.each([false, true])('imports a truncated first mobile reply (paginated=%s)', async (paginated) => {
+    const cut = { ...mobile, latest_run: { id: runId, status: 'failed' } };
+    const text = '一、教学目标：理解光合作用。二、教学过';
+    core({
+      tasks: [cut],
+      taskPages: paginated ? {
+        '/v1/tasks?source=mobile&limit=100': {
+          tasks: [], has_more: true, next_before: 'newer-task',
+        },
+        '/v1/tasks?source=mobile&limit=100&before=newer-task': { tasks: [cut] },
+      } : null,
+      runEvents: { [runId]: [
+        { type: 'message.final', payload: { text } },
+        { type: 'run.status', payload: { status: 'failed', code: 'output.truncated' } },
+      ] },
+    });
+    conversations.set(`other-user:${conversationId}`, { title: '别人的对话' });
+    await sync().expect(200, { created: 1 });
+    const list = Array.from(messages.values());
+    expect(list.map((msg) => msg.text)).toEqual(['整理备课记录', text]);
+    expectSingleChain();
+    expect(conversations.get(`other-user:${conversationId}`).title).toBe('别人的对话');
+    // Desktop continuation attaches to this imported assistant message.
+    expect(list[1].parentMessageId).toBe(list[0].messageId);
+    await sync().expect(200, { created: 0 });
+    expect(saveMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ['other failure', 'failed', 'true_pi.stream_closed', { text: '中断正文' }],
+    ['empty body', 'failed', 'output.truncated', { text: '' }],
+    ['blank body', 'failed', 'output.truncated', { text: ' \t\n\u3000' }],
+    ['missing body', 'failed', 'output.truncated', {}],
+    ['error copy only', 'failed', 'output.truncated', { text: '请说继续', kind: 'error' }],
+    ['cancelled', 'cancelled', 'output.truncated', { text: '停止正文' }],
+    ['running', 'running', 'output.truncated', { text: '生成中' }],
+  ])('does not import %s as a truncated reply', async (_name, status, code, payload) => {
+    core({
+      tasks: [{ ...mobile, latest_run: { id: runId, status } }],
+      runEvents: { [runId]: [
+        { type: 'message.final', payload },
+        { type: 'run.status', payload: { status, code } },
+      ] },
+    });
+    await sync().expect(200, { created: 0 });
+    expect(saveMessage).not.toHaveBeenCalled();
+    expect(batches.size).toBe(0);
+    // An ignored empty/failed run must not retire the task before a successful retry.
+    core({ tasks: [{ ...mobile, latest_run: { id: retryId, status: 'succeeded' } }] });
+    await sync().expect(200, { created: 1 });
+    expect(Array.from(messages.values()).map((msg) => msg.text)).toEqual([
+      '整理备课记录', '重跑结果',
+    ]);
   });
 
   it('imports the final answer and original prompt with an attachment count, then skips repeats', async () => {
@@ -424,6 +483,9 @@ describe('Pico mobile task conversations', () => {
         { ...mobile, id: 't-desk', source: null, conversation_id: 'desktop' },
         { ...mobile, id: 't-none', conversation_id: null },
       ],
+      runEvents: { rf: [
+        { type: 'run.status', payload: { status: 'failed', code: 'true_pi.stream_closed' } },
+      ] },
     });
     await sync().expect(200, { created: 1 });
     const convo = conversations.get(`teacher-mongo:${conversationId}`);

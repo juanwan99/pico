@@ -342,8 +342,20 @@ function syncTaskConversations(picoBase, picoHeaders) {
         if (
           task.source === 'mobile' &&
           task.conversation_id &&
-          task.latest_run?.status === 'succeeded'
+          (task.latest_run?.status === 'succeeded' || task.latest_run?.status === 'failed')
         ) {
+          if (task.latest_run.status === 'failed') {
+            const { events } = await read(`/v1/runs/${encodeURIComponent(task.latest_run.id)}/events`);
+            const truncated = events.some((event) =>
+              event.type === 'run.status' && event.payload?.status === 'failed' &&
+              event.payload?.code === 'output.truncated',
+            );
+            const final = events.findLast((event) => event.type === 'message.final')?.payload;
+            if (!truncated || final?.kind === 'error' ||
+                typeof final?.text !== 'string' || !final.text.trim()) {
+              continue;
+            }
+          }
           const list = grouped.get(task.conversation_id);
           if (list) {
             list.push(task);
