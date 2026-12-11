@@ -56,7 +56,7 @@ from pico_orchestrator.true_pi.events import (
 from pico_orchestrator.true_pi.runner import LOOK_CAP_STEER
 from pico_orchestrator.true_pi.timing import TurnTiming
 from pico_orchestrator.true_pi.tool_server import ToolServer
-from pico_orchestrator.user_errors import enrich_fail_payload
+from pico_orchestrator.user_errors import cancelled_status, enrich_fail_payload, is_input_too_long
 from pico_orchestrator.workbench_progress import failed_write_user_message
 
 logger = logging.getLogger(__name__)
@@ -408,6 +408,9 @@ async def run_true_pi_agent(
         if (
             gate.live
             or last.status in {"succeeded", "cancelled"}
+            # pi-runner named the cause (box killed, restart, limit): the next
+            # model would land in the same place (#1595).
+            or (last.code or "").startswith("runner.")
             or not should_failover(last, first=i == 0, relay=upstream.upstream_error(rid))
         ):
             await gate.finish()
@@ -424,6 +427,8 @@ async def run_true_pi_agent(
 
 # First sign the model channel works; before it a failed attempt is dropped.
 _LIVE_KINDS = frozenset({"tool.call", "message.stream", "thinking.delta", "message.delta"})
+# Failures whose copy says whether files were already saved; salvage decides that.
+_SALVAGE_CODES = frozenset({"true_pi.stream_closed", "runner.box_killed", "runner.restart"})
 # Shown at once: waiting in the runner's line is not a model attempt.
 _PASS_KINDS = frozenset({"run.queued"})
 
@@ -451,7 +456,7 @@ class _FailoverGate:
                     ),
                 )
                 if kind in {"run.error", "run.status"}
-                and payload.get("code") == "true_pi.stream_closed"
+                and payload.get("code") in _SALVAGE_CODES
                 else (kind, payload)
                 for kind, payload in self._held
             ]
@@ -590,7 +595,7 @@ async def _run_true_pi_once(
     tag = {"runtime": RUNTIME_LABEL, **({"shadow": True} if shadow else {})}
 
     if await is_cancelled():
-        await emit("run.status", {"status": "cancelled", **tag})
+        await emit("run.status", cancelled_status(**tag))
         if continuation is not None:
             return _result("cancelled", continuation.state, principal=principal)
         return RunResult(status="cancelled", final_text="")
@@ -1044,7 +1049,7 @@ async def _run_true_pi_once(
                     await asyncio.wait({start_task})
                     if not start_task.cancelled():
                         start_task.exception()
-                    await emit("run.status", {"status": "cancelled", **tag})
+                    await emit("run.status", cancelled_status(**tag))
                     return _result("cancelled", state, principal=principal)
         finally:
             # Shutdown cancelling this run must not leave the start orphaned.
@@ -1347,7 +1352,7 @@ async def _run_true_pi_once(
                         )
                     if await is_cancelled():
                         await _abort_run(closing=True, code="run.cancelled")
-                        await emit("run.status", {"status": "cancelled", **tag})
+                        await emit("run.status", cancelled_status(**tag))
                         return _result("cancelled", state, principal=principal)
                     if timed_out.is_set() or wall_expired(loop.time(), deadline):
                         await _abort_run(closing=True, code="wall.stop")
@@ -1766,7 +1771,7 @@ async def _run_true_pi_once(
         if await is_cancelled():
             await _abort_run(closing=True, code="run.cancelled")
             await salvage_outputs()
-            await emit("run.status", {"status": "cancelled", **tag})
+            await emit("run.status", cancelled_status(**tag))
             return _result("cancelled", state, principal=principal)
 
         if timed_out.is_set() or wall_expired(loop.time(), deadline):
@@ -1786,7 +1791,7 @@ async def _run_true_pi_once(
             await salvage_failed_attempt()
             return await _failed(
                 emit,
-                code="true_pi.no_events",
+                code=_runner_fail_code(transport) or "true_pi.no_events",
                 reason="True Pi produced no agent events",
                 state=state,
                 principal=principal,
@@ -1810,7 +1815,7 @@ async def _run_true_pi_once(
                 )
                 return await _failed(
                     emit,
-                    code="true_pi.stream_closed",
+                    code=_runner_fail_code(transport) or "true_pi.stream_closed",
                     reason="True Pi event stream closed before agent_end",
                     state=state,
                     principal=principal,
@@ -1824,16 +1829,26 @@ async def _run_true_pi_once(
             reason = state.provider_error
             if reason == EMPTY_RESPONSE_ERROR:
                 state.final_parts.clear()
+            # The runner stopped the box (runner.limit): not the model's words.
+            runner_code = _runner_fail_code(transport)
             final_provider = resolve_provider()
-            if final_provider is not None and final_provider.name == "personal":
+            if (
+                runner_code is None
+                and final_provider is not None
+                and final_provider.name == "personal"
+            ):
                 # pico#1331: tag so user_errors.py answers 「你的接口出错了：…」
                 # instead of the school-branded generic copy.
                 from pico_orchestrator.user_errors import PERSONAL_ENDPOINT_ERROR_TAG
 
                 reason = f"{PERSONAL_ENDPOINT_ERROR_TAG}{reason}"
+            failure = relay_run.relay_failure if relay_run is not None else None
             return await _failed(
                 emit,
-                code=_provider_fail_code(state.provider_error),
+                code=runner_code
+                or _provider_fail_code(
+                    state.provider_error, failure.status if failure is not None else None
+                ),
                 reason=reason,
                 state=state,
                 principal=principal,
@@ -1964,7 +1979,7 @@ async def _run_true_pi_once(
             await salvage_failed_attempt()
         return await _failed(
             emit,
-            code="true_pi.rpc_error",
+            code=_runner_fail_code(transport) or "true_pi.rpc_error",
             reason=str(exc)[:500],
             state=state,
             principal=principal,
@@ -1976,7 +1991,7 @@ async def _run_true_pi_once(
             await salvage_failed_attempt()
         return await _failed(
             emit,
-            code="true_pi.runtime_error",
+            code=_runner_fail_code(transport) or "true_pi.runtime_error",
             reason=f"True Pi error ({type(exc).__name__})",
             state=state,
             principal=principal,
@@ -2184,12 +2199,23 @@ async def _land_workspace_outputs(
     return landed
 
 
-def _provider_fail_code(reason: str) -> str:
+def _runner_fail_code(transport: Any) -> str | None:
+    """Why pi-runner ended this box run early, when it said so (pico#1595)."""
+    return getattr(transport, "fail_code", None)
+
+
+def _provider_fail_code(reason: str, relay_status: int | None = None) -> str:
+    """``relay_status``: what the relay itself answered the run's last failed model call."""
     low = (reason or "").lower()
     if "usage limit" in low or "quota" in low or "insufficient_quota" in low:
         return "model.usage_limit"
     if reason == EMPTY_RESPONSE_ERROR:
         return "pi.empty_response"
+    # The relay refused this model's key; our run proxy's own 401 never lands there.
+    if relay_status == 401:
+        return "model.unauthorized"
+    if is_input_too_long(reason):
+        return "prompt_too_long"
     return "true_pi.assistant_error"
 
 

@@ -531,5 +531,15 @@ async def test_runtime_stop_while_queued_cancels(monkeypatch) -> None:
         timeout=5,
     )
     assert result.status == "cancelled"
-    assert ("run.status", {"status": "cancelled", "runtime": "pi-true"}) in events
+    assert (
+        "run.status",
+        {
+            "status": "cancelled",
+            "code": "cancelled",
+            "retryable": False,
+            "owner": "teacher_cancel",
+            "user_message": "云端任务已停止。需要结果时可点「重新运行」。",
+            "runtime": "pi-true",
+        },
+    ) in events
     assert "run.model" not in [k for k, _ in events]

@@ -494,7 +494,7 @@ async def reconcile_orphaned_runs(
     resume mid-tool without a durable worker; we fail closed with a human
     ``user_message`` so UI never depends on the raw English error alone.
     """
-    from pico_orchestrator.user_errors import enrich_fail_payload, user_message_for_error
+    from pico_orchestrator.user_errors import enrich_fail_payload
 
     from app.run_resume import resumable
 
@@ -515,13 +515,14 @@ async def reconcile_orphaned_runs(
         if run.cancel_requested:
             run.status = "cancelled"
             run.error = None
-            payload: dict = {
-                "status": "cancelled",
-                "reason": "api_restart_reconciliation",
-                "user_message": user_message_for_error(
-                    "cancelled", code="cancelled", has_deliverable=has_file
-                ),
-            }
+            payload = enrich_fail_payload(
+                {
+                    "status": "cancelled",
+                    "reason": "api_restart_reconciliation",
+                    "code": "cancelled",
+                },
+                has_deliverable=has_file,
+            )
         else:
             run.status = "failed"
             # Technical detail for logs/API; UI prefers event user_message.
@@ -631,6 +632,7 @@ async def mobile_turn_caps(caps: Any, principal: Principal, conversation_id: str
 
 async def _execute_run(run_id: str, principal: Principal) -> None:
     from pico_orchestrator.run_types import provider_label
+    from pico_orchestrator.user_errors import cancelled_status
 
     from app import run_resume
 
@@ -643,7 +645,12 @@ async def _execute_run(run_id: str, principal: Principal) -> None:
             if run is None:
                 return
             if run.status == "cancelled":
-                await append_event(session, run_id, "run.status", {"status": "cancelled"})
+                await append_event(
+                    session,
+                    run_id,
+                    "run.status",
+                    cancelled_status(),
+                )
                 return
             run.status = "running"
             run.started_at = _utcnow()
@@ -787,7 +794,11 @@ async def run_to_end(
 
 async def fail_run(run_id: str, principal: Principal | None, exc: BaseException) -> None:
     """A crashed run: honest ``cancelled`` when stop was asked, else ``failed`` + teacher text."""
-    from pico_orchestrator.user_errors import enrich_fail_payload, user_message_for_error
+    from pico_orchestrator.user_errors import (
+        cancelled_status,
+        enrich_fail_payload,
+        user_message_for_error,
+    )
 
     from app.run_resume import SPEC_KEY
     from app.usage_ledger import emit_llm_usage_after_run
@@ -813,7 +824,7 @@ async def fail_run(run_id: str, principal: Principal | None, exc: BaseException)
                 session,
                 run_id,
                 "run.status",
-                {"status": "cancelled"},
+                cancelled_status(),
             )
         else:
             run.status = "failed"

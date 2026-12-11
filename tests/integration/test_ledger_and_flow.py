@@ -306,6 +306,10 @@ def test_cancel_queued_run(client: TestClient, monkeypatch):
         if event["type"] == "run.status" and event["payload"].get("status") == "cancelled"
     ]
     assert len(cancelled) == 1
+    # pico#1595: the teacher's stop is its own code and never worth an automatic retry.
+    assert cancelled[0]["payload"]["code"] == "cancelled"
+    assert cancelled[0]["payload"]["retryable"] is False
+    assert cancelled[0]["payload"]["owner"] == "teacher_cancel"
 
 
 def test_cancel_responses_survive_expired_orm_state(

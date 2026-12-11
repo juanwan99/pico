@@ -59,7 +59,15 @@ _KEY_DEAD_MARKERS = (
     "余额",
 )
 # Pi run codes that mean the model call itself failed (not the runner / tools).
-_MODEL_FAIL_CODES = ("true_pi.assistant_error", "model.usage_limit", "model.unconfigured")
+# model.unauthorized / prompt_too_long were true_pi.assistant_error before #1595:
+# another model rides another key and may take a longer prompt.
+_MODEL_FAIL_CODES = (
+    "true_pi.assistant_error",
+    "model.usage_limit",
+    "model.unconfigured",
+    "model.unauthorized",
+    "prompt_too_long",
+)
 DOWN_ENV = "PICO_BRAIN_DOWN_S"
 _DOWN_DEFAULT_S = 300.0
 _down_until: dict[str, tuple[float, str]] = {}

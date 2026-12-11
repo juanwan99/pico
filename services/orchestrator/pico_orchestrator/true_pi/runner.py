@@ -49,6 +49,14 @@ RUNNER_PROXY_URL_ENV = "PICO_RUNNER_PROXY_URL"
 RUNNER_QUEUE_WAIT_ENV = "PICO_RUNNER_QUEUE_WAIT_S"
 # The runner says "still queued" at least this often; silence longer = dead.
 RUNNER_FRAME_TIMEOUT_S = 60.0
+# Why a box run ended early, when the runner said so (pico#1595).
+BOX_KILLED_CODE = "runner.box_killed"
+RESTART_CODE = "runner.restart"
+RUNNER_ERROR_CODE = "runner.error"
+# ``docker run`` exits 128+9 when the box got SIGKILL (OOM killer or docker kill).
+_BOX_KILLED_EXIT = 137
+# WebSocket close code uvicorn sends to every open session when it shuts down.
+_SERVICE_RESTART = 1012
 
 WS_ROOT = "/workspace"
 WS_AGENT = f"{WS_ROOT}/.pico/agent"
@@ -296,6 +304,8 @@ class RunnerTransport(SubprocessTransport):
         self._ws: Any = None
         self._seed: dict[str, str] = {}
         self._exit_code: int | None = None
+        # Set when the runner told why the box run ended early (see codes above).
+        self.fail_code: str | None = None
         # Told how many runs are ahead while the runner is full (card #1135).
         self.on_queued: Callable[[int], Awaitable[None]] | None = None
         # Model traffic goes to the runner proxy, never the real gateway.
@@ -449,7 +459,9 @@ class RunnerTransport(SubprocessTransport):
         )
         try:
             first = await self._await_ready()
-        except BaseException:
+        except BaseException as exc:
+            if _runner_restarted(exc):
+                self.fail_code = RESTART_CODE
             # Cancelled in line (teacher stop) or runner gone: closing the
             # socket gives the place in line back.
             with contextlib.suppress(Exception):
@@ -510,14 +522,19 @@ class RunnerTransport(SubprocessTransport):
                         self._stderr_tail = self._stderr_tail[-40:]
                 elif t == "error":
                     self._stderr_tail.append(f"runner: {msg.get('code')}: {msg.get('message')}")
+                    self.fail_code = str(msg.get("code") or "") or RUNNER_ERROR_CODE
                     await self._queue.put(
-                        _runner_error_event(str(msg.get("code") or ""), str(msg.get("message") or ""))
+                        _runner_error_event(self.fail_code, str(msg.get("message") or ""))
                     )
                 elif t == "exit":
                     # Keep reading: the runner closes the socket only after the
                     # container is gone, which is when outputs may be read.
                     self._exit_code = msg.get("code")
+                    if self._exit_code == _BOX_KILLED_EXIT:
+                        self.fail_code = BOX_KILLED_CODE
         except Exception as exc:  # noqa: BLE001 — connection drop ends the stream
+            if _runner_restarted(exc):
+                self.fail_code = RESTART_CODE
             logger.info("true_pi runner stream ended run_id=%s (%s)", self.run_id, type(exc).__name__)
         finally:
             await self._queue.put(None)
@@ -561,6 +578,14 @@ class RunnerTransport(SubprocessTransport):
         unregister_proxy(self.run_id)
 
 
+def _runner_restarted(exc: BaseException) -> bool:
+    """The runner closed the session because it is shutting down."""
+    from websockets.exceptions import ConnectionClosed
+
+    rcvd = exc.rcvd if isinstance(exc, ConnectionClosed) else None
+    return rcvd is not None and rcvd.code == _SERVICE_RESTART
+
+
 def _runner_error_event(code: str, message: str):
     from pico_orchestrator.true_pi.client import RpcEvent
 
@@ -568,7 +593,7 @@ def _runner_error_event(code: str, message: str):
     return RpcEvent(
         {
             "type": "agent_end",
-            "runnerCode": code or "runner.error",
+            "runnerCode": code or RUNNER_ERROR_CODE,
             "messages": [
                 {
                     "role": "assistant",
