@@ -28,6 +28,7 @@ Pico 发给 New API 的每一个请求都走 `services/orchestrator/pico_orchest
 - **换模型最多一次**：主模型加一个备用（`brain_candidates(...)[:2]`）。直连、Pi、阅卷三条路都会换；429（如 Vertex 共享配额）、安全拦截、超时不换。
 - **按发出去的模型选线**：gpt-* / grok-* 走 Responses，Gemini 走 chat/completions。直连、Pi、阅卷三条路都看这一跳实际发的模型，不看主脑。阅卷原来看主脑，把 gpt-5.6-sol 发到 chat/completions，New API 回 400（pico#1288）。
 - **聊天主脑、读卷和转写**：
+  - 业主 2026-12-10 决定（pico#1630）：`pico-ocr` 转写只用 `grading-models.json` 按学校解析出的 OCR 模型（未配置时沿用现有环境变量解析），不进备用链、不受 `mark_down` 排序影响，5xx / 无渠道 / 400 try again later 按现有最多 3 发预算重试同一模型，耗尽照实报错给 edu 记「未评」供重跑，取代本节旧的转写备用链描述。
   - 主脑 = `DEEPSEEK_MODEL`，现网快档 11-14 起 `gemini-3.8-flash`（edu-core#5603），11-24 起 `gpt-6.2-sol`（edu-core#6410）。`pico-fast` 和 `pico-deep` 默认都用这个模型，`PICO_BRAIN_DEEP_MODEL` 可单独配置深档。
   - `/v1/exam/answer-extract` 用 `PICO_EXAM_READ_MODEL`，空值跟随 `pico-fast`。edu-core#6319 发版时在 `/opt/pico/.env` 配 `PICO_EXAM_READ_MODEL=deepseek-flash`（DeepSeek 官方，New API 渠道 8）。渠道 4 的旧别名 `deepseek-v4-flash` / `deepseek-reasoner` 映射到 Gemini。带图由 `vision_model_for_images` 选可读图的模型，用量按实际回答的模型记。
   - `pico-ocr` 是阅卷手写转写档，后端是 `PICO_OCR_MODEL`（现网 11-24 起 `gpt-6.1-terra`，edu-core#6410），没设就跟 pico-fast 一样。只有 edu 阅卷的两处转写点名这一档：主观题转写、填空转写。
