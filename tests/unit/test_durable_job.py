@@ -534,6 +534,7 @@ async def test_hosted_disconnect_interrupts_inflight_execution(
     monkeypatch.setenv("PICO_TRUE_PI_CANARY", "")
     provider = SimpleNamespace(name="deepseek", model="deepseek-flash")
     started, interrupted, release_cleanup = (asyncio.Event() for _ in range(3))
+    disconnect_sent = asyncio.Event()
     cleanup_finished = asyncio.Event()
     calls = []
 
@@ -585,6 +586,7 @@ async def test_hosted_disconnect_interrupts_inflight_execution(
         if mode == "asgi":
             async def receive():
                 await started.wait()
+                disconnect_sent.set()
                 return {"type": "http.disconnect"}
 
             async def send(message):
@@ -596,6 +598,7 @@ async def test_hosted_disconnect_interrupts_inflight_execution(
         else:
             await _first_delta(control)
             await started.wait()
+            disconnect_sent.set()
             if mode == "close":
                 await control.stream.aclose()
             else:
@@ -604,6 +607,9 @@ async def test_hosted_disconnect_interrupts_inflight_execution(
 
     closing = asyncio.create_task(disconnect())
     try:
+        # Preparation and completed model/tool calls precede the disconnect.
+        # Only start the interruption deadline once the disconnect is sent.
+        await asyncio.wait_for(disconnect_sent.wait(), timeout=5)
         await asyncio.wait_for(interrupted.wait(), timeout=1)
         assert not closing.done()
         run, events, _ = await _stream_rows(control)
