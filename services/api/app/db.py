@@ -86,6 +86,16 @@ class TaskRow(Base):
     )
 
 
+_TASKS_MEMBER_SOURCE_CREATED = Index(
+    "ix_tasks_member_source_created",
+    TaskRow.school_id,
+    TaskRow.membership_id,
+    TaskRow.source,
+    TaskRow.created_at.desc(),
+    TaskRow.id.desc(),
+)
+
+
 class RunRow(Base):
     __tablename__ = "runs"
 
@@ -135,6 +145,9 @@ class EventRow(Base):
             return json.loads(self.payload_json or "{}")
         except json.JSONDecodeError:
             return {}
+
+
+_EVENTS_RUN_TYPE = Index("ix_events_run_type", EventRow.run_id, EventRow.type)
 
 
 UPLOAD_TASK_PREFIX = "edu-read · "
@@ -418,6 +431,16 @@ def _migrate_sqlite_sync(conn) -> None:
         conn.execute(text("ALTER TABLE tasks ADD COLUMN workspace_id VARCHAR(36)"))
     if "source" not in tcols:
         conn.execute(text("ALTER TABLE tasks ADD COLUMN source VARCHAR(16)"))
+
+    task_indexes = {row[1] for row in conn.exec_driver_sql("PRAGMA index_list(tasks)")}
+    if _TASKS_MEMBER_SOURCE_CREATED.name not in task_indexes:
+        conn.execute(CreateIndex(_TASKS_MEMBER_SOURCE_CREATED, if_not_exists=True))
+        conn.exec_driver_sql("ANALYZE ix_tasks_member_source_created")
+
+    event_indexes = {row[1] for row in conn.exec_driver_sql("PRAGMA index_list(events)")}
+    if _EVENTS_RUN_TYPE.name not in event_indexes:
+        conn.execute(CreateIndex(_EVENTS_RUN_TYPE, if_not_exists=True))
+        conn.exec_driver_sql("ANALYZE ix_events_run_type")
 
     try:
         art_rows = conn.execute(text("PRAGMA table_info(artifacts)")).fetchall()
