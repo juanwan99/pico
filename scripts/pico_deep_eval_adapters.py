@@ -84,21 +84,20 @@ async def pico_data(request, school):
         await engine.dispose()
     if request['action'] == 'close_sandbox':
         params = {'school_id': school, 'membership_id': member}
-        async def absent(sid):
+        result = {}
+        for sid in request['session_ids']:
+            path = f'/v1/internal/sessions/{sid}'
             try:
-                await sidecar_json('GET', f'/v1/internal/sessions/{sid}', params=params)
+                await sidecar_json('POST', path + '/destroy', params=params)
             except ToolError as exc:
                 if exc.code != 'sandbox.session_not_found':
                     raise
-                return True  # Expected absence is the closure protocol, not a transport failure.
-            return False
-        # Verify every owner before the first mutation; a foreign session rejects the batch.
-        present = [sid for sid in request['session_ids'] if not await absent(sid)]
-        for sid in present:
-            await sidecar_json('POST', f'/v1/internal/sessions/{sid}/destroy', params=params)
-        result = {}
-        for sid in request['session_ids']:
-            if sid in present and not await absent(sid):
+            try:
+                await sidecar_json('GET', path, params=params)
+            except ToolError as exc:
+                if exc.code != 'sandbox.session_not_found':
+                    raise
+            else:
                 raise RuntimeError('sandbox session still present after close')
             result[sid] = {'absent': True}
         return result
@@ -145,12 +144,19 @@ def read_pico(request):
 def container_runs(key):
     """Same pico.ws label + /workspace mount probe as _StackPico.container_runs."""
     boxes = command(['docker', 'ps', '-aq', '--filter', 'label=pico.ws=1']).split()
-    if not boxes:
-        return {}
-    rows = json.loads(command(['docker', 'inspect', *boxes]))
-    return {row['Id']: row['Config']['Labels']['pico.ws.run'] for row in rows
-            if any(m['Destination'] == '/workspace' and m['Source'].endswith('/' + key)
-                   for m in row['Mounts'])}
+    found = {}
+    for box in boxes:
+        try:
+            raw = command(['docker', 'inspect', box])
+        except RuntimeError:
+            if command(['docker', 'ps', '-aq', '--filter', f'id={box}']).strip():
+                raise
+            continue  # swallow-ok: Docker confirms this container has already disappeared
+        row, = json.loads(raw)
+        if any(m['Destination'] == '/workspace' and m['Source'].endswith('/' + key)
+               for m in row['Mounts']):
+            found[row['Id']] = row['Config']['Labels']['pico.ws.run']
+    return found
 
 
 def probe(request):

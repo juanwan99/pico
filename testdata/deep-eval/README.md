@@ -89,7 +89,7 @@ python3 scripts/pico-deep-eval.py --night 2 --cases E1 \
 先单题 E1，再由线窗在深测窗口补跑 E1–E8。本适配器不接收口令；浏览器仍仅读 `EDU_ACCEPT_PASSWORD`。
 `sse.js` 依次从仓库根 `node_modules`、LibreChat `node_modules`、`$HOME/.npm-global/lib/node_modules`、Node 标准解析位置加载；所有位置都没有时明确报缺包和安装命令并非零退出，包本身加载错误直接失败。
 探针通过 Docker CLI 在目标 API 镜像的工作目录内运行仓内读取函数，使用镜像已有的 `app` / `pico_orchestrator`，不需要宿主安装产品包。数据库以 SQLite `mode=ro` 打开，不调用建表／迁移；用量复用 `usage_ledger.list_usage_events_for_run` 和 `usage_event_dict`，返回整个 run 的原始事件及同源积分，不走教师代理或截断列表。工作区复用 `WorkspaceKey.for_run` 与 runner 的 `outputs?idle_only=true`（200 空闲、409 有锁），容器复用 `pico_deep_eval_stack._StackPico.container_runs` 的标签和 `/workspace` 挂载匹配方法、`pico_deep_eval_special.StackOps` 的目标容器接入方式；锁计数沿用 stack 的 `int(not workspace.idle)` 口径。
-关闭前先从 Task/Run/Event 真源核演练校、会话成员及所有点名 session 的 `sandbox.session` 归属，再经现有 sidecar GET 对全部会话核学校／成员权限；全部核对后只 destroy 点名且仍存在的会话，再 GET 确认 `sandbox.session_not_found`。归属不符或其他错误直接失败，不关其他会话。
+关闭前先从 Task/Run/Event 真源核演练校、会话成员及所有点名 session 的 `sandbox.session` 归属，再经现有 sidecar destroy 接口核学校／成员权限并关闭点名会话，随后 GET 确认 `sandbox.session_not_found`；已不存在也须经 GET 核实。关闭前不做会触发截图与 TTL 清理的 GET。归属不符或其他错误直接失败，不关无权访问或未点名的会话。
 `public.pico_wallet_ledger` 没有 `run_id` 列：ledger 先从上述 Pico 按 run 真源核所传事件全部属于该演练校 run，再用绑定参数按 school_id、事件 ID 以及 `kind='debit' AND billed_to='member'` 查原始行。PostgreSQL 连接强制只读事务和查询超时，积分只转数据库原始 decimal 文本，不重新计价；缺行保持缺行。两个命令均限时，字段缺失、非法 JSON、源读取失败或超时均 stderr 报原因、非零退出。
 
 真实认证经edu登录→web-ticket→Pico免登Cookie→refresh；账单读取 `GET /api/pico/v1/usage/points`，生命周期读取tasks/run/events，取消经run/cancel。401只刷新重试一次；逐run采账从认证、钱包/积分HTTP到两个命令均共用min(本次宽限截止,守卫release_by)，不重置预算，截止后禁止请求且拒绝迟到结果；钱包必须HTTP 200可达，积分按Decimal精确相加，宽限期未结算/缺行记unknown。

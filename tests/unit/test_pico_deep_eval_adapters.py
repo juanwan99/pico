@@ -207,42 +207,41 @@ async def test_workspace_probe_and_residual_counts(adapter, pico_db, monkeypatch
             'workspace_idle': not value}
 
 
-async def test_close_checks_conversation_and_owner_before_any_destroy(adapter, pico_db, monkeypatch):
+async def test_close_checks_conversation_and_authenticated_destroy(adapter, pico_db, monkeypatch):
     from pico_orchestrator import sandbox_sidecar
     from pico_orchestrator.gateway import ToolError
     calls = []
     absent, foreign, still_present = set(), set(), [False]
+    destroyed = []
     async def sidecar(method, path, *, params):
         sid = path.split('/')[4]
         assert params == {'school_id': DRILL_SCHOOL_ID, 'membership_id': 'member-a'}
         calls.append((method, sid))
         if sid in foreign: raise ToolError('sandbox.forbidden', 'wrong owner')
         if sid in absent: raise ToolError('sandbox.session_not_found', 'absent')
-        if method == 'POST' and not still_present[0]: absent.add(sid)
+        if method == 'POST' and not still_present[0]:
+            absent.add(sid); destroyed.append(sid)
         return {'session_id': sid}
     monkeypatch.setattr(sandbox_sidecar, 'sidecar_json', sidecar)
     def request(sids, conv='conv-a'):
         return {'action': 'close_sandbox', 'conversation_id': conv, 'session_ids': sids}
     for req in [request(['session-other']), request(['session-a'], 'conv-other'),
-                request(['session-b']), request(['session-a'], 'missing')]:
+                request(['session-b']), request(['session-a'], 'missing'),
+                request(['session-a', 'session-b'])]:
         with pytest.raises(ValueError): await adapter.pico_data(req, DRILL_SCHOOL_ID)
     assert calls == []
-    foreign.add('session-a2')
-    with pytest.raises(ToolError):
-        await adapter.pico_data(request(['session-a', 'session-a2']), DRILL_SCHOOL_ID)
-    assert calls == [('GET', 'session-a'), ('GET', 'session-a2')]
-    calls.clear(); foreign.clear()
     foreign.add('session-a')
     with pytest.raises(ToolError): await adapter.pico_data(request(['session-a']), DRILL_SCHOOL_ID)
-    assert all(method == 'GET' for method, sid in calls)
+    assert calls == [('POST', 'session-a')]
+    assert destroyed == []  # The destroy endpoint checks school/member before mutation.
     foreign.clear(); calls.clear()
     assert await adapter.pico_data(request(['session-a']), DRILL_SCHOOL_ID) == {
         'session-a': {'absent': True}}
-    assert calls == [('GET', 'session-a'), ('POST', 'session-a'), ('GET', 'session-a')]
+    assert calls == [('POST', 'session-a'), ('GET', 'session-a')]
     calls.clear()
     assert await adapter.pico_data(request(['session-a']), DRILL_SCHOOL_ID) == {
         'session-a': {'absent': True}}
-    assert calls == [('GET', 'session-a')]
+    assert calls == [('POST', 'session-a'), ('GET', 'session-a')]
     absent.clear(); still_present[0] = True
     with pytest.raises(RuntimeError): await adapter.pico_data(request(['session-a']), DRILL_SCHOOL_ID)
 
@@ -250,7 +249,7 @@ async def test_close_checks_conversation_and_owner_before_any_destroy(adapter, p
 def test_container_mount_probe(adapter, monkeypatch):
     responses = ['box-a\nbox-b\n', json.dumps([
         {'Id': 'box-a', 'Config': {'Labels': {'pico.ws.run': 'run-a'}},
-         'Mounts': [{'Destination': '/workspace', 'Source': '/root/school/member/conv'}]},
+         'Mounts': [{'Destination': '/workspace', 'Source': '/root/school/member/conv'}]}]), json.dumps([
         {'Id': 'box-b', 'Config': {'Labels': {'pico.ws.run': 'run-b'}},
          'Mounts': [{'Destination': '/workspace', 'Source': '/root/other/member/conv'}]},
     ])]
@@ -386,3 +385,69 @@ def test_missing_raw_event_fields_fail(adapter, monkeypatch, field):
     monkeypatch.setattr(adapter, 'read_pico', lambda request: {'events': [bad]})
     with pytest.raises(ValueError):
         adapter.probe({'action': 'usage_events', 'run_id': 'run'})
+
+
+@pytest.mark.parametrize('state', ['gone', 'present', 'recheck_timeout'])
+def test_review_container_removal_is_rechecked(adapter, monkeypatch, state):
+    calls = []
+    own = {'Id': 'box-own', 'Config': {'Labels': {'pico.ws.run': 'run-a'}},
+           'Mounts': [{'Destination': '/workspace', 'Source': '/ws/school/member/conv'}]}
+    def run(args, **kw):
+        calls.append(args)
+        if args[1] == 'inspect':
+            if 'box-other' in args:
+                return NS(returncode=1, stdout='', stderr='container disappeared or inspect failed')
+            return NS(returncode=0, stdout=json.dumps([own]), stderr='')
+        if 'id=box-other' in args:
+            if state == 'recheck_timeout': raise subprocess.TimeoutExpired(args, 25)
+            return NS(returncode=0, stdout='' if state == 'gone' else 'box-other', stderr='')
+        assert args == ['docker', 'ps', '-aq', '--filter', 'label=pico.ws=1']
+        return NS(returncode=0, stdout='box-own\nbox-other\n', stderr='')
+    monkeypatch.setattr(adapter.subprocess, 'run', run)
+    if state == 'gone':
+        assert adapter.container_runs('school/member/conv') == {'box-own': 'run-a'}
+    else:
+        with pytest.raises(subprocess.TimeoutExpired if state == 'recheck_timeout' else RuntimeError):
+            adapter.container_runs('school/member/conv')
+    assert ['docker', 'ps', '-aq', '--filter', 'id=box-other'] in calls
+    assert all(len(args) == 3 for args in calls if args[1] == 'inspect')
+
+
+@pytest.mark.parametrize('state', ['expired', 'already_absent', 'other_school', 'other_member'])
+async def test_review_close_without_screenshot_get(adapter, pico_db, monkeypatch, state):
+    import time
+
+    from pico_orchestrator.gateway import ToolError
+    from sandbox_worker import runtime as module
+
+    runtime, closed, synced = module.SandboxRuntime(), [], []
+    async def close(): closed.append('session-a')
+    async def save_login(*args, **kw): return None
+    async def sync(session):
+        synced.append(session.session_id)
+        if closed: raise RuntimeError('screenshot of closed page after TTL purge')
+    monkeypatch.setattr(runtime, '_save_login', save_login)
+    monkeypatch.setattr(runtime, '_sync', sync)
+    window = module.SandboxWindow('window-a', 'browser', NS(close=close))
+    session = module.SandboxSession(
+        session_id='session-a', school_id=DRILL_SCHOOL_ID, membership_id='member-a',
+        run_id='run-a', workspace_id='workspace-a', url='', title='', h1='',
+        screenshot_png=b'', created_at=time.time() - module.SESSION_TTL_S - 1,
+        windows=[window])
+    if state == 'other_school': session.school_id = 'other-school'
+    if state == 'other_member': session.membership_id = 'member-b'
+    if state != 'already_absent': runtime._sessions['session-a'] = session
+    monkeypatch.setattr(module, 'RUNTIME', runtime)
+    monkeypatch.setenv('PICO_SANDBOX_URL', 'embedded')
+    request = {'action': 'close_sandbox', 'conversation_id': 'conv-a', 'session_ids': ['session-a']}
+    if state in {'other_school', 'other_member'}:
+        with pytest.raises(ToolError) as error:
+            await adapter.pico_data(request, DRILL_SCHOOL_ID)
+        assert error.value.code == 'sandbox.forbidden'
+        assert runtime._sessions['session-a'] is session
+        assert closed == []
+    else:
+        assert await adapter.pico_data(request, DRILL_SCHOOL_ID) == {'session-a': {'absent': True}}
+        assert runtime._sessions == {}
+        assert closed == (['session-a'] if state == 'expired' else [])
+    assert synced == []
