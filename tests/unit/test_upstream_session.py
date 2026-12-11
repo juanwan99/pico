@@ -153,7 +153,7 @@ async def test_exam_paper_reads_have_their_own_slots(monkeypatch: pytest.MonkeyP
 
 @pytest.mark.asyncio
 async def test_handwriting_reads_never_reach_aiproxy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Live env (10-26): every model failing, a pico-ocr read still never tries AIProxy.
+    """#1630: pico-ocr exhausts its budget on the configured model, never AIProxy.
 
     AIProxy (gpt-5.6-sol) banned the key on 10-18 for one-shot calls; a read is one.
     """
@@ -185,7 +185,7 @@ async def test_handwriting_reads_never_reach_aiproxy(monkeypatch: pytest.MonkeyP
     ):
         [p async for p in provider.stream_chat("读这道题", model="pico-ocr", thinking=False)]
     models = [m for m, _ in tried]
-    assert models == ["gemini-3.8-flash", "deepseek-flash", "grok-4.6"]
+    assert models == ["gemini-3.8-flash"] * upstream.CALL_BUDGET
     assert "gpt-5.6-sol" not in models
     assert all(own for _, own in tried)
 
