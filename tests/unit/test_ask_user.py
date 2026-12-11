@@ -104,7 +104,7 @@ async def test_park_resolves_on_answer() -> None:
     assert pending("run-ask") is None
 
 
-async def test_park_timeout_is_error_not_answer() -> None:
+async def test_park_timeout_reports_unanswered_without_choosing() -> None:
     events: list[tuple[str, dict]] = []
 
     async def emit(kind: str, payload: dict) -> None:
@@ -117,12 +117,15 @@ async def test_park_timeout_is_error_not_answer() -> None:
         emit,
         timeout=0.05,
     )
-    assert out["ok"] is False
-    assert out["error"] == "timeout"
+    assert out["answered"] is False
+    assert out["pending"] is True
+    assert "answer" not in out
+    assert "error" not in out
+    assert "按最稳妥、事后最容易改的做法继续" in out["note"]
     kinds = [item[0] for item in events]
     assert "ui.prompt.begin" in kinds
     assert events[-1][0] == "ui.prompt.end"
-    assert events[-1][1]["text"] == "超时未选"
+    assert events[-1][1]["text"] == "没等到回答，先往下做了"
     assert pending("run-to") is None
 
 
@@ -156,13 +159,13 @@ async def test_second_park_on_new_run_ignores_old_answer() -> None:
     assert pending("run-new") is None
 
 
-def test_hitl_timeout_flag_covers_tool_ask() -> None:
+def test_hitl_timeout_flag_only_covers_plan_confirmation() -> None:
     assert _hitl_ask_timed_out(type("T", (), {})()) is False
-    assert _hitl_ask_timed_out(type("T", (), {"ask_timed_out": True})()) is True
+    assert _hitl_ask_timed_out(type("T", (), {"ask_timed_out": True})()) is False
     assert _hitl_ask_timed_out(type("T", (), {"plan_ask_timed_out": True})()) is True
 
 
-async def test_ask_user_timeout_is_http_409_not_200() -> None:
+async def test_ask_user_unanswered_result_is_http_200() -> None:
     from unittest.mock import AsyncMock, patch
 
     from pico_orchestrator.tools_builtin import build_default_gateway
@@ -184,14 +187,12 @@ async def test_ask_user_timeout_is_http_409_not_200() -> None:
             self.membership_id = "member-a"
             self.scopes = ["ai:run"]
 
-    hooks: list[bool] = []
     server = ToolServer(
         principal=_Principal(),
         gateway=build_default_gateway(_Store()),  # type: ignore[arg-type]
-        run_id="ask-409",
+        run_id="ask-200",
     )
-    server.ask_timeout_hook = lambda: hooks.append(True)
-    parked = {"ok": False, "error": "timeout"}
+    parked = {"answered": False, "pending": True, "question": "哪一步？", "note": "继续"}
     await server.start()
     try:
         import json as _json
@@ -220,11 +221,12 @@ async def test_ask_user_timeout_is_http_409_not_200() -> None:
     finally:
         await server.stop()
 
-    assert status == 409
-    assert payload.get("ok") is False
-    assert payload.get("code") == "ask.timeout"
-    assert server.ask_timed_out is True
-    assert hooks
+    assert status == 200
+    assert payload["ok"] is True
+    assert payload["result"] == parked
+    assert server.unanswered_asks == ["哪一步？"]
+    assert not hasattr(server, "ask_timed_out")
+    assert not hasattr(server, "ask_timeout_hook")
 
 
 async def test_cancel_drops_pending() -> None:

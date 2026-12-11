@@ -368,8 +368,10 @@ async def _drain(gen) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_ocr_uses_school_config_despite_mark_down_and_hot_switch(
-    relay: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("role", "lane"), [("ocr", OCR_LANE), ("score", "pico-fast"),
+                                           ("score", "pico-deep")])
+async def test_grading_uses_school_config_despite_mark_down_and_hot_switch(
+    relay: Path, monkeypatch: pytest.MonkeyPatch, role: str, lane: str,
 ) -> None:
     from types import SimpleNamespace
 
@@ -378,7 +380,7 @@ async def test_ocr_uses_school_config_despite_mark_down_and_hot_switch(
     monkeypatch.setenv("PICO_BRAIN_FALLBACKS", "deepseek-flash,grok-4.6")
     _write(relay, {
         "default": {"ocr": "gemini-3.8-flash", "score": "gemini-3.8-flash"},
-        "schools": {"g26": {"ocr": "gemini-3.6-flash"}},
+        "schools": {"g26": {role: "gemini-3.6-flash"}},
     })
     brain_ha.mark_down("gemini-3.8-flash")
     brain_ha.mark_down("gemini-3.6-flash")
@@ -400,25 +402,22 @@ async def test_ocr_uses_school_config_despite_mark_down_and_hot_switch(
     monkeypatch.setattr(provider, "_llm_client", client)
     for school in ("g26", "fengxi"):
         with grading_scope(school):
-            assert await _drain(provider.stream_chat("转写", model=OCR_LANE)) == ["ok"]
-    _write(relay, {"default": {"ocr": "gemini-3.6-flash", "score": "gemini-3.8-flash"}})
+            assert await _drain(provider.stream_chat("阅卷", model=lane)) == ["ok"]
+    _write(relay, {"default": {role: "gemini-3.6-flash"}})
     with grading_scope("fengxi"):
-        assert await _drain(provider.stream_chat("转写", model=OCR_LANE)) == ["ok"]
-    # Scoring and sidebar chat still use the existing fallback sorting.
-    with grading_scope("fengxi"):
-        assert await _drain(provider.stream_chat("评分", model="pico-fast")) == ["ok"]
+        assert await _drain(provider.stream_chat("阅卷", model=lane)) == ["ok"]
+    # Leaving the grading scope restores sidebar chat's fallback sorting.
     assert await _drain(provider.stream_chat("聊天", model="pico-fast")) == ["ok"]
     assert calls == [
         ("sk-grading", "gemini-3.6-flash"),
         ("sk-grading", "gemini-3.8-flash"),
         ("sk-grading", "gemini-3.6-flash"),
-        ("sk-grading", "deepseek-flash"),
         ("sk-chat", "deepseek-flash"),
     ]
 
 
 @pytest.mark.asyncio
-async def test_score_still_fails_over_when_primary_channel_dies(
+async def test_non_grading_chat_still_fails_over_when_primary_channel_dies(
     relay: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
@@ -426,6 +425,7 @@ async def test_score_still_fails_over_when_primary_channel_dies(
     from pico_orchestrator import provider
 
     monkeypatch.setenv("PICO_BRAIN_FALLBACKS", "deepseek-flash,grok-4.6")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "gemini-3.8-flash")
     _write(relay, {"default": {"score": "gemini-3.8-flash"}})
     calls: list[str] = []
 
@@ -445,7 +445,77 @@ async def test_score_still_fails_over_when_primary_channel_dies(
     monkeypatch.setattr(
         provider, "_llm_client", lambda _cfg: SimpleNamespace(chat=SimpleNamespace(completions=api)),
     )
-    with grading_scope("g26"):
-        assert await _drain(provider.stream_chat("评分", model="pico-fast")) == ["ok"]
+    assert current_grading_school() is None
+    finish: dict = {}
+    assert await _drain(provider.stream_chat("聊天", model="pico-fast", finish_out=finish)) == ["ok"]
     assert calls == ["gemini-3.8-flash", "deepseek-flash"]
-    assert not brain_ha.is_down("gemini-3.8-flash")
+    assert finish["model"] == "deepseek-flash"
+    assert brain_ha.is_down("gemini-3.8-flash")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config", [None, {}])
+async def test_score_without_file_or_override_stays_on_resolved_model(
+    relay: Path, monkeypatch: pytest.MonkeyPatch, config: dict | None,
+) -> None:
+    from types import SimpleNamespace
+
+    from pico_orchestrator import provider, upstream
+
+    if config is not None:
+        _write(relay, config)
+    monkeypatch.setenv("PICO_BRAIN_FALLBACKS", "gemini-3.8-flash")
+    calls: list[str] = []
+
+    async def create(**kwargs):
+        calls.append(kwargs["model"])
+        raise RuntimeError("no available channel for model")
+
+    api = SimpleNamespace(create=create)
+    monkeypatch.setattr(
+        provider, "_llm_client", lambda _cfg: SimpleNamespace(chat=SimpleNamespace(completions=api)),
+    )
+    with grading_scope("g26"), pytest.raises(RuntimeError):
+        await _drain(provider.stream_chat("评分", model="pico-fast"))
+    assert calls == ["deepseek-flash"] * upstream.CALL_BUDGET
+
+
+@pytest.mark.asyncio
+async def test_concurrent_schools_keep_their_own_score_model(
+    relay: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from pico_orchestrator import provider
+
+    _write(relay, {
+        "default": {"score": "gemini-3.8-flash"},
+        "schools": {"g26": {"score": "gemini-3.6-flash"}},
+    })
+    monkeypatch.setenv("PICO_BRAIN_FALLBACKS", "deepseek-flash")
+    brain_ha.mark_down("gemini-3.8-flash")
+    brain_ha.mark_down("gemini-3.6-flash")
+
+    async def create(**kwargs):
+        async def stream():
+            await asyncio.sleep(0)
+            yield SimpleNamespace(usage=None, choices=[SimpleNamespace(
+                delta=SimpleNamespace(content=kwargs["model"]), finish_reason="stop",
+            )])
+
+        return stream()
+
+    api = SimpleNamespace(create=create)
+    monkeypatch.setattr(
+        provider, "_llm_client", lambda _cfg: SimpleNamespace(chat=SimpleNamespace(completions=api)),
+    )
+
+    async def score(school):
+        with grading_scope(school):
+            return await _drain(provider.stream_chat("评分", model="pico-fast"))
+
+    assert await asyncio.gather(score("g26"), score("fengxi")) == [
+        ["gemini-3.6-flash"], ["gemini-3.8-flash"],
+    ]
+    assert current_grading_school() is None

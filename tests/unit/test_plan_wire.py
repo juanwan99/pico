@@ -298,7 +298,7 @@ async def test_plan_ask_timeout_fails_run_not_succeeded() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ask_user_timeout_fails_run_not_succeeded() -> None:
+async def test_legacy_tool_ask_flag_no_longer_fails_run() -> None:
     from pico_orchestrator.true_pi.client import FakeTransport
 
     events: list[tuple[str, dict[str, Any]]] = []
@@ -320,6 +320,7 @@ async def test_ask_user_timeout_fails_run_not_succeeded() -> None:
         ],
         assistant_text="我先问一下",
     )
+    # #1605 intentionally reverses #846 for preference asks only.
     transport.ask_timed_out = True
     result = await run_true_pi_agent(
         prompt="帮我看看",
@@ -329,11 +330,10 @@ async def test_ask_user_timeout_fails_run_not_succeeded() -> None:
         caps=RunCaps(plan_on=False, min_artifacts=0, max_seconds=8),
         transport=transport,
     )
-    assert result.status == "failed"
-    assert "超时未选" in (result.error or "")
+    assert result.status == "succeeded"
+    assert result.error is None
     codes = [p.get("code") for k, p in events if k in {"run.error", "run.status"}]
-    assert "ask.timeout" in codes
-    assert not any(p.get("status") == "succeeded" for k, p in events if k == "run.status")
+    assert "ask.timeout" not in codes
 
 
 @pytest.mark.asyncio
