@@ -10,7 +10,7 @@
 {"src": "event", "id": "{{event:10}}", "run_id": "{{run:1}}", "seq": 10, "type": "agent.step", "payload": {"step": 2, "phase": "model", "runtime": "pi-true"}, "created_at": 0}
 {"src": "event", "id": "{{event:11}}", "run_id": "{{run:1}}", "seq": 11, "type": "agent.step", "payload": {"phase": "turn_end", "step": 2, "usage": {"prompt_tokens": 100, "input_tokens": 100, "completion_tokens": 10, "output_tokens": 10, "total_tokens": 110, "cached_tokens": 0, "cache_write_tokens": 0, "reasoning_tokens": 0}, "runtime": "pi-true"}, "created_at": 0}
 {"src": "event", "id": "{{event:12}}", "run_id": "{{run:1}}", "seq": 12, "type": "agent.end", "payload": {"will_retry": false, "runtime": "pi-true"}, "created_at": 0}
-{"src": "event", "id": "{{event:13}}", "run_id": "{{run:1}}", "seq": 13, "type": "agent.settled", "payload": {"source": "agent_end", "runtime": "pi-true"}, "created_at": 0}
+{"src": "event", "id": "{{event:13}}", "run_id": "{{run:1}}", "seq": 13, "type": "agent.settled", "payload": {"source": "agent_settled", "runtime": "pi-true"}, "created_at": 0}
 {"src": "event", "id": "{{event:14}}", "run_id": "{{run:1}}", "seq": 14, "type": "run.resume", "payload": {"attempt": 1, "max": 3, "reason": "terminated", "text": "正在重试（第 1 次）", "wait_seconds": 0.0, "runtime": "pi-true"}, "created_at": 0}
 {"src": "event", "id": "{{event:15}}", "run_id": "{{run:1}}", "seq": 15, "type": "run.status", "payload": {"status": "running", "runtime": "pi-true"}, "created_at": 0}
 {"src": "event", "id": "{{event:16}}", "run_id": "{{run:1}}", "seq": 16, "type": "agent.step", "payload": {"step": 3, "phase": "model", "runtime": "pi-true"}, "created_at": 0}

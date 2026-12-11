@@ -39,7 +39,10 @@ EventEmitter = Callable[[str, dict[str, Any]], Awaitable[None]]
 
 COMPACTION_HUMAN = "在整理上文"
 COMPACTION_END_HUMAN = "已压缩"
-COMPACTION_FAIL_HUMAN = "压缩失败"
+COMPACTION_FAIL_HUMAN = "整理上文没成功"
+COMPACTION_SKIP_HUMAN = "整理上文没成功，接着做"
+COMPACTION_ABORT_HUMAN = "整理上文被中断"
+EMPTY_SUMMARY_ERROR = "Compaction summary is empty"
 UI_WAIT_HUMAN = "在等你选"
 EMPTY_RESPONSE_ERROR = "Pi agent received empty model response"
 _PLAN_INTERNAL_CUSTOM = frozenset(
@@ -100,6 +103,10 @@ class EventMapState:
     look_cap_steered: bool = False
     # pico#1297: paths the model opened with read (attachments included).
     read_paths: list[str] = field(default_factory=list)
+    # pico#1602: Pi may compact and retry an error / length turn after agent_end.
+    awaiting_settled: bool = False
+    # A compaction that cannot be gone on from (overflow recovery failed, empty summary).
+    compaction_fatal: str = ""
 
     def look_call(self, tool: str, args: dict[str, Any]) -> None:
         """Count a look the way true_pi_bridge/look-cap.ts does (keep identical)."""
@@ -277,9 +284,12 @@ async def map_event(
     kind = event.type
     raw = event.raw
     if state.awaiting_start:
-        if kind != "agent_start":
+        if kind == "agent_start":
+            state.awaiting_start = False
+        # pico#1602: compaction passes. Pi may compact the session before the new
+        # prompt's agent_start; an empty summary there must still stop the run.
+        elif kind not in {"compaction_start", "compaction_end"}:
             return
-        state.awaiting_start = False
     tag = {"runtime": RUNTIME_LABEL}
     if shadow:
         tag["shadow"] = True
@@ -291,6 +301,7 @@ async def map_event(
 
     if kind == "agent_start":
         state.started = True
+        state.awaiting_settled = False
         state.event_kinds.append("run.status")
         await emit("run.status", {"status": "running", **tag})
         return
@@ -464,21 +475,38 @@ async def map_event(
         # Streaming deltas — do not accumulate monologue into final_parts.
         return
 
-    if kind in {"compaction_start", "compaction_end", "compaction_failed"}:
-        if kind.endswith("failed"):
-            phase = "failed"
-            text = COMPACTION_FAIL_HUMAN
-        elif kind.endswith("start"):
-            phase = "begin"
-            text = COMPACTION_HUMAN
+    if kind in {"compaction_start", "compaction_end"}:
+        result = raw.get("result") if isinstance(raw.get("result"), dict) else {}
+        reason = str(raw.get("reason") or "")
+        error = str(raw.get("errorMessage") or "")
+        fatal = False
+        if kind == "compaction_start":
+            phase, text = "begin", COMPACTION_HUMAN
+        elif raw.get("aborted"):
+            # Stopped mid-compaction: the stop path ends the run, not this event.
+            phase, text = "failed", COMPACTION_ABORT_HUMAN
+        elif error:
+            # Pi 0.84.4 reports a failed compaction as compaction_end with no result.
+            # Overflow after this run's error / length agent_end: Pi gives up on the
+            # turn. Threshold, or Pi's check of the session's last turn before a
+            # prompt (the prompt is sent anyway): the run goes on.
+            fatal = reason == "overflow" and state.awaiting_settled
+            phase, text = "failed", COMPACTION_FAIL_HUMAN if fatal else COMPACTION_SKIP_HUMAN
+        elif "summary" in result and not str(result.get("summary") or "").strip():
+            # Pi rejects only error / length summaries; an empty one replaces the past.
+            phase, text, fatal = "failed", COMPACTION_FAIL_HUMAN, True
+            reason, error = "empty_summary", EMPTY_SUMMARY_ERROR
         else:
-            phase = "end"
-            text = COMPACTION_END_HUMAN
+            phase, text = "end", COMPACTION_END_HUMAN
         state.event_kinds.append(f"compaction.{phase}")
         payload = {**tag, "source": "true-pi", "text": text}
-        if raw.get("reason"):
-            payload["reason"] = raw.get("reason")
-        result = raw.get("result") if isinstance(raw.get("result"), dict) else {}
+        if reason:
+            payload["reason"] = reason
+        if phase == "failed":
+            payload["error"] = error[:200]
+            payload["fatal"] = fatal
+            if fatal:
+                state.compaction_fatal = error
         details = result.get("details") if isinstance(result.get("details"), dict) else {}
         # Official Pi CompactionDetails (read/modified files). Pass through only.
         for key in ("readFiles", "modifiedFiles"):
@@ -490,6 +518,11 @@ async def map_event(
             payload["firstKeptEntryId"] = str(kept)
         if "willRetry" in raw:
             payload["will_retry"] = bool(raw.get("willRetry"))
+        if phase == "end" and raw.get("willRetry"):
+            # Overflow recovery: Pi dropped the failed turn and runs it again, so
+            # nothing ended is waiting to land (a stream cut now is stream_closed).
+            state.provider_error = None
+            state.awaiting_settled = False
         await emit(f"compaction.{phase}", payload)
         # Process strip / timeline already show 在整理上文 / 已压缩. Do not write
         # it into message.delta — that becomes the product bubble and looks like amnesia.
@@ -573,10 +606,13 @@ async def map_event(
         # willRetry=true means auto-retry follows — do not settle yet.
         will_retry = bool(raw.get("willRetry"))
         packed = raw.get("messages")
+        stop = ""
         if isinstance(packed, list):
             for item in packed:
                 if isinstance(item, dict):
                     _record_assistant_turn(state, msg=item, raw=item)
+                    if item.get("role") == "assistant":
+                        stop = str(item.get("stopReason") or "").lower()
                     if not state.thinking_emitted:
                         thought = thinking_from_message(item)
                         if thought:
@@ -595,6 +631,12 @@ async def map_event(
         await emit("agent.end", {"will_retry": will_retry, **tag})
         if not will_retry:
             _settle_assistant_turn(state)
+            if stop in {"error", "length"} and not raw.get("runnerCode"):
+                # Pi reads the same last assistant message: it may compact and retry
+                # it (overflow recovery), then agent_settled says it is done.
+                # A runnerCode end is Pico's own, sent once the box is stopped.
+                state.awaiting_settled = True
+                return
             state.event_kinds.append("agent.settled")
             await emit("agent.settled", {"source": "agent_end", **tag})
             state.settled = True
@@ -602,6 +644,7 @@ async def map_event(
 
     if kind == "agent_settled":
         # Newer pi versions may emit agent_settled after retries/compactions.
+        state.awaiting_settled = False
         _settle_assistant_turn(state)
         state.event_kinds.append("agent.settled")
         await emit("agent.settled", {"source": "agent_settled", **tag})

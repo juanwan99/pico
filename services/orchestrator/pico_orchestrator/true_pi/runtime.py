@@ -115,6 +115,8 @@ SAME_STEP_STEER = (
     "你刚才连着两次用同样的参数调了 {tool}，结果一样。"
     "别再原样重复：换个做法，或者直接交付并说明卡在哪。"
 )
+# pico#1602: Pi's overflow recovery failed, or a compaction left an empty summary.
+COMPACTION_FAIL_CODE = "context.compaction_failed"
 
 
 def _same_key(value: Any) -> str:
@@ -411,6 +413,9 @@ async def run_true_pi_agent(
             # pi-runner named the cause (box killed, restart, limit): the next
             # model would land in the same place (#1595).
             or (last.code or "").startswith("runner.")
+            # The session lost its past (empty summary) or overflows for any model;
+            # its connection / upstream words must not read as a fail-over (pico#1602).
+            or last.code == COMPACTION_FAIL_CODE
             or not should_failover(last, first=i == 0, relay=upstream.upstream_error(rid))
         ):
             await gate.finish()
@@ -1293,6 +1298,13 @@ async def _run_true_pi_once(
                             getattr(transport, "plan_execute_pending", False)
                         ),
                     )
+                    if event.type == "compaction_end" and event.raw.get("willRetry") and ends:
+                        # Pi runs the overflowed turn again: its agent_end was not a plan end.
+                        ends -= 1
+                        transport.plan_first_held_at = None
+                        if ends:
+                            # It was the Execute turn: wait for its end again, no empty-plan grace.
+                            transport.plan_execute_pending = True
                     transport.plan_agent_ends = ends
                     if hold:
                         state.settled = False
@@ -1319,7 +1331,7 @@ async def _run_true_pi_once(
                             await emit("run.look_cap", {"capped": state.look_capped, **tag})
                         except Exception as exc:  # noqa: BLE001 — a missed reminder never fails a run
                             logger.warning("true_pi look cap steer failed: %s", type(exc).__name__)
-                    if state.settled or state.same_step:
+                    if state.settled or state.same_step or state.compaction_fatal:
                         if live is not None:
                             live.open = False
                         break
@@ -1394,6 +1406,8 @@ async def _run_true_pi_once(
                         # with no next model (#1339). The wall clock still bounds it.
                         and not state.thinking_emitted
                         and not state.failover_error
+                        # Pi's overflow summary call: the model already answered.
+                        and not state.awaiting_settled
                         and request_at is not None
                         and loop.time() - request_at >= stall_switch_s
                     ):
@@ -1451,7 +1465,21 @@ async def _run_true_pi_once(
                                 tag=tag,
                             )
                     # Checked right before consumer.done(): no await in between, so a
-                    # consumer that stopped on the same step is never missed.
+                    # consumer that stopped on these is never missed.
+                    if state.compaction_fatal:
+                        # Before provider_error: the overflow error words go in the reason.
+                        logger.warning("true_pi compaction failed run_id=%s %s", rid, state.compaction_fatal)
+                        await _abort_run(closing=True, code=COMPACTION_FAIL_CODE)
+                        await salvage_failed_attempt()
+                        return await _failed(
+                            emit,
+                            code=COMPACTION_FAIL_CODE,
+                            reason=" | ".join(filter(None, [state.compaction_fatal, state.provider_error])),
+                            state=state,
+                            principal=principal,
+                            tag=tag,
+                            has_deliverable=count_write_tool_successes(state.tool_results) > 0,
+                        )
                     if state.same_step:
                         logger.warning(
                             "true_pi same step run_id=%s tool=%s x%s", rid, state.same_step, SAME_STEP_LIMIT
@@ -1473,6 +1501,8 @@ async def _run_true_pi_once(
                     # never started, Pi is idle. Land instead of waiting 3600s.
                     if (
                         not state.settled
+                        # Pi may still compact and run the overflowed turn again.
+                        and not state.awaiting_settled
                         and int(getattr(transport, "plan_agent_ends", 0) or 0) >= 1
                         and not bool(getattr(transport, "plan_execute_pending", False))
                     ):
@@ -1805,6 +1835,10 @@ async def _run_true_pi_once(
                 int(getattr(transport, "plan_agent_ends", 0) or 0) >= 1
                 and not bool(getattr(transport, "plan_execute_pending", False))
             ):
+                state.settled = True
+            elif state.awaiting_settled:
+                # Ended after an error / length agent_end, before agent_settled: land
+                # as that agent_end did before pico#1602 (its error, not stream_closed).
                 state.settled = True
             else:
                 await salvage_failed_attempt()
