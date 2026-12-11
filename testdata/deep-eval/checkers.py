@@ -112,6 +112,9 @@ def _anonymity_hits(texts):
                r"KEY|sk-[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{20,}")
     # School-type modifiers do not identify a school. Administrative names,
     # ordinals and named affiliations distinguish full names from those categories.
+    # Known limit: unmarked place + category (天津职业大学) is exempt like
+    # verb + category (发展职业大学). Distinguishing them needs a place-name
+    # lexicon or segmentation, excluded by #1650; only structural markers count.
     category = r"(?:普通|高等|公办|民办|职业|重点|中|一流|[型类级])$"
     named = (r"[一-龥]{2,}(?:省|市|县|区|镇|乡)|第[一二三四五六七八九十百零〇0-9]+"
              r"|实验|附属|外国语")

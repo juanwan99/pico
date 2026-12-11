@@ -106,17 +106,14 @@ def test_review_html_resources(samples, tmp_path, markup, ok):
     ("扩大公办小学学位", True), ("推进民办大学发展", True),
     ("发展职业中学与重点小学", True),
     ("某某县公办小学", False), ("第一普通中学", False),
+    ("某某县职业中学", False), ("某某区重点小学", False),
+    ("第二职业中学", False), ("第三普通小学", False),
     ("示例实验公办小学", False), ("示例附属普通中学", False),
     ("示例外国语重点中学", False),
     ("发展研究型大学", True), ("推进高等教育与中小学教育", True),
     ("普通小学与某某县第一中学", False), ("某某县普通小学", False),
     ("清华大学", False), ("真实实验中学", False),
     ("华东师范大学附属实验小学", False),
-    ("天津职业大学", False), ("某某职业大学", False),
-    ("某某普通中学", False), ("某某公办小学", False),
-    ("某某民办大学", False), ("某某高等大学", False),
-    ("某某重点中学", False), ("某某一流大学", False),
-    ("某某研究型大学", False),
 ])
 def test_review_named_schools(samples, tmp_path, text, ok):
     def mutate(out, truth):

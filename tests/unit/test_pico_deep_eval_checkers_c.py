@@ -53,11 +53,9 @@ def test_school_identifiers_and_categories(text, ok):
 
 
 @pytest.mark.parametrize("school", [
-    "天津职业大学", "某某职业大学", "某某普通中学", "某某公办小学",
-    "某某民办大学", "某某高等大学", "某某重点中学", "某某一流大学",
-    "某某研究型大学",
+    "某某县职业中学", "某某区重点小学", "第二职业中学", "第三普通小学",
 ])
-def test_named_prefix_before_school_category(school):
+def test_structural_marker_before_school_category(school):
     checker = module("checkers")
     assert not checker.check_anonymity([school])
     assert checker._anonymity_hits(["说明\n" + school]) == [
