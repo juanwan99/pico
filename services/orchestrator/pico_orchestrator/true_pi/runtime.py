@@ -14,12 +14,13 @@ import math
 import os
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from pico_orchestrator.delivery_policy import named_outputs
 from pico_orchestrator.gateway import ArtifactStore, Principal
 from pico_orchestrator.pi_runtime import count_write_tool_successes
 from pico_orchestrator.provider import resolve_provider
@@ -998,7 +999,9 @@ async def _run_true_pi_once(
 
             try:
                 ws_before = await list_outputs(transport.runner.key)
-            except Exception as exc:  # noqa: BLE001
+            except Exception as exc:
+                if named_outputs(prompt):
+                    raise
                 logger.warning("true_pi runner outputs snapshot failed: %s", type(exc).__name__)
             outputs_since = float(getattr(caps, "outputs_since", 0) or 0)
             if outputs_since > 0:
@@ -1062,6 +1065,35 @@ async def _run_true_pi_once(
                 start_task.cancel()
         start_task.result()
         timing.mark("ready", loop.time())
+        required_outputs = named_outputs(prompt)
+        workspace_files_before: set[str] = set()
+        existing_files: set[str] = set()
+        if required_outputs:
+            from pico_orchestrator.llm_file_pass import turn_files
+            from pico_orchestrator.true_pi.self_check import (
+                CHECK_TIMEOUT_S,
+                box_check_command,
+                parse_box_report,
+            )
+
+            existing_files.update(f.filename for f in turn_files(rid))
+            if ws_on:
+                data = await client.bash(box_check_command(ws_before), timeout=CHECK_TIMEOUT_S)
+                report = parse_box_report(str(data.get("output") or ""))
+                if data.get("exitCode") not in (0, None) or report is None:
+                    raise TruePiClientError("读取交付核对的工作区文件失败")
+                workspace_files_before.update(report.get("names") or [])
+                workspace_files_before.update(report.get("others") or [])
+                existing_files.update(workspace_files_before)
+            if artifact_store is not None:
+                for name in required_outputs:
+                    row = await with_io_timeout(
+                        artifact_store.read(principal, artifact_id=None, title=name),
+                        what="read named input artifact",
+                    )
+                    if row is not None:
+                        existing_files.add(name)
+            required_outputs = named_outputs(prompt, existing_files)
         if not shadow:
             # pico#1318: the teacher's next message steers this turn instead of stopping it.
             live_key = teacher_steer.turn_key(
@@ -1090,6 +1122,8 @@ async def _run_true_pi_once(
                 or None,
                 # Which hands this run could actually call (receipt, not a schema).
                 "visible_tools": list(allowed),
+                # Actual pre-turn workspace evidence, also read by the API gate.
+                "workspace_files_before": sorted(workspace_files_before),
                 **tag,
             },
         )
@@ -1738,9 +1772,10 @@ async def _run_true_pi_once(
         check_facts: list[str] = []
         if (
             ws_on
-            and not toolless
+            and (not toolless or required_outputs)
             and not (
-                box_untouched()
+                not required_outputs
+                and box_untouched()
                 and state.final_parts
                 and not answer_claims_files(state.final_parts[-1])
             )
@@ -1750,6 +1785,7 @@ async def _run_true_pi_once(
             check_facts = await _self_check_now(
                 client, state, ws_before, rid, prompt,
                 artifact_store=artifact_store, principal=principal,
+                required_outputs=required_outputs,
             )
             if check_facts:
                 state.event_kinds.append("run.resume")
@@ -1778,6 +1814,7 @@ async def _run_true_pi_once(
                     check_facts = await _self_check_now(
                         client, state, ws_before, rid, prompt,
                         artifact_store=artifact_store, principal=principal,
+                        required_outputs=required_outputs,
                     )
         if state.visual_output:
             logger.info(
@@ -2165,6 +2202,7 @@ async def _self_check_now(
     *,
     artifact_store: ArtifactStore | None,
     principal: Principal,
+    required_outputs: Collection[str] = (),
 ) -> list[str]:
     """Check live outputs and the current run's delivered artifact titles."""
     from pico_orchestrator.true_pi.self_check import (
@@ -2182,11 +2220,15 @@ async def _self_check_now(
             client.bash(box_check_command(before), timeout=CHECK_TIMEOUT_S),
             CHECK_TIMEOUT_S + 2.0,
         )
-    except Exception as exc:  # noqa: BLE001 — a check that cannot run never blocks delivery
+    except Exception as exc:
+        if required_outputs:
+            raise
         logger.info("true_pi self_check skipped run_id=%s: %s", rid, type(exc).__name__)
         return []
     report = parse_box_report(str(data.get("output") or ""))
-    if report is None:
+    if data.get("exitCode") not in (0, None) or report is None:
+        if required_outputs:
+            raise TruePiClientError("读取交付核对的工作区文件失败")
         logger.info("true_pi self_check unreadable run_id=%s", rid)
         return []
     had = any(not os.path.basename(p).startswith(".") for p in (before or {}))
@@ -2201,7 +2243,8 @@ async def _self_check_now(
         else {}
     )
     facts = self_check_facts(
-        answer, report, had_files_before=had, asked=asked, artifact_titles=artifact_titles
+        answer, report, had_files_before=had, asked=asked, artifact_titles=artifact_titles,
+        required_outputs=required_outputs,
     )
     logger.info("true_pi self_check run_id=%s files=%s facts=%s", rid, len(report["files"]), len(facts))
     return facts

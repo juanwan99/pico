@@ -9,12 +9,13 @@ Used by:
 - ``services/api/app/openai_compat.py`` -> ``_finalize_run`` (interactive chat)
 - ``services/api/app/run_service.py``   -> ``_execute_run``  (retry / /v1/tasks / automation)
 
-T-HARNESS-SLIM: no prompt-word supervisor. Gates are assistant-claim vs disk
-and empty Office zip only.
+T-HARNESS-SLIM: no prompt-word supervisor. Gates compare explicit filenames
+and assistant claims with actual files, and reject empty Office zips.
 """
 
 from __future__ import annotations
 
+import json
 from contextvars import ContextVar
 from typing import Any
 
@@ -24,6 +25,7 @@ from pico_orchestrator.delivery_policy import (
     looks_like_clarification,
     looks_like_delivery_claim,
     looks_like_redelivery_claim,
+    named_outputs,
 )
 from pico_orchestrator.document_generators import office_shell_reason
 
@@ -88,6 +90,34 @@ async def _prior_user_artifact_count(session: Any, run: Any) -> int:
     return count_user_artifacts(list(rows))
 
 
+async def _named_input_titles(session: Any, run: Any) -> set[str]:
+    """Actual prior chat artifacts and uploads visible to this teacher."""
+    from sqlalchemy import and_, or_, select
+
+    from app.db import UPLOAD_TASK_PREFIX, ArtifactRow, TaskRow
+
+    task = await session.get(TaskRow, run.task_id)
+    if task is None:
+        return set()
+    stmt = select(ArtifactRow.title).join(TaskRow, ArtifactRow.task_id == TaskRow.id).where(
+        TaskRow.school_id == task.school_id,
+        TaskRow.membership_id == task.membership_id,
+        or_(ArtifactRow.run_id != run.id, ArtifactRow.run_id.is_(None)),
+        ArtifactRow.kind.notin_(("plan", "edu_excerpt", "kb_text")),
+    )
+    if task.conversation_id:
+        stmt = stmt.where(or_(
+            TaskRow.conversation_id == task.conversation_id,
+            and_(TaskRow.conversation_id.is_(None), or_(
+                ArtifactRow.origin == "upload",
+                and_(ArtifactRow.origin == "", TaskRow.title.startswith(UPLOAD_TASK_PREFIX)),
+            )),
+        ))
+    else:
+        stmt = stmt.where(TaskRow.id == task.id)
+    return {str(title) for title in (await session.execute(stmt)).scalars() if title}
+
+
 def _office_shell_failure(art_list: list[tuple[Any, ...]]) -> str | None:
     """If every docx or every pptx on this run is an empty shell, fail closed."""
     from app.artifact_store import decode_artifact_payload
@@ -132,9 +162,8 @@ async def apply_delivery_gate(
     """
     from sqlalchemy import select
 
-    from app.db import ArtifactRow, append_event
+    from app.db import ArtifactRow, EventRow, append_event
 
-    del user_prompt
     run_id = run.id
 
     art_rows = await session.execute(
@@ -160,6 +189,20 @@ async def apply_delivery_gate(
         [(kind, title, byte_size) for kind, title, byte_size, _inline, _enc in art_list]
     )
     prior_artifact_count = await _prior_user_artifact_count(session, run)
+    existing_files: set[str] = set()
+    if named_outputs(user_prompt or ""):
+        existing_files.update(await _named_input_titles(session, run))
+        # Runtime captures workspace files before Pi runs; the stopped box no longer
+        # tells us which files existed before this turn. Ledger titles stay the source
+        # for prior artifacts and uploads.
+        for payload in (await session.execute(
+            select(EventRow.payload_json).where(
+                EventRow.run_id == run_id, EventRow.type == "run.model"
+            )
+        )).scalars():
+            existing_files.update(json.loads(payload).get("workspace_files_before") or [])
+    required_outputs = named_outputs(user_prompt or "", existing_files)
+    missing = sorted(set(required_outputs) - set(titles))
 
     status = run.status
     if status in ("succeeded", "failed", "cancelled"):
@@ -170,7 +213,7 @@ async def apply_delivery_gate(
             {
                 "status": status,
                 "artifact_count": user_art_count,
-                "min_required": 0,
+                "min_required": len(required_outputs),
                 "titles": titles[:40],
                 "multi_deliverable": False,
                 "pipeline": False,
@@ -180,14 +223,14 @@ async def apply_delivery_gate(
                 "structure_item_count": 0,
                 "prior_artifact_count": prior_artifact_count,
                 "writers_visible": _turn_writers_visible.get(),
-                "ok": status == "succeeded",
+                "ok": status == "succeeded" and not missing,
                 "human_titles": titles[:40],
                 "note": (
                     "Prefer run.status + delivery.summary + artifact list over "
                     "client stream timeout alone. "
                     "Scripts: scripts/wait_delivery_summary.py. "
                     "Human lens: open files in app/browser; L0≠人类可用. "
-                    "min_required is never guessed from the user prompt."
+                    "min_required counts explicit filenames absent from existing inputs."
                 ),
             },
             commit=False,
@@ -204,7 +247,10 @@ async def apply_delivery_gate(
         and user_art_count == 0
         and not looks_like_clarification(final_text or "")
     )
-    if empty_turn and prior_artifact_count == 0 and looks_like_delivery_claim(final_text or ""):
+    if status == "succeeded" and missing:
+        run.status = "failed"
+        run.error = f"老师点名要交的 {'、'.join(missing)} 这一轮没有。"
+    elif empty_turn and prior_artifact_count == 0 and looks_like_delivery_claim(final_text or ""):
         run.status = "failed"
         run.error = (
             "本轮声称已交文件，但没有可下载的真文件。"

@@ -14,10 +14,33 @@ Office empty-shell fail-closed lives in document_generators.office_shell_reason.
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from dataclasses import dataclass
 
 # Titles that are bookkeeping, not user deliverables.
 _SKIP_TITLES = frozenset({"回复摘要", "工具产物"})
+
+# File syntax, not task vocabulary. URLs are references, never named outputs.
+_URL = re.compile(r"https?://[^\s<>`「」《》\"'，。；、]+", re.IGNORECASE)
+_FILE_NAME = re.compile(
+    r"[`「《“\"]([^`」》”\"\n/]+\.[a-zA-Z0-9]+)[`」》”\"]"
+    r"|([\w\-（()）]+(?:\.[\w\-（()）]+)*\.[a-zA-Z0-9]+)(?![\w.])"
+)
+
+
+def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str]:
+    """Names in this turn minus real inputs / prior files; no intent classification.
+
+    ``附件 <filename>`` lines are the sidebar's inline attachment records (#4018).
+    The callers supply actual workspace and ledger names, captured before the turn.
+    """
+    text = _URL.sub("", prompt or "")
+    existing = set(existing_files)
+    for line in text.splitlines():
+        if line.startswith("附件 "):
+            existing.update(m.group(1) or m.group(2) for m in _FILE_NAME.finditer(line[3:]))
+    return sorted({m.group(1) or m.group(2) for m in _FILE_NAME.finditer(text)} - existing)
+
 
 # D4: common typo extensions → canonical (workspace text path).
 EXTENSION_TYPO_FIX: dict[str, str] = {

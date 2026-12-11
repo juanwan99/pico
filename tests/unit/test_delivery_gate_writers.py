@@ -104,3 +104,145 @@ def test_box_turn_can_write_with_any_tool(monkeypatch) -> None:
     assert turn_writers(["web_search"], membership_id="m-1")
     # Toolless stays no even in the box: edu 细则 / JSON calls (#1335's 19 misfires).
     assert not turn_writers([], membership_id="m-1")
+
+
+@pytest.fixture
+async def named_gate():
+    from app.db import Base
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    try:
+        yield factory
+    finally:
+        await engine.dispose()
+
+
+async def _named_gate(factory, *, prompt, delivered=(), existing=(), workspace=(), status="succeeded"):
+    import base64
+    import io
+
+    import docx
+    import openpyxl
+    from app.db import ArtifactRow, EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from sqlalchemy import select
+
+    async with factory() as session:
+        session.add(TaskRow(id="current-task", school_id="s", membership_id="m",
+                            conversation_id="chat"))
+        run = RunRow(id="current", task_id="current-task", status=status)
+        session.add(run)
+        for i, item in enumerate(existing):
+            name, member, chat, uploaded = item
+            task = TaskRow(id=f"prior-task-{i}", school_id="s", membership_id=member,
+                           conversation_id=chat, title="edu-read · upload" if uploaded else "old")
+            session.add(task)
+            if not uploaded:
+                session.add(RunRow(id=f"prior-{i}", task_id=task.id, status="succeeded"))
+            session.add(ArtifactRow(task_id=task.id, run_id=None if uploaded else f"prior-{i}",
+                                    title=name, kind="file", inline="data", byte_size=4,
+                                    origin="upload" if uploaded else "pico"))
+        for name in delivered:
+            stream = io.BytesIO()
+            if name.endswith(".docx"):
+                document = docx.Document()
+                document.add_paragraph("这是一份有完整正文的测试报告。" * 30)
+                document.save(stream)
+            elif name.endswith(".xlsx"):
+                book = openpyxl.Workbook()
+                book.active.append(["成绩", 90])
+                book.save(stream)
+            else:
+                stream.write(b"<html><body>report</body></html>")
+            session.add(ArtifactRow(task_id="current-task", run_id="current", title=name,
+                                    kind=name.rsplit(".", 1)[-1], byte_size=len(stream.getvalue()),
+                                    inline=base64.b64encode(stream.getvalue()).decode(),
+                                    content_encoding="base64"))
+        await session.flush()
+        await append_event(session, "current", "run.model",
+                           {"workspace_files_before": list(workspace)}, commit=False)
+        mark_turn_writers(False)
+        await apply_delivery_gate(session, run, final_text="开始之前请确认：用哪个模板？",
+                                  user_prompt=prompt)
+        await session.flush()
+        summary = (await session.execute(select(EventRow).where(
+            EventRow.run_id == "current", EventRow.type == "delivery.summary"
+        ))).scalar_one_or_none()
+        return run, summary.payload if summary else None
+
+
+@pytest.mark.parametrize("names", [("data.xlsx", "summary.docx"), ("brief.html",)])
+@pytest.mark.parametrize("delivered_all", [True, False])
+async def test_named_gate_requires_actual_current_files(named_gate, names, delivered_all):
+    run, summary = await _named_gate(
+        named_gate, prompt="交 " + "、".join(names),
+        delivered=names if delivered_all else ("unrelated.html",),
+    )
+    assert summary["min_required"] == len(names)
+    assert summary["ok"] is delivered_all
+    assert run.status == ("succeeded" if delivered_all else "failed")
+    if not delivered_all:
+        assert all(name in run.error for name in names)
+
+
+@pytest.mark.parametrize("existing", [
+    (("成绩.xlsx", "m", "chat", True),),
+    (("成绩.xlsx", "m", None, True),),
+    (("成绩.xlsx", "m", "chat", False),),
+])
+async def test_gate_real_attachment_or_prior_artifact_is_input(named_gate, existing):
+    run, summary = await _named_gate(
+        named_gate, prompt="按 成绩.xlsx 做分析，交 report.docx", existing=existing,
+        delivered=("report.docx",),
+    )
+    assert run.status == "succeeded" and summary["ok"]
+    assert summary["min_required"] == 1
+
+
+@pytest.mark.parametrize("member,chat", [("other", "chat"), ("m", "other-chat")])
+async def test_other_person_or_conversation_cannot_hide_a_requirement(named_gate, member, chat):
+    run, summary = await _named_gate(
+        named_gate, prompt="交 report.docx", existing=(("report.docx", member, chat, False),),
+    )
+    assert run.status == "failed" and not summary["ok"]
+    assert summary["min_required"] == 1
+
+
+async def test_gate_prior_file_does_not_replace_this_turn_new_requirement(named_gate):
+    run, summary = await _named_gate(
+        named_gate, prompt="参考 data.xlsx 写 summary.docx",
+        existing=(("data.xlsx", "m", "chat", False),), delivered=("unrelated.html",),
+    )
+    assert run.status == "failed" and summary["min_required"] == 1
+    assert "summary.docx" in run.error and "data.xlsx" not in run.error
+
+
+async def test_gate_workspace_snapshot_inline_attachment_and_url(named_gate):
+    run, summary = await _named_gate(
+        named_gate,
+        prompt=("参考 draft.md 与 成绩.xlsx，交 report.docx；看 https://example.test/index.html"
+                "\n附件 成绩.xlsx\n姓名,成绩"),
+        workspace=("draft.md",), delivered=("report.docx",),
+    )
+    assert run.status == "succeeded" and summary["min_required"] == 1 and summary["ok"]
+
+
+async def test_gate_without_names_preserves_zero_minimum(named_gate):
+    run, summary = await _named_gate(named_gate, prompt="请先说说思路")
+    assert run.status == "succeeded" and summary["min_required"] == 0 and summary["ok"]
+
+
+async def test_gate_formal_ask_still_running_is_not_a_finish(named_gate):
+    run, summary = await _named_gate(named_gate, prompt="交 report.docx", status="running")
+    assert run.status == "running" and summary is None
+
+
+async def test_gate_checks_names_beyond_the_summary_display_limit(named_gate):
+    delivered = tuple(f"part-{i}.html" for i in range(41)) + ("report.html",)
+    run, summary = await _named_gate(named_gate, prompt="交 report.html", delivered=delivered)
+    assert run.status == "succeeded" and summary["min_required"] == 1 and summary["ok"]
+    assert summary["artifact_count"] == 42

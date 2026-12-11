@@ -489,3 +489,37 @@ async def test_box_tool_ran_still_checks_a_data_answer(monkeypatch) -> None:
     result, _events = await _run(monkeypatch, transport)
     assert result.status == "succeeded"
     assert len([c for c in transport.sent if c.get("type") == "bash"]) == 1
+
+
+@pytest.mark.parametrize("text", [
+    "参考了 3 份统计公报，生成 data.xlsx 和 summary.docx",
+    "来源 3 份，已生成 `data.xlsx` 和 `summary.docx`。",
+    "读取了 3 份文件，附上 2 份文件。",
+])
+def test_source_copies_are_not_a_delivery_count(text):
+    report = _report([
+        {"name": "data.xlsx", "ext": ".xlsx", "cells": 2},
+        {"name": "summary.docx", "ext": ".docx", "chars": 300},
+    ])
+    assert self_check_facts(text, report, had_files_before=False) == []
+
+
+@pytest.mark.parametrize("text", [
+    "已生成 3 份文档：a.docx、b.docx、c.docx",
+    "交了 3 份文件。", "附上三份表格。", "3 份文档已生成。",
+])
+def test_real_delivery_copy_mismatch_still_fails(text):
+    report = _report([{"name": n, "ext": ".docx", "chars": 300}
+                      for n in ("a.docx", "b.docx")])
+    assert self_check_facts(text, report, had_files_before=False) == [
+        "这一轮有 2 个新文件，回答说 3 份。"
+    ]
+
+
+def test_source_count_does_not_become_postposed_delivery_claim():
+    report = _report([
+        {"name": "data.xlsx", "ext": ".xlsx", "cells": 2},
+        {"name": "summary.docx", "ext": ".docx", "chars": 300},
+    ])
+    text = "参考了 3 份统计公报并已生成 data.xlsx 和 summary.docx"
+    assert self_check_facts(text, report, had_files_before=False) == []
