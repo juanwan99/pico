@@ -14,7 +14,7 @@ from app.main import app
 from app.settings import get_settings
 from fastapi.testclient import TestClient
 from PIL import Image
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sse_starlette.sse import AppStatus
 
 
@@ -153,6 +153,98 @@ def test_tasks_pagination_same_timestamp_and_cursor_isolation(client):
             assert isinstance(rows, list) and len(rows) == 3
 
     asyncio.run(check_legacy())
+
+
+@pytest.mark.parametrize("count", [1, 60])
+def test_task_summaries_batch_failure_codes_from_status_events(client, count):
+    async def seed():
+        async with session_factory()() as s:
+            s.add(_task("no-run", source="mobile"))
+            for i in range(count):
+                s.add_all([
+                    _task(f"task-{i}", source="mobile", conversation_id="cuts"),
+                    RunRow(id=f"run-{i}", task_id=f"task-{i}", status="failed", prompt="私有问题"),
+                ])
+            s.add_all([
+                _task("other", member="teacher-b", source="mobile"),
+                RunRow(id="other-run", task_id="other", status="failed"),
+                _task("school-b", school="school-b", source="mobile"),
+                RunRow(id="school-run", task_id="school-b", status="failed"),
+            ])
+            await s.commit()
+            for i in range(count):
+                await append_event(s, f"run-{i}", "run.status", {"status": "running"})
+                await append_event(s, f"run-{i}", "run.status", {
+                    "status": "failed", "code": "output.truncated", "user_message": "失败提示",
+                })
+                await append_event(s, f"run-{i}", "message.final", {"text": "半截正文"})
+            for rid in ("other-run", "school-run"):
+                await append_event(s, rid, "run.status", {
+                    "status": "failed", "code": "true_pi.stream_closed",
+                })
+
+    asyncio.run(seed())
+    statements = []
+
+    def capture(_conn, _cursor, statement, _params, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    event.listen(db._engine.sync_engine, "before_cursor_execute", capture)
+    try:
+        response = client.get("/v1/tasks?source=mobile&limit=100", headers=_headers())
+    finally:
+        event.remove(db._engine.sync_engine, "before_cursor_execute", capture)
+    assert response.status_code == 200
+    rows = response.json()["tasks"]
+    assert {t["id"] for t in rows} == {"no-run", *(f"task-{i}" for i in range(count))}
+    for task in rows:
+        summary = task["latest_run"]
+        if task["id"] == "no-run":
+            assert summary is None
+            continue
+        assert set(summary) == {
+            "id", "status", "cancel_requested", "model", "error", "user_message",
+            "started_at", "ended_at", "code",
+        }
+        assert summary["code"] == "output.truncated"
+        assert "半截正文" not in json.dumps(summary, ensure_ascii=False)
+        assert "私有问题" not in json.dumps(summary, ensure_ascii=False)
+    assert len([sql for sql in statements if "FROM events" in sql]) == 1
+    for headers, tid, code in (
+        (_headers(member="teacher-b"), "other", "true_pi.stream_closed"),
+        (_headers(school="school-b"), "school-b", "true_pi.stream_closed"),
+    ):
+        own_rows = client.get("/v1/tasks?source=mobile", headers=headers).json()["tasks"]
+        assert [t["id"] for t in own_rows] == [tid]
+        assert own_rows[0]["latest_run"]["code"] == code
+    assert client.get("/v1/tasks", headers=_headers(scopes=["ai:run"])).status_code == 403
+    assert client.get("/v1/tasks", headers=_headers(scopes=["ai:read"])).status_code == 200
+
+
+@pytest.mark.parametrize("status,code", [
+    ("failed", None), ("failed", "true_pi.stream_closed"), ("succeeded", None),
+])
+def test_task_summary_code_uses_latest_run_not_old_retry_or_error_text(client, status, code):
+    async def seed():
+        async with session_factory()() as s:
+            s.add_all([
+                _task("retry", source="mobile"),
+                RunRow(id="old", task_id="retry", status="failed", created_at=_ts(1)),
+                RunRow(id="new", task_id="retry", status=status, created_at=_ts(2),
+                       error="output.truncated" if status == "failed" else None),
+            ])
+            await s.commit()
+            await append_event(s, "old", "run.status", {
+                "status": "failed", "code": "output.truncated",
+            })
+            if code:
+                await append_event(s, "new", "run.status", {"status": status, "code": code})
+
+    asyncio.run(seed())
+    summary = client.get("/v1/tasks", headers=_headers()).json()["tasks"][0]["latest_run"]
+    assert summary["id"] == "new"
+    assert summary["code"] == code
 
 
 def test_create_task_followup_conversation_and_photo_cap(client, monkeypatch):

@@ -3,7 +3,7 @@ const { v5: uuidv5 } = require('uuid');
 const { Constants, EModelEndpoint } = require('librechat-data-provider');
 const { getOpenAIModels } = require('@librechat/api');
 const { logger } = require('~/config');
-const { deleteMessages, getConvo, getMessages, saveMessage } = require('~/models');
+const { deleteMessages, getConvo, getMessages, saveMessage, updateMessage } = require('~/models');
 
 const endpoint = EModelEndpoint.openAI;
 const MAX_TASK_PAGES = 200;
@@ -155,6 +155,8 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
   let metaLoaded = false;
   let model;
   let photoCounts;
+  let conversationTasks;
+  let importedBatches;
   let notified = false;
   const markChanged = () => {
     if (!notified) {
@@ -191,7 +193,7 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
       }
     }
     // A retry resumes the same run's message upserts even if Pico has run the task again.
-    const { runId, completed } = existingBatch
+    let { runId, completed } = existingBatch
       ? existingBatch
       : await batches.findOneAndUpdate(
           filter,
@@ -201,23 +203,53 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
     if (completed) {
       continue;
     }
+    // Missing completed means an interrupted import; false means this run had no body.
+    if (completed === false) {
+      if (runId === task.latest_run.id) continue;
+      runId = task.latest_run.id;
+      await batches.updateOne(filter, { $set: { runId }, $unset: { completed: '' } });
+    }
 
     if (!metaLoaded) {
       const convoPath = `/v1/tasks?conversation_id=${encodeURIComponent(conversationId)}&limit=${TASK_PAGE_LIMIT}`;
-      const [conversationTasks, models] = await Promise.all([
+      const [conversationRows, models] = await Promise.all([
         readAllTasks(read, convoPath),
         getOpenAIModels({ user: user.id, userObject: user }),
       ]);
       model = models.includes(preferredModel) ? preferredModel : models[0];
-      photoCounts = countPhotosByTask(conversationTasks, tasks);
+      photoCounts = countPhotosByTask(conversationRows, tasks);
+      conversationTasks = conversationRows.filter((row) => row.source === 'mobile' && row.latest_run)
+        .sort(compareTasksAsc);
+      const storedBatches = await batches.find({
+        _id: { $in: conversationTasks.map((row) => batchFilter(row)._id) },
+      }).toArray();
+      importedBatches = new Map(storedBatches.map((batch) => [batch._id, batch]));
       metaLoaded = true;
     }
 
-    const [{ run }, { events }] = await Promise.all([
-      read(`/v1/runs/${encodeURIComponent(runId)}`),
-      read(`/v1/runs/${encodeURIComponent(runId)}/events`),
-    ]);
-    const finalText = events.findLast((event) => event.type === 'message.final')?.payload?.text;
+    let run, final;
+    // Keep a resumable batch's answer. Only an inspected empty run yields to the latest retry.
+    for (const candidateId of new Set([runId, task.latest_run.id])) {
+      if (candidateId !== runId) {
+        runId = candidateId;
+        await batches.updateOne(filter, { $set: { runId }, $unset: { completed: '' } });
+      }
+      const [{ run: candidateRun }, { events }] = await Promise.all([
+        read(`/v1/runs/${encodeURIComponent(runId)}`),
+        read(`/v1/runs/${encodeURIComponent(runId)}/events`),
+      ]);
+      run = candidateRun;
+      final = events.findLast((event) => event.type === 'message.final' && (
+        run.status !== 'failed' || (
+          typeof event.payload?.text === 'string' && event.payload.text.trim() &&
+          event.payload.kind !== 'error'
+        )
+      ));
+      if (final || run.status !== 'failed') break;
+      await batches.updateOne(filter, { $set: { completed: false } });
+    }
+    if (!final && run.status === 'failed') continue;
+    const finalText = final?.payload?.text;
     if (typeof finalText !== 'string') {
       throw new PicoUpstreamError(`Pico run ${runId} is missing its final answer`);
     }
@@ -232,16 +264,35 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
     const prevAssistant = existingMsgs.find((msg) => msg.messageId === assistantMessageId);
     const prevUserLinked = hasMessageRef(convo, prevUser?._id);
     const prevAssistantLinked = hasMessageRef(convo, prevAssistant?._id);
+    const subtree = collectSubtreeIds(existingMsgs, pairIds);
+    let nextUser;
+    for (const later of conversationTasks) {
+      if (compareTasksAsc(later, task) <= 0) continue;
+      const laterBatch = importedBatches.get(batchFilter(later)._id);
+      let laterRunId = laterBatch?.runId;
+      if (!laterRunId && legacy?.runId && later.id === await resolveLegacyTaskId()) {
+        laterRunId = legacy.runId;
+      }
+      if (!laterRunId) continue;
+      const messageId = uuidv5(`${laterRunId}:user`, uuidv5.URL);
+      const linked = existingMsgs.find((message) => message.messageId === messageId);
+      if (hasMessageRef(convo, linked?._id) && !subtree.has(messageId)) {
+        nextUser = linked;
+        break;
+      }
+    }
 
-    if (!prevUserLinked || !prevAssistantLinked) {
-      const subtree = collectSubtreeIds(existingMsgs, pairIds);
+    const needsLink = !prevUserLinked || !prevAssistantLinked;
+    let userMessage = prevUser, assistantMessage = prevAssistant;
+    if (needsLink) {
       const priorParent = prevUser?.parentMessageId;
       const canReuseParent =
         typeof priorParent === 'string' &&
         priorParent !== Constants.NO_PARENT &&
         !subtree.has(priorParent) &&
         existingMsgs.some((msg) => msg.messageId === priorParent);
-      const parentMessageId = canReuseParent ? priorParent : pickTailMessageId(existingMsgs, subtree);
+      const parentMessageId = nextUser ? nextUser.parentMessageId
+        : canReuseParent ? priorParent : pickTailMessageId(existingMsgs, subtree);
       // Recreate an unlinked pair that moves to a new parent so its createdAt follows that parent.
       if (
         prevUser &&
@@ -255,17 +306,54 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
       const photoCount = photoCounts[i];
       const text = photoCount ? `${run.prompt}\n\n（手机拍了 ${photoCount} 张照片）` : run.prompt;
       // Write messages first so the sidebar only sees complete turns.
-      const userMessage = await saveMessage(ctx, {
+      userMessage = await saveMessage(ctx, {
         conversationId, endpoint, messageId: userMessageId, parentMessageId,
         isCreatedByUser: true, sender: 'User', text,
       });
-      const assistantMessage = await saveMessage(ctx, {
+      assistantMessage = await saveMessage(ctx, {
         conversationId, endpoint, model, messageId: assistantMessageId,
         parentMessageId: userMessageId, isCreatedByUser: false, sender: model, text: finalText,
       });
       if (!userMessage || !assistantMessage) {
         throw new Error(`Could not save messages for mobile task conversation ${conversationId}`);
       }
+    }
+
+    if (nextUser) {
+      // LibreChat builds the tree in createdAt order. Keep each affected child after its
+      // parent, including successors imported together before this turn became recoverable.
+      const tree = new Map([...existingMsgs, userMessage, assistantMessage]
+        .map((message) => [message.messageId, { ...message }]));
+      tree.get(nextUser.messageId).parentMessageId = assistantMessageId;
+      const children = new Map();
+      for (const message of tree.values()) {
+        const list = children.get(message.parentMessageId) || [];
+        list.push(message.messageId);
+        children.set(message.parentMessageId, list);
+      }
+      const pending = [userMessageId];
+      for (let j = 0; j < pending.length; j++) {
+        const message = tree.get(pending[j]);
+        const parent = tree.get(message.parentMessageId);
+        const sourceDate = message.messageId === userMessageId ? parseUtcDate(task.created_at)
+          : message.messageId === assistantMessageId ? parseUtcDate(run.ended_at)
+            : new Date(message.createdAt);
+        const createdAt = new Date(Math.max(sourceDate.getTime(),
+          parent ? new Date(parent.createdAt).getTime() + 1 : -Infinity));
+        // saveMessage's timestamps middleware ignores createdAt; use the existing date write.
+        if (createdAt.getTime() !== new Date(message.createdAt).getTime()) {
+          await mongoose.models.Message.updateOne(
+            { _id: message._id, user: ctx.userId, conversationId },
+            { $set: { createdAt } },
+            { timestamps: false, overwriteImmutable: true },
+          );
+        }
+        message.createdAt = createdAt;
+        pending.push(...(children.get(message.messageId) || []));
+      }
+    }
+
+    if (needsLink) {
       const refs = [userMessage._id, assistantMessage._id];
       const endedAt = parseUtcDate(run.ended_at);
       if (!convo) {
@@ -298,6 +386,13 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
       }
     }
 
+    // Also finish this step after a prior sync attached the pair but failed to reconnect its successor.
+    if (nextUser) {
+      await updateMessage(ctx.userId, {
+        messageId: nextUser.messageId, parentMessageId: assistantMessageId,
+      });
+      markChanged();
+    }
     await batches.updateOne(filter, { $set: { completed: true } });
     if (legacy && !legacy.completed && legacy.runId === runId) {
       await batches.updateOne({ _id: legacyId }, { $set: { completed: true } });
@@ -342,7 +437,9 @@ function syncTaskConversations(picoBase, picoHeaders) {
         if (
           task.source === 'mobile' &&
           task.conversation_id &&
-          task.latest_run?.status === 'succeeded'
+          (task.latest_run?.status === 'succeeded' || (
+            task.latest_run?.status === 'failed' && task.latest_run.code === 'output.truncated'
+          ))
         ) {
           const list = grouped.get(task.conversation_id);
           if (list) {
