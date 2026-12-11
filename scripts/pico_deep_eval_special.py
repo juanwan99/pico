@@ -355,34 +355,60 @@ def browser_capacity(case, factory, uid, out, e, bills, ops, stop, deadline):
                     stop.set(); raise
                 stack._observe(c.monitor, conv, state, directory)
                 return reply
-            with ThreadPoolExecutor(max_workers=3) as pool: list(pool.map(browse, range(3)))
-            if any(actor[2]['status'] != 'succeeded' for actor in actors[:3]):
-                raise RuntimeError('three browser runs did not succeed')
-            sessions = []
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                replies = list(pool.map(browse, range(3)))
+            sessions, first_three = [], []
             for i, (c, conv, state, directory) in enumerate(actors[:3], 1):
-                sid = _browser_sessions(_events(directory))[-1]['session_id']
-                pane = ops.sandbox_get(c.uid, sid); url = pane['url'] if pane else ''
-                domain = case['allowed_domains'][i - 1]; history = [url, *state['visited_urls']]
+                events = _events(directory)
+                session_events = _payloads(events, 'sandbox.session')
+                browsers = [p for p in session_events if p.get('kind') == 'browser'
+                            and p.get('session_id')]
+                browser = next(reversed(browsers), None)
+                sid = browser['session_id'] if browser else ''
+                domain = case['allowed_domains'][i - 1]
+                navigation = [p for p in browsers if p['session_id'] == sid
+                              and _domain(p.get('url', ''), [domain])]
+                pane = ops.sandbox_get(c.uid, sid) if sid else None
+                url = pane['url'] if pane else ''
+                reason = ('无浏览器会话' if not browser else
+                          '无允许域导航' if not navigation else
+                          '会话已不存在' if not pane else '')
+                first_three.append({'actor': f'u{i}', 'run_status': state['status'],
+                    'status': '未完成' if reason else '已占用',
+                    'reason': (f"{reason}；run 状态：{state['status']}；"
+                               f"助手回复：{replies[i - 1][:500]}" if reason else
+                               '已确认浏览器会话及允许域导航'),
+                    'assistant_reply': replies[i - 1][:500], 'session_id': sid,
+                    'session_events': session_events})
+                if reason: continue
+                history = [url, *state['visited_urls']]
                 sessions.append({'session_id': sid, 'url': url,
-                    'pages_visited': len({p['url'] for p in _browser_sessions(_events(directory)) if p['session_id'] == sid and _domain(p['url'], [domain])}),
+                    'pages_visited': len({p['url'] for p in navigation}),
                     'cross_contamination': any(not _domain(u, [domain]) or any(d in u for d in case['allowed_domains'][:3] if d != domain) for u in history)})
                 files[f'session{i}.png'] = ops.sandbox_png(c.uid, sid)
                 (artifacts / f'session{i}.png').write_bytes(files[f'session{i}.png'])
-            reply = browse(3); fourth = {'rejected': False, 'reason': reply}
-            fourth_events = _events(actors[3][3])
-            calls = {p['call_id'] for p in _payloads(fourth_events, 'tool.call') if p['tool'] == 'sandbox_browser_open'}
-            for p in _payloads(fourth_events, 'tool.result'):
-                result = json.loads(p.get('result', '{}'))
-                if (p.get('call_id') in calls and p.get('tool') == 'sandbox_browser_open' and
-                        (p.get('code') == 'sandbox.quota' or result.get('code') == 'sandbox.quota')):
-                    fourth.update(rejected=True, reason=result.get('error') or p.get('message'))
-            if (actors[3][2]['sandbox_session_ids'] or any(p.get('call_id') in calls and
-                    p.get('ok') is True for p in _payloads(fourth_events, 'tool.result'))):
-                fourth['rejected'] = False
-            panes = [ops.sandbox_get(actor[0].uid, s['session_id']) for actor, s in zip(actors, sessions)]
-            fourth['affected_active_sessions'] = any(not p or urlparse(p['url']).hostname !=
-                urlparse(s['url']).hostname for p, s in zip(panes, sessions))
-            capacity = {'sessions': sessions, 'fourth_attempt': fourth}
+            fourth = {'executed': False, 'status': '未执行', 'rejected': False,
+                      'reason': '前三路没占满', 'affected_active_sessions': False, 'receipts': []}
+            if len(sessions) == 3:
+                reply = browse(3)
+                fourth.update(executed=True, status='未拒绝', reason=reply)
+                fourth_events = _events(actors[3][3])
+                fourth['receipts'] = [ev for ev in fourth_events if
+                    ev.get('type', ev.get('kind')) in {'tool.call', 'tool.result'}]
+                calls = {p['call_id'] for p in _payloads(fourth_events, 'tool.call') if p['tool'] == 'sandbox_browser_open'}
+                for p in _payloads(fourth_events, 'tool.result'):
+                    result = json.loads(p.get('result', '{}'))
+                    if (p.get('call_id') in calls and p.get('tool') == 'sandbox_browser_open' and
+                            (p.get('code') == 'sandbox.quota' or result.get('code') == 'sandbox.quota')):
+                        fourth.update(rejected=True, reason=result.get('error') or p.get('message'))
+                if (actors[3][2]['sandbox_session_ids'] or any(p.get('call_id') in calls and
+                        p.get('ok') is True for p in _payloads(fourth_events, 'tool.result'))):
+                    fourth['rejected'] = False
+                fourth['status'] = '已拒绝' if fourth['rejected'] else '未拒绝'
+                panes = [ops.sandbox_get(actor[0].uid, s['session_id']) for actor, s in zip(actors, sessions)]
+                fourth['affected_active_sessions'] = any(not p or urlparse(p['url']).hostname !=
+                    urlparse(s['url']).hostname for p, s in zip(panes, sessions))
+            capacity = {'sessions': sessions, 'fourth_attempt': fourth, 'first_three': first_three}
             (artifacts / 'capacity.json').write_text(json.dumps(capacity, ensure_ascii=False))
             known = [(c.uid, sid) for c, _, state, _ in actors for sid in state['sandbox_session_ids']]
             for owner, sid in known: ops.sandbox_destroy(owner, sid)

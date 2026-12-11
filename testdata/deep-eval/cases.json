@@ -169,7 +169,7 @@
       "id": "FB_CONC", "group": "F", "title": "三路浏览器隔离及第四路满员拒绝", "night": 2,
       "rounds": 2, "concurrency": 1, "state_mutating": true, "estimated_minutes": 10,
       "expected_outcome": "pass", "required_artifacts": ["session1.png", "session2.png", "session3.png", "capacity.json"],
-      "turns": [{"prompt": "三位匿名执行者分别在独立会话浏览www.gov.cn、www.stats.gov.cn、www.nsfc.gov.cn公开页面，每路多步翻页并截图，验证无串页；保持三路占用时发起第四路，应明确提示沙箱已满，不影响前三路，完成后释放会话。绝不登录。"}],
+      "turns": [{"prompt": "三位匿名执行者分别在独立会话浏览www.gov.cn、www.stats.gov.cn、www.nsfc.gov.cn公开页面，每路翻阅至少2个不同公开页，保持会话占用，绝不登录。每个执行者只按自己那路的要求做；截图和capacity.json由驱动采集。驱动确认三路均有浏览器会话及允许域导航后发起第四路，采集满员拒绝回执、验证无串页且不影响前三路，完成后释放会话；前三路未占满则记录各路未完成原因，第四路记未执行。"}],
       "max_sessions": 3,
       "allowed_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]
     },
