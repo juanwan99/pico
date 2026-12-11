@@ -2172,7 +2172,6 @@ async def cancel_run(
 
     from app.db import append_event
 
-    cancel_ask(run_id)
     run = await run_service.get_run_for_principal(session, run_id, principal)
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
@@ -2194,6 +2193,8 @@ async def cancel_run(
     # cancellation still returns its durable terminal state.
     run_payload = _run_dict(result.run)
     cancelled_run_id = run_payload["id"]
+    # The stream must see the committed stop before its parked Future wakes.
+    cancel_ask(cancelled_run_id)
     if result.request_recorded:
         await append_event(session, cancelled_run_id, "run.cancel_requested", {})
     if result.status_changed:

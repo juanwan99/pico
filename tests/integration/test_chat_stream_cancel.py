@@ -9,6 +9,7 @@ from app.db import RunRow, init_db, session_factory
 from app.main import cancel_run
 from app.openai_compat import ChatCompletionRequest, ChatMessage, chat_completions
 from app.settings import get_settings
+from fastapi import HTTPException
 from pico_orchestrator import ask_user
 from pico_orchestrator.run_types import RunResult
 from sqlalchemy import select
@@ -158,6 +159,33 @@ async def test_stop_commits_before_waking_plan(stream_env, monkeypatch):
         await cancel_run(run.id, principal=principal, session=session)
         assert order[0] == "commit", order
         assert "wake" in order
+
+
+@pytest.mark.parametrize(
+    ("owner", "status", "expected_status"),
+    [("teacher-b", "running", 404), ("teacher-a", "succeeded", 409)],
+)
+async def test_rejected_stop_does_not_wake_plan(
+    stream_env, monkeypatch, owner, status, expected_status,
+):
+    from app.db import TaskRow, new_id
+
+    _, principal = await open_stream(stream_env)
+    wake_calls = []
+    monkeypatch.setattr(ask_user, "cancel", wake_calls.append)
+    async with session_factory()() as session:
+        task = TaskRow(
+            id=new_id(), school_id=principal.school_id, membership_id=owner, title="plan",
+        )
+        run = RunRow(id=new_id(), task_id=task.id, status=status)
+        session.add_all([task, run])
+        await session.commit()
+        with pytest.raises(HTTPException) as rejected:
+            await cancel_run(run.id, principal=principal, session=session)
+        assert rejected.value.status_code == expected_status
+        assert wake_calls == []
+        await session.refresh(run)
+        assert run.status == status and not run.cancel_requested
 
 
 async def test_stop_does_not_finish_another_teachers_stream(stream_env, monkeypatch):
