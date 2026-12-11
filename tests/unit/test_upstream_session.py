@@ -152,11 +152,19 @@ async def test_exam_paper_reads_have_their_own_slots(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
-async def test_handwriting_reads_never_reach_aiproxy(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#1630: pico-ocr exhausts its budget on the configured model, never AIProxy.
+@pytest.mark.parametrize("lane", ["pico-ocr", "pico-fast"])
+async def test_grading_calls_never_reach_aiproxy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, lane: str,
+) -> None:
+    """#1630/#1643: grading exhausts its budget on the configured model, never AIProxy.
 
     AIProxy (gpt-5.6-sol) banned the key on 10-18 for one-shot calls; a read is one.
     """
+    from pico_orchestrator.grading_models import grading_scope
+
+    path = tmp_path / "grading-models.json"
+    path.write_text(json.dumps({"default": {"score": "gemini-3.8-flash"}}))
+    monkeypatch.setenv("PICO_GRADING_MODELS_PATH", str(path))
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
     monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
     monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:3000/v1")
@@ -180,10 +188,11 @@ async def test_handwriting_reads_never_reach_aiproxy(monkeypatch: pytest.MonkeyP
         lambda **_kw: SimpleNamespace(chat=SimpleNamespace(completions=api), responses=api),
     )
     with (
+        grading_scope("school-a"),
         upstream.caller_scope(conversation_id=None, run_id="r", membership_id="exam"),
         pytest.raises(RuntimeError),
     ):
-        [p async for p in provider.stream_chat("读这道题", model="pico-ocr", thinking=False)]
+        [p async for p in provider.stream_chat("阅卷", model=lane, thinking=False)]
     models = [m for m, _ in tried]
     assert models == ["gemini-3.8-flash"] * upstream.CALL_BUDGET
     assert "gpt-5.6-sol" not in models

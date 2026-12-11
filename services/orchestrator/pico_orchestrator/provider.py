@@ -937,6 +937,13 @@ async def stream_chat(
     transcribe_lane = (
         _bare_model(model).lower() == OCR_LANE and cfg.name != PERSONAL_PROVIDER_NAME
     )
+    score_lane = (
+        current_grading_school() is not None
+        and cfg.name != PERSONAL_PROVIDER_NAME
+        and not verify_lane
+        and not transcribe_lane
+    )
+    retry_same_model = transcribe_lane or score_lane
     effective_thinking = lane_thinking if (verify_lane and thinking is None) else thinking
     ocr_lane = (
         _bare_model(model).lower() in {OCR_LANE, OCR_VERIFY_LANE}
@@ -1012,7 +1019,7 @@ async def stream_chat(
                 raise RuntimeError(f"{PERSONAL_ENDPOINT_ERROR_TAG}{e}") from e
             fallback = _deepseek_config()
             can_fallback = (
-                not transcribe_lane
+                not retry_same_model
                 and provider.name == "kimi"
                 and fallback is not None
                 and (_is_auth_error(e) or _is_model_missing_error(e))
@@ -1048,14 +1055,16 @@ async def stream_chat(
             raise RuntimeError(f"模型调用失败：{msg}") from e
 
     # Same New API, next model when the primary's channel is down (#1248).
-    # OCR transcription (#1630) and secondary verification (#1502) stay on their
+    # Grading scores (#1643), transcription (#1630), and verification (#1502) stay on their
     # configured model, ignoring brain_candidates / mark_down and long-session models.
     models = [model_id]
-    if verify_lane or transcribe_lane:
+    if score_lane and finish_out is not None:
+        finish_out["model"] = model_id
+    if verify_lane or retry_same_model:
         from pico_orchestrator.brain_ha import long_session_models
 
         if model_id in long_session_models():
-            label = "公式二验" if verify_lane else "阅卷转写"
+            label = "公式二验" if verify_lane else "阅卷评分" if score_lane else "阅卷转写"
             raise RuntimeError(f"模型调用失败：{model_id} 只给多轮会话用，不能用于{label}")
     elif cfg.name == "deepseek" and uses_new_api_openai_overlay(cfg):
         from pico_orchestrator.brain_ha import brain_candidates, long_session_models
@@ -1107,14 +1116,14 @@ async def stream_chat(
             else:
                 verdict = "stop"
             # No channel / key suspended / model refused: this model cannot answer.
-            # Transcription still retries that same model within the existing budget (#1630).
-            if not transcribe_lane and (is_model_dead(text) or verdict == "switch"):
+            # Transcription/scoring retry that same model within the budget (#1630/#1643).
+            if not retry_same_model and (is_model_dead(text) or verdict == "switch"):
                 dead.add(mid)
                 # The marking token has its own channels: its gap says nothing about chat's.
                 if current_grading_school() is None:
                     mark_down(mid)
                 switched.add(id(exc))
-            elif not transcribe_lane and str(exc).startswith("模型不可用"):
+            elif not retry_same_model and str(exc).startswith("模型不可用"):
                 dead.add(mid)
             # The head model failing before output gets the next model whatever the
             # relay said (#1261); from a backup only a known relay / key fault does.

@@ -70,6 +70,7 @@ async def park(
     emit: Any,
     *,
     timeout: float = ASK_TIMEOUT_SEC,
+    require_answer: bool = False,
 ) -> dict[str, Any]:
     q = (question or "").strip()[:_MAX_Q]
     opts = _clean_options(options)
@@ -108,9 +109,24 @@ async def park(
         if emit is not None:
             await emit(
                 "ui.prompt.end",
-                {"source": "true-pi", "waiting": False, "text": "超时未选"},
+                {
+                    "source": "true-pi",
+                    "waiting": False,
+                    "text": "超时未选" if require_answer else "没等到回答，先往下做了",
+                },
             )
-        return {"ok": False, "error": "timeout", "question": q}
+        # Explicit plan approval still needs the teacher; a preference does not.
+        if require_answer:
+            return {"ok": False, "error": "timeout", "question": q}
+        return {
+            "answered": False,
+            "pending": True,
+            "question": q,
+            "note": (
+                "老师 3 分钟内没有回答。按最稳妥、事后最容易改的做法继续，不要再问同一个问题；"
+                "交付说明里写明这一处是你自己定的、按什么定的。"
+            ),
+        }
     except asyncio.CancelledError:
         if emit is not None:
             await emit(
