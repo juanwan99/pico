@@ -3070,7 +3070,13 @@ async def chat_completions(
                                         ),
                                     })
                                     break
-                teacher_stopped = not run_resume.shutting_down() and await is_cancelled()
+                # Disconnect also commits the cancel flag, but cancels bg_task itself.
+                # Only a parked Future's cancellation should finish the live SSE.
+                teacher_stopped = (
+                    not bg_task.cancelling()
+                    and not run_resume.shutting_down()
+                    and await is_cancelled()
+                )
                 await asyncio.shield(
                     _finalize_run(
                         run_id,

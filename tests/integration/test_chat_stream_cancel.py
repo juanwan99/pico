@@ -135,6 +135,52 @@ async def test_unrequested_runtime_cancel_remains_interrupted(stream_env, monkey
     assert not any(b"[DONE]" in chunk for chunk in chunks)
 
 
+@pytest.mark.parametrize("mode", ["close", "cancel"])
+async def test_disconnect_parked_plan_cancels_background(stream_env, monkeypatch, mode):
+    import pico_orchestrator.runtime as rt
+    from app import run_service
+
+    background = []
+    track = run_service._track_inflight
+
+    def track_background(task, **kwargs):
+        background.append(task)
+        track(task, **kwargs)
+
+    monkeypatch.setattr(run_service, "_track_inflight", track_background)
+    parked = asyncio.Event()
+    cleaned = asyncio.Event()
+
+    async def runner(*, emit, run_id, **kwargs):
+        async def on_event(kind, payload):
+            await emit(kind, payload)
+            if kind == "ui.prompt.begin":
+                parked.set()
+
+        try:
+            await emit("message.stream", {"text": "已经写出的正文"})
+            await ask_user.park(run_id, "确认计划？", ["继续", "修改"], on_event)
+        finally:
+            async with session_factory()() as session:
+                run = await session.get(RunRow, run_id)
+                assert run.status == "cancelled" and run.cancel_requested
+            cleaned.set()
+
+    monkeypatch.setattr(rt, "run_agent_runtime", runner)
+    settings = stream_env.model_copy(update={"pico_run_detach_on_disconnect": False})
+    iterator, _ = await open_stream(settings)
+    assert b'"role": "assistant"' in await anext(iterator)
+    assert "已经写出的正文" in (await anext(iterator)).decode()
+    await asyncio.wait_for(parked.wait(), 5)
+    if mode == "close":
+        await asyncio.wait_for(iterator.aclose(), 5)
+    else:
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(iterator.athrow(asyncio.CancelledError()), 5)
+    assert cleaned.is_set()
+    assert len(background) == 1 and background[0].cancelled()
+
+
 async def test_stop_commits_before_waking_plan(stream_env, monkeypatch):
     from app.db import TaskRow, new_id
 
