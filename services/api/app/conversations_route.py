@@ -47,14 +47,29 @@ def _recoverable_run():
     )
 
 
+def _has_recoverable_final():
+    # Keep the outer scan on tasks and probe runs/events through their parent indexes.
+    return exists(
+        select(1).where(
+            RunRow.task_id == TaskRow.id,
+            _recoverable_run(),
+            exists(
+                select(1).where(
+                    EventRow.run_id == RunRow.id,
+                    EventRow.type == "message.final",
+                    _nonempty_final_text(),
+                )
+            ),
+        )
+    )
+
+
 async def _latest_conversation_id(
     session: AsyncSession, principal: Principal, source: str
 ) -> str | None:
     cid = (
         await session.execute(
             select(TaskRow.conversation_id)
-            .join(RunRow, RunRow.task_id == TaskRow.id)
-            .join(EventRow, EventRow.run_id == RunRow.id)
             .where(
                 TaskRow.school_id == principal.school_id,
                 TaskRow.membership_id == principal.membership_id,
@@ -62,11 +77,9 @@ async def _latest_conversation_id(
                 TaskRow.conversation_id.is_not(None),
                 TaskRow.conversation_id != "",
                 not_(TaskRow.title.startswith(UPLOAD_TASK_PREFIX, autoescape=True)),
-                _recoverable_run(),
-                EventRow.type == "message.final",
-                _nonempty_final_text(),
+                _has_recoverable_final(),
             )
-            .order_by(TaskRow.created_at.desc(), TaskRow.id.desc(), EventRow.seq.desc())
+            .order_by(TaskRow.created_at.desc(), TaskRow.id.desc())
             .limit(1)
         )
     ).scalar_one_or_none()
@@ -99,17 +112,6 @@ async def get_recent_conversation(
     if not cid:
         return {"conversation_id": None, "turns": []}
 
-    has_final = exists(
-        select(1)
-        .select_from(RunRow)
-        .join(EventRow, EventRow.run_id == RunRow.id)
-        .where(
-            RunRow.task_id == TaskRow.id,
-            _recoverable_run(),
-            EventRow.type == "message.final",
-            _nonempty_final_text(),
-        )
-    )
     task_rows = list(
         (
             await session.execute(
@@ -120,7 +122,7 @@ async def get_recent_conversation(
                     TaskRow.source == source,
                     TaskRow.conversation_id == cid,
                     not_(TaskRow.title.startswith(UPLOAD_TASK_PREFIX, autoescape=True)),
-                    has_final,
+                    _has_recoverable_final(),
                 )
                 .order_by(TaskRow.created_at.desc(), TaskRow.id.desc())
                 .limit(limit)
