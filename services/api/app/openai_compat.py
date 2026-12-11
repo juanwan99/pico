@@ -1345,9 +1345,16 @@ async def _finalize_run(
             user_prompt=user_prompt,
         )
 
-        if final_text and final_text.strip() and run.status == "succeeded":
+        from app.conversations_route import _recoverable_run
+
+        if final_text and final_text.strip() and await session.scalar(
+            select(_recoverable_run()).where(RunRow.id == run_id)
+        ):
             task_row = await session.get(TaskRow, run.task_id)
-            if task_row is not None and task_row.conversation_id and task_row.source == "sidebar":
+            if (
+                task_row is not None and task_row.conversation_id
+                and task_row.source in ("sidebar", "mobile")
+            ):
                 existing_final = await session.execute(
                     select(EventRow.id)
                     .where(EventRow.run_id == run_id, EventRow.type == "message.final")
@@ -3128,6 +3135,7 @@ async def chat_completions(
         pending_status: list[str] = []
         native_usage: dict[str, int] | None = None
         native_mutations: list[dict[str, Any]] | None = None
+        native_finish = "stop"
         last_wire = time.monotonic()
         try:
             while True:
@@ -3219,6 +3227,18 @@ async def chat_completions(
                         for i in range(0, len(text), step):
                             last_wire = time.monotonic()
                             yield chunk({"content": text[i : i + step]})
+                    if getattr(result, "status", None) == "failed":
+                        code = getattr(result, "code", None)
+                        if code == "output.truncated":
+                            native_finish = "length"
+                        if saw_text or getattr(result, "final_text", None):
+                            raw = getattr(result, "error", None)
+                            msg = user_message_for_error(
+                                raw, code=code, has_deliverable=await _deliverable(),
+                            )
+                            prefix = "" if is_wall_timeout_code(code, raw) else "【错误】"
+                            last_wire = time.monotonic()
+                            yield chunk({"content": f"\n\n{prefix}{msg}"})
                     break
         except (asyncio.CancelledError, GeneratorExit):
             # Client closed the SSE. Durable default: keep bg_task alive.
@@ -3277,7 +3297,7 @@ async def chat_completions(
 
         yield chunk(
             {},
-            finish="stop",
+            finish=native_finish,
             usage=native_usage,
             extra=_mutations_envelope(page_affordances, native_mutations),
         )
