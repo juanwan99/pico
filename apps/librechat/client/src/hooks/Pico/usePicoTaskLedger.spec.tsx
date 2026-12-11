@@ -18,6 +18,7 @@ import {
   pickPreferredRun,
   pickPreferredTaskRuns,
   recoveryTaskCandidates,
+  replyRunForMessage,
   usePicoTaskLedger,
 } from './usePicoTaskLedger';
 
@@ -39,6 +40,99 @@ const mockedListRuns = jest.mocked(listPicoTaskRuns);
 const mockedListEvents = jest.mocked(listPicoRunEvents);
 const mockedCancelRun = jest.mocked(cancelPicoRun);
 const mockedRetryRun = jest.mocked(retryPicoRun);
+
+describe('reply run identity (#1627)', () => {
+  const failed = { id: 'failed', task_id: 'old-task', status: 'failed' };
+  const stopped = { id: 'stopped', task_id: 'new-task', status: 'cancelled' };
+  const entries = [
+    { task: { id: 'new-task', title: 'same prompt' }, runs: [stopped] },
+    { task: { id: 'attachment', title: 'attachment' }, runs: [] },
+    { task: { id: 'old-task', title: 'same prompt' }, runs: [failed] },
+  ];
+
+  it('matches each reply to its own task, excluding attachment-only tasks', () => {
+    expect(replyRunForMessage(entries, ['old-reply', 'new-reply'], 'old-reply', stopped)).toBe(
+      failed,
+    );
+    expect(replyRunForMessage(entries, ['old-reply', 'new-reply'], 'new-reply', stopped)).toBe(
+      stopped,
+    );
+  });
+
+  it('does not assign the previous cancelled task to a new reply before its task exists', () => {
+    expect(
+      replyRunForMessage(entries, ['old-reply', 'new-reply', 'next-reply'], 'next-reply', stopped),
+    ).toBeNull();
+  });
+
+  it('uses the original run for a saved reply after retrying the same task', () => {
+    const retried = [
+      { task: entries[0].task, runs: [{ ...stopped, id: 'retry', status: 'running' }, stopped] },
+    ];
+    expect(replyRunForMessage(retried, ['new-reply'], 'new-reply', retried[0].runs[0])).toBe(
+      stopped,
+    );
+  });
+
+  it('uses the cancel response before a stale task poll catches up', () => {
+    const stale = [{ task: entries[0].task, runs: [{ ...stopped, status: 'running' }] }];
+    expect(replyRunForMessage(stale, ['new-reply'], 'new-reply', stopped)).toBe(stopped);
+  });
+
+  it('does not invent a run for empty state or an unknown reply', () => {
+    expect(replyRunForMessage([], [], 'reply', null)).toBeNull();
+    expect(replyRunForMessage(entries, ['old-reply', 'new-reply'], 'other-reply', null)).toBeNull();
+  });
+
+  it('matches the loaded task tail in a conversation longer than the task page', () => {
+    const paged = [
+      { task: { ...entries[0].task, created_at: '2026-12-10T12:00:01' }, runs: [stopped] },
+    ];
+    const replies = Array.from({ length: 51 }, (_, i) => `reply-${i}`);
+    expect(replyRunForMessage(paged, replies, 'reply-50', stopped, '2026-12-10T12:00:00Z')).toBe(
+      stopped,
+    );
+    expect(
+      replyRunForMessage(paged, [...replies, 'next'], 'next', stopped, '2026-12-10T12:01:00Z'),
+    ).toBeNull();
+  });
+
+  it('keeps a stopped old reply stopped when a later turn fails', () => {
+    const later = [
+      { task: entries[0].task, runs: [failed] },
+      { task: entries[2].task, runs: [stopped] },
+    ];
+    expect(replyRunForMessage(later, ['old', 'new'], 'old', failed)).toBe(stopped);
+    expect(replyRunForMessage(later, ['old', 'new'], 'new', failed)).toBe(failed);
+  });
+});
+
+describe('reply run snapshots (#1627)', () => {
+  beforeEach(() => {
+    jest.resetAllMocks();
+    sessionStorage.clear();
+    mockedGetTask.mockImplementation(async (id) => ({ task: { id, title: id }, artifacts: [] }));
+    mockedListConvoArts.mockResolvedValue({ artifacts: [] });
+    mockedListEvents.mockResolvedValue({ events: [] });
+  });
+
+  it('retains older run terminals when live polls only scan the newest five tasks', async () => {
+    const tasks = Array.from({ length: 6 }, (_, i) => ({ id: `task-${i}`, title: 'same prompt' }));
+    mockedListTasks.mockResolvedValue({ tasks });
+    mockedListRuns.mockImplementation(async (id) => ({
+      runs: [{ id: `run-${id}`, task_id: id, status: id === 'task-5' ? 'cancelled' : 'running' }],
+    }));
+    const { result, unmount } = renderHook(() => usePicoTaskLedger('conversation', false));
+    await waitFor(() => expect(result.current.replyRuns.entries).toHaveLength(6));
+    const calls = mockedListTasks.mock.calls.length;
+    act(() => result.current.refresh());
+    await waitFor(() => expect(mockedListTasks.mock.calls.length).toBeGreaterThan(calls));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.replyRuns.entries).toHaveLength(6);
+    expect(result.current.replyRuns.entries[5].runs[0].status).toBe('cancelled');
+    unmount();
+  });
+});
 
 describe('workbench Chinese progress (T-AGENT-FACE-V1)', () => {
   it('labels generate_docx_document as 正在写 Word', () => {
@@ -395,7 +489,7 @@ describe('pickPreferredRun / pickPreferredTaskRuns', () => {
 
 describe('usePicoTaskLedger', () => {
   beforeEach(() => {
-    jest.clearAllMocks();
+    jest.resetAllMocks();
     sessionStorage.clear();
     mockedListConvoArts.mockResolvedValue({ artifacts: [] });
   });
@@ -513,7 +607,7 @@ describe('usePicoTaskLedger', () => {
         });
       }
       await waitFor(() => expect(result.current.run?.id).toBe('run-delayed'));
-      expect(result.current.statusLabel).toBe('等待回复');
+      expect(result.current.statusLabel).toBe('云端运行中（关闭页面不中断）');
     } finally {
       unmount();
       jest.useRealTimers();
@@ -548,7 +642,7 @@ describe('usePicoTaskLedger', () => {
 
     try {
       await waitFor(() => expect(result.current.run?.status).toBe('running'));
-      expect(result.current.statusLabel).toBe('等待回复');
+      expect(result.current.statusLabel).toBe('云端运行中（关闭页面不中断）');
 
       await act(async () => {
         jest.advanceTimersByTime(2000);
@@ -795,7 +889,7 @@ describe('usePicoTaskLedger', () => {
 
     expect(mockedRetryRun).toHaveBeenCalledWith('run-failed');
     expect(result.current.run).toMatchObject({ id: 'run-retry', status: 'queued' });
-    expect(result.current.statusLabel).toBe('等待回复');
+    expect(result.current.statusLabel).toBe('云端运行中（关闭页面不中断）');
     unmount();
   });
 

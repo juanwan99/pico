@@ -108,7 +108,8 @@ describe('Pico cancel button integration', () => {
     expect(screen.getByTestId('task-run-bar')).toHaveClass('mt-[52px]', 'z-[210]');
     fireEvent.click(await screen.findByRole('button', { name: /停止(任务|云端任务|中)/ }));
 
-    expect(screen.getByRole('button', { name: '停止中' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '停止云端任务' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '停止云端任务' })).toHaveTextContent('停止中');
     expect(fetchMock).toHaveBeenCalledWith(
       '/api/pico/v1/runs/run-live/cancel',
       expect.objectContaining({
@@ -135,8 +136,9 @@ describe('Pico cancel button integration', () => {
 
     render(<CancelHarness />);
 
-    expect(await screen.findByText('停止请求已提交，等待任务结束')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '停止中' })).toBeDisabled();
+    expect(await screen.findByText('停止请求已提交')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '停止云端任务' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '停止云端任务' })).toHaveTextContent('停止中');
   });
 
   it('deduplicates cancel calls before React can disable the stop button', async () => {
@@ -164,7 +166,8 @@ describe('Pico cancel button integration', () => {
     });
 
     await waitFor(() => expect(cancelCalls).toBe(1));
-    expect(screen.getByRole('button', { name: '停止中' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '停止云端任务' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '停止云端任务' })).toHaveTextContent('停止中');
 
     resolveCancel(response({ run: { id: 'run-live', task_id: 'task-live', status: 'cancelled' } }));
     expect(await screen.findByText('已停止')).toBeInTheDocument();
@@ -187,13 +190,13 @@ describe('Pico cancel button integration', () => {
     fireEvent.click(await screen.findByRole('button', { name: /停止(任务|云端任务|中)/ }));
 
     const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent('停止运行失败：账本服务暂时不可用，请稍后重试');
+    expect(alert).toHaveTextContent('停止运行失败，请稍后重试');
     const callsBeforeRefresh = fetchMock.mock.calls.length;
 
     act(() => refreshLedger());
     await waitFor(() => expect(fetchMock.mock.calls.length).toBeGreaterThan(callsBeforeRefresh));
     expect(screen.getByRole('alert')).toHaveTextContent(
-      '停止运行失败：账本服务暂时不可用，请稍后重试',
+      '停止运行失败，请稍后重试',
     );
     expect(screen.queryByText(/internal stack secret/)).not.toBeInTheDocument();
 

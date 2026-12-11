@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import type { TMessage } from 'librechat-data-provider';
 import {
   cancelPicoRun,
   cancelPicoTaskActiveRuns,
@@ -34,7 +35,82 @@ export type PicoLedgerState = {
   cancelRun: (runId?: string) => Promise<void>;
   rerunning: boolean;
   rerunFailedRun: (runId?: string) => Promise<void>;
+  replyRuns: PicoReplyRuns;
 };
+
+type TaskRuns = { task: PicoTask; runs: PicoRun[] };
+type PicoReplyRuns = {
+  conversationId: string | null | undefined;
+  entries: TaskRuns[];
+  loaded: boolean;
+};
+
+export const PicoTaskLedgerContext = createContext<{
+  conversationId: string | null | undefined;
+  messageIds: string[];
+  messages: TMessage[] | null;
+  replyRuns: PicoReplyRuns;
+  run: PicoRun | null;
+} | null>(null);
+
+/** Tasks are newest-first; replies are oldest-first, as in the points footer.
+ * Attachment-only tasks take no reply slot. Retries keep the original reply's
+ * run: rerunning a task does not create another LibreChat message.
+ */
+export function replyRunForMessage(
+  entries: TaskRuns[],
+  messageIds: string[],
+  messageId: string,
+  current: PicoRun | null,
+  submittedAt?: string,
+): PicoRun | null {
+  const turns = entries.filter((entry) => entry.runs.length > 0);
+  const index = messageIds.indexOf(messageId);
+  // A stream can create its placeholder before Pico creates its task. There
+  // is no corresponding run yet; do not shift the previous stop onto it.
+  if (index < 0 || (turns.length !== messageIds.length && !submittedAt)) {
+    return null;
+  }
+  // Like the points footer, right-align the loaded tail of tasks. For a
+  // longer/pending conversation, the user's persisted submission time keeps
+  // an older task from being attributed to a newly created reply.
+  const entry = turns[messageIds.length - 1 - index];
+  if (
+    !entry ||
+    (submittedAt &&
+      !(
+        entry.task.created_at &&
+        Date.parse(entry.task.created_at.replace(/Z?$/, 'Z')) >= Date.parse(submittedAt)
+      ))
+  ) {
+    return null;
+  }
+  const runs = entry.runs;
+  const original = runs[runs.length - 1];
+  return current?.id === original.id ? mergePolledRun(original, current) : original;
+}
+
+export function usePicoChatErrorRun(conversationId?: string | null, messageId?: string) {
+  const ledger = useContext(PicoTaskLedgerContext);
+  if (!ledger || !conversationId || !messageId || ledger.conversationId !== conversationId) {
+    return { run: null, pending: false };
+  }
+  if (ledger.replyRuns.conversationId !== conversationId || !ledger.replyRuns.loaded) {
+    return { run: null, pending: true };
+  }
+  const message = ledger.messages?.find((item) => item.messageId === messageId);
+  const parent = ledger.messages?.find((item) => item.messageId === message?.parentMessageId);
+  return {
+    run: replyRunForMessage(
+      ledger.replyRuns.entries,
+      ledger.messageIds,
+      messageId,
+      ledger.run,
+      parent?.createdAt,
+    ),
+    pending: false,
+  };
+}
 
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'running', 'preparing']);
 /** How many newest tasks to inspect when recovering an active Run after reload. */
@@ -514,6 +590,11 @@ export function usePicoTaskLedger(
 ): PicoLedgerState {
   const [task, setTask] = useState<PicoTask | null>(null);
   const [run, setRun] = useState<PicoRun | null>(null);
+  const [replyRuns, setReplyRuns] = useState<PicoReplyRuns>({
+    conversationId: null,
+    entries: [],
+    loaded: false,
+  });
   const [events, setEvents] = useState<PicoRunEvent[]>([]);
   const [artifacts, setArtifacts] = useState<PicoArtifact[]>([]);
   const [loading, setLoading] = useState(false);
@@ -540,6 +621,18 @@ export function usePicoTaskLedger(
   taskRef.current = task;
 
   const refresh = useCallback(() => setTick((n) => n + 1), []);
+  useEffect(() => {
+    if (!run) {
+      return;
+    }
+    setReplyRuns((previous) => ({
+      ...previous,
+      entries: previous.entries.map((entry) => ({
+        ...entry,
+        runs: entry.runs.map((item) => (item.id === run.id ? run : item)),
+      })),
+    }));
+  }, [run]);
   const cancelRun = useCallback(async (runId?: string) => {
     const currentRun = runRef.current;
     const targetRunId = runId ?? (isActiveRun(currentRun) ? currentRun.id : undefined);
@@ -738,6 +831,7 @@ export function usePicoTaskLedger(
   useEffect(() => {
     setTask(null);
     setRun(null);
+    setReplyRuns({ conversationId, entries: [], loaded: false });
     setEvents([]);
     setArtifacts([]);
     setCancelError(null);
@@ -768,6 +862,7 @@ export function usePicoTaskLedger(
       setRun(null);
       setEvents([]);
       setArtifacts([]);
+      setReplyRuns({ conversationId, entries: [], loaded: true });
       return;
     }
     let cancelled = false;
@@ -792,6 +887,7 @@ export function usePicoTaskLedger(
           if (!isActiveRun(runRef.current)) {
             setTask(null);
             setRun(null);
+            setReplyRuns({ conversationId, entries: [], loaded: true });
             setEvents([]);
             setArtifacts([]);
           }
@@ -812,6 +908,33 @@ export function usePicoTaskLedger(
         if (cancelled) {
           return;
         }
+
+        setReplyRuns((previous) => ({
+          conversationId,
+          loaded: true,
+          entries: tasks.flatMap((task) => {
+            const old =
+              previous.conversationId === conversationId
+                ? previous.entries.find((entry) => entry.task.id === task.id)
+                : undefined;
+            const incoming = entries.find((entry) => entry.task.id === task.id);
+            if (!incoming) {
+              return old ? [old] : [];
+            }
+            return [
+              {
+                ...incoming,
+                runs: incoming.runs.map(
+                  (item) =>
+                    mergePolledRun(
+                      old?.runs.find((known) => known.id === item.id) ?? null,
+                      item,
+                    ) as PicoRun,
+                ),
+              },
+            ];
+          }),
+        }));
 
         const preferred = pickPreferredTaskRuns(entries);
         if (!preferred) {
@@ -875,6 +998,7 @@ export function usePicoTaskLedger(
       } finally {
         if (!cancelled) {
           setLoading(false);
+          setReplyRuns((previous) => ({ ...previous, conversationId, loaded: true }));
         }
       }
     };
@@ -922,6 +1046,7 @@ export function usePicoTaskLedger(
   return {
     task,
     run,
+    replyRuns,
     events,
     artifacts,
     statusLabel: computeRunStatusLabel(run, isSubmitting, artifacts, events),

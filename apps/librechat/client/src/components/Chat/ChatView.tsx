@@ -37,7 +37,11 @@ import Footer from './Footer';
 import { cn } from '~/utils';
 import { isUnnamedConvoTitle } from '~/utils/picoConvoTitle';
 import store from '~/store';
-import { processStepLines, usePicoTaskLedger } from '~/hooks/Pico/usePicoTaskLedger';
+import {
+  PicoTaskLedgerContext,
+  processStepLines,
+  usePicoTaskLedger,
+} from '~/hooks/Pico/usePicoTaskLedger';
 import { PicoRunStepsContext } from '~/hooks/Pico/PicoRunStepsContext';
 import { PointsMeterProvider } from '~/hooks/Pico/usePointsMeter';
 import { collectPicoSandboxSession } from '~/utils/picoSandboxSession';
@@ -154,6 +158,16 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
     chatHelpers.conversation?.conversationId,
   );
   const ledger = usePicoTaskLedger(ledgerConversationId, isSubmitting);
+  const replyLedger = useMemo(
+    () => ({
+      conversationId: ledgerConversationId,
+      messageIds: assistantMessageIds,
+      messages: flatMessages,
+      replyRuns: ledger.replyRuns,
+      run: ledger.run,
+    }),
+    [ledgerConversationId, assistantMessageIds, flatMessages, ledger.replyRuns, ledger.run],
+  );
   const runActive = ['queued', 'running', 'preparing'].includes(ledger.run?.status || '');
   const cancellableRunId = runActive ? ledger.run?.id : undefined;
   const runSteps = useMemo(
@@ -235,6 +249,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
             conversationId={conversationId}
           >
           <PicoRunStepsContext.Provider value={runSteps}>
+          <PicoTaskLedgerContext.Provider value={replyLedger}>
           <Presentation>
             <div className="relative flex h-full w-full flex-col">
               <div className="flex min-h-0 flex-1 flex-row">
@@ -390,6 +405,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
               </div>
             </div>
           </Presentation>
+          </PicoTaskLedgerContext.Provider>
           </PicoRunStepsContext.Provider>
           </PointsMeterProvider>
         </AddedChatContext.Provider>

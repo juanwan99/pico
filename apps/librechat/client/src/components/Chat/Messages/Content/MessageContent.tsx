@@ -3,7 +3,8 @@ import { useRecoilValue } from 'recoil';
 import { DelayedRender } from '@librechat/client';
 import type { TMessage } from 'librechat-data-provider';
 import type { TMessageContentProps, TDisplayProps } from '~/common';
-import Error from '~/components/Messages/Content/Error';
+import Error, { isInterruptedChatErrorText } from '~/components/Messages/Content/Error';
+import { usePicoChatErrorRun } from '~/hooks/Pico/usePicoTaskLedger';
 import { useMessageContext } from '~/Providers';
 import MarkdownLite from './MarkdownLite';
 import EditMessage from './EditMessage';
@@ -79,6 +80,19 @@ export const ErrorMessage = ({
   message,
   className = '',
 }: Pick<TDisplayProps, 'text' | 'className'> & { message?: TMessage }) => {
+  const context = useMessageContext();
+  const { run, pending } = usePicoChatErrorRun(
+    message?.conversationId ?? context.conversationId,
+    message?.messageId ?? context.messageId,
+  );
+  if (
+    isInterruptedChatErrorText(text) &&
+    (pending ||
+      run?.status === 'cancelled' ||
+      (run?.status === 'succeeded' && run.cancel_requested))
+  ) {
+    return null;
+  }
   if (text === ERROR_CONNECTION_TEXT) {
     return <ConnectionError message={message} />;
   }

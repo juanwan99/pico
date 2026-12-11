@@ -59,6 +59,7 @@ jest.mock('~/data-provider', () => ({
 }));
 
 jest.mock('~/hooks/Pico/usePicoTaskLedger', () => ({
+  PicoTaskLedgerContext: jest.requireActual('~/hooks/Pico/usePicoTaskLedger').PicoTaskLedgerContext,
   processStepLines: () => [],
   usePicoTaskLedger: () => ({
     task: null,

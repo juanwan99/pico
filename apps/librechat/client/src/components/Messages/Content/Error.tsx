@@ -130,6 +130,10 @@ const errorMessages = {
 };
 
 /** Pico: never show bare English stream death in the main bubble (owner-visible). */
+export function isInterruptedChatErrorText(raw: string): boolean {
+  return /owner was lost|api restart|greenlet|(^|[^a-z])terminated([^a-z]|$)/i.test(raw);
+}
+
 export function humanizeChatErrorText(raw: string): string {
   const text = (raw || '').trim();
   if (!text) {
@@ -137,13 +141,7 @@ export function humanizeChatErrorText(raw: string): string {
   }
   const low = text.toLowerCase();
   // LibreChat wraps agent failures as: "An error occurred while processing the request: terminated"
-  if (
-    low.includes('owner was lost') ||
-    low.includes('api restart') ||
-    low.includes('greenlet') ||
-    /(^|[^a-z])terminated([^a-z]|$)/i.test(text) ||
-    low.includes('processing the request: terminated')
-  ) {
+  if (isInterruptedChatErrorText(text)) {
     return '本次任务已中断。请在输入框再发一次，继续任务。';
   }
   if (low.includes('econnreset') || low.includes('socket hang up') || low.includes('network error')) {
