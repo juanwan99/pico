@@ -742,6 +742,8 @@ def test_capacity_incomplete_routes_keep_evidence(browser_harness, mode, occupie
     grade = json.loads((out / 'grade.json').read_text())
     assert grade['checks'] and any(not c['ok'] for c in grade['checks'])
     assert all('name' in c and 'detail' in c for c in grade['checks'])
+    if mode == 'failed_empty':
+        assert e['status'] == 'failed' and '浏览未开始' in e['error_message']
     assert not h.sessions
 
 
@@ -763,7 +765,15 @@ def test_capacity_fourth_follows_real_occupancy(browser_harness, mode):
     assert fourth['receipts'] == expected
     assert len([c for c in h.calls if c[0] == 'png']) == 3
     if mode == 'accepted': assert not report['ok']
-    if mode == 'failed_with_session': assert data['first_three'][0]['run_status'] == 'failed'
+    if mode == 'failed_with_session':
+        assert data['first_three'][0]['run_status'] == 'failed'
+        e = json.loads((out / 'evidence.json').read_text())
+        grade = json.loads((out / 'grade.json').read_text())
+        assert not report['ok'] and not grade['ok']
+        assert e['status'] == 'failed' and not e.get('crashes')
+        assert 'u1' in e['error_message'] and '翻页中止' in e['error_message']
+        assert grade['quality_ok'] and not grade['reliability_ok']
+        assert "status='failed', expected succeeded" in grade['reliability_failures']
 
 
 def test_capacity_screenshot_error_propagates(browser_harness):

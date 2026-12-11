@@ -326,8 +326,11 @@ def browser_capacity(case, factory, uid, out, e, bills, ops, stop, deadline):
                 return
     watcher = threading.Thread(target=cancel_on_stop); watcher.start()
     def merge():
-        for c, conv, state, directory in actors:
+        for i, (c, conv, state, directory) in enumerate(actors, 1):
             stack._observe(c.monitor, conv, state, directory)
+            if i <= 3 and state['status'] != 'succeeded':
+                if e['status'] in {'pending', 'succeeded'}: e['status'] = state['status']
+                e['error_message'] += f"; u{i} run {state['status']}: {state['error_message']}"
             rows = json.loads((directory / 'observations.json').read_text()); records.update(rows)
             for rid, row in rows.items(): bills[rid] = c.billing(rid, status=row['run']['status'])
             e['login_attempted'] |= state['login_attempted']
