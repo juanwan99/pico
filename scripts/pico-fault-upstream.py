@@ -22,6 +22,9 @@ Each POST to .../chat/completions consumes the next line of ``<dir>/script.jsonl
 
     {"kind": "text", "text": "..."}                    answer text, finish "stop"
     {"kind": "tool", "calls": [{"name": "...", "arguments": {...}}], "text": "..."}
+    {"kind": "tool_call_cut", "calls": [{"name": "...", "arguments": {...}}]}
+                                                        tool-call arguments, then drop;
+                                                        optional cut_at picks the character position
     {"kind": "empty"}                                  200, no content (same body as mode empty)
     {"kind": "status", "status": 503}                  SCRIPT_STATUS: 403 / 429 / 500 / 502 / 503
     {"kind": "cut_before_first"}                       200 head, then the connection drops
@@ -59,8 +62,8 @@ HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive"
 
 
 SCRIPT_KINDS = frozenset({"text", "tool", "empty", "status", "cut_before_first",
-                          "cut_after_first", "headers_only"})
-SCRIPT_KEYS = frozenset({"kind", "text", "calls", "status", "delay_s", "hold_s", "usage", "note"})
+                          "cut_after_first", "headers_only", "tool_call_cut"})
+SCRIPT_KEYS = frozenset({"kind", "text", "calls", "status", "delay_s", "hold_s", "usage", "cut_at", "note"})
 # Script mode only (the state-file modes keep FAULTS as it was): the FAULTS bodies + 500 / 503.
 SCRIPT_STATUS: dict[int, dict] = {status: body for status, body in FAULTS.values()} | {
     code: {"error": {"message": f"upstream {code}: {text}", "type": "new_api_error", "code": "bad_response_status_code"}}
@@ -282,6 +285,16 @@ def make_server(host, port, target, state_path, log_path, *, script=None) -> Thr
                      for i, call in enumerate(step.get("calls") or [])]
             if calls:
                 delta["tool_calls"] = calls
+            if kind == "tool_call_cut":
+                # Send a syntactically incomplete arguments fragment with no
+                # finish_reason, matching a relay cut during tool-call streaming.
+                call = calls[0]
+                arguments = call["function"]["arguments"]
+                cut_at = int(step.get("cut_at") or max(1, len(arguments) // 2))
+                call["function"]["arguments"] = arguments[:cut_at]
+                self._chunk(_sse(model, line, delta))
+                self._drop()
+                return
             usage = {**SCRIPT_USAGE, **(step.get("usage") or {})}
             usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
             self._chunk(_sse(model, line, delta))

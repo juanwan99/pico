@@ -128,17 +128,19 @@ def pi_bin() -> str:
 
 
 class Stack:
-    def __init__(self, base: str, upstream, api_dir: Path, outbound_log: Path) -> None:
+    def __init__(self, base: str, upstream, api_dir: Path, outbound_log: Path,
+                 run_timeout_s: float = RUN_TIMEOUT_S) -> None:
         self.base = base
         self.upstream = upstream
         self.api_dir = api_dir
         self.outbound_log = outbound_log
         self.upstream_log = api_dir / "upstream.jsonl"
         self.upstream_log.touch()
+        self.run_timeout_s = run_timeout_s
         self.headers = {"Authorization": f"Bearer {PROXY_KEY}",
                         "X-Pico-Membership-Id": MEMBERSHIP}
         self.client = httpx.AsyncClient(base_url=base, headers=self.headers, trust_env=False,
-                                        timeout=httpx.Timeout(RUN_TIMEOUT_S, connect=5.0))
+                                        timeout=httpx.Timeout(run_timeout_s, connect=5.0))
 
     async def get(self, path: str, **params) -> dict:
         resp = await self.client.get(path, params=params)
@@ -160,14 +162,14 @@ class Stack:
                 for choice in json.loads(line[5:]).get("choices") or []:
                     reply.append(str((choice.get("delta") or {}).get("content") or ""))
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + RUN_TIMEOUT_S
+        deadline = loop.time() + self.run_timeout_s
         while True:
             tasks = (await self.get("/v1/tasks", conversation_id=conversation))["tasks"]
             run = tasks[0]["latest_run"] if tasks else None
             if run and run["status"] not in ACTIVE:
                 break
             if loop.time() > deadline:
-                raise AssertionError(f"replay: run still active after {RUN_TIMEOUT_S}s: {run}")
+                raise AssertionError(f"replay: run still active after {self.run_timeout_s}s: {run}")
             await asyncio.sleep(0.2)
         run_id = run["id"]
         return {
@@ -212,6 +214,10 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
             # API builds RunCaps from this policy, then Pi writes its official models.json.
             # Keep the production window and official_compaction_settings untouched.
             monkeypatch.setattr(provider, "runtime_policy_for_model", replay_policy)
+        if "tool_hang_seconds" in config:
+            monkeypatch.setenv("PICO_TOOL_HANG_SECONDS", str(config["tool_hang_seconds"]))
+        else:
+            monkeypatch.delenv("PICO_TOOL_HANG_SECONDS", raising=False)
         guard.hits.clear()
         guard.armed = True
         for key in list(os.environ):
@@ -268,7 +274,8 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
             if serving.done():
                 serving.result()
             await asyncio.sleep(0.02)
-        stack = Stack(f"http://127.0.0.1:{api_port}", fake, tmp_path, outbound_log)
+        stack = Stack(f"http://127.0.0.1:{api_port}", fake, tmp_path, outbound_log,
+                      run_timeout_s=float(config.get("run_timeout_s", RUN_TIMEOUT_S)))
         started.append((stack, server, serving, fake, sock))
         return stack
 
@@ -279,6 +286,13 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
         guard.armed = False
         for stack, server, serving, fake, sock in started:
             await stack.client.aclose()
+            from app import run_service
+
+            pending = [task for task in run_service._inflight_run_tasks if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             server.should_exit = True
             await serving
             fake.shutdown()

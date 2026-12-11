@@ -135,6 +135,20 @@ def _snapshot_diff(expected: str, actual: str) -> str:
     return f"快照第 {n + 1} 行起不同\n  期望：{first[0]}\n  本次：{first[1]}\n" + "\n".join(diff)
 
 
+def _stable_timeout_events(events: list[dict]) -> list[dict]:
+    """Canonicalise the ask-user park's two concurrent start notifications."""
+    indexes = [i for i, event in enumerate(events)
+               if event["type"] in {"ui.prompt.begin", "tool.drafting"}]
+    if len(indexes) != 2:
+        return events
+    ordered = sorted((events[i] for i in indexes),
+                     key=lambda e: (e["type"] != "ui.prompt.begin", e["type"]))
+    out = list(events)
+    for i, event in zip(indexes, ordered):
+        out[i] = event
+    return out
+
+
 @pytest.mark.parametrize("name", NAMES)
 async def test_replay(name, stack_for, offline, update, caplog):
     caplog.set_level(logging.ERROR)
@@ -147,6 +161,8 @@ async def test_replay(name, stack_for, offline, update, caplog):
         turns.append(await stack.run(CONVERSATION, prompt))
     assert all(t["run"]["status"] == "succeeded" for t in turns[:-1])
     out = {**turns[-1], "events": [e for t in turns for e in t["events"]]}
+    if name == "tool-timeout":
+        out["events"] = _stable_timeout_events(out["events"])
     left = await _leftover_processes()
     crashes = [f"{r.name}: {r.getMessage()}" for r in caplog.records if _crash(r)]
 
@@ -155,7 +171,25 @@ async def test_replay(name, stack_for, offline, update, caplog):
     if outbound := guard.hits + stack.outbound_log.read_text(encoding="utf-8").splitlines():
         failures.append(f"出网了（已拦下）：{outbound}")
     evidence = await _evidence(stack, out, crashes, left)
-    if config:
+    if name == "tool-call-cut":
+        # A streamed half-call must be discarded before the tool boundary; the
+        # subsequent complete call is the only one allowed to create an output.
+        tool_calls = [e for e in out["events"] if e["type"] == "tool.call"]
+        assert not any(e["payload"].get("arguments", {}).get("title") == "half.md"
+                       for e in tool_calls)
+        assert not any(a["title"] == "half.md" for a in out["artifacts"])
+        assert any(e["type"] == "run.resume" and e["payload"].get("reason") == "terminated"
+                   for e in out["events"])
+        assert any(json.loads(line)["action"] == "script_tool_call_cut"
+                   for line in stack.upstream_log.read_text(encoding="utf-8").splitlines())
+        assert out["usage"]
+    elif name == "tool-timeout":
+        assert out["run"]["status"] in {"succeeded", "failed"}
+        assert not left
+        assert any(e["type"] == "tool.result" and not e["payload"].get("ok", True)
+                   for e in out["events"])
+        assert out["usage"]
+    if "status" in config or "compaction_failure" in config:
         await _check_compaction(stack, out, scenario, config)
         # These failures are deliberately injected; all other red lines still apply.
         evidence["compaction_failed"] -= int("compaction_failure" in config)
