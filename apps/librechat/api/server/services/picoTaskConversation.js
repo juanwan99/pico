@@ -217,7 +217,18 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
       read(`/v1/runs/${encodeURIComponent(runId)}`),
       read(`/v1/runs/${encodeURIComponent(runId)}/events`),
     ]);
-    const finalText = events.findLast((event) => event.type === 'message.final')?.payload?.text;
+    const final = events.findLast((event) => event.type === 'message.final' && (
+      task.latest_run.status !== 'failed' || (
+        typeof event.payload?.text === 'string' && event.payload.text.trim() &&
+        event.payload.kind !== 'error'
+      )
+    ));
+    if (!final && task.latest_run.status === 'failed') {
+      // No turn was imported; a successful retry of this task must remain importable.
+      await batches.deleteOne({ ...filter, runId });
+      continue;
+    }
+    const finalText = final?.payload?.text;
     if (typeof finalText !== 'string') {
       throw new PicoUpstreamError(`Pico run ${runId} is missing its final answer`);
     }
@@ -342,7 +353,9 @@ function syncTaskConversations(picoBase, picoHeaders) {
         if (
           task.source === 'mobile' &&
           task.conversation_id &&
-          task.latest_run?.status === 'succeeded'
+          (task.latest_run?.status === 'succeeded' || (
+            task.latest_run?.status === 'failed' && task.latest_run.code === 'output.truncated'
+          ))
         ) {
           const list = grouped.get(task.conversation_id);
           if (list) {

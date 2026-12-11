@@ -17,7 +17,7 @@ jest.mock('~/models', () => ({
 
 jest.mock('~/server/middleware', () => ({
   requireJwtAuth: (req, _res, next) => {
-    req.user = { id: req.get('x-test-user') || 'teacher-mongo', eduSchoolId: 'our-school', eduId: 'our-member' };
+    req.user = { id: req.get('x-test-user') || 'teacher-mongo', eduSchoolId: req.get('x-test-school') || 'our-school', eduId: req.get('x-test-member') || 'our-member' };
     next();
   },
 }));
@@ -80,6 +80,7 @@ describe('Pico mobile task conversations', () => {
     uploads = [],
     olderEventsAvailable = true,
     turn2EventsAvailable = true,
+    firstEvents = null,
   } = {}) {
     global.fetch = jest.fn(async (url) => {
       const { pathname, search } = new URL(url);
@@ -119,7 +120,7 @@ describe('Pico mobile task conversations', () => {
           events: [{ type: 'message.final', payload: { text: '重跑结果' } }],
         },
         [`/v1/runs/${runId}/events`]: {
-          events: [
+          events: firstEvents || [
             { type: 'message.final', payload: { text: '旧稿' } },
             { type: 'message.final', payload: { text: '备课记录已整理。' } },
             { type: 'run.status', payload: { status: 'succeeded' } },
@@ -180,6 +181,9 @@ describe('Pico mobile task conversations', () => {
         if (!batches.has(_id) && options?.upsert) batches.set(_id, { ...$setOnInsert });
         return Object.assign(batches.get(_id), $set);
       },
+      deleteOne: async ({ _id, runId: batchRunId }) => ({
+        deletedCount: batches.get(_id)?.runId === batchRunId && batches.delete(_id) ? 1 : 0,
+      }),
     });
     getConvo.mockImplementation(async (user, id) => {
       const row = conversations.get(`${user}:${id}`);
@@ -253,6 +257,91 @@ describe('Pico mobile task conversations', () => {
   afterEach(() => {
     global.fetch = oldFetch;
     delete mongoose.models.Conversation;
+  });
+
+  it.each([
+    ['failed', 'output.truncated', { text: '半截正文' }, true],
+    ['failed', 'true_pi.stream_closed', { text: '中断正文' }, false],
+    ['failed', null, { text: '旧失败正文' }, false],
+    ['cancelled', 'output.truncated', { text: '停止正文' }, false],
+    ['failed', 'output.truncated', { text: ' \t\n\u3000' }, false],
+    ['failed', 'output.truncated', {}, false],
+    ['failed', 'output.truncated', { text: '失败提示', kind: 'error' }, false],
+    ['succeeded', null, { text: '正常正文' }, true],
+  ])('syncs only recoverable bodies: %s / %s / %j', async (status, code, payload, recover) => {
+    core({
+      tasks: [{ ...mobile, latest_run: { id: runId, status, code } }],
+      firstEvents: [
+        { type: 'message.final', payload },
+        { type: 'run.status', payload: { status, code, user_message: '失败提示' } },
+      ],
+    });
+    await sync().expect(200, { created: recover ? 1 : 0 });
+    expect(messages.size).toBe(recover ? 2 : 0);
+    if (recover) {
+      expect(Array.from(messages.values()).at(-1).text).toBe(payload.text);
+      expectSingleChain();
+    }
+    const reads = global.fetch.mock.calls.length;
+    await sync().expect(200, { created: 0 });
+    if (recover || status !== 'failed' || code !== 'output.truncated') {
+      expect(global.fetch.mock.calls.length - reads).toBe(1);
+    }
+    expect(saveMessage).toHaveBeenCalledTimes(recover ? 2 : 0);
+  });
+
+  it.each([0, 60])('does not probe events for %i unrecoverable failed tasks', async (count) => {
+    const failed = Array.from({ length: count }, (_, i) => ({
+      ...mobile, id: `failed-${i}`, conversation_id: `failed-conv-${i}`,
+      latest_run: { id: `failed-run-${i}`, status: 'failed', code: 'true_pi.stream_closed' },
+    }));
+    core({ tasks: [mobile, ...failed] });
+    await sync().expect(200, { created: 1 });
+    expect(global.fetch).toHaveBeenCalledTimes(4);
+    expect(global.fetch.mock.calls.filter(([url]) => new URL(url).pathname.endsWith('/events')))
+      .toHaveLength(1);
+    expect(global.fetch.mock.calls.some(([url]) => url.includes('failed-run-'))).toBe(false);
+    await sync().expect(200, { created: 0 });
+    expect(global.fetch).toHaveBeenCalledTimes(5);
+  });
+
+  it('keeps an imported truncation once, appends the next turn and preserves the continuation chain', async () => {
+    const cut = { ...mobile, latest_run: { id: runId, status: 'failed', code: 'output.truncated' } };
+    core({ tasks: [cut], firstEvents: [{ type: 'message.final', payload: { text: '半截正文' } }] });
+    await sync().expect(200, { created: 1 });
+    core({ tasks: [mobileTurn2, { ...mobile, latest_run: { id: retryId, status: 'succeeded' } }] });
+    await sync().expect(200, { created: 1 });
+    expect(saveMessage).toHaveBeenCalledTimes(4);
+    expect(messages.get(`teacher-mongo:${uuidv5(`${runId}:assistant`, uuidv5.URL)}`).text)
+      .toBe('半截正文');
+    expect(messages.get(`teacher-mongo:${uuidv5(`${runId2}:user`, uuidv5.URL)}`).parentMessageId)
+      .toBe(uuidv5(`${runId}:assistant`, uuidv5.URL));
+    expectSingleChain();
+  });
+
+  it('imports a successful retry after a truncation with no body was skipped', async () => {
+    core({
+      tasks: [{ ...mobile, latest_run: { id: runId, status: 'failed', code: 'output.truncated' } }],
+      firstEvents: [{ type: 'message.final', payload: { text: '错误提示', kind: 'error' } }],
+    });
+    await sync().expect(200, { created: 0 });
+    core({ tasks: [{ ...mobile, latest_run: { id: retryId, status: 'succeeded' } }] });
+    await sync().expect(200, { created: 1 });
+    expect(Array.from(messages.values()).at(-1).text).toBe('重跑结果');
+    expectSingleChain();
+  });
+
+  it.each([
+    ['other-teacher', 'our-school', 'other-member'],
+    ['other-school-teacher', 'other-school', 'our-member'],
+  ])('forwards the identity for %s and imports no owner tasks', async (user, school, member) => {
+    core({ tasks: [] });
+    await sync().set('x-test-user', user).set('x-test-school', school)
+      .set('x-test-member', member).expect(200, { created: 0 });
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(global.fetch.mock.calls[0][1].headers['X-Pico-Membership-Id']).toBe(`${school}:${member}`);
+    expect(messages.size).toBe(0);
+    expect(batches.size).toBe(0);
   });
 
   it('imports the final answer and original prompt with an attachment count, then skips repeats', async () => {

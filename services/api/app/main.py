@@ -18,7 +18,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 from starlette.background import BackgroundTask
@@ -1747,6 +1747,20 @@ async def tasks(
             detail={"code": "task.invalid_cursor", "message": "无效的分页游标"},
         ) from None
     latest = await run_service.latest_runs_for_tasks(session, [t.id for t in rows])
+    failed_run_ids = [run.id for run in latest.values() if run.status == "failed"]
+    codes = {}
+    if failed_run_ids:
+        status_codes = await session.execute(
+            select(EventRow.run_id, func.json_extract(EventRow.payload_json, "$.code"))
+            .where(
+                EventRow.run_id.in_(failed_run_ids),
+                EventRow.type == "run.status",
+                func.json_extract(EventRow.payload_json, "$.status") == "failed",
+            )
+            .order_by(EventRow.seq.desc())
+        )
+        for run_id, code in status_codes:
+            codes.setdefault(run_id, code)
     out = []
     for task in rows:
         item = _task_dict(task)
@@ -1762,6 +1776,7 @@ async def tasks(
             item["latest_run"] = {
                 "id": run.id,
                 "status": run.status,
+                "code": codes.get(run.id),
                 "cancel_requested": bool(run.cancel_requested),
                 "model": run.model,
                 "error": run.error,
