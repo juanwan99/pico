@@ -152,6 +152,40 @@ def test_review_extra_claim_with_required_delivered(samples, tmp_path):
     assert all(s in str(report["reliability_failures"]) for s in ("report.xlsx", "run-extra", "8"))
 
 
+@pytest.mark.parametrize("broken,missing", [
+    (["data.xlsx"], "summary.docx"), (["summary.docx"], "data.xlsx"),
+    (["session1.png", "session2.png"], "capacity.json"),
+    (["capacity.json"], "session3.png"),
+    (["brief.html"], "brief.docx"),
+    (["clean.py", "audit.json"], "clean.csv"),
+    (["slides.pptx"], "report.docx"),
+])
+def test_review_partial_delivery_still_parses_present(tmp_path, broken, missing):
+    for name in broken:
+        (tmp_path / name).write_bytes(b"\xff broken")
+    report = module("checkers").grade_case({
+        "id": "FB2", "expected_outcome": "pass", "required_artifacts": [*broken, missing],
+    }, tmp_path, evidence={"status": "succeeded"})
+    assert not report["ok"] and not report["reliability_ok"]
+    assert any(c["name"] == "缺交付" and missing in c["detail"] for c in report["checks"])
+    failures = [c for c in report["checks"] if c["name"] == "reliability:broken_delivery"]
+    assert len(failures) == len(broken)
+    for filename in broken:
+        failure = next(c for c in failures if filename in c["detail"])
+        assert all(s in failure["detail"] for s in ("实测", "期望", "定位", "Error"))
+    assert "fake_deliveries" not in str(report["reliability_failures"])
+
+
+def test_review_partial_delivery_readable_file_is_not_broken(tmp_path):
+    book(tmp_path / "data.xlsx", [["source", 1]], formula=False)
+    report = module("checkers").grade_case({
+        "id": "FB2", "expected_outcome": "pass",
+        "required_artifacts": ["data.xlsx", "summary.docx"],
+    }, tmp_path, evidence={"status": "succeeded"})
+    assert not report["ok"] and report["reliability_ok"]
+    assert [c["name"] for c in report["checks"]] == ["缺交付"]
+
+
 @pytest.fixture(scope="module")
 def samples(tmp_path_factory):
     gen, root = module("generators"), tmp_path_factory.mktemp("rest")

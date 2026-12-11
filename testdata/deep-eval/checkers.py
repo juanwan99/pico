@@ -727,13 +727,15 @@ _GRADERS.update(_rest.REST_GRADERS)
 def _delivery_claims(text):
     # Delivery evidence is a link, independent of Chinese completion wording.
     for m in re.finditer(r"\[([^]\n]+)\]\(([^)\n]+)\)", text):
-        target = unquote(urlparse(m[2]).path)
+        parsed = urlparse(m[2])
+        target = unquote(parsed.path)
         output = re.search(r"(?:^|/)outputs/(.+)", target)
         label = m[1].strip("`")
         if output:
             yield output[1], m[0]
         elif re.fullmatch(r"[^/\s]+\.[A-Za-z][A-Za-z0-9]*", label):
-            yield label, m[0]
+            relative = target and not (parsed.scheme or parsed.netloc or target.startswith("/"))
+            yield target if relative else label, m[0]
 def _deliveries(case, out, checks):
     missing = [name for name in case.get("required_artifacts", [])
                if not any(p.is_file() for p in out.glob(name))]
@@ -761,6 +763,10 @@ def _deliveries(case, out, checks):
                         f"observations.json/run {rid}/seq {[m.get('seq') for m in messages]}",
                     ))
     return missing
+def _broken_delivery(checks, exc, location):
+    detail = _detail(f"{type(exc).__name__}: {exc}", "readable artifact", location)
+    _check(checks, "artifact readable", False, detail)
+    _check(checks, "reliability:broken_delivery", False, detail)
 def grade_case(case: dict, out_dir: str | Path, truth: dict | None = None,
                evidence: dict | None = None) -> dict:
     grader = _GRADERS[case["id"]]
@@ -769,7 +775,15 @@ def grade_case(case: dict, out_dir: str | Path, truth: dict | None = None,
         if case.get("generator") and not truth:
             raise ValueError("hidden truth missing")
         missing = _deliveries(case, Path(out_dir), report["checks"])
-        if not missing:
+        if missing:
+            existing = {p for pattern in case["required_artifacts"]
+                        for p in Path(out_dir).glob(pattern) if p.is_file()}
+            for path in sorted(existing):
+                try:
+                    _rest._read_artifact(path)
+                except ArtifactError as exc:
+                    _broken_delivery(report["checks"], exc, _location(path))
+        else:
             texts = grader(case, Path(out_dir), truth or {}, evidence or {}, report["checks"])
             _check(report["checks"], "anonymity", check_anonymity(texts),
                    _detail(
@@ -778,13 +792,8 @@ def grade_case(case: dict, out_dir: str | Path, truth: dict | None = None,
                        "extracted artifact texts (text index, line, column)",
                    ))
     except ArtifactError as exc:
-        detail = _detail(
-            f"{type(exc).__name__}: {exc}",
-            "readable artifact",
-            f"{case['id']}: {case.get('required_artifacts', [])}",
-        )
-        _check(report["checks"], "artifact readable", False, detail)
-        _check(report["checks"], "reliability:broken_delivery", False, detail)
+        _broken_delivery(report["checks"], exc,
+                         f"{case['id']}: {case.get('required_artifacts', [])}")
     except (ValueError, InvalidOperation) as exc:
         _check(report["checks"], "artifact content", False,
             _detail(

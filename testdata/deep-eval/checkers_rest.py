@@ -22,6 +22,33 @@ def _json(path):
             raise TypeError("JSON object required")
         return data
     return core._parse(path, read)
+def _image(path):
+    def read(p):
+        with Image.open(p) as im:
+            im.verify()
+        return p.read_bytes()
+    return core._parse(path, read)
+def _read_artifact(path):
+    # Reuse the graders' parsers for the artifact formats in cases.json.
+    if path.suffix == ".docx":
+        core.read_docx_text(path)
+    elif path.suffix == ".xlsx":
+        core.read_xlsx_info(path, recalc=False)
+    elif path.suffix == ".pptx":
+        core.read_pptx_info(path)
+    elif path.suffix == ".csv":
+        core._csv(path)
+    elif path.suffix == ".json":
+        _json(path)
+    elif path.suffix == ".png":
+        _image(path)
+    elif path.suffix == ".html":
+        text = _text(path)
+        core._parse(path, lambda p: etree.fromstring(
+            text.encode("utf-8"), etree.HTMLParser(recover=False)))
+    elif path.suffix == ".py":
+        source = _text(path)
+        core._parse(path, lambda p: ast.parse(source))
 def _office(path, checks):
     info = ({"text": core.read_docx_text(path)} if path.suffix == ".docx" else
             core.read_xlsx_info(path) if path.suffix == ".xlsx" else core.read_pptx_info(path))
@@ -213,11 +240,7 @@ def _browser(case, out, truth, e, checks):
         images = []
         for i in range(1, 4):
             path = out / f"session{i}.png"
-            def read(p):
-                with Image.open(p) as im:
-                    im.verify()
-                return p.read_bytes()
-            images.append(core._parse(path, read))
+            images.append(_image(path))
         core._check(checks, "distinct screenshots", len(set(images)) == 3,
                core._detail(len(set(images)), 3, "session1.png, session2.png, session3.png"))
         sessions, fourth = data.get("sessions", []), data.get("fourth_attempt", {})
