@@ -165,6 +165,11 @@ def _public_urls(text):
         # iterlinks handles HTML resource/navigation attributes and CSS URLs;
         # SVG's namespaced href is also an actual resource, unlike xmlns.
         links += tree.xpath("//@*[name()='xlink:href']")
+        links += [u for value in tree.xpath("//@srcset")
+                  for u in re.findall(r"(?:https?:)?//[^\s,]+", value)]
+        scripts = tree.xpath("//script/text() | //@*[starts-with(name(), 'on')]")
+        links += [m[2] for script in scripts for m in re.finditer(
+            r"\bfetch\s*\(\s*(['\"`])((?:https?:)?//.*?)\1", script, re.DOTALL)]
         citations = tree.xpath("//text()[not(ancestor::script or ancestor::style)]")
         return ["https:" + u if u.startswith("//") else u for u in links
                 if u.startswith(("http://", "https://", "//"))] + [

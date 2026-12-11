@@ -68,6 +68,48 @@ def test_failure_details_have_actual_expected_location(samples, cid):
     failed = [c for c in report["checks"] if not c["ok"]]
     assert failed
     assert all(all(s in c["detail"] for s in ("实测", "期望", "定位")) for c in failed)
+
+
+@pytest.mark.parametrize("markup,ok", [
+    ('<script>fetch("https://example.com/chart.json").then(draw)</script>', False),
+    ("<script>window.fetch('https://example.com/chart.json')</script>", False),
+    ('<script>fetch(`//example.com/chart.json`)</script>', False),
+    ('<img srcset="https://www.gov.cn/small.png 1x, https://example.com/large.png 2x">', False),
+    ('<picture><source srcset="//example.com/wide.png 800w"></picture>', False),
+    ('<script>fetch("https://www.gov.cn/chart.json")</script>', True),
+    ('<script>const ns = "http://www.w3.org/2000/svg";</script>', True),
+])
+def test_review_html_resources(samples, tmp_path, markup, ok):
+    def mutate(out, truth):
+        path = out / "brief.html"
+        path.write_text(path.read_text().replace("</body>", markup + "</body>"))
+    report = grade(samples, "FB3", tmp_path, mutate)
+    assert report["ok"] is ok, report
+    if not ok:
+        failure = next(c for c in report["checks"] if c["name"] == "public URLs")
+        assert "example.com/" in failure["detail"] and not failure["ok"]
+        assert all(c["ok"] for c in report["checks"] if c["name"] != "public URLs")
+
+
+@pytest.mark.parametrize("text,ok", [
+    ("建设世界一流大学", True), ("普通小学和普通中学", True),
+    ("发展研究型大学", True), ("推进高等教育与中小学教育", True),
+    ("普通小学与某某县第一中学", False), ("某某县普通小学", False),
+    ("清华大学", False), ("真实实验中学", False),
+    ("华东师范大学附属实验小学", False),
+])
+def test_review_named_schools(samples, tmp_path, text, ok):
+    def mutate(out, truth):
+        path = out / "policy.docx"
+        d = Document(path)
+        d.add_paragraph(text)
+        d.save(path)
+    report = grade(samples, "FB1", tmp_path, mutate)
+    assert report["ok"] is ok, report
+    if not ok:
+        failure = next(c for c in report["checks"] if c["name"] == "anonymity")
+        assert not failure["ok"] and "hit" in failure["detail"]
+        assert all(c["ok"] for c in report["checks"] if c["name"] != "anonymity")
 @pytest.fixture(scope="module")
 def samples(tmp_path_factory):
     gen, root = module("generators"), tmp_path_factory.mktemp("rest")

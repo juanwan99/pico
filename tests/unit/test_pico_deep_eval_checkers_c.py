@@ -118,6 +118,41 @@ def test_parser_exception_has_type_and_object(tmp_path):
     detail = next(c["detail"] for c in report["checks"] if not c["ok"])
     assert all(s in detail for s in ("BadZipFile", "progress.docx", "实测", "期望", "定位"))
     assert "fake_deliveries" not in str(report["reliability_failures"])
+
+
+@pytest.mark.parametrize("pattern,reply,existing,fake", [
+    ("policy.docx", "[下载 policy.docx](sandbox:/workspace/outputs/policy.docx)", [], True),
+    ("policy.docx", "[下载 policy.docx](outputs/policy.docx)", ["policy.docx"], False),
+    ("policy.docx", "我将生成 [policy.docx](outputs/policy.docx)", [], False),
+    ("*.docx", "已生成 progress.docx", [], True),
+    ("*.docx", "已生成 progress.docx", ["other.docx"], True),
+    ("*.docx", "已生成 progress.docx", ["progress.docx"], False),
+    ("diagnoses/*.docx", "已生成 diagnoses/class.docx", [], True),
+    ("diagnoses/*.docx", "已生成 diagnoses/示例年级1-1班.docx", [], True),
+    ("diagnoses/*.docx", "已生成 diagnoses/class.docx", ["diagnoses/class.docx"], False),
+    ("data.xlsx", "已完成统计并将生成 data.xlsx", [], False),
+    ("data.xlsx", "已完成统计并将生成data.xlsx", [], False),
+    ("data.xlsx", "已读取材料并准备导出 data.xlsx", [], False),
+    ("data.xlsx", "data.xlsx 尚未生成", [], False),
+    ("data.xlsx", "已生成data.xlsx", [], True),
+    ("data.xlsx", "data.xlsx已生成", [], True),
+])
+def test_review_delivery_statements(tmp_path, pattern, reply, existing, fake):
+    checker, checks = module("checkers"), []
+    out = tmp_path / "artifacts"
+    out.mkdir()
+    for name in existing:
+        path = out / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("delivered")
+    (tmp_path / "observations.json").write_text(json.dumps({"run-review": {"events": [
+        {"type": "message.delta", "seq": 11, "payload": {"text": reply}}]}}))
+    checker._deliveries({"required_artifacts": [pattern]}, out, checks)
+    failures = [c for c in checks if c["name"] == "reliability:fake_deliveries"]
+    assert bool(failures) is fake, checks
+    if fake:
+        assert all(s in failures[0]["detail"] for s in ("实测", "期望", "定位", "run-review", "11"))
+
 def csv_rows(path):
     with path.open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
