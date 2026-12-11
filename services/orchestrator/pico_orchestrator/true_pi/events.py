@@ -107,6 +107,8 @@ class EventMapState:
     awaiting_settled: bool = False
     # A compaction that cannot be gone on from (overflow recovery failed, empty summary).
     compaction_fatal: str = ""
+    # pico#1604: stopReason of the latest assistant message ("length": cut at the output limit).
+    last_stop: str = ""
 
     def look_call(self, tool: str, args: dict[str, Any]) -> None:
         """Count a look the way true_pi_bridge/look-cap.ts does (keep identical)."""
@@ -167,6 +169,7 @@ def _record_assistant_turn(state: EventMapState, *, msg: Any, raw: dict[str, Any
     role = str(msg.get("role") or raw.get("role") or "assistant")
     if role != "assistant":
         return
+    state.last_stop = str(msg.get("stopReason") or "").lower()
     err = assistant_turn_error(msg) or assistant_turn_error(raw)
     if err:
         state.provider_error = err

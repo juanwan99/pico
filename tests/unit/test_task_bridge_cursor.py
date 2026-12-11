@@ -364,3 +364,109 @@ def test_recent_conversations_filters_blank_finals_in_sql(client):
         res = client.get("/v1/conversations/recent", params={"source": "mobile", "limit": 1, **extra}, headers=owner).json()
         assert res["conversation_id"] == "cm-1"
         assert [t["reply"] for t in res["turns"]] == ["首轮答复"]
+
+
+@pytest.mark.parametrize("source", ["sidebar", "mobile"])
+@pytest.mark.parametrize("status,code,payload,recover", [
+    ("failed", "output.truncated", {"text": "半截正文"}, True),
+    ("succeeded", None, {"text": "正常正文"}, True),
+    ("failed", "true_pi.stream_closed", {"text": "中断正文"}, False),
+    ("cancelled", "output.truncated", {"text": "停止正文"}, False),
+    ("failed", "output.truncated", {"text": " \t\n\u3000"}, False),
+    ("failed", "output.truncated", {}, False),
+    # Mobile records teacher copy as message.final when final_text was empty.
+    ("failed", "output.truncated", {"text": "错误提示", "kind": "error"}, False),
+])
+def test_recent_recovers_only_truncated_body_and_keeps_identity_isolation(
+    client, source, status, code, payload, recover
+):
+    async def seed():
+        async with session_factory()() as s:
+            s.add_all([
+                _task("cut-task", source=source, conversation_id="cut-conversation"),
+                RunRow(id="cut-run", task_id="cut-task", status=status, prompt="长文"),
+            ])
+            await s.commit()
+            await append_event(s, "cut-run", "run.status", {"status": status, "code": code})
+            await append_event(s, "cut-run", "message.final", payload)
+
+    asyncio.run(seed())
+    for extra in ({}, {"conversation_id": "cut-conversation"}):
+        response = client.get(
+            "/v1/conversations/recent", params={"source": source, **extra}, headers=_headers()
+        )
+        assert response.status_code == 200
+        result = response.json()
+        assert [t["reply"] for t in result["turns"]] == ([payload["text"]] if recover else [])
+        assert result["conversation_id"] == (
+            "cut-conversation" if extra or recover else None
+        )
+    for headers in (_headers(member="teacher-b"), _headers(school="school-b")):
+        result = client.get(
+            "/v1/conversations/recent", params={"source": source}, headers=headers
+        ).json()
+        assert result == {"conversation_id": None, "turns": []}
+        result = client.get(
+            "/v1/conversations/recent",
+            params={"source": source, "conversation_id": "cut-conversation"}, headers=headers,
+        ).json()
+        assert result["turns"] == []
+    assert client.get(
+        "/v1/conversations/recent", headers=_headers(scopes=["ai:run"])
+    ).status_code == 403
+    assert client.get(
+        "/v1/conversations/recent", params={"source": source},
+        headers=_headers(scopes=["ai:read"]),
+    ).json()["turns"] == response.json()["turns"]
+
+
+@pytest.mark.parametrize("source", ["sidebar", "mobile"])
+@pytest.mark.parametrize("last_status", ["succeeded", "failed"])
+def test_recent_picks_one_latest_reply_after_truncation_or_retry(client, source, last_status):
+    async def seed():
+        async with session_factory()() as s:
+            s.add(_task("retry-task", source=source, conversation_id="retry-conversation"))
+            for i, status in enumerate(["failed", "succeeded", last_status]):
+                s.add(RunRow(
+                    id=f"retry-{i}", task_id="retry-task", status=status,
+                    prompt="长文", created_at=_ts(i),
+                ))
+            await s.commit()
+            for i, status in enumerate(["failed", "succeeded", last_status]):
+                await append_event(s, f"retry-{i}", "run.status", {
+                    "status": status, "code": "output.truncated" if status == "failed" else None,
+                })
+                await append_event(s, f"retry-{i}", "message.final", {"text": f"正文{i}"})
+
+    asyncio.run(seed())
+    result = client.get(
+        "/v1/conversations/recent", params={"source": source}, headers=_headers()
+    ).json()
+    assert [t["reply"] for t in result["turns"]] == ["正文2"]
+
+
+@pytest.mark.parametrize("source", ["sidebar", "mobile"])
+def test_recent_filters_empty_truncations_before_limit(client, source):
+    async def seed():
+        async with session_factory()() as s:
+            for i in range(56):
+                s.add_all([
+                    _task(f"cut-t{i}", source=source, conversation_id="cut-full", created_at=_ts(1, i)),
+                    RunRow(id=f"cut-r{i}", task_id=f"cut-t{i}", status="failed", prompt="长文"),
+                ])
+            await s.commit()
+            for i in range(56):
+                await append_event(s, f"cut-r{i}", "run.status", {
+                    "status": "failed", "code": "output.truncated",
+                })
+                await append_event(s, f"cut-r{i}", "message.final", {
+                    "text": "保留半截" if i == 0 else " \t\n\u3000",
+                })
+
+    asyncio.run(seed())
+    for extra in ({}, {"conversation_id": "cut-full"}):
+        result = client.get(
+            "/v1/conversations/recent", params={"source": source, "limit": 1, **extra},
+            headers=_headers(),
+        ).json()
+        assert [t["reply"] for t in result["turns"]] == ["保留半截"]

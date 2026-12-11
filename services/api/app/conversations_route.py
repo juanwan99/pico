@@ -6,8 +6,9 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pico_orchestrator.redact import redact_tenant_text
-from sqlalchemy import and_, exists, func, not_, select
+from sqlalchemy import and_, exists, func, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.auth import Principal, require_scope
 from app.db import UPLOAD_TASK_PREFIX, EventRow, RunRow, TaskRow, get_session
@@ -23,6 +24,26 @@ def _nonempty_final_text():
     return and_(
         func.json_type(EventRow.payload_json, "$.text") == "text",
         func.trim(func.json_extract(EventRow.payload_json, "$.text"), _BLANK_CHARS) != "",
+        func.coalesce(func.json_extract(EventRow.payload_json, "$.kind"), "") != "error",
+    )
+
+
+def _recoverable_run():
+    # The existing status event is the code's source; RunRow has no code column.
+    status_event = aliased(EventRow)
+    return or_(
+        RunRow.status == "succeeded",
+        and_(
+            RunRow.status == "failed",
+            exists(
+                select(1).where(
+                    status_event.run_id == RunRow.id,
+                    status_event.type == "run.status",
+                    func.json_extract(status_event.payload_json, "$.status") == "failed",
+                    func.json_extract(status_event.payload_json, "$.code") == "output.truncated",
+                ).correlate(RunRow)
+            ),
+        ),
     )
 
 
@@ -41,7 +62,7 @@ async def _latest_conversation_id(
                 TaskRow.conversation_id.is_not(None),
                 TaskRow.conversation_id != "",
                 not_(TaskRow.title.startswith(UPLOAD_TASK_PREFIX, autoescape=True)),
-                RunRow.status == "succeeded",
+                _recoverable_run(),
                 EventRow.type == "message.final",
                 _nonempty_final_text(),
             )
@@ -84,7 +105,7 @@ async def get_recent_conversation(
         .join(EventRow, EventRow.run_id == RunRow.id)
         .where(
             RunRow.task_id == TaskRow.id,
-            RunRow.status == "succeeded",
+            _recoverable_run(),
             EventRow.type == "message.final",
             _nonempty_final_text(),
         )
@@ -116,7 +137,7 @@ async def get_recent_conversation(
         (
             await session.execute(
                 select(RunRow)
-                .where(RunRow.task_id.in_(task_ids), RunRow.status == "succeeded")
+                .where(RunRow.task_id.in_(task_ids), _recoverable_run())
                 .order_by(RunRow.created_at.desc(), RunRow.id.desc())
             )
         )
