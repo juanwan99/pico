@@ -2,7 +2,9 @@ import React from 'react';
 import { ErrorTypes } from 'librechat-data-provider';
 import { render, screen } from '@testing-library/react';
 import translation from '~/locales/en/translation.json';
-import Error from '../Error';
+import Error, { humanizeChatErrorText } from '../Error';
+
+jest.mock('../CodeBlock', () => () => null);
 
 /**
  * Resolves keys against the real English catalog rather than a stub, so a typed error whose
@@ -38,5 +40,43 @@ describe('Error — typed provider errors', () => {
     expect(
       screen.getByText(new RegExp(raw.slice(0, 30).replace(/[[\]]/g, '\\$&'))),
     ).toBeInTheDocument();
+  });
+});
+
+describe('Error — interrupted stream copy (#1627)', () => {
+  it.each([
+    'terminated',
+    'An error occurred while processing the request: terminated',
+    'run owner was lost during API restart',
+    'greenlet exited',
+  ])('offers the existing input for an interrupted connection: %s', (raw) => {
+    expect(humanizeChatErrorText(raw)).toBe('本次任务已中断。请在输入框再发一次，继续任务。');
+  });
+
+  it('humanizes persisted JSON errors without exposing implementation notes', () => {
+    render(<Error text={JSON.stringify({ message: 'terminated' })} />);
+    expect(screen.getByText('本次任务已中断。请在输入框再发一次，继续任务。')).toBeInTheDocument();
+  });
+
+  it.each(['ECONNRESET', 'socket hang up', 'network error'])(
+    'preserves the existing network copy: %s',
+    (raw) => {
+      expect(humanizeChatErrorText(raw)).toBe(
+        '网络中断，任务可能未跑完。请刷新查看侧栏状态，必要时点「重新运行」。',
+      );
+    },
+  );
+
+  it.each(['403 status code (no body)', 'An error occurred while processing the request: 403'])(
+    'preserves the existing generic failure copy: %s',
+    (raw) => {
+      expect(humanizeChatErrorText(raw)).toBe('这次没完成。请再发一次。');
+    },
+  );
+
+  it('preserves existing teacher-facing Chinese errors', () => {
+    expect(humanizeChatErrorText('当前账号没有访问权限，请联系管理员。')).toBe(
+      '当前账号没有访问权限，请联系管理员。',
+    );
   });
 });

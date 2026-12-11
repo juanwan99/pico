@@ -144,7 +144,7 @@ export function humanizeChatErrorText(raw: string): string {
     /(^|[^a-z])terminated([^a-z]|$)/i.test(text) ||
     low.includes('processing the request: terminated')
   ) {
-    return '服务维护或重启导致本次任务中断。请点「重新运行」继续；侧栏失败说明与主区应一致。';
+    return '本次任务已中断。请在输入框再发一次，继续任务。';
   }
   if (low.includes('econnreset') || low.includes('socket hang up') || low.includes('network error')) {
     return '网络中断，任务可能未跑完。请刷新查看侧栏状态，必要时点「重新运行」。';
