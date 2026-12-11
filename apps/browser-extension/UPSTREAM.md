@@ -9,7 +9,8 @@ Source: https://github.com/microsoft/playwright/tree/61be99fb36d639fb774436f3b1a
 
 Modifications for #1640:
 
-- `manifest.json`: remove upstream public key; name/action title 助手. The first
+- `manifest.json`: remove upstream public key and all-sites host permission;
+  keep only the five API permissions; name/action title 助手. The first
   description field identifies this modified version (JSON has no comment syntax).
 - `src/ui/connect.tsx`: allow the configured service's exact WSS origin in addition
   to upstream loopback; always show the upstream tab picker, ignoring token/resume;
@@ -22,7 +23,8 @@ Modifications for #1640:
 - `package.json`, `package-lock.json`: standalone reproducible dependencies/scripts.
 - `README.md`, `INSTALL.md`: fork installation and local acceptance instructions.
 - `tests/harness.ts`: copy upstream User/protocol peers; replace monorepo/MCP
-  fixtures with `tests/fixtures.ts`. `tests/protocol.spec.ts` is copied verbatim.
+  fixtures with `tests/fixtures.ts`; the fake ticket server explicitly allows
+  credentialed CORS from the test extension. `tests/protocol.spec.ts` is copied verbatim.
 - `playwright.config.ts`, `tests/acceptance.spec.ts`: local Chromium acceptance.
 
 Transport, ownership, grouping, CDP policy and disconnect logic are unchanged.

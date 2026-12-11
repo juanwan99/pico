@@ -28,6 +28,8 @@ export const test = base.extend<{ env: any, user: User, connect: any, connectCDP
     const handler = (req: any, res: any) => {
       if (req.url === '/v1/browser-bridge/ticket') {
         state.requests++; state.cookies = req.headers.cookie || ''; state.method = req.method;
+        res.setHeader('Access-Control-Allow-Origin', `chrome-extension://${extensionId}`);
+        res.setHeader('Access-Control-Allow-Credentials', 'true');
         res.setHeader('Content-Type', 'application/json');
         res.statusCode = state.cookies.includes('session=teacher') ? 200 : 401;
         const ticket = randomUUID(); tickets.add(ticket);

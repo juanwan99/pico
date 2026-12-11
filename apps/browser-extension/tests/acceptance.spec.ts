@@ -126,9 +126,12 @@ test('empty state requires explicit approval, concurrent connections keep separa
 });
 
 test('manifest and provenance', async () => {
-  const manifest = JSON.parse(readFileSync('dist/manifest.json', 'utf8'));
-  expect(manifest).not.toHaveProperty('key');
-  expect(manifest.name).toBe('助手'); expect(manifest.action.default_title).toBe('助手');
-  expect(manifest.permissions).toEqual(['debugger', 'activeTab', 'tabs', 'tabGroups', 'storage']);
+  for (const file of ['manifest.json', 'dist/manifest.json']) {
+    const manifest = JSON.parse(readFileSync(file, 'utf8'));
+    expect(manifest).not.toHaveProperty('key');
+    expect(manifest).not.toHaveProperty('host_permissions');
+    expect(manifest.name).toBe('助手'); expect(manifest.action.default_title).toBe('助手');
+    expect(manifest.permissions).toEqual(['debugger', 'activeTab', 'tabs', 'tabGroups', 'storage']);
+  }
   for (const file of ['LICENSE', 'NOTICE', 'UPSTREAM.md']) expect(existsSync(file)).toBe(true);
 });
