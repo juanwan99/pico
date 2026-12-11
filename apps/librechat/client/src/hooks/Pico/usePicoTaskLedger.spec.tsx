@@ -44,24 +44,48 @@ const mockedRetryRun = jest.mocked(retryPicoRun);
 describe('reply run identity (#1627)', () => {
   const failed = { id: 'failed', task_id: 'old-task', status: 'failed' };
   const stopped = { id: 'stopped', task_id: 'new-task', status: 'cancelled' };
+  const oldTime = '2026-12-10T11:59:00Z';
+  const newTime = '2026-12-10T12:00:00Z';
   const entries = [
-    { task: { id: 'new-task', title: 'same prompt' }, runs: [stopped] },
-    { task: { id: 'attachment', title: 'attachment' }, runs: [] },
-    { task: { id: 'old-task', title: 'same prompt' }, runs: [failed] },
+    {
+      task: { id: 'new-task', title: 'same prompt', created_at: '2026-12-10T12:00:01' },
+      runs: [stopped],
+    },
+    {
+      task: { id: 'attachment', title: 'attachment', created_at: '2026-12-10T12:00:02' },
+      runs: [],
+    },
+    {
+      task: { id: 'old-task', title: 'same prompt', created_at: '2026-12-10T11:59:01' },
+      runs: [failed],
+    },
   ];
 
   it('matches each reply to its own task, excluding attachment-only tasks', () => {
-    expect(replyRunForMessage(entries, ['old-reply', 'new-reply'], 'old-reply', stopped)).toBe(
-      failed,
-    );
-    expect(replyRunForMessage(entries, ['old-reply', 'new-reply'], 'new-reply', stopped)).toBe(
-      stopped,
-    );
+    expect(
+      replyRunForMessage(
+        entries,
+        ['old-reply', 'new-reply'],
+        'old-reply',
+        stopped,
+        oldTime,
+        newTime,
+      ),
+    ).toBe(failed);
+    expect(
+      replyRunForMessage(entries, ['old-reply', 'new-reply'], 'new-reply', stopped, newTime),
+    ).toBe(stopped);
   });
 
   it('does not assign the previous cancelled task to a new reply before its task exists', () => {
     expect(
-      replyRunForMessage(entries, ['old-reply', 'new-reply', 'next-reply'], 'next-reply', stopped),
+      replyRunForMessage(
+        entries,
+        ['old-reply', 'new-reply', 'next-reply'],
+        'next-reply',
+        stopped,
+        '2026-12-10T12:01:00Z',
+      ),
     ).toBeNull();
   });
 
@@ -69,14 +93,14 @@ describe('reply run identity (#1627)', () => {
     const retried = [
       { task: entries[0].task, runs: [{ ...stopped, id: 'retry', status: 'running' }, stopped] },
     ];
-    expect(replyRunForMessage(retried, ['new-reply'], 'new-reply', retried[0].runs[0])).toBe(
-      stopped,
-    );
+    expect(
+      replyRunForMessage(retried, ['new-reply'], 'new-reply', retried[0].runs[0], newTime),
+    ).toBe(stopped);
   });
 
   it('uses the cancel response before a stale task poll catches up', () => {
     const stale = [{ task: entries[0].task, runs: [{ ...stopped, status: 'running' }] }];
-    expect(replyRunForMessage(stale, ['new-reply'], 'new-reply', stopped)).toBe(stopped);
+    expect(replyRunForMessage(stale, ['new-reply'], 'new-reply', stopped, newTime)).toBe(stopped);
   });
 
   it('does not invent a run for empty state or an unknown reply', () => {
@@ -102,8 +126,91 @@ describe('reply run identity (#1627)', () => {
       { task: entries[0].task, runs: [failed] },
       { task: entries[2].task, runs: [stopped] },
     ];
-    expect(replyRunForMessage(later, ['old', 'new'], 'old', failed)).toBe(stopped);
-    expect(replyRunForMessage(later, ['old', 'new'], 'new', failed)).toBe(failed);
+    expect(replyRunForMessage(later, ['old', 'new'], 'old', failed, oldTime, newTime)).toBe(
+      stopped,
+    );
+    expect(replyRunForMessage(later, ['old', 'new'], 'new', failed, newTime)).toBe(failed);
+  });
+
+  it('does not lose the cancelled run when the next reply has no task', () => {
+    const saved = [
+      {
+        task: { ...entries[0].task, created_at: '2026-12-10T12:00:01' },
+        runs: [stopped],
+      },
+    ];
+    expect(
+      replyRunForMessage(
+        saved,
+        ['stopped-reply', 'denied-reply'],
+        'stopped-reply',
+        stopped,
+        '2026-12-10T12:00:00Z',
+      ),
+    ).toBe(stopped);
+    expect(
+      replyRunForMessage(
+        saved,
+        ['stopped-reply', 'denied-reply'],
+        'denied-reply',
+        stopped,
+        '2026-12-10T12:01:00Z',
+      ),
+    ).toBeNull();
+  });
+
+  it('does not assign a later task to an earlier taskless reply', () => {
+    const later = [
+      {
+        task: { ...entries[0].task, created_at: '2026-12-10T12:01:01' },
+        runs: [stopped],
+      },
+    ];
+    expect(
+      replyRunForMessage(
+        later,
+        ['denied', 'stopped'],
+        'denied',
+        stopped,
+        '2026-12-10T12:00:00Z',
+        '2026-12-10T12:01:00Z',
+      ),
+    ).toBeNull();
+    expect(
+      replyRunForMessage(later, ['denied', 'stopped'], 'stopped', stopped, '2026-12-10T12:01:00Z'),
+    ).toBe(stopped);
+  });
+
+  it('keeps both run identities with a taskless reply between them', () => {
+    const saved = [
+      {
+        task: { id: 'next', title: 'same prompt', created_at: '2026-12-10T12:02:01' },
+        runs: [failed],
+      },
+      { task: { ...entries[0].task, created_at: '2026-12-10T12:00:01' }, runs: [stopped] },
+    ];
+    const ids = ['stopped', 'denied', 'failed'];
+    expect(
+      replyRunForMessage(
+        saved,
+        ids,
+        'stopped',
+        failed,
+        '2026-12-10T12:00:00Z',
+        '2026-12-10T12:01:00Z',
+      ),
+    ).toBe(stopped);
+    expect(
+      replyRunForMessage(
+        saved,
+        ids,
+        'denied',
+        failed,
+        '2026-12-10T12:01:00Z',
+        '2026-12-10T12:02:00Z',
+      ),
+    ).toBeNull();
+    expect(replyRunForMessage(saved, ids, 'failed', failed, '2026-12-10T12:02:00Z')).toBe(failed);
   });
 });
 

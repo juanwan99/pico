@@ -53,9 +53,9 @@ export const PicoTaskLedgerContext = createContext<{
   run: PicoRun | null;
 } | null>(null);
 
-/** Tasks are newest-first; replies are oldest-first, as in the points footer.
- * Attachment-only tasks take no reply slot. Retries keep the original reply's
- * run: rerunning a task does not create another LibreChat message.
+/** Match a task within this reply's user-submission interval. Replies rejected
+ * before task creation have no run and must not shift other replies' identities.
+ * Retries keep the original reply's run: they create no LibreChat message.
  */
 export function replyRunForMessage(
   entries: TaskRuns[],
@@ -63,26 +63,18 @@ export function replyRunForMessage(
   messageId: string,
   current: PicoRun | null,
   submittedAt?: string,
+  nextSubmittedAt?: string,
 ): PicoRun | null {
-  const turns = entries.filter((entry) => entry.runs.length > 0);
-  const index = messageIds.indexOf(messageId);
-  // A stream can create its placeholder before Pico creates its task. There
-  // is no corresponding run yet; do not shift the previous stop onto it.
-  if (index < 0 || (turns.length !== messageIds.length && !submittedAt)) {
+  if (!messageIds.includes(messageId) || !submittedAt) {
     return null;
   }
-  // Like the points footer, right-align the loaded tail of tasks. For a
-  // longer/pending conversation, the user's persisted submission time keeps
-  // an older task from being attributed to a newly created reply.
-  const entry = turns[messageIds.length - 1 - index];
-  if (
-    !entry ||
-    (submittedAt &&
-      !(
-        entry.task.created_at &&
-        Date.parse(entry.task.created_at.replace(/Z?$/, 'Z')) >= Date.parse(submittedAt)
-      ))
-  ) {
+  const start = Date.parse(submittedAt);
+  const end = nextSubmittedAt ? Date.parse(nextSubmittedAt) : Infinity;
+  const entry = entries.find(({ task, runs }) => {
+    const created = task.created_at ? Date.parse(task.created_at.replace(/Z?$/, 'Z')) : NaN;
+    return runs.length > 0 && created >= start && created < end;
+  });
+  if (!entry) {
     return null;
   }
   const runs = entry.runs;
@@ -100,6 +92,13 @@ export function usePicoChatErrorRun(conversationId?: string | null, messageId?: 
   }
   const message = ledger.messages?.find((item) => item.messageId === messageId);
   const parent = ledger.messages?.find((item) => item.messageId === message?.parentMessageId);
+  const nextSubmittedAt = ledger.messages
+    ?.filter(
+      (item) =>
+        item.isCreatedByUser && Date.parse(item.createdAt) > Date.parse(parent?.createdAt ?? ''),
+    )
+    .map((item) => item.createdAt)
+    .sort((a, b) => Date.parse(a) - Date.parse(b))[0];
   return {
     run: replyRunForMessage(
       ledger.replyRuns.entries,
@@ -107,6 +106,7 @@ export function usePicoChatErrorRun(conversationId?: string | null, messageId?: 
       messageId,
       ledger.run,
       parent?.createdAt,
+      nextSubmittedAt,
     ),
     pending: false,
   };

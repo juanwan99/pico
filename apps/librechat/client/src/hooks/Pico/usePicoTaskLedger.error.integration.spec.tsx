@@ -36,7 +36,13 @@ const messages = [
   { messageId: 'reply', parentMessageId: 'user', isCreatedByUser: false },
 ] as TMessage[];
 
-function Harness({ persistedError = false }: { persistedError?: boolean }) {
+function Harness({
+  persistedError = false,
+  conversationMessages = messages,
+}: {
+  persistedError?: boolean;
+  conversationMessages?: TMessage[];
+}) {
   const ledger = usePicoTaskLedger('conversation', false);
   const [streamError, setStreamError] = useState(persistedError);
   refreshLedger = ledger.refresh;
@@ -44,8 +50,8 @@ function Harness({ persistedError = false }: { persistedError?: boolean }) {
     <PicoTaskLedgerContext.Provider
       value={{
         conversationId: 'conversation',
-        messageIds: ['reply'],
-        messages,
+        messageIds: conversationMessages.filter((m) => !m.isCreatedByUser).map((m) => m.messageId),
+        messages: conversationMessages,
         replyRuns: ledger.replyRuns,
         run: ledger.run,
       }}
@@ -65,6 +71,11 @@ function Harness({ persistedError = false }: { persistedError?: boolean }) {
         }}
       />
       {streamError && <ErrorMessage text={JSON.stringify({ message: terminated })} />}
+      {conversationMessages
+        .filter((m) => m.error)
+        .map((message) => (
+          <ErrorMessage key={message.messageId} message={message} text={message.text} />
+        ))}
     </PicoTaskLedgerContext.Provider>
   );
 }
@@ -131,6 +142,94 @@ describe('ledger cancellation and error bubble (#1627)', () => {
     render(<Harness persistedError />);
     expect(await screen.findByRole('alert')).toHaveTextContent('本次任务已中断');
     expect(screen.getByRole('button', { name: '重新运行' })).toBeInTheDocument();
+  });
+
+  it.each([
+    ['403', '403 status code (no body)', '这次没完成'],
+    ['allowance', '积分不足，请联系管理员。', '积分不足'],
+    ['disconnection', terminated, '本次任务已中断'],
+  ])(
+    'keeps the stopped reply hidden after a taskless %s reply, including reload',
+    async (_kind, text, expected) => {
+      const view = render(<Harness />);
+      fireEvent.click(await screen.findByRole('button', { name: '停止云端任务' }));
+      expect(await screen.findByText('已停止')).toBeInTheDocument();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      const conversationMessages = [
+        ...messages,
+        { messageId: 'denied-user', isCreatedByUser: true, createdAt: '2026-12-10T12:01:00Z' },
+        {
+          messageId: 'denied-reply',
+          parentMessageId: 'denied-user',
+          conversationId: 'conversation',
+          isCreatedByUser: false,
+          error: true,
+          text,
+        },
+      ] as TMessage[];
+      view.rerender(<Harness conversationMessages={conversationMessages} />);
+      expect(screen.getAllByRole('alert')).toHaveLength(1);
+      expect(screen.getByRole('alert')).toHaveTextContent(expected);
+      view.unmount();
+      const restored = render(
+        <Harness persistedError conversationMessages={conversationMessages} />,
+      );
+      expect(await screen.findByText('已停止')).toBeInTheDocument();
+      expect(screen.getAllByRole('alert')).toHaveLength(1);
+      expect(screen.getByRole('alert')).toHaveTextContent(expected);
+      restored.unmount();
+    },
+  );
+
+  it('matches stopped runs around taskless replies before, between and after them', async () => {
+    runStatus = 'cancelled';
+    const fetchLedger = global.fetch;
+    global.fetch = jest.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/v1/tasks?')) {
+        return response({
+          tasks: [
+            { id: 'next-task', title: '先计划', created_at: '2026-12-10T12:02:01' },
+            { id: 'task', title: '先计划', created_at: '2026-12-10T12:00:01' },
+          ],
+        });
+      }
+      if (url.endsWith('/tasks/next-task/runs')) {
+        return response({ runs: [{ id: 'next-run', task_id: 'next-task', status: 'cancelled' }] });
+      }
+      if (url.endsWith('/tasks/next-task')) {
+        return response({ task: { id: 'next-task', title: '先计划' }, artifacts: [] });
+      }
+      if (url.endsWith('/runs/next-run/events')) {
+        return response({ events: [] });
+      }
+      return fetchLedger(input);
+    }) as typeof fetch;
+    const turn = (id: string, createdAt: string) =>
+      [
+        { messageId: `user-${id}`, isCreatedByUser: true, createdAt },
+        {
+          messageId: id,
+          parentMessageId: `user-${id}`,
+          conversationId: 'conversation',
+          isCreatedByUser: false,
+          error: true,
+          text: terminated,
+        },
+      ] as TMessage[];
+    const conversationMessages = [
+      ...turn('before', '2026-12-10T11:59:00Z'),
+      ...messages,
+      ...turn('between', '2026-12-10T12:01:00Z'),
+      ...turn('next', '2026-12-10T12:02:00Z'),
+      ...turn('after', '2026-12-10T12:03:00Z'),
+    ];
+    for (let reload = 0; reload < 2; reload += 1) {
+      const view = render(<Harness persistedError conversationMessages={conversationMessages} />);
+      expect(await screen.findByText('已停止')).toBeInTheDocument();
+      expect(screen.getAllByRole('alert')).toHaveLength(3);
+      view.unmount();
+    }
   });
 
   it('preserves a confirmed cancellation across a stale running poll', async () => {
