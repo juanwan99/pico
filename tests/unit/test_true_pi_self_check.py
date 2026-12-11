@@ -499,6 +499,11 @@ async def test_box_tool_ran_still_checks_a_data_answer(monkeypatch) -> None:
     "已生成 3 份统计公报的汇总，见 data.xlsx 和 summary.docx",
     "附上三份公报的汇总，详见 data.xlsx 和 summary.docx。",
     "交了 3 份材料的汇总与说明。",
+    "已生成 3 份统计公报的汇总供您明天的教研使用。",
+    "附上三份公报的汇总供学校的教研使用。",
+    "交了 3 份材料的汇总给明天的参会老师。",
+    "已生成 3 份统计公报的汇总用于明天的教研。",
+    "已生成 3 份统计公报的汇总用作明天的教研材料。",
 ])
 def test_source_copies_are_not_a_delivery_count(text):
     report = _report([
@@ -514,6 +519,11 @@ def test_source_copies_are_not_a_delivery_count(text):
     "3 份文档均已生成完毕",
     "3 份文档均已生成完成。",
     "3 份文档均已生成好了。",
+    "已生成 3 份文档供您明天的教研使用。",
+    "附上三份表格供学校的教研使用。",
+    "交了 3 份文件给明天的参会老师。",
+    "已生成 3 份文档用于明天的教研。",
+    "已生成 3 份文档用作明天的教研材料。",
 ])
 def test_real_delivery_copy_mismatch_still_fails(text):
     report = _report([{"name": n, "ext": ".docx", "chars": 300}

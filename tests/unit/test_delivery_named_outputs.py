@@ -299,6 +299,11 @@ async def test_named_output_workspace_read_failure_is_not_success(monkeypatch, f
     ("3 份统计公报的汇总已生成，另附说明", False),
     ("已生成 3 份统计公报的汇总，见 data.xlsx 和 summary.docx", False),
     ("3 份文档均已生成完毕", True),
+    ("已生成 3 份文档供您明天的教研使用。", True),
+    ("附上三份表格供学校的教研使用。", True),
+    ("交了 3 份文件给明天的参会老师。", True),
+    ("已生成 3 份文档用于明天的教研。", True),
+    ("已生成 3 份文档用作明天的教研材料。", True),
 ])
 async def test_runtime_copy_claims_preserve_success_or_one_failed_correction(monkeypatch, text, failed):
     from pico_orchestrator.true_pi import runner

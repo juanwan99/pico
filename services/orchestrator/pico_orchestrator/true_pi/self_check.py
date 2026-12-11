@@ -135,9 +135,12 @@ _DELIVER = r"(?:生成|交付|导出|创建|附上)"
 # Modifiers may precede the first delivery verb; they cannot swallow its object
 # and bind the source quantity to a later verb in the same clause.
 _COMPLETED_DELIVERY = r"已(?:经)?(?:(?!" + _DELIVER + r")[^，。；：\n,;:！？!?])*" + _DELIVER
+# A purpose / recipient complement follows the delivered object. Its 的 does
+# not make the preceding quantity a source modifier (e.g. 文档供您明天的教研使用).
+_COPY_NOUN_PHRASE = r"(?:(?!供|给|用于|用作)[^，。；：\n,;:！？!?])*"
 _COPIES = re.compile(
     r"(?:" + _COMPLETED_DELIVERY + r"(?:了)?|" + _DELIVER + r"了|附上|交了)\s*"
-    + _NUM + r"\s*份(?![^，。；：\n,;:！？!?]*的)|"
+    + _NUM + r"\s*份(?!" + _COPY_NOUN_PHRASE + r"的)|"
     + r"(?:^|[，。；：\n,;:！？!?])\s*" + _NUM
     + r"\s*份[^的，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY
     + r"(?:完毕|完成|好)?了?(?=\s*(?:[，。；：\n,;:！？!?]|$))"
