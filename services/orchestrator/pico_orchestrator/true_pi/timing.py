@@ -7,6 +7,8 @@ These marks are taken on the loop clock as things happen, in ms from turn start.
 
 from __future__ import annotations
 
+import time
+from datetime import UTC, datetime
 from typing import Any
 
 # First sign of model output inside a round (Pi streams these as it reads tokens).
@@ -16,6 +18,7 @@ _OUTPUT_KINDS = frozenset({"text_delta", "thinking_delta", "toolcall_progress"})
 class TurnTiming:
     def __init__(self, t0: float) -> None:
         self.t0 = t0
+        self.started_at = datetime.fromtimestamp(time.time() - time.monotonic() + t0, UTC)
         self.marks: dict[str, float] = {}
         self.rounds: list[list[float | None]] = []
 
@@ -34,16 +37,22 @@ class TurnTiming:
         elif self.rounds and self.rounds[-1][1] is None and _is_output(kind, raw):
             self.rounds[-1][1] = now
 
-    def payload(self, now: float, llm: list[tuple[float, float]] | None = None) -> dict[str, Any]:
-        """``llm`` = this run's model calls as pico-api saw them: (reached us, relay's first chunk)."""
+    def payload(
+        self, now: float, llm: list[tuple[float, float | None]] | None = None,
+    ) -> dict[str, Any]:
+        """Model request start and first chunk; None means stopped before a chunk arrived."""
 
         def ms(t: float | None) -> int | None:
             return None if t is None else round((t - self.t0) * 1000)
 
         marks = {k: ms(v) for k, v in sorted(self.marks.items(), key=lambda kv: kv[1])}
         marks["done"] = ms(now)
-        out: dict[str, Any] = {"ms": marks, "rounds_ms": [[ms(a), ms(b)] for a, b in self.rounds]}
-        calls = [[ms(a), ms(b)] for a, b in (llm or []) if a >= self.t0]
+        out: dict[str, Any] = {
+            "started_at": self.started_at.isoformat(),
+            "ms": marks, "rounds_ms": [[ms(a), ms(b)] for a, b in self.rounds],
+        }
+        # Request starts must keep their precision when compared with a teacher's stop.
+        calls = [[(a - self.t0) * 1000, ms(b)] for a, b in (llm or []) if a >= self.t0]
         if calls:
             out["llm_ms"] = calls
         return out

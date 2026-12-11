@@ -676,9 +676,13 @@ def test_cli_invalid_wait_options(runner, capsys, flag, value):
     ("cancelled", "1.000", True, True), ("paused", "1.000", True, True)])
 def test_outcome_billing_redline(driver, status, points, late, bad):
     record = {"run": {"status": status}, "events": [
-        {"type": "agent.step", "payload": {"phase": "model"}},
-        {"type": "run.status", "payload": {"status": status}},
-        *([{"type": "agent.step", "payload": {"phase": "model"}}] if late else [])]}
+        {"type": "agent.step", "created_at": "2026-12-11T10:00:01",
+         "payload": {"phase": "model"}},
+        {"type": "run.status", "created_at": "2026-12-11T10:00:05",
+         "payload": {"status": status}},
+        {"type": "run.timing", "created_at": "2026-12-11T10:00:10", "payload": {
+            "started_at": "2026-12-11T10:00:00",
+            "ms": {"done": 10000}, "llm_ms": [[1000, 2000], *([[6000, None]] if late else [])]}}]}
     assert driver.edu_driver.billing_violation(record, points, points) is bad
 
 

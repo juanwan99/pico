@@ -1184,9 +1184,18 @@ async def _run_true_pi_once(
                     nonlocal terminal_aborted
                     if closing and terminal_aborted:
                         return
+                    stop_timing = closing and code in {"run.cancelled", "wall.stop", "spend.stop"}
+                    if stop_timing:
+                        calls = upstream.llm_calls(rid)
+                        pending = relay_run.llm_started_at if relay_run is not None else None
+                        # A request cancelled before its first chunk has no llm_calls entry.
+                        if pending is not None and not any(a <= pending <= b for a, b in calls):
+                            calls.append((pending, None))
                     await client.abort()
                     if closing:
                         terminal_aborted = True
+                    if stop_timing:
+                        await emit("run.timing", {**timing.payload(loop.time(), calls), **tag})
 
                 if tool_server is not None:
                     await tool_server.cancel_inflight(

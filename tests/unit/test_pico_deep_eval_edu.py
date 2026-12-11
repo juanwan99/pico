@@ -5,7 +5,7 @@ import json
 import shutil
 import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -307,11 +307,17 @@ def test_e5_settles_spent_points_and_checks_stop_events(edu, cfg, samples, tmp_p
 @pytest.mark.parametrize("late", [False, True])
 def test_pause_resume_only_counts_calls_while_stopped(edu, late):
     record = {'run': {'status': 'paused'}, 'events': [
-        {'type': 'run.status', 'payload': {'status': 'paused'}},
-        {'type': 'run.status', 'payload': {'status': 'running'}},
-        {'type': 'agent.step', 'payload': {'phase': 'model'}},
-        {'type': 'run.status', 'payload': {'status': 'paused'}},
-        *([{'type': 'agent.step', 'payload': {'phase': 'model'}}] if late else [])]}
+        {'type': 'run.status', 'created_at': '2026-12-11T10:00:01',
+         'payload': {'status': 'paused'}},
+        {'type': 'run.status', 'created_at': '2026-12-11T10:00:02',
+         'payload': {'status': 'running'}},
+        {'type': 'agent.step', 'created_at': '2026-12-11T10:00:03',
+         'payload': {'phase': 'model'}},
+        {'type': 'run.status', 'created_at': '2026-12-11T10:00:04',
+         'payload': {'status': 'paused'}},
+        {'type': 'run.timing', 'created_at': '2026-12-11T10:00:06', 'payload': {
+            'started_at': '2026-12-11T10:00:00',
+            'ms': {'done': 6000}, 'llm_ms': [[3000, 3500], *([[5000, None]] if late else [])]}}]}
     assert edu.billing_violation(record, '1', '1') is late
 
 
@@ -321,25 +327,30 @@ def test_empty_stop_and_missing_stop_boundary(edu, events, bad):
     assert edu.billing_violation({'run': {'status': 'paused'}, 'events': events}, '0', '0') is bad
 
 
+@pytest.mark.parametrize("status", ['cancelled', 'paused'])
 @pytest.mark.parametrize("request_ms,bad", [(1000, False), (6000, True)])
-def test_review4_buffered_step_uses_real_request_start(edu, request_ms, bad):
-    record = {'run': {'status': 'cancelled', 'ended_at': '2026-12-11T10:00:05'}, 'events': [
+def test_review4_buffered_step_uses_real_request_start(edu, status, request_ms, bad):
+    record = {'run': {'status': status, 'ended_at': '2026-12-11T10:00:05'}, 'events': [
         {'type': 'run.cancel_requested', 'created_at': '2026-12-11T10:00:05', 'payload': {}},
         {'type': 'agent.step', 'created_at': '2026-12-11T10:00:09', 'payload': {'phase': 'model'}},
         {'type': 'run.timing', 'created_at': '2026-12-11T10:00:10',
-         'payload': {'ms': {'done': 10000}, 'llm_ms': [[request_ms, 9000]], 'rounds_ms': [[1000, 9000]]}}]}
+         'payload': {'started_at': '2026-12-11T10:00:00', 'ms': {'done': 10000},
+                     'llm_ms': [[request_ms, 9000]], 'rounds_ms': [[1000, 9000]]}}]}
     assert edu.billing_violation(record, '1', '1') is bad
 
 
 @pytest.mark.asyncio
-async def test_review2_cancel_before_output_keeps_request_evidence(edu):
-    from pico_orchestrator import upstream
+@pytest.mark.parametrize('stop_code', ['run.cancelled', 'wall.stop'])
+async def test_review2_cancel_before_output_keeps_request_evidence(edu, monkeypatch, stop_code):
+    from pico_orchestrator import run_caps, upstream
     from pico_orchestrator.run_types import RunCaps
     from pico_orchestrator.true_pi.client import FakeTransport
     from pico_orchestrator.true_pi.runtime import _FailoverGate, run_true_pi_agent
 
     run_id = 'review2-cancel-before-output'
     events, cancelled = [], False
+    if stop_code == 'wall.stop':
+        monkeypatch.setattr(run_caps, 'wall_expired', lambda *_: cancelled)
 
     async def persist(kind, payload):
         events.append({'type': kind, 'created_at': datetime.now(UTC).isoformat(),
@@ -352,7 +363,8 @@ async def test_review2_cancel_before_output_keeps_request_evidence(edu):
         await gate.emit(kind, payload)
         if kind == 'agent.step' and payload.get('phase') == 'model':
             assert not events  # The first model step is still held before output.
-            await persist('run.cancel_requested', {})
+            if stop_code == 'run.cancelled':
+                await persist('run.cancel_requested', {})
             cancelled = True
 
     class CancelBeforeOutput(FakeTransport):
@@ -360,6 +372,8 @@ async def test_review2_cancel_before_output_keeps_request_evidence(edu):
             if command.get('type') == 'prompt':
                 # Exercise the actual relay request clock, without returning a chunk.
                 self.release_request = upstream.run_state(run_id).track_llm_request(lambda: None)
+            elif command.get('type') == 'abort':
+                self.release_request()
             await super().send(command)
 
         async def close(self, *, kill=True):
@@ -367,7 +381,7 @@ async def test_review2_cancel_before_output_keeps_request_evidence(edu):
             await super().close(kill=kill)
 
     async def is_cancelled():
-        return cancelled
+        return cancelled and stop_code == 'run.cancelled'
 
     transport = CancelBeforeOutput(scripted=[{'type': 'agent_start'}, {'type': 'turn_start'}])
     result = await run_true_pi_agent(
@@ -375,14 +389,79 @@ async def test_review2_cancel_before_output_keeps_request_evidence(edu):
         emit=emit, is_cancelled=is_cancelled, transport=transport, run_id=run_id,
         caps=RunCaps(min_artifacts=0, max_seconds=30, max_steps=4))
     await gate.finish()
-    assert result.status == 'cancelled'
+    timing = next(event['payload'] for event in events if event['type'] == 'run.timing')
+    assert timing['llm_ms'][0][1] is None
+    assert result.status == ('cancelled' if stop_code == 'run.cancelled' else 'succeeded')
     assert upstream.run_state(run_id).llm_started_at is None
     assert upstream.llm_calls(run_id) == []  # No first chunk ever arrived.
     assert any(event['type'] == 'run.timing' for event in events)
-    record = {'run': {'status': 'cancelled', 'ended_at': datetime.now(UTC).isoformat()},
-              'events': events}
+    record = edu.stopped_record({
+        'run': {'status': result.status, 'ended_at': datetime.now(UTC).isoformat()},
+        'events': events})
     assert edu.model_calls_after_stop(record) == 0
     assert not edu.billing_violation(record, '1', '1')
+
+
+@pytest.mark.parametrize('late,bad', [(False, False), (True, True)])
+def test_review3_request_clock_across_pause_resume(edu, late, bad):
+    record = {'run': {'status': 'paused', 'ended_at': '2026-12-11T10:00:15'}, 'events': [
+        {'type': 'run.status', 'created_at': '2026-12-11T10:00:05',
+         'payload': {'status': 'paused'}},
+        {'type': 'agent.step', 'created_at': '2026-12-11T10:00:09',
+         'payload': {'phase': 'model'}},
+        {'type': 'run.timing', 'created_at': '2026-12-11T10:00:10',
+         'payload': {'started_at': '2026-12-11T10:00:00',
+                     'ms': {'done': 10000}, 'llm_ms': [[1000, None]]}},
+        {'type': 'run.status', 'created_at': '2026-12-11T10:00:11',
+         'payload': {'status': 'running'}},
+        {'type': 'run.status', 'created_at': '2026-12-11T10:00:15',
+         'payload': {'status': 'paused'}},
+        {'type': 'agent.step', 'created_at': '2026-12-11T10:00:19',
+         'payload': {'phase': 'model'}},
+        {'type': 'run.timing', 'created_at': '2026-12-11T10:00:20',
+         'payload': {'started_at': '2026-12-11T10:00:11',
+                     'ms': {'done': 9000}, 'llm_ms': [[5000 if late else 1000, None]]}}]}
+    assert edu.billing_violation(record, '1', '1') is bad
+
+
+def test_review3_late_request_without_new_step_is_still_a_call(edu):
+    record = {'run': {'status': 'cancelled', 'ended_at': '2026-12-11T10:00:05'}, 'events': [
+        {'type': 'run.cancel_requested', 'created_at': '2026-12-11T10:00:05', 'payload': {}},
+        {'type': 'run.timing', 'created_at': '2026-12-11T10:00:10',
+         'payload': {'started_at': '2026-12-11T10:00:00',
+                     'ms': {'done': 10000}, 'llm_ms': [[1000, 2000], [6000, None]]}}]}
+    assert edu.model_calls_after_stop(record) == 1
+    assert edu.billing_violation(record, '1', '1')
+
+
+@pytest.mark.parametrize('timing_delay,request_s', [(20, 1), (10.0006, 4.9998)])
+def test_review3_timing_clock_survives_ledger_delay_and_rounding(edu, timing_delay, request_s):
+    from pico_orchestrator.true_pi.timing import TurnTiming
+
+    start = time.monotonic()
+    payload = TurnTiming(start).payload(start + 10, [(start + request_s, None)])
+    origin = datetime.fromisoformat(payload['started_at'])
+    at = lambda seconds: (origin + timedelta(seconds=seconds)).isoformat()
+    record = {'run': {'status': 'cancelled', 'ended_at': at(5)}, 'events': [
+        {'type': 'run.cancel_requested', 'created_at': at(5), 'payload': {}},
+        {'type': 'agent.step', 'created_at': at(9), 'payload': {'phase': 'model'}},
+        {'type': 'run.timing', 'created_at': at(timing_delay), 'payload': payload}]}
+    assert edu.model_calls_after_stop(record) == 0
+
+
+@pytest.mark.parametrize('request_ms,expected', [(1000, 0), (6000, 1)])
+def test_review3_naive_ledger_times_are_utc(edu, monkeypatch, request_ms, expected):
+    try:
+        with monkeypatch.context() as env:
+            env.setenv('TZ', 'America/Los_Angeles')
+            time.tzset()
+            record = {'run': {'status': 'cancelled', 'ended_at': '2026-12-11T10:00:05'},
+                      'events': [{'type': 'run.timing', 'payload': {
+                          'started_at': '2026-12-11T10:00:00+00:00',
+                          'llm_ms': [[request_ms, None]]}}]}
+            assert edu.model_calls_after_stop(record) == expected
+    finally:
+        time.tzset()
 
 
 @pytest.mark.parametrize("late,bad", [(False, False), (True, True)])

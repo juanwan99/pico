@@ -9,7 +9,7 @@ import time
 import uuid
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -135,24 +135,45 @@ def stopped_record(record):
     return {**record, 'run': run}
 
 
+def _utc_seconds(value):
+    at = datetime.fromisoformat(value)
+    return at.replace(tzinfo=at.tzinfo or UTC).timestamp()
+
+
 def model_calls_after_stop(record):
-    """Use the existing stop time/status events and model-step ledger, not model text."""
+    """Compare request clocks with stopped intervals; model steps may be buffered."""
     ended = record['run'].get('ended_at')
-    ended = datetime.fromisoformat(ended) if ended else None
-    stopped, calls, steps = False, 0, 0
+    ended = _utc_seconds(ended) if ended else None
+    stopped, steps, start = False, 0, None
+    intervals, requests, timings = [], set(), 0
     for event in record['events']:
         kind, payload = event.get('type', event.get('kind')), event.get('payload', {})
+        at = event.get('created_at')
+        at = _utc_seconds(at) if at else None
         if kind == 'run.cancel_requested' or (kind == 'run.status' and (payload.get('status') in STOPPED
                 or payload.get('code') in {'wall.stop', 'spend.stop'})):
+            if not stopped:
+                start = at
             stopped = True
         elif kind == 'run.status' and payload.get('status') == 'running':
+            if stopped:
+                intervals.append((start, at))
             stopped = False
         if kind == 'agent.step' and payload.get('phase') == 'model':
             steps += 1
-            at = event.get('created_at')
-            after_time = ended is not None and at is not None and datetime.fromisoformat(at) > ended
-            calls += int(stopped or after_time)
-    return calls if stopped or ended is not None or not steps else None
+        if kind == 'run.timing':
+            timings += 1
+            origin = _utc_seconds(payload['started_at'])
+            requests.update(origin + a / 1000 for a, _ in payload.get('llm_ms', []))
+    if stopped:
+        intervals.append((start, None))
+    elif ended is not None:
+        intervals.append((ended, None))
+    if not steps and not requests:
+        return 0
+    if not timings or not intervals or any(a is None for a, _ in intervals):
+        return None
+    return sum(any(at > a and (b is None or at < b) for a, b in intervals) for at in requests)
 
 
 def billing_violation(record, pico_points, edu_points):
