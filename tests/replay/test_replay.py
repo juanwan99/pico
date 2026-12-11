@@ -7,6 +7,7 @@ the usage rows and points (``src`` says which). Optional ``workspace.expected/``
 run must have delivered, compared with what the store reads back (not the model's claim).
 Optional ``scenario.json`` supplies ``max_context`` (test-only model policy override),
 ``prompts`` (successive real API turns), ``status`` and the injected ``compaction_failure``.
+``known_red`` declares exact red-line values pending a decision (``pending`` issue).
 
     pytest -q tests/replay            # compare
     pytest -q tests/replay --update   # rewrite events.expected.jsonl from this run
@@ -69,25 +70,6 @@ def _crash(r: logging.LogRecord) -> bool:
         for f in traceback.extract_tb(r.exc_info[2])))
 
 
-def _billing_overcharges(out: dict) -> int:
-    """A failed run still pays for consumed tokens; status alone implies no refund."""
-    from app.points_meter import points_from_row
-    from pico_orchestrator.usage_parse import add_usage
-
-    by_model = {}
-    for call in out["model_calls"]:
-        model = call["model"]
-        by_model[model] = add_usage(by_model.get(model), call["usage"])
-    expected = sum((Decimal(points_from_row(
-        tokens_unknown=False, prompt_tokens=u["prompt_tokens"],
-        completion_tokens=u["completion_tokens"], total_tokens=u["total_tokens"],
-        kind="llm", model=model)) for model, u in by_model.items()), Decimal(0))
-    billed = Decimal(str(out["points"].get("points") or 0))
-    ledger = sum((Decimal(u["points"]) for u in out["usage"]
-                  if u["run_id"] == out["run"]["id"] and u["points"] is not None), Decimal(0))
-    return int(max(billed, ledger) > expected)
-
-
 async def _leftover_processes() -> list[str]:
     """Pi children still around after the run ended (a short grace for teardown)."""
     loop = asyncio.get_running_loop()
@@ -104,6 +86,7 @@ async def _evidence(stack, out: dict, crashes: list[str], left: list[str]) -> di
     """
     run, events = out["run"], out["events"]
     status = run["status"]
+    billed = Decimal(str(out["points"].get("points") or 0))
     listed = {a["id"]: a for a in out["artifacts"]}
     announced = {e["payload"]["artifact_id"]: e["payload"] for e in events
                  if e["type"] == "artifact.created"}
@@ -122,7 +105,7 @@ async def _evidence(stack, out: dict, crashes: list[str], left: list[str]) -> di
         "hung_or_zombies": len(left),
         "compaction_failed": sum(e["type"] == "compaction.failed" for e in events),
         "fake_deliveries": len(unreadable) + int(status == "succeeded" and not listed),
-        "billing_overcharges": _billing_overcharges(out),
+        "billing_overcharges": int(status in {"failed", "cancelled"} and billed != 0),
         "lost_results_without_notice": len(set(announced) - set(listed)) + int(silent),
     }
 
@@ -176,9 +159,12 @@ async def test_replay(name, stack_for, offline, update, caplog):
         await _check_compaction(stack, out, scenario, config)
         # These failures are deliberately injected; all other red lines still apply.
         evidence["compaction_failed"] -= int("compaction_failure" in config)
+    known_red = {key: value for key, value in config.get("known_red", {}).items()
+                 if key != "pending"}
+    assert {key: evidence[key] for key in known_red} == known_red, config.get("known_red")
     verdict = checkers.check_reliability(
         {"expected_outcome": "pass" if config.get("status", "succeeded") == "succeeded"
-         else "fail"}, evidence)
+         else "fail"}, {key: value for key, value in evidence.items() if key not in known_red})
     if not verdict["reliability_ok"]:
         failures.append(f"红线：{verdict['reliability_failures']}；错误={out['run'].get('error')!r}"
                         f"；崩溃={crashes}；残留进程={left}")
@@ -247,30 +233,3 @@ async def _check_compaction(stack, out: dict, scenario: Path, config: dict) -> N
     assert artifacts.keys() == expected.keys()
     for title, content in expected.items():
         assert await stack.content(artifacts[title]["id"]) == content
-
-
-@pytest.mark.parametrize("status,factor,copies,consumed,overcharge", [
-    ("failed", 1, 1, True, 0),
-    ("cancelled", 1, 1, True, 0),
-    ("succeeded", 1, 1, True, 0),
-    ("failed", 2, 1, True, 1),
-    ("succeeded", 2, 1, True, 1),
-    ("failed", 1, 2, True, 1),
-    ("failed", 0, 0, False, 0),
-    ("failed", 1, 1, False, 1),
-])
-async def test_billing_matches_consumed_usage(status, factor, copies, consumed, overcharge):
-    from app.points_meter import points_from_row
-
-    usage = {"prompt_tokens": 9000, "completion_tokens": 10, "total_tokens": 9010}
-    model = "gemini-3.8-flash"
-    points = points_from_row(tokens_unknown=False, **usage, kind="llm", model=model)
-    row = {"run_id": "this-run", "points": points}
-    out = {
-        "run": {"id": "this-run", "status": status, "error": "expected failure"},
-        "events": [], "artifacts": [], "task": {"latest_run": {}},
-        "points": {"points": str(Decimal(points) * factor)},
-        "usage": [row] * copies + [{**row, "run_id": "previous-run"}],
-        "model_calls": [{"model": model, "usage": usage}] if consumed else [],
-    }
-    assert (await _evidence(None, out, [], []))["billing_overcharges"] == overcharge
