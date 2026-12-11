@@ -32,9 +32,10 @@ _SKIP_TITLES = frozenset({"回复摘要", "工具产物"})
 # File syntax, not task vocabulary. URLs are references, never named outputs.
 _URL = re.compile(r"https?://[^\s<>`「」《》\"'，。；、]+", re.IGNORECASE)
 _EXTENSION = r"\.(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]+"
+_FILE_END = r"(?![a-zA-Z0-9_-]|\.[a-zA-Z0-9_.-])"
 _FILE_NAME = re.compile(
     r"[`「《“\"]([^`」》”\"\n/]+" + _EXTENSION + r")[`」》”\"]"
-    r"|([\w（）()-]+(?:\.[a-zA-Z0-9_-]+)*" + _EXTENSION + r")(?![a-zA-Z0-9_.-])"
+    r"|([\w（）()-]+(?:\.[a-zA-Z0-9_-]+)*" + _EXTENSION + r")" + _FILE_END
 )
 
 
@@ -63,6 +64,9 @@ def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str
     for line in text.splitlines():
         if line.startswith("附件 "):
             existing.update(_file_names(line[3:]))
+    # Remove whole known filenames before tokenizing, including unquoted spaces.
+    for name in sorted(existing, key=len, reverse=True):
+        text = re.sub(re.escape(name) + _FILE_END, " ", text)
     return missing_named_outputs(_file_names(text), existing)
 
 
@@ -88,7 +92,7 @@ async def delivery_input_titles(session: Any, run: Any) -> set[str]:
 
 
 async def first_delivery_model(session: Any, run_id: str) -> dict[str, Any] | None:
-    """First run.model carrying a snapshot; skip legacy events without that field."""
+    """First valid snapshot, or its recorded retry source's original requirements."""
     from app.db import EventRow
     from sqlalchemy import select
 
@@ -99,6 +103,15 @@ async def first_delivery_model(session: Any, run_id: str) -> dict[str, Any] | No
         model = json.loads(payload)
         if "workspace_files_before" in model:
             return model
+    retry = await session.scalar(select(EventRow.payload_json).where(
+        EventRow.run_id == run_id, EventRow.type == "run.retry_created",
+    ).order_by(EventRow.seq).limit(1))
+    if retry is not None:
+        source = await first_delivery_model(session, json.loads(retry)["source_run_id"])
+        # A legacy source without a snapshot has no recorded named requirements.
+        return source if source is not None else {
+            "workspace_files_before": [], "required_outputs": [],
+        }
     return None
 
 

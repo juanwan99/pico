@@ -20,6 +20,197 @@ named_gate = named_gate_fixture
 material_client = material_client_fixture
 
 
+@pytest.mark.parametrize("recorded", [None, [], ["brief.html"]])
+@pytest.mark.parametrize("retry_count", [1, 2])
+async def test_review_retry_reuses_source_requirements(named_gate, recorded, retry_count):
+    import asyncio
+    from contextvars import Context
+
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate
+    from app.run_service import retry_failed_run
+    from sqlalchemy import select
+
+    prompt = "《教学要求.docx》摘录：参见 教学进度.xlsx。请概括内容"
+    if recorded:
+        prompt += "，交 brief.html"
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        source = RunRow(id="source", task_id="task",
+                        status="failed" if recorded else "succeeded", prompt=prompt)
+        session.add(source)
+        await session.flush()
+        model = {"workspace_files_before": []}
+        if recorded is not None:
+            model["required_outputs"] = recorded
+        await append_event(session, source.id, "run.model", model, commit=False)
+    # A retry can fail before run.model, then itself be retried.
+    async with named_gate() as session:
+        source = await session.get(RunRow, "source")
+        for index in range(retry_count):
+            retry = await retry_failed_run(session, source)
+            if index < retry_count - 1:
+                retry.status = "failed"
+                await session.commit()
+            source = retry
+        retry_id = retry.id
+
+    answer = "开始之前请确认：用哪个模板？" if recorded else "内容概括：按课程标准组织课堂。"
+    transport = FakeTransport(scripted=_turn(answer), scripted_after_prompt=[_turn(answer)],
+                              assistant_text="")
+
+    async def emit(kind, payload):
+        async with named_gate.begin() as session:
+            await append_event(session, retry_id, kind, payload, commit=False)
+
+    # Background retries have no original chat request context.
+    result = await asyncio.create_task(run_true_pi_agent(
+        prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=LedgerArtifactStore(named_gate, run_id=retry_id), run_id=retry_id,
+        transport=transport, caps=RunCaps(max_seconds=5),
+    ), context=Context())
+    assert result.status == ("failed" if recorded else "succeeded")
+    async with named_gate.begin() as session:
+        retry = await session.get(RunRow, retry_id)
+        retry.status = result.status
+        retry.error = result.error
+        await apply_delivery_gate(session, retry, user_prompt=prompt, final_text=result.final_text)
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == retry_id, EventRow.type == "delivery.summary",
+        ))).one().payload
+        model = await delivery_policy.first_delivery_model(session, retry_id)
+        assert model["required_outputs"] == (recorded or [])
+        assert summary["min_required"] == len(recorded or [])
+        assert summary["ok"] is not bool(recorded)
+        resumes = list(await session.scalars(select(EventRow).where(
+            EventRow.run_id == retry_id, EventRow.type == "run.resume",
+        )))
+        assert len(resumes) == int(bool(recorded))
+        if recorded:
+            assert "brief.html" in retry.error and "教学要求" not in retry.error
+
+
+@pytest.mark.parametrize("quoted", [False, True])
+def test_review_existing_filename_with_spaces_is_removed_before_extraction(quoted):
+    reference = "`2026 教学计划.docx`" if quoted else "2026 教学计划.docx"
+    assert delivery_policy.named_outputs(
+        f"参考 {reference}，交 report.docx", ["2026 教学计划.docx"],
+    ) == ["report.docx"]
+
+
+def test_review_existing_filename_inside_a_new_name_is_not_removed():
+    assert delivery_policy.named_outputs(
+        "Please create report.docx.pdf.", ["report.docx"],
+    ) == ["report.docx.pdf"]
+
+
+async def test_review_spaced_attachment_allows_the_requested_delivery(monkeypatch, named_gate):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import ArtifactRow, EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate
+    from pico_orchestrator.true_pi import runner
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="run", task_id="task"))
+        session.add(ArtifactRow(task_id="task", run_id=None, title="2026 教学计划.docx",
+                                kind="docx", origin="upload", inline="input", byte_size=5))
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
+    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
+    before = {**_report(), "others": ["2026 教学计划.docx"]}
+    after = {**_report([{"name": "report.docx", "ext": ".docx", "chars": 300}]),
+             "others": before["others"]}
+    turn = _turn("已生成 report.docx。")
+    turn.insert(2, {"type": "tool_execution_start", "toolName": "write"})
+    peer = FakeTransport(scripted=turn, scripted_after_prompt=[turn], assistant_text="",
+                         bash_outputs=[json.dumps(before), json.dumps(after), "", json.dumps(after)])
+    peer.runner = SimpleNamespace(key="spaced-attachment")
+    store = LedgerArtifactStore(named_gate, run_id="run")
+    import io
+
+    import docx
+
+    document = docx.Document()
+    document.add_paragraph("按教学计划完整说明教学要求。" * 30)
+    buffer = io.BytesIO()
+    document.save(buffer)
+
+    async def emit(kind, payload):
+        if kind == "run.model":
+            await store.write(_Principal(), title="report.docx", kind="docx",
+                              content=buffer.getvalue())
+        async with named_gate.begin() as session:
+            await append_event(session, "run", kind, payload, commit=False)
+
+    prompt = "参考 2026 教学计划.docx，交 report.docx"
+    result = await run_true_pi_agent(
+        prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=store, run_id="run", transport=peer, caps=RunCaps(max_seconds=5),
+    )
+    assert result.status == "succeeded", result.error
+    async with named_gate.begin() as session:
+        run = await session.get(RunRow, "run")
+        run.status = result.status
+        await apply_delivery_gate(session, run, user_prompt=prompt, final_text=result.final_text)
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary",
+        ))).one().payload
+        assert summary["min_required"] == 1 and summary["ok"]
+        assert not list(await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "run.resume",
+        )))
+
+
+@pytest.mark.parametrize("ending", [".", ".\n", ". Please use defaults."])
+def test_review_english_sentence_period_is_a_filename_boundary(ending):
+    assert delivery_policy.named_outputs("Please create report.docx" + ending) == ["report.docx"]
+
+
+@pytest.mark.parametrize("name", ["report.docx.bak", "report.docxbackup"])
+def test_review_period_boundary_keeps_extension_filter(name):
+    assert delivery_policy.named_outputs("Please create " + name + ".") == []
+
+
+async def test_review_english_sentence_period_still_requires_one_correction(named_gate):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="run", task_id="task"))
+    ask = "开始之前请确认：用哪个模板？"
+    transport = FakeTransport(scripted=_turn(ask), scripted_after_prompt=[_turn(ask)],
+                              assistant_text="")
+
+    async def emit(kind, payload):
+        async with named_gate.begin() as session:
+            await append_event(session, "run", kind, payload, commit=False)
+
+    prompt = "Please create report.docx."
+    result = await run_true_pi_agent(
+        prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=LedgerArtifactStore(named_gate, run_id="run"), run_id="run",
+        transport=transport, caps=RunCaps(max_seconds=5),
+    )
+    assert result.status == "failed" and "report.docx" in result.error
+    async with named_gate.begin() as session:
+        run = await session.get(RunRow, "run")
+        run.status = result.status
+        await apply_delivery_gate(session, run, user_prompt=prompt, final_text=result.final_text)
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary",
+        ))).one().payload
+        assert summary["min_required"] == 1 and not summary["ok"]
+        resumes = list(await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "run.resume",
+        )))
+        assert len(resumes) == 1
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("source", ["title", "excerpt", "upload"])
 @pytest.mark.parametrize("teacher_named", [False, True])
