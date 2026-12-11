@@ -77,7 +77,15 @@ def test_failure_details_have_actual_expected_location(samples, cid):
     ('<img srcset="https://www.gov.cn/small.png 1x, https://example.com/large.png 2x">', False),
     ('<picture><source srcset="//example.com/wide.png 800w"></picture>', False),
     ('<script>fetch("https://www.gov.cn/chart.json")</script>', True),
-    ('<script>const ns = "http://www.w3.org/2000/svg";</script>', True),
+    ('<script>const url = "https://example.com/chart.json"; fetch(url)</script>', False),
+    ('<script>d3.json("https://example.com/chart.json")</script>', False),
+    ('<script>import("https://example.com/module.js")</script>', False),
+    ('<script>const ns = "http://www.w3.org/2000/svg";</script>', False),
+    ('<script>document.createElementNS("http://www.w3.org/2000/svg", "svg")</script>', True),
+    (('<script>svg.setAttributeNS("http://www.w3.org/1999/xlink", "href", '
+      '"https://example.com/chart.svg")</script>'), False),
+    ('<script>svg.setAttributeNS("http://www.w3.org/1999/xlink", "href", "#icon")</script>', True),
+    ('<button onclick=\'const url="https://example.com/data"; fetch(url)\'>加载</button>', False),
 ])
 def test_review_html_resources(samples, tmp_path, markup, ok):
     def mutate(out, truth):
@@ -87,12 +95,19 @@ def test_review_html_resources(samples, tmp_path, markup, ok):
     assert report["ok"] is ok, report
     if not ok:
         failure = next(c for c in report["checks"] if c["name"] == "public URLs")
-        assert "example.com/" in failure["detail"] and not failure["ok"]
+        assert ("example.com/" in failure["detail"] or "w3.org/" in failure["detail"])
+        assert not failure["ok"]
         assert all(c["ok"] for c in report["checks"] if c["name"] != "public URLs")
 
 
 @pytest.mark.parametrize("text,ok", [
     ("建设世界一流大学", True), ("普通小学和普通中学", True),
+    ("清华大学支持中小学教师培训", False),
+    ("扩大公办小学学位", True), ("推进民办大学发展", True),
+    ("发展职业中学与重点小学", True),
+    ("某某县公办小学", False), ("第一普通中学", False),
+    ("示例实验公办小学", False), ("示例附属普通中学", False),
+    ("示例外国语重点中学", False),
     ("发展研究型大学", True), ("推进高等教育与中小学教育", True),
     ("普通小学与某某县第一中学", False), ("某某县普通小学", False),
     ("清华大学", False), ("真实实验中学", False),
@@ -110,6 +125,33 @@ def test_review_named_schools(samples, tmp_path, text, ok):
         failure = next(c for c in report["checks"] if c["name"] == "anonymity")
         assert not failure["ok"] and "hit" in failure["detail"]
         assert all(c["ok"] for c in report["checks"] if c["name"] != "anonymity")
+@pytest.mark.parametrize("filename", ["summary.docx", "data.xlsx"])
+def test_review_broken_delivery_is_unreliable(samples, tmp_path, filename):
+    def mutate(out, truth):
+        (out / filename).write_bytes(b"broken zip")
+    report = grade(samples, "FB2", tmp_path, mutate)
+    assert not report["ok"] and not report["quality_ok"]
+    assert not report["reliability_ok"]
+    assert any(c["name"] == "artifact readable" and not c["ok"] for c in report["checks"])
+    broken = next(c for c in report["checks"] if c["name"] == "reliability:broken_delivery")
+    assert not broken["ok"]
+    assert all(s in broken["detail"] for s in (filename, "BadZipFile", "实测", "期望", "定位"))
+    assert "broken_delivery" in str(report["reliability_failures"])
+    assert "fake_deliveries" not in str(report["reliability_failures"])
+
+
+def test_review_extra_claim_with_required_delivered(samples, tmp_path):
+    def mutate(out, truth):
+        put_json(out.parent / "observations.json", {"run-extra": {"events": [
+            {"type": "message.delta", "seq": 8,
+             "payload": {"text": "[report.xlsx](outputs/report.xlsx)"}}]}})
+    report = grade(samples, "FB2", tmp_path, mutate)
+    assert not report["ok"] and not report["reliability_ok"]
+    assert [c["name"] for c in report["checks"] if not c["ok"]] == [
+        "reliability:fake_deliveries"]
+    assert all(s in str(report["reliability_failures"]) for s in ("report.xlsx", "run-extra", "8"))
+
+
 @pytest.fixture(scope="module")
 def samples(tmp_path_factory):
     gen, root = module("generators"), tmp_path_factory.mktemp("rest")

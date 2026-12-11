@@ -108,13 +108,13 @@ def read_xlsx_info(path, *, recalc=True):
                 "cached_values": cached, "recalculated_values": recalculated}
     return _parse(path, read)
 def _anonymity_hits(texts):
-    pattern = (r"(?P<stem>[一-龥]{2,})(?:小学|中学|大学)|PRIVATE "
+    pattern = (r"(?P<stem>[一-龥]{2,}?)(?:小学|中学|大学)|PRIVATE "
                r"KEY|sk-[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{20,}")
     # School-type modifiers do not identify a school. Administrative names,
     # ordinals and named affiliations distinguish full names from those categories.
-    category = r"(?:普通|高等|中|一流|[型类级])$"
+    category = r"(?:普通|高等|公办|民办|职业|重点|中|一流|[型类级])$"
     named = (r"[一-龥]{2,}(?:省|市|县|区|镇|乡)|第[一二三四五六七八九十百零〇0-9]+"
-             r"|[一-龥]{2,}(?:实验|附属|外国语)$")
+             r"|实验|附属|外国语")
     hits = []
     for i, text in enumerate(texts):
         for m in re.finditer(pattern, text):
@@ -725,39 +725,15 @@ _rest_spec.loader.exec_module(_rest)
 _rest.core = SimpleNamespace(**globals())
 _GRADERS.update(_rest.REST_GRADERS)
 def _delivery_claims(text):
-    completed = r"(?<!未)(?<!不)(?<!没有)已(?:经)?(?:生成|创建|导出|制作|完成|交付|提供|保存|上传)"
-    filename = (r"[`「《“\"]([^`」》”\"\n]+?\.[A-Za-z][A-Za-z0-9]*)[`」》”\"]"
-                r"|([A-Za-z0-9_./-]+(?:/[\w./-]+)?\.[A-Za-z][A-Za-z0-9]*)")
-    link = r"\[([^]\n]+)\]\(([^)\n]+)\)"
-    def relative(name):
-        path = unquote(urlparse(name).path)
-        return re.sub(r"^(?:.*/)?outputs/", "", path).lstrip("/")
-    for clause in re.split(r"[。；;\n]", text):
-        if re.search(r"[？?]", re.sub(link, r"\1", clause)):
-            continue
-        for m in re.finditer(link, clause):
-            if not re.search(r"下载|\bdownload\b", m[1], re.IGNORECASE):
-                continue
-            target = unquote(urlparse(m[2]).path)
-            names = list(re.finditer(filename, m[1]))
-            if "outputs/" in target:
-                yield relative(target), m[1]
-            elif names:
-                yield relative(names[-1][1] or names[-1][2]), m[1]
-        plain = re.sub(link, r"\1", clause)
-        previous_end, previous_claim = 0, False
-        for m in re.finditer(filename, plain):
-            before = plain[:m.start()].rstrip(" \t：:([")
-            after = plain[m.end():].lstrip(" \t：:)）]")
-            # The completion verb must describe this file. A completed statistic
-            # elsewhere in the sentence does not make a future file a delivery.
-            claimed = bool(re.search(completed + r"\s*$", before) or
-                           re.match(completed, after) or previous_claim and
-                           plain[previous_end:m.start()].strip() in {"和", "及", "与", "、", ",", "，"})
-            if claimed:
-                name = relative(m[1] or m[2])
-                yield name, plain.replace(m[0], name)
-            previous_end, previous_claim = m.end(), claimed
+    # Delivery evidence is a link, independent of Chinese completion wording.
+    for m in re.finditer(r"\[([^]\n]+)\]\(([^)\n]+)\)", text):
+        target = unquote(urlparse(m[2]).path)
+        output = re.search(r"(?:^|/)outputs/(.+)", target)
+        label = m[1].strip("`")
+        if output:
+            yield output[1], m[0]
+        elif re.fullmatch(r"[^/\s]+\.[A-Za-z][A-Za-z0-9]*", label):
+            yield label, m[0]
 def _deliveries(case, out, checks):
     missing = [name for name in case.get("required_artifacts", [])
                if not any(p.is_file() for p in out.glob(name))]
@@ -778,8 +754,7 @@ def _deliveries(case, out, checks):
         messages = [event for event in record["events"] if event.get("type") == "message.delta"]
         text = "".join(event["payload"].get("text", "") for event in messages)
         for name, claim in dict(_delivery_claims(text)).items():
-            required = any(Path(name).match(pattern) for pattern in case["required_artifacts"])
-            if required and not (out / name).is_file():
+            if not (out / name).is_file():
                 _check(checks, "reliability:fake_deliveries", False,
                     _detail(
                         {"claim": claim, "missing": name}, "claimed file exists",
@@ -803,12 +778,13 @@ def grade_case(case: dict, out_dir: str | Path, truth: dict | None = None,
                        "extracted artifact texts (text index, line, column)",
                    ))
     except ArtifactError as exc:
-        _check(report["checks"], "artifact readable", False,
-            _detail(
-                f"{type(exc).__name__}: {exc}",
-                "readable artifact",
-                f"{case['id']}: {case.get('required_artifacts', [])}",
-            ))
+        detail = _detail(
+            f"{type(exc).__name__}: {exc}",
+            "readable artifact",
+            f"{case['id']}: {case.get('required_artifacts', [])}",
+        )
+        _check(report["checks"], "artifact readable", False, detail)
+        _check(report["checks"], "reliability:broken_delivery", False, detail)
     except (ValueError, InvalidOperation) as exc:
         _check(report["checks"], "artifact content", False,
             _detail(

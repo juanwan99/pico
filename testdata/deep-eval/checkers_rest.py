@@ -168,8 +168,12 @@ def _public_urls(text):
         links += [u for value in tree.xpath("//@srcset")
                   for u in re.findall(r"(?:https?:)?//[^\s,]+", value)]
         scripts = tree.xpath("//script/text() | //@*[starts-with(name(), 'on')]")
+        # Inspect literal addresses without executing JS or tracing variables.
+        # Only the first namespace argument is metadata, not a resource URL.
         links += [m[2] for script in scripts for m in re.finditer(
-            r"\bfetch\s*\(\s*(['\"`])((?:https?:)?//.*?)\1", script, re.DOTALL)]
+            r"(['\"`])((?:https?:)?//[^\s'\"`]+)\1", script)
+            if not re.search(r"\b(?:createElementNS|setAttributeNS)\s*\(\s*$",
+                             script[:m.start()])]
         citations = tree.xpath("//text()[not(ancestor::script or ancestor::style)]")
         return ["https:" + u if u.startswith("//") else u for u in links
                 if u.startswith(("http://", "https://", "//"))] + [
