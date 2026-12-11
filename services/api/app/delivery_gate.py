@@ -45,13 +45,15 @@ def mark_turn_writers(visible: bool) -> None:
     _turn_writers_visible.set(bool(visible))
 
 
-def turn_writers(visible_tools: Any, *, membership_id: str | None) -> bool:
+def turn_writers(visible_tools: Any, *, membership_id: str | None, workspace: bool = False) -> bool:
     """Can this Pi turn land a file (pico#1334 ②, by writer tools, not any tool)?
 
-    No tools at all (edu 细则 / 判分 / JSON calls) → no. A box turn has Pi's own
-    write / bash; otherwise one of the visible tools must write a file — a
+    No gateway tools or workspace (edu 细则 / 判分 / JSON calls) → no. A box has Pi's
+    own write / bash even with no gateway tools; otherwise a visible tool must write — a
     search-only turn that says 「已生成」 makes no file claim.
     """
+    if workspace:
+        return True
     names = {str(n) for n in (visible_tools or ())}
     if not names:
         return False
@@ -136,9 +138,18 @@ async def apply_delivery_gate(
     """
     from sqlalchemy import select
 
-    from app.db import ArtifactRow, append_event
+    from app.db import ArtifactRow, EventRow, append_event
 
     run_id = run.id
+    # Runtime can execute in another task. Its measured capability must also
+    # reach finalization, where request ContextVars still describe gateway tools only.
+    model = await session.scalar(select(EventRow).where(
+        EventRow.run_id == run_id, EventRow.type == "run.model",
+    ).order_by(EventRow.seq.desc()).limit(1))
+    if model is not None:
+        payload = model.payload
+        if "writers_visible" in payload:
+            mark_turn_writers(payload["writers_visible"])
 
     art_rows = await session.execute(
         select(

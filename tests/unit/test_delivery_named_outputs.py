@@ -59,6 +59,69 @@ async def test_runtime_without_writers_does_not_correct_named_outputs(monkeypatc
     assert not any(c.args[0] == "run.resume" for c in emit.call_args_list)
 
 
+@pytest.mark.parametrize("fixed", [False, True])
+async def test_review_lesson_box_with_empty_gateway_tools_checks_delivery(monkeypatch, named_gate, fixed):
+    import asyncio
+
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from pico_orchestrator.true_pi import runner
+    from sqlalchemy import select
+
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
+    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="lesson", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="lesson", task_id="lesson"))
+    store = LedgerArtifactStore(named_gate, run_id="lesson")
+    ask = "开始之前请确认：用哪个模板？"
+    corrected = _turn("已生成 brief.html") if fixed else _turn(ask)
+    if fixed:
+        corrected.insert(2, {"type": "tool_execution_start", "toolName": "write"})
+
+    class LessonPi(FakeTransport):
+        async def send(self, command):
+            if fixed and command["type"] == "prompt" and any(
+                c["type"] == "prompt" for c in self.sent
+            ):
+                await store.write(_Principal(), title="brief.html", kind="html",
+                                  content="<html><body>brief</body></html>")
+            await super().send(command)
+
+    report = _report([{"name": "brief.html", "ext": ".html"}] if fixed else [])
+    transport = LessonPi(
+        scripted=_turn(ask), scripted_after_prompt=[corrected], assistant_text="",
+        bash_outputs=[json.dumps(_report()), json.dumps(_report()), "", json.dumps(report)],
+    )
+    transport.runner = SimpleNamespace(key="lesson-box")
+    events = []
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+        async with named_gate.begin() as session:
+            await append_event(session, "lesson", kind, payload, commit=False)
+
+    # Non-stream execution runs in another task; its ContextVar changes do not reach finalization.
+    mark_turn_writers(False)
+    result = await asyncio.create_task(run_true_pi_agent(
+        prompt="交 brief.html", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        transport=transport, artifact_store=store, run_id="lesson",
+        caps=RunCaps(allowed_tools=[], sidebar_box=True, max_seconds=5),
+    ))
+    assert result.status == ("succeeded" if fixed else "failed")
+    assert len([p for k, p in events if k == "run.resume" and p["reason"] == "self_check"]) == 1
+    async with named_gate.begin() as session:
+        run = await session.get(RunRow, "lesson")
+        run.status = result.status
+        await apply_delivery_gate(session, run, user_prompt="交 brief.html", final_text=result.final_text)
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "lesson", EventRow.type == "delivery.summary"
+        ))).one().payload
+        assert summary["writers_visible"] is True and summary["min_required"] == 1
+        assert summary["ok"] is fixed
+
+
 @pytest.mark.parametrize("delivered", [False, True])
 def test_review_self_check_mixed_filename_uses_suffix_match(delivered):
     report = _report([{"name": "成绩汇总.xlsx", "ext": ".xlsx", "cells": 2}]
@@ -234,6 +297,7 @@ async def test_named_output_workspace_read_failure_is_not_success(monkeypatch, f
     ("已生成 3 份文档：a.docx、b.docx、c.docx", True),
     ("已生成一份汇总。", False),
     ("3 份统计公报的汇总已生成，另附说明", False),
+    ("已生成 3 份统计公报的汇总，见 data.xlsx 和 summary.docx", False),
     ("3 份文档均已生成完毕", True),
 ])
 async def test_runtime_copy_claims_preserve_success_or_one_failed_correction(monkeypatch, text, failed):

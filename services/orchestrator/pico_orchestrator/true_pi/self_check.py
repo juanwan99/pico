@@ -137,7 +137,7 @@ _DELIVER = r"(?:生成|交付|导出|创建|附上)"
 _COMPLETED_DELIVERY = r"已(?:经)?(?:(?!" + _DELIVER + r")[^，。；：\n,;:！？!?])*" + _DELIVER
 _COPIES = re.compile(
     r"(?:" + _COMPLETED_DELIVERY + r"(?:了)?|" + _DELIVER + r"了|附上|交了)\s*"
-    + _NUM + r"\s*份|"
+    + _NUM + r"\s*份(?![^，。；：\n,;:！？!?]*的)|"
     + r"(?:^|[，。；：\n,;:！？!?])\s*" + _NUM
     + r"\s*份[^的，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY
     + r"(?:完毕|完成|好)?了?(?=\s*(?:[，。；：\n,;:！？!?]|$))"

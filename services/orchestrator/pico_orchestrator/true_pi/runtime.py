@@ -663,7 +663,6 @@ async def _run_true_pi_once(
     gateway = gateway.restricted_to(allowed)
     from app.delivery_gate import mark_turn_writers, turn_can_write, turn_writers
 
-    mark_turn_writers(turn_writers(allowed, membership_id=member_key))
     # Caller asked for no Pico tools (edu json calls, #1195): one model answer,
     # so Pi retries once, no same-session resume, and a short wall that fails.
     # A box turn still has Pi's own hands (edu-core#5685), so it is not toolless.
@@ -997,6 +996,7 @@ async def _run_true_pi_once(
             if hasattr(transport, "plan_hitl"):
                 transport.plan_hitl = True
         ws_on = getattr(transport, "runner", None) is not None
+        mark_turn_writers(turn_writers(allowed, membership_id=member_key, workspace=ws_on))
         queued: list[int] = []
         ws_before: dict[str, Any] | None = None
         ws_since = time.time()
@@ -1132,6 +1132,7 @@ async def _run_true_pi_once(
                 or None,
                 # Which hands this run could actually call (receipt, not a schema).
                 "visible_tools": list(allowed),
+                "writers_visible": turn_can_write(),
                 # Actual pre-turn workspace evidence, also read by the API gate.
                 "workspace_files_before": sorted(workspace_files_before),
                 **tag,

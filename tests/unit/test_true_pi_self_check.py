@@ -496,6 +496,9 @@ async def test_box_tool_ran_still_checks_a_data_answer(monkeypatch) -> None:
     "来源 3 份，已生成 `data.xlsx` 和 `summary.docx`。",
     "读取了 3 份文件，附上 2 份文件。",
     "3 份统计公报的汇总已生成，另附说明",
+    "已生成 3 份统计公报的汇总，见 data.xlsx 和 summary.docx",
+    "附上三份公报的汇总，详见 data.xlsx 和 summary.docx。",
+    "交了 3 份材料的汇总与说明。",
 ])
 def test_source_copies_are_not_a_delivery_count(text):
     report = _report([
