@@ -44,11 +44,25 @@ def test_check_rejects_empty_failure_detail(detail):
 @pytest.mark.parametrize("text,ok", [
     ("适用于中小学，大学与高校。", True),
     ("中小学", True), ("大学", True), ("高校", True),
+    ("鼓励公办小学", True), ("支持民办大学", True), ("优化职业中学", True),
     ("某某县第一中学", False), ("真实实验中学", False), ("清华大学", False),
 ])
 def test_school_identifiers_and_categories(text, ok):
     checker = module("checkers")
     assert checker.check_anonymity([text]) is ok
+
+
+@pytest.mark.parametrize("school", [
+    "天津职业大学", "某某职业大学", "某某普通中学", "某某公办小学",
+    "某某民办大学", "某某高等大学", "某某重点中学", "某某一流大学",
+    "某某研究型大学",
+])
+def test_named_prefix_before_school_category(school):
+    checker = module("checkers")
+    assert not checker.check_anonymity([school])
+    assert checker._anonymity_hits(["说明\n" + school]) == [
+        {"text": 0, "line": 2, "column": 1, "hit": school},
+    ]
 
 
 def test_anonymity_hit_location(tmp_path, monkeypatch):
