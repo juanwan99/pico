@@ -54,6 +54,9 @@ def test_school_identifiers_and_categories(text, ok):
 
 @pytest.mark.parametrize("school", [
     "某某县职业中学", "某某区重点小学", "第二职业中学", "第三普通小学",
+    "某某县第2职业中学", "第2职业中学", "某某县第12普通小学", "第2小学",
+    "盂县职业中学", "某省职业大学", "某市普通中学", "某区重点小学",
+    "某镇职业中学", "某乡公办小学",
 ])
 def test_structural_marker_before_school_category(school):
     checker = module("checkers")

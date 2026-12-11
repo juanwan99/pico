@@ -108,7 +108,7 @@ def read_xlsx_info(path, *, recalc=True):
                 "cached_values": cached, "recalculated_values": recalculated}
     return _parse(path, read)
 def _anonymity_hits(texts):
-    pattern = (r"(?P<stem>[一-龥]{2,}?)(?:小学|中学|大学)|PRIVATE "
+    pattern = (r"(?P<stem>[一-龥0-9]{2,}?)(?:小学|中学|大学)|PRIVATE "
                r"KEY|sk-[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{20,}")
     # School-type modifiers do not identify a school. Administrative names,
     # ordinals and named affiliations distinguish full names from those categories.
@@ -116,7 +116,7 @@ def _anonymity_hits(texts):
     # verb + category (发展职业大学). Distinguishing them needs a place-name
     # lexicon or segmentation, excluded by #1650; only structural markers count.
     category = r"(?:普通|高等|公办|民办|职业|重点|中|一流|[型类级])$"
-    named = (r"[一-龥]{2,}(?:省|市|县|区|镇|乡)|第[一二三四五六七八九十百零〇0-9]+"
+    named = (r"[一-龥]+(?:省|市|县|区|镇|乡)|第[一二三四五六七八九十百零〇0-9]+"
              r"|实验|附属|外国语")
     hits = []
     for i, text in enumerate(texts):
