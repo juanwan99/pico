@@ -232,9 +232,9 @@ def true_pi_models_document(
         provider_entry["api"] = kind
         model_entry["api"] = kind
         if kind == "openai-responses":
-            # Owner: medium reasoning on Codex-class gpt-*. Official Pi map.
+            # Owner: medium reasoning on Codex-class gpt-*; explicit off uses none (#1619).
             model_entry["thinkingLevelMap"] = {
-                "off": "medium",
+                "off": "none",
                 "minimal": "medium",
                 "low": "medium",
                 "medium": "medium",

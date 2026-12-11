@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from app.openai_compat import (
     ChatCompletionRequest,
     _caps_with_request_thinking,
@@ -16,6 +17,9 @@ from app.openai_compat import (
 from pico_orchestrator.provider import thinking_extra_body
 from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi.client import SubprocessTransport, true_pi_models_document
+from test_openai_compat_rail_trial import rail_client as rail_client_fixture
+
+reasoning_client = rail_client_fixture
 
 
 def test_request_accepts_openai_reasoning_effort_field() -> None:
@@ -156,3 +160,102 @@ def test_tip_and_health_expose_revision() -> None:
     tip = asyncio.run(m.meta_tip())
     assert tip["revision"] == tip["git_sha"]
     assert len(tip["git_sha"]) >= 7
+
+
+
+def test_request_caps_do_not_change_lane_defaults_or_leak_between_requests() -> None:
+    from app.openai_compat import _caps_with_sidebar
+
+    base = RunCaps(thinking_on=True)
+    off = _caps_with_request_thinking(base, _thinking_override("none"))
+    assert off.thinking_on is False
+    assert off.thinking_override is False
+    # Next turn / another teacher uses its own request, never the previous override.
+    assert _caps_with_request_thinking(base, None) is base
+    assert base.thinking_override is None
+    assert base.thinking_on is True
+    box = _caps_with_sidebar(base, edu_sidebar=True, box_turn=True)
+    assert box.sidebar_box and box.thinking_on
+
+
+async def test_direct_none_wire_snapshot(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from pico_orchestrator import provider
+
+    sent = []
+
+    class Stream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            raise StopAsyncIteration
+
+        async def close(self):
+            pass
+
+    async def create(**kwargs):
+        sent.append(kwargs)
+        return Stream()
+
+    monkeypatch.setattr(provider, "_llm_client", lambda cfg: SimpleNamespace(
+        responses=SimpleNamespace(create=create),
+    ))
+    cfg = provider.ProviderConfig(name="deepseek", api_key="test-only",
+                                  base_url="http://127.0.0.1:3000/v1", model="gpt-5.6-sol")
+    for json_only in (False, True):
+        thinking = _direct_thinking(json_only=json_only, override=_thinking_override("none"))
+        assert [piece async for piece in provider._iter_openai_responses(
+            cfg, cfg.model, [], max_tokens=2048, thinking=thinking,
+        )] == []
+    assert sent[0] == sent[1] == {
+        "model": "gpt-5.6-sol", "input": [{"role": "user", "content": ""}],
+        "stream": True, "store": False,
+        "max_output_tokens": 2048, "reasoning": {"effort": "low"}, "user": "pico-direct",
+    }
+    assert thinking_extra_body("gemini-3.8-flash", thinking=False, effort="none") == {
+        "reasoning_effort": "low",
+        "extra_body": {"google": {"thinking_config": {"thinking_level": "low"}}},
+    }
+    assert thinking_extra_body("deepseek-flash", thinking=False, effort="none") == {
+        "thinking": {"type": "disabled"},
+    }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("trial", [False, True])
+@pytest.mark.parametrize("effort", [None, "none", "off", "low", "medium", "high"])
+async def test_request_effort_reaches_pi_in_both_api_modes(
+    reasoning_client, monkeypatch, stream, trial, effort,
+) -> None:
+    from app.openai_compat import EDU_SIDEBAR_MARK
+    from app.settings import get_settings
+    from pico_orchestrator import runtime
+    from pico_orchestrator.run_types import RunResult
+
+    monkeypatch.setenv("PICO_RAIL_TRIAL_MODELS", "gpt-5.6-sol" if trial else "")
+    get_settings.cache_clear()
+    seen = []
+
+    async def fake_pi_run(*, caps, **kwargs):
+        seen.append(caps)
+        return RunResult(status="succeeded", final_text="正常回答")
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", fake_pi_run)
+    response = await reasoning_client.post("/v1/chat/completions", json={
+        "model": "pico-fast", "stream": stream,
+        **({"reasoning_effort": effort} if effort is not None else {}),
+        "messages": [
+            {"role": "system", "content": EDU_SIDEBAR_MARK},
+            {"role": "user", "content": "【模型偏好：gpt-5.6-sol】普通请求" if trial else "普通请求"},
+        ],
+    })
+    assert response.status_code == 200, response.text
+    caps, = seen
+    assert caps.thinking_on is False
+    assert caps.thinking_override is (
+        False if effort in {"none", "off"} else None if trial or effort is None else True
+    )
+    if trial:
+        assert caps.backend_model == "gpt-5.6-sol"

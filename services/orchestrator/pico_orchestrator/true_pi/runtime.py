@@ -535,7 +535,8 @@ def box_mode_for(
 
 
 def pi_wire(
-    backend_model: str, *, openai_brain: bool, openai_overlay: bool, thinking_on: bool
+    backend_model: str, *, openai_brain: bool, openai_overlay: bool, thinking_on: bool,
+    thinking_override: bool | None = None,
 ) -> tuple[str, str]:
     """(Pi api, --thinking level) for the lane's backend model on New API.
 
@@ -546,6 +547,7 @@ def pi_wire(
     Caps thinking_on=False (edu sidebar / pico-fast) spawns --thinking low;
     the deep lane spawns --thinking high (pico#1320). DeepSeek (backup,
     edu-core#3509) rides chat/completions like Gemini.
+    An explicit request none/off overrides those lane levels with --thinking off.
     """
     from pico_orchestrator.provider import (
         is_deepseek_model,
@@ -565,6 +567,8 @@ def pi_wire(
     # pico#1320 (owner 10-16): fast lane thinks lightly, deep lane thinks hard.
     # DeepSeek behind New API with no level thought at its default (high) on both lanes (edu-core#3509).
     level = ("high" if thinking_on else "low") if (api or is_gemini_model(backend_model)) else ""
+    if thinking_override is False:
+        level = "off"
     return api, level
 
 
@@ -761,6 +765,7 @@ async def _run_true_pi_once(
                 openai_brain=openai_brain,
                 openai_overlay=openai_overlay,
                 thinking_on=thinking_on,
+                thinking_override=caps.thinking_override,
             )
             # GPT/Grok Responses think minutes before a tool: no empty-loop fuse.
             openai_responses_brain = pi_api == "openai-responses"
