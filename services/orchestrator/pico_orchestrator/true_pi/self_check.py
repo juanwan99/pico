@@ -24,6 +24,7 @@ from pico_orchestrator.delivery_policy import (
     looks_like_clarification,
     looks_like_delivery_claim,
     looks_like_redelivery_claim,
+    missing_named_outputs,
     named_outputs,
 )
 from pico_orchestrator.document_generators import MIN_DOCX_BODY_CHARS, MIN_PPTX_SLIDES
@@ -138,8 +139,8 @@ _COPIES = re.compile(
     r"(?:" + _COMPLETED_DELIVERY + r"(?:了)?|" + _DELIVER + r"了|附上|交了)\s*"
     + _NUM + r"\s*份|"
     + r"(?:^|[，。；：\n,;:！？!?])\s*" + _NUM
-    + r"\s*份[^，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY
-    + r"(?:了)?(?=\s*(?:[，。；：\n,;:！？!?]|$))"
+    + r"\s*份[^的，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY
+    + r"(?:完毕|完成|好)?了?(?=\s*(?:[，。；：\n,;:！？!?]|$))"
 )
 
 
@@ -189,7 +190,7 @@ def self_check_facts(
         named_outputs(asked, others | (names - delivered))
         if required_outputs is None else required_outputs
     )
-    missing = sorted(set(required) - delivered)
+    missing = missing_named_outputs(required, delivered)
     facts: list[str] = []
     if missing:
         facts.append(

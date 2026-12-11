@@ -121,7 +121,7 @@ async def named_gate():
         await engine.dispose()
 
 
-async def _named_gate(factory, *, prompt, delivered=(), existing=(), workspace=(), status="succeeded", later_workspace=None):
+async def _named_gate(factory, *, prompt, delivered=(), existing=(), workspace=(), status="succeeded", later_workspace=None, writers=True):
     import base64
     import io
 
@@ -168,7 +168,7 @@ async def _named_gate(factory, *, prompt, delivered=(), existing=(), workspace=(
         if later_workspace is not None:
             await append_event(session, "current", "run.model",
                                {"workspace_files_before": list(later_workspace)}, commit=False)
-        mark_turn_writers(False)
+        mark_turn_writers(writers)
         await apply_delivery_gate(session, run, final_text="开始之前请确认：用哪个模板？",
                                   user_prompt=prompt)
         await session.flush()
@@ -194,7 +194,6 @@ async def test_named_gate_requires_actual_current_files(named_gate, names, deliv
 
 @pytest.mark.parametrize("existing", [
     (("成绩.xlsx", "m", "chat", True),),
-    (("成绩.xlsx", "m", None, True),),
     (("成绩.xlsx", "m", "chat", False),),
 ])
 async def test_gate_real_attachment_or_prior_artifact_is_input(named_gate, existing):
@@ -257,3 +256,39 @@ async def test_review_restart_uses_first_input_snapshot(named_gate):
         workspace=(), later_workspace=("data.xlsx",),
     )
     assert run.status == "failed" and summary["min_required"] == 2 and not summary["ok"]
+
+
+@pytest.mark.parametrize("writers", [False, True])
+async def test_named_gate_only_requires_files_when_writers_visible(named_gate, writers):
+    run, summary = await _named_gate(named_gate, prompt="成绩.xlsx", writers=writers)
+    assert run.status == ("failed" if writers else "succeeded")
+    assert summary["min_required"] == int(writers)
+    assert summary["ok"] is not writers
+
+
+async def test_review_stale_unbound_upload_does_not_hide_missing_output(named_gate):
+    from datetime import UTC, datetime, timedelta
+
+    from app.db import UPLOAD_TASK_PREFIX, ArtifactRow, TaskRow
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="old-upload", school_id="s", membership_id="m",
+                            conversation_id=None, title=UPLOAD_TASK_PREFIX + "report.docx"))
+        session.add(ArtifactRow(task_id="old-upload", run_id=None, title="report.docx",
+                                origin="upload", kind="docx", inline="old", byte_size=3,
+                                created_at=datetime.now(UTC) - timedelta(days=1)))
+    run, summary = await _named_gate(named_gate, prompt="交 report.docx")
+    assert run.status == "failed" and "report.docx" in run.error
+    assert summary["min_required"] == 1 and not summary["ok"]
+
+
+@pytest.mark.parametrize("delivered", [(), ("成绩汇总.xlsx",)])
+async def test_review_mixed_filename_matches_full_input_and_output(named_gate, delivered):
+    run, summary = await _named_gate(
+        named_gate, prompt="把高三A班.xlsx整理一下交成绩汇总.xlsx",
+        existing=(("高三A班.xlsx", "m", "chat", True),), delivered=delivered,
+    )
+    assert summary["min_required"] == 1
+    assert run.status == ("succeeded" if delivered else "failed")
+    if not delivered:
+        assert "成绩汇总.xlsx" in run.error and "高三A班.xlsx" not in run.error

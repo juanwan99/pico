@@ -19,6 +19,8 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 
+from pico_orchestrator.artifact_types import DEFAULT_MIME_TYPES, EXTENSION_MEDIA_TYPES
+
 # Titles that are bookkeeping, not user deliverables.
 _SKIP_TITLES = frozenset({"回复摘要", "工具产物"})
 
@@ -27,15 +29,22 @@ _URL = re.compile(r"https?://[^\s<>`「」《》\"'，。；、]+", re.IGNORECAS
 _EXTENSION = r"\.(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]+"
 _FILE_NAME = re.compile(
     r"[`「《“\"]([^`」》”\"\n/]+" + _EXTENSION + r")[`」》”\"]"
-    r"|((?:(?![a-zA-Z])[\w（）()-])+[_-][a-zA-Z0-9_-]+"
-    r"(?:\.[a-zA-Z0-9_-]+)*" + _EXTENSION + r")(?![a-zA-Z0-9_.-])"
-    r"|([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*" + _EXTENSION + r")(?![a-zA-Z0-9_.-])"
-    r"|((?:(?![a-zA-Z])[\w（）()-])+" + _EXTENSION + r")(?![a-zA-Z0-9_.-])"
+    r"|([\w（）()-]+(?:\.[a-zA-Z0-9_-]+)*" + _EXTENSION + r")(?![a-zA-Z0-9_.-])"
 )
 
 
 def _file_names(text: str) -> set[str]:
-    return {next(g for g in match.groups() if g) for match in _FILE_NAME.finditer(text)}
+    names = {next(g for g in match.groups() if g) for match in _FILE_NAME.finditer(text)}
+    return {
+        name for name in names
+        if "." + name.rsplit(".", 1)[1].lower() in EXTENSION_MEDIA_TYPES
+        or DEFAULT_MIME_TYPES.guess_type(name)[0] is not None
+    }
+
+
+def missing_named_outputs(names: Collection[str], real_files: Collection[str]) -> list[str]:
+    """Chinese prose may prefix a name; match the full real filename as its suffix."""
+    return sorted(name for name in names if not any(name.endswith(real) for real in real_files))
 
 
 def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str]:
@@ -49,13 +58,13 @@ def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str
     for line in text.splitlines():
         if line.startswith("附件 "):
             existing.update(_file_names(line[3:]))
-    return sorted(_file_names(text) - existing)
+    return missing_named_outputs(_file_names(text), existing)
 
 
 async def delivery_input_titles(session: Any, run: Any) -> set[str]:
-    """Actual prior chat artifacts and uploads visible to this teacher."""
-    from app.db import UPLOAD_TASK_PREFIX, ArtifactRow, TaskRow
-    from sqlalchemy import and_, or_, select
+    """Actual prior artifacts and bound uploads in this teacher's chat / task."""
+    from app.db import ArtifactRow, TaskRow
+    from sqlalchemy import or_, select
 
     task = await session.get(TaskRow, run.task_id)
     if task is None:
@@ -67,27 +76,25 @@ async def delivery_input_titles(session: Any, run: Any) -> set[str]:
         ArtifactRow.kind.notin_(("plan", "edu_excerpt", "kb_text")),
     )
     if task.conversation_id:
-        stmt = stmt.where(or_(
-            TaskRow.conversation_id == task.conversation_id,
-            and_(TaskRow.conversation_id.is_(None), or_(
-                ArtifactRow.origin == "upload",
-                and_(ArtifactRow.origin == "", TaskRow.title.startswith(UPLOAD_TASK_PREFIX)),
-            )),
-        ))
+        stmt = stmt.where(TaskRow.conversation_id == task.conversation_id)
     else:
         stmt = stmt.where(TaskRow.id == task.id)
     return {str(title) for title in (await session.execute(stmt)).scalars() if title}
 
 
 async def first_workspace_files(session: Any, run_id: str) -> list[str] | None:
-    """The first pre-run workspace snapshot remains authoritative after restart."""
+    """First run.model carrying a snapshot; skip legacy events without that field."""
     from app.db import EventRow
     from sqlalchemy import select
 
-    payload = await session.scalar(select(EventRow.payload_json).where(
+    payloads = await session.scalars(select(EventRow.payload_json).where(
         EventRow.run_id == run_id, EventRow.type == "run.model",
-    ).order_by(EventRow.seq).limit(1))
-    return json.loads(payload).get("workspace_files_before") if payload is not None else None
+    ).order_by(EventRow.seq))
+    for payload in payloads:
+        model = json.loads(payload)
+        if "workspace_files_before" in model:
+            return model["workspace_files_before"]
+    return None
 
 
 # D4: common typo extensions → canonical (workspace text path).

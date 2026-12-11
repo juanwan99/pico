@@ -26,6 +26,7 @@ from pico_orchestrator.delivery_policy import (
     looks_like_clarification,
     looks_like_delivery_claim,
     looks_like_redelivery_claim,
+    missing_named_outputs,
     named_outputs,
 )
 from pico_orchestrator.document_generators import office_shell_reason
@@ -163,11 +164,11 @@ async def apply_delivery_gate(
     )
     prior_artifact_count = await _prior_user_artifact_count(session, run)
     existing_files: set[str] = set()
-    if named_outputs(user_prompt or ""):
+    if turn_can_write() and named_outputs(user_prompt or ""):
         existing_files.update(await delivery_input_titles(session, run))
         existing_files.update(await first_workspace_files(session, run_id) or [])
-    required_outputs = named_outputs(user_prompt or "", existing_files)
-    missing = sorted(set(required_outputs) - set(titles))
+    required_outputs = named_outputs(user_prompt or "", existing_files) if turn_can_write() else []
+    missing = missing_named_outputs(required_outputs, titles)
 
     status = run.status
     if status in ("succeeded", "failed", "cancelled"):
@@ -212,7 +213,7 @@ async def apply_delivery_gate(
         and user_art_count == 0
         and not looks_like_clarification(final_text or "")
     )
-    if status == "succeeded" and missing:
+    if turn_can_write() and status == "succeeded" and missing:
         run.status = "failed"
         run.error = f"老师点名要交的 {'、'.join(missing)} 这一轮没有。"
     elif empty_turn and prior_artifact_count == 0 and looks_like_delivery_claim(final_text or ""):

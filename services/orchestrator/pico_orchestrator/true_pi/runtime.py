@@ -661,6 +661,9 @@ async def _run_true_pi_once(
     if can_enter_workspace:
         allowed.append("enter_workspace")
     gateway = gateway.restricted_to(allowed)
+    from app.delivery_gate import mark_turn_writers, turn_can_write, turn_writers
+
+    mark_turn_writers(turn_writers(allowed, membership_id=member_key))
     # Caller asked for no Pico tools (edu json calls, #1195): one model answer,
     # so Pi retries once, no same-session resume, and a short wall that fails.
     # A box turn still has Pi's own hands (edu-core#5685), so it is not toolless.
@@ -1005,7 +1008,7 @@ async def _run_true_pi_once(
             try:
                 ws_before = await list_outputs(transport.runner.key)
             except Exception as exc:
-                if named_outputs(prompt):
+                if turn_can_write() and named_outputs(prompt):
                     raise
                 logger.warning("true_pi runner outputs snapshot failed: %s", type(exc).__name__)
             outputs_since = float(getattr(caps, "outputs_since", 0) or 0)
@@ -1070,7 +1073,7 @@ async def _run_true_pi_once(
                 start_task.cancel()
         start_task.result()
         timing.mark("ready", loop.time())
-        required_outputs = named_outputs(prompt)
+        required_outputs = named_outputs(prompt) if turn_can_write() else []
         workspace_files_before: set[str] = set()
         existing_files: set[str] = set()
         if required_outputs:

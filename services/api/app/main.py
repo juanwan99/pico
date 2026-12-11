@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import mimetypes
 import re
 import signal
 import sys
@@ -1909,6 +1908,8 @@ async def get_artifact_content(
     principal: Principal = Depends(require_scope("ai:read")),
     session: AsyncSession = Depends(get_session),
 ) -> Response:
+    from pico_orchestrator.artifact_types import DEFAULT_MIME_TYPES, EXTENSION_MEDIA_TYPES
+
     from app.artifact_store import decode_artifact_payload
 
     artifact = await run_service.get_artifact_for_principal(
@@ -1933,21 +1934,10 @@ async def get_artifact_content(
     filename = (artifact.title or f"{artifact.id}.txt").replace("\r", "").replace("\n", "")
     fallback = re.sub(r"[^A-Za-z0-9._-]+", "_", filename).strip("._") or "artifact.bin"
     disposition = "attachment" if download else "inline"
-    extension_media_types = {
-        ".csv": "text/csv",
-        ".json": "application/json",
-        ".md": "text/markdown",
-        ".txt": "text/plain",
-        ".html": "text/html; charset=utf-8",
-        ".htm": "text/html; charset=utf-8",
-        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-        ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    }
     ext = Path(filename).suffix.lower()
     guessed_media_type = (
-        extension_media_types.get(ext)
-        or mimetypes.guess_type(filename)[0]
+        EXTENSION_MEDIA_TYPES.get(ext)
+        or DEFAULT_MIME_TYPES.guess_type(filename)[0]
         or "application/octet-stream"
     )
     safe_inline_media_types = {

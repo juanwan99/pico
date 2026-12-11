@@ -1,4 +1,4 @@
-"""#1652: named deliverables are file facts, regardless of phrasing or tools."""
+"""#1652: named deliverables are file facts on turns with file-writing tools."""
 
 from __future__ import annotations
 
@@ -18,6 +18,112 @@ from test_true_pi_self_check import _not_cancelled, _Principal, _report, _turn
 named_gate = named_gate_fixture
 
 
+@pytest.mark.parametrize("name", [
+    "www.gov.cn", "www.stats.gov.cn", "mcu.asia", "deepseek.com",
+    "zh.wikipedia.org", "gpt-5.6", "v1.2.3", "e.g.",
+])
+def test_non_file_extensions_are_not_named_outputs(name):
+    assert delivery_policy.named_outputs(name) == []
+
+
+@pytest.mark.parametrize("name", [
+    "policy.docx", "数据.xlsx", "结果.csv", "报告.md", "chart.png",
+    "slides.pptx", "old.doc", "a.pdf", "Node.js", "x.ai",
+])
+def test_recognized_extensions_are_named_outputs(name):
+    assert delivery_policy.named_outputs(name) == [name]
+
+
+def test_fb_conc_original_prompt_has_no_named_outputs():
+    from pathlib import Path
+
+    cases = json.loads((Path(__file__).resolve().parents[2]
+                        / "testdata/deep-eval/cases.json").read_text())
+    case = next(case for case in cases["cases"] if case["id"] == "FB_CONC")
+    assert delivery_policy.named_outputs(case["turns"][0]["prompt"]) == []
+
+
+@pytest.mark.parametrize("tools", [[], ["web_search"]])
+async def test_runtime_without_writers_does_not_correct_named_outputs(monkeypatch, tools):
+    from app.delivery_gate import mark_turn_writers
+
+    monkeypatch.delenv("PICO_RUNNER_URL", raising=False)
+    mark_turn_writers(False)
+    transport = FakeTransport(scripted=_turn("开始之前请确认：用哪个模板？"), assistant_text="")
+    emit = AsyncMock()
+    result = await run_true_pi_agent(
+        prompt="成绩.xlsx", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        transport=transport, caps=RunCaps(allowed_tools=tools, max_seconds=5),
+    )
+    assert result.status == "succeeded"
+    assert not any(c.args[0] == "run.resume" for c in emit.call_args_list)
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_review_self_check_mixed_filename_uses_suffix_match(delivered):
+    report = _report([{"name": "成绩汇总.xlsx", "ext": ".xlsx", "cells": 2}]
+                     if delivered else [])
+    report["others"] = ["高三A班.xlsx"]
+    facts = self_check_facts(
+        "开始之前请确认：用哪个模板？", report, had_files_before=False,
+        asked="把高三A班.xlsx整理一下交成绩汇总.xlsx",
+    )
+    assert bool(facts) is not delivered
+    if facts:
+        assert "成绩汇总.xlsx" in facts[0] and "高三A班.xlsx" not in facts[0]
+
+
+async def test_review_restart_skips_model_without_workspace_snapshot(monkeypatch, named_gate):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import ArtifactRow, EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from pico_orchestrator.true_pi import runner
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="resumed", task_id="task"))
+        session.add(ArtifactRow(task_id="task", run_id="resumed", title="brief.html",
+                                kind="html", inline="<html>brief</html>", byte_size=18))
+        await session.flush()
+        await append_event(session, "resumed", "run.model", {"visible_tools": []}, commit=False)
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
+    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
+    before = {**_report(), "others": ["README.md"]}
+    after = {**_report([{"name": "brief.html", "ext": ".html"}]), "others": ["README.md"]}
+    turn = _turn("已生成 brief.html")
+    turn.insert(2, {"type": "tool_execution_start", "toolName": "write"})
+    transport = FakeTransport(scripted=turn, assistant_text="",
+                              bash_outputs=[json.dumps(before), json.dumps(after)])
+    transport.runner = SimpleNamespace(key="restart-legacy-event")
+
+    async def emit(kind, payload):
+        async with named_gate.begin() as session:
+            await append_event(session, "resumed", kind, payload, commit=False)
+
+    prompt = "参考 README.md 交 brief.html"
+    result = await run_true_pi_agent(
+        prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=LedgerArtifactStore(named_gate, run_id="resumed"), run_id="resumed",
+        transport=transport, caps=RunCaps(outputs_since=1, max_seconds=5),
+    )
+    assert result.status == "succeeded", result.error
+    async with named_gate.begin() as session:
+        assert await delivery_policy.first_workspace_files(session, "resumed") == ["README.md"]
+        # Further resumes must retain the first valid snapshot, not the latest one.
+        await append_event(session, "resumed", "run.model", {"workspace_files_before": []},
+                           commit=False)
+        assert await delivery_policy.first_workspace_files(session, "resumed") == ["README.md"]
+        run = await session.get(RunRow, "resumed")
+        run.status = result.status
+        mark_turn_writers(True)
+        await apply_delivery_gate(session, run, user_prompt=prompt, final_text=result.final_text)
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "resumed", EventRow.type == "delivery.summary"
+        ))).one().payload
+        assert run.status == "succeeded" and summary["ok"] and summary["min_required"] == 1
+
+
 @pytest.mark.parametrize(
     "prompt,existing,want",
     [
@@ -32,10 +138,11 @@ named_gate = named_gate_fixture
         ("普通聊天", (), set()),
         ("解释 3.14 为什么是圆周率的近似值", (), set()),
         ("版本 1.2.3 和 2026.12.11", (), set()),
-        ("请生成data.xlsx和summary.docx", (), {"data.xlsx", "summary.docx"}),
+        ("请生成data.xlsx和summary.docx", (), {"请生成data.xlsx", "和summary.docx"}),
         ("brief.html做好后说明", (), {"brief.html"}),
         ("交付 `统计_v2.xlsx` 和 成绩.xlsx", (), {"统计_v2.xlsx", "成绩.xlsx"}),
-        ("交付 统计_v2.xlsx 和 archive.7z", (), {"统计_v2.xlsx", "archive.7z"}),
+        # .7z is absent from both the download overrides and stdlib default MIME table.
+        ("交付 统计_v2.xlsx 和 archive.7z", (), {"统计_v2.xlsx"}),
         ("交 `meeting notes.docx` 与「汇总.xlsx」", (), {"meeting notes.docx", "汇总.xlsx"}),
         ("交 result.json 和 tool.py", (), {"result.json", "tool.py"}),
     ],
@@ -64,8 +171,8 @@ def test_old_outputs_do_not_cover_a_different_new_named_output():
 
 @pytest.mark.parametrize("names", [("data.xlsx", "summary.docx"), ("brief.html",)])
 @pytest.mark.parametrize("fixed", [True, False])
-@pytest.mark.parametrize("tools", [None, []])
-async def test_toolless_clarification_gets_exactly_one_correction(monkeypatch, names, fixed, tools):
+@pytest.mark.parametrize("tools", [None])
+async def test_zero_tool_calls_clarification_gets_exactly_one_correction(monkeypatch, names, fixed, tools):
     from pico_orchestrator.true_pi import runner
 
     monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
@@ -126,6 +233,8 @@ async def test_named_output_workspace_read_failure_is_not_success(monkeypatch, f
     ("参考了 3 份统计公报，生成 data.xlsx 和 summary.docx", False),
     ("已生成 3 份文档：a.docx、b.docx、c.docx", True),
     ("已生成一份汇总。", False),
+    ("3 份统计公报的汇总已生成，另附说明", False),
+    ("3 份文档均已生成完毕", True),
 ])
 async def test_runtime_copy_claims_preserve_success_or_one_failed_correction(monkeypatch, text, failed):
     from pico_orchestrator.true_pi import runner

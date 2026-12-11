@@ -495,6 +495,7 @@ async def test_box_tool_ran_still_checks_a_data_answer(monkeypatch) -> None:
     "参考了 3 份统计公报，生成 data.xlsx 和 summary.docx",
     "来源 3 份，已生成 `data.xlsx` 和 `summary.docx`。",
     "读取了 3 份文件，附上 2 份文件。",
+    "3 份统计公报的汇总已生成，另附说明",
 ])
 def test_source_copies_are_not_a_delivery_count(text):
     report = _report([
@@ -507,6 +508,9 @@ def test_source_copies_are_not_a_delivery_count(text):
 @pytest.mark.parametrize("text", [
     "已生成 3 份文档：a.docx、b.docx、c.docx",
     "交了 3 份文件。", "附上三份表格。", "3 份文档已生成。",
+    "3 份文档均已生成完毕",
+    "3 份文档均已生成完成。",
+    "3 份文档均已生成好了。",
 ])
 def test_real_delivery_copy_mismatch_still_fails(text):
     report = _report([{"name": n, "ext": ".docx", "chars": 300}
