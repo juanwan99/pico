@@ -134,6 +134,10 @@ _BOX_KILLED_TEXT = (
 _COMPACTION_FAILED_TEXT = (
     "上文太长，整理没成功，任务停在这里。可以把剩下的部分分开说。"
 )
+_TRUNCATED_TEXT = (
+    "回复写到一半，到了单次长度上限，已写的部分保留在上面。"
+    "要接着写，直接说「继续」；内容太长也可以分成几次要。"
+)
 
 OWNER_INFRA = "infra"
 OWNER_MODEL = "model_upstream"
@@ -176,6 +180,8 @@ FAIL_CODES: dict[str, FailCode] = {
     # pico#1602: Pi's overflow recovery failed, or a compaction summary came back empty.
     "context.compaction_failed": FailCode(OWNER_INPUT, False, _COMPACTION_FAILED_TEXT),
     "true_pi.assistant_error": FailCode(OWNER_MODEL, True),
+    # pico#1604: the last reply hit the single-reply output limit; the teacher says 继续.
+    "output.truncated": FailCode(OWNER_MODEL, False, _TRUNCATED_TEXT),
     "model.usage_limit": FailCode(OWNER_MODEL, False),
     # Missing key, or every model failed over on 429 / 5xx / no first token (the
     # reason says which). The failover case is the common one and passes on retry.
