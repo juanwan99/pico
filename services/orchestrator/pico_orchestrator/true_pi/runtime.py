@@ -2015,6 +2015,7 @@ async def _run_true_pi_once(
                 # Live SSE already got token deltas. Ledger the cleaned
                 # answer once; do not dump the whole bubble again.
                 payload["ledger_only"] = True
+                await _emit_unanswered_ask_note(emit, unanswered_asks, principal, tag)
             await emit("message.delta", payload)
         if page_book is not None and page_book.mutations:
             await emit(
@@ -2375,6 +2376,7 @@ async def _spend_stop(
     state.final_parts.append(text)
     await emit("run.spend", {"millipoints": millipoints, "cap_millipoints": cap, **tag})
     await emit("message.delta", {"text": text, **tag})
+    await _emit_unanswered_ask_note(emit, unanswered_asks, principal, tag)
     await emit("run.status", {"status": "succeeded", "code": "spend.stop", **tag})
     return _result("succeeded", state, principal=principal, unanswered_asks=unanswered_asks)
 
@@ -2412,6 +2414,7 @@ async def _wall_stop(
     )
     state.final_parts.append(text)
     await emit("message.delta", {"text": text, **tag})
+    await _emit_unanswered_ask_note(emit, unanswered_asks, principal, tag)
     await emit("run.status", {"status": "succeeded", "code": "wall.stop", **tag})
     return _result("succeeded", state, principal=principal, unanswered_asks=unanswered_asks)
 
@@ -2428,6 +2431,13 @@ async def _failed(
     unanswered_asks: list[str] | None = None,
 ) -> RunResult:
     tag = tag or {"runtime": RUNTIME_LABEL}
+    res = _result(
+        "failed", state or EventMapState(), error=reason, principal=principal,
+        unanswered_asks=unanswered_asks,
+    )
+    res.code = code
+    if state is not None and state.text_streamed and res.final_text:
+        await _emit_unanswered_ask_note(emit, unanswered_asks, principal, tag)
     await emit(
         "run.error",
         enrich_fail_payload({"code": code, "error": reason, **tag}, has_deliverable=has_deliverable),
@@ -2439,12 +2449,37 @@ async def _failed(
             has_deliverable=has_deliverable,
         ),
     )
-    res = _result(
-        "failed", state or EventMapState(), error=reason, principal=principal,
-        unanswered_asks=unanswered_asks,
-    )
-    res.code = code
     return res
+
+
+def _unanswered_ask_note(unanswered_asks: list[str] | None) -> str:
+    if not unanswered_asks:
+        return ""
+    return "\n\n" + "\n".join(
+        f"过程中问过你「{question}」，没等到你选，这一处是 AI 自己定的；要改直接说。"
+        for question in unanswered_asks[:3]
+    )
+
+
+async def _emit_unanswered_ask_note(
+    emit: EventEmitter,
+    unanswered_asks: list[str] | None,
+    principal: Principal | None,
+    tag: dict[str, Any],
+) -> None:
+    from pico_orchestrator.redact import redact_tenant_text
+
+    note = _unanswered_ask_note(unanswered_asks)
+    if note:
+        # Stream only: the complete final_text already contains this note in the ledger.
+        await emit("message.stream", {
+            "text": redact_tenant_text(
+                note,
+                school_id=getattr(principal, "school_id", None),
+                membership_id=getattr(principal, "membership_id", None),
+            ),
+            **tag,
+        })
 
 
 def _result(
@@ -2468,11 +2503,7 @@ def _result(
 
     human = attach_teacher_sources(human, state.tool_results)
     if status != "cancelled" and human.strip() and unanswered_asks:
-        notices = [
-            f"过程中问过你「{question}」，没等到你选，这一处是 AI 自己定的；要改直接说。"
-            for question in unanswered_asks[:3]
-        ]
-        human += "\n\n" + "\n".join(notices)
+        human += _unanswered_ask_note(unanswered_asks)
     final_text = redact_tenant_text(
         human,
         school_id=getattr(principal, "school_id", None) if principal else None,

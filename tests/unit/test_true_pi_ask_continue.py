@@ -15,6 +15,9 @@ from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent, Subprocess
 from pico_orchestrator.true_pi.events import EventMapState
 from pico_orchestrator.true_pi.tool_server import ToolServer
 from pico_orchestrator.workbench_progress import sidebar_progress_delta
+from test_openai_compat_rail_trial import rail_client as api_client_fixture
+
+api_client = api_client_fixture
 
 QUESTION = "用 A4 还是 A3 排版？"
 NOTE = (
@@ -131,6 +134,8 @@ def harness(monkeypatch, tmp_path):
                     )
             if self.stop_after_ask:
                 self.stopped = True
+            if self.stream:
+                await event({"type": "text_delta", "delta": self.assistant_text})
             await event(
                 {
                     "type": "message_end",
@@ -142,7 +147,15 @@ def harness(monkeypatch, tmp_path):
             )
             await event({"type": "agent_end", "willRetry": False})
 
-    async def run(run_id="timeout", questions=None, *, answer=False, stop=False, options=None):
+    async def run(
+        run_id="timeout",
+        questions=None,
+        *,
+        answer=False,
+        stop=False,
+        options=None,
+        stream=False,
+    ):
         events = []
 
         async def emit(kind, payload):
@@ -159,6 +172,7 @@ def harness(monkeypatch, tmp_path):
             pi.questions = questions or [QUESTION]
             pi.options = ["A4", "A3"] if options is None else options
             pi.stop_after_ask, pi.stopped = stop, False
+            pi.stream = stream
             return pi
 
         # runtime may construct concurrent processes; select settings by run id.
@@ -283,11 +297,15 @@ async def test_followup_run_starts_without_the_finished_runs_unanswered_question
 
 
 @pytest.mark.parametrize("finish", ["failed", "wall", "spend"])
-async def test_early_finish_helpers_include_unanswered_notice(finish):
-    async def emit(_kind, _payload):
-        return None
+@pytest.mark.parametrize("streamed", [False, True])
+async def test_early_finish_helpers_include_unanswered_notice(finish, streamed):
+    prefix = "已完成部分排版。"
+    events = [("message.stream", {"text": prefix})] if streamed else []
 
-    state = EventMapState(final_parts=["已完成部分排版。"])
+    async def emit(kind, payload):
+        events.append((kind, payload))
+
+    state = EventMapState(final_parts=[prefix], text_streamed=streamed)
     common = {"state": state, "principal": None, "tag": {}, "unanswered_asks": [QUESTION]}
     if finish == "failed":
         result = await runtime._failed(emit, code="tool.write_failed", reason="写入失败", **common)
@@ -299,6 +317,112 @@ async def test_early_finish_helpers_include_unanswered_notice(finish):
         result = await runtime._spend_stop(emit, millipoints=10, cap=10, **common)
         assert result.status == "succeeded"
     assert result.final_text.endswith(notice(QUESTION))
+    if finish != "failed":
+        assert wire_text(events) == (prefix if streamed else "") + result.final_text
+    elif streamed:
+        assert wire_text(events) == result.final_text
+    else:
+        # No prior delta: openai_compat sends the complete final_text at done.
+        assert wire_text(events) == ""
+
+
+def wire_text(events):
+    """The content openai_compat forwards before done; ledger_only is hidden."""
+    return "".join(
+        payload["text"]
+        for kind, payload in events
+        if kind == "message.stream" or kind == "message.delta" and not payload.get("ledger_only")
+    )
+
+
+async def test_streamed_delivery_emits_notice_once_redacted_and_capped(harness):
+    questions = [f"第{i}处 school-a / stream-run 的偏好？" for i in range(4)]
+    result, events, _, _ = await harness("stream-run", questions, stream=True)
+    assert result.status == "succeeded"
+    visible = wire_text(events)
+    assert visible == result.final_text
+    assert visible.startswith("排版已完成。\n\n")
+    assert visible.count("排版已完成。") == 1
+    assert visible.count("AI 自己定的") == 3
+    assert "school-a" not in visible and "stream-run" not in visible
+    assert "[学校标识]" in visible and "[成员标识]" in visible
+    assert "第3处" not in visible
+    ledger = [p for k, p in events if k == "message.delta"]
+    assert ledger == [{"text": result.final_text, "runtime": "pi-true", "ledger_only": True}]
+
+
+@pytest.mark.parametrize("answer,stop", [(True, False), (False, True)])
+async def test_streamed_answer_or_stop_has_no_host_notice(harness, answer, stop):
+    result, events, _, _ = await harness(answer=answer, stop=stop, stream=True)
+    assert result.status == ("cancelled" if stop else "succeeded")
+    assert "AI 自己定的" not in wire_text(events)
+
+
+async def test_streamed_empty_failure_does_not_emit_a_notice():
+    events = []
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+
+    result = await runtime._failed(
+        emit,
+        code="pi.empty_response",
+        reason="空正文",
+        state=EventMapState(text_streamed=True),
+        unanswered_asks=[QUESTION],
+    )
+    assert result.final_text == ""
+    assert wire_text(events) == ""
+
+
+@pytest.mark.parametrize("finish", ["succeeded", "failed", "wall", "spend"])
+async def test_notice_reaches_openai_sse_content(api_client, harness, monkeypatch, finish):
+    from pico_orchestrator import runtime as agent_runtime
+
+    question = "school-a / rail-test 的排版偏好？"
+
+    async def run(*, emit, **kwargs):
+        if finish == "succeeded":
+            result, events, _, _ = await harness("rail-test", [question], stream=True)
+            for kind, payload in events:
+                await emit(kind, payload)
+            return result
+        prefix = "部分正文。"
+        await emit("message.stream", {"text": prefix})
+        common = {
+            "state": EventMapState(final_parts=[prefix], text_streamed=True),
+            "principal": kwargs["principal"],
+            "tag": {},
+            "unanswered_asks": [question],
+        }
+        if finish == "failed":
+            return await runtime._failed(
+                emit, code="tool.write_failed", reason="写入失败", **common
+            )
+        if finish == "wall":
+            return await runtime._wall_stop(emit, caps=RunCaps(max_seconds=1), **common)
+        return await runtime._spend_stop(emit, millipoints=10, cap=10, **common)
+
+    monkeypatch.setattr(agent_runtime, "run_agent_runtime", run)
+    response = await api_client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "pico-fast",
+            "stream": True,
+            "messages": [{"role": "user", "content": "排版"}],
+        },
+    )
+    assert response.status_code == 200, response.text
+    packets = [
+        json.loads(line[6:])
+        for line in response.text.splitlines()
+        if line.startswith("data: ") and line != "data: [DONE]"
+    ]
+    content = "".join(p["choices"][0]["delta"].get("content", "") for p in packets)
+    assert content.count("AI 自己定的") == 1
+    assert "school-a" not in content and "rail-test" not in content
+    assert notice("[学校标识] / [成员标识] 的排版偏好？") in content
+    assert content.count("排版已完成。" if finish == "succeeded" else "部分正文。") == 1
 
 
 async def test_real_plan_park_still_times_out_without_execute(harness):
