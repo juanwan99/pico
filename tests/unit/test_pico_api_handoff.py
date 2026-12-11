@@ -263,6 +263,7 @@ def test_two_processes_recover_only_the_retired_owners_runs(tmp_path: Path, scen
         old.wait(timeout=10)
         if scenario == "old-restarts":
             _, restarted = start("restarted")
+            _eventually(lambda: f"restarted resume {old_run}" in events_file.read_text())
             _eventually(lambda: "restarted scheduler" in events_file.read_text())
             assert restarted.get(f"/test/run/{old_run}").json()["status"] == "succeeded"
             assert new_api.get(f"/test/run/{new_run}").json() == {"status": "running", "events": []}
