@@ -21,31 +21,31 @@ Pico 发给 New API 的每一个请求都走 `services/orchestrator/pico_orchest
 - **一次运行一个备用池**：同一个 run 的重试、续跑（resume）共用 6 个额外请求（`RUN_SPARE`）。用完以后每个调用只发一次。
 - **重试只有一层**：
   - 每个上游调用串行尝试。Pi 快档的首选模型在拿到名额、发出 New API 请求后才开始等首字；排队和重试间隔不计。单次请求等首字超时（`PICO_PI_STALL_SWITCH_S`，默认 25 s）后换下一个。120 s 内三次首字超时把模型置于备用链尾部 120 s。直连关闭思考时首字节超时为 60 s。
-  - 只在首字之前，而且只针对 429 / 5xx / 连不上的情况重试，第一次隔 2 s，第二次隔 6 s。上游给了 `Retry-After` 就照它等，最多 20 s。换模型不等。
+  - 只在首字之前重试，通常针对 429 / 5xx / 连不上的情况；阅卷转写的无渠道 / 400 try again later 也重试同一模型。第一次隔 2 s，第二次隔 6 s。上游给了 `Retry-After` 就照它等，最多 20 s。换模型不等。
   - 三次都忙（429 / 503 / 529），老师看到「Pico 这会儿忙，请稍后再试。」。老师看到的话里不出现「模型」（`teacher_text`）。
-  - 上游回 401 / 402 / 403（钥被停、没额度）或没有渠道时换模型，不重试。
+  - 允许换模型的调用在上游回 401 / 402 / 403（钥被停、没额度）或没有渠道时换模型，不重试；阅卷转写仍按预算重试同一模型，二验保持原有失败处理。
   - Pi 自己的重试已关（`PI_RETRY_MAX = 0`）。流到一半断了，由 Pico 同会话续跑处理，续跑也从备用池扣。
-- **换模型最多一次**：主模型加一个备用（`brain_candidates(...)[:2]`）。直连、Pi、阅卷三条路都会换；429（如 Vertex 共享配额）、安全拦截、超时不换。
+- **换模型最多一次**：主模型加一个备用（`brain_candidates(...)[:2]`）。直连聊天、Pi、阅卷读题和评分沿用备用链；阅卷转写（`pico-ocr`）和二验（`pico-ocr-verify`）不换模型。429（如 Vertex 共享配额）、安全拦截、超时不换。
 - **按发出去的模型选线**：gpt-* / grok-* 走 Responses，Gemini 走 chat/completions。直连、Pi、阅卷三条路都看这一跳实际发的模型，不看主脑。阅卷原来看主脑，把 gpt-5.6-sol 发到 chat/completions，New API 回 400（pico#1288）。
 - **聊天主脑、读卷和转写**：
-  - 业主 2026-12-10 决定（pico#1630）：`pico-ocr` 转写只用 `grading-models.json` 按学校解析出的 OCR 模型（未配置时沿用现有环境变量解析），不进备用链、不受 `mark_down` 排序影响，5xx / 无渠道 / 400 try again later 按现有最多 3 发预算重试同一模型，耗尽照实报错给 edu 记「未评」供重跑，取代本节旧的转写备用链描述。
+  - 业主 2026-12-10 21:2x『阅卷OCR还是必须要 用谷歌 最新的flash模型』（edu-core#9085）；统筹落法 agent-policy#98 评 7613021447：`pico-ocr` 转写只用 `grading-models.json` 按学校解析出的 OCR 模型（未配置时沿用现有环境变量解析），不进备用链、不受 `mark_down` 排序影响，5xx / 无渠道 / 400 try again later 按现有最多 3 发预算重试同一模型，耗尽照实报错给 edu 记「未评」供重跑。
   - 主脑 = `DEEPSEEK_MODEL`，现网快档 11-14 起 `gemini-3.8-flash`（edu-core#5603），11-24 起 `gpt-6.2-sol`（edu-core#6410）。`pico-fast` 和 `pico-deep` 默认都用这个模型，`PICO_BRAIN_DEEP_MODEL` 可单独配置深档。
   - `/v1/exam/answer-extract` 用 `PICO_EXAM_READ_MODEL`，空值跟随 `pico-fast`。edu-core#6319 发版时在 `/opt/pico/.env` 配 `PICO_EXAM_READ_MODEL=deepseek-flash`（DeepSeek 官方，New API 渠道 8）。渠道 4 的旧别名 `deepseek-v4-flash` / `deepseek-reasoner` 映射到 Gemini。带图由 `vision_model_for_images` 选可读图的模型，用量按实际回答的模型记。
-  - `pico-ocr` 是阅卷手写转写档，后端是 `PICO_OCR_MODEL`（现网 11-24 起 `gpt-6.1-terra`，edu-core#6410），没设就跟 pico-fast 一样。只有 edu 阅卷的两处转写点名这一档：主观题转写、填空转写。
+  - `pico-ocr` 是阅卷手写转写档，后端按下述阅卷配置解析 OCR 模型；未配置时用 `PICO_OCR_MODEL`，没设就跟 pico-fast 一样。只有 edu 阅卷的两处转写点名这一档：主观题转写、填空转写。
   - 这一档不进 `/v1/models`。线上白名单只要有 pico-fast / pico-deep，就放行 pico-ocr。
   - 计价按 `PICO_OCR_MODEL` 那一行算（`channel_rates._lane_backend`）。
-  - 备用顺序看 `PICO_BRAIN_FALLBACKS`。现网 11-25 是 `gpt-6.1-terra,deepseek-flash,gpt-5.6-sol`，排在第一位的主模型自动去重：
-    - 聊天快档：gpt-6.2-sol → gpt-6.1-terra；转写档：gpt-6.1-terra → deepseek-flash
+  - 聊天和读卷的备用顺序看 `PICO_BRAIN_FALLBACKS`，不适用于转写和二验。现网 11-25 是 `gpt-6.1-terra,deepseek-flash,gpt-5.6-sol`，排在第一位的主模型自动去重：
+    - 聊天快档：gpt-6.2-sol → gpt-6.1-terra
     - 读卷：deepseek-flash → gpt-6.1-terra
   - 换脑用 `brain-switch.py --ocr <model>`：先预检转写模型能不能读图，切完后检里多一项 pico-ocr 读图。pico-api 起不来也自动回滚。
 - **阅卷单列**（pico#1379，业主 11-02「阅卷需要单列，至于用哪个模型 我需要灵活可方便切换」）：带 `ai:exam-grading` 的票（edu AI 阅卷的转写和评分）整次请求都在阅卷范围里（`grading_models.enter_grading`）。
   - 上游 key 换成 `PICO_GRADING_API_KEY`（New API 令牌 `pico-grading`，分组 `grading`）。哪些渠道接阅卷、谁主谁备，在 New API 这个分组里配（UU 优先级高、米醋备）。没设就用正式 key，和以前一样。
   - 模型看 `data/grading-models.json`（容器 `/app/data`），按学校覆盖：`pico-ocr` 用 `ocr`，其他档（评分）用 `score`；阅卷只评一次，原来的第二评分档 `pico-score2` / `score2` 已删（edu-core#5598，旧文件里的 `score2` 不读，下次写入时去掉）。顺序是学校、`default`、环境变量（`PICO_OCR_MODEL` / 主脑）。文件改了下一次调用就生效，不重启；文件写坏了，接着用上一份读通的。
   - 切换：宿主上 `python3 scripts/grading-model.py show`，`set [--school <id>] --ocr <m> --score <m> --card … --why …`（可加 `--dry-run`），`clear --school <id>`。先用阅卷令牌直打中转预检：转写模型要读图，评分模型要文字加读图。不过就不写。写完在 `~/pico-env-changes.log` 记一行旧 → 新。
-  - 阅卷分组缺某个模型的渠道时，只在这一次调用里跳过它，不把聊天用的这个模型标坏（`mark_down`）。
+  - 阅卷分组缺某个模型的渠道时，评分只在这一次调用里跳过它；转写重试同一模型，二验照实报错，均不把聊天用的这个模型标坏（`mark_down`）。
   - 阅卷评分和转写一样，用阅卷那组名额（每把 key、每人各 16 个），不占聊天的 8 / 2。
   - 记账：用量行 `extra.lane = "grading"`，模型记实际发出的那个。edu 钱包据此单列「阅卷」。
-- **按 key 限并发**：同一把 key 默认同时最多 8 个请求（`PICO_UPSTREAM_KEY_MAX`），同一个老师同时最多 2 个（`PICO_UPSTREAM_MEMBER_MAX`），超了排队，最多等 120 s；先排老师自己的，排着的不占 key 的名额（pico#1344：现网 14 天同时运行最多 5 次、每人基本 1 次）。阅卷识别（`pico-ocr`，一问一答、单次 1–2 s）另有一组名额：同一把 key、同一个老师各 16 个（`PICO_UPSTREAM_OCR_KEY_MAX` / `PICO_UPSTREAM_OCR_MEMBER_MAX`），和聊天 / Pi 的 8 / 2 互不占用（edu-core#3927：共用每人 2 个时一科 400 份要 573 s）；读试卷（`exam-answer-extract`，用途 `exam`）同一把 key 另有 6 个（`PICO_UPSTREAM_EXAM_KEY_MAX`，一份卷 4 页 + 2 个卡住页的副本正好一波），也不占聊天的 8 个（edu-core#4095：后台补题干占满当时的 4 个名额，老师在同一张卡上问侧栏排了 186 s）；识别只走 `PICO_OCR_MODEL` 和不走 AIProxy 的备用模型，测试 `test_handwriting_reads_never_reach_aiproxy` 守着。尺子栈只给 1 个，`pico-ruler.py` 在宿主上一次只跑一遍（锁 `/tmp/pico-ruler.lock`，后来的等着）。
+- **按 key 限并发**：同一把 key 默认同时最多 8 个请求（`PICO_UPSTREAM_KEY_MAX`），同一个老师同时最多 2 个（`PICO_UPSTREAM_MEMBER_MAX`），超了排队，最多等 120 s；先排老师自己的，排着的不占 key 的名额（pico#1344：现网 14 天同时运行最多 5 次、每人基本 1 次）。阅卷识别（`pico-ocr`，一问一答、单次 1–2 s）另有一组名额：同一把 key、同一个老师各 16 个（`PICO_UPSTREAM_OCR_KEY_MAX` / `PICO_UPSTREAM_OCR_MEMBER_MAX`），和聊天 / Pi 的 8 / 2 互不占用（edu-core#3927：共用每人 2 个时一科 400 份要 573 s）；读试卷（`exam-answer-extract`，用途 `exam`）同一把 key 另有 6 个（`PICO_UPSTREAM_EXAM_KEY_MAX`，一份卷 4 页 + 2 个卡住页的副本正好一波），也不占聊天的 8 个（edu-core#4095：后台补题干占满当时的 4 个名额，老师在同一张卡上问侧栏排了 186 s）；识别只走配置解析出的 OCR 模型，同模型重试，不走备用链或 AIProxy，测试 `test_handwriting_reads_never_reach_aiproxy` 守着。尺子栈只给 1 个，`pico-ruler.py` 在宿主上一次只跑一遍（锁 `/tmp/pico-ruler.lock`，后来的等着）。
 - **一个对话一个会话**（pico#1344）：AIProxy 10-18 封了 key，说每次请求都新开对话、并发高。New API 自带「codex cli trace」规则，把客户端的 `session_id` 等头原样转给上游；原先代理只转四个头，会话头被丢了。现在 Pi 的请求带 `session_id` = Pi 自己的 `prompt_cache_key`（会话文件按对话钉死，同一对话不变）；直连路在 `upstream.caller_scope` 里带 `pcs-<对话哈希>`，同时当 `prompt_cache_key`。对账见下一条。
 - **AIProxy 只给多轮长会话**（pico#1344，业主 10-18 07:3x PDT「根本不是速率问题 是使用方式问题」）：AIProxy 是编程订阅，一个会话多轮用。四条：① 只有 Pi 的多轮会话能用；② 一问一答的调用（直连路、阅卷、探针）一律不去；③ 测试、尺子、探针不打现网 key 上的 AIProxy；④ 并发上限只是兜底。实现：`PICO_LONG_SESSION_MODELS`（默认 `gpt-5.6-sol`）里的模型只出现在 `brain_candidates(..., long_session=True)`（Pi 运行时），直连路的候选里没有；直连路只剩它一个时直接报错，不发请求。别的一问调用同样不用：联网搜索、知识库检索词扩写走 `one_shot_model()`（主模型是它就换第一个备用，没有就不调），换脑预检 `brain-switch.py` 不探它、也不许它当主模型，`kb-eval.py` 点名它就退出。尺子栈起栈时 `scripts/pico-ruler-env-guard.py` 把它们从备用里摘掉，主模型或别的覆盖还点名它们就不起栈。对账：`python3 scripts/pico-upstream-pressure-report.py --days 1`（宿主上只读 New API 库：一问请求（`pcs-` / `pico-` / 无会话键）= 0、同一对话第 2 步起命中缓存 ≥ 90%、同时请求峰值 ≤ 8，不过退出 1；只发一次的 Pi 会话另列不判；只判令牌 `pico-gateway`，冒烟、探针等其他令牌另列次数，#1346）。
 - **本机 403 和上游 403 分开**：
