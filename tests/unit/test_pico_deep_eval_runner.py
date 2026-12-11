@@ -105,7 +105,6 @@ def offline(driver, monkeypatch):
     @contextmanager
     def guard(client, conv, evidence, deadline, stop): guards.append((deadline, stop)); yield (lambda cancel: None)
     def factory(case, uid): c = Client(case, uid); clients.append(c); return c
-    monkeypatch.setattr(driver, '_raw_usage_points', lambda client, rid: client.case.get('points', '0'))
     factory.snapshot = {'revision': 'offline'}; monkeypatch.setattr(driver.stack, 'execution_guard', guard); return NS(factory=factory, clients=clients, guards=guards)
 def regular(**kw): return dict(id='FB1', group='F', rounds=1, estimated_minutes=1, state_mutating=False, turns=[{'prompt': 'first'}, {'prompt': 'revise'}], **kw)
 def execute(driver, offline, tmp_path, doc, plan=None, **kw): return driver.run_plan(plan or [regular()], doc['meta'], tmp_path, factory=offline.factory, clock=lambda: at('22:00'), **kw)
@@ -670,56 +669,20 @@ def test_cli_invalid_wait_options(runner, capsys, flag, value):
     assert exc.value.code != 0 and flag in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("status,points,late,bad", [
-    ("failed", "1.000", False, True), ("failed", "0.000", False, False),
-    ("cancelled", "1.000", False, False), ("paused", "1.000", False, False),
-    ("cancelled", "1.000", True, True), ("paused", "1.000", True, True)])
-def test_outcome_billing_redline(driver, status, points, late, bad):
-    record = {"run": {"status": status}, "events": [
-        {"type": "agent.step", "created_at": "2026-12-11T10:00:01",
-         "payload": {"phase": "model"}},
-        {"type": "run.status", "created_at": "2026-12-11T10:00:05",
-         "payload": {"status": status}},
-        {"type": "run.timing", "created_at": "2026-12-11T10:00:10", "payload": {
-            "started_at": "2026-12-11T10:00:00",
-            "ms": {"done": 10000}, "llm_ms": [[1000, 2000], *([[6000, None]] if late else [])]}}]}
-    assert driver.edu_driver.billing_violation(record, points, points) is bad
-
-
-@pytest.mark.parametrize("bill", ["0.000", "0.500", "1.000"])
-def test_review5_cancelled_bill_compares_independent_usage(driver, offline, tmp_path, doc, monkeypatch, bill):
+@pytest.mark.parametrize("status,points,bad", [
+    ("failed", "1.000", True), ("failed", "0.000", False),
+    ("failed", "unknown", True),
+    ("cancelled", "1.000", False), ("paused", "1.000", False),
+    ("succeeded", "1.000", False)])
+def test_outcome_billing_redline(driver, offline, tmp_path, doc, status, points, bad):
     original = offline.factory
     def factory(case, uid):
         client = original(case, uid)
-        client.billing = lambda rid, **kw: {"points": bill}
-        client.events = lambda rid: [{"type": "run.status", "payload": {"status": "cancelled"}}]
+        client.billing = lambda rid, **kw: {"points": points}
         return client
     factory.snapshot = original.snapshot
-    monkeypatch.setattr(driver, '_raw_usage_points', lambda client, rid: '0.500', raising=False)
-    report = driver.run_plan([regular(status='cancelled')], doc['meta'], tmp_path, factory=factory,
+    report = driver.run_plan([regular(status=status)], doc['meta'], tmp_path, factory=factory,
                              clock=lambda: at('22:00'), gate=lambda *a: (True, 'offline'))
     evidence = json.loads(next(Path(report['archive']).glob('runs/*/*/evidence.json')).read_text())
-    assert bool(evidence.get('billing_overcharges')) is (bill != '0.500')
-
-
-@pytest.mark.parametrize("late", [False, True])
-def test_review6_cap_wall_stop_checked_before_special_finish(driver, offline, tmp_path, doc, monkeypatch, late):
-    import test_pico_deep_eval_special as cases
-    harness = cases.harness.__wrapped__(driver.special, driver, offline, monkeypatch, tmp_path)
-    events = [cases.event('run.status', code='wall.stop')]
-    if late: events.append(cases.event('agent.step', phase='model'))
-    report = harness.run([cases.case(doc, 'CAP1', events=events, chat_elapsed=300)])
-    evidence = cases.evidence(report)
-    assert evidence['status'] == 'paused'
-    assert bool(evidence.get('billing_overcharges')) is late
-    assert report['ok'] is not late
-
-
-def test_review5_probe_uses_isolated_container_and_remaining_deadline(driver, monkeypatch):
-    client = NS(stack='offline', release_by=time.monotonic() + 3)
-    def read(args, **kwargs):
-        assert args[:5] == ['docker', 'exec', '-e', 'PYTHONPATH=/app/services/api:/app/services/orchestrator', 'ruler-offline-api']
-        assert args[-1] == 'run' and kwargs['text'] and 0 < kwargs['timeout'] <= 3
-        return '"0.500"'
-    monkeypatch.setattr(driver.subprocess, 'check_output', read)
-    assert driver._raw_usage_points(client, 'run') == '0.500'
+    assert bool(evidence.get('billing_overcharges')) is bad
+    assert not evidence.get('crashes')

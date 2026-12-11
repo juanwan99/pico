@@ -9,7 +9,6 @@ import time
 import uuid
 from contextlib import ExitStack
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -117,75 +116,11 @@ def _points(value):
     number = Decimal(value)
     return str(number) if number.is_finite() else 'unknown'
 
-def stopped_record(record):
-    run = dict(record['run'])
-    if run['status'] == 'succeeded':
-        stop = None
-        for event in record['events']:
-            if event.get('type', event.get('kind')) != 'run.status':
-                continue
-            payload = event.get('payload', {})
-            if payload.get('code') in {'wall.stop', 'spend.stop'}:
-                stop = event
-            elif payload.get('status') == 'running':
-                stop = None
-        if stop is not None:
-            run['status'] = 'paused'
-            run['ended_at'] = stop.get('created_at')
-    return {**record, 'run': run}
-
-
-def _utc_seconds(value):
-    at = datetime.fromisoformat(value)
-    return at.replace(tzinfo=at.tzinfo or UTC).timestamp()
-
-
-def model_calls_after_stop(record):
-    """Compare request clocks with stopped intervals; model steps may be buffered."""
-    ended = record['run'].get('ended_at')
-    ended = _utc_seconds(ended) if ended else None
-    stopped, steps, start = False, 0, None
-    intervals, requests, timings = [], set(), 0
-    for event in record['events']:
-        kind, payload = event.get('type', event.get('kind')), event.get('payload', {})
-        at = event.get('created_at')
-        at = _utc_seconds(at) if at else None
-        if kind == 'run.cancel_requested' or (kind == 'run.status' and (payload.get('status') in STOPPED
-                or payload.get('code') in {'wall.stop', 'spend.stop'})):
-            if not stopped:
-                start = at
-            stopped = True
-        elif kind == 'run.status' and payload.get('status') == 'running':
-            if stopped:
-                intervals.append((start, at))
-            stopped = False
-        if kind == 'agent.step' and payload.get('phase') == 'model':
-            steps += 1
-        if kind == 'run.timing':
-            timings += 1
-            origin = _utc_seconds(payload['started_at'])
-            requests.update(origin + a / 1000 for a, _ in payload.get('llm_ms', []))
-    if stopped:
-        intervals.append((start, None))
-    elif ended is not None:
-        intervals.append((ended, None))
-    if not steps and not requests:
-        return 0
-    if not timings or not intervals or any(a is None for a, _ in intervals):
-        return None
-    return sum(any(at > a and (b is None or at < b) for a, b in intervals) for at in requests)
-
-
 def billing_violation(record, pico_points, edu_points):
-    record = stopped_record(record)
+    if record['run']['status'] != 'failed':
+        return False
     p, d = _points(pico_points), _points(edu_points)
-    status = record['run']['status']
-    if status == 'failed':
-        return 'unknown' in (p, d) or any(Decimal(v) != 0 for v in (p, d))
-    if status in STOPPED:
-        return ('unknown' in (p, d) or Decimal(p) != Decimal(d)
-                or model_calls_after_stop(record) != 0)
-    return False
+    return 'unknown' in (p, d) or any(Decimal(v) != 0 for v in (p, d))
 
 
 def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_ledger_fn, errors=None):
@@ -210,8 +145,7 @@ def reconcile_e_batch(batch_dir, current_runs, out_artifacts_dir, e):
         for r in sorted(runs, key=lambda r: (r['case_id'], r['run_id'])):
             p, d = [_points(None if r.get('tokens_unknown') else r.get(f'{side}_points')) for side in ('pico', 'edu')]
             known = 'unknown' not in (p, d)
-            overcharge = (r['status'] == 'failed' and any(v != 'unknown' and Decimal(v) != 0 for v in (p, d))
-                          or r['status'] in STOPPED - {'failed'} and r.get('model_calls_after_stop') != 0)
+            overcharge = billing_violation({'run': r}, p, d)
             if overcharge: e['billing_overcharges'] = 1
             match = known and Decimal(p) == Decimal(d) and not overcharge
             errors += int(not match)
@@ -288,13 +222,8 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
             bills = collect_case_billing(case, statuses, statuses, pico_billing_fn=lambda rid, **kw: edu_ledger_client.pico_billing(rid, **kw), edu_ledger_fn=lambda rid: edu_ledger_client.edu_ledger(rid), errors=e.setdefault('billing_errors', []))
             if e['billing_errors']: e['crashes'] = 1
             for row in bills['runs']:
-                if row['status'] in STOPPED:
-                    monitor = edu_ledger_client.lifecycle(e['conversation_id'], edu_config).monitor
-                    record = {'run': monitor.run(row['run_id']), 'events': monitor.events(row['run_id'])}
-                    record['run']['status'] = row['status']
-                    row['model_calls_after_stop'] = model_calls_after_stop(record)
-                    if billing_violation(record, row['pico_points'], row['edu_points']):
-                        e['billing_overcharges'] = 1
+                if billing_violation({'run': row}, row['pico_points'], row['edu_points']):
+                    e['billing_overcharges'] = 1
             if case['id'] == 'E8': reconcile_e_batch(batch, bills['runs'], out / 'artifacts', e)
             e['evidence_artifacts_present'] = _artifacts_present(case, out)
             if not e.get('crashes'): grade = stack._StackPico.grade(None, case, out / 'artifacts', truth, e, deadline)

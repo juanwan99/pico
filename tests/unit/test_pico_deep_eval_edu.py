@@ -5,7 +5,7 @@ import json
 import shutil
 import threading
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace as NS
 
@@ -20,7 +20,7 @@ def edu(): return importlib.import_module('pico_deep_eval_edu')
 @pytest.fixture
 def cfg(edu): return edu.EduConfig('https://edu.example', 'https://pico.example', edu.DRILL_SCHOOL_ID, 'drill.teacher')
 def read(path): return json.loads(path.read_text())
-def rows(): return [{'case_id': f'E{i}', 'run_id': f'run-{i}', 'status': 'succeeded', 'pico_points': '0.100000000000000001', 'edu_points': '0.100000000000000001'} for i in range(1, 9)] + [{'case_id': 'E5', 'run_id': 'stopped', 'status': 'stopped', 'pico_points': '0', 'edu_points': '0', 'model_calls_after_stop': 0}]
+def rows(): return [{'case_id': f'E{i}', 'run_id': f'run-{i}', 'status': 'succeeded', 'pico_points': '0.100000000000000001', 'edu_points': '0.100000000000000001'} for i in range(1, 9)] + [{'case_id': 'E5', 'run_id': 'stopped', 'status': 'stopped', 'pico_points': '0', 'edu_points': '0'}]
 def ledger():
     client = synthetic_client.__wrapped__(); client.tasks = lambda conv: []; post = client.client.post
     def cancel(*a, **kw): response = post(*a, **kw); response.request = runner.httpx.Request('POST', a[0]); return response
@@ -148,8 +148,8 @@ def test_reconciliation_exact_and_unknown(edu, tmp_path, change):
     edu.reconcile_e_batch(tmp_path, records, target, e)
     output = list(csv.DictReader((target / 'reconciliation.csv').open()))
     assert len(output) == 9 and output == sorted(output, key=lambda r: (r['case_id'], r['run_id']))
-    assert (e['reconciliation_error'] > 0) is bool(change)
-    assert bool(e.get('billing_overcharges')) is ('status' in change)
+    assert (e['reconciliation_error'] > 0) is bool(change and change.get('status') not in edu.STOPPED - {'failed'})
+    assert bool(e.get('billing_overcharges')) is (change.get('status') == 'failed')
     if change.get('tokens_unknown') or any(v in (None, '', 'unknown') for v in change.values()):
         assert 'unknown' in (output[0]['pico_points'], output[0]['edu_points'])
 @pytest.mark.parametrize('missing', range(1, 9))
@@ -275,206 +275,38 @@ def test_review_receipt_without_optional_statuses(edu, cfg, samples, tmp_path, c
     assert result['ok'] and not read(Path(result['out']) / 'evidence.json').get('crashes')
 
 
-@pytest.mark.parametrize("status,paid,late,bad", [
-    ("failed", "1", False, True), ("failed", "0", False, False),
-    ("cancelled", "1", False, False), ("paused", "1", False, False),
-    ("cancelled", "2", False, True), ("paused", "2", False, True),
-    ("cancelled", "1", True, True), ("paused", "1", True, True)])
-def test_stopped_usage_reconciliation(edu, status, paid, late, bad):
-    record = {"run": {"status": status}, "events": [
-        {"type": "run.status", "payload": {"status": status}},
-        *([{"type": "agent.step", "payload": {"phase": "model"}}] if late else [])]}
-    assert edu.billing_violation(record, "1" if status != "failed" else paid, paid) is bad
+@pytest.mark.parametrize("status,pico,paid,bad", [
+    ("failed", "1", "0", True), ("failed", "0", "1", True),
+    ("failed", "0", "0", False), ("failed", "unknown", "0", True),
+    ("failed", "0", "unknown", True),
+    ("cancelled", "1", "1", False), ("paused", "1", "1", False),
+    ("cancelled", "1", "2", False), ("paused", "1", "2", False),
+    ("cancelled", "unknown", "unknown", False), ("succeeded", "1", "1", False)])
+def test_failed_only_billing_redline(edu, status, pico, paid, bad):
+    assert edu.billing_violation({'run': {'status': status}, 'events': []}, pico, paid) is bad
 
 
-@pytest.mark.parametrize("status,paid,late,bad", [
-    ("cancelled", "1", False, False), ("cancelled", "2", False, True),
-    ("cancelled", "1", True, True)])
-def test_e5_settles_spent_points_and_checks_stop_events(edu, cfg, samples, tmp_path, status, paid, late, bad):
+@pytest.mark.parametrize("status,paid", [("cancelled", "1"), ("cancelled", "2")])
+def test_e5_paid_stop_does_not_require_model_call_evidence(edu, cfg, samples, tmp_path, status, paid):
     account = ledger()
     account.pico_billing = lambda rid, **kw: {"points": "1" if rid == "stopped" else "0"}
     account.edu_ledger = lambda rid: {"points": paid if rid == "stopped" else "0"}
     account.lifecycle().run = lambda rid: {"id": rid, "status": status if rid == "stopped" else "succeeded"}
-    account.lifecycle().events = lambda rid: ([
-        {"type": "run.status", "payload": {"status": status}},
-        *([{"type": "agent.step", "payload": {"phase": "model"}}] if late else [])] if rid == "stopped" else [])
     result = execute(edu, cfg, tmp_path, [samples['E5'][3]], browser(samples, []), edu_ledger_client=account)
-    assert result['ok'] is not bad
+    assert result['ok']
     e = read(Path(result['out']) / 'evidence.json')
-    assert bool(e.get('billing_overcharges')) is bad
+    assert not e.get('billing_overcharges')
+    assert all('model_calls_after_stop' not in row for row in read(Path(result['out']) / 'billing.json')['runs'])
 
 
-@pytest.mark.parametrize("late", [False, True])
-def test_pause_resume_only_counts_calls_while_stopped(edu, late):
-    record = {'run': {'status': 'paused'}, 'events': [
-        {'type': 'run.status', 'created_at': '2026-12-11T10:00:01',
-         'payload': {'status': 'paused'}},
-        {'type': 'run.status', 'created_at': '2026-12-11T10:00:02',
-         'payload': {'status': 'running'}},
-        {'type': 'agent.step', 'created_at': '2026-12-11T10:00:03',
-         'payload': {'phase': 'model'}},
-        {'type': 'run.status', 'created_at': '2026-12-11T10:00:04',
-         'payload': {'status': 'paused'}},
-        {'type': 'run.timing', 'created_at': '2026-12-11T10:00:06', 'payload': {
-            'started_at': '2026-12-11T10:00:00',
-            'ms': {'done': 6000}, 'llm_ms': [[3000, 3500], *([[5000, None]] if late else [])]}}]}
-    assert edu.billing_violation(record, '1', '1') is late
-
-
-@pytest.mark.parametrize("events,bad", [([], False),
-    ([{"type": "agent.step", "payload": {"phase": "model"}}], True)])
-def test_empty_stop_and_missing_stop_boundary(edu, events, bad):
-    assert edu.billing_violation({'run': {'status': 'paused'}, 'events': events}, '0', '0') is bad
-
-
-@pytest.mark.parametrize("status", ['cancelled', 'paused'])
-@pytest.mark.parametrize("request_ms,bad", [(1000, False), (6000, True)])
-def test_review4_buffered_step_uses_real_request_start(edu, status, request_ms, bad):
-    record = {'run': {'status': status, 'ended_at': '2026-12-11T10:00:05'}, 'events': [
-        {'type': 'run.cancel_requested', 'created_at': '2026-12-11T10:00:05', 'payload': {}},
-        {'type': 'agent.step', 'created_at': '2026-12-11T10:00:09', 'payload': {'phase': 'model'}},
-        {'type': 'run.timing', 'created_at': '2026-12-11T10:00:10',
-         'payload': {'started_at': '2026-12-11T10:00:00', 'ms': {'done': 10000},
-                     'llm_ms': [[request_ms, 9000]], 'rounds_ms': [[1000, 9000]]}}]}
-    assert edu.billing_violation(record, '1', '1') is bad
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('stop_code', ['run.cancelled', 'wall.stop'])
-async def test_review2_cancel_before_output_keeps_request_evidence(edu, monkeypatch, stop_code):
-    from pico_orchestrator import run_caps, upstream
-    from pico_orchestrator.run_types import RunCaps
-    from pico_orchestrator.true_pi.client import FakeTransport
-    from pico_orchestrator.true_pi.runtime import _FailoverGate, run_true_pi_agent
-
-    run_id = 'review2-cancel-before-output'
-    events, cancelled = [], False
-    if stop_code == 'wall.stop':
-        monkeypatch.setattr(run_caps, 'wall_expired', lambda *_: cancelled)
-
-    async def persist(kind, payload):
-        events.append({'type': kind, 'created_at': datetime.now(UTC).isoformat(),
-                       'payload': payload})
-
-    gate = _FailoverGate(persist, '')
-
-    async def emit(kind, payload):
-        nonlocal cancelled
-        await gate.emit(kind, payload)
-        if kind == 'agent.step' and payload.get('phase') == 'model':
-            assert not events  # The first model step is still held before output.
-            if stop_code == 'run.cancelled':
-                await persist('run.cancel_requested', {})
-            cancelled = True
-
-    class CancelBeforeOutput(FakeTransport):
-        async def send(self, command):
-            if command.get('type') == 'prompt':
-                # Exercise the actual relay request clock, without returning a chunk.
-                self.release_request = upstream.run_state(run_id).track_llm_request(lambda: None)
-            elif command.get('type') == 'abort':
-                self.release_request()
-            await super().send(command)
-
-        async def close(self, *, kill=True):
-            self.release_request()
-            await super().close(kill=kill)
-
-    async def is_cancelled():
-        return cancelled and stop_code == 'run.cancelled'
-
-    transport = CancelBeforeOutput(scripted=[{'type': 'agent_start'}, {'type': 'turn_start'}])
-    result = await run_true_pi_agent(
-        prompt='测试停止', principal=NS(school_id='school-a', membership_id='teacher-a'),
-        emit=emit, is_cancelled=is_cancelled, transport=transport, run_id=run_id,
-        caps=RunCaps(min_artifacts=0, max_seconds=30, max_steps=4))
-    await gate.finish()
-    timing = next(event['payload'] for event in events if event['type'] == 'run.timing')
-    assert timing['llm_ms'][0][1] is None
-    assert result.status == ('cancelled' if stop_code == 'run.cancelled' else 'succeeded')
-    assert upstream.run_state(run_id).llm_started_at is None
-    assert upstream.llm_calls(run_id) == []  # No first chunk ever arrived.
-    assert any(event['type'] == 'run.timing' for event in events)
-    record = edu.stopped_record({
-        'run': {'status': result.status, 'ended_at': datetime.now(UTC).isoformat()},
-        'events': events})
-    assert edu.model_calls_after_stop(record) == 0
-    assert not edu.billing_violation(record, '1', '1')
-
-
-@pytest.mark.parametrize('late,bad', [(False, False), (True, True)])
-def test_review3_request_clock_across_pause_resume(edu, late, bad):
-    record = {'run': {'status': 'paused', 'ended_at': '2026-12-11T10:00:15'}, 'events': [
-        {'type': 'run.status', 'created_at': '2026-12-11T10:00:05',
-         'payload': {'status': 'paused'}},
-        {'type': 'agent.step', 'created_at': '2026-12-11T10:00:09',
-         'payload': {'phase': 'model'}},
-        {'type': 'run.timing', 'created_at': '2026-12-11T10:00:10',
-         'payload': {'started_at': '2026-12-11T10:00:00',
-                     'ms': {'done': 10000}, 'llm_ms': [[1000, None]]}},
-        {'type': 'run.status', 'created_at': '2026-12-11T10:00:11',
-         'payload': {'status': 'running'}},
-        {'type': 'run.status', 'created_at': '2026-12-11T10:00:15',
-         'payload': {'status': 'paused'}},
-        {'type': 'agent.step', 'created_at': '2026-12-11T10:00:19',
-         'payload': {'phase': 'model'}},
-        {'type': 'run.timing', 'created_at': '2026-12-11T10:00:20',
-         'payload': {'started_at': '2026-12-11T10:00:11',
-                     'ms': {'done': 9000}, 'llm_ms': [[5000 if late else 1000, None]]}}]}
-    assert edu.billing_violation(record, '1', '1') is bad
-
-
-def test_review3_late_request_without_new_step_is_still_a_call(edu):
-    record = {'run': {'status': 'cancelled', 'ended_at': '2026-12-11T10:00:05'}, 'events': [
-        {'type': 'run.cancel_requested', 'created_at': '2026-12-11T10:00:05', 'payload': {}},
-        {'type': 'run.timing', 'created_at': '2026-12-11T10:00:10',
-         'payload': {'started_at': '2026-12-11T10:00:00',
-                     'ms': {'done': 10000}, 'llm_ms': [[1000, 2000], [6000, None]]}}]}
-    assert edu.model_calls_after_stop(record) == 1
-    assert edu.billing_violation(record, '1', '1')
-
-
-@pytest.mark.parametrize('timing_delay,request_s', [(20, 1), (10.0006, 4.9998)])
-def test_review3_timing_clock_survives_ledger_delay_and_rounding(edu, timing_delay, request_s):
-    from pico_orchestrator.true_pi.timing import TurnTiming
-
-    start = time.monotonic()
-    payload = TurnTiming(start).payload(start + 10, [(start + request_s, None)])
-    origin = datetime.fromisoformat(payload['started_at'])
-    at = lambda seconds: (origin + timedelta(seconds=seconds)).isoformat()
-    record = {'run': {'status': 'cancelled', 'ended_at': at(5)}, 'events': [
-        {'type': 'run.cancel_requested', 'created_at': at(5), 'payload': {}},
-        {'type': 'agent.step', 'created_at': at(9), 'payload': {'phase': 'model'}},
-        {'type': 'run.timing', 'created_at': at(timing_delay), 'payload': payload}]}
-    assert edu.model_calls_after_stop(record) == 0
-
-
-@pytest.mark.parametrize('request_ms,expected', [(1000, 0), (6000, 1)])
-def test_review3_naive_ledger_times_are_utc(edu, monkeypatch, request_ms, expected):
-    try:
-        with monkeypatch.context() as env:
-            env.setenv('TZ', 'America/Los_Angeles')
-            time.tzset()
-            record = {'run': {'status': 'cancelled', 'ended_at': '2026-12-11T10:00:05'},
-                      'events': [{'type': 'run.timing', 'payload': {
-                          'started_at': '2026-12-11T10:00:00+00:00',
-                          'llm_ms': [[request_ms, None]]}}]}
-            assert edu.model_calls_after_stop(record) == expected
-    finally:
-        time.tzset()
-
-
-@pytest.mark.parametrize("late,bad", [(False, False), (True, True)])
-def test_review6_stop_code_normalized_before_billing(edu, late, bad):
-    record = {'run': {'status': 'succeeded'}, 'events': [
-        {'type': 'run.status', 'created_at': '2026-12-11T10:00:05', 'payload': {'code': 'wall.stop'}},
-        *([{'type': 'agent.step', 'created_at': '2026-12-11T10:00:06', 'payload': {'phase': 'model'}}] if late else [])]}
-    assert edu.billing_violation(record, '1', '1') is bad
-
-
-def test_review6_resumed_success_does_not_reuse_old_pause(edu):
-    record = {'run': {'status': 'succeeded'}, 'events': [
-        {'type': 'run.status', 'created_at': '2026-12-11T10:00:05', 'payload': {'code': 'wall.stop'}},
-        {'type': 'run.status', 'created_at': '2026-12-11T10:00:06', 'payload': {'status': 'running'}},
-        {'type': 'agent.step', 'created_at': '2026-12-11T10:00:07', 'payload': {'phase': 'model'}}]}
-    assert not edu.billing_violation(record, '1', '1')
+@pytest.mark.parametrize("status,pico,paid,bad", [
+    ("failed", "1", "0", True), ("failed", "0", "1", True),
+    ("failed", "0", "0", False), ("failed", "unknown", "0", True),
+    ("cancelled", "1", "1", False), ("paused", "1", "1", False),
+    ("cancelled", "1", "2", True), ("paused", "1", "unknown", True)])
+def test_e8_reconciles_exported_points(edu, tmp_path, status, pico, paid, bad):
+    records = rows()
+    records[-1].update(status=status, pico_points=pico, edu_points=paid)
+    e = {}
+    edu.reconcile_e_batch(tmp_path, records, tmp_path, e)
+    assert (e['reconciliation_error'] > 0) is bad

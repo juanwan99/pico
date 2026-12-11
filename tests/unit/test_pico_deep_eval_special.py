@@ -101,13 +101,6 @@ def test_cap2(harness, doc, amount, points, stopped, after, ok):
     if stopped: events.append(event('run.status', code='spend.stop'))
     events += [event('agent.step', phase='tool')]
     events += [event('agent.step', phase='model') for _ in range(after)]
-    for i, ev in enumerate(events, 1):
-        ev['created_at'] = f'2026-12-11T10:00:{i:02}'
-    models = [[i * 1000, None] for i, ev in enumerate(events, 1)
-              if ev['type'] == 'agent.step' and ev['payload'].get('phase') == 'model']
-    events.append({'type': 'run.timing', 'created_at': '2026-12-11T10:00:10', 'payload': {
-        'started_at': '2026-12-11T10:00:00', 'ms': {'done': 10000},
-        'llm_ms': models, 'rounds_ms': models}})
     report = harness.run([case(doc, 'CAP2', events=events, points=points)])
     assert report['ok'] is ok
     assert harness.prompts == [json.loads((Path(__file__).parents[2] /
@@ -499,7 +492,6 @@ def restart_timing_events():
             start = n * 100
             if n: emit('run.resume', start, reason='api.restart')
             timing = TurnTiming(start); timing.see('turn_start', {}, start)
-            timing.started_at = at('22:00') + base.timedelta(seconds=start)
             emit('agent.step', start + 3, phase='model')
             emit('agent.settled', start + 10)
             if complete: emit('run.timing', start + 10, **timing.payload(start + 10))

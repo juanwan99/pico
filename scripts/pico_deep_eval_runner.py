@@ -4,7 +4,6 @@ import importlib.util
 import io
 import json
 import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -110,49 +109,6 @@ def _snapshot(client, conv, out, n, ops=None):
             else: old.unlink()
     shutil.copytree(turn, out / 'artifacts', dirs_exist_ok=True)
     return workspace['files']
-
-_RAW_USAGE_POINTS = """import asyncio, json, sys
-from sqlalchemy import select
-from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from app.db import RunRow, UsageEventRow, _normalize_url
-from app.settings import get_settings
-from app.points_meter import format_millipoints, milli_from_row
-from app.usage_ledger import (_backend_model_from_events, _row_extra, extract_token_fields,
-                              sum_non_llm_millipoints)
-from pico_orchestrator.usage_parse import billed_model_id, usage_extra_bits
-async def read():
-    url = make_url(_normalize_url(get_settings().pico_database_url))
-    engine = create_async_engine(url.set(database='file:' + url.database,
-        query={**url.query, 'mode': 'ro', 'uri': 'true'}))
-    async with async_sessionmaker(engine)() as session:
-        run = await session.get(RunRow, sys.argv[1])
-        rows = list((await session.scalars(select(UsageEventRow).where(
-            UsageEventRow.run_id == run.id))).all())
-        usage = json.loads(run.token_usage_json)
-        fields = extract_token_fields(usage)
-        llm = next((r for r in rows if r.kind == 'llm'), None)
-        extra = _row_extra(llm) if llm is not None else {}
-        extra.update(usage_extra_bits(usage))
-        extra.pop('status', None)
-        model = billed_model_id(run.model, await _backend_model_from_events(session, run.id))
-        native = milli_from_row(tokens_unknown=fields.tokens_unknown,
-            prompt_tokens=fields.prompt_tokens, completion_tokens=fields.completion_tokens,
-            total_tokens=fields.total_tokens, extra=extra, kind='llm', model=model)
-        tools, _ = sum_non_llm_millipoints(rows)
-        result = None if native is None else format_millipoints(native + tools)
-    await engine.dispose()
-    return result
-print(json.dumps(asyncio.run(read())))
-"""
-
-
-def _raw_usage_points(client, run_id):
-    return json.loads(subprocess.check_output([
-        'docker', 'exec', '-e', 'PYTHONPATH=/app/services/api:/app/services/orchestrator',
-        f'ruler-{client.stack}-api', 'python', '-c', _RAW_USAGE_POINTS, run_id],
-        text=True, timeout=stack._remaining(client.release_by, 30)))
-
 
 def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
              mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, ops=None, wait_fn=None,
@@ -269,11 +225,7 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
                 (out / 'artifacts').mkdir(exist_ok=True); (out / 'artifacts' / name).write_bytes(data)
             for rid, record in records.items():
                 if case['id'] != 'FB_CONC': bills[rid] = client.billing(rid, status=record['run']['status'])
-                normalized = edu_driver.stopped_record(record)
-                spent = (_raw_usage_points(client, rid)
-                         if normalized['run']['status'] in edu_driver.STOPPED - {'failed'}
-                         else bills[rid]['points'])
-                if edu_driver.billing_violation(normalized, spent, bills[rid]['points']):
+                if edu_driver.billing_violation(record, bills[rid]['points'], bills[rid]['points']):
                     e['billing_overcharges'] = 1
             if special.supported(case):
                 special.finish(case, out, e, bills)

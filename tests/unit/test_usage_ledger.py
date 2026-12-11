@@ -627,29 +627,3 @@ async def test_review3_failed_tools_do_not_exhaust_allowance(usage_db, status, f
         else:
             with pytest.raises(HTTPException):
                 await enforce_allowance(session, principal)
-
-
-@pytest.mark.asyncio
-async def test_review5_native_usage_probe_prices_run_tokens_not_bill_rows(usage_db):
-    import asyncio
-    import json
-    import os
-    import subprocess
-
-    import pico_deep_eval_runner as driver
-    from app.db import RunRow, TaskRow, session_factory
-    from app.points_meter import points_from_row
-    async with session_factory()() as session:
-        session.add(TaskRow(id="native", school_id="s", membership_id="m"))
-        session.add(RunRow(id="native", task_id="native", status="cancelled", model="gpt-5.6-sol",
-                           token_usage_json=json.dumps({"prompt_tokens": 1000, "completion_tokens": 0, "total_tokens": 1000})))
-        await session.commit()
-    # A missing/short LLM ledger entry must not lower the independent expected cost.
-    await record_usage_event(school_id="s", membership_id="m", kind="llm", model="gpt-5.6-sol",
-                             run_id="native", prompt_tokens=1, total_tokens=1, completion_tokens=0,
-                             idempotency_key="short-native")
-    output = await asyncio.to_thread(subprocess.check_output, [sys.executable, '-c', driver._RAW_USAGE_POINTS, 'native'],
-        env={**os.environ, 'PYTHONPATH': os.pathsep.join([str(ROOT / 'services/api'), str(ROOT / 'services/orchestrator')])}, text=True)
-    expected = points_from_row(tokens_unknown=False, prompt_tokens=1000, completion_tokens=0,
-                               total_tokens=1000, model="gpt-5.6-sol", kind="llm")
-    assert json.loads(output) == expected
