@@ -269,8 +269,8 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
     for (const later of conversationTasks) {
       if (compareTasksAsc(later, task) <= 0) continue;
       const laterBatch = importedBatches.get(batchFilter(later)._id);
-      let laterRunId = laterBatch?.completed ? laterBatch.runId : null;
-      if (!laterRunId && legacy?.completed && later.id === await resolveLegacyTaskId()) {
+      let laterRunId = laterBatch?.runId;
+      if (!laterRunId && legacy?.runId && later.id === await resolveLegacyTaskId()) {
         laterRunId = legacy.runId;
       }
       if (!laterRunId) continue;
@@ -282,7 +282,9 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
       }
     }
 
-    if (!prevUserLinked || !prevAssistantLinked) {
+    const needsLink = !prevUserLinked || !prevAssistantLinked;
+    let userMessage = prevUser, assistantMessage = prevAssistant;
+    if (needsLink) {
       const priorParent = prevUser?.parentMessageId;
       const canReuseParent =
         typeof priorParent === 'string' &&
@@ -304,27 +306,54 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
       const photoCount = photoCounts[i];
       const text = photoCount ? `${run.prompt}\n\n（手机拍了 ${photoCount} 张照片）` : run.prompt;
       // Write messages first so the sidebar only sees complete turns.
-      const userMessage = await saveMessage(ctx, {
+      userMessage = await saveMessage(ctx, {
         conversationId, endpoint, messageId: userMessageId, parentMessageId,
         isCreatedByUser: true, sender: 'User', text,
       });
-      const assistantMessage = await saveMessage(ctx, {
+      assistantMessage = await saveMessage(ctx, {
         conversationId, endpoint, model, messageId: assistantMessageId,
         parentMessageId: userMessageId, isCreatedByUser: false, sender: model, text: finalText,
       });
       if (!userMessage || !assistantMessage) {
         throw new Error(`Could not save messages for mobile task conversation ${conversationId}`);
       }
-      if (nextUser) {
-        // saveMessage's timestamps middleware ignores createdAt; backfill dates before linking refs.
-        for (const [message, date] of [[userMessage, task.created_at], [assistantMessage, run.ended_at]]) {
+    }
+
+    if (nextUser) {
+      // LibreChat builds the tree in createdAt order. Keep each affected child after its
+      // parent, including successors imported together before this turn became recoverable.
+      const tree = new Map([...existingMsgs, userMessage, assistantMessage]
+        .map((message) => [message.messageId, { ...message }]));
+      tree.get(nextUser.messageId).parentMessageId = assistantMessageId;
+      const children = new Map();
+      for (const message of tree.values()) {
+        const list = children.get(message.parentMessageId) || [];
+        list.push(message.messageId);
+        children.set(message.parentMessageId, list);
+      }
+      const pending = [userMessageId];
+      for (let j = 0; j < pending.length; j++) {
+        const message = tree.get(pending[j]);
+        const parent = tree.get(message.parentMessageId);
+        const sourceDate = message.messageId === userMessageId ? parseUtcDate(task.created_at)
+          : message.messageId === assistantMessageId ? parseUtcDate(run.ended_at)
+            : new Date(message.createdAt);
+        const createdAt = new Date(Math.max(sourceDate.getTime(),
+          parent ? new Date(parent.createdAt).getTime() + 1 : -Infinity));
+        // saveMessage's timestamps middleware ignores createdAt; use the existing date write.
+        if (createdAt.getTime() !== new Date(message.createdAt).getTime()) {
           await mongoose.models.Message.updateOne(
             { _id: message._id, user: ctx.userId, conversationId },
-            { $set: { createdAt: parseUtcDate(date) } },
+            { $set: { createdAt } },
             { timestamps: false, overwriteImmutable: true },
           );
         }
+        message.createdAt = createdAt;
+        pending.push(...(children.get(message.messageId) || []));
       }
+    }
+
+    if (needsLink) {
       const refs = [userMessage._id, assistantMessage._id];
       const endedAt = parseUtcDate(run.ended_at);
       if (!convo) {

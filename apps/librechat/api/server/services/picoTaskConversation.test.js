@@ -1,6 +1,6 @@
 const express = require('express');
 const request = require('supertest');
-const { EModelEndpoint, Constants } = require('librechat-data-provider');
+const { EModelEndpoint, Constants, buildTree } = require('librechat-data-provider');
 const { getOpenAIModels } = require('@librechat/api');
 const mongoose = require('mongoose');
 const { version, v5: uuidv5 } = require('uuid');
@@ -166,6 +166,23 @@ describe('Pico mobile task conversations', () => {
     expect(new Set(parents).size).toBe(parents.length);
     const refs = conversations.get(`teacher-mongo:${conversationId}`).messages.map(String);
     expect([...refs].sort()).toEqual(list.map((msg) => String(msg._id)).sort());
+  }
+
+  function expectVisibleChain(ids) {
+    const refs = conversations.get(`teacher-mongo:${conversationId}`).messages.map(String);
+    const ordered = Array.from(messages.values()).filter((msg) => refs.includes(String(msg._id)))
+      .sort((a, b) => a.createdAt - b.createdAt || String(a._id).localeCompare(String(b._id)));
+    expect(ordered.map((msg) => msg.messageId)).toEqual(ids);
+    const roots = buildTree({ messages: ordered });
+    expect(roots).toHaveLength(1);
+    let children = roots;
+    for (const id of ids) {
+      expect(children).toHaveLength(1);
+      expect(children[0].messageId).toBe(id);
+      children = children[0].children;
+    }
+    expect(children).toHaveLength(0);
+    expectSingleChain();
   }
 
   beforeEach(() => {
@@ -435,6 +452,73 @@ describe('Pico mobile task conversations', () => {
       const writes = saveMessage.mock.calls.length;
       await sync().expect(200, { created: 0 });
       expect(saveMessage).toHaveBeenCalledTimes(writes);
+    },
+  );
+
+  it.each(['current', 'desktop', 'timestamp-error', 'relink-error'])(
+    'second review 1: keeps P -> A -> B visible after backfill (%s)', async (mode) => {
+      const prior = { ...olderMobile, conversation_id: conversationId };
+      core({ tasks: [prior, mobileTurn2] });
+      await sync().expect(200, { created: 1 });
+      const ids = [olderRunId, runId, runId2].flatMap((id) => [
+        uuidv5(`${id}:user`, uuidv5.URL), uuidv5(`${id}:assistant`, uuidv5.URL),
+      ]);
+      const convo = conversations.get(`teacher-mongo:${conversationId}`);
+      const priorDates = ids.slice(0, 2).map((id) => messages.get(`teacher-mongo:${id}`).createdAt);
+      if (mode === 'desktop') {
+        messages.set('teacher-mongo:desk-tail', {
+          _id: 'desk-tail', messageId: 'desk-tail', conversationId,
+          parentMessageId: ids[5], text: '继续', createdAt: new Date('2026-12-01T00:00:00.004Z'),
+        });
+        convo.messages.push('desk-tail');
+      }
+      core({ tasks: [mobileTurn2, prior, {
+        ...mobile, latest_run: { id: runId, status: 'failed', code: 'output.truncated' },
+      }], firstEvents: [{ type: 'message.final', payload: { text: '半截正文' } }] });
+      if (mode === 'timestamp-error') {
+        const write = updateTimestamp.getMockImplementation();
+        updateTimestamp.mockImplementationOnce(write).mockRejectedValueOnce(new Error('date failed'));
+        await sync().expect(500);
+      }
+      if (mode === 'relink-error') {
+        updateMessage.mockRejectedValueOnce(new Error('link failed'));
+        await sync().expect(500);
+      }
+      await sync().expect(200, { created: 1 });
+      expectVisibleChain(mode === 'desktop' ? [...ids, 'desk-tail'] : ids);
+      expect(ids.slice(0, 2).map((id) => messages.get(`teacher-mongo:${id}`).createdAt))
+        .toEqual(priorDates);
+      await sync().expect(200, { created: 0 });
+      expectVisibleChain(mode === 'desktop' ? [...ids, 'desk-tail'] : ids);
+      expect(saveMessage).toHaveBeenCalledTimes(mode === 'timestamp-error' ? 8 : 6);
+    },
+  );
+
+  it.each(['current', 'legacy', 'retried-successor'])(
+    'second review 2: inserts before a linked but unfinished successor (%s)', async (mode) => {
+      core({ tasks: [mobileTurn2, mobileTurn3] });
+      await sync().expect(200, { created: 1 });
+      const key = JSON.stringify(['teacher-mongo', conversationId, mobileTurn2.id]);
+      batches.set(key, { runId: runId2 }); // Interrupted after linking refs, before completed.
+      if (mode === 'legacy') {
+        batches.delete(key);
+        batches.set(JSON.stringify(['teacher-mongo', conversationId]), { runId: runId2 });
+      }
+      const successor = mode === 'retried-successor' ? {
+        ...mobileTurn2, latest_run: { id: retryId, status: 'succeeded' },
+      } : mobileTurn2;
+      core({ tasks: [mobileTurn3, successor, {
+        ...mobile, latest_run: { id: runId, status: 'failed', code: 'output.truncated' },
+      }], firstEvents: [{ type: 'message.final', payload: { text: '半截正文' } }] });
+      const ids = [runId, runId2, runId3].flatMap((id) => [
+        uuidv5(`${id}:user`, uuidv5.URL), uuidv5(`${id}:assistant`, uuidv5.URL),
+      ]);
+      await sync().expect(200, { created: 1 });
+      expectVisibleChain(ids);
+      expect(batches.get(key)).toEqual({ runId: runId2, completed: true });
+      await sync().expect(200, { created: 0 });
+      expectVisibleChain(ids);
+      expect(saveMessage).toHaveBeenCalledTimes(6);
     },
   );
 
