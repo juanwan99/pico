@@ -4,7 +4,7 @@ const { EModelEndpoint, Constants } = require('librechat-data-provider');
 const { getOpenAIModels } = require('@librechat/api');
 const mongoose = require('mongoose');
 const { version, v5: uuidv5 } = require('uuid');
-const { deleteMessages, getConvo, getMessages, saveMessage } = require('~/models');
+const { deleteMessages, getConvo, getMessages, saveMessage, updateMessage } = require('~/models');
 
 jest.mock('@librechat/api', () => ({ getOpenAIModels: jest.fn() }), { virtual: true });
 
@@ -13,6 +13,7 @@ jest.mock('~/models', () => ({
   getConvo: jest.fn(),
   getMessages: jest.fn(),
   saveMessage: jest.fn(),
+  updateMessage: jest.fn(),
 }));
 
 jest.mock('~/server/middleware', () => ({
@@ -70,6 +71,7 @@ describe('Pico mobile task conversations', () => {
   let conversations;
   let batches;
   const updateConvo = jest.fn();
+  const updateTimestamp = jest.fn();
   let messages;
   const oldFetch = global.fetch;
 
@@ -81,6 +83,8 @@ describe('Pico mobile task conversations', () => {
     olderEventsAvailable = true,
     turn2EventsAvailable = true,
     firstEvents = null,
+    firstRunStatus = tasks.find((task) => task.latest_run?.id === runId)?.latest_run.status || 'succeeded',
+    responses = {},
   } = {}) {
     global.fetch = jest.fn(async (url) => {
       const { pathname, search } = new URL(url);
@@ -93,19 +97,19 @@ describe('Pico mobile task conversations', () => {
         },
         [`/v1/tasks?conversation_id=${olderConversationId}&limit=100`]: { tasks: [olderMobile] },
         [`/v1/runs/${runId}`]: {
-          run: { id: runId, task_id: 'task-1', prompt: '整理备课记录', ended_at: '2026-11-27T08:30:00' },
+          run: { id: runId, task_id: 'task-1', status: firstRunStatus, prompt: '整理备课记录', ended_at: '2026-11-27T08:30:00' },
         },
         [`/v1/runs/${runId2}`]: {
-          run: { id: runId2, task_id: 'task-2', prompt: '补充重难点', ended_at: '2026-11-27T09:05:00' },
+          run: { id: runId2, task_id: 'task-2', status: 'succeeded', prompt: '补充重难点', ended_at: '2026-11-27T09:05:00' },
         },
         [`/v1/runs/${runId3}`]: {
-          run: { id: runId3, task_id: 'task-3', prompt: '再精简成三条', ended_at: '2026-11-27T09:35:00' },
+          run: { id: runId3, task_id: 'task-3', status: 'succeeded', prompt: '再精简成三条', ended_at: '2026-11-27T09:35:00' },
         },
         [`/v1/runs/${retryId}`]: {
-          run: { id: retryId, task_id: 'task-1', prompt: '整理备课记录', ended_at: '2026-11-27T08:45:00' },
+          run: { id: retryId, task_id: 'task-1', status: 'succeeded', prompt: '整理备课记录', ended_at: '2026-11-27T08:45:00' },
         },
         [`/v1/runs/${olderRunId}`]: {
-          run: { id: olderRunId, task_id: 'task-0', prompt: '整理昨天的记录', ended_at: '2026-11-26T08:30:00' },
+          run: { id: olderRunId, task_id: 'task-0', status: 'succeeded', prompt: '整理昨天的记录', ended_at: '2026-11-26T08:30:00' },
         },
         [`/v1/runs/${olderRunId}/events`]: olderEventsAvailable
           ? { events: [{ type: 'message.final', payload: { text: '昨天的记录已整理。' } }] }
@@ -126,6 +130,7 @@ describe('Pico mobile task conversations', () => {
             { type: 'run.status', payload: { status: 'succeeded' } },
           ],
         },
+        ...responses,
       }[key];
       if (!data) {
         throw new Error(`Unexpected core path ${key}`);
@@ -167,9 +172,14 @@ describe('Pico mobile task conversations', () => {
     getOpenAIModels.mockResolvedValue([model, 'other-model']);
     conversations = new Map();
     mongoose.models.Conversation = { updateOne: updateConvo };
+    mongoose.models.Message = { updateOne: updateTimestamp };
     messages = new Map();
     batches = new Map();
     jest.spyOn(mongoose.connection, 'collection').mockReturnValue({
+      find: ({ _id }) => ({
+        toArray: async () => _id.$in.filter((id) => batches.has(id))
+          .map((id) => ({ _id: id, ...batches.get(id) })),
+      }),
       findOne: async ({ _id }) => (batches.has(_id) ? { ...batches.get(_id) } : null),
       findOneAndUpdate: async ({ _id }, { $setOnInsert }) => {
         if (!batches.has(_id)) {
@@ -177,13 +187,11 @@ describe('Pico mobile task conversations', () => {
         }
         return { ...batches.get(_id) };
       },
-      updateOne: async ({ _id }, { $set, $setOnInsert }, options) => {
+      updateOne: async ({ _id }, { $set, $setOnInsert, $unset }, options) => {
         if (!batches.has(_id) && options?.upsert) batches.set(_id, { ...$setOnInsert });
+        for (const key of Object.keys($unset || {})) delete batches.get(_id)[key];
         return Object.assign(batches.get(_id), $set);
       },
-      deleteOne: async ({ _id, runId: batchRunId }) => ({
-        deletedCount: batches.get(_id)?.runId === batchRunId && batches.delete(_id) ? 1 : 0,
-      }),
     });
     getConvo.mockImplementation(async (user, id) => {
       const row = conversations.get(`${user}:${id}`);
@@ -195,12 +203,28 @@ describe('Pico mobile task conversations', () => {
         .map(([, msg]) => ({ ...msg })),
     );
     const oidGen = new Map();
+    let messageClock = Date.parse('2026-12-01T00:00:00Z');
     saveMessage.mockImplementation(async ({ userId }, message) => {
       const key = `${userId}:${message.messageId}`, existing = messages.get(key);
       const gen = existing ? 0 : (oidGen.get(key) || 0) + 1;
       if (gen) oidGen.set(key, gen);
-      const saved = { ...message, _id: existing?._id || (gen === 1 ? message.messageId : `${message.messageId}#${gen}`) };
+      // saveMessage uses Mongoose timestamps: caller-supplied createdAt is ignored.
+      const saved = { ...existing, ...message, createdAt: existing?.createdAt || new Date(messageClock++), _id: existing?._id || (gen === 1 ? message.messageId : `${message.messageId}#${gen}`) };
       messages.set(key, saved); return saved;
+    });
+    updateTimestamp.mockImplementation(async ({ _id, user, conversationId: cid }, { $set }, options) => {
+      expect(options).toEqual({ timestamps: false, overwriteImmutable: true });
+      const message = Array.from(messages.entries()).find(([key, row]) =>
+        key.startsWith(`${user}:`) && row._id === _id && row.conversationId === cid)?.[1];
+      if (!message) return { matchedCount: 0 };
+      Object.assign(message, $set);
+      return { matchedCount: 1 };
+    });
+    updateMessage.mockImplementation(async (user, update) => {
+      const message = messages.get(`${user}:${update.messageId}`);
+      if (!message) throw new Error('Message not found or user not authorized.');
+      Object.assign(message, update);
+      return { ...message };
     });
     deleteMessages.mockImplementation(async ({ conversationId: cid, user, _id }) => {
       let deletedCount = 0;
@@ -257,6 +281,7 @@ describe('Pico mobile task conversations', () => {
   afterEach(() => {
     global.fetch = oldFetch;
     delete mongoose.models.Conversation;
+    delete mongoose.models.Message;
   });
 
   it.each([
@@ -284,9 +309,7 @@ describe('Pico mobile task conversations', () => {
     }
     const reads = global.fetch.mock.calls.length;
     await sync().expect(200, { created: 0 });
-    if (recover || status !== 'failed' || code !== 'output.truncated') {
-      expect(global.fetch.mock.calls.length - reads).toBe(1);
-    }
+    expect(global.fetch.mock.calls.length - reads).toBe(1);
     expect(saveMessage).toHaveBeenCalledTimes(recover ? 2 : 0);
   });
 
@@ -329,6 +352,128 @@ describe('Pico mobile task conversations', () => {
     await sync().expect(200, { created: 1 });
     expect(Array.from(messages.values()).at(-1).text).toBe('重跑结果');
     expectSingleChain();
+  });
+
+  it.each([
+    { text: '失败提示', kind: 'error' }, { text: ' \t\n\u3000' }, {},
+  ])('review 1: imports the new run after the old batch read failed: %j', async (payload) => {
+    const cut = { ...mobile, latest_run: { id: runId, status: 'failed', code: 'output.truncated' } };
+    core({ tasks: [cut], responses: { [`/v1/runs/${runId}/events`]: undefined } });
+    await sync().expect(502, { error: 'pico_upstream_unavailable', created: 0 });
+    core({
+      tasks: [{ ...mobile, latest_run: { id: retryId, status: 'succeeded' } }],
+      firstRunStatus: 'failed', firstEvents: [{ type: 'message.final', payload }],
+    });
+    await sync().expect(200, { created: 1 });
+    expect(Array.from(messages.values()).map((message) => message.text))
+      .toEqual(['整理备课记录', '重跑结果']);
+    expect(batches.get(JSON.stringify(['teacher-mongo', conversationId, mobile.id])))
+      .toEqual({ runId: retryId, completed: true });
+    await sync().expect(200, { created: 0 });
+    expect(saveMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['current', 'legacy', 'desktop', 'relink-error', 'retried-successor', 'timestamp-error'])(
+    'review 2: backfills the old truncation before imported successors (%s)', async (mode) => {
+      core({ tasks: [mobileTurn2, mobileTurn3] });
+      await sync().expect(200, { created: 1 });
+      if (mode === 'legacy') {
+        batches.delete(JSON.stringify(['teacher-mongo', conversationId, mobileTurn2.id]));
+        batches.set(JSON.stringify(['teacher-mongo', conversationId]), { runId: runId2, completed: true });
+      }
+      const ids = [runId, runId2, runId3].flatMap((id) => [
+        uuidv5(`${id}:user`, uuidv5.URL), uuidv5(`${id}:assistant`, uuidv5.URL),
+      ]);
+      const convo = conversations.get(`teacher-mongo:${conversationId}`);
+      const title = convo.title, updatedAt = convo.updatedAt;
+      if (mode === 'desktop') {
+        messages.set('teacher-mongo:desk-tail', {
+          _id: 'desk-tail', messageId: 'desk-tail', conversationId,
+          parentMessageId: ids[5], text: '电脑接着聊', createdAt: new Date('2026-12-02'),
+        });
+        convo.messages.push('desk-tail');
+      }
+      const cut = { ...mobile, latest_run: { id: runId, status: 'failed', code: 'output.truncated' } };
+      const successor = mode === 'retried-successor' ? {
+        ...mobileTurn2, latest_run: { id: 'b-new-run', status: 'failed', code: 'true_pi.stream_closed' },
+      } : mobileTurn2;
+      core({ tasks: [mobileTurn3, cut, successor], firstEvents: [
+        { type: 'message.final', payload: { text: '半截正文' } },
+      ] });
+      if (mode === 'relink-error') {
+        updateMessage.mockRejectedValueOnce(new Error('relink failed'));
+        await sync().expect(500);
+      }
+      if (mode === 'timestamp-error') {
+        updateTimestamp.mockRejectedValueOnce(new Error('timestamp write failed'));
+        await sync().expect(500);
+      }
+      await sync().expect(200, { created: 1 });
+      for (let i = 0; i < ids.length; i++) {
+        expect(messages.get(`teacher-mongo:${ids[i]}`).parentMessageId)
+          .toBe(i ? ids[i - 1] : Constants.NO_PARENT);
+      }
+      const ordered = Array.from(messages.values()).sort((a, b) => a.createdAt - b.createdAt);
+      expect(ordered.map((message) => message.messageId))
+        .toEqual(mode === 'desktop' ? [...ids, 'desk-tail'] : ids);
+      if (mode === 'current') {
+        // Exercise the real upstream timestamp/immutable middleware without a database connection.
+        const isolated = new mongoose.Mongoose();
+        const TimestampModel = isolated.model('BackfillTimestamp', new isolated.Schema({
+          user: String, conversationId: String,
+        }, { timestamps: true }));
+        TimestampModel.collection.updateOne = jest.fn().mockResolvedValue({ matchedCount: 1 });
+        const [filter, update, options] = updateTimestamp.mock.calls[0];
+        await TimestampModel.updateOne({ ...filter, _id: new isolated.Types.ObjectId() }, update, options);
+        expect(TimestampModel.collection.updateOne.mock.calls[0][1].$set.createdAt)
+          .toEqual(update.$set.createdAt);
+      }
+      expect(convo.title).toBe(title);
+      expect(convo.updatedAt).toEqual(updatedAt);
+      expectSingleChain();
+      expect(global.fetch.mock.calls.some(([url]) => url.includes('/v1/runs/b-new-run'))).toBe(false);
+      const writes = saveMessage.mock.calls.length;
+      await sync().expect(200, { created: 0 });
+      expect(saveMessage).toHaveBeenCalledTimes(writes);
+    },
+  );
+
+  it.each([1, 60])('review 3: remembers %i empty/error truncations until their run changes', async (count) => {
+    const tasks = [], responses = {};
+    for (let i = 0; i < count; i++) {
+      const rid = `empty-run-${i}`;
+      tasks.push({ ...mobile, id: `empty-task-${i}`, latest_run: { id: rid, status: 'failed', code: 'output.truncated' } });
+      responses[`/v1/runs/${rid}`] = { run: {
+        id: rid, task_id: `empty-task-${i}`, status: 'failed', prompt: '手机问题',
+        ended_at: '2026-11-27T08:30:00',
+      } };
+      responses[`/v1/runs/${rid}/events`] = { events: [
+        { type: 'message.final', payload: i % 2 ? { text: '失败提示', kind: 'error' } : { text: '' } },
+      ] };
+    }
+    core({ tasks, responses });
+    await sync().expect(200, { created: 0 });
+    expect(messages.size).toBe(0);
+    for (const task of tasks) {
+      expect(batches.get(JSON.stringify(['teacher-mongo', conversationId, task.id])))
+        .toEqual({ runId: task.latest_run.id, completed: false });
+    }
+    for (let i = 0; i < 3; i++) {
+      const requests = global.fetch.mock.calls.length;
+      await sync().expect(200, { created: 0 });
+      expect(global.fetch.mock.calls.length - requests).toBe(1);
+    }
+    expect(saveMessage).not.toHaveBeenCalled();
+    core({ tasks: [{ ...tasks[0], latest_run: { id: retryId, status: 'succeeded' } }], responses: {
+      [`/v1/runs/${retryId}`]: { run: {
+        id: retryId, task_id: tasks[0].id, status: 'succeeded', prompt: '手机问题',
+        ended_at: '2026-11-27T08:45:00',
+      } },
+    } });
+    await sync().expect(200, { created: 1 });
+    expect(Array.from(messages.values()).at(-1).text).toBe('重跑结果');
+    await sync().expect(200, { created: 0 });
+    expect(saveMessage).toHaveBeenCalledTimes(2);
   });
 
   it.each([
