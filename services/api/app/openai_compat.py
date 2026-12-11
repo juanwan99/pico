@@ -1351,10 +1351,7 @@ async def _finalize_run(
             select(_recoverable_run()).where(RunRow.id == run_id)
         ):
             task_row = await session.get(TaskRow, run.task_id)
-            if (
-                task_row is not None and task_row.conversation_id
-                and task_row.source in ("sidebar", "mobile")
-            ):
+            if task_row is not None and task_row.conversation_id and task_row.source == "sidebar":
                 existing_final = await session.execute(
                     select(EventRow.id)
                     .where(EventRow.run_id == run_id, EventRow.type == "message.final")

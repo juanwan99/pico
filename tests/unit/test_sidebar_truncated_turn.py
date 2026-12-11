@@ -186,7 +186,8 @@ async def test_finalize_persists_only_nonempty_truncated_conversation_body(
         finals = list(await session.scalars(
             select(db.EventRow).where(db.EventRow.type == "message.final")
         ))
-        expected = source in ("sidebar", "mobile") and status == "failed" and code == CODE
+        # Chat completions only create sidebar tasks; mobile turns land via the task bridge.
+        expected = source == "sidebar" and status == "failed" and code == CODE
         assert [e.payload for e in finals] == (
             [{"text": HALF, "prompt": "老师问句"}] if expected and text.strip() else []
         )
