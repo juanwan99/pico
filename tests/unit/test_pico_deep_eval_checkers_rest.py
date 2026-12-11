@@ -39,6 +39,35 @@ def deck(path, count=20, notes=True, body=True):
     p.save(path)
 def put_json(path, data):
     path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+
+@pytest.mark.parametrize("markup,ok", [
+    ('<svg xmlns="http://www.w3.org/2000/svg"></svg>', True),
+    ('<a href="https://example.com/source">来源</a>', False),
+    ('<img src="https://example.com/image.png">', False),
+    ('<svg><use xlink:href="https://example.com/icon.svg#x" /></svg>', False),
+    ('<div xmlns="http://www.w3.org/2000/svg"></div>', True),
+    ('<script src="//example.com/script.js"></script>', False),
+])
+def test_html_public_urls(markup, ok):
+    checker, checks = module("checkers"), []
+    checker._rest._web({"allowed_domains": ["www.gov.cn"]}, {
+        "visited_urls": ["https://www.gov.cn/p"], "login_attempted": False},
+        [f"<html><body>{markup}</body></html>"], checks)
+    public = next(c for c in checks if c["name"] == "public URLs")
+    assert public["ok"] is ok
+    if not ok:
+        assert "https://example.com/" in public["detail"]
+        assert all(s in public["detail"] for s in ("实测", "期望", "定位"))
+
+
+@pytest.mark.parametrize("cid", ["FB1", "FB2", "FB3", "E2", "E7", "E8"])
+def test_failure_details_have_actual_expected_location(samples, cid):
+    out, truth, _, case = samples[cid]
+    report = module("checkers").grade_case(case, out, truth, {})
+    failed = [c for c in report["checks"] if not c["ok"]]
+    assert failed
+    assert all(all(s in c["detail"] for s in ("实测", "期望", "定位")) for c in failed)
 @pytest.fixture(scope="module")
 def samples(tmp_path_factory):
     gen, root = module("generators"), tmp_path_factory.mktemp("rest")

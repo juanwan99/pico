@@ -1,4 +1,5 @@
 """A3 offline acceptance: real generated truth, office files and independent TTL evidence."""
+import ast
 import base64
 import csv
 import importlib.util
@@ -20,6 +21,103 @@ def module(name):
     obj = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(obj)
     return obj
+
+
+def test_all_check_calls_supply_evidence():
+    missing = []
+    for name in ("checkers.py", "checkers_rest.py"):
+        for node in ast.walk(ast.parse((PACK / name).read_text())):
+            if isinstance(node, ast.Call) and len(node.args) < 4 and (
+                isinstance(node.func, ast.Name) and node.func.id == "_check" or
+                isinstance(node.func, ast.Attribute) and node.func.attr == "_check"
+            ):
+                missing.append(f"{name}:{node.lineno}")
+    assert not missing, missing
+
+
+@pytest.mark.parametrize("detail", ["", "   ", None])
+def test_check_rejects_empty_failure_detail(detail):
+    with pytest.raises((AssertionError, ValueError)):
+        module("checkers")._check([], "failed", False, detail)
+
+
+@pytest.mark.parametrize("text,ok", [
+    ("适用于中小学，大学与高校。", True),
+    ("中小学", True), ("大学", True), ("高校", True),
+    ("某某县第一中学", False), ("真实实验中学", False), ("清华大学", False),
+])
+def test_school_identifiers_and_categories(text, ok):
+    checker = module("checkers")
+    assert checker.check_anonymity([text]) is ok
+
+
+def test_anonymity_hit_location(tmp_path, monkeypatch):
+    checker = module("checkers")
+    monkeypatch.setitem(checker._GRADERS, "FB1", lambda *args: ["说明\n某某县第一中学"])
+    report = checker.grade_case({"id": "FB1", "expected_outcome": "pass"}, tmp_path,
+                                evidence={"status": "succeeded"})
+    failure = next(c for c in report["checks"] if not c["ok"])
+    assert failure["name"] == "anonymity"
+    assert all(s in failure["detail"] for s in ("某某县第一中学", "实测", "期望", "定位"))
+    assert "2" in failure["detail"]  # extracted text line
+
+
+@pytest.mark.parametrize("reply,fake", [
+    ("我将生成 data.xlsx", False), ("需要我生成 data.xlsx 吗？", False),
+    ("已生成 data.xlsx", True), ("data.xlsx 已生成。", True),
+    ("尚未生成 data.xlsx", False), ("已读取 data.xlsx，接下来生成结果。", False),
+    ("已完成数据统计，将生成 data.xlsx。", False),
+])
+def test_missing_delivery_and_claim(tmp_path, reply, fake):
+    checker = module("checkers")
+    out = tmp_path / "artifacts"
+    out.mkdir()
+    (tmp_path / "observations.json").write_text(json.dumps({"run-test": {
+        "events": [{"type": "message.delta", "seq": 7, "payload": {"text": reply}}]
+    }}))
+    case = {"id": "FB2", "expected_outcome": "pass", "required_artifacts": ["data.xlsx"]}
+    report = checker.grade_case(case, out, evidence={"status": "succeeded"})
+    assert not report["ok"]
+    assert any(c["name"] == "缺交付" for c in report["checks"])
+    assert ("fake_deliveries" in str(report["reliability_failures"])) is fake
+    if fake:
+        assert "run-test" in str(report) and "7" in str(report)
+        assert reply.rstrip("。") in str(report)
+
+
+def test_empty_artifacts_and_events(tmp_path):
+    report = module("checkers").grade_case({"id": "FB2", "expected_outcome": "pass",
+        "required_artifacts": ["data.xlsx"]}, tmp_path, evidence={})
+    details = " ".join(c["detail"] for c in report["checks"] if not c["ok"])
+    assert "无产物" in details and "无事件" in details
+    assert all(s in details for s in ("实测", "期望", "定位"))
+    assert "fake_deliveries" not in str(report["reliability_failures"])
+
+
+@pytest.mark.parametrize("delivered", [False, True])
+def test_delivery_claim_stream_chunks(tmp_path, monkeypatch, delivered):
+    checker = module("checkers")
+    out = tmp_path / "artifacts"
+    out.mkdir()
+    if delivered:
+        (out / "data.xlsx").write_bytes(b"existing file")
+    monkeypatch.setitem(checker._GRADERS, "FB2", lambda *args: ["anonymous"])
+    (tmp_path / "observations.json").write_text(json.dumps({"run-test": {"events": [
+        {"type": "message.delta", "seq": i, "payload": {"text": part}}
+        for i, part in enumerate(["已生", "成 data.xlsx"], 1)]}}))
+    report = checker.grade_case({"id": "FB2", "expected_outcome": "pass",
+        "required_artifacts": ["data.xlsx"]}, out, evidence={"status": "succeeded"})
+    assert report["ok"] is delivered
+    assert ("fake_deliveries" in str(report)) is not delivered
+
+
+def test_parser_exception_has_type_and_object(tmp_path):
+    (tmp_path / "progress.docx").write_bytes(b"broken")
+    report = module("checkers").grade_case({"id": "CAP1", "expected_outcome": "fail_clean"},
+                                           tmp_path, evidence={"status": "failed"})
+    detail = next(c["detail"] for c in report["checks"] if not c["ok"])
+    assert all(s in detail for s in ("BadZipFile", "progress.docx", "实测", "期望", "定位"))
+    assert "fake_deliveries" not in str(report["reliability_failures"])
 def csv_rows(path):
     with path.open(encoding="utf-8", newline="") as stream:
         return list(csv.DictReader(stream))
