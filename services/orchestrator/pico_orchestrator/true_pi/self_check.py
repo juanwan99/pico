@@ -131,11 +131,15 @@ _NUM = r"(\d{1,3}|[一两二三四五六七八九十])"
 _SLIDES = re.compile(_NUM + r"\s*(?:张\s*(?:幻灯片|PPT|课件)?|页\s*(?:幻灯片|PPT|课件))", re.IGNORECASE)
 _PDF_PAGES = re.compile(_NUM + r"\s*页\s*(?:的\s*)?PDF", re.IGNORECASE)
 _DELIVER = r"(?:生成|交付|导出|创建|附上)"
+# Modifiers may precede the first delivery verb; they cannot swallow its object
+# and bind the source quantity to a later verb in the same clause.
+_COMPLETED_DELIVERY = r"已(?:经)?(?:(?!" + _DELIVER + r")[^，。；：\n,;:！？!?])*" + _DELIVER
 _COPIES = re.compile(
-    r"(?:已(?:经)?\s*" + _DELIVER + r"(?:了)?|" + _DELIVER + r"了|附上|交了)\s*"
+    r"(?:" + _COMPLETED_DELIVERY + r"(?:了)?|" + _DELIVER + r"了|附上|交了)\s*"
     + _NUM + r"\s*份|"
     + r"(?:^|[，。；：\n,;:！？!?])\s*" + _NUM
-    + r"\s*份[^，。；：\n,;:！？!?]*?已(?:经)?\s*" + _DELIVER
+    + r"\s*份[^，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY
+    + r"(?:了)?(?=\s*(?:[，。；：\n,;:！？!?]|$))"
 )
 
 
@@ -156,6 +160,7 @@ def answer_claims_files(answer: str) -> bool:
         looks_like_delivery_claim(text)
         or looks_like_redelivery_claim(text)
         or _NAMED_FILE.search(text)
+        or _COPIES.search(text)
     )
 
 

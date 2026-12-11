@@ -20,7 +20,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from pico_orchestrator.delivery_policy import named_outputs
+from pico_orchestrator.delivery_policy import (
+    delivery_input_titles,
+    first_workspace_files,
+    named_outputs,
+)
 from pico_orchestrator.gateway import ArtifactStore, Principal
 from pico_orchestrator.pi_runtime import count_write_tool_successes
 from pico_orchestrator.provider import resolve_provider
@@ -497,6 +501,7 @@ class _WorkspaceUpgrade:
     session_file: Path | None
     prompt_text: str
     pending: list[str]
+    self_check_used: bool = False
 
 
 async def _run_with_workspace(**kwargs: Any) -> RunResult:
@@ -1077,22 +1082,24 @@ async def _run_true_pi_once(
             )
 
             existing_files.update(f.filename for f in turn_files(rid))
-            if ws_on:
+            snapshot = None
+            if artifact_store is not None:
+                from app.db import RunRow
+
+                async with cast(Any, artifact_store)._factory() as session:
+                    run = await session.get(RunRow, rid)
+                    existing_files.update(await delivery_input_titles(session, run))
+                    snapshot = await first_workspace_files(session, rid)
+            if snapshot is not None:
+                workspace_files_before.update(snapshot)
+            elif ws_on:
                 data = await client.bash(box_check_command(ws_before), timeout=CHECK_TIMEOUT_S)
                 report = parse_box_report(str(data.get("output") or ""))
                 if data.get("exitCode") not in (0, None) or report is None:
                     raise TruePiClientError("读取交付核对的工作区文件失败")
                 workspace_files_before.update(report.get("names") or [])
                 workspace_files_before.update(report.get("others") or [])
-                existing_files.update(workspace_files_before)
-            if artifact_store is not None:
-                for name in required_outputs:
-                    row = await with_io_timeout(
-                        artifact_store.read(principal, artifact_id=None, title=name),
-                        what="read named input artifact",
-                    )
-                    if row is not None:
-                        existing_files.add(name)
+            existing_files.update(workspace_files_before)
             required_outputs = named_outputs(prompt, existing_files)
         if not shadow:
             # pico#1318: the teacher's next message steers this turn instead of stopping it.
@@ -1771,8 +1778,7 @@ async def _run_true_pi_once(
 
         check_facts: list[str] = []
         if (
-            ws_on
-            and (not toolless or required_outputs)
+            ((ws_on and not toolless) or required_outputs)
             and not (
                 not required_outputs
                 and box_untouched()
@@ -1786,8 +1792,9 @@ async def _run_true_pi_once(
                 client, state, ws_before, rid, prompt,
                 artifact_store=artifact_store, principal=principal,
                 required_outputs=required_outputs,
+                workspace=ws_on,
             )
-            if check_facts:
+            if check_facts and not (continuation is not None and continuation.self_check_used):
                 state.event_kinds.append("run.resume")
                 await emit(
                     "run.resume",
@@ -1806,15 +1813,18 @@ async def _run_true_pi_once(
                     transport.plan_agent_ends = 0
                     transport.plan_first_held_at = None
                 steps_before = state.step
-                written = await _write_self_check(client, check_facts, rid)
+                written = await _write_self_check(client, check_facts, rid) if ws_on else False
                 early = await _drive_with_resume(self_check_prompt(check_facts, written=written), [])
                 if early is not None:
+                    if isinstance(early, _WorkspaceUpgrade):
+                        early.self_check_used = True
                     return early
                 if state.step != steps_before and await _turn_healthy():
                     check_facts = await _self_check_now(
                         client, state, ws_before, rid, prompt,
                         artifact_store=artifact_store, principal=principal,
                         required_outputs=required_outputs,
+                        workspace=ws_on,
                     )
         if state.visual_output:
             logger.info(
@@ -2203,6 +2213,7 @@ async def _self_check_now(
     artifact_store: ArtifactStore | None,
     principal: Principal,
     required_outputs: Collection[str] = (),
+    workspace: bool = True,
 ) -> list[str]:
     """Check live outputs and the current run's delivered artifact titles."""
     from pico_orchestrator.true_pi.self_check import (
@@ -2213,24 +2224,26 @@ async def _self_check_now(
     )
 
     answer = state.final_parts[-1] if state.final_parts else ""
-    try:
-        if not answer:
-            answer = await client.get_last_assistant_text()
-        data = await asyncio.wait_for(
-            client.bash(box_check_command(before), timeout=CHECK_TIMEOUT_S),
-            CHECK_TIMEOUT_S + 2.0,
-        )
-    except Exception as exc:
-        if required_outputs:
-            raise
-        logger.info("true_pi self_check skipped run_id=%s: %s", rid, type(exc).__name__)
-        return []
-    report = parse_box_report(str(data.get("output") or ""))
-    if data.get("exitCode") not in (0, None) or report is None:
-        if required_outputs:
-            raise TruePiClientError("读取交付核对的工作区文件失败")
-        logger.info("true_pi self_check unreadable run_id=%s", rid)
-        return []
+    report = {"files": [], "names": []}
+    if workspace:
+        try:
+            if not answer:
+                answer = await client.get_last_assistant_text()
+            data = await asyncio.wait_for(
+                client.bash(box_check_command(before), timeout=CHECK_TIMEOUT_S),
+                CHECK_TIMEOUT_S + 2.0,
+            )
+        except Exception as exc:
+            if required_outputs:
+                raise
+            logger.info("true_pi self_check skipped run_id=%s: %s", rid, type(exc).__name__)
+            return []
+        report = parse_box_report(str(data.get("output") or ""))
+        if data.get("exitCode") not in (0, None) or report is None:
+            if required_outputs:
+                raise TruePiClientError("读取交付核对的工作区文件失败")
+            logger.info("true_pi self_check unreadable run_id=%s", rid)
+            return []
     had = any(not os.path.basename(p).startswith(".") for p in (before or {}))
     artifact_titles = (
         await with_io_timeout(

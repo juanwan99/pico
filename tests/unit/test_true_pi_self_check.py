@@ -523,3 +523,17 @@ def test_source_count_does_not_become_postposed_delivery_claim():
     ])
     text = "参考了 3 份统计公报并已生成 data.xlsx 和 summary.docx"
     assert self_check_facts(text, report, had_files_before=False) == []
+
+
+@pytest.mark.parametrize("text,count", [
+    ("3 份统计公报已生成汇总，详见 a.docx 和 b.docx", False),
+    ("3 份报表已生成摘要并附上，详见 a.docx 和 b.docx", False),
+    ("已为您生成 3 份文档", True),
+    ("已经根据您的要求生成 3 份文件", True),
+    ("3 份文档已为您生成。", True),
+    ("3 份文档已生成。", True),
+])
+def test_review_copy_count_binds_to_the_delivered_object(text, count):
+    report = _report([{"name": n, "ext": ".docx", "chars": 300}
+                      for n in ("a.docx", "b.docx")])
+    assert bool(self_check_facts(text, report, had_files_before=False)) is count

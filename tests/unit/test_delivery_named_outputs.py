@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pico_orchestrator import delivery_policy
@@ -12,7 +12,10 @@ from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi.client import FakeTransport
 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 from pico_orchestrator.true_pi.self_check import self_check_facts
+from test_delivery_gate_writers import named_gate as named_gate_fixture
 from test_true_pi_self_check import _not_cancelled, _Principal, _report, _turn
+
+named_gate = named_gate_fixture
 
 
 @pytest.mark.parametrize(
@@ -27,6 +30,12 @@ from test_true_pi_self_check import _not_cancelled, _Principal, _report, _turn
         ("看 https://example.test/index.html，交 brief.html", (), {"brief.html"}),
         ("看 https://example.test/index.html?download=other.pdf", (), set()),
         ("普通聊天", (), set()),
+        ("解释 3.14 为什么是圆周率的近似值", (), set()),
+        ("版本 1.2.3 和 2026.12.11", (), set()),
+        ("请生成data.xlsx和summary.docx", (), {"data.xlsx", "summary.docx"}),
+        ("brief.html做好后说明", (), {"brief.html"}),
+        ("交付 `统计_v2.xlsx` 和 成绩.xlsx", (), {"统计_v2.xlsx", "成绩.xlsx"}),
+        ("交付 统计_v2.xlsx 和 archive.7z", (), {"统计_v2.xlsx", "archive.7z"}),
         ("交 `meeting notes.docx` 与「汇总.xlsx」", (), {"meeting notes.docx", "汇总.xlsx"}),
         ("交 result.json 和 tool.py", (), {"result.json", "tool.py"}),
     ],
@@ -148,7 +157,9 @@ async def test_runtime_copy_claims_preserve_success_or_one_failed_correction(mon
         assert "这一轮有 2 个新文件，回答说 3 份" in result.error
 
 
-async def test_runtime_uses_real_workspace_and_prior_ledger_inputs(monkeypatch):
+async def test_runtime_uses_real_workspace_and_prior_ledger_inputs(monkeypatch, named_gate):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import ArtifactRow, RunRow, TaskRow
     from pico_orchestrator.true_pi import runner
 
     monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={
@@ -163,12 +174,13 @@ async def test_runtime_uses_real_workspace_and_prior_ledger_inputs(monkeypatch):
     transport = FakeTransport(scripted=turn, assistant_text="",
                               bash_outputs=[json.dumps(before), json.dumps(after)])
     transport.runner = SimpleNamespace(key="input-workspace")
-    store = SimpleNamespace(
-        read=AsyncMock(side_effect=lambda _p, *, title, artifact_id: (
-            {"title": title} if title == "ledger.csv" else None
-        )),
-        list_run_titles=AsyncMock(return_value={}),
-    )
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="prior", task_id="task"))
+        session.add(RunRow(id="input-check", task_id="task"))
+        session.add(ArtifactRow(task_id="task", run_id="prior", title="ledger.csv",
+                                kind="csv", inline="x,y", byte_size=3))
+    store = LedgerArtifactStore(named_gate, run_id="input-check")
     events = []
 
     async def emit(kind, payload):
@@ -193,7 +205,7 @@ async def test_named_ledger_lookup_failure_propagates(monkeypatch):
     monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
     transport = FakeTransport(scripted=_turn("已完成"), bash_outputs=[json.dumps(_report())])
     transport.runner = SimpleNamespace(key="input-workspace")
-    store = SimpleNamespace(read=AsyncMock(side_effect=OSError("ledger unavailable")))
+    store = SimpleNamespace(_factory=Mock(side_effect=OSError("ledger unavailable")))
     result = await run_true_pi_agent(
         prompt="交 brief.html", principal=_Principal(), emit=AsyncMock(),
         is_cancelled=_not_cancelled, transport=transport, artifact_store=store,
@@ -202,8 +214,9 @@ async def test_named_ledger_lookup_failure_propagates(monkeypatch):
     assert result.status == "failed"
 
 
+@pytest.mark.parametrize("workspace", [True, False])
 @pytest.mark.parametrize("names", [("data.xlsx", "summary.docx"), ("brief.html",)])
-async def test_real_files_land_in_ledger_and_pass_api_summary(monkeypatch, tmp_path, names):
+async def test_real_files_land_in_ledger_and_pass_api_summary(monkeypatch, tmp_path, names, workspace):
     import asyncio
     import base64
     import subprocess
@@ -239,6 +252,9 @@ async def test_real_files_land_in_ledger_and_pass_api_summary(monkeypatch, tmp_p
                         book.save(out / name)
                     else:
                         (out / name).write_text("<html><body>完整简报</body></html>")
+                    if not workspace:
+                        await store.write(_Principal(), title=name, content=(out / name).read_bytes(),
+                                          kind=name.rsplit(".", 1)[1])
             if command["type"] == "bash" and "python3 -" in command["command"]:
                 report = await asyncio.to_thread(
                     subprocess.run,
@@ -271,7 +287,8 @@ async def test_real_files_land_in_ledger_and_pass_api_summary(monkeypatch, tmp_p
         monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
         monkeypatch.setattr(runner, "land_outputs", land)
         transport = FilePi(scripted=_turn(ask), scripted_after_prompt=[corrected], assistant_text="")
-        transport.runner = SimpleNamespace(key="real-file-workspace")
+        if workspace:
+            transport.runner = SimpleNamespace(key="real-file-workspace")
         prompt = "交 " + "、".join(names)
         result = await run_true_pi_agent(
             prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
@@ -291,3 +308,160 @@ async def test_real_files_land_in_ledger_and_pass_api_summary(monkeypatch, tmp_p
             assert summary["min_required"] == len(names) == summary["artifact_count"]
     finally:
         await engine.dispose()
+
+
+async def test_review_no_box_missing_output_gets_one_correction():
+    ask = "开始之前请确认：用哪个模板？"
+    transport = FakeTransport(scripted=_turn(ask), scripted_after_prompt=[_turn(ask)],
+                              assistant_text="")
+    emit = AsyncMock()
+    result = await run_true_pi_agent(
+        prompt="交 brief.html", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        transport=transport, caps=RunCaps(edu_sidebar=True, max_seconds=5),
+    )
+    assert result.status == "failed" and result.code == "delivery.self_check"
+    assert "brief.html" in result.error
+    assert len([c for c in emit.call_args_list
+                if c.args[0] == "run.resume" and c.args[1]["reason"] == "self_check"]) == 1
+    assert not [c for c in transport.sent if c["type"] == "bash"]
+
+
+async def test_review_other_task_file_is_not_an_input(monkeypatch, tmp_path):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import ArtifactRow, Base, RunRow, TaskRow
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        async with factory.begin() as session:
+            for task in ("other", "current"):
+                session.add(TaskRow(id=task, school_id="school-a", membership_id="member-a"))
+                session.add(RunRow(id=task, task_id=task))
+            session.add(ArtifactRow(task_id="other", run_id="other", title="report.docx",
+                                    kind="docx", byte_size=5, inline="prior"))
+        store = LedgerArtifactStore(factory, run_id="current")
+        ask = "开始之前请确认：用哪个模板？"
+        transport = FakeTransport(scripted=_turn(ask), scripted_after_prompt=[_turn(ask)],
+                                  assistant_text="")
+        emit = AsyncMock()
+        result = await run_true_pi_agent(
+            prompt="交 report.docx", principal=_Principal(), emit=emit,
+            is_cancelled=_not_cancelled, transport=transport, artifact_store=store,
+            run_id="current", caps=RunCaps(edu_sidebar=True, max_seconds=5),
+        )
+        assert result.status == "failed" and result.code == "delivery.self_check"
+        assert any(c.args[0] == "run.resume" for c in emit.call_args_list)
+    finally:
+        await engine.dispose()
+
+
+async def test_review_restart_runtime_keeps_initial_input_snapshot(monkeypatch, named_gate):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import ArtifactRow, EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate
+    from pico_orchestrator.true_pi import runner
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="resumed", task_id="task"))
+        session.add(ArtifactRow(task_id="task", run_id="resumed", title="data.xlsx",
+                                kind="xlsx", byte_size=4, inline="data"))
+        await session.flush()
+        await append_event(session, "resumed", "run.model", {"workspace_files_before": []},
+                           commit=False)
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={
+        "outputs/data.xlsx": {"sha256": "current-run"}
+    }))
+    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
+    report = _report([{"name": "data.xlsx", "ext": ".xlsx", "cells": 2}])
+    ask = "开始之前请确认：用哪个模板？"
+    transport = FakeTransport(scripted=_turn(ask), scripted_after_prompt=[_turn(ask)],
+                              assistant_text="", bash_outputs=[json.dumps(report), "",
+                                                                json.dumps(report)])
+    transport.runner = SimpleNamespace(key="restart-workspace")
+
+    async def emit(kind, payload):
+        async with named_gate.begin() as session:
+            await append_event(session, "resumed", kind, payload, commit=False)
+
+    prompt = "交 data.xlsx 和 summary.docx"
+    result = await run_true_pi_agent(
+        prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        transport=transport, artifact_store=LedgerArtifactStore(named_gate, run_id="resumed"),
+        run_id="resumed", caps=RunCaps(outputs_since=1, max_seconds=5),
+    )
+    assert result.status == "failed" and result.code == "delivery.self_check"
+    assert len([c for c in transport.sent if c["type"] == "bash"]) == 3
+    async with named_gate.begin() as session:
+        run = await session.get(RunRow, "resumed")
+        run.status = result.status
+        await apply_delivery_gate(session, run, user_prompt=prompt, final_text=result.final_text)
+        summary = (await session.execute(select(EventRow).where(
+            EventRow.run_id == "resumed", EventRow.type == "delivery.summary"
+        ))).scalar_one().payload
+        assert summary["min_required"] == 2 and not summary["ok"]
+        models = (await session.execute(select(EventRow).where(
+            EventRow.run_id == "resumed", EventRow.type == "run.model"
+        ).order_by(EventRow.seq))).scalars().all()
+        assert all(row.payload["workspace_files_before"] == [] for row in models)
+
+
+async def test_review_correction_budget_survives_entering_workspace(monkeypatch, tmp_path):
+    from pico_orchestrator.true_pi import runner, runtime
+    from pico_orchestrator.true_pi.tool_server import ToolServer
+
+    monkeypatch.setenv("PICO_RUNNER_URL", "http://runner")
+    monkeypatch.delenv("PICO_RUNNER_MEMBERSHIPS", raising=False)
+    monkeypatch.setenv("PICO_TRUE_PI_SESSION_ROOT", str(tmp_path))
+    monkeypatch.setattr(runtime, "resolve_provider", lambda: SimpleNamespace(
+        name="personal", model="fake", base_url="https://unused.example/v1", api_key="fake"
+    ))
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
+    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
+    servers, peers, events = [], [], []
+    ask = "开始之前请确认：用哪个模板？"
+
+    def server(**kwargs):
+        obj = ToolServer(**kwargs)
+        servers.append(obj)
+        return obj
+
+    class Pi(FakeTransport):
+        def __init__(self, **kwargs):
+            super().__init__(scripted=_turn(ask), scripted_after_prompt=[_turn(ask)],
+                             assistant_text="", bash_outputs=[json.dumps(_report())] * 2)
+            if "runner" in kwargs:
+                self.runner = kwargs["runner"]
+            self.session_file = None
+            peers.append(self)
+
+        def prepare_agent_home(self):
+            return tmp_path
+
+        async def send(self, command):
+            if command["type"] == "prompt" and not hasattr(self, "runner") and any(
+                c["type"] == "prompt" for c in self.sent
+            ):
+                servers[-1].workspace_requested = True
+            await super().send(command)
+
+    monkeypatch.setattr(runtime, "ToolServer", server)
+    monkeypatch.setattr(runtime, "SubprocessTransport", Pi)
+    monkeypatch.setattr(runner, "RunnerTransport", Pi)
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+
+    result = await runtime._run_with_workspace(
+        prompt="交 brief.html", principal=_Principal(), emit=emit,
+        is_cancelled=_not_cancelled, caps=RunCaps(edu_sidebar=True, max_seconds=5),
+        conversation_id="correction-upgrade", run_id="correction-upgrade",
+    )
+    assert result.status == "failed" and result.code == "delivery.self_check"
+    assert len(peers) == 2
+    assert len([p for k, p in events if k == "run.resume" and p["reason"] == "self_check"]) == 1
+    assert [len([c for c in peer.sent if c["type"] == "prompt"]) for peer in peers] == [2, 1]

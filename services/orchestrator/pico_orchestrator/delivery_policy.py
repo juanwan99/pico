@@ -13,19 +13,29 @@ Office empty-shell fail-closed lives in document_generators.office_shell_reason.
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Collection
 from dataclasses import dataclass
+from typing import Any
 
 # Titles that are bookkeeping, not user deliverables.
 _SKIP_TITLES = frozenset({"回复摘要", "工具产物"})
 
 # File syntax, not task vocabulary. URLs are references, never named outputs.
 _URL = re.compile(r"https?://[^\s<>`「」《》\"'，。；、]+", re.IGNORECASE)
+_EXTENSION = r"\.(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]+"
 _FILE_NAME = re.compile(
-    r"[`「《“\"]([^`」》”\"\n/]+\.[a-zA-Z0-9]+)[`」》”\"]"
-    r"|([\w\-（()）]+(?:\.[\w\-（()）]+)*\.[a-zA-Z0-9]+)(?![\w.])"
+    r"[`「《“\"]([^`」》”\"\n/]+" + _EXTENSION + r")[`」》”\"]"
+    r"|((?:(?![a-zA-Z])[\w（）()-])+[_-][a-zA-Z0-9_-]+"
+    r"(?:\.[a-zA-Z0-9_-]+)*" + _EXTENSION + r")(?![a-zA-Z0-9_.-])"
+    r"|([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*" + _EXTENSION + r")(?![a-zA-Z0-9_.-])"
+    r"|((?:(?![a-zA-Z])[\w（）()-])+" + _EXTENSION + r")(?![a-zA-Z0-9_.-])"
 )
+
+
+def _file_names(text: str) -> set[str]:
+    return {next(g for g in match.groups() if g) for match in _FILE_NAME.finditer(text)}
 
 
 def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str]:
@@ -38,8 +48,46 @@ def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str
     existing = set(existing_files)
     for line in text.splitlines():
         if line.startswith("附件 "):
-            existing.update(m.group(1) or m.group(2) for m in _FILE_NAME.finditer(line[3:]))
-    return sorted({m.group(1) or m.group(2) for m in _FILE_NAME.finditer(text)} - existing)
+            existing.update(_file_names(line[3:]))
+    return sorted(_file_names(text) - existing)
+
+
+async def delivery_input_titles(session: Any, run: Any) -> set[str]:
+    """Actual prior chat artifacts and uploads visible to this teacher."""
+    from app.db import UPLOAD_TASK_PREFIX, ArtifactRow, TaskRow
+    from sqlalchemy import and_, or_, select
+
+    task = await session.get(TaskRow, run.task_id)
+    if task is None:
+        return set()
+    stmt = select(ArtifactRow.title).join(TaskRow, ArtifactRow.task_id == TaskRow.id).where(
+        TaskRow.school_id == task.school_id,
+        TaskRow.membership_id == task.membership_id,
+        or_(ArtifactRow.run_id != run.id, ArtifactRow.run_id.is_(None)),
+        ArtifactRow.kind.notin_(("plan", "edu_excerpt", "kb_text")),
+    )
+    if task.conversation_id:
+        stmt = stmt.where(or_(
+            TaskRow.conversation_id == task.conversation_id,
+            and_(TaskRow.conversation_id.is_(None), or_(
+                ArtifactRow.origin == "upload",
+                and_(ArtifactRow.origin == "", TaskRow.title.startswith(UPLOAD_TASK_PREFIX)),
+            )),
+        ))
+    else:
+        stmt = stmt.where(TaskRow.id == task.id)
+    return {str(title) for title in (await session.execute(stmt)).scalars() if title}
+
+
+async def first_workspace_files(session: Any, run_id: str) -> list[str] | None:
+    """The first pre-run workspace snapshot remains authoritative after restart."""
+    from app.db import EventRow
+    from sqlalchemy import select
+
+    payload = await session.scalar(select(EventRow.payload_json).where(
+        EventRow.run_id == run_id, EventRow.type == "run.model",
+    ).order_by(EventRow.seq).limit(1))
+    return json.loads(payload).get("workspace_files_before") if payload is not None else None
 
 
 # D4: common typo extensions → canonical (workspace text path).

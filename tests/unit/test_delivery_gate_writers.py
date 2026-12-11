@@ -121,7 +121,7 @@ async def named_gate():
         await engine.dispose()
 
 
-async def _named_gate(factory, *, prompt, delivered=(), existing=(), workspace=(), status="succeeded"):
+async def _named_gate(factory, *, prompt, delivered=(), existing=(), workspace=(), status="succeeded", later_workspace=None):
     import base64
     import io
 
@@ -165,6 +165,9 @@ async def _named_gate(factory, *, prompt, delivered=(), existing=(), workspace=(
         await session.flush()
         await append_event(session, "current", "run.model",
                            {"workspace_files_before": list(workspace)}, commit=False)
+        if later_workspace is not None:
+            await append_event(session, "current", "run.model",
+                               {"workspace_files_before": list(later_workspace)}, commit=False)
         mark_turn_writers(False)
         await apply_delivery_gate(session, run, final_text="开始之前请确认：用哪个模板？",
                                   user_prompt=prompt)
@@ -246,3 +249,11 @@ async def test_gate_checks_names_beyond_the_summary_display_limit(named_gate):
     run, summary = await _named_gate(named_gate, prompt="交 report.html", delivered=delivered)
     assert run.status == "succeeded" and summary["min_required"] == 1 and summary["ok"]
     assert summary["artifact_count"] == 42
+
+
+async def test_review_restart_uses_first_input_snapshot(named_gate):
+    run, summary = await _named_gate(
+        named_gate, prompt="交 data.xlsx 和 summary.docx", delivered=("data.xlsx",),
+        workspace=(), later_workspace=("data.xlsx",),
+    )
+    assert run.status == "failed" and summary["min_required"] == 2 and not summary["ok"]
