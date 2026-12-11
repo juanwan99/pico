@@ -1,10 +1,30 @@
 import fs from 'node:fs/promises'; import { StringDecoder } from 'node:string_decoder';
-import { SSE } from '../apps/librechat/node_modules/sse.js/lib/sse.js';
-import path from 'node:path'; import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+import path from 'node:path'; import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createInterface } from 'node:readline';
 import { loadPlaywright, messageInput, sendPrompt } from './night-sandbox/lib.mjs';
 import { validateBrowserPayload, sanitizeHar, createSseProxyTracker, summarizeRunEvents,
   formatCheckpoint, parseHostReply } from './pico_deep_eval_browser_lib.mjs';
+export async function loadSse() {
+  const require = createRequire(import.meta.url), root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const candidates = [
+    path.join(root, 'node_modules', 'sse.js'),
+    path.join(root, 'apps', 'librechat', 'node_modules', 'sse.js'),
+    path.join(process.env.HOME || '', '.npm-global', 'lib', 'node_modules', 'sse.js'),
+    'sse.js',
+  ];
+  for (const candidate of candidates) {
+    let resolved;
+    try { resolved = require.resolve(candidate); }
+    catch (error) {
+      if (error.code !== 'MODULE_NOT_FOUND') throw error;
+      continue; // Only an absent candidate advances the established dependency search.
+    }
+    return import(pathToFileURL(resolved).href);
+  }
+  throw new Error('sse.js not found; install with npm install --no-save --package-lock=false sse.js@2.8.0 in the repository root');
+}
+const { SSE } = await loadSse();
 export async function executeBrowserCase(payload, deps = {}) {
   validateBrowserPayload(payload);
   const password = process.env.EDU_ACCEPT_PASSWORD;
