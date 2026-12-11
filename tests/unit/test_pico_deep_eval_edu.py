@@ -319,3 +319,29 @@ def test_pause_resume_only_counts_calls_while_stopped(edu, late):
     ([{"type": "agent.step", "payload": {"phase": "model"}}], True)])
 def test_empty_stop_and_missing_stop_boundary(edu, events, bad):
     assert edu.billing_violation({'run': {'status': 'paused'}, 'events': events}, '0', '0') is bad
+
+
+@pytest.mark.parametrize("request_ms,bad", [(1000, False), (6000, True)])
+def test_review4_buffered_step_uses_real_request_start(edu, request_ms, bad):
+    record = {'run': {'status': 'cancelled', 'ended_at': '2026-12-11T10:00:05'}, 'events': [
+        {'type': 'run.cancel_requested', 'created_at': '2026-12-11T10:00:05', 'payload': {}},
+        {'type': 'agent.step', 'created_at': '2026-12-11T10:00:09', 'payload': {'phase': 'model'}},
+        {'type': 'run.timing', 'created_at': '2026-12-11T10:00:10',
+         'payload': {'ms': {'done': 10000}, 'llm_ms': [[request_ms, 9000]], 'rounds_ms': [[1000, 9000]]}}]}
+    assert edu.billing_violation(record, '1', '1') is bad
+
+
+@pytest.mark.parametrize("late,bad", [(False, False), (True, True)])
+def test_review6_stop_code_normalized_before_billing(edu, late, bad):
+    record = {'run': {'status': 'succeeded'}, 'events': [
+        {'type': 'run.status', 'created_at': '2026-12-11T10:00:05', 'payload': {'code': 'wall.stop'}},
+        *([{'type': 'agent.step', 'created_at': '2026-12-11T10:00:06', 'payload': {'phase': 'model'}}] if late else [])]}
+    assert edu.billing_violation(record, '1', '1') is bad
+
+
+def test_review6_resumed_success_does_not_reuse_old_pause(edu):
+    record = {'run': {'status': 'succeeded'}, 'events': [
+        {'type': 'run.status', 'created_at': '2026-12-11T10:00:05', 'payload': {'code': 'wall.stop'}},
+        {'type': 'run.status', 'created_at': '2026-12-11T10:00:06', 'payload': {'status': 'running'}},
+        {'type': 'agent.step', 'created_at': '2026-12-11T10:00:07', 'payload': {'phase': 'model'}}]}
+    assert not edu.billing_violation(record, '1', '1')

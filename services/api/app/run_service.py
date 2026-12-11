@@ -889,7 +889,6 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
         if run is None or run.status in ("succeeded", "failed", "cancelled"):
             return
         run.status = result.status
-        run.ended_at = _utcnow()
         run.error = result.error
         skill_snapshot = _run_skill_snapshot(run)
         # Pico has no billing-grade meters of its own; record provider usage
@@ -921,7 +920,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
                     "role": "assistant",
                     "kind": "error",
                 },
-                commit=not is_mobile,
+                commit=False,
             )
         if result.final_text or (is_mobile and result.status == "succeeded"):
             # final assistant message event if not already — never leak tenant IDs.
@@ -936,7 +935,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
                         membership_id=principal.membership_id,
                     )
                 },
-                commit=not is_mobile,
+                commit=False,
             )
         if result.artifact_markdown:
             art = ArtifactRow(
@@ -953,7 +952,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
                 run_id,
                 "artifact.created",
                 {"title": art.title, "kind": art.kind, "artifact_id": art.id},
-                commit=not is_mobile,
+                commit=False,
             )
         change_proposal = result.change_proposal
         if not change_proposal and skill_snapshot and skill_snapshot.get("requires_s7"):
@@ -983,7 +982,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
                 run_id,
                 "change.proposed",
                 {"change_id": ch.id, "title": ch.title},
-                commit=not is_mobile,
+                commit=False,
             )
         # Fail-closed delivery gate — same gate as _finalize_run (interactive).
         # Retry / REST / automation runs must not bypass #375 fail-closed semantics.
@@ -995,6 +994,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
             final_text=result.final_text,
             user_prompt=run.prompt,
         )
+        run.ended_at = _utcnow()
         await session.commit()
 
         # #1175 PR-3: same auto-land as the interactive path (_finalize_run).

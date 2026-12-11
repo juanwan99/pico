@@ -117,6 +117,24 @@ def _points(value):
     number = Decimal(value)
     return str(number) if number.is_finite() else 'unknown'
 
+def stopped_record(record):
+    run = dict(record['run'])
+    if run['status'] == 'succeeded':
+        stop = None
+        for event in record['events']:
+            if event.get('type', event.get('kind')) != 'run.status':
+                continue
+            payload = event.get('payload', {})
+            if payload.get('code') in {'wall.stop', 'spend.stop'}:
+                stop = event
+            elif payload.get('status') == 'running':
+                stop = None
+        if stop is not None:
+            run['status'] = 'paused'
+            run['ended_at'] = stop.get('created_at')
+    return {**record, 'run': run}
+
+
 def model_calls_after_stop(record):
     """Use the existing stop time/status events and model-step ledger, not model text."""
     ended = record['run'].get('ended_at')
@@ -124,7 +142,8 @@ def model_calls_after_stop(record):
     stopped, calls, steps = False, 0, 0
     for event in record['events']:
         kind, payload = event.get('type', event.get('kind')), event.get('payload', {})
-        if kind == 'run.cancel_requested' or (kind == 'run.status' and payload.get('status') in STOPPED):
+        if kind == 'run.cancel_requested' or (kind == 'run.status' and (payload.get('status') in STOPPED
+                or payload.get('code') in {'wall.stop', 'spend.stop'})):
             stopped = True
         elif kind == 'run.status' and payload.get('status') == 'running':
             stopped = False
@@ -137,6 +156,7 @@ def model_calls_after_stop(record):
 
 
 def billing_violation(record, pico_points, edu_points):
+    record = stopped_record(record)
     p, d = _points(pico_points), _points(edu_points)
     status = record['run']['status']
     if status == 'failed':

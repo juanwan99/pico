@@ -537,3 +537,119 @@ async def test_legacy_cursor_on_released_run_does_not_skip_another_teacher(usage
         assert [e["id"] for e in repeated["events"]] == ["old-anchor"]
         # Existing edu dedup sees the same ID; no replacement event or double debit.
         assert {"old-anchor"} | {e["id"] for e in page["events"] + repeated["events"]} == {"old-anchor", "other-teacher"}
+
+
+@pytest.mark.asyncio
+async def test_review1_final_outcome_is_atomic_before_export(usage_db, monkeypatch):
+    from types import SimpleNamespace
+
+    from app import delivery_gate, edu_auto_land, run_service
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, session_factory
+    from app.usage_ledger import export_usage_events
+    factory = session_factory()
+    async with factory() as session:
+        session.add(TaskRow(id="atomic-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="atomic", task_id="atomic-task", status="running"))
+        await session.commit()
+    await record_usage_event(school_id="s", membership_id="m", kind="search", model="web_search",
+                             run_id="atomic", idempotency_key="atomic-tool", extra={"ok": True})
+    observed = []
+    now = datetime(2026, 12, 11, tzinfo=UTC).replace(tzinfo=None)
+    monkeypatch.setattr(run_service, "_utcnow", lambda: now)
+    async def gate(session, run, **kwargs):
+        nonlocal now
+        async with factory() as reader:
+            observed.extend((await export_usage_events(reader))["events"])
+        now += timedelta(seconds=5)
+        run.status = "failed"
+    monkeypatch.setattr(delivery_gate, "apply_delivery_gate", gate)
+    monkeypatch.setattr(edu_auto_land, "schedule_auto_land", lambda rid: None)
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:run"],
+                          iss="t", aud="pico-api", exp=0, raw={})
+    result = SimpleNamespace(status="succeeded", error=None, final_text="done", token_usage=None,
+                             artifact_markdown=None, change_proposal=None)
+    await run_service._finish_run("atomic", principal, result, is_mobile=False)
+    assert observed == []
+    async with factory() as session:
+        run = await session.get(RunRow, "atomic")
+        assert run.status == "failed" and run.ended_at == now
+        assert all(e["points"] == "0.000" for e in (await export_usage_events(session))["events"])
+
+
+@pytest.mark.asyncio
+async def test_review2_resumed_anchor_preserves_saved_release_boundary(usage_db):
+    from app.db import RunRow, TaskRow, session_factory
+    from app.usage_ledger import export_usage_events
+    t = datetime(2026, 12, 11, tzinfo=UTC).replace(tzinfo=None)
+    async with session_factory()() as session:
+        session.add(TaskRow(id="resume", school_id="s", membership_id="a"))
+        session.add(RunRow(id="resume", task_id="resume", status="paused", ended_at=t + timedelta(seconds=10)))
+        session.add_all([UsageEventRow(id=key, idempotency_key=key, school_id="s", membership_id="a",
+                                       kind="search", run_id="resume", created_at=t)
+                         for key in ("anchor", "remaining")])
+        await session.commit()
+        first = await export_usage_events(session, limit=1)
+        assert first["next"]["since"] == (t + timedelta(seconds=10)).isoformat()
+        run = await session.get(RunRow, "resume")
+        run.status = "running"
+        await session.commit()
+        session.add(UsageEventRow(id="other", idempotency_key="other", school_id="s", membership_id="b",
+                                  kind="llm", created_at=t + timedelta(seconds=15)))
+        run.status, run.ended_at = "succeeded", t + timedelta(seconds=20)
+        await session.commit()
+        page = await export_usage_events(session, **first["next"])
+        assert {e["id"] for e in page["events"]} == {"other", "anchor", "remaining"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,free", [("failed", True), ("cancelled", False),
+                                         ("paused", False), ("succeeded", False), ("running", False)])
+async def test_review3_failed_tools_do_not_exhaust_allowance(usage_db, status, free):
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, session_factory
+    from app.usage_ledger import enforce_allowance, used_millipoints_today
+    from fastapi import HTTPException
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:run"],
+                          iss="t", aud="pico-api", exp=0, raw={"allowance_points_today": "1"})
+    async with session_factory()() as session:
+        session.add(TaskRow(id="allowance", school_id="s", membership_id="m"))
+        session.add(RunRow(id="allowance", task_id="allowance", status=status))
+        await session.commit()
+    for kind, model in [("search", "web_search"), ("image", "gemini-3-pro-image")]:
+        await record_usage_event(school_id="s", membership_id="m", kind=kind, model=model,
+                                 run_id="allowance", idempotency_key=kind, extra={"ok": True})
+    async with session_factory()() as session:
+        used = await used_millipoints_today(session, principal)
+        assert (used == 0) is free
+        if free:
+            assert (await enforce_allowance(session, principal))["used_milli"] == 0
+        else:
+            with pytest.raises(HTTPException):
+                await enforce_allowance(session, principal)
+
+
+@pytest.mark.asyncio
+async def test_review5_native_usage_probe_prices_run_tokens_not_bill_rows(usage_db):
+    import asyncio
+    import json
+    import os
+    import subprocess
+
+    import pico_deep_eval_runner as driver
+    from app.db import RunRow, TaskRow, session_factory
+    from app.points_meter import points_from_row
+    async with session_factory()() as session:
+        session.add(TaskRow(id="native", school_id="s", membership_id="m"))
+        session.add(RunRow(id="native", task_id="native", status="cancelled", model="gpt-5.6-sol",
+                           token_usage_json=json.dumps({"prompt_tokens": 1000, "completion_tokens": 0, "total_tokens": 1000})))
+        await session.commit()
+    # A missing/short LLM ledger entry must not lower the independent expected cost.
+    await record_usage_event(school_id="s", membership_id="m", kind="llm", model="gpt-5.6-sol",
+                             run_id="native", prompt_tokens=1, total_tokens=1, completion_tokens=0,
+                             idempotency_key="short-native")
+    output = await asyncio.to_thread(subprocess.check_output, [sys.executable, '-c', driver._RAW_USAGE_POINTS, 'native'],
+        env={**os.environ, 'PYTHONPATH': os.pathsep.join([str(ROOT / 'services/api'), str(ROOT / 'services/orchestrator')])}, text=True)
+    expected = points_from_row(tokens_unknown=False, prompt_tokens=1000, completion_tokens=0,
+                               total_tokens=1000, model="gpt-5.6-sol", kind="llm")
+    assert json.loads(output) == expected

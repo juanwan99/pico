@@ -58,8 +58,8 @@ Run state is read from `RunRow`, never copied into a second ledger.
 Order: `release_at ASC, id ASC`, where `release_at = max(event.created_at, run.ended_at)`
 (and `created_at` for events without a run or with no `ended_at`). `since` filters
 this release key inclusively; `after_id` anchors at the event's current release key
-and id, exclusively. For a saved `since=event.created_at` cursor whose anchor
-has moved forward, continue from the saved creation-time boundary to include
+and id, exclusively. For a cursor with saved `since` whose anchor
+has moved forward (including after pause/resume), continue from that saved boundary to include
 intervening events; this may replay the moved anchor. `next` is `{ after_id, since: release_at }` or `null`.
 The event's `created_at` field stays its original creation time. Continuing from
 an old cursor, or from the last event's `created_at` plus id on a final page, can

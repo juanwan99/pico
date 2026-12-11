@@ -724,12 +724,13 @@ async def used_millipoints_today(session: AsyncSession, principal: Principal) ->
     from app.points_meter import milli_from_row
 
     start, end = shanghai_day_bounds_utc()
-    q = select(UsageEventRow).where(
+    q = select(UsageEventRow).outerjoin(RunRow, UsageEventRow.run_id == RunRow.id).where(
         UsageEventRow.school_id == principal.school_id,
         UsageEventRow.membership_id == principal.membership_id,
         UsageEventRow.created_at >= start,
         UsageEventRow.created_at < end,
         _personal_bill_clause(),
+        or_(RunRow.status.is_(None), RunRow.status != "failed"),
     )
     rows = list((await session.execute(q)).scalars().all())
     total = 0
@@ -1512,16 +1513,15 @@ async def export_usage_events(
     after = (after_id or "").strip()
     if after:
         anchor = (await session.execute(
-            select(release_at, UsageEventRow.id, UsageEventRow.created_at)
+            select(release_at, UsageEventRow.id)
             .outerjoin(RunRow, UsageEventRow.run_id == RunRow.id)
             .where(UsageEventRow.id == after)
         )).one_or_none()
         if anchor is not None:
-            released, event_id, created = anchor
-            # Old next cursors and edu's final-page cursor carry created_at.
-            # If this run moved forward, replay from that saved boundary so
-            # intervening teachers are not skipped. Replays retain their ids.
-            anchor_at = created if since_dt == created and created < released else released
+            released, event_id = anchor
+            # Preserve the saved boundary even when a paused anchor resumes
+            # and moves forward again. Replayed events retain their ids.
+            anchor_at = min(since_dt, released) if since_dt is not None else released
             q = q.where(tuple_(release_at, UsageEventRow.id) > tuple_(anchor_at, event_id))
     q = q.order_by(release_at.asc(), UsageEventRow.id.asc()).limit(cap + 1)
     rows = list((await session.execute(q)).all())
