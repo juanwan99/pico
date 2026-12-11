@@ -69,6 +69,25 @@ def _crash(r: logging.LogRecord) -> bool:
         for f in traceback.extract_tb(r.exc_info[2])))
 
 
+def _billing_overcharges(out: dict) -> int:
+    """A failed run still pays for consumed tokens; status alone implies no refund."""
+    from app.points_meter import points_from_row
+    from pico_orchestrator.usage_parse import add_usage
+
+    by_model = {}
+    for call in out["model_calls"]:
+        model = call["model"]
+        by_model[model] = add_usage(by_model.get(model), call["usage"])
+    expected = sum((Decimal(points_from_row(
+        tokens_unknown=False, prompt_tokens=u["prompt_tokens"],
+        completion_tokens=u["completion_tokens"], total_tokens=u["total_tokens"],
+        kind="llm", model=model)) for model, u in by_model.items()), Decimal(0))
+    billed = Decimal(str(out["points"].get("points") or 0))
+    ledger = sum((Decimal(u["points"]) for u in out["usage"]
+                  if u["run_id"] == out["run"]["id"] and u["points"] is not None), Decimal(0))
+    return int(max(billed, ledger) > expected)
+
+
 async def _leftover_processes() -> list[str]:
     """Pi children still around after the run ended (a short grace for teardown)."""
     loop = asyncio.get_running_loop()
@@ -97,14 +116,13 @@ async def _evidence(stack, out: dict, crashes: list[str], left: list[str]) -> di
             unreadable.append(artifact_id)
     silent = status != "succeeded" and not (run.get("error") or out["task"]["latest_run"].get(
         "user_message"))
-    billed = Decimal(str(out["points"].get("points") or 0))
     return {
         "status": status,
         "crashes": len(crashes),
         "hung_or_zombies": len(left),
         "compaction_failed": sum(e["type"] == "compaction.failed" for e in events),
         "fake_deliveries": len(unreadable) + int(status == "succeeded" and not listed),
-        "billing_overcharges": int(status in {"failed", "cancelled"} and billed != 0),
+        "billing_overcharges": _billing_overcharges(out),
         "lost_results_without_notice": len(set(announced) - set(listed)) + int(silent),
     }
 
@@ -176,7 +194,7 @@ async def test_replay(name, stack_for, offline, update, caplog):
     # Pi entry ids are random 8-character hex, unlike the UUID ledger ids handled above.
     entries = {}
     for row in rows:
-        if row.get("type") == "compaction.end" and "firstKeptEntryId" in row["payload"]:
+        if row.get("type", "").startswith("compaction.") and "firstKeptEntryId" in row["payload"]:
             payload = row["payload"]
             entry = payload["firstKeptEntryId"]
             payload["firstKeptEntryId"] = entries.setdefault(entry, f"{{{{pi-entry:{len(entries) + 1}}}}}")
@@ -211,6 +229,11 @@ async def _check_compaction(stack, out: dict, scenario: Path, config: dict) -> N
         assert out["reply"]
         assert not any(e["type"] == "tool.call"
                        for e in events[events.index(compactions[-1]) + 1:])
+        requests = [json.loads(line) for line in stack.upstream_log.read_text().splitlines()]
+        (pending,) = [r for r in requests if r["action"] == "script_headers_only"]
+        assert any(r["seq"] == pending["seq"] and r["action"] == "client_closed"
+                   for r in requests)
+        assert not any(r["action"] == "hold_expired" for r in requests)
     else:
         begin, end = (events.index(e) for e in compactions)
         calls = [i for i, e in enumerate(events) if e["type"] == "tool.call"]
@@ -224,3 +247,30 @@ async def _check_compaction(stack, out: dict, scenario: Path, config: dict) -> N
     assert artifacts.keys() == expected.keys()
     for title, content in expected.items():
         assert await stack.content(artifacts[title]["id"]) == content
+
+
+@pytest.mark.parametrize("status,factor,copies,consumed,overcharge", [
+    ("failed", 1, 1, True, 0),
+    ("cancelled", 1, 1, True, 0),
+    ("succeeded", 1, 1, True, 0),
+    ("failed", 2, 1, True, 1),
+    ("succeeded", 2, 1, True, 1),
+    ("failed", 1, 2, True, 1),
+    ("failed", 0, 0, False, 0),
+    ("failed", 1, 1, False, 1),
+])
+async def test_billing_matches_consumed_usage(status, factor, copies, consumed, overcharge):
+    from app.points_meter import points_from_row
+
+    usage = {"prompt_tokens": 9000, "completion_tokens": 10, "total_tokens": 9010}
+    model = "gemini-3.8-flash"
+    points = points_from_row(tokens_unknown=False, **usage, kind="llm", model=model)
+    row = {"run_id": "this-run", "points": points}
+    out = {
+        "run": {"id": "this-run", "status": status, "error": "expected failure"},
+        "events": [], "artifacts": [], "task": {"latest_run": {}},
+        "points": {"points": str(Decimal(points) * factor)},
+        "usage": [row] * copies + [{**row, "run_id": "previous-run"}],
+        "model_calls": [{"model": model, "usage": usage}] if consumed else [],
+    }
+    assert (await _evidence(None, out, [], []))["billing_overcharges"] == overcharge

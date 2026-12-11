@@ -128,11 +128,15 @@ def pi_bin() -> str:
 
 
 class Stack:
-    def __init__(self, base: str, upstream, api_dir: Path, outbound_log: Path) -> None:
+    def __init__(self, base: str, upstream, api_dir: Path, outbound_log: Path,
+                 scenario: Path) -> None:
         self.base = base
         self.upstream = upstream
         self.api_dir = api_dir
         self.outbound_log = outbound_log
+        self.steps = fault.load_script(scenario / "script.jsonl")
+        self.upstream_log = api_dir / "upstream.jsonl"
+        self.upstream_log.touch()
         self.headers = {"Authorization": f"Bearer {PROXY_KEY}",
                         "X-Pico-Membership-Id": MEMBERSHIP}
         self.client = httpx.AsyncClient(base_url=base, headers=self.headers, trust_env=False,
@@ -145,6 +149,7 @@ class Stack:
 
     async def run(self, conversation: str, prompt: str) -> dict:
         """One workbench turn through the real door; returns everything the test checks."""
+        before = len(self.upstream_log.read_text(encoding="utf-8").splitlines())
         body = {"model": "pico-deep", "stream": True,
                 "messages": [{"role": "user", "content": prompt}]}
         headers = {"X-Conversation-Id": conversation, "Accept": "text/event-stream"}
@@ -168,6 +173,8 @@ class Stack:
                 raise AssertionError(f"replay: run still active after {RUN_TIMEOUT_S}s: {run}")
             await asyncio.sleep(0.2)
         run_id = run["id"]
+        requests = [json.loads(line) for line in
+                    self.upstream_log.read_text(encoding="utf-8").splitlines()[before:]]
         return {
             "reply": "".join(reply),
             "task": tasks[0],
@@ -177,6 +184,11 @@ class Stack:
             "usage": (await self.get("/v1/usage/events", limit=200))["events"],
             "artifacts": (await self.get("/v1/artifacts",
                                          conversation_id=conversation))["artifacts"],
+            # Price only scripted replies carrying usage, excluding failed requests,
+            # interrupted streams and a continuation waiting to be aborted.
+            "model_calls": [{"model": r["model"], "usage": {
+                **fault.SCRIPT_USAGE, **self.steps[r["line"] - 1].get("usage", {})}}
+                for r in requests if r["action"] in {"script_text", "script_tool"}],
         }
 
     async def content(self, artifact_id: str) -> bytes | None:
@@ -266,7 +278,7 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
             if serving.done():
                 serving.result()
             await asyncio.sleep(0.02)
-        stack = Stack(f"http://127.0.0.1:{api_port}", fake, tmp_path, outbound_log)
+        stack = Stack(f"http://127.0.0.1:{api_port}", fake, tmp_path, outbound_log, scenario)
         started.append((stack, server, serving, fake, sock))
         return stack
 
