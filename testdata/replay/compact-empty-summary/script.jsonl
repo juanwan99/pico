@@ -1,0 +1,4 @@
+{"kind": "tool", "calls": [{"name": "workspace_write_file", "arguments": {"title": "before.md", "content": "压缩前已写。\n", "kind": "doc"}}]}
+{"kind": "text", "text": "before.md 已写好。", "usage": {"prompt_tokens": 7000, "completion_tokens": 10}}
+{"kind": "tool", "calls": [{"name": "workspace_write_file", "arguments": {"title": "stage.md", "content": "本轮压缩前的进度。\n", "kind": "doc"}}], "usage": {"prompt_tokens": 9000, "completion_tokens": 10}}
+{"kind": "text", "text": ""}

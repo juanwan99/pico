@@ -193,12 +193,23 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
     from app import db as dbmod
     from app import run_resume
     from app.settings import get_settings
-    from pico_orchestrator import upstream
+    from pico_orchestrator import provider, upstream
 
     guard, guard_js = offline
     started: list = []
 
     async def start(scenario: Path) -> Stack:
+        config_path = scenario / "scenario.json"
+        config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+        if "max_context" in config:
+            policy_for_model = provider.runtime_policy_for_model
+
+            def replay_policy(model):
+                return {**policy_for_model(model), "max_context": config["max_context"]}
+
+            # API builds RunCaps from this policy, then Pi writes its official models.json.
+            # Keep the production window and official_compaction_settings untouched.
+            monkeypatch.setattr(provider, "runtime_policy_for_model", replay_policy)
         guard.hits.clear()
         guard.armed = True
         for key in list(os.environ):

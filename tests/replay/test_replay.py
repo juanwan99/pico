@@ -5,6 +5,8 @@ see scripts/pico-fault-upstream.py) and ``events.expected.jsonl``: the normalise
 events (racing ones last, ``"seq": "unordered"``), the text the client's stream got, then
 the usage rows and points (``src`` says which). Optional ``workspace.expected/``: files the
 run must have delivered, compared with what the store reads back (not the model's claim).
+Optional ``scenario.json`` supplies ``max_context`` (test-only model policy override),
+``prompts`` (successive real API turns), ``status`` and the injected ``compaction_failure``.
 
     pytest -q tests/replay            # compare
     pytest -q tests/replay --update   # rewrite events.expected.jsonl from this run
@@ -136,8 +138,14 @@ def _snapshot_diff(expected: str, actual: str) -> str:
 async def test_replay(name, stack_for, offline, update, caplog):
     caplog.set_level(logging.ERROR)
     scenario = SCENARIOS / name
+    config_path = scenario / "scenario.json"
+    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
     stack = await stack_for(scenario)
-    out = await stack.run(CONVERSATION, PROMPT)
+    turns = []
+    for prompt in config.get("prompts", [PROMPT]):
+        turns.append(await stack.run(CONVERSATION, prompt))
+    assert all(t["run"]["status"] == "succeeded" for t in turns[:-1])
+    out = {**turns[-1], "events": [e for t in turns for e in t["events"]]}
     left = await _leftover_processes()
     crashes = [f"{r.name}: {r.getMessage()}" for r in caplog.records if _crash(r)]
 
@@ -146,7 +154,13 @@ async def test_replay(name, stack_for, offline, update, caplog):
     if outbound := guard.hits + stack.outbound_log.read_text(encoding="utf-8").splitlines():
         failures.append(f"出网了（已拦下）：{outbound}")
     evidence = await _evidence(stack, out, crashes, left)
-    verdict = checkers.check_reliability({"expected_outcome": "pass"}, evidence)
+    if config:
+        await _check_compaction(stack, out, scenario, config)
+        # These failures are deliberately injected; all other red lines still apply.
+        evidence["compaction_failed"] -= int("compaction_failure" in config)
+    verdict = checkers.check_reliability(
+        {"expected_outcome": "pass" if config.get("status", "succeeded") == "succeeded"
+         else "fail"}, evidence)
     if not verdict["reliability_ok"]:
         failures.append(f"红线：{verdict['reliability_failures']}；错误={out['run'].get('error')!r}"
                         f"；崩溃={crashes}；残留进程={left}")
@@ -158,7 +172,14 @@ async def test_replay(name, stack_for, offline, update, caplog):
         [("event", e) for e in split_unordered(out["events"])]
         + [("reply", {"text": out["reply"]})]
         + [("usage", u) for u in out["usage"]]
-        + [("points", out["points"])])
+        + [("points", t["points"]) for t in turns])
+    # Pi entry ids are random 8-character hex, unlike the UUID ledger ids handled above.
+    entries = {}
+    for row in rows:
+        if row.get("type") == "compaction.end" and "firstKeptEntryId" in row["payload"]:
+            payload = row["payload"]
+            entry = payload["firstKeptEntryId"]
+            payload["firstKeptEntryId"] = entries.setdefault(entry, f"{{{{pi-entry:{len(entries) + 1}}}}}")
     actual = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows)
     expected_path = scenario / "events.expected.jsonl"
     if update:
@@ -168,3 +189,38 @@ async def test_replay(name, stack_for, offline, update, caplog):
     expected = expected_path.read_text(encoding="utf-8")
     if actual != expected:
         pytest.fail(_snapshot_diff(expected, actual), pytrace=False)
+
+
+async def _check_compaction(stack, out: dict, scenario: Path, config: dict) -> None:
+    """Check the injected compaction outcome before exempting it from the red line."""
+    assert out["run"]["status"] == config["status"], out["run"].get("error")
+    events = out["events"]
+    compactions = [e for e in events if e["type"].startswith("compaction.")]
+    failure = config.get("compaction_failure")
+    assert [e["type"] for e in compactions] == [
+        "compaction.begin", "compaction.failed" if failure else "compaction.end"]
+    if failure:
+        payload = compactions[-1]["payload"]
+        assert {k: payload[k] for k in failure} == failure
+        assert payload["error"]
+        assert "已压缩" not in json.dumps(compactions, ensure_ascii=False)
+    if config["status"] == "failed":
+        assert out["run"]["error"] == "Compaction summary is empty"
+        assert any(e["type"] == "run.error" and
+                   e["payload"]["code"] == "context.compaction_failed" for e in events)
+        assert out["reply"]
+        assert not any(e["type"] == "tool.call"
+                       for e in events[events.index(compactions[-1]) + 1:])
+    else:
+        begin, end = (events.index(e) for e in compactions)
+        calls = [i for i, e in enumerate(events) if e["type"] == "tool.call"]
+        assert any(i < begin for i in calls)
+        assert any(i > end for i in calls)
+    steps = [json.loads(line) for line in (scenario / "script.jsonl").read_text().splitlines()]
+    expected = {c["arguments"]["title"]: c["arguments"]["content"].encode()
+                for step in steps for c in step.get("calls", [])
+                if c["name"] == "workspace_write_file"}
+    artifacts = {a["title"]: a for a in out["artifacts"]}
+    assert artifacts.keys() == expected.keys()
+    for title, content in expected.items():
+        assert await stack.content(artifacts[title]["id"]) == content
