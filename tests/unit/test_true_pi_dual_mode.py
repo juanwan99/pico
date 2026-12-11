@@ -412,3 +412,116 @@ def test_pi_wire_gemini_backup_under_gpt_primary() -> None:
     wire = {"openai_brain": True, "openai_overlay": True}
     assert pi_wire("gemini-3.8-flash", thinking_on=False, **wire) == ("openai-completions", "low")
     assert pi_wire("grok-4.6", thinking_on=False, **wire) == ("openai-responses", "low")
+
+
+@pytest.mark.parametrize("model", ["gpt-5.6-sol", "gemini-3.8-flash", "deepseek-flash"])
+@pytest.mark.parametrize("entry", ["sidebar", "workbench", "sidebar_box"])
+@pytest.mark.parametrize("deep", [False, True])
+@pytest.mark.parametrize("effort", [None, "", "low", "medium", "high", "none", "off"])
+@pytest.mark.asyncio
+async def test_request_thinking_runtime_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    model: str, entry: str, deep: bool, effort: str | None,
+) -> None:
+    """#1619: real runtime construction, argv, models.json and Gemini proxy wire.
+
+    Only the model process is fake; the runtime chooses the transport arguments.
+    No keys or upstream calls. Each request starts with fresh caps.
+    """
+    from app.openai_compat import (
+        ChatCompletionRequest,
+        _caps_with_request_thinking,
+        _caps_with_sidebar,
+        _thinking_override,
+    )
+    from app.ws_proxy_router import gemini_thinking_body
+    from pico_orchestrator.provider import ProviderConfig
+    from pico_orchestrator.true_pi import runtime
+
+    body = ChatCompletionRequest.model_validate({
+        "messages": [], **({"reasoning_effort": effort} if effort is not None else {}),
+    })
+    caps = _caps_with_request_thinking(
+        RunCaps(thinking_on=deep, backend_model=model, edu_sidebar=entry == "sidebar"),
+        _thinking_override(body.reasoning_effort),
+    )
+    caps = _caps_with_sidebar(
+        caps, edu_sidebar=entry != "workbench", box_turn=entry == "sidebar_box",
+    )
+    captured: list[SubprocessTransport] = []
+
+    def make_transport(**kwargs: Any) -> FakeTransport:
+        real = SubprocessTransport(**kwargs, binary="pi", ext=Path("/pico/tools.ts"))
+        captured.append(real)
+        fake = FakeTransport(scripted=[{"type": "agent_start"}, {"type": "agent_end"}],
+                             assistant_text="正常回答")
+        fake.prepare_agent_home = real.prepare_agent_home
+        return fake
+
+    cfg = ProviderConfig(name="deepseek", api_key="test-only",
+                         base_url="http://127.0.0.1:3000/v1", model=model)
+    monkeypatch.setattr(runtime, "resolve_provider", lambda: cfg)
+    monkeypatch.setattr(runtime, "SubprocessTransport", make_transport)
+    monkeypatch.setattr(runtime, "box_mode_for", lambda *a, **kw: False)
+    monkeypatch.setattr(runtime, "persist_memory_dir", lambda **kw: None)
+    monkeypatch.setattr(runtime, "want_plan_mode_extension", lambda **kw: False)
+
+    async def emit(_kind: str, _payload: dict[str, Any]) -> None:
+        pass
+
+    result = await runtime._run_true_pi_once(
+        prompt="普通请求", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+        caps=caps, session_dir=tmp_path, run_id="request-wire",
+    )
+    assert result.status == "succeeded", result.error
+    assert result.final_text == "正常回答"
+    transport, = captured
+    thinking_on = (deep if effort in (None, "") else effort not in {"none", "off"})
+    if entry == "sidebar":
+        thinking_on = False
+    level = "off" if effort in {"none", "off"} else "high" if thinking_on else "low"
+    # Full argv snapshot: no field / named levels must remain byte-for-byte stable.
+    assert transport.spawn_command() == [
+        "pi", "--mode", "rpc", "--no-builtin-tools", "--no-context-files",
+        "--no-extensions", "--session-dir", str(tmp_path), "--provider", "openai",
+        "--model", model, "--thinking", level, "-e", "/pico/tools.ts",
+    ]
+    doc = json.loads((tmp_path / "pi-agent/models.json").read_text())
+    block = doc["providers"]["openai"]
+    model_entry = block["models"][0]
+    if model.startswith("gpt"):
+        assert block["api"] == "openai-responses"
+        assert model_entry["thinkingLevelMap"][level] == (
+            "none" if level == "off" else "medium"
+        )
+    elif model.startswith("gemini"):
+        assert block["api"] == "openai-completions"
+        effort_wire = model_entry["thinkingLevelMap"][level]
+        payload = json.dumps({"model": model, "reasoning_effort": effort_wire}).encode()
+        upstream = json.loads(gemini_thinking_body("chat/completions", payload))
+        assert upstream == {
+            "model": model, "reasoning_effort": "none" if level == "off" else level,
+            "extra_body": {"google": {"thinking_config": {
+                "thinking_level": "minimal" if level == "off" else level,
+            }}},
+        }
+    else:
+        # Pi's existing DeepSeek compat emits thinking.type=disabled for off;
+        # off is deliberately absent from its enabled-level map.
+        assert model_entry["compat"]["thinkingFormat"] == "deepseek"
+        assert "off" not in model_entry["thinkingLevelMap"]
+        assert model_entry["thinkingLevelMap"] == {
+            "minimal": "low", "low": "low", "medium": "high",
+            "high": "high", "xhigh": "max",
+        }
+
+
+def test_responses_only_off_changes() -> None:
+    entry = true_pi_models_document(
+        provider="openai", model="gpt-5.6-sol", max_context=128000, max_tokens=8000,
+        api="openai-responses",
+    )["providers"]["openai"]["models"][0]
+    assert entry["thinkingLevelMap"] == {
+        "off": "none", "minimal": "medium", "low": "medium", "medium": "medium",
+        "high": "medium", "xhigh": "medium",
+    }

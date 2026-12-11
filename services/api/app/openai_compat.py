@@ -86,8 +86,8 @@ class ChatCompletionRequest(BaseModel):
     pico_plan: bool = False
     tools: list[Any] | None = None
     allowed_tools: list[str] | None = None
-    # OpenAI-standard per-request knob (#1183). "none" turns thinking off on
-    # the wire for both the direct path and Pi; a named level turns it on;
+    # OpenAI-standard per-request knob (#1183). "none" selects explicit off on
+    # Pi and the existing direct off policy; a named level turns it on;
     # absent = the lane decides (LAW #865).
     reasoning_effort: str | None = None
 
@@ -951,13 +951,13 @@ def _thinking_override(reasoning_effort: str | None) -> bool | None:
 
 
 def _caps_with_request_thinking(caps: Any, override: bool | None) -> Any:
-    """Apply the request's thinking choice onto RunCaps (Pi path). Runs before
-    the sidebar rule so the rail still wins (it only paints content)."""
-    if override is None or bool(getattr(caps, "thinking_on", False)) == override:
+    """Keep the explicit request choice alongside the lane boolean (Pi path).
+    The sidebar rule still applies its fast lane without losing explicit off."""
+    if override is None:
         return caps
     from dataclasses import replace as _dc_replace
 
-    return _dc_replace(caps, thinking_on=override)
+    return _dc_replace(caps, thinking_on=override, thinking_override=override)
 
 
 def _direct_thinking(*, json_only: bool, override: bool | None) -> bool | None:
@@ -970,9 +970,8 @@ def _direct_thinking(*, json_only: bool, override: bool | None) -> bool | None:
 
 
 def _caps_with_sidebar_thinking(caps: Any, *, edu_sidebar: bool) -> Any:
-    """Edu rail only paints `content`. Thinking stays in reasoning_content, so
-    the school placeholder 正在想 never clears. Sidebar turns thinking off;
-    workbench GPT still thinks (LAW #865).
+    """Edu rail only paints `content`, so it keeps the fast lane boolean.
+    Explicit none/off remains in thinking_override; absent keeps Pi's low level.
     """
     if not edu_sidebar or not getattr(caps, "thinking_on", False):
         return caps
@@ -1895,7 +1894,10 @@ async def chat_completions(
         )
     # Lesson-prep rail (edu-core#5685): Pi works in the box with its own hands only.
     box_turn = sidebar_box(edu_sidebar=edu_sidebar, json_only=json_only, entry=entry)
-    thinking_override = None if trial_model else _thinking_override(body.reasoning_effort)
+    thinking_override = _thinking_override(body.reasoning_effort)
+    if trial_model and thinking_override is True:
+        # Trials retain their named-level policy, but explicit none/off is universal.
+        thinking_override = None
     direct_thinking = (
         False if trial_model else _direct_thinking(json_only=json_only, override=thinking_override)
     )
