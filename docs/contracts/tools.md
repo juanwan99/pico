@@ -100,6 +100,8 @@ Pico half of edu-core#604 (壳级拟议层). Visible **only** on a sidebar Pi tu
 
 The batch action contract comes from edu-core `contracts/agent/sidebar-proposal-tool.schema.json` at commit `c577e4b60`. Changes to either contract must be kept in sync.
 
+Pico keeps the shared `text` and `action` definitions unchanged. At `actions.items`, Pico also requires nonblank text elements when a `ctl.click` action supplies an array in `params.rows`. A numeric row count remains a business parameter as described in edu-core `docs/PAGE-CONTROLS.md` §6.3.
+
 Step B accepts the closed parameter object `{ "actions": [...] }` alongside the legacy single-action input. Each action is validated and staged independently in request order. `proposal_call()` exposes only the newly staged batch actions for the later response wiring step.
 
 **Arguments:** `{ "affordance_id": string, "params"?: object, "label"?: string }`  

@@ -17,8 +17,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from jsonschema import Draft202012Validator
-
 from pico_orchestrator.gateway import Principal, ToolError, ToolSpec
 
 TOOL_NAME = "propose_page_mutation"
@@ -27,10 +25,8 @@ _MAX_MUTATIONS = 200
 _MAX_LABEL = 120
 _MAX_PARAMS_CHARS = 20_000
 _ACTIONS_SCHEMA_PATH = (
-    Path(__file__).resolve().parents[3] / "packages" / "contracts" / "schemas" / "page-mutation-actions.schema.json"
+    Path(__file__).resolve().parents[3] / "packages/contracts/schemas/page-mutation-actions.schema.json"
 )
-_ACTIONS_SCHEMA = json.loads(_ACTIONS_SCHEMA_PATH.read_text(encoding="utf-8"))
-_ACTIONS_VALIDATOR = Draft202012Validator(_ACTIONS_SCHEMA)
 
 TOOL_DESCRIPTION = (
     "Propose one change to the school page open on the left (fill / tick / click). "
@@ -142,22 +138,17 @@ def _required_keys(row: dict[str, Any]) -> list[str]:
 
 
 def _schema_error_message(error: Any) -> str:
-    """Prefer a nested required-property message to jsonschema's generic ``not`` text."""
-    for child in error.context:
-        if child.validator == "required":
-            return child.message
-    if error.validator == "propertyNames" and error.path and error.path[-1] == "params":
+    """Identify the offending field relative to this action."""
+    if "propertyNames" in error.schema_path and isinstance(error.instance, str):
         return f"params 不得包含 {error.instance}"
     if error.validator == "not" and isinstance(error.instance, dict):
-        if error.path and error.path[-1] == "params":
-            for key in ("object", "action", "do", "stale_check"):
-                if key in error.instance:
-                    return f"params 不得包含 {key}"
         params = error.instance.get("params")
         if isinstance(params, dict):
             for key in ("rows", "cells"):
                 if key in error.instance and key in params:
                     return f"{key} 不能同时出现在顶层和 params"
+    if error.path:
+        return f"{error.json_path.removeprefix('$.')}：{error.message}"
     return error.message
 
 
@@ -219,17 +210,24 @@ class PageMutationBook:
         if not isinstance(actions, list) or not actions:
             raise ToolError("tool.invalid_arguments", "actions 必须是非空数组。")
 
+        # Sandbox and office images import the legacy tool without packages/contracts.
+        from jsonschema import Draft202012Validator
+
+        schema = json.loads(_ACTIONS_SCHEMA_PATH.read_text(encoding="utf-8"))
+        validator = Draft202012Validator(schema).evolve(
+            schema=schema["properties"]["actions"]["items"]
+        )
         results: list[dict[str, Any]] = []
         staged = 0
         for action in actions:
             key = action.get("idempotency_key") if isinstance(action, dict) else None
-            errors = list(_ACTIONS_VALIDATOR.iter_errors({"actions": [action]}))
-            if errors:
+            error = next(validator.iter_errors(action), None)
+            if error is not None:
                 results.append(
                     {
                         "idempotency_key": key,
                         "staged": False,
-                        "reason": f"该项不符合提案合同：{_schema_error_message(errors[0])}",
+                        "reason": f"该项不符合提案合同：{_schema_error_message(error)}",
                     }
                 )
                 continue
@@ -271,7 +269,8 @@ class PageMutationBook:
                 None,
             )
             if existing is not None:
-                if existing == action:
+                # JSON equality ignores object key order but distinguishes false from 0.
+                if Draft202012Validator({"const": existing}).is_valid(action):
                     results.append({"idempotency_key": key, "staged": False, "reason": "已在提案里"})
                 else:
                     results.append(
@@ -300,11 +299,17 @@ class PageMutationBook:
                 result["direct"] = True
             results.append(result)
 
+        direct = sum(item.get("direct") is True for item in results)
+        note = f"本次新增 {staged} 项提案。" if staged else "本次没有新增提案，请查看逐项原因。"
+        if direct:
+            note += f"{direct} 项由左边页面直接办理，不出确认条。"
+        if staged > direct:
+            note += f"{staged - direct} 项等老师在左边确认，未确认前这部分不会执行。"
         return {
             "staged": staged,
             "count": len(self.mutations) + len(self.proposal_actions),
             "results": results,
-            "note": "已逐项记入提案，等老师在左边确认；未确认前学校什么都没改。",
+            "note": note,
         }
 
     def propose(self, args: dict[str, Any]) -> dict[str, Any]:

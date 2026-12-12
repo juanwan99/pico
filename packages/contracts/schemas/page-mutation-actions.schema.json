@@ -9,7 +9,19 @@
     "actions": {
       "type": "array",
       "minItems": 1,
-      "items": {"$ref": "#/$defs/action"}
+      "items": {
+        "$ref": "#/$defs/action",
+        "if": {"properties": {"command": {"const": "ctl.click"}}},
+        "then": {
+          "properties": {
+            "params": {
+              "properties": {
+                "rows": {"items": {"$ref": "#/$defs/text"}}
+              }
+            }
+          }
+        }
+      }
     }
   },
   "$defs": {
