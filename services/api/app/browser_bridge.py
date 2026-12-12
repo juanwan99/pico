@@ -1,0 +1,248 @@
+"""Thin WebSocket bridge between the teacher's extension and the Pi browser client."""
+
+from __future__ import annotations
+
+import asyncio
+import hmac
+import inspect
+import secrets
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from pico_orchestrator.true_pi.runner import runner_token
+
+from app.db import session_factory
+from app.edu_sso import WebTicket, consume_browser_ticket
+from app.loopback import request_on_loopback_socket
+from app.settings import Settings, get_settings
+
+router = APIRouter()
+
+DisconnectCallback = Callable[[str], Awaitable[None] | None]
+
+
+@dataclass
+class ConnectionRecord:
+    connection_id: str
+    school_id: str
+    membership_id: str
+    established_at: datetime
+    plugin: WebSocket
+    disconnect_callback: DisconnectCallback | None = None
+    state: str = "connected"
+    engine: WebSocket | None = None
+    pending: asyncio.Queue[dict[str, Any]] = field(default_factory=asyncio.Queue)
+
+    @property
+    def status(self) -> str:
+        return self.state
+
+
+class BrowserBridgeRegistry:
+    """One-process ownership table for extension and internal CDP sockets."""
+
+    def __init__(self) -> None:
+        self._connections: dict[str, ConnectionRecord] = {}
+        self._by_principal: dict[tuple[str, str], str] = {}
+        self._lock = asyncio.Lock()
+
+    def clear(self) -> None:
+        self._connections.clear()
+        self._by_principal.clear()
+
+    def connection_for(self, school_id: str, membership_id: str) -> ConnectionRecord | None:
+        connection_id = self._by_principal.get((school_id, membership_id))
+        return self._connections.get(connection_id) if connection_id else None
+
+    def get(self, connection_id: str) -> ConnectionRecord | None:
+        return self._connections.get(connection_id)
+
+    def set_disconnect_callback(
+        self, connection_id: str, callback: DisconnectCallback | None
+    ) -> bool:
+        record = self._connections.get(connection_id)
+        if record is None or record.state != "connected":
+            return False
+        record.disconnect_callback = callback
+        return True
+
+    async def register(
+        self,
+        ticket: WebTicket,
+        plugin: WebSocket,
+        disconnect_callback: DisconnectCallback | None = None,
+    ) -> ConnectionRecord:
+        record = ConnectionRecord(
+            connection_id=secrets.token_urlsafe(18),
+            school_id=ticket.school_id,
+            membership_id=ticket.membership_id,
+            established_at=datetime.now(UTC),
+            plugin=plugin,
+            disconnect_callback=disconnect_callback,
+        )
+        old: ConnectionRecord | None = None
+        async with self._lock:
+            old_id = self._by_principal.get((record.school_id, record.membership_id))
+            if old_id:
+                old = self._connections.get(old_id)
+                if old is not None:
+                    old.state = "replaced"
+            self._connections[record.connection_id] = record
+            self._by_principal[(record.school_id, record.membership_id)] = record.connection_id
+        if old is not None:
+            if old.engine is not None:
+                await old.engine.close(code=4001, reason="replaced by new connection")
+            await old.plugin.close(code=4001, reason="replaced by new connection")
+            await self._notify(old, "replaced")
+        return record
+
+    async def attach_engine(
+        self, connection_id: str, school_id: str, membership_id: str, engine: WebSocket
+    ) -> tuple[ConnectionRecord | None, str | None]:
+        async with self._lock:
+            record = self._connections.get(connection_id)
+            if record is None or record.state != "connected":
+                return None, "bridge.no_connection"
+            if (record.school_id, record.membership_id) != (school_id, membership_id):
+                return None, "auth.principal_mismatch"
+            if record.engine is not None:
+                return None, "bridge.engine_busy"
+            record.engine = engine
+            return record, None
+
+    async def detach_engine(self, record: ConnectionRecord, engine: WebSocket) -> None:
+        async with self._lock:
+            if record.engine is engine:
+                record.engine = None
+
+    async def plugin_disconnected(self, record: ConnectionRecord, reason: str) -> None:
+        async with self._lock:
+            if record.state != "connected":
+                return
+            record.state = "disconnected"
+            key = (record.school_id, record.membership_id)
+            if self._by_principal.get(key) == record.connection_id:
+                self._by_principal.pop(key, None)
+            engine = record.engine
+            record.engine = None
+        if engine is not None:
+            await engine.close(code=4000, reason="browser plugin disconnected")
+        await self._notify(record, reason)
+
+    async def _notify(self, record: ConnectionRecord, reason: str) -> None:
+        callback = record.disconnect_callback
+        if callback is None:
+            return
+        result = callback(reason)
+        if inspect.isawaitable(result):
+            await result
+
+
+registry = BrowserBridgeRegistry()
+
+
+async def _reject(websocket: WebSocket, code: str, message: str, close_code: int = 4403) -> None:
+    await websocket.close(code=close_code, reason=f"{code}: {message}")
+
+
+def _origin_allowed(websocket: WebSocket, settings: Settings) -> bool:
+    origin = websocket.headers.get("origin")
+    return bool(origin and origin in settings.browser_extension_origin_list)
+
+
+def _internal_allowed(websocket: WebSocket) -> bool:
+    expected = runner_token()
+    got = websocket.headers.get("x-pico-runner-token") or ""
+    return bool(expected) and hmac.compare_digest(got, expected) and request_on_loopback_socket(websocket)
+
+
+async def _send_message(websocket: WebSocket, message: dict[str, Any]) -> None:
+    if message.get("bytes") is not None:
+        await websocket.send_bytes(message["bytes"])
+    elif message.get("text") is not None:
+        await websocket.send_text(message["text"])
+
+
+async def _relay_plugin(record: ConnectionRecord) -> None:
+    while True:
+        message = await record.plugin.receive()
+        if message.get("type") == "websocket.disconnect":
+            return
+        engine = record.engine
+        if engine is None:
+            await record.pending.put(message)
+        else:
+            await _send_message(engine, message)
+
+
+async def _relay_engine(record: ConnectionRecord, engine: WebSocket) -> None:
+    while True:
+        message = await record.pending.get() if not record.pending.empty() else await engine.receive()
+        if message.get("type") == "websocket.disconnect":
+            return
+        await _send_message(record.plugin, message)
+
+
+@router.websocket("/v1/browser-bridge/ws")
+async def browser_bridge_ws(
+    websocket: WebSocket,
+    ticket: str | None = Query(default=None),
+    settings: Settings = Depends(get_settings),
+) -> None:
+    if not settings.browser_extension_origin_list:
+        await _reject(websocket, "bridge.disabled", "browser extension origins are not configured")
+        return
+    if not _origin_allowed(websocket, settings):
+        await _reject(websocket, "auth.origin_denied", "extension origin is not allowed")
+        return
+    if not ticket:
+        await _reject(websocket, "auth.missing", "ticket required", close_code=4401)
+        return
+    factory = session_factory()
+    async with factory() as session:
+        try:
+            parsed = await consume_browser_ticket(ticket, session, settings)
+        except HTTPException as exc:
+            detail = exc.detail if isinstance(exc.detail, dict) else {}
+            await _reject(
+                websocket,
+                str(detail.get("code") or "auth.invalid"),
+                str(detail.get("message") or "invalid ticket"),
+                close_code=4401,
+            )
+            return
+    await websocket.accept()
+    record = await registry.register(parsed, websocket)
+    try:
+        await _relay_plugin(record)
+    except WebSocketDisconnect:
+        pass  # swallow-ok: peer close is the normal WebSocket disconnect path
+    finally:
+        await registry.plugin_disconnected(record, "disconnected")
+
+
+@router.websocket("/internal/browser-bridge/cdp/{connection_id}")
+async def browser_bridge_cdp(websocket: WebSocket, connection_id: str) -> None:
+    if not _internal_allowed(websocket):
+        await _reject(websocket, "auth.denied", "internal bridge token required", close_code=4401)
+        return
+    school_id = (websocket.headers.get("x-pico-school-id") or "").strip()
+    membership_id = (websocket.headers.get("x-pico-membership-id") or "").strip()
+    if not school_id or not membership_id:
+        await _reject(websocket, "auth.principal_required", "school and membership are required")
+        return
+    engine = websocket
+    record, error = await registry.attach_engine(connection_id, school_id, membership_id, engine)
+    if error:
+        await _reject(websocket, error, "connection is unavailable")
+        return
+    await websocket.accept()
+    try:
+        await _relay_engine(record, engine)
+    except WebSocketDisconnect:
+        pass  # swallow-ok: peer close is the normal WebSocket disconnect path
+    finally:
+        await registry.detach_engine(record, engine)
