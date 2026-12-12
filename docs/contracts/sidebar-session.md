@@ -89,8 +89,8 @@ status frame is:
 `attempt` starts at 2, and `wait_s` is the delay before that attempt. The frame
 does not expose a model, URL, or other internal detail. The current pass-through
 helper owns retrying inside `ws_proxy_router._stream` and exposes no stream
-callback, so this version does not emit `pico_retry`; that wiring is a separate
-follow-up card. Existing clients may ignore both top-level fields.
+callback, so this version does not emit `pico_retry`; that wiring is tracked in
+#1672. Existing clients may ignore both top-level fields.
 
 ## 4. Left-page table reads
 

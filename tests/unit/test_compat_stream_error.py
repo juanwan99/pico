@@ -66,12 +66,10 @@ def test_box_error_chunk_carries_pico_error(tmp_path, monkeypatch) -> None:
     assert set(chunks[0]["pico_error"]) == {"code", "retryable", "owner"}
     from app.openai_compat import _failure_response
 
-    expected = json.loads(
-        _failure_response("upstream failed", status="failed", run_id="r").body
-    )["error"]
-    assert chunks[0]["pico_error"] == {
-        key: expected[key] for key in ("code", "retryable", "owner")
-    }
+    expected = json.loads(_failure_response("upstream failed", status="failed", run_id="r").body)[
+        "error"
+    ]
+    assert chunks[0]["pico_error"] == {key: expected[key] for key in ("code", "retryable", "owner")}
 
 
 def test_direct_stream_error_keeps_text_and_adds_pico_error(tmp_path, monkeypatch) -> None:
@@ -95,15 +93,16 @@ def test_direct_stream_error_keeps_text_and_adds_pico_error(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize(
-    ("final_text", "error", "code"),
+    ("final_text", "error", "code", "retryable"),
     [
-        ("已有正文", "timeout", "timeout"),
-        ("", "output exhausted", "output.truncated"),
-        ("", "empty model output: thinking used the whole token budget", None),
+        ("已有正文", "timeout", "timeout", False),
+        ("", "output exhausted", "output.truncated", False),
+        ("", "empty model output: thinking used the whole token budget", None, False),
+        ("已有正文", "upstream failed", None, True),
     ],
 )
 def test_failed_box_turn_carries_pico_error_with_or_without_text(
-    tmp_path, monkeypatch, final_text: str, error: str, code: str | None
+    tmp_path, monkeypatch, final_text: str, error: str, code: str | None, retryable: bool
 ) -> None:
     response = _compat_stream(
         tmp_path,
@@ -117,9 +116,29 @@ def test_failed_box_turn_carries_pico_error_with_or_without_text(
     expected = json.loads(
         _failure_response(error, status="failed", run_id="r", run_code=code).body
     )["error"]
-    assert chunks[0]["pico_error"] == {
-        key: expected[key] for key in ("code", "retryable", "owner")
-    }
+    assert chunks[0]["pico_error"] == {key: expected[key] for key in ("code", "retryable", "owner")}
+    assert chunks[0]["pico_error"]["retryable"] is retryable
+
+
+def test_box_wall_timeout_error_is_not_retryable_and_keeps_plain_text(
+    tmp_path, monkeypatch
+) -> None:
+    response = _compat_stream(tmp_path, monkeypatch, RuntimeError("true pi timeout after 600s"))
+    chunks = _error_chunks(response)
+    assert len(chunks) == 1
+    assert not chunks[0]["choices"][0]["delta"]["content"].startswith("【错误】")
+    assert chunks[0]["pico_error"]["retryable"] is False
+    assert chunks[0]["pico_error"]["owner"] == "budget_limit"
+
+
+def test_cancelled_box_turn_has_no_pico_error(tmp_path, monkeypatch) -> None:
+    response = _compat_stream(
+        tmp_path,
+        monkeypatch,
+        RunResult(status="cancelled", final_text="", error="cancelled", code="cancelled"),
+    )
+    assert response.status_code == 200
+    assert _error_chunks(response) == []
 
 
 def test_normal_box_stream_has_no_failure_fields(tmp_path, monkeypatch) -> None:

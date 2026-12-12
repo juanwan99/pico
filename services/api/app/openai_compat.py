@@ -3224,10 +3224,13 @@ async def chat_completions(
                     has_file = await _deliverable()
                     raw = str(payload)
                     msg = user_message_for_error(raw, has_deliverable=has_file)
-                    prefix = "" if is_wall_timeout_code(None, raw) else "【错误】"
+                    wall = is_wall_timeout_code(None, raw)
+                    prefix = "" if wall else "【错误】"
                     yield chunk(
                         {"content": f"{prefix}{msg}"},
-                        extra=_pico_error_extra(raw, status="failed"),
+                        extra=_pico_error_extra(
+                            raw, status="failed", run_code="timeout" if wall else None
+                        ),
                     )
                     break
                 elif kind == "done":
