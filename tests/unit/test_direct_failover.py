@@ -1,7 +1,9 @@
-"""Direct path (exam grading, sidebar chat) falls to the next model on a dead relay (#1248)."""
+"""Direct failover (#1248), with model-pinned exam transcription/scoring (#1630/#1643)."""
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +17,7 @@ AIPROXY_400 = (
 BAD_REQUEST = "Error code: 400 - {'error': {'type': 'invalid_request_error'}}"
 
 
-def _err(text: str, status: int = 400) -> Exception:
+def _err(text: str, status: int | None = 400) -> Exception:
     exc = RuntimeError(text)
     exc.status_code = status  # type: ignore[attr-defined]
     return exc
@@ -203,3 +205,165 @@ async def test_unknown_primary_error_gets_one_backup(monkeypatch: pytest.MonkeyP
     out = [p async for p in stream_chat("hi", model="pico-fast", thinking=False)]
     assert out == ["ok"]
     assert calls[-1][1]["model"] == "gemini-3.8-flash"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pico-ocr", "pico-ocr-verify"])
+@pytest.mark.parametrize(
+    ("status", "error", "verify_attempts"),
+    [
+        (500, "500 internal server error", 3),
+        (502, "502 bad gateway", 3),
+        (503, "503 service unavailable", 3),
+        (503, "503 no available channel for model", 1),
+        (None, "no available channel for model", 1),
+        (400, AIPROXY_400, 3),
+    ],
+)
+async def test_ocr_lanes_retry_without_switching_models(
+    monkeypatch: pytest.MonkeyPatch, lane: str, status: int | None, error: str,
+    verify_attempts: int,
+) -> None:
+    from pico_orchestrator import upstream
+
+    _setup(monkeypatch, "deepseek-flash,grok-4.6")
+    monkeypatch.setenv("PICO_OCR_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("PICO_OCR_VERIFY_MODEL", "gemini-3.8-flash")
+    calls: list[str] = []
+    failures: list[Exception] = []
+
+    async def create(**kwargs):
+        calls.append(kwargs["model"])
+        exc = _err(error, status)
+        failures.append(exc)
+        raise exc
+
+    api = SimpleNamespace(create=create)
+    monkeypatch.setattr(
+        "pico_orchestrator.provider._llm_client",
+        lambda _cfg: SimpleNamespace(chat=SimpleNamespace(completions=api), responses=api),
+    )
+    with pytest.raises(RuntimeError) as raised:
+        [p async for p in stream_chat("转写", model=lane, thinking=False)]
+    attempts = upstream.CALL_BUDGET if lane == "pico-ocr" else verify_attempts
+    assert calls == ["gemini-3.8-flash"] * attempts
+    assert raised.value.__cause__ is failures[-1]
+    assert upstream.stats()["inflight"] == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("lane", ["pico-fast", "pico-ocr"])
+@pytest.mark.parametrize("school", [None, "school-a"])
+async def test_personal_provider_failure_keeps_its_existing_behavior(
+    monkeypatch: pytest.MonkeyPatch, lane: str, school: str | None,
+) -> None:
+    from pico_orchestrator.grading_models import grading_scope
+    from pico_orchestrator.provider import ProviderConfig, personal_provider_scope
+    from pico_orchestrator.user_errors import PERSONAL_ENDPOINT_ERROR_TAG
+
+    _setup(monkeypatch, "deepseek-flash,gemini-3.8-flash")
+    calls: list[str] = []
+
+    async def create(**kwargs):
+        calls.append(kwargs["model"])
+        raise _err("no available channel for model", 503)
+
+    api = SimpleNamespace(create=create)
+    monkeypatch.setattr(
+        "pico_orchestrator.provider._llm_client",
+        lambda _cfg: SimpleNamespace(chat=SimpleNamespace(completions=api)),
+    )
+    cfg = ProviderConfig("personal", "sk-personal", "https://example.test/v1", "own-model")
+    with (
+        grading_scope(school), personal_provider_scope(cfg),
+        pytest.raises(RuntimeError, match=PERSONAL_ENDPOINT_ERROR_TAG),
+    ):
+        [p async for p in stream_chat("hi", model=lane, thinking=False)]
+    assert calls == ["own-model"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scorer", ["gpt-6.1-terra", "gemini-3.8-flash"])
+@pytest.mark.parametrize(
+    ("status", "error"),
+    [
+        (500, "500 internal server error"),
+        (502, "502 bad gateway"),
+        (503, "503 service unavailable"),
+        (503, "503 no available channel for model"),
+        (None, "no available channel for model"),
+        (400, AIPROXY_400),
+    ],
+)
+@pytest.mark.parametrize("recover", [False, True])
+async def test_grading_score_retries_only_configured_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, scorer: str,
+    status: int | None, error: str, recover: bool,
+) -> None:
+    from pico_orchestrator import brain_ha, upstream
+    from pico_orchestrator.grading_models import grading_scope
+
+    _setup(monkeypatch, "deepseek-flash,grok-4.6")
+    path = tmp_path / "grading-models.json"
+    path.write_text(json.dumps({"default": {"score": scorer}}))
+    monkeypatch.setenv("PICO_GRADING_MODELS_PATH", str(path))
+    finish: dict = {}
+    calls: list[tuple[str, str | None]] = []
+    failures: list[Exception] = []
+
+    async def create(**kwargs):
+        calls.append((kwargs["model"], finish.get("model")))
+        if recover and len(calls) == upstream.CALL_BUDGET:
+            if kwargs["model"].startswith("gpt-"):
+                return _Stream([SimpleNamespace(type="response.output_text.delta", delta="ok")])
+            choice = SimpleNamespace(delta=SimpleNamespace(content="ok"), finish_reason="stop")
+            return _Stream([SimpleNamespace(usage=None, choices=[choice])])
+        exc = _err(error, status)
+        failures.append(exc)
+        raise exc
+
+    api = SimpleNamespace(create=create)
+    monkeypatch.setattr(
+        "pico_orchestrator.provider._llm_client",
+        lambda _cfg: SimpleNamespace(chat=SimpleNamespace(completions=api), responses=api),
+    )
+    with grading_scope("school-a"):
+        gen = stream_chat("评分", model="pico-fast", thinking=False, finish_out=finish)
+        if recover:
+            assert [p async for p in gen] == ["ok"]
+        else:
+            with pytest.raises(RuntimeError) as raised:
+                [p async for p in gen]
+            assert raised.value.__cause__ is failures[-1]
+    assert calls == [(scorer, scorer)] * upstream.CALL_BUDGET
+    assert finish["model"] == scorer
+    assert not brain_ha.down_models()
+    assert upstream.stats()["inflight"] == {}
+
+
+@pytest.mark.asyncio
+async def test_grading_score_does_not_fall_from_kimi_to_deepseek(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from pico_orchestrator import upstream
+    from pico_orchestrator.grading_models import grading_scope
+
+    _setup(monkeypatch, "deepseek-flash")
+    monkeypatch.setenv("PICO_MODEL_PROVIDER", "kimi")
+    monkeypatch.setenv("KIMI_API_KEY", "sk-kimi")
+    path = tmp_path / "grading-models.json"
+    path.write_text(json.dumps({"default": {"score": "kimi-k2.6"}}))
+    monkeypatch.setenv("PICO_GRADING_MODELS_PATH", str(path))
+    calls: list[tuple[str, str]] = []
+
+    def client(cfg):
+        async def create(**kwargs):
+            calls.append((cfg.name, kwargs["model"]))
+            raise _err("401 invalid api key", 401)
+
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    monkeypatch.setattr("pico_orchestrator.provider._llm_client", client)
+    with grading_scope("school-a"), pytest.raises(RuntimeError):
+        [p async for p in stream_chat("评分", model="pico-fast", thinking=False)]
+    assert calls == [("kimi", "kimi-k2.6")] * upstream.CALL_BUDGET
