@@ -189,9 +189,7 @@ class SandboxSession:
     def human_copy(self) -> str:
         if self.kind == "files":
             return PERSIST_COPY
-        if self.kind != "browser":
-            return HUMAN_OFFICE_COPY
-        return f"{HUMAN_LOGIN_COPY} {browser_session_lifetime_copy()}"
+        return HUMAN_OFFICE_COPY if self.kind != "browser" else HUMAN_LOGIN_COPY
 
     def window_meta(self) -> list[dict[str, str]]:
         out: list[dict[str, str]] = []
@@ -224,7 +222,6 @@ def isolation_tuple(school_id: str, membership_id: str, run_id: str | None) -> t
 
 def browser_session_lifetime_copy() -> str:
     return f"一轮结束后会话仍保留，闲置超过 {SESSION_TTL_S} 秒后关闭。"
-
 
 
 def redact_secrets(payload: dict[str, Any], secret_fields: set[str] | None = None) -> dict[str, Any]:
@@ -398,35 +395,36 @@ class SandboxRuntime:
     def _public_meta(self, sess: SandboxSession, **extra: Any) -> dict[str, Any]:
         disk = owner_disk_meta(sess.school_id, sess.membership_id)
         persist_note = PERSIST_COPY if sess.kind == "files" else sess.human_copy()
-        payload = {
-            "ok": True,
-            "session_id": sess.session_id,
-            "workspace_id": sess.workspace_id,
-            "url": sess.url,
-            "title": sess.title,
-            "h1": sess.h1,
-            "kind": sess.kind,
-            "engine": sess.engine_name(),
-            "view_path": f"/v1/sandbox/sessions/{sess.session_id}/view",
-            "human_copy": persist_note,
-            "windows": sess.window_meta(),
-            "focused_window_id": sess.focused_id,
-            "files": disk.get("files") or [{"name": name} for name in self._file_names(sess)],
-            "persist": True,
-            "disk_bytes": disk.get("disk_bytes"),
-            "disk_quota_bytes": disk.get("disk_quota_bytes"),
-            "byte_size": len(sess.screenshot_png),
-            "mime": "image/png",
-            "has_text_input": sess.has_text_input,
-            "has_password_input": sess.has_password_input,
-            "human_hold": sess.human_hold,
-            "ai_acting": not sess.human_hold
-            and time.time() - sess.ai_acted_at < AI_ACTING_S,
-            **extra,
-        }
-        if sess.kind == "browser":
-            payload["session_ttl_seconds"] = SESSION_TTL_S
-        return redact_secrets(payload, sess.secret_fields)
+        return redact_secrets(
+            {
+                "ok": True,
+                "session_id": sess.session_id,
+                "workspace_id": sess.workspace_id,
+                "url": sess.url,
+                "title": sess.title,
+                "h1": sess.h1,
+                "kind": sess.kind,
+                "engine": sess.engine_name(),
+                "view_path": f"/v1/sandbox/sessions/{sess.session_id}/view",
+                "human_copy": persist_note,
+                "windows": sess.window_meta(),
+                "focused_window_id": sess.focused_id,
+                "files": disk.get("files") or [{"name": name} for name in self._file_names(sess)],
+                "persist": True,
+                "disk_bytes": disk.get("disk_bytes"),
+                "disk_quota_bytes": disk.get("disk_quota_bytes"),
+                "byte_size": len(sess.screenshot_png),
+                "mime": "image/png",
+                "has_text_input": sess.has_text_input,
+                "has_password_input": sess.has_password_input,
+                "human_hold": sess.human_hold,
+                "ai_acting": not sess.human_hold
+                and time.time() - sess.ai_acted_at < AI_ACTING_S,
+                **({"session_ttl_seconds": SESSION_TTL_S} if sess.kind == "browser" else {}),
+                **extra,
+            },
+            sess.secret_fields,
+        )
 
     async def open_session(
         self,
