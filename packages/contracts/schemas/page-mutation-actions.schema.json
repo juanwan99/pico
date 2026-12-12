@@ -16,7 +16,10 @@
           "properties": {
             "params": {
               "properties": {
-                "rows": {"items": {"$ref": "#/$defs/text"}}
+                "rows": {
+                  "type": ["array", "number"],
+                  "items": {"$ref": "#/$defs/text"}
+                }
               }
             }
           }

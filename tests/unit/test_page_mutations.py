@@ -468,6 +468,8 @@ def _without(action: dict, field: str) -> dict:
         ({**_fill(), "params": {"cells": []}}, "cells 不能同时"),
         (_without(_click(), "action"), "action"),
         ({**_click(), "rows": [{}]}, "rows[0]"),
+        *[({**_click(), "params": {"rows": bad}}, "params.rows")
+          for bad in ({"id": "r1"}, "r1", True, None)],
         ({**_click(), "params": {"rows": [{}]}}, "params.rows[0]"),
         ({**_click(), "params": {"rows": ["r1", " "]}}, "params.rows[1]"),
         *[({**make(), "rows": [bad]}, "rows[0]") for make in (_click, _table) for bad in (1, "")],
