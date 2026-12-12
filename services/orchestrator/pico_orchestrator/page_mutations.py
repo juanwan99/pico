@@ -14,7 +14,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
+
+from jsonschema import Draft202012Validator
 
 from pico_orchestrator.gateway import Principal, ToolError, ToolSpec
 
@@ -23,6 +26,11 @@ _MAX_AFFORDANCES = 400
 _MAX_MUTATIONS = 200
 _MAX_LABEL = 120
 _MAX_PARAMS_CHARS = 20_000
+_ACTIONS_SCHEMA_PATH = (
+    Path(__file__).resolve().parents[3] / "packages" / "contracts" / "schemas" / "page-mutation-actions.schema.json"
+)
+_ACTIONS_SCHEMA = json.loads(_ACTIONS_SCHEMA_PATH.read_text(encoding="utf-8"))
+_ACTIONS_VALIDATOR = Draft202012Validator(_ACTIONS_SCHEMA)
 
 TOOL_DESCRIPTION = (
     "Propose one change to the school page open on the left (fill / tick / click). "
@@ -133,6 +141,26 @@ def _required_keys(row: dict[str, Any]) -> list[str]:
     return [str(k) for k in raw if isinstance(k, str) and k.strip()]
 
 
+def _schema_error_message(error: Any) -> str:
+    """Prefer a nested required-property message to jsonschema's generic ``not`` text."""
+    for child in error.context:
+        if child.validator == "required":
+            return child.message
+    if error.validator == "propertyNames" and error.path and error.path[-1] == "params":
+        return f"params 不得包含 {error.instance}"
+    if error.validator == "not" and isinstance(error.instance, dict):
+        if error.path and error.path[-1] == "params":
+            for key in ("object", "action", "do", "stale_check"):
+                if key in error.instance:
+                    return f"params 不得包含 {key}"
+        params = error.instance.get("params")
+        if isinstance(params, dict):
+            for key in ("rows", "cells"):
+                if key in error.instance and key in params:
+                    return f"{key} 不能同时出现在顶层和 params"
+    return error.message
+
+
 @dataclass
 class PageMutationBook:
     """One run's proposals against one page. Lives only for the run."""
@@ -140,6 +168,7 @@ class PageMutationBook:
     affordances: list[dict[str, Any]]
     page_title: str = ""
     mutations: list[dict[str, Any]] = field(default_factory=list)
+    proposal_actions: list[dict[str, Any]] = field(default_factory=list)
 
     def _lookup(self, affordance_id: str) -> dict[str, Any] | None:
         for row in self.affordances:
@@ -147,7 +176,140 @@ class PageMutationBook:
                 return row
         return None
 
+    def _matching_hand(self, action: dict[str, Any]) -> dict[str, Any] | None:
+        command = action["command"]
+        object_id = action["object"]
+        for row in self.affordances:
+            hand_command = row.get("command")
+            if isinstance(hand_command, dict):
+                name = hand_command.get("name")
+                command_params = hand_command.get("params")
+                command_params = command_params if isinstance(command_params, dict) else {}
+            else:
+                continue
+            if name != command:
+                continue
+            if command.startswith("ctl."):
+                if command_params.get("object") != object_id:
+                    continue
+                if command == "ctl.click" and command_params.get("action") != action.get("action"):
+                    continue
+            elif row.get("id") != object_id:
+                continue
+            return row
+        return None
+
+    @staticmethod
+    def _merged_action_params(action: dict[str, Any]) -> dict[str, Any]:
+        params = dict(action.get("params") or {})
+        for key in ("action", "rows", "cells"):
+            if key in action:
+                params[key] = action[key]
+        if str(action["command"]).startswith("ctl."):
+            params["object"] = action["object"]
+        return params
+
+    def _propose_actions(self, args: dict[str, Any]) -> dict[str, Any]:
+        extra_keys = [key for key in args if key != "actions"]
+        if extra_keys:
+            if any(key in args for key in ("affordance_id", "affordanceId", "label")):
+                raise ToolError("tool.invalid_arguments", "actions 新形态不能和旧单条字段混用。")
+            raise ToolError("tool.invalid_arguments", "actions 新形态只接受 actions 字段。")
+        actions = args.get("actions")
+        if not isinstance(actions, list) or not actions:
+            raise ToolError("tool.invalid_arguments", "actions 必须是非空数组。")
+
+        results: list[dict[str, Any]] = []
+        staged = 0
+        for action in actions:
+            key = action.get("idempotency_key") if isinstance(action, dict) else None
+            errors = list(_ACTIONS_VALIDATOR.iter_errors({"actions": [action]}))
+            if errors:
+                results.append(
+                    {
+                        "idempotency_key": key,
+                        "staged": False,
+                        "reason": f"该项不符合提案合同：{_schema_error_message(errors[0])}",
+                    }
+                )
+                continue
+
+            hand = self._matching_hand(action)
+            if hand is None:
+                results.append(
+                    {
+                        "idempotency_key": key,
+                        "staged": False,
+                        "reason": "当前手不存在或 command 与 object 不匹配",
+                    }
+                )
+                continue
+            if hand.get("writable") is False:
+                results.append(
+                    {
+                        "idempotency_key": key,
+                        "staged": False,
+                        "reason": f"「{hand.get('label') or hand.get('id')}」这个人现在没有写权，只能看。",
+                    }
+                )
+                continue
+
+            merged = self._merged_action_params(action)
+            missing = [k for k in _required_keys(hand) if not str(merged.get(k) or "").strip()]
+            if missing:
+                results.append(
+                    {
+                        "idempotency_key": key,
+                        "staged": False,
+                        "reason": f"「{hand.get('label') or hand.get('id')}」要在 params 里填 {'、'.join(missing)}，照这只手的 hint 填好再提。",
+                    }
+                )
+                continue
+
+            existing = next(
+                (item for item in self.proposal_actions if item.get("idempotency_key") == key),
+                None,
+            )
+            if existing is not None:
+                if existing == action:
+                    results.append({"idempotency_key": key, "staged": False, "reason": "已在提案里"})
+                else:
+                    results.append(
+                        {
+                            "idempotency_key": key,
+                            "staged": False,
+                            "reason": "conflict：同键提案内容不同",
+                        }
+                    )
+                continue
+
+            if len(self.mutations) + len(self.proposal_actions) >= _MAX_MUTATIONS:
+                results.append(
+                    {
+                        "idempotency_key": key,
+                        "staged": False,
+                        "reason": "这一轮提案已满，先让老师确认这一批。",
+                    }
+                )
+                continue
+
+            self.proposal_actions.append(action)
+            staged += 1
+            result = {"idempotency_key": key, "staged": True}
+            if hand.get("direct") is True:
+                result["direct"] = True
+            results.append(result)
+
+        return {
+            "staged": staged,
+            "count": len(self.mutations) + len(self.proposal_actions),
+            "results": results,
+            "note": "已逐项记入提案，等老师在左边确认；未确认前学校什么都没改。",
+        }
+
     def propose(self, args: dict[str, Any]) -> dict[str, Any]:
+        if "actions" in args:
+            return self._propose_actions(args)
         aid = str(args.get("affordance_id") or args.get("affordanceId") or "").strip()
         if not aid:
             raise ToolError("page.affordance_required", "要先说改哪一处：affordance_id 不能为空。")
@@ -179,7 +341,7 @@ class PageMutationBook:
                 "page.params_required",
                 f"「{row.get('label') or aid}」要在 params 里填 {'、'.join(missing)}，照这只手的 hint 填好再提。",
             )
-        if len(self.mutations) >= _MAX_MUTATIONS:
+        if len(self.mutations) + len(self.proposal_actions) >= _MAX_MUTATIONS:
             raise ToolError("page.too_many_mutations", "这一轮提案已满，先让老师确认这一批。")
         label = str(args.get("label") or row.get("label") or aid).strip()[:_MAX_LABEL]
         mutation = {
@@ -202,6 +364,11 @@ class PageMutationBook:
             out["direct"] = True
             out["note"] = "已交给左边这页，网页拿到就做，不出确认条；回话写做了什么，不要叫老师点确认。"
         return out
+
+    def proposal_call(self) -> dict[str, Any] | None:
+        if not self.proposal_actions:
+            return None
+        return {"tool": TOOL_NAME, "actions": list(self.proposal_actions)}
 
     def change_proposal(self) -> dict[str, Any] | None:
         """Pico ledger row (contracts/change-handoff.md). None when nothing staged."""

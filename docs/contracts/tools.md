@@ -98,6 +98,10 @@ Does **not** write school business data. **Not on the true-Pi gateway** (`ALLOWE
 
 Pico half of edu-core#604 (壳级拟议层). Visible **only** on a sidebar Pi turn whose request carried the page's `affordances[]` (see [`sidebar-session.md`](./sidebar-session.md)); never in CORE, never on the workbench.
 
+The batch action contract comes from edu-core `contracts/agent/sidebar-proposal-tool.schema.json` at commit `c577e4b60`. Changes to either contract must be kept in sync.
+
+Step B accepts the closed parameter object `{ "actions": [...] }` alongside the legacy single-action input. Each action is validated and staged independently in request order. `proposal_call()` exposes only the newly staged batch actions for the later response wiring step.
+
 **Arguments:** `{ "affordance_id": string, "params"?: object, "label"?: string }`  
 **Validation (Pico):** `affordance_id` must be one of this request's affordance ids; `writable: false` → `page.affordance_readonly`; unknown → `page.affordance_unknown`; no page → `page.no_affordances`. Pico does not interpret `params`.  
 **Result:** `{ "staged": true, "affordanceId", "label", "count", "note" }`; affordance marked `direct: true` (edu runs it on arrival, no confirm card — 跳页 / 制卡调版面) adds `"direct": true`, its `note` and the sidebar progress line say 「已交给左边这页」 instead of 等老师确认 (edu-core#5138).  
