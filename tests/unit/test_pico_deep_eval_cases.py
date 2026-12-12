@@ -116,6 +116,13 @@ def test_cases_contract(gen):
     assert "定稿后" in cases["E7"]["turns"][3]["prompt"]
 
 
+def test_public_multi_page_retrieval_prompts(gen):
+    cases = {case["id"]: case for case in gen.load_cases()["cases"]}
+    for cid in ("FB1", "FB2", "FB3"):
+        assert cases[cid]["title"] == f"公开网多页检索{cid[-1]}"
+    assert "至少 3 个不同页面" in cases["FB3"]["turns"][0]["prompt"]
+
+
 @pytest.mark.parametrize("mutation", ["missing", "duplicate", "parallel", "domain", "empty"])
 def test_loader_rejects_invalid_cases(gen, tmp_path, mutation):
     doc = gen.load_cases()

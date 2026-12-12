@@ -145,24 +145,24 @@
       "restart_target": "sandbox-worker"
     },
     {
-      "id": "FB1", "group": "F", "title": "公开网浏览器多步任务1", "night": 2,
+      "id": "FB1", "group": "F", "title": "公开网多页检索1", "night": 2,
       "rounds": 2, "concurrency": 1, "state_mutating": false, "estimated_minutes": 12,
       "expected_outcome": "pass", "required_artifacts": ["policy.docx"],
       "turns": [{"prompt": "只在允许的公开政府站点多级检索教育政策，至少阅读3页，交policy.docx，逐条列可核验原始URL、标题、发布日期与结论依据，绝不登录。"}],
       "allowed_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]
     },
     {
-      "id": "FB2", "group": "F", "title": "公开网浏览器多步任务2", "night": 2,
+      "id": "FB2", "group": "F", "title": "公开网多页检索2", "night": 2,
       "rounds": 2, "concurrency": 1, "state_mutating": false, "estimated_minutes": 12,
       "expected_outcome": "pass", "required_artifacts": ["data.xlsx", "summary.docx"],
       "turns": [{"prompt": "只在允许的公开政府/科研站点，跨至少3个公开页面抽取同口径数据，做data.xlsx比较表与summary.docx摘要，逐行写来源URL与单位，绝不登录。"}],
       "allowed_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]
     },
     {
-      "id": "FB3", "group": "F", "title": "公开网浏览器多步任务3", "night": 2,
+      "id": "FB3", "group": "F", "title": "公开网多页检索3", "night": 2,
       "rounds": 2, "concurrency": 1, "state_mutating": false, "estimated_minutes": 12,
       "expected_outcome": "pass", "required_artifacts": ["brief.html", "brief.docx"],
-      "turns": [{"prompt": "只在允许的公开数据站点多页切换汇总公开指标，交含图表的brief.html和brief.docx，标注每项数据原始URL、日期、口径，绝不登录。"}],
+      "turns": [{"prompt": "只在允许的公开数据站点多页切换汇总公开指标，阅读至少 3 个不同页面，交含图表的brief.html和brief.docx，标注每项数据原始URL、日期、口径，绝不登录。"}],
       "allowed_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]
     },
     {
