@@ -113,6 +113,9 @@ def decode_web_ticket(
             _auth_error("auth.aud_mismatch", "ticket is not a web SSO ticket")
         _auth_error("auth.invalid", "invalid ticket")
 
+    if data.get("aud") != audience:
+        _auth_error("auth.aud_mismatch", "ticket audience must be a single exact value")
+
     hit = sorted(FORBIDDEN_CLAIMS.intersection(data))
     if hit:
         _auth_error("auth.invalid", f"web ticket must not carry {hit}")

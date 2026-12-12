@@ -148,6 +148,17 @@ def test_browser_ticket_decodes_only_with_browser_audience() -> None:
     assert (t.school_id, t.membership_id) == (SCHOOL, MEMBER)
 
 
+def test_multi_audience_ticket_is_rejected_for_every_pico_audience() -> None:
+    for audience in (WEB_AUD, BROWSER_AUD):
+        with pytest.raises(HTTPException) as exc:
+            decode_web_ticket(
+                _web_token(extra={"aud": [WEB_AUD, BROWSER_AUD]}),
+                _settings(),
+                audience=audience,
+            )
+        assert exc.value.detail["code"] == "auth.aud_mismatch"
+
+
 def test_expired_browser_ticket() -> None:
     with pytest.raises(HTTPException) as exc:
         decode_web_ticket(_browser_token(exp_offset=-120), _settings(), audience=BROWSER_AUD)

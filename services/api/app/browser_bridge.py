@@ -6,6 +6,7 @@ import asyncio
 import hmac
 import inspect
 import secrets
+from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -34,7 +35,9 @@ class ConnectionRecord:
     disconnect_callback: DisconnectCallback | None = None
     state: str = "connected"
     engine: WebSocket | None = None
-    pending: asyncio.Queue[dict[str, Any]] = field(default_factory=asyncio.Queue)
+    pending: deque[dict[str, Any]] = field(default_factory=deque)
+    engine_attached_once: bool = False
+    engine_ready: bool = False
 
     @property
     def status(self) -> str:
@@ -92,11 +95,23 @@ class BrowserBridgeRegistry:
                     old.state = "replaced"
             self._connections[record.connection_id] = record
             self._by_principal[(record.school_id, record.membership_id)] = record.connection_id
-        if old is not None:
-            if old.engine is not None:
-                await old.engine.close(code=4001, reason="replaced by new connection")
-            await old.plugin.close(code=4001, reason="replaced by new connection")
-            await self._notify(old, "replaced")
+        try:
+            if old is not None:
+                await _close_socket(old.engine, 4001, "replaced by new connection")
+                await _close_socket(old.plugin, 4001, "replaced by new connection")
+                await self._notify(old, "replaced")
+        except BaseException:
+            async with self._lock:
+                self._connections.pop(record.connection_id, None)
+                if self._by_principal.get((record.school_id, record.membership_id)) == record.connection_id:
+                    if old is not None:
+                        self._by_principal[(record.school_id, record.membership_id)] = old.connection_id
+                    else:
+                        self._by_principal.pop((record.school_id, record.membership_id), None)
+                if old is not None:
+                    old.state = "connected"
+            await _close_socket(record.plugin, 4003, "bridge.registration_failed")
+            raise
         return record
 
     async def attach_engine(
@@ -111,12 +126,46 @@ class BrowserBridgeRegistry:
             if record.engine is not None:
                 return None, "bridge.engine_busy"
             record.engine = engine
+            record.engine_attached_once = True
             return record, None
+
+    async def activate_engine(self, record: ConnectionRecord, engine: WebSocket) -> None:
+        async with self._lock:
+            if record.state != "connected" or record.engine is not engine:
+                return
+            record.engine_ready = True
+            pending = list(record.pending)
+            record.pending.clear()
+        for message in pending:
+            try:
+                await _send_message(engine, message)
+            except (OSError, RuntimeError, WebSocketDisconnect):  # swallow-ok: stale engine is removed below
+                await self.detach_engine(record, engine)
+                break
 
     async def detach_engine(self, record: ConnectionRecord, engine: WebSocket) -> None:
         async with self._lock:
             if record.engine is engine:
                 record.engine = None
+                record.engine_ready = False
+                record.pending.clear()
+
+    async def queue_plugin_message(self, record: ConnectionRecord, message: dict[str, Any]) -> None:
+        async with self._lock:
+            if record.state != "connected":
+                return
+            engine = record.engine
+            if engine is None:
+                if not record.engine_attached_once:
+                    record.pending.append(message)
+                return
+            if not record.engine_ready:
+                record.pending.append(message)
+                return
+        try:
+            await _send_message(engine, message)
+        except (OSError, RuntimeError, WebSocketDisconnect):  # swallow-ok: only stale engine is removed
+            await self.detach_engine(record, engine)
 
     async def plugin_disconnected(self, record: ConnectionRecord, reason: str) -> None:
         async with self._lock:
@@ -128,8 +177,26 @@ class BrowserBridgeRegistry:
                 self._by_principal.pop(key, None)
             engine = record.engine
             record.engine = None
+            record.engine_ready = False
+            record.pending.clear()
         if engine is not None:
-            await engine.close(code=4000, reason="browser plugin disconnected")
+            await _close_socket(engine, 4000, "browser plugin disconnected")
+        await self._notify(record, reason)
+
+    async def engine_disconnected(
+        self, record: ConnectionRecord, engine: WebSocket, reason: str
+    ) -> None:
+        async with self._lock:
+            if record.state != "connected" or record.engine is not engine:
+                return
+            record.state = "disconnected"
+            key = (record.school_id, record.membership_id)
+            if self._by_principal.get(key) == record.connection_id:
+                self._by_principal.pop(key, None)
+            record.engine = None
+            record.engine_ready = False
+            record.pending.clear()
+        await _close_socket(record.plugin, 4002, "bridge.engine_closed")
         await self._notify(record, reason)
 
     async def _notify(self, record: ConnectionRecord, reason: str) -> None:
@@ -144,7 +211,16 @@ class BrowserBridgeRegistry:
 registry = BrowserBridgeRegistry()
 
 
-async def _reject(websocket: WebSocket, code: str, message: str, close_code: int = 4403) -> None:
+async def _reject(
+    websocket: WebSocket,
+    code: str,
+    message: str,
+    close_code: int = 4403,
+    *,
+    accept: bool = False,
+) -> None:
+    if accept:
+        await websocket.accept()
     await websocket.close(code=close_code, reason=f"{code}: {message}")
 
 
@@ -166,21 +242,26 @@ async def _send_message(websocket: WebSocket, message: dict[str, Any]) -> None:
         await websocket.send_text(message["text"])
 
 
+async def _close_socket(websocket: WebSocket | None, code: int, reason: str) -> None:
+    if websocket is None:
+        return
+    try:
+        await websocket.close(code=code, reason=reason)
+    except (OSError, RuntimeError, WebSocketDisconnect):  # swallow-ok: already closed is idempotent
+        pass
+
+
 async def _relay_plugin(record: ConnectionRecord) -> None:
     while True:
         message = await record.plugin.receive()
         if message.get("type") == "websocket.disconnect":
             return
-        engine = record.engine
-        if engine is None:
-            await record.pending.put(message)
-        else:
-            await _send_message(engine, message)
+        await registry.queue_plugin_message(record, message)
 
 
 async def _relay_engine(record: ConnectionRecord, engine: WebSocket) -> None:
     while True:
-        message = await record.pending.get() if not record.pending.empty() else await engine.receive()
+        message = await engine.receive()
         if message.get("type") == "websocket.disconnect":
             return
         await _send_message(record.plugin, message)
@@ -193,13 +274,18 @@ async def browser_bridge_ws(
     settings: Settings = Depends(get_settings),
 ) -> None:
     if not settings.browser_extension_origin_list:
-        await _reject(websocket, "bridge.disabled", "browser extension origins are not configured")
+        await _reject(
+            websocket,
+            "bridge.disabled",
+            "browser extension origins are not configured",
+            accept=True,
+        )
         return
     if not _origin_allowed(websocket, settings):
         await _reject(websocket, "auth.origin_denied", "extension origin is not allowed")
         return
     if not ticket:
-        await _reject(websocket, "auth.missing", "ticket required", close_code=4401)
+        await _reject(websocket, "auth.missing", "ticket required", close_code=4401, accept=True)
         return
     factory = session_factory()
     async with factory() as session:
@@ -212,13 +298,14 @@ async def browser_bridge_ws(
                 str(detail.get("code") or "auth.invalid"),
                 str(detail.get("message") or "invalid ticket"),
                 close_code=4401,
+                accept=True,
             )
             return
     await websocket.accept()
     record = await registry.register(parsed, websocket)
     try:
         await _relay_plugin(record)
-    except WebSocketDisconnect:
+    except WebSocketDisconnect:  # swallow-ok: peer close is the normal WebSocket path
         pass  # swallow-ok: peer close is the normal WebSocket disconnect path
     finally:
         await registry.plugin_disconnected(record, "disconnected")
@@ -239,10 +326,15 @@ async def browser_bridge_cdp(websocket: WebSocket, connection_id: str) -> None:
     if error:
         await _reject(websocket, error, "connection is unavailable")
         return
-    await websocket.accept()
     try:
+        await websocket.accept()
+    except BaseException:
+        await registry.detach_engine(record, engine)
+        raise
+    try:
+        await registry.activate_engine(record, engine)
         await _relay_engine(record, engine)
-    except WebSocketDisconnect:
+    except WebSocketDisconnect:  # swallow-ok: peer close is the normal WebSocket path
         pass  # swallow-ok: peer close is the normal WebSocket disconnect path
     finally:
-        await registry.detach_engine(record, engine)
+        await registry.engine_disconnected(record, engine, "engine_closed")
