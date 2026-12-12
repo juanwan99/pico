@@ -3070,6 +3070,13 @@ async def chat_completions(
                                         ),
                                     })
                                     break
+                # Disconnect also commits the cancel flag, but cancels bg_task itself.
+                # Only a parked Future's cancellation should finish the live SSE.
+                teacher_stopped = (
+                    not bg_task.cancelling()
+                    and not run_resume.shutting_down()
+                    and await is_cancelled()
+                )
                 await asyncio.shield(
                     _finalize_run(
                         run_id,
@@ -3080,6 +3087,17 @@ async def chat_completions(
                         bill_to=_bill_to_for_turn(principal),
                     )
                 )
+                if teacher_stopped:
+                    from pico_orchestrator.run_types import RunResult
+
+                    # A stopped plan cancels its parked Future, not the HTTP
+                    # subscriber. Drain queued text, then send the normal SSE end.
+                    await q.put(("done", RunResult(
+                        status="cancelled",
+                        final_text=getattr(result, "final_text", ""),
+                        token_usage=token_usage,
+                    )))
+                    return
                 raise
             except Exception as e:  # noqa: BLE001
                 # If stop already requested, do not report failed+sqlite noise.
@@ -3200,6 +3218,12 @@ async def chat_completions(
                         getattr(result, "token_usage", None),
                     )
                     native_mutations = getattr(result, "page_mutations", None)
+                    if (
+                        getattr(result, "status", None) == "cancelled"
+                        and not getattr(result, "final_text", None)
+                    ):
+                        # No answer yet is valid when the teacher stops a plan.
+                        break
                     if not saw_text:
                         # final_text is already complete + human-package cleaned;
                         # buffered chrome must NOT be prepended (would re-pollute

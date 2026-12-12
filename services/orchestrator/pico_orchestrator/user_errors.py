@@ -114,7 +114,7 @@ _EMPTY_REPLY_TEXT = "这次没有生成可见回复。请再试一次。"
 _RUNTIME_ADMIN_TEXT = "Pico 这会儿用不了，请告诉学校管理员。"
 _API_RESTART_TEXT = (
     "服务维护或重启导致本次任务中断。"
-    "请点「重新运行」继续；刷新后侧栏与主区状态应一致。"
+    "请点「重新运行」继续。"
 )
 _STEP_LIMIT_TEXT = "步骤过多已停止。可点「再跑一次」继续，或把任务拆成更小步骤。"
 _NO_PROGRESS_TEXT = (
