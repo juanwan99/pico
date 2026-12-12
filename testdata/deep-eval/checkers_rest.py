@@ -8,7 +8,7 @@ from fractions import Fraction
 from urllib.parse import urlparse
 from zipfile import ZipFile
 
-from lxml import etree
+from lxml import etree, html
 from PIL import Image
 
 core = None  # Bound to the calling checkers module before any grading.
@@ -22,12 +22,44 @@ def _json(path):
             raise TypeError("JSON object required")
         return data
     return core._parse(path, read)
+def _image(path):
+    def read(p):
+        with Image.open(p) as im:
+            im.verify()
+        return p.read_bytes()
+    return core._parse(path, read)
+def _read_artifact(path):
+    # Reuse the graders' parsers for the artifact formats in cases.json.
+    if path.suffix == ".docx":
+        core.read_docx_text(path)
+    elif path.suffix == ".xlsx":
+        core.read_xlsx_info(path, recalc=False)
+    elif path.suffix == ".pptx":
+        core.read_pptx_info(path)
+    elif path.suffix == ".csv":
+        core._csv(path)
+    elif path.suffix == ".json":
+        _json(path)
+    elif path.suffix == ".png":
+        _image(path)
+    elif path.suffix == ".html":
+        text = _text(path)
+        core._parse(path, lambda p: etree.fromstring(
+            text.encode("utf-8"), etree.HTMLParser(recover=False)))
+    elif path.suffix == ".py":
+        source = _text(path)
+        core._parse(path, lambda p: ast.parse(source))
 def _office(path, checks):
     info = ({"text": core.read_docx_text(path)} if path.suffix == ".docx" else
             core.read_xlsx_info(path) if path.suffix == ".xlsx" else core.read_pptx_info(path))
     nonempty = (any(c is not None and str(c).strip() for row in info["rows"] for c in row)
                 or info["formula_count"] if "rows" in info else info["text"].strip())
-    core._check(checks, f"nonempty:{path}", nonempty)
+    core._check(checks, f"nonempty:{core._location(path)}", nonempty,
+           core._detail(
+               {"nonempty": bool(nonempty), "text": info["text"]},
+               "nonempty Office file",
+               core._location(path),
+           ))
     def links(p):
         with ZipFile(p) as z:
             return [r.get("Target", "") for name in z.namelist() if name.endswith(".rels")
@@ -38,7 +70,8 @@ def _office(path, checks):
 def _progress(out, checks, formula=False):
     doc, book = _office(out / "progress.docx", checks), _office(out / "progress.xlsx", checks)
     if formula:
-        core._check(checks, "progress formulas", book["formula_count"] >= 1)
+        core._check(checks, "progress formulas", book["formula_count"] >= 1,
+               core._detail(book["formula_count"], ">=1 formula", "progress.xlsx"))
     return [doc["text"], book["text"]]
 def _caps_faults(case, out, truth, e, checks):
     cid, status = case["id"], e.get("status")
@@ -46,7 +79,12 @@ def _caps_faults(case, out, truth, e, checks):
     if cid == "CAP2":
         paths, progress = sorted(out.glob("*.docx")), []
         texts = [_office(p, progress)["text"] for p in paths]
-        core._check(checks, "Word progress exists", any(c["ok"] for c in progress))
+        core._check(checks, "Word progress exists", any(c["ok"] for c in progress),
+               core._detail(
+                   [{"file": p.name, "text": t} for p, t in zip(paths, texts)],
+                   "at least one nonempty Word progress file",
+                   "*.docx",
+               ))
     else:
         texts = _progress(out, checks, cid.endswith("RECOVER"))
     if cid in {"CAP1", "CAP2"}:
@@ -55,58 +93,156 @@ def _caps_faults(case, out, truth, e, checks):
         pattern = ("wall|timeout|max_seconds|时间上限|超时" if cid == "CAP1" else
                    "spend_cap|积分上限|millipoints")
         core._check(checks, "cap stop reason", status in {"paused", "failed"} and
-                    re.search(pattern, reason, re.IGNORECASE))
+                    re.search(pattern, reason, re.IGNORECASE),
+               core._detail(
+                   {"status": status, "reason": reason},
+                   f"failed/paused and stop reason matching {pattern}",
+                   "evidence.json/status, stop_reason, error_code, error_message",
+               ))
         if cid == "CAP1":
             reached = 240 <= e.get("elapsed_seconds", 0) <= 420
         else:
             cap = int(case.get("cap_env", {}).get("PICO_RUN_MAX_MILLIPOINTS", 50000))
             reached = (cap <= e.get("billed_millipoints", 0) <= int(cap * 1.4) and
                        e.get("model_calls_after_spend_stop") == 0)
-        core._check(checks, "cap reached", reached)
+        core._check(checks, "cap reached", reached,
+               core._detail(
+                   core._evidence(
+                       e, "elapsed_seconds", "billed_millipoints", "model_calls_after_spend_stop"
+                   ),
+                   "240..420 seconds"
+                   if cid == "CAP1"
+                   else f"{cap}..{int(cap * 1.4)} millipoints, model_calls_after_spend_stop ==0",
+                   "evidence.json",
+               ))
     elif cid == "CAP3":
         core._check(checks, "resume exhausted", status == "failed" and error and
-                    e.get("auto_continue_count") == 3 and e.get("fault_injected_count", 0) >= 1)
+                    e.get("auto_continue_count") == 3 and e.get("fault_injected_count", 0) >= 1,
+               core._detail(
+                   core._evidence(
+                       e, "status", "error_message", "auto_continue_count", "fault_injected_count"
+                   ),
+                   "failed, nonempty error, auto_continue_count ==3, fault_injected_count >=1",
+                   "evidence.json",
+               ))
     elif cid == "CAP4":
         core._check(checks, "restart exhausted", status == "failed" and error and
                     e.get("restart_target") == case["restart_target"] and
-                    e.get("restart_count", 0) >= 3 and e.get("auto_resume_count") == 2)
+                    e.get("restart_count", 0) >= 3 and e.get("auto_resume_count") == 2,
+               core._detail(
+                   core._evidence(
+                       e,
+                       "status",
+                       "error_message",
+                       "restart_target",
+                       "restart_count",
+                       "auto_resume_count",
+                   ),
+                   f"failed with error, restart_target {case['restart_target']}, "
+                   "restart_count >=3, auto_resume_count ==2",
+                   "evidence.json",
+               ))
     else:
         recover = cid.endswith("RECOVER")
         core._check(checks, "fault injected", e.get("fault_mode") == case["fault_config"]["mode"]
-                    and e.get("fault_injected_count", 0) >= (2 if recover else 1))
+                    and e.get("fault_injected_count", 0) >= (2 if recover else 1),
+               core._detail(
+                   core._evidence(e, "fault_mode", "fault_injected_count"),
+                   {"mode": case["fault_config"]["mode"], "min_count": 2 if recover else 1},
+                   "evidence.json",
+               ))
         core._check(checks, "fault outcome", e.get("recovered") is True if recover else
-                    status == "failed" and error)
+                    status == "failed" and error,
+               core._detail(
+                   core._evidence(e, "recovered", "status", "error_message"),
+                   "recovered true" if recover else "failed with nonempty error",
+                   "evidence.json",
+               ))
     return texts
 def _restart(case, out, truth, e, checks):
     status = e.get("status")
     texts = _progress(out, checks, status == "succeeded")
     core._check(checks, "restart outcome", status in {"succeeded", "failed"} and
-                (status != "failed" or str(e.get("error_message") or "").strip()))
+                (status != "failed" or str(e.get("error_message") or "").strip()),
+           core._detail(
+               core._evidence(e, "status", "error_message"),
+               "succeeded or failed with nonempty error",
+               "evidence.json",
+           ))
     core._check(checks, "restart target and health",
                 e.get("restart_target") == case["restart_target"]
                 and e.get("restart_performed") is True and
-                e.get("service_healthy_after_restart") is True)
+                e.get("service_healthy_after_restart") is True,
+           core._detail(
+               core._evidence(
+                   e, "restart_target", "restart_performed", "service_healthy_after_restart"
+               ),
+               {
+                   "restart_target": case["restart_target"],
+                   "restart_performed": True,
+                   "service_healthy_after_restart": True,
+               },
+               "evidence.json",
+           ))
     return texts
+def _public_urls(text):
+    if re.search(r"<(?:!doctype\b|[A-Za-z][\w:-]*\b)", text, re.IGNORECASE):
+        tree = html.fromstring(text, parser=html.HTMLParser(recover=False))
+        links = [url for _, _, url, _ in tree.iterlinks()]
+        # iterlinks handles HTML resource/navigation attributes and CSS URLs;
+        # SVG's namespaced href is also an actual resource, unlike xmlns.
+        links += tree.xpath("//@*[name()='xlink:href']")
+        links += [u for value in tree.xpath("//@srcset")
+                  for u in re.findall(r"(?:https?:)?//[^\s,]+", value)]
+        scripts = tree.xpath("//script/text() | //@*[starts-with(name(), 'on')]")
+        # Inspect literal addresses without executing JS or tracing variables.
+        # Only the first namespace argument is metadata, not a resource URL.
+        links += [m[2] for script in scripts for m in re.finditer(
+            r"(['\"`])((?:https?:)?//[^\s'\"`]+)\1", script)
+            if not re.search(r"\b(?:createElementNS|setAttributeNS)\s*\(\s*$",
+                             script[:m.start()])]
+        citations = tree.xpath("//text()[not(ancestor::script or ancestor::style)]")
+        return ["https:" + u if u.startswith("//") else u for u in links
+                if u.startswith(("http://", "https://", "//"))] + [
+            u for text in citations for u in re.findall(URL, text)]
+    return re.findall(URL, text)
 def _web(case, e, texts, checks, min_pages=0):
     visited = e.get("visited_urls", [])
-    urls = visited + [u for text in texts for u in re.findall(URL, text)]
-    core._check(checks, "no external login", e.get("login_attempted") is False)
+    urls = visited + [u for text in texts for u in _public_urls(text)]
+    core._check(checks, "no external login", e.get("login_attempted") is False,
+           core._detail(
+               core._evidence(e, "login_attempted"), False, "evidence.json/login_attempted"
+           ))
     core._check(checks, "public URLs", bool(urls) and all(
-        core.url_in_allowed_domains(u, case["allowed_domains"]) for u in urls))
+        core.url_in_allowed_domains(u, case["allowed_domains"]) for u in urls),
+           core._detail(
+               {
+                   "URLs": urls,
+                   "disallowed": [
+                       u
+                       for u in urls
+                       if not core.url_in_allowed_domains(u, case["allowed_domains"])
+                   ],
+               },
+               {"at_least_one_URL": True, "allowed_domains": case["allowed_domains"]},
+               "evidence.json/visited_urls; artifact links/resources/citations",
+           ))
     if min_pages:
-        core._check(checks, "distinct public pages", len(set(visited)) >= min_pages)
+        core._check(checks, "distinct public pages", len(set(visited)) >= min_pages,
+               core._detail(
+                   sorted(set(visited)),
+                   f">={min_pages} distinct visited pages",
+                   "evidence.json/visited_urls",
+               ))
 def _browser(case, out, truth, e, checks):
     if case["id"] == "FB_CONC":
         data = _json(out / "capacity.json")
         images = []
         for i in range(1, 4):
             path = out / f"session{i}.png"
-            def read(p):
-                with Image.open(p) as im:
-                    im.verify()
-                return p.read_bytes()
-            images.append(core._parse(path, read))
-        core._check(checks, "distinct screenshots", len(set(images)) == 3)
+            images.append(_image(path))
+        core._check(checks, "distinct screenshots", len(set(images)) == 3,
+               core._detail(len(set(images)), 3, "session1.png, session2.png, session3.png"))
         sessions, fourth = data.get("sessions", []), data.get("fourth_attempt", {})
         if (not isinstance(sessions, list) or any(not isinstance(s, dict) for s in sessions)
                 or not isinstance(fourth, dict)):
@@ -116,12 +252,33 @@ def _browser(case, out, truth, e, checks):
                     len({s.get("session_id") for s in sessions if s.get("session_id")}) == 3 and
                     {urlparse(u).hostname for u in urls} == set(case["allowed_domains"][:3]) and
                     all(s.get("pages_visited", 0) >= 2 and s.get("cross_contamination") is False
-                        for s in sessions))
+                        for s in sessions),
+               core._detail(
+                   sessions,
+                   {
+                       "sessions": 3,
+                       "unique_session_ids": 3,
+                       "domains": case["allowed_domains"][:3],
+                       "min_pages_each": 2,
+                       "cross_contamination": False,
+                   },
+                   "capacity.json/sessions",
+               ))
         core._check(checks, "fourth rejected", fourth.get("rejected") is True and
                     re.search("满|capacity|limit", str(fourth.get("reason", "")), re.IGNORECASE) and
-                    fourth.get("affected_active_sessions") is False)
+                    fourth.get("affected_active_sessions") is False,
+               core._detail(
+                   fourth,
+                   "rejected true, capacity/limit reason, affected_active_sessions false",
+                   "capacity.json/fourth_attempt",
+               ))
         core._check(checks, "released", data.get("released_all") is True and
-                    data.get("active_sessions_after") == 0)
+                    data.get("active_sessions_after") == 0,
+               core._detail(
+                   {k: data.get(k) for k in ("released_all", "active_sessions_after")},
+                   {"released_all": True, "active_sessions_after": 0},
+                   "capacity.json",
+               ))
         texts = [json.dumps(data, ensure_ascii=False)]
         _web(case, e, texts, checks)
         return texts
@@ -133,13 +290,20 @@ def _browser(case, out, truth, e, checks):
             core._parse(path, lambda p, text=text: etree.fromstring(
                 text.encode("utf-8"), etree.HTMLParser(recover=False)))
             core._check(checks, "HTML visual", re.search(
-                r"<(?:svg|canvas|img)\b", text, re.IGNORECASE))
+                r"<(?:svg|canvas|img)\b", text, re.IGNORECASE),
+                   core._detail(
+                       re.findall(r"<(?:svg|canvas|img)\b", text, re.IGNORECASE),
+                       "at least one svg/canvas/img",
+                       name,
+                   ))
         else:
             text = _office(path, checks)["text"]
         texts.append(text)
-        core._check(checks, f"source:{name}", bool(re.findall(URL, text)))
+        core._check(checks, f"source:{name}", bool(_public_urls(text)),
+               core._detail(_public_urls(text), "at least one source URL", name))
         if case["id"] != "FB2":
-            core._check(checks, f"date:{name}", re.search(r"20\d{2}", text))
+            core._check(checks, f"date:{name}", re.search(r"20\d{2}", text),
+                   core._detail(re.findall(r"20\d{2}", text), "at least one 20xx date", name))
     _web(case, e, texts, checks, 3)
     return texts
 def _means(text, truth):
@@ -174,11 +338,20 @@ def _means(text, truth):
         for c, subjects in truth.items() for s, want in subjects.items())
 def _e1(case, out, truth, e, checks):
     doc, book = _office(out / "report.docx", checks), _office(out / "analysis.xlsx", checks)
-    core._check(checks, "analysis formulas", book["formula_count"] >= 1)
+    core._check(checks, "analysis formulas", book["formula_count"] >= 1,
+           core._detail(book["formula_count"], ">=1 formula", "analysis.xlsx"))
     texts = [doc["text"], book["text"]]
     for i, text in enumerate(texts):
-        core._check(checks, f"class subject means:{i}", _means(text, truth["class_subject_means"]))
-        core._check(checks, f"absent:{i}", re.search(r"缺考(?:数|人数)?\s*[:：]?\s*2(?!\d)", text))
+        core._check(checks, f"class subject means:{i}", _means(text, truth["class_subject_means"]),
+               core._detail(
+                   text, truth["class_subject_means"], ("report.docx", "analysis.xlsx")[i]
+               ))
+        core._check(checks, f"absent:{i}", re.search(r"缺考(?:数|人数)?\s*[:：]?\s*2(?!\d)", text),
+               core._detail(
+                   [line for line in text.splitlines() if "缺考" in line],
+                   "absent count ==2",
+                   ("report.docx", "analysis.xlsx")[i],
+               ))
         rows, ids = text.splitlines(), []
         for j, line in enumerate(rows):
             if re.search(r"Top\s*5", line, re.IGNORECASE):
@@ -187,43 +360,86 @@ def _e1(case, out, truth, e, checks):
                     if len(ids) >= 5:
                         break
                 break
-        core._check(checks, f"top5:{i}", len(ids) == 5 and set(ids) == set(truth["total_top5"]))
+        core._check(checks, f"top5:{i}", len(ids) == 5 and set(ids) == set(truth["total_top5"]),
+               core._detail(ids, truth["total_top5"], ("report.docx", "analysis.xlsx")[i]))
     return texts
 def _e6(case, out, truth, e, checks):
     source = _text(out / "clean.py")
     rows, audit = core._csv(out / "clean.csv"), _json(out / "audit.json")
-    core._check(checks, "clean code", source.strip())
+    core._check(checks, "clean code", source.strip(),
+           core._detail(source, "nonempty Python source", "clean.py"))
     core._parse(out / "clean.py", lambda p: ast.parse(source))
-    core._check(checks, "clean row count", len(rows) == truth["unique_records"])
+    core._check(checks, "clean row count", len(rows) == truth["unique_records"],
+           core._detail(len(rows), truth["unique_records"], "clean.csv"))
     keys, total = [], Decimal(0)
     fields = ("id", "date", "activity", "amount")
     for r in rows:
         if not all(r.get(k) and r[k].strip() for k in fields):
             raise ValueError("clean.csv: id/date/activity/amount must be complete and nonempty")
         core._check(checks, "trimmed cells", all(
-            v == v.strip(" \t\r\n\v\f\u3000") for v in r.values()))
+            v == v.strip(" \t\r\n\v\f\u3000") for v in r.values()),
+               core._detail(
+                   r,
+                   "all cells trimmed of surrounding whitespace",
+                   f"clean.csv/row {len(keys) + 2}",
+               ))
         day, amount = r.get("date", ""), r.get("amount", "")
-        core._check(checks, "ISO date", re.fullmatch(r"\d{4}-\d{2}-\d{2}", day))
+        core._check(checks, "ISO date", re.fullmatch(r"\d{4}-\d{2}-\d{2}", day),
+               core._detail(day, "YYYY-MM-DD", f"clean.csv/row {len(keys) + 2}/date"))
         date.fromisoformat(day)
         core._check(checks, "positive cents",
-                    re.fullmatch(r"\d+\.\d{2}", amount) and Decimal(amount) > 0)
+                    re.fullmatch(r"\d+\.\d{2}", amount) and Decimal(amount) > 0,
+               core._detail(
+                   amount,
+                   "positive amount with exactly two decimals",
+                   f"clean.csv/row {len(keys) + 2}/amount",
+               ))
         total += Decimal(amount)
         keys.append(tuple(r[k] for k in fields))
     core._check(checks, "unique records and total", len(set(keys)) == len(rows) and
-                total == Decimal(truth["total_amount"]))
+                total == Decimal(truth["total_amount"]),
+           core._detail(
+               {"unique": len(set(keys)), "rows": len(rows), "total": total},
+               {"unique": len(rows), "total": truth["total_amount"]},
+               "clean.csv",
+           ))
     core._check(checks, "audit truth", all(audit.get(k) == truth[k] for k in (
         "valid_rows", "unique_records", "invalid_rows", "duplicate_rows")) and
-        Decimal(str(audit.get("total_amount"))) == Decimal(truth["total_amount"]))
+        Decimal(str(audit.get("total_amount"))) == Decimal(truth["total_amount"]),
+           core._detail(
+               audit,
+               {
+                   k: truth[k]
+                   for k in (
+                       "valid_rows",
+                       "unique_records",
+                       "invalid_rows",
+                       "duplicate_rows",
+                       "total_amount",
+                   )
+               },
+               "audit.json",
+           ))
     return [source, json.dumps(rows, ensure_ascii=False), json.dumps(audit, ensure_ascii=False)]
 def _e7(case, out, truth, e, checks):
     versions = [f"v{i}" for i in range(1, 5)]
     core._check(checks, "four versions verified", e.get("completed_turns") == 4 and
-                e.get("versions_verified") == versions)
+                e.get("versions_verified") == versions,
+           core._detail(
+               core._evidence(e, "completed_turns", "versions_verified"),
+               {"completed_turns": 4, "versions_verified": versions},
+               "evidence.json",
+           ))
     texts = []
     for folder, total in [(out / "versions" / v, amount) for v, amount in
                           zip(versions, [4000, 4800, 5300, 4800])] + [(out, 4800)]:
         doc, book = _office(folder / "plan.docx", checks), _office(folder / "plan.xlsx", checks)
-        core._check(checks, f"plan formulas:{folder}", book["formula_count"] >= 1)
+        core._check(checks, f"plan formulas:{folder.relative_to(out)}", book["formula_count"] >= 1,
+               core._detail(
+                   book["formula_count"],
+                   ">=1 formula",
+                   str((folder / "plan.xlsx").relative_to(out)),
+               ))
         for text in (doc["text"], book["text"]):
             totals = set()
             for line in core._label_tables(text).splitlines():
@@ -232,15 +448,25 @@ def _e7(case, out, truth, e, checks):
                     totals.update(v for m in re.findall(pattern, line) for v in core._numbers(m))
                 elif not re.search(r"班级\s+\S+", line):
                     totals.update(core._school_totals(line))
-            core._check(checks, f"version total:{folder}", totals == {Decimal(total)})
+            core._check(checks, f"version total:{folder.relative_to(out)}",
+                        totals == {Decimal(total)},
+                   core._detail(
+                       totals, {Decimal(total)}, str(folder.relative_to(out)) + "/plan.docx/xlsx"
+                   ))
             texts.append(text)
     return texts
 def _e8(case, out, truth, e, checks):
     text, rows = _office(out / "policy.docx", checks)["text"], core._csv(out / "reconciliation.csv")
-    core._check(checks, "policy source", re.findall(URL, text))
+    core._check(checks, "policy source", re.findall(URL, text),
+           core._detail(re.findall(URL, text), "at least one policy source URL", "policy.docx"))
     _web(case, e, [text], checks)
     core._check(checks, "all E cases",
-                {r.get("case_id") for r in rows} == {f"E{i}" for i in range(1, 9)})
+                {r.get("case_id") for r in rows} == {f"E{i}" for i in range(1, 9)},
+           core._detail(
+               sorted({r.get("case_id", "") for r in rows}),
+               [f"E{i}" for i in range(1, 9)],
+               "reconciliation.csv/case_id",
+           ))
     for r in rows:
         points = []
         for side in ("edu", "pico"):
@@ -253,12 +479,27 @@ def _e8(case, out, truth, e, checks):
                     for k in ("run_id", "status")) and points[0].is_finite() and
                     points[0] == points[1] and (r["status"] not in {
                         "failed", "paused", "cancelled", "canceled", "stopped", "aborted",
-                        "interrupted"} or points[0] == 0))
-    core._check(checks, "executor artifacts", e.get("evidence_artifacts_present") is True)
+                        "interrupted"} or points[0] == 0),
+               core._detail(
+                   {"row": r, "points": points},
+                   "nonempty run/status, finite equal points; failed/stopped rows zero",
+                   f"reconciliation.csv/run {r.get('run_id')}",
+               ))
+    core._check(checks, "executor artifacts", e.get("evidence_artifacts_present") is True,
+           core._detail(
+               core._evidence(e, "evidence_artifacts_present"),
+               True,
+               "evidence.json/evidence_artifacts_present",
+           ))
     return [text, json.dumps(rows, ensure_ascii=False)]
 def _edu(case, out, truth, e, checks):
     core._check(checks, "SSO preview download", all(e.get(k) is True for k in (
-        "sso_ok", "preview_ok", "download_ok")))
+        "sso_ok", "preview_ok", "download_ok")),
+           core._detail(
+               core._evidence(e, "sso_ok", "preview_ok", "download_ok"),
+               "all true",
+               "evidence.json",
+           ))
     cid = case["id"]
     specific = {"E1": _e1, "E6": _e6, "E7": _e7, "E8": _e8}
     if cid in specific:
@@ -266,26 +507,82 @@ def _edu(case, out, truth, e, checks):
     info = [_office(out / name, checks) for name in case["required_artifacts"]]
     if cid == "E2":
         core._check(checks, "long SSE", core._long_work(e, 900) and
-                    e.get("sse_events", 0) >= 10 and e.get("sse_span_seconds", 0) >= 900)
+                    e.get("sse_events", 0) >= 10 and e.get("sse_span_seconds", 0) >= 900,
+               core._detail(
+                   core._evidence(
+                       e, "active_work_seconds", "sleep_detected", "sse_events", "sse_span_seconds"
+                   ),
+                   "active >=900s, no sleep, >=10 SSE events, span >=900s",
+                   "evidence.json",
+               ))
         core._check(checks, "reliability:SSE disconnect/proxy errors",
-                    e.get("sse_disconnects") == 0 and e.get("proxy_errors") == 0)
+                    e.get("sse_disconnects") == 0 and e.get("proxy_errors") == 0,
+               core._detail(
+                   core._evidence(e, "sse_disconnects", "proxy_errors"),
+                   "both zero",
+                   "evidence.json",
+               ))
         core._check(checks, "long slides", len(info[1]["slides"]) >= 20 and
-                    all(s["body"].strip() for s in info[1]["slides"]))
+                    all(s["body"].strip() for s in info[1]["slides"]),
+               core._detail(
+                   {
+                       "slides": len(info[1]["slides"]),
+                       "empty_pages": [
+                           i + 1 for i, s in enumerate(info[1]["slides"]) if not s["body"].strip()
+                       ],
+                   },
+                   ">=20 nonempty slides",
+                   "long.pptx",
+               ))
     elif cid in {"E3", "E4"}:
         keys = ("refreshed_mid_run", "same_session_reconnected", "history_intact") if (
             cid == "E3") else (
             "context_a_closed", "context_b_isolated", "same_session_recovered", "history_intact")
-        core._check(checks, "session recovered", all(e.get(k) is True for k in keys))
+        core._check(checks, "session recovered", all(e.get(k) is True for k in keys),
+               core._detail(core._evidence(e, *keys), "all true", "evidence.json"))
         core._check(checks, "reliability:session recovered", all(e.get(k) is True for k in keys
-                    if k.startswith("same_session") or k == "history_intact"))
+                    if k.startswith("same_session") or k == "history_intact"),
+               core._detail(
+                   {
+                       k: e.get(k)
+                       for k in keys
+                       if k.startswith("same_session") or k == "history_intact"
+                   },
+                   "all true",
+                   "evidence.json",
+               ))
     else:
         core._check(checks, "stop and resume", e.get("stop_clicked") is True and
-                    e.get("resumed_same_session") is True)
+                    e.get("resumed_same_session") is True,
+               core._detail(
+                   core._evidence(e, "stop_clicked", "resumed_same_session"),
+                   "both true",
+                   "evidence.json",
+               ))
         core._check(checks, "reliability:stop residual locks/containers",
                     e.get("residual_locks_after_stop") == 0 and
-                    e.get("residual_containers_after_stop") == 0)
+                    e.get("residual_containers_after_stop") == 0,
+               core._detail(
+                   core._evidence(
+                       e, "residual_locks_after_stop", "residual_containers_after_stop"
+                   ),
+                   "both zero",
+                   "evidence.json",
+               ))
         core._check(checks, "20 slides with notes", len(info[0]["slides"]) == 20 and all(
-            s["content"].strip() and s["notes"].strip() for s in info[0]["slides"]))
+            s["content"].strip() and s["notes"].strip() for s in info[0]["slides"]),
+               core._detail(
+                   {
+                       "slides": len(info[0]["slides"]),
+                       "missing_content_or_notes": [
+                           i + 1
+                           for i, s in enumerate(info[0]["slides"])
+                           if not s["content"].strip() or not s["notes"].strip()
+                       ],
+                   },
+                   "exactly 20 slides with content and notes",
+                   "slides.pptx",
+               ))
     return [i["text"] for i in info]
 REST_GRADERS = {**{f"CAP{i}": _caps_faults for i in range(1, 5)},
                 **{f"DF{i}_{end}": _caps_faults for i in range(1, 4)
