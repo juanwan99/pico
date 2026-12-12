@@ -3,7 +3,23 @@
 from __future__ import annotations
 
 import io
+import mimetypes
 import zipfile
+
+# Download overrides and filename recognition share the same type source.
+EXTENSION_MEDIA_TYPES = {
+    ".csv": "text/csv",
+    ".json": "application/json",
+    ".md": "text/markdown",
+    ".txt": "text/plain",
+    ".html": "text/html; charset=utf-8",
+    ".htm": "text/html; charset=utf-8",
+    ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+}
+# An instance copies stdlib defaults, without including the host's MIME additions.
+DEFAULT_MIME_TYPES = mimetypes.MimeTypes()
 
 # Extensions that MUST only come from dedicated generators (or valid bytes).
 PROTECTED_EXTENSIONS = frozenset({".html", ".htm", ".docx", ".pptx", ".xlsx"})

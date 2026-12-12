@@ -489,3 +489,69 @@ async def test_box_tool_ran_still_checks_a_data_answer(monkeypatch) -> None:
     result, _events = await _run(monkeypatch, transport)
     assert result.status == "succeeded"
     assert len([c for c in transport.sent if c.get("type") == "bash"]) == 1
+
+
+@pytest.mark.parametrize("text", [
+    "参考了 3 份统计公报，生成 data.xlsx 和 summary.docx",
+    "来源 3 份，已生成 `data.xlsx` 和 `summary.docx`。",
+    "读取了 3 份文件，附上 2 份文件。",
+    "3 份统计公报的汇总已生成，另附说明",
+    "已生成 3 份统计公报的汇总，见 data.xlsx 和 summary.docx",
+    "附上三份公报的汇总，详见 data.xlsx 和 summary.docx。",
+    "交了 3 份材料的汇总与说明。",
+    "已生成 3 份统计公报的汇总供您明天的教研使用。",
+    "附上三份公报的汇总供学校的教研使用。",
+    "交了 3 份材料的汇总给明天的参会老师。",
+    "已生成 3 份统计公报的汇总用于明天的教研。",
+    "已生成 3 份统计公报的汇总用作明天的教研材料。",
+])
+def test_source_copies_are_not_a_delivery_count(text):
+    report = _report([
+        {"name": "data.xlsx", "ext": ".xlsx", "cells": 2},
+        {"name": "summary.docx", "ext": ".docx", "chars": 300},
+    ])
+    assert self_check_facts(text, report, had_files_before=False) == []
+
+
+@pytest.mark.parametrize("text", [
+    "已生成 3 份文档：a.docx、b.docx、c.docx",
+    "本次共生成 3 份文档：a.docx、b.docx",
+    "交了 3 份文件。", "附上三份表格。", "3 份文档已生成。",
+    "3 份文档均已生成完毕",
+    "3 份文档均已生成完成。",
+    "3 份文档均已生成好了。",
+    "已生成 3 份文档供您明天的教研使用。",
+    "附上三份表格供学校的教研使用。",
+    "交了 3 份文件给明天的参会老师。",
+    "已生成 3 份文档用于明天的教研。",
+    "已生成 3 份文档用作明天的教研材料。",
+])
+def test_real_delivery_copy_mismatch_still_fails(text):
+    report = _report([{"name": n, "ext": ".docx", "chars": 300}
+                      for n in ("a.docx", "b.docx")])
+    assert self_check_facts(text, report, had_files_before=False) == [
+        "这一轮有 2 个新文件，回答说 3 份。"
+    ]
+
+
+def test_source_count_does_not_become_postposed_delivery_claim():
+    report = _report([
+        {"name": "data.xlsx", "ext": ".xlsx", "cells": 2},
+        {"name": "summary.docx", "ext": ".docx", "chars": 300},
+    ])
+    text = "参考了 3 份统计公报并已生成 data.xlsx 和 summary.docx"
+    assert self_check_facts(text, report, had_files_before=False) == []
+
+
+@pytest.mark.parametrize("text,count", [
+    ("3 份统计公报已生成汇总，详见 a.docx 和 b.docx", False),
+    ("3 份报表已生成摘要并附上，详见 a.docx 和 b.docx", False),
+    ("已为您生成 3 份文档", True),
+    ("已经根据您的要求生成 3 份文件", True),
+    ("3 份文档已为您生成。", True),
+    ("3 份文档已生成。", True),
+])
+def test_review_copy_count_binds_to_the_delivered_object(text, count):
+    report = _report([{"name": n, "ext": ".docx", "chars": 300}
+                      for n in ("a.docx", "b.docx")])
+    assert bool(self_check_facts(text, report, had_files_before=False)) is count

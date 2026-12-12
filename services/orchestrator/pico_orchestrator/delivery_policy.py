@@ -13,11 +13,107 @@ Office empty-shell fail-closed lives in document_generators.office_shell_reason.
 
 from __future__ import annotations
 
+import json
 import re
+from collections.abc import Collection
+from contextvars import ContextVar
 from dataclasses import dataclass
+from typing import Any
+
+from pico_orchestrator.artifact_types import DEFAULT_MIME_TYPES, EXTENSION_MEDIA_TYPES
+
+# Request context follows the API's stream / background tasks, before materials
+# are injected. Non-chat entry points already pass the teacher's text as prompt.
+turn_teacher_prompt: ContextVar[str | None] = ContextVar("pico_turn_teacher_prompt", default=None)
 
 # Titles that are bookkeeping, not user deliverables.
 _SKIP_TITLES = frozenset({"回复摘要", "工具产物"})
+
+# File syntax, not task vocabulary. URLs are references, never named outputs.
+_URL = re.compile(r"https?://[^\s<>`「」《》\"'，。；、]+", re.IGNORECASE)
+_EXTENSION = r"\.(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]+"
+_FILE_END = r"(?![a-zA-Z0-9_-]|\.[a-zA-Z0-9_.-])"
+_FILE_NAME = re.compile(
+    r"[`「《“\"]([^`」》”\"\n/]+" + _EXTENSION + r")[`」》”\"]"
+    r"|([\w（）()-]+(?:\.[a-zA-Z0-9_-]+)*" + _EXTENSION + r")" + _FILE_END
+)
+
+
+def _file_names(text: str) -> set[str]:
+    names = {next(g for g in match.groups() if g) for match in _FILE_NAME.finditer(text)}
+    return {
+        name for name in names
+        if "." + name.rsplit(".", 1)[1].lower() in EXTENSION_MEDIA_TYPES
+        or DEFAULT_MIME_TYPES.guess_type(name)[0] is not None
+    }
+
+
+def missing_named_outputs(names: Collection[str], real_files: Collection[str]) -> list[str]:
+    """Chinese prose may prefix a name; match the full real filename as its suffix."""
+    return sorted(name for name in names if not any(name.endswith(real) for real in real_files))
+
+
+def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str]:
+    """Names in this turn minus real inputs / prior files; no intent classification.
+
+    ``附件 <filename>`` lines are the sidebar's inline attachment records (#4018).
+    The callers supply actual workspace and ledger names, captured before the turn.
+    """
+    text = _URL.sub("", prompt or "")
+    existing = set(existing_files)
+    for line in text.splitlines():
+        if line.startswith("附件 "):
+            existing.update(_file_names(line[3:]))
+    # Remove whole known filenames before tokenizing, including unquoted spaces.
+    for name in sorted(existing, key=len, reverse=True):
+        text = re.sub(re.escape(name) + _FILE_END, " ", text)
+    return missing_named_outputs(_file_names(text), existing)
+
+
+async def delivery_input_titles(session: Any, run: Any) -> set[str]:
+    """Actual prior artifacts and bound uploads in this teacher's chat / task."""
+    from app.db import ArtifactRow, TaskRow
+    from sqlalchemy import or_, select
+
+    task = await session.get(TaskRow, run.task_id)
+    if task is None:
+        return set()
+    stmt = select(ArtifactRow.title).join(TaskRow, ArtifactRow.task_id == TaskRow.id).where(
+        TaskRow.school_id == task.school_id,
+        TaskRow.membership_id == task.membership_id,
+        or_(ArtifactRow.run_id != run.id, ArtifactRow.run_id.is_(None)),
+        ArtifactRow.kind.notin_(("plan", "edu_excerpt", "kb_text")),
+    )
+    if task.conversation_id:
+        stmt = stmt.where(TaskRow.conversation_id == task.conversation_id)
+    else:
+        stmt = stmt.where(TaskRow.id == task.id)
+    return {str(title) for title in (await session.execute(stmt)).scalars() if title}
+
+
+async def first_delivery_model(session: Any, run_id: str) -> dict[str, Any] | None:
+    """First valid snapshot, or its recorded retry source's original requirements."""
+    from app.db import EventRow
+    from sqlalchemy import select
+
+    payloads = await session.scalars(select(EventRow.payload_json).where(
+        EventRow.run_id == run_id, EventRow.type == "run.model",
+    ).order_by(EventRow.seq))
+    for payload in payloads:
+        model = json.loads(payload)
+        if "workspace_files_before" in model:
+            return model
+    retry = await session.scalar(select(EventRow.payload_json).where(
+        EventRow.run_id == run_id, EventRow.type == "run.retry_created",
+    ).order_by(EventRow.seq).limit(1))
+    if retry is not None:
+        source = await first_delivery_model(session, json.loads(retry)["source_run_id"])
+        # A legacy source without a snapshot has no recorded named requirements.
+        return source if source is not None else {
+            "workspace_files_before": [], "required_outputs": [],
+        }
+    return None
+
 
 # D4: common typo extensions → canonical (workspace text path).
 EXTENSION_TYPO_FIX: dict[str, str] = {

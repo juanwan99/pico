@@ -24,6 +24,8 @@ from pico_orchestrator.delivery_policy import (
     looks_like_clarification,
     looks_like_delivery_claim,
     looks_like_redelivery_claim,
+    missing_named_outputs,
+    named_outputs,
 )
 from pico_orchestrator.document_generators import MIN_DOCX_BODY_CHARS, MIN_PPTX_SLIDES
 
@@ -36,8 +38,10 @@ import base64, hashlib, json, os, sys, zipfile
 before = json.loads(base64.b64decode(sys.argv[1]).decode())
 skip = {".pyc", ".log", ".tmp", ".lock"}
 root = sys.argv[2] if len(sys.argv) > 2 else "/workspace"
+def walk_error(exc):
+    raise exc
 files, names = [], []
-for dp, _ds, fs in os.walk(os.path.join(root, "outputs"), followlinks=False):
+for dp, _ds, fs in os.walk(os.path.join(root, "outputs"), followlinks=False, onerror=walk_error):
     for f in sorted(fs):
         full = os.path.join(dp, f)
         if os.path.islink(full) or not os.path.isfile(full):
@@ -86,11 +90,9 @@ for dp, _ds, fs in os.walk(os.path.join(root, "outputs"), followlinks=False):
         files.append(row)
 # Files already in the box outside outputs/ (attachments, materials): naming one is not a claim.
 others = set()
-for dp, ds, fs in os.walk(root, followlinks=False):
+for dp, ds, fs in os.walk(root, followlinks=False, onerror=walk_error):
     ds[:] = [d for d in ds if not d.startswith(".") and os.path.join(dp, d) != os.path.join(root, "outputs")]
     others.update(f for f in fs if not f.startswith("."))
-    if len(others) > 5000:
-        break
 print(json.dumps({"files": files, "names": names, "others": sorted(others)}, ensure_ascii=False))
 """
 
@@ -129,7 +131,22 @@ _CN_NUM = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6,
 _NUM = r"(\d{1,3}|[一两二三四五六七八九十])"
 _SLIDES = re.compile(_NUM + r"\s*(?:张\s*(?:幻灯片|PPT|课件)?|页\s*(?:幻灯片|PPT|课件))", re.IGNORECASE)
 _PDF_PAGES = re.compile(_NUM + r"\s*页\s*(?:的\s*)?PDF", re.IGNORECASE)
-_COPIES = re.compile(_NUM + r"\s*份")
+_DELIVER = r"(?:生成|交付|导出|创建|附上)"
+# Modifiers may precede the first delivery verb; they cannot swallow its object
+# and bind the source quantity to a later verb in the same clause.
+_COMPLETED_DELIVERY = r"已(?:经)?(?:(?!" + _DELIVER + r")[^，。；：\n,;:！？!?])*" + _DELIVER
+# A purpose / recipient complement follows the delivered object. Its 的 does
+# not make the preceding quantity a source modifier (e.g. 文档供您明天的教研使用).
+_COPY_NOUN_PHRASE = r"(?:(?!供|给|用于|用作)[^，。；：\n,;:！？!?])*"
+_DELIVERY_WITH_COUNT = r"(?:(?:本次\s*)?(?:共\s*)?" + _DELIVER + r")"
+_COPIES = re.compile(
+    r"(?:" + _COMPLETED_DELIVERY + r"(?:了)?|" + _DELIVERY_WITH_COUNT
+    + r"(?:了)?|附上|交了)\s*"
+    + _NUM + r"\s*份(?!" + _COPY_NOUN_PHRASE + r"的)|"
+    + r"(?:^|[，。；：\n,;:！？!?])\s*" + _NUM
+    + r"\s*份[^的，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY
+    + r"(?:完毕|完成|好)?了?(?=\s*(?:[，。；：\n,;:！？!?]|$))"
+)
 
 
 def _num(raw: str) -> int:
@@ -149,6 +166,7 @@ def answer_claims_files(answer: str) -> bool:
         looks_like_delivery_claim(text)
         or looks_like_redelivery_claim(text)
         or _NAMED_FILE.search(text)
+        or _COPIES.search(text)
     )
 
 
@@ -159,25 +177,37 @@ def self_check_facts(
     had_files_before: bool,
     asked: str = "",
     artifact_titles: Collection[str] = (),
+    required_outputs: Collection[str] | None = None,
 ) -> list[str]:
     """Chinese fact lines when the answer and delivered files disagree. Empty = fine.
 
-    ``asked`` = what the teacher sent this turn. A quoted name that appears there is a
-    file the teacher gave (edu sidebar inlines attachments into the text, so they are
-    not in the box), not one the answer claims to have made (edu-core#4018).
+    ``asked`` is this turn's original message. Named outputs are checked even if
+    the answer is empty or asks for clarification. Runtime passes requirements
+    computed against the workspace / ledger before the model started.
     """
     text = (answer or "").strip()
-    if not text or looks_like_clarification(text):
-        return []
     files = [f for f in report.get("files") or [] if isinstance(f, Mapping)]
     names = {str(n) for n in report.get("names") or []}
     names.update(artifact_titles)
     others = {str(n) for n in report.get("others") or []}
+    delivered = {str(f.get("name") or "") for f in files} | set(artifact_titles)
+    required = (
+        named_outputs(asked, others | (names - delivered))
+        if required_outputs is None else required_outputs
+    )
+    missing = missing_named_outputs(required, delivered)
+    facts: list[str] = []
+    if missing:
+        facts.append(
+            f"老师点名要交的 {'、'.join(missing)} 这一轮没有"
+            "（缺的细节按合理默认补上，并在回答里说明假设）。"
+        )
+    if not text or looks_like_clarification(text):
+        return facts
     named: dict[str, bool] = {}
     for m in _NAMED_FILE.finditer(text):
         name = os.path.basename(m.group(1) or m.group(2))
         named[name] = named.get(name, False) or bool(m.group(1))
-    facts: list[str] = []
     # A ledger artifact from this run also substantiates a delivery claim.
     # Otherwise keep the same reading as the API delivery gate (#1167).
     if not files and not artifact_titles and (
@@ -211,8 +241,9 @@ def self_check_facts(
         have = int(pdfs[0].get("pages") or 0)
         if len(said) == 1 and have not in said:
             facts.append(f"{pdfs[0].get('name')} 有 {have} 页，回答说 {said.pop()} 页。")
-    # 「N 份」: several separate files but fewer than N. One combined file is a choice, not a miss.
-    said = {_num(m.group(1)) for m in _COPIES.finditer(text)} - {0}
+    # Only copies claimed as delivered; counts of source materials say nothing about delivery.
+    # One combined file remains a choice, not a miss.
+    said = {_num(m.group(1) or m.group(2)) for m in _COPIES.finditer(text)} - {0}
     delivered_titles = {str(f.get("name") or "") for f in files}
     delivered_titles.update(named.keys() & artifact_titles)
     count = len(delivered_titles)

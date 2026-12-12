@@ -9,8 +9,8 @@ Used by:
 - ``services/api/app/openai_compat.py`` -> ``_finalize_run`` (interactive chat)
 - ``services/api/app/run_service.py``   -> ``_execute_run``  (retry / /v1/tasks / automation)
 
-T-HARNESS-SLIM: no prompt-word supervisor. Gates are assistant-claim vs disk
-and empty Office zip only.
+T-HARNESS-SLIM: no prompt-word supervisor. Gates compare explicit filenames
+and assistant claims with actual files, and reject empty Office zips.
 """
 
 from __future__ import annotations
@@ -20,10 +20,12 @@ from typing import Any
 
 from pico_orchestrator.delivery_policy import (
     count_user_artifacts,
+    first_delivery_model,
     is_bookkeeping_title,
     looks_like_clarification,
     looks_like_delivery_claim,
     looks_like_redelivery_claim,
+    missing_named_outputs,
 )
 from pico_orchestrator.document_generators import office_shell_reason
 
@@ -41,13 +43,15 @@ def mark_turn_writers(visible: bool) -> None:
     _turn_writers_visible.set(bool(visible))
 
 
-def turn_writers(visible_tools: Any, *, membership_id: str | None) -> bool:
+def turn_writers(visible_tools: Any, *, membership_id: str | None, workspace: bool = False) -> bool:
     """Can this Pi turn land a file (pico#1334 ②, by writer tools, not any tool)?
 
-    No tools at all (edu 细则 / 判分 / JSON calls) → no. A box turn has Pi's own
-    write / bash; otherwise one of the visible tools must write a file — a
+    No gateway tools or workspace (edu 细则 / 判分 / JSON calls) → no. A box has Pi's
+    own write / bash even with no gateway tools; otherwise a visible tool must write — a
     search-only turn that says 「已生成」 makes no file claim.
     """
+    if workspace:
+        return True
     names = {str(n) for n in (visible_tools or ())}
     if not names:
         return False
@@ -132,10 +136,18 @@ async def apply_delivery_gate(
     """
     from sqlalchemy import select
 
-    from app.db import ArtifactRow, append_event
+    from app.db import ArtifactRow, EventRow, append_event
 
-    del user_prompt
     run_id = run.id
+    # Runtime can execute in another task. Its measured capability must also
+    # reach finalization, where request ContextVars still describe gateway tools only.
+    model = await session.scalar(select(EventRow).where(
+        EventRow.run_id == run_id, EventRow.type == "run.model",
+    ).order_by(EventRow.seq.desc()).limit(1))
+    if model is not None:
+        payload = model.payload
+        if "writers_visible" in payload:
+            mark_turn_writers(payload["writers_visible"])
 
     art_rows = await session.execute(
         select(
@@ -160,6 +172,11 @@ async def apply_delivery_gate(
         [(kind, title, byte_size) for kind, title, byte_size, _inline, _enc in art_list]
     )
     prior_artifact_count = await _prior_user_artifact_count(session, run)
+    delivery_model = await first_delivery_model(session, run_id)
+    required_outputs = (
+        (delivery_model or {}).get("required_outputs", []) if turn_can_write() else []
+    )
+    missing = missing_named_outputs(required_outputs, titles)
 
     status = run.status
     if status in ("succeeded", "failed", "cancelled"):
@@ -170,7 +187,7 @@ async def apply_delivery_gate(
             {
                 "status": status,
                 "artifact_count": user_art_count,
-                "min_required": 0,
+                "min_required": len(required_outputs),
                 "titles": titles[:40],
                 "multi_deliverable": False,
                 "pipeline": False,
@@ -180,14 +197,14 @@ async def apply_delivery_gate(
                 "structure_item_count": 0,
                 "prior_artifact_count": prior_artifact_count,
                 "writers_visible": _turn_writers_visible.get(),
-                "ok": status == "succeeded",
+                "ok": status == "succeeded" and not missing,
                 "human_titles": titles[:40],
                 "note": (
                     "Prefer run.status + delivery.summary + artifact list over "
                     "client stream timeout alone. "
                     "Scripts: scripts/wait_delivery_summary.py. "
                     "Human lens: open files in app/browser; L0≠人类可用. "
-                    "min_required is never guessed from the user prompt."
+                    "min_required counts explicit filenames absent from existing inputs."
                 ),
             },
             commit=False,
@@ -204,7 +221,10 @@ async def apply_delivery_gate(
         and user_art_count == 0
         and not looks_like_clarification(final_text or "")
     )
-    if empty_turn and prior_artifact_count == 0 and looks_like_delivery_claim(final_text or ""):
+    if turn_can_write() and status == "succeeded" and missing:
+        run.status = "failed"
+        run.error = f"老师点名要交的 {'、'.join(missing)} 这一轮没有。"
+    elif empty_turn and prior_artifact_count == 0 and looks_like_delivery_claim(final_text or ""):
         run.status = "failed"
         run.error = (
             "本轮声称已交文件，但没有可下载的真文件。"
