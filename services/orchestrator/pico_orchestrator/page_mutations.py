@@ -146,6 +146,8 @@ def _schema_error_message(error: Any) -> str:
     for child in error.context:
         if child.validator == "required":
             return child.message
+    if error.validator == "propertyNames" and error.path and error.path[-1] == "params":
+        return f"params 不得包含 {error.instance}"
     if error.validator == "not" and isinstance(error.instance, dict):
         if error.path and error.path[-1] == "params":
             for key in ("object", "action", "do", "stale_check"):

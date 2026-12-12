@@ -8,6 +8,7 @@ Nothing here executes a school command.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
 import sys
@@ -32,6 +33,7 @@ from pico_orchestrator.page_mutations import (
     SIDEBAR_PAGE_HANDS_HINT,
     TOOL_DESCRIPTION,
     TOOL_NAME,
+    TOOL_PARAMETERS,
     PageMutationBook,
     affordances_from_request,
     normalize_affordances,
@@ -179,6 +181,95 @@ def test_page_mutation_openai_schema_uses_page_parameters() -> None:
     assert function["parameters"] is page_mutations.TOOL_PARAMETERS
     assert function["description"] == TOOL_DESCRIPTION
     assert "Only ids from this page's affordances are accepted" in TOOL_DESCRIPTION
+
+
+def test_page_mutation_model_definition_is_unchanged() -> None:
+    assert hashlib.sha256(TOOL_DESCRIPTION.encode()).hexdigest() == (
+        "b7b40cf49da38afaf90e4b6bdb5dfefa6c5a0cf95e25895d36c84bfd9117228a"
+    )
+    assert hashlib.sha256(
+        json.dumps(TOOL_PARAMETERS, sort_keys=True).encode()
+    ).hexdigest() == "c6e50f7777e9b8648d095c4463c0b2790d325f8274efafc9916022f0e7105d64"
+
+
+def test_action_contract_definitions_match_edu_core() -> None:
+    schema = json.loads(
+        (ROOT / "packages/contracts/schemas/page-mutation-actions.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert schema["$defs"]["text"] == {
+        "type": "string",
+        "minLength": 1,
+        "pattern": r"\S",
+    }
+    assert schema["$defs"]["action"] == {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["command", "object", "summary", "idempotency_key"],
+        "properties": {
+            "command": {"$ref": "#/$defs/text"},
+            "object": {"$ref": "#/$defs/text"},
+            "action": {"$ref": "#/$defs/text"},
+            "rows": {
+                "type": "array",
+                "items": {"oneOf": [{"$ref": "#/$defs/text"}, {"type": "object"}]},
+            },
+            "cells": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["row", "field", "value"],
+                    "properties": {
+                        "row": {"$ref": "#/$defs/text"},
+                        "field": {"$ref": "#/$defs/text"},
+                        "value": {},
+                    },
+                },
+            },
+            "params": {
+                "type": "object",
+                "propertyNames": {
+                    "not": {"enum": ["object", "action", "do", "stale_check"]}
+                },
+            },
+            "summary": {"$ref": "#/$defs/text"},
+            "idempotency_key": {"$ref": "#/$defs/text"},
+        },
+        "allOf": [
+            {
+                "not": {
+                    "required": ["rows", "params"],
+                    "properties": {"params": {"required": ["rows"]}},
+                }
+            },
+            {
+                "not": {
+                    "required": ["cells", "params"],
+                    "properties": {"params": {"required": ["cells"]}},
+                }
+            },
+            {
+                "if": {"properties": {"command": {"const": "ctl.click"}}},
+                "then": {
+                    "required": ["action"],
+                    "properties": {"rows": {"items": {"$ref": "#/$defs/text"}}},
+                },
+            },
+            {
+                "if": {"properties": {"command": {"const": "ctl.fill"}}},
+                "then": {"required": ["cells"]},
+            },
+            {
+                "if": {"properties": {"command": {"const": "ctl.add"}}},
+                "then": {
+                    "required": ["rows"],
+                    "properties": {"rows": {"items": {"type": "object"}}},
+                },
+            },
+        ],
+    }
 
 
 def test_normalize_keeps_ids_and_dedups() -> None:
@@ -448,6 +539,96 @@ def test_action_schema_and_book_reach_the_same_conclusion() -> None:
     book = _action_book()
     out = book.propose({"actions": [valid, invalid]})
     assert [r["staged"] for r in out["results"]] == [True, False]
+
+
+@pytest.mark.parametrize(
+    ("action", "schema_accepts"),
+    [
+        (_click("parity-click"), True),
+        (_fill("parity-fill"), True),
+        (
+            {
+                "command": "ctl.add",
+                "object": "row",
+                "summary": "新增",
+                "idempotency_key": "parity-add",
+                "rows": [{"name": "数学"}],
+            },
+            True,
+        ),
+        (
+            {
+                "command": "web.table.fill_cells",
+                "object": "table:lesson",
+                "summary": "填写",
+                "idempotency_key": "parity-table",
+                "params": {"cells": [{"row": "1", "field": "name", "value": "数学"}]},
+            },
+            True,
+        ),
+        ({**_click("parity-do"), "do": "write"}, False),
+        ({**_click("parity-stale"), "stale_check": {}}, False),
+        ({**_click("parity-param-object"), "params": {"object": "button"}}, False),
+        (
+            {
+                **_click("parity-duplicate-rows"),
+                "rows": ["a"],
+                "params": {"rows": ["b"]},
+            },
+            False,
+        ),
+        (
+            {
+                **_click("parity-duplicate-cells"),
+                "cells": [{"row": "1", "field": "name", "value": "数学"}],
+                "params": {"cells": [{"row": "2", "field": "name", "value": "语文"}]},
+            },
+            False,
+        ),
+        (
+            {
+                **_click("parity-row-number"),
+                "rows": [1],
+            },
+            False,
+        ),
+        (
+            {
+                **_click("parity-row-empty"),
+                "rows": [""],
+            },
+            False,
+        ),
+        (
+            {
+                **_fill("parity-cell-empty-row"),
+                "cells": [{"row": "", "field": "name", "value": "数学"}],
+            },
+            False,
+        ),
+        (
+            {
+                **_fill("parity-cell-number-field"),
+                "cells": [{"row": "1", "field": 1, "value": "数学"}],
+            },
+            False,
+        ),
+    ],
+)
+def test_action_schema_and_book_agree_for_all_contract_examples(
+    action: dict[str, object], schema_accepts: bool
+) -> None:
+    schema = json.loads(
+        (ROOT / "packages/contracts/schemas/page-mutation-actions.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    from jsonschema import Draft202012Validator
+
+    schema_result = not list(Draft202012Validator(schema).iter_errors({"actions": [action]}))
+    book_result = _action_book().propose({"actions": [action]})["results"][0]["staged"]
+    assert schema_result is schema_accepts
+    assert book_result is schema_result
 
 
 def test_change_proposal_shape_matches_handoff_contract() -> None:

@@ -18,16 +18,6 @@
       "minLength": 1,
       "pattern": "\\S"
     },
-    "cell": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["row", "field", "value"],
-      "properties": {
-        "row": {},
-        "field": {},
-        "value": {}
-      }
-    },
     "action": {
       "type": "object",
       "additionalProperties": false,
@@ -38,45 +28,46 @@
         "summary": {"$ref": "#/$defs/text"},
         "idempotency_key": {"$ref": "#/$defs/text"},
         "action": {"$ref": "#/$defs/text"},
-        "rows": {"type": "array"},
+        "rows": {
+          "type": "array",
+          "items": {"oneOf": [{"$ref": "#/$defs/text"}, {"type": "object"}]}
+        },
         "cells": {
           "type": "array",
-          "items": {"$ref": "#/$defs/cell"}
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["row", "field", "value"],
+            "properties": {
+              "row": {"$ref": "#/$defs/text"},
+              "field": {"$ref": "#/$defs/text"},
+              "value": {}
+            }
+          }
         },
         "params": {
           "type": "object",
-          "additionalProperties": true,
-          "not": {
-            "anyOf": [
-              {"required": ["object"]},
-              {"required": ["action"]},
-              {"required": ["do"]},
-              {"required": ["stale_check"]}
-            ]
+          "propertyNames": {
+            "not": {"enum": ["object", "action", "do", "stale_check"]}
           }
         }
       },
       "allOf": [
         {
           "not": {
-            "allOf": [
-              {"required": ["rows"]},
-              {"required": ["params"], "properties": {"params": {"required": ["rows"]}}}
-            ]
+            "required": ["rows", "params"],
+            "properties": {"params": {"required": ["rows"]}}
           }
         },
         {
           "not": {
-            "allOf": [
-              {"required": ["cells"]},
-              {"required": ["params"], "properties": {"params": {"required": ["cells"]}}}
-            ]
+            "required": ["cells", "params"],
+            "properties": {"params": {"required": ["cells"]}}
           }
         },
         {
           "if": {
-            "properties": {"command": {"const": "ctl.click"}},
-            "required": ["command"]
+            "properties": {"command": {"const": "ctl.click"}}
           },
           "then": {
             "required": ["action"],
@@ -87,15 +78,13 @@
         },
         {
           "if": {
-            "properties": {"command": {"const": "ctl.fill"}},
-            "required": ["command"]
+            "properties": {"command": {"const": "ctl.fill"}}
           },
           "then": {"required": ["cells"]}
         },
         {
           "if": {
-            "properties": {"command": {"const": "ctl.add"}},
-            "required": ["command"]
+            "properties": {"command": {"const": "ctl.add"}}
           },
           "then": {
             "required": ["rows"],
