@@ -1,0 +1,3 @@
+{"kind": "tool", "calls": [{"name": "ask_user", "arguments": {"question": "请稍等这个不会自动结束的选择。", "options": ["继续", "停止"]}}], "note": "工具故意等待答案，由测试注入较短 watchdog"}
+{"kind": "tool", "calls": [{"name": "workspace_write_file", "arguments": {"title": "notes.md", "content": "超时后继续完成。\n", "kind": "doc"}}], "note": "超时后继续工作并交付"}
+{"kind": "text", "text": "工具超时后已停止，已写好 notes.md。", "note": "超时后的可读结果"}
