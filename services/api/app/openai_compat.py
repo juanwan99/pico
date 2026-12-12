@@ -37,6 +37,7 @@ from pico_orchestrator.sse_keepalive import (
 from pico_orchestrator.usage_hook import entry_of, use_entry_of
 from pico_orchestrator.user_errors import (
     FAIL_CODES,
+    OWNER_MODEL,
     is_wall_timeout_code,
     user_message_for_error,
 )
@@ -1558,6 +1559,38 @@ def _failure_code(error: str | None, *, status: str, empty: bool = False) -> tup
     return 502, "upstream_error", True
 
 
+def _failure_details(
+    error: str | None,
+    *,
+    status: str,
+    empty: bool = False,
+    run_code: str | None = None,
+) -> tuple[int, str, bool, str]:
+    """Return the shared machine failure fields for bodies and SSE chunks."""
+    http, code, retryable = _failure_code(error, status=status, empty=empty)
+    entry = FAIL_CODES.get(run_code or "")
+    if entry is None and status == "cancelled":
+        entry = FAIL_CODES.get("cancelled")
+    if entry is not None:
+        retryable = entry.retryable
+    owner = entry.owner if entry is not None else OWNER_MODEL
+    return http, code, retryable, owner
+
+
+def _pico_error_extra(
+    error: str | None,
+    *,
+    status: str,
+    empty: bool = False,
+    run_code: str | None = None,
+) -> dict[str, Any]:
+    """Top-level SSE metadata for a failed turn."""
+    _, code, retryable, owner = _failure_details(
+        error, status=status, empty=empty, run_code=run_code
+    )
+    return {"pico_error": {"code": code, "retryable": retryable, "owner": owner}}
+
+
 def _failure_response(
     error: str | None,
     *,
@@ -1567,11 +1600,9 @@ def _failure_response(
     run_code: str | None = None,
 ) -> JSONResponse:
     """OpenAI-style error body with a machine ``code`` and ``retryable``."""
-    http, code, retryable = _failure_code(error, status=status, empty=empty)
-    entry = FAIL_CODES.get(run_code or "")
-    if entry is not None:
-        # The run's own code decides, as on its event stream (pico#1595).
-        retryable = entry.retryable
+    http, code, retryable, owner = _failure_details(
+        error, status=status, empty=empty, run_code=run_code
+    )
     if code == "output_exhausted":
         message = "模型把这次的额度都用在推理上，没写出内容；原样再问也一样。"
     else:
@@ -1588,6 +1619,7 @@ def _failure_response(
                 "type": "upstream_error",
                 "code": code,
                 "retryable": retryable,
+                "owner": owner,
                 "detail": str(error or "")[:500],
             },
             "pico_run_id": run_id,
@@ -2634,7 +2666,10 @@ async def chat_completions(
                 finalized = True
                 raise
             except Exception as e:  # noqa: BLE001
-                yield chunk({"content": f"【错误】{user_message_for_error(str(e))}"})
+                yield chunk(
+                    {"content": f"【错误】{user_message_for_error(str(e))}"},
+                    extra=_pico_error_extra(str(e), status="failed"),
+                )
                 await _finalize_run(
                     run_id,
                     status="failed",
@@ -3189,8 +3224,14 @@ async def chat_completions(
                     has_file = await _deliverable()
                     raw = str(payload)
                     msg = user_message_for_error(raw, has_deliverable=has_file)
-                    prefix = "" if is_wall_timeout_code(None, raw) else "【错误】"
-                    yield chunk({"content": f"{prefix}{msg}"})
+                    wall = is_wall_timeout_code(None, raw)
+                    prefix = "" if wall else "【错误】"
+                    yield chunk(
+                        {"content": f"{prefix}{msg}"},
+                        extra=_pico_error_extra(
+                            raw, status="failed", run_code="timeout" if wall else None
+                        ),
+                    )
                     break
                 elif kind == "done":
                     result = payload
@@ -3200,6 +3241,15 @@ async def chat_completions(
                         getattr(result, "token_usage", None),
                     )
                     native_mutations = getattr(result, "page_mutations", None)
+                    failed = getattr(result, "status", None) == "failed"
+                    code = getattr(result, "code", None)
+                    failure_extra = (
+                        _pico_error_extra(
+                            getattr(result, "error", None), status="failed", run_code=code
+                        )
+                        if failed
+                        else None
+                    )
                     if not saw_text:
                         # final_text is already complete + human-package cleaned;
                         # buffered chrome must NOT be prepended (would re-pollute
@@ -3223,9 +3273,17 @@ async def chat_completions(
                         step = 32
                         for i in range(0, len(text), step):
                             last_wire = time.monotonic()
-                            yield chunk({"content": text[i : i + step]})
-                    if getattr(result, "status", None) == "failed":
-                        code = getattr(result, "code", None)
+                            yield chunk(
+                                {"content": text[i : i + step]},
+                                extra=(
+                                    failure_extra
+                                    if i == 0
+                                    and failed
+                                    and not getattr(result, "final_text", None)
+                                    else None
+                                ),
+                            )
+                    if failed:
                         if code == "output.truncated":
                             native_finish = "length"
                         if saw_text or getattr(result, "final_text", None):
@@ -3235,7 +3293,10 @@ async def chat_completions(
                             )
                             prefix = "" if is_wall_timeout_code(code, raw) else "【错误】"
                             last_wire = time.monotonic()
-                            yield chunk({"content": f"\n\n{prefix}{msg}"})
+                            yield chunk(
+                                {"content": f"\n\n{prefix}{msg}"},
+                                extra=failure_extra,
+                            )
                     break
         except (asyncio.CancelledError, GeneratorExit):
             # Client closed the SSE. Durable default: keep bg_task alive.
