@@ -80,6 +80,7 @@ from pico_orchestrator.office_editors import (
     edit_xlsx_cell_bytes,
     fill_office_with_receipt,
 )
+from pico_orchestrator.page_mutations import TOOL_PARAMETERS as PAGE_MUTATION_PARAMETERS
 from pico_orchestrator.sandbox_persist import read_owner_disk_file
 from pico_orchestrator.sandbox_s1 import (
     MAX_CONTENT_CHARS,
@@ -3137,6 +3138,7 @@ def openai_tool_schemas(
     if allowed_tools is not None:
         gw = gw.restricted_to(allowed_tools)
     parameters: dict[str, dict[str, Any]] = {
+        "propose_page_mutation": PAGE_MUTATION_PARAMETERS,
         "pico_echo": {
             "type": "object",
             "properties": {"text": {"type": "string"}},
