@@ -577,6 +577,7 @@ async def emit_llm_usage_after_run(
     usage = token_usage
     backend_from_event: str | None = None
     run_status: str | None = None
+    committed_failure: dict[str, Any] = {}
     try:
         factory = session_factory()
         async with factory() as session:
@@ -589,6 +590,8 @@ async def emit_llm_usage_after_run(
                 model_id = model_id or ui_model
                 run_status = (run.status or "").strip() or None
                 backend_from_event = await _backend_model_from_events(session, rid)
+                if run_status == "failed":
+                    committed_failure = await _failure_extra_for_run(session, rid, run)
                 if usage is None:
                     try:
                         parsed = json.loads(run.token_usage_json or "{}")
@@ -629,7 +632,16 @@ async def emit_llm_usage_after_run(
     if run_status and run_status != "succeeded":
         extra["status"] = run_status
         if run_status == "failed" and failure:
-            extra.update({k: v for k, v in failure.items() if v not in (None, "")})
+            extra.update({k: v for k, v in committed_failure.items() if v not in (None, "")})
+            extra.update(
+                {
+                    k: v
+                    for k, v in failure.items()
+                    if v not in (None, "") and k not in committed_failure
+                }
+            )
+        elif run_status == "failed":
+            extra.update({k: v for k, v in committed_failure.items() if v not in (None, "")})
     if fields.tokens_unknown:
         extra.setdefault("reason", "provider_usage_missing")
         if run_status == "failed":
@@ -1192,7 +1204,7 @@ async def _failure_extra_for_run(
     except json.JSONDecodeError:
         payload = {}
     if isinstance(payload, dict):
-        code = payload.get("code") or payload.get("error_code")
+        code = payload.get("code") or payload.get("error_code") or payload.get("reason")
         if code:
             extra["error_code"] = str(code)
         http_status = payload.get("http_status")

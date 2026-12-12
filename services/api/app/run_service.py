@@ -882,6 +882,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
 
     _allow_inflight_to_finish()
     factory = session_factory()
+    failure_metadata: dict[str, Any] | None = None
     async with factory() as session:
         run = await session.get(RunRow, run_id)
         if run is None:
@@ -1019,6 +1020,16 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
             final_text=result.final_text,
             user_prompt=run.prompt,
         )
+        if run.status == "failed":
+            from app.usage_ledger import _failure_extra_for_run
+
+            failure_metadata = _usage_failure_metadata(
+                getattr(run, "error", None), getattr(result, "code", None)
+            ) or {}
+            committed_failure = await _failure_extra_for_run(session, run_id, run)
+            failure_metadata.update(
+                {key: value for key, value in committed_failure.items() if key != "status"}
+            )
         run.ended_at = _utcnow()
         await session.commit()
 
@@ -1040,11 +1051,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
         model=run.model,
         task_id=run.task_id,
         bill_to=payer_for(principal),
-        failure=(
-            _usage_failure_metadata(getattr(result, "error", None), getattr(result, "code", None))
-            if result.status == "failed"
-            else None
-        ),
+        failure=failure_metadata,
     )
 
 
