@@ -189,7 +189,9 @@ class SandboxSession:
     def human_copy(self) -> str:
         if self.kind == "files":
             return PERSIST_COPY
-        return HUMAN_OFFICE_COPY if self.kind != "browser" else HUMAN_LOGIN_COPY
+        if self.kind != "browser":
+            return HUMAN_OFFICE_COPY
+        return f"{HUMAN_LOGIN_COPY} {browser_session_lifetime_copy()}"
 
     def window_meta(self) -> list[dict[str, str]]:
         out: list[dict[str, str]] = []
@@ -218,6 +220,10 @@ def isolation_tuple(school_id: str, membership_id: str, run_id: str | None) -> t
         (membership_id or "").strip(),
         (run_id or "").strip() or "_norun",
     )
+
+
+def browser_session_lifetime_copy() -> str:
+    return f"一轮结束后会话仍保留，闲置超过 {SESSION_TTL_S} 秒后关闭。"
 
 
 
@@ -392,35 +398,35 @@ class SandboxRuntime:
     def _public_meta(self, sess: SandboxSession, **extra: Any) -> dict[str, Any]:
         disk = owner_disk_meta(sess.school_id, sess.membership_id)
         persist_note = PERSIST_COPY if sess.kind == "files" else sess.human_copy()
-        return redact_secrets(
-            {
-                "ok": True,
-                "session_id": sess.session_id,
-                "workspace_id": sess.workspace_id,
-                "url": sess.url,
-                "title": sess.title,
-                "h1": sess.h1,
-                "kind": sess.kind,
-                "engine": sess.engine_name(),
-                "view_path": f"/v1/sandbox/sessions/{sess.session_id}/view",
-                "human_copy": persist_note,
-                "windows": sess.window_meta(),
-                "focused_window_id": sess.focused_id,
-                "files": disk.get("files") or [{"name": name} for name in self._file_names(sess)],
-                "persist": True,
-                "disk_bytes": disk.get("disk_bytes"),
-                "disk_quota_bytes": disk.get("disk_quota_bytes"),
-                "byte_size": len(sess.screenshot_png),
-                "mime": "image/png",
-                "has_text_input": sess.has_text_input,
-                "has_password_input": sess.has_password_input,
-                "human_hold": sess.human_hold,
-                "ai_acting": not sess.human_hold
-                and time.time() - sess.ai_acted_at < AI_ACTING_S,
-                **extra,
-            },
-            sess.secret_fields,
-        )
+        payload = {
+            "ok": True,
+            "session_id": sess.session_id,
+            "workspace_id": sess.workspace_id,
+            "url": sess.url,
+            "title": sess.title,
+            "h1": sess.h1,
+            "kind": sess.kind,
+            "engine": sess.engine_name(),
+            "view_path": f"/v1/sandbox/sessions/{sess.session_id}/view",
+            "human_copy": persist_note,
+            "windows": sess.window_meta(),
+            "focused_window_id": sess.focused_id,
+            "files": disk.get("files") or [{"name": name} for name in self._file_names(sess)],
+            "persist": True,
+            "disk_bytes": disk.get("disk_bytes"),
+            "disk_quota_bytes": disk.get("disk_quota_bytes"),
+            "byte_size": len(sess.screenshot_png),
+            "mime": "image/png",
+            "has_text_input": sess.has_text_input,
+            "has_password_input": sess.has_password_input,
+            "human_hold": sess.human_hold,
+            "ai_acting": not sess.human_hold
+            and time.time() - sess.ai_acted_at < AI_ACTING_S,
+            **extra,
+        }
+        if sess.kind == "browser":
+            payload["session_ttl_seconds"] = SESSION_TTL_S
+        return redact_secrets(payload, sess.secret_fields)
 
     async def open_session(
         self,
@@ -491,7 +497,7 @@ class SandboxRuntime:
             sess,
             message=(
                 f"已在 sidecar Chromium 打开公开页。{HUMAN_LOGIN_COPY}"
-                "登录一次后存在你的老师盘上，下次打开自动带上。"
+                f"登录一次后存在你的老师盘上，下次打开自动带上。{browser_session_lifetime_copy()}"
             ),
             **loading,
         )
@@ -609,7 +615,11 @@ class SandboxRuntime:
                         loading = _loading_meta(item.surface)
                     sess.focused_id = item.window_id
                     await self._sync_after_navigation(sess, loading)
-                return self._public_meta(sess, message=f"{copy}{HUMAN_LOGIN_COPY}", **loading)
+                return self._public_meta(
+                    sess,
+                    message=f"{copy}{HUMAN_LOGIN_COPY}{browser_session_lifetime_copy()}",
+                    **loading,
+                )
         page = await self._open_browser(
             url, login_state=self._login_path(sess.school_id, sess.membership_id)
         )
@@ -626,7 +636,10 @@ class SandboxRuntime:
             raise
         return self._public_meta(
             sess,
-            message=f"已在 sidecar Chromium 打开公开页。{HUMAN_LOGIN_COPY}",
+            message=(
+                f"已在 sidecar Chromium 打开公开页。{HUMAN_LOGIN_COPY}"
+                f"{browser_session_lifetime_copy()}"
+            ),
             **loading,
         )
 

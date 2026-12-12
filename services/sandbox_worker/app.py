@@ -21,7 +21,13 @@ from sandbox_worker.diagram import mermaid_js_ready, render_diagram
 from sandbox_worker.mermaid_pin import MERMAID_VERSION
 from sandbox_worker.office import convert_legacy_office
 from sandbox_worker.ports import SANDBOX_DEFAULT_PORT, assert_listen_port
-from sandbox_worker.runtime import HUMAN_LOGIN_COPY, RUNTIME, redact_secrets, sse_event
+from sandbox_worker.runtime import (
+    HUMAN_LOGIN_COPY,
+    RUNTIME,
+    SESSION_TTL_S,
+    redact_secrets,
+    sse_event,
+)
 
 app = FastAPI(title="pico-sandbox", version="0.1.0")
 
@@ -136,6 +142,7 @@ async def health() -> dict[str, Any]:
         "real_browser": True,
         "viewport": {"width": VIEWPORT_WIDTH, "height": VIEWPORT_HEIGHT},
         "human_copy": HUMAN_LOGIN_COPY,
+        "session_ttl_seconds": SESSION_TTL_S,
         "claim_wb": "NO",
         "mermaid_js": mermaid_js_ready(),
         "mermaid_version": MERMAID_VERSION,
