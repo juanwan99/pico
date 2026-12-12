@@ -175,6 +175,20 @@ def _merge_token_usage(
     return json.dumps(merged, ensure_ascii=False)
 
 
+def _usage_failure_metadata(error: Any, code: str | None = None) -> dict[str, Any] | None:
+    """Keep the machine code and bounded detail on the failed usage row."""
+    failure: dict[str, Any] = {}
+    if code:
+        failure["error_code"] = str(code)
+    text = str(error or "").strip()
+    if text:
+        failure["error"] = text[:200]
+    http_status = getattr(error, "status_code", None)
+    if isinstance(http_status, int):
+        failure["http_status"] = http_status
+    return failure or None
+
+
 async def bill_stopped_run(
     run_id: str,
     token_usage: dict[str, Any] | None,
@@ -857,6 +871,7 @@ async def fail_run(run_id: str, principal: Principal | None, exc: BaseException)
         school_id=principal.school_id if principal else None,
         membership_id=principal.membership_id if principal else None,
         bill_to=payer_for(principal) if principal else None,
+        failure=_usage_failure_metadata(exc, getattr(exc, "code", None)),
     )
 
 
@@ -883,10 +898,20 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
 
     async with factory() as session:
         # The desktop importer must see the final answer and delivery status together.
-        if is_mobile:
-            await lock_sqlite_writer(session)
+        # Start a write transaction before reading status. Otherwise a concurrent
+        # event commit can turn this read snapshot into SQLITE_BUSY_SNAPSHOT.
+        await lock_sqlite_writer(session)
         run = await session.get(RunRow, run_id)
-        if run is None or run.status in ("succeeded", "failed", "cancelled"):
+        if run is None or run.status in ("succeeded", "failed"):
+            return
+        if run.status == "cancelled":
+            await session.rollback()
+            await bill_stopped_run(
+                run_id,
+                result.token_usage,
+                source="run_service",
+                bill_to=payer_for(principal),
+            )
             return
         run.status = result.status
         run.error = result.error
@@ -1015,6 +1040,11 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
         model=run.model,
         task_id=run.task_id,
         bill_to=payer_for(principal),
+        failure=(
+            _usage_failure_metadata(getattr(result, "error", None), getattr(result, "code", None))
+            if result.status == "failed"
+            else None
+        ),
     )
 
 

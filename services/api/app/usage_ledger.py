@@ -490,6 +490,20 @@ async def _record_usage_event_inner(
                 )
                 found = existing.scalar_one_or_none()
                 if found is not None:
+                    if extra_clean.get("status") == "failed":
+                        current = _row_extra(found)
+                        failure_keys = {"status", "error_code", "http_status", "error"}
+                        merged = {
+                            **current,
+                            **{
+                                key: extra_clean[key]
+                                for key in failure_keys
+                                if key in extra_clean and extra_clean[key] not in (None, "")
+                            },
+                        }
+                        if merged != current:
+                            found.extra_json = json.dumps(merged, ensure_ascii=False)
+                            await session.commit()
                     return found
             return None
         except OperationalError as exc:
@@ -1111,11 +1125,18 @@ async def _backfill_run_tokens(
         ).scalar_one_or_none()
         if found is not None:
             llm_row = found
+    failure_bits = await _failure_extra_for_run(session, run_id, run)
     if llm_row is not None and not llm_row.tokens_unknown and llm_row.run_id == run_id:
+        if failure_bits:
+            merged = {**_row_extra(llm_row), **failure_bits}
+            if merged != _row_extra(llm_row):
+                llm_row.extra_json = json.dumps(merged, ensure_ascii=False)
+                await session.commit()
+                return await list_usage_events_for_run(session, principal, run_id)
         return rows
     # Price the run's real backend with its cache split, not a GPT default (#1173).
     billed = billed_model_id(getattr(run, "model", None), await _backend_model_from_events(session, run_id))
-    bits = usage_extra_bits(blob if isinstance(blob, dict) else None)
+    bits = {**usage_extra_bits(blob if isinstance(blob, dict) else None), **failure_bits}
     if llm_row is not None:
         llm_row.tokens_unknown = 0
         llm_row.estimated = 0
@@ -1145,6 +1166,39 @@ async def _backfill_run_tokens(
         idempotency_key=f"llm:{run_id}",
     )
     return await list_usage_events_for_run(session, principal, run_id)
+
+
+async def _failure_extra_for_run(
+    session: AsyncSession, run_id: str, run: Any
+) -> dict[str, Any]:
+    """Carry terminal failure metadata when points backfills before the emitter."""
+    if (getattr(run, "status", "") or "").strip() != "failed":
+        return {}
+    extra: dict[str, Any] = {"status": "failed"}
+    error = str(getattr(run, "error", "") or "").strip()
+    if error:
+        extra["error"] = error[:200]
+    from app.db import EventRow
+
+    result = await session.execute(
+        select(EventRow.payload_json)
+        .where(EventRow.run_id == run_id, EventRow.type == "run.status")
+        .order_by(EventRow.seq.desc())
+        .limit(1)
+    )
+    raw = result.scalar_one_or_none()
+    try:
+        payload = json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        payload = {}
+    if isinstance(payload, dict):
+        code = payload.get("code") or payload.get("error_code")
+        if code:
+            extra["error_code"] = str(code)
+        http_status = payload.get("http_status")
+        if isinstance(http_status, int):
+            extra["http_status"] = http_status
+    return extra
 
 
 _ACTIVE_RUN = frozenset({"queued", "preparing", "running"})
