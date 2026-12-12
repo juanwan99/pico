@@ -637,7 +637,7 @@ async def emit_llm_usage_after_run(
                 {
                     k: v
                     for k, v in failure.items()
-                    if v not in (None, "") and k not in committed_failure
+                    if v not in (None, "") and (k == "error_code" or k not in committed_failure)
                 }
             )
         elif run_status == "failed":
@@ -1204,7 +1204,9 @@ async def _failure_extra_for_run(
     except json.JSONDecodeError:
         payload = {}
     if isinstance(payload, dict):
-        code = payload.get("code") or payload.get("error_code") or payload.get("reason")
+        code = payload.get("code") or payload.get("error_code")
+        if not code and payload.get("runtime") == "fail-closed":
+            code = payload.get("reason")
         if code:
             extra["error_code"] = str(code)
         http_status = payload.get("http_status")

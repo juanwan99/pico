@@ -695,6 +695,7 @@ async def test_finish_run_delivery_failure_uses_committed_failure_metadata(usage
                 "status": "failed",
                 "reason": "deliverable_missing_artifact",
                 "user_message": run.error,
+                "runtime": "fail-closed",
             },
             commit=False,
         )
@@ -716,6 +717,47 @@ async def test_finish_run_delivery_failure_uses_committed_failure_metadata(usage
         assert extra["status"] == "failed"
         assert extra["error_code"] == "deliverable_missing_artifact"
         assert extra["error"] == "delivery artifact missing"
+
+
+@pytest.mark.asyncio
+async def test_finish_run_keeps_caller_failure_code_over_event_reason(usage_db, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from app import delivery_gate, edu_auto_land, run_service
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, UsageEventRow, append_event, session_factory
+    from sqlalchemy import select
+
+    factory = session_factory()
+    async with factory() as session:
+        session.add(TaskRow(id="reason-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="reason-run", task_id="reason-task", status="running"))
+        await session.commit()
+
+    async def gate(session, run, **kwargs):
+        await append_event(
+            session,
+            run.id,
+            "run.status",
+            {"status": "failed", "reason": "database is locked"},
+            commit=False,
+        )
+
+    monkeypatch.setattr(delivery_gate, "apply_delivery_gate", gate)
+    monkeypatch.setattr(edu_auto_land, "schedule_auto_land", lambda _run_id: None)
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:run"],
+                          iss="t", aud="pico", exp=0, raw={})
+    result = SimpleNamespace(status="failed", error="database is locked", code="upstream_timeout",
+                             final_text="", token_usage={"total_tokens": 7},
+                             artifact_markdown=None, change_proposal=None)
+    await run_service._finish_run("reason-run", principal, result, is_mobile=False)
+
+    async with factory() as session:
+        row = await session.scalar(
+            select(UsageEventRow).where(UsageEventRow.idempotency_key == "llm:reason-run")
+        )
+        assert json.loads(row.extra_json)["error_code"] == "upstream_timeout"
 
 
 @pytest.mark.asyncio

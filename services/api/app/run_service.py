@@ -1028,7 +1028,11 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
             ) or {}
             committed_failure = await _failure_extra_for_run(session, run_id, run)
             failure_metadata.update(
-                {key: value for key, value in committed_failure.items() if key != "status"}
+                {
+                    key: value
+                    for key, value in committed_failure.items()
+                    if key != "status" and key not in failure_metadata
+                }
             )
         run.ended_at = _utcnow()
         await session.commit()
