@@ -12,7 +12,6 @@ import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from datetime import datetime
-from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -226,8 +225,8 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
                 (out / 'artifacts').mkdir(exist_ok=True); (out / 'artifacts' / name).write_bytes(data)
             for rid, record in records.items():
                 if case['id'] != 'FB_CONC': bills[rid] = client.billing(rid, status=record['run']['status'])
-                if record['run']['status'] in {'failed', 'cancelled', 'canceled'}:
-                    e['billing_overcharges'] = int(bool(e.get('billing_overcharges')) or Decimal(bills[rid]['points']) != 0)
+                if edu_driver.billing_violation(record, bills[rid]['points'], bills[rid]['points']):
+                    e['billing_overcharges'] = 1
             if special.supported(case):
                 special.finish(case, out, e, bills)
                 grade = client.grade(case, out / 'artifacts', None, e, deadline)

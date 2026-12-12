@@ -667,3 +667,22 @@ def test_cli_invalid_wait_options(runner, capsys, flag, value):
     with pytest.raises(SystemExit) as exc:
         runner.main(['--cases', 'CAP1', '--dry-run', flag, value])
     assert exc.value.code != 0 and flag in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("status,points,bad", [
+    ("failed", "1.000", True), ("failed", "0.000", False),
+    ("failed", "unknown", True),
+    ("cancelled", "1.000", False), ("paused", "1.000", False),
+    ("succeeded", "1.000", False)])
+def test_outcome_billing_redline(driver, offline, tmp_path, doc, status, points, bad):
+    original = offline.factory
+    def factory(case, uid):
+        client = original(case, uid)
+        client.billing = lambda rid, **kw: {"points": points}
+        return client
+    factory.snapshot = original.snapshot
+    report = driver.run_plan([regular(status=status)], doc['meta'], tmp_path, factory=factory,
+                             clock=lambda: at('22:00'), gate=lambda *a: (True, 'offline'))
+    evidence = json.loads(next(Path(report['archive']).glob('runs/*/*/evidence.json')).read_text())
+    assert bool(evidence.get('billing_overcharges')) is bad
+    assert not evidence.get('crashes')

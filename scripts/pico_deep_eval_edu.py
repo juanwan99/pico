@@ -116,6 +116,13 @@ def _points(value):
     number = Decimal(value)
     return str(number) if number.is_finite() else 'unknown'
 
+def billing_violation(record, pico_points, edu_points):
+    if record['run']['status'] != 'failed':
+        return False
+    p, d = _points(pico_points), _points(edu_points)
+    return 'unknown' in (p, d) or any(Decimal(v) != 0 for v in (p, d))
+
+
 def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_ledger_fn, errors=None):
     runs = []; errors = [] if errors is None else errors
     for rid in run_ids:
@@ -138,7 +145,7 @@ def reconcile_e_batch(batch_dir, current_runs, out_artifacts_dir, e):
         for r in sorted(runs, key=lambda r: (r['case_id'], r['run_id'])):
             p, d = [_points(None if r.get('tokens_unknown') else r.get(f'{side}_points')) for side in ('pico', 'edu')]
             known = 'unknown' not in (p, d)
-            overcharge = r['status'] in STOPPED and any(v != 'unknown' and Decimal(v) != 0 for v in (p, d))
+            overcharge = billing_violation({'run': r}, p, d)
             if overcharge: e['billing_overcharges'] = 1
             match = known and Decimal(p) == Decimal(d) and not overcharge
             errors += int(not match)
@@ -215,7 +222,8 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
             bills = collect_case_billing(case, statuses, statuses, pico_billing_fn=lambda rid, **kw: edu_ledger_client.pico_billing(rid, **kw), edu_ledger_fn=lambda rid: edu_ledger_client.edu_ledger(rid), errors=e.setdefault('billing_errors', []))
             if e['billing_errors']: e['crashes'] = 1
             for row in bills['runs']:
-                if row['status'] in STOPPED and any(row[k] != 'unknown' and Decimal(row[k]) != 0 for k in ('pico_points', 'edu_points')): e['billing_overcharges'] = 1
+                if billing_violation({'run': row}, row['pico_points'], row['edu_points']):
+                    e['billing_overcharges'] = 1
             if case['id'] == 'E8': reconcile_e_batch(batch, bills['runs'], out / 'artifacts', e)
             e['evidence_artifacts_present'] = _artifacts_present(case, out)
             if not e.get('crashes'): grade = stack._StackPico.grade(None, case, out / 'artifacts', truth, e, deadline)

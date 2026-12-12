@@ -50,7 +50,30 @@ Authorization: Bearer <PICO_HOOK_SERVICE_TOKEN>
 
 Query: `school_id` · `kind` · `since` (ISO-8601) · `after_id` · `limit` (1–1000, default 200).
 
-Order: `created_at ASC, id ASC`. `next` is `{ after_id, since }` or `null`.
+Only events without `run_id`, or whose `RunRow.status` is `succeeded`, `failed`,
+`cancelled` or `paused`, are released. A running run's events wait for its terminal
+state (paused is also visible); it does not hold back other runs or teachers.
+Run state is read from `RunRow`, never copied into a second ledger.
+
+Order: `release_at ASC, id ASC`, where `release_at = max(event.created_at, run.ended_at)`
+(and `created_at` for events without a run or with no `ended_at`). `since` filters
+this release key inclusively; `after_id` anchors at the event's current release key
+and id, exclusively. For a cursor with saved `since` whose anchor
+has moved forward (including after pause/resume), continue from that saved boundary to include
+intervening events; this may replay the moved anchor. `next` is `{ after_id, since: release_at }` or `null`.
+The event's `created_at` field stays its original creation time. Continuing from
+an old cursor, or from the last event's `created_at` plus id on a final page, can
+re-emit events during the switch; edu deduplicates by Pico event id. A paused run
+is visible immediately; when resumed to running its events wait again, then
+reappear with the same ids on completion.
+
+A `failed` run exports **all** its events (including search/image/sandbox calls
+written while running) with `points="0.000"`. Raw provider tokens and LLM
+`extra.status="failed"` / error details remain for cost reconciliation. Teacher
+stop (`cancelled`) and cap pause (`paused`) keep their existing usage-based points
+(#1158); succeeded, personal-endpoint and unsuccessful-tool pricing are unchanged.
+There is no release delay, negative event or refund flow. Fields and formats stay
+the same; edu continues debiting exported points as-is.
 
 ## Phase 3
 

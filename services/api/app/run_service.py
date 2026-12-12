@@ -175,6 +175,20 @@ def _merge_token_usage(
     return json.dumps(merged, ensure_ascii=False)
 
 
+def _usage_failure_metadata(error: Any, code: str | None = None) -> dict[str, Any] | None:
+    """Keep the machine code and bounded detail on the failed usage row."""
+    failure: dict[str, Any] = {}
+    if code:
+        failure["error_code"] = str(code)
+    text = str(error or "").strip()
+    if text:
+        failure["error"] = text[:200]
+    http_status = getattr(error, "status_code", None)
+    if isinstance(http_status, int):
+        failure["http_status"] = http_status
+    return failure or None
+
+
 async def bill_stopped_run(
     run_id: str,
     token_usage: dict[str, Any] | None,
@@ -828,9 +842,9 @@ async def fail_run(run_id: str, principal: Principal | None, exc: BaseException)
             )
         else:
             run.status = "failed"
-            run.ended_at = _utcnow()
             run.error = str(exc)
             has_file = await run_has_deliverable(session, run_id)
+            run.ended_at = _utcnow()
             await session.commit()
             await append_event(
                 session,
@@ -857,6 +871,7 @@ async def fail_run(run_id: str, principal: Principal | None, exc: BaseException)
         school_id=principal.school_id if principal else None,
         membership_id=principal.membership_id if principal else None,
         bill_to=payer_for(principal) if principal else None,
+        failure=_usage_failure_metadata(exc, getattr(exc, "code", None)),
     )
 
 
@@ -867,6 +882,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
 
     _allow_inflight_to_finish()
     factory = session_factory()
+    failure_metadata: dict[str, Any] | None = None
     async with factory() as session:
         run = await session.get(RunRow, run_id)
         if run is None:
@@ -883,13 +899,22 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
 
     async with factory() as session:
         # The desktop importer must see the final answer and delivery status together.
-        if is_mobile:
-            await lock_sqlite_writer(session)
+        # Start a write transaction before reading status. Otherwise a concurrent
+        # event commit can turn this read snapshot into SQLITE_BUSY_SNAPSHOT.
+        await lock_sqlite_writer(session)
         run = await session.get(RunRow, run_id)
-        if run is None or run.status in ("succeeded", "failed", "cancelled"):
+        if run is None or run.status in ("succeeded", "failed"):
+            return
+        if run.status == "cancelled":
+            await session.rollback()
+            await bill_stopped_run(
+                run_id,
+                result.token_usage,
+                source="run_service",
+                bill_to=payer_for(principal),
+            )
             return
         run.status = result.status
-        run.ended_at = _utcnow()
         run.error = result.error
         skill_snapshot = _run_skill_snapshot(run)
         # Pico has no billing-grade meters of its own; record provider usage
@@ -921,7 +946,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
                     "role": "assistant",
                     "kind": "error",
                 },
-                commit=not is_mobile,
+                commit=False,
             )
         if result.final_text or (is_mobile and result.status == "succeeded"):
             # final assistant message event if not already — never leak tenant IDs.
@@ -936,7 +961,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
                         membership_id=principal.membership_id,
                     )
                 },
-                commit=not is_mobile,
+                commit=False,
             )
         if result.artifact_markdown:
             art = ArtifactRow(
@@ -953,7 +978,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
                 run_id,
                 "artifact.created",
                 {"title": art.title, "kind": art.kind, "artifact_id": art.id},
-                commit=not is_mobile,
+                commit=False,
             )
         change_proposal = result.change_proposal
         if not change_proposal and skill_snapshot and skill_snapshot.get("requires_s7"):
@@ -983,7 +1008,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
                 run_id,
                 "change.proposed",
                 {"change_id": ch.id, "title": ch.title},
-                commit=not is_mobile,
+                commit=False,
             )
         # Fail-closed delivery gate — same gate as _finalize_run (interactive).
         # Retry / REST / automation runs must not bypass #375 fail-closed semantics.
@@ -995,6 +1020,21 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
             final_text=result.final_text,
             user_prompt=run.prompt,
         )
+        if run.status == "failed":
+            from app.usage_ledger import _failure_extra_for_run
+
+            failure_metadata = _usage_failure_metadata(
+                getattr(run, "error", None), getattr(result, "code", None)
+            ) or {}
+            committed_failure = await _failure_extra_for_run(session, run_id, run)
+            failure_metadata.update(
+                {
+                    key: value
+                    for key, value in committed_failure.items()
+                    if key != "status" and key not in failure_metadata
+                }
+            )
+        run.ended_at = _utcnow()
         await session.commit()
 
         # #1175 PR-3: same auto-land as the interactive path (_finalize_run).
@@ -1015,6 +1055,7 @@ async def _finish_run(run_id: str, principal: Principal, result: Any, *, is_mobi
         model=run.model,
         task_id=run.task_id,
         bill_to=payer_for(principal),
+        failure=failure_metadata,
     )
 
 

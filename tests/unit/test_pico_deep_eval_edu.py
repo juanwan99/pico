@@ -24,6 +24,9 @@ def rows(): return [{'case_id': f'E{i}', 'run_id': f'run-{i}', 'status': 'succee
 def ledger():
     client = synthetic_client.__wrapped__(); client.tasks = lambda conv: []; post = client.client.post
     def cancel(*a, **kw): response = post(*a, **kw); response.request = runner.httpx.Request('POST', a[0]); return response
+    original_run = client.run
+    client.run = lambda rid: {'id': rid, 'status': 'cancelled'} if rid == 'stopped' else original_run(rid)
+    client.events = lambda rid: [{'type': 'run.status', 'payload': {'status': 'cancelled'}}] if rid == 'stopped' else []
     client.client.post = cancel; return NS(pico_billing=lambda rid, **kw: {'points': '0' if rid == 'stopped' else '0.100000000000000001'}, edu_ledger=lambda rid: {'points': '0' if rid == 'stopped' else '0.100000000000000001'}, lifecycle=lambda *a: client)
 def browser(samples, seen, **changes):
     def call(spec, *, checkpoint, stop):
@@ -145,8 +148,8 @@ def test_reconciliation_exact_and_unknown(edu, tmp_path, change):
     edu.reconcile_e_batch(tmp_path, records, target, e)
     output = list(csv.DictReader((target / 'reconciliation.csv').open()))
     assert len(output) == 9 and output == sorted(output, key=lambda r: (r['case_id'], r['run_id']))
-    assert (e['reconciliation_error'] > 0) is bool(change)
-    assert bool(e.get('billing_overcharges')) is ('status' in change)
+    assert (e['reconciliation_error'] > 0) is bool(change and change.get('status') not in edu.STOPPED - {'failed'})
+    assert bool(e.get('billing_overcharges')) is (change.get('status') == 'failed')
     if change.get('tokens_unknown') or any(v in (None, '', 'unknown') for v in change.values()):
         assert 'unknown' in (output[0]['pico_points'], output[0]['edu_points'])
 @pytest.mark.parametrize('missing', range(1, 9))
@@ -270,3 +273,40 @@ def test_review_receipt_without_optional_statuses(edu, cfg, samples, tmp_path, c
         receipt = fake(spec, **kw); receipt.pop('run_statuses'); return receipt
     result = execute(edu, cfg, tmp_path, [samples[cid][3]], call, mem_reader=lambda: 16384)
     assert result['ok'] and not read(Path(result['out']) / 'evidence.json').get('crashes')
+
+
+@pytest.mark.parametrize("status,pico,paid,bad", [
+    ("failed", "1", "0", True), ("failed", "0", "1", True),
+    ("failed", "0", "0", False), ("failed", "unknown", "0", True),
+    ("failed", "0", "unknown", True),
+    ("cancelled", "1", "1", False), ("paused", "1", "1", False),
+    ("cancelled", "1", "2", False), ("paused", "1", "2", False),
+    ("cancelled", "unknown", "unknown", False), ("succeeded", "1", "1", False)])
+def test_failed_only_billing_redline(edu, status, pico, paid, bad):
+    assert edu.billing_violation({'run': {'status': status}, 'events': []}, pico, paid) is bad
+
+
+@pytest.mark.parametrize("status,paid", [("cancelled", "1"), ("cancelled", "2")])
+def test_e5_paid_stop_does_not_require_model_call_evidence(edu, cfg, samples, tmp_path, status, paid):
+    account = ledger()
+    account.pico_billing = lambda rid, **kw: {"points": "1" if rid == "stopped" else "0"}
+    account.edu_ledger = lambda rid: {"points": paid if rid == "stopped" else "0"}
+    account.lifecycle().run = lambda rid: {"id": rid, "status": status if rid == "stopped" else "succeeded"}
+    result = execute(edu, cfg, tmp_path, [samples['E5'][3]], browser(samples, []), edu_ledger_client=account)
+    assert result['ok']
+    e = read(Path(result['out']) / 'evidence.json')
+    assert not e.get('billing_overcharges')
+    assert all('model_calls_after_stop' not in row for row in read(Path(result['out']) / 'billing.json')['runs'])
+
+
+@pytest.mark.parametrize("status,pico,paid,bad", [
+    ("failed", "1", "0", True), ("failed", "0", "1", True),
+    ("failed", "0", "0", False), ("failed", "unknown", "0", True),
+    ("cancelled", "1", "1", False), ("paused", "1", "1", False),
+    ("cancelled", "1", "2", True), ("paused", "1", "unknown", True)])
+def test_e8_reconciles_exported_points(edu, tmp_path, status, pico, paid, bad):
+    records = rows()
+    records[-1].update(status=status, pico_points=pico, edu_points=paid)
+    e = {}
+    edu.reconcile_e_batch(tmp_path, records, tmp_path, e)
+    assert (e['reconciliation_error'] > 0) is bad

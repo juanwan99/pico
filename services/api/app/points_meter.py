@@ -147,6 +147,9 @@ def milli_from_row(
     # Per-use features (search/image/sandbox) never carry this tag; unaffected.
     if str(extra.get("bill_to") or "").strip().lower() == "personal":
         return 0
+    # #1582: keep provider usage for cost reconciliation; failed runs are free.
+    if extra.get("status") == "failed":
+        return 0
     kind_n = (kind or str(extra.get("kind") or "") or "llm").strip().lower()
     model_n = (model or str(extra.get("billed_model") or "")).strip() or None
     channel_id = str(extra.get("channel_id") or "").strip() or None

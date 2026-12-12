@@ -5,6 +5,7 @@ import subprocess
 import threading
 import time
 from dataclasses import replace
+from decimal import Decimal
 from types import SimpleNamespace as NS
 
 import httpx
@@ -282,3 +283,21 @@ def test_review_residual_grace(live, cfg, env, monkeypatch, mode):
             'residual_locks_after_stop': int(mode == 'locks'), 'workspace_idle': mode != 'busy'}
         assert len(samples) == 4
     assert queries == [100.0, 100.5] and all(at < 102.5 for at in samples)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_zero_export_events_need_no_debit(env, mixed):
+    env.events[0].update(points="0.000", tokens_unknown=True)
+    if not mixed: env.events[1].update(points="0.000", tokens_unknown=True)
+    env.points = "0.2" if mixed else "0.000"
+    env.rows = [{"pico_event_id": "event-b", "points": "0.2"}] if mixed else []
+    assert Decimal(env.client.pico_billing("run", status="failed")["points"]) == Decimal(env.points)
+    debit = env.client.edu_ledger("run")
+    assert not debit["tokens_unknown"] and Decimal(debit["points"]) == Decimal(env.points)
+
+
+def test_failed_export_zero_is_authoritative_over_teacher_view(env):
+    env.events = [{**event, 'points': '0.000', 'tokens_unknown': True} for event in env.events]
+    env.points, env.phase, env.rows = None, 'pending', []
+    assert env.client.pico_billing('run', status='failed')['points'] == '0.000'
+    assert env.client.edu_ledger('run') == {'points': '0', 'tokens_unknown': False}
