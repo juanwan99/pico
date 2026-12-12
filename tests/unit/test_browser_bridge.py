@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -40,6 +42,18 @@ class FakeSocket:
 class FailingSocket(FakeSocket):
     async def send_text(self, _message: str) -> None:
         raise RuntimeError("socket already closed")
+
+
+class FailingAfterFirstSocket(FakeSocket):
+    def __init__(self) -> None:
+        super().__init__()
+        self._sends = 0
+
+    async def send_text(self, message: str) -> None:
+        self._sends += 1
+        if self._sends > 1:
+            raise RuntimeError("socket already closed")
+        await super().send_text(message)
 
 
 class NullSessionContext:
@@ -123,18 +137,99 @@ async def test_engine_disconnect_closes_plugin_and_cannot_reconnect() -> None:
 
 
 @pytest.mark.asyncio
-async def test_plugin_send_failure_detaches_stale_engine_without_closing_plugin() -> None:
+async def test_plugin_send_failure_closes_plugin_and_marks_connection_disconnected() -> None:
     registry = bridge.BrowserBridgeRegistry()
     plugin = FakeSocket()
     engine = FailingSocket()
-    record = await registry.register(ticket(MEMBER_A), plugin)
+    reasons: list[str] = []
+    record = await registry.register(ticket(MEMBER_A), plugin, reasons.append)
     attached, error = await registry.attach_engine(record.connection_id, SCHOOL, MEMBER_A, engine)
     assert attached is record and error is None
     await registry.activate_engine(record, engine)
     await registry.queue_plugin_message(record, {"type": "websocket.receive", "text": "x"})
     assert record.engine is None
-    assert record.state == "connected"
-    assert plugin.closed == []
+    assert record.state == "disconnected"
+    assert plugin.closed == [(4002, "bridge.engine_closed")]
+    assert reasons == ["engine_closed"]
+    second, error = await registry.attach_engine(record.connection_id, SCHOOL, MEMBER_A, FakeSocket())
+    assert second is None and error == "bridge.no_connection"
+
+
+@pytest.mark.asyncio
+async def test_active_engine_send_failure_closes_plugin_and_notifies_once() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    plugin = FakeSocket()
+    engine = FailingAfterFirstSocket()
+    reasons: list[str] = []
+    record = await registry.register(ticket(MEMBER_A), plugin, reasons.append)
+    attached, error = await registry.attach_engine(record.connection_id, SCHOOL, MEMBER_A, engine)
+    assert attached is record and error is None
+    await registry.activate_engine(record, engine)
+    await registry.queue_plugin_message(record, {"type": "websocket.receive", "text": "x"})
+    await registry.queue_plugin_message(record, {"type": "websocket.receive", "text": "y"})
+    assert record.state == "disconnected"
+    assert plugin.closed == [(4002, "bridge.engine_closed")]
+    assert reasons == ["engine_closed"]
+
+
+@pytest.mark.asyncio
+async def test_replacement_callback_failure_does_not_revive_old_record() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    old_plugin = FakeSocket()
+    new_plugin = FakeSocket()
+    async def fail(_reason: str) -> None:
+        raise RuntimeError("callback failed")
+
+    old = await registry.register(ticket(MEMBER_A), old_plugin, fail)
+    with pytest.raises(RuntimeError, match="callback failed"):
+        await registry.register(ticket(MEMBER_A), new_plugin)
+    assert old.state == "replaced"
+    assert registry.get(old.connection_id) is old
+    assert registry.connection_for(SCHOOL, MEMBER_A) is None
+    assert new_plugin.closed == [(4003, "bridge.registration_failed")]
+
+
+def test_real_uvicorn_rejection_preserves_websocket_close_reason() -> None:
+    import asyncio
+
+    import uvicorn
+    import websockets.asyncio.client as wsc
+    from websockets.exceptions import ConnectionClosedError, InvalidStatus
+
+    settings = Settings(
+        pico_browser_extension_origins="chrome-extension://allowed",
+        pico_openai_proxy_key="x" * 64,
+    )
+    app = FastAPI()
+    app.include_router(bridge.router)
+    app.dependency_overrides[get_settings] = lambda: settings
+    bridge.registry.clear()
+    config = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        while not server.started:
+            time.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+
+        async def check() -> None:
+            uri = f"ws://127.0.0.1:{port}/v1/browser-bridge/ws"
+            with pytest.raises(ConnectionClosedError) as closed:
+                async with wsc.connect(
+                    uri, additional_headers={"Origin": "chrome-extension://allowed"}
+                ) as socket:
+                    await socket.recv()
+            assert closed.value.code == 4401
+            assert closed.value.reason.startswith("auth.missing:")
+            with pytest.raises(InvalidStatus) as denied:
+                await wsc.connect(uri, additional_headers={"Origin": "https://teacher.test"})
+            assert denied.value.response.status_code == 403
+
+        asyncio.run(check())
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
 
 
 def _test_app(monkeypatch: pytest.MonkeyPatch) -> tuple[FastAPI, TestClient]:

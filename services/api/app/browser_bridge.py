@@ -104,12 +104,7 @@ class BrowserBridgeRegistry:
             async with self._lock:
                 self._connections.pop(record.connection_id, None)
                 if self._by_principal.get((record.school_id, record.membership_id)) == record.connection_id:
-                    if old is not None:
-                        self._by_principal[(record.school_id, record.membership_id)] = old.connection_id
-                    else:
-                        self._by_principal.pop((record.school_id, record.membership_id), None)
-                if old is not None:
-                    old.state = "connected"
+                    self._by_principal.pop((record.school_id, record.membership_id), None)
             await _close_socket(record.plugin, 4003, "bridge.registration_failed")
             raise
         return record
@@ -139,8 +134,8 @@ class BrowserBridgeRegistry:
         for message in pending:
             try:
                 await _send_message(engine, message)
-            except (OSError, RuntimeError, WebSocketDisconnect):  # swallow-ok: stale engine is removed below
-                await self.detach_engine(record, engine)
+            except (OSError, RuntimeError, WebSocketDisconnect):  # swallow-ok: engine closure is propagated
+                await self.engine_disconnected(record, engine, "engine_closed")
                 break
 
     async def detach_engine(self, record: ConnectionRecord, engine: WebSocket) -> None:
@@ -164,8 +159,8 @@ class BrowserBridgeRegistry:
                 return
         try:
             await _send_message(engine, message)
-        except (OSError, RuntimeError, WebSocketDisconnect):  # swallow-ok: only stale engine is removed
-            await self.detach_engine(record, engine)
+        except (OSError, RuntimeError, WebSocketDisconnect):  # swallow-ok: engine closure is propagated
+            await self.engine_disconnected(record, engine, "engine_closed")
 
     async def plugin_disconnected(self, record: ConnectionRecord, reason: str) -> None:
         async with self._lock:
