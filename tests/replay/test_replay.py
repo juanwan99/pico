@@ -137,10 +137,13 @@ def _snapshot_diff(expected: str, actual: str) -> str:
 
 def _stable_timeout_events(events: list[dict]) -> list[dict]:
     """Canonicalise the ask-user park's two concurrent start notifications."""
-    indexes = [i for i, event in enumerate(events)
-               if event["type"] in {"ui.prompt.begin", "tool.drafting"}]
-    if len(indexes) != 2:
+    begin = next((i for i, event in enumerate(events)
+                  if event["type"] == "ui.prompt.begin"), None)
+    drafting = next((i for i, event in enumerate(events)
+                     if event["type"] == "tool.drafting"), None)
+    if begin is None or drafting is None:
         return events
+    indexes = sorted((begin, drafting))
     ordered = sorted((events[i] for i in indexes),
                      key=lambda e: (e["type"] != "ui.prompt.begin", e["type"]))
     out = list(events)
