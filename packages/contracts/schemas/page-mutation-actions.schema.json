@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pico.local/schemas/page-mutation-actions.schema.json",
+  "title": "Page mutation proposal actions",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["actions"],
+  "properties": {
+    "actions": {
+      "type": "array",
+      "minItems": 1,
+      "items": {"$ref": "#/$defs/action"}
+    }
+  },
+  "$defs": {
+    "text": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "\\S"
+    },
+    "cell": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["row", "field", "value"],
+      "properties": {
+        "row": {},
+        "field": {},
+        "value": {}
+      }
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "object", "summary", "idempotency_key"],
+      "properties": {
+        "command": {"$ref": "#/$defs/text"},
+        "object": {"$ref": "#/$defs/text"},
+        "summary": {"$ref": "#/$defs/text"},
+        "idempotency_key": {"$ref": "#/$defs/text"},
+        "action": {"$ref": "#/$defs/text"},
+        "rows": {"type": "array"},
+        "cells": {
+          "type": "array",
+          "items": {"$ref": "#/$defs/cell"}
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": true,
+          "not": {
+            "anyOf": [
+              {"required": ["object"]},
+              {"required": ["action"]},
+              {"required": ["do"]},
+              {"required": ["stale_check"]}
+            ]
+          }
+        }
+      },
+      "allOf": [
+        {
+          "not": {
+            "allOf": [
+              {"required": ["rows"]},
+              {"required": ["params"], "properties": {"params": {"required": ["rows"]}}}
+            ]
+          }
+        },
+        {
+          "not": {
+            "allOf": [
+              {"required": ["cells"]},
+              {"required": ["params"], "properties": {"params": {"required": ["cells"]}}}
+            ]
+          }
+        },
+        {
+          "if": {
+            "properties": {"command": {"const": "ctl.click"}},
+            "required": ["command"]
+          },
+          "then": {
+            "required": ["action"],
+            "properties": {
+              "rows": {"items": {"$ref": "#/$defs/text"}}
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {"command": {"const": "ctl.fill"}},
+            "required": ["command"]
+          },
+          "then": {"required": ["cells"]}
+        },
+        {
+          "if": {
+            "properties": {"command": {"const": "ctl.add"}},
+            "required": ["command"]
+          },
+          "then": {
+            "required": ["rows"],
+            "properties": {
+              "rows": {
+                "items": {"type": "object"}
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
