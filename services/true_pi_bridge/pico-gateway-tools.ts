@@ -773,7 +773,7 @@ export default function (pi: ExtensionAPI) {
   registerTool(
     pi,
     "propose_page_mutation",
-    "Propose one change to the school page open on the left (fill / tick / click). Page affordance ids or school catalog command ids (home.draft.grey) are accepted; the teacher confirms in the school shell and the school runs its own command. Nothing is written by this call. Args: affordance_id, params, label.",
+    "Propose one change to the school page open on the left (fill / tick / click). Only ids from this page's affordances are accepted; the teacher confirms in the school shell and the school runs its own command. Nothing is written by this call. Args: affordance_id, params, label.",
     Type.Object(
       {
         affordance_id: Type.String(),
