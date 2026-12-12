@@ -8,6 +8,7 @@ import os
 import re
 import struct
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ sys.path.insert(0, str(ROOT / "services" / "api"))
 
 os.environ.setdefault("PICO_JWT_SECRET", "test-secret-at-least-32-bytes-long!!")
 
+import sandbox_worker.runtime as runtime_module
 from pico_orchestrator.gateway import ToolError
 from pico_orchestrator.sandbox_s2 import PNG_MAGIC, RASTER_HEIGHT, RASTER_WIDTH, encode_rgb_png
 from pico_orchestrator.sandbox_view import LOGIN_COPY, render_session_view_html
@@ -220,6 +222,38 @@ async def test_browser_open_public_page_and_view_copy(embedded_runtime) -> None:
     )
     assert LOGIN_COPY in html
     assert "可以直接在画面里操作" in html
+
+
+@pytest.mark.asyncio
+async def test_browser_open_reports_configured_session_lifetime(
+    embedded_runtime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(runtime_module, "SESSION_TTL_S", 17)
+    gw = build_default_gateway(MemoryArtifactStore(run_id="run-b2"))
+    owner = P("school-a", "member-a", ["ai:run"])
+
+    opened = await gw.invoke(owner, "sandbox_browser_open", {"url": "https://example.com/"})
+
+    assert opened["session_ttl_seconds"] == 17
+    assert "一轮结束后会话仍保留" in opened["message"]
+    assert "闲置超过 17 秒后关闭" in opened["message"]
+
+
+@pytest.mark.asyncio
+async def test_expired_browser_session_stays_closed_for_next_round(embedded_runtime) -> None:
+    gw = build_default_gateway(MemoryArtifactStore(run_id="run-b2"))
+    owner = P("school-a", "member-a", ["ai:run"])
+    opened = await gw.invoke(owner, "sandbox_browser_open", {"url": "https://example.com/"})
+    session = embedded_runtime.get(opened["session_id"])
+    assert session is not None
+    session.last_used = time.time() - runtime_module.SESSION_TTL_S - 1
+
+    await embedded_runtime._purge()
+
+    assert embedded_runtime.get(opened["session_id"]) is None
+    with pytest.raises(ToolError) as exc:
+        await gw.invoke(owner, "sandbox_browser_snapshot", {})
+    assert exc.value.code == "sandbox.session_not_found"
 
 
 @pytest.mark.parametrize(
