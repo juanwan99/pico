@@ -50,6 +50,7 @@ from app.auth import (
     require_service_token,
 )
 from app.background_lock import lock_path, try_lock, wait_lock
+from app.browser_bridge import router as browser_bridge_router
 from app.db import (
     RUN_OWNER_ID,
     EventRow,
@@ -260,6 +261,7 @@ app.include_router(model_endpoint_router)
 app.include_router(html_pages_router)
 app.include_router(llm_pass_router)
 app.include_router(ws_proxy_router)
+app.include_router(browser_bridge_router)
 app.include_router(usage_page.router)
 app.include_router(workbench_daily.router)
 app.include_router(conversations_route.router)

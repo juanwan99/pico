@@ -16,6 +16,7 @@ from app.db import EduSsoJtiRow, get_session
 from app.settings import Settings, get_settings
 
 WEB_AUD = "pico-web"
+BROWSER_AUD = "pico-browser"
 WEB_MAX_TTL_SECONDS = 180
 FORBIDDEN_CLAIMS = frozenset(
     {"field", "student", "page", "material", "field_id", "student_id"}
@@ -77,8 +78,12 @@ def _auth_error(code: str, message: str, http_status: int = status.HTTP_401_UNAU
     )
 
 
-def decode_web_ticket(token: str, settings: Settings | None = None) -> WebTicket:
-    """Verify an edu-minted web SSO JWT. API tickets (aud=pico-api) fail closed."""
+def decode_web_ticket(
+    token: str,
+    settings: Settings | None = None,
+    audience: str = WEB_AUD,
+) -> WebTicket:
+    """Verify an edu-minted one-time ticket for the requested Pico audience."""
     s = settings or get_settings()
     raw = (token or "").strip()
     if not raw:
@@ -93,7 +98,7 @@ def decode_web_ticket(token: str, settings: Settings | None = None) -> WebTicket
             raw,
             secret,
             algorithms=["HS256"],
-            audience=WEB_AUD,
+            audience=audience,
             issuer=iss,
             leeway=60,
             options={"require": ["exp", "iat", "iss", "aud"]},
@@ -107,6 +112,9 @@ def decode_web_ticket(token: str, settings: Settings | None = None) -> WebTicket
         if "audience" in msg or "aud" in msg:
             _auth_error("auth.aud_mismatch", "ticket is not a web SSO ticket")
         _auth_error("auth.invalid", "invalid ticket")
+
+    if data.get("aud") != audience:
+        _auth_error("auth.aud_mismatch", "ticket audience must be a single exact value")
 
     hit = sorted(FORBIDDEN_CLAIMS.intersection(data))
     if hit:
@@ -128,7 +136,8 @@ def decode_web_ticket(token: str, settings: Settings | None = None) -> WebTicket
     except (KeyError, TypeError, ValueError):
         _auth_error("auth.invalid", "iat/exp required")
     if exp - iat > WEB_MAX_TTL_SECONDS:
-        _auth_error("auth.invalid", "web ticket ttl too long")
+        label = "web ticket" if audience == WEB_AUD else "browser ticket"
+        _auth_error("auth.invalid", f"{label} ttl too long")
 
     return WebTicket(
         school_id=school_id.strip(),
@@ -141,12 +150,14 @@ def decode_web_ticket(token: str, settings: Settings | None = None) -> WebTicket
     )
 
 
-async def consume_web_ticket(
+async def _consume_ticket(
     token: str,
     session: AsyncSession,
     settings: Settings | None = None,
+    *,
+    audience: str,
 ) -> WebTicket:
-    ticket = decode_web_ticket(token, settings)
+    ticket = decode_web_ticket(token, settings, audience=audience)
     session.add(
         EduSsoJtiRow(
             jti=ticket.jti,
@@ -161,6 +172,22 @@ async def consume_web_ticket(
         await session.rollback()
         _auth_error("auth.invalid", "ticket already used")
     return ticket
+
+
+async def consume_web_ticket(
+    token: str,
+    session: AsyncSession,
+    settings: Settings | None = None,
+) -> WebTicket:
+    return await _consume_ticket(token, session, settings, audience=WEB_AUD)
+
+
+async def consume_browser_ticket(
+    token: str,
+    session: AsyncSession,
+    settings: Settings | None = None,
+) -> WebTicket:
+    return await _consume_ticket(token, session, settings, audience=BROWSER_AUD)
 
 
 @router.post("/v1/edu-sso/consume")
