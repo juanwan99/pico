@@ -138,8 +138,10 @@ _COMPLETED_DELIVERY = r"已(?:经)?(?:(?!" + _DELIVER + r")[^，。；：\n,;:�
 # A purpose / recipient complement follows the delivered object. Its 的 does
 # not make the preceding quantity a source modifier (e.g. 文档供您明天的教研使用).
 _COPY_NOUN_PHRASE = r"(?:(?!供|给|用于|用作)[^，。；：\n,;:！？!?])*"
+_DELIVERY_WITH_COUNT = r"(?:(?:本次\s*)?(?:共\s*)?" + _DELIVER + r")"
 _COPIES = re.compile(
-    r"(?:" + _COMPLETED_DELIVERY + r"(?:了)?|" + _DELIVER + r"了|附上|交了)\s*"
+    r"(?:" + _COMPLETED_DELIVERY + r"(?:了)?|" + _DELIVERY_WITH_COUNT
+    + r"(?:了)?|附上|交了)\s*"
     + _NUM + r"\s*份(?!" + _COPY_NOUN_PHRASE + r"的)|"
     + r"(?:^|[，。；：\n,;:！？!?])\s*" + _NUM
     + r"\s*份[^的，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY

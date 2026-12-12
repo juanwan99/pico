@@ -281,6 +281,7 @@ _LEDGER_RUN = "self-check-ledger"
 
 @pytest.fixture
 async def run_ledger(monkeypatch) -> AsyncIterator[ArtifactStore]:
+    from app import db
     from app.artifact_store import LedgerArtifactStore
     from app.db import Base, RunRow, TaskRow
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -289,6 +290,7 @@ async def run_ledger(monkeypatch) -> AsyncIterator[ArtifactStore]:
     principal = _Principal()
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(db, "session_factory", lambda: factory)
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
@@ -341,19 +343,32 @@ async def test_current_run_with_only_a_plan_still_reports_missing_delivery(run_l
 
 @pytest.mark.asyncio
 async def test_current_run_title_lookup_propagates_io_timeout(monkeypatch) -> None:
+    from app import db
+
     monkeypatch.setattr(sandbox_s1, "IO_TIMEOUT_S", 0)
     client = SimpleNamespace(bash=AsyncMock(return_value={"output": json.dumps(_report())}))
-    store = SimpleNamespace(list_run_titles=AsyncMock(return_value={}))
     principal = _Principal()
+
+    class SlowFactory:
+        def __call__(self):
+            return self
+
+        async def __aenter__(self):
+            await asyncio.sleep(1)
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(db, "session_factory", lambda: SlowFactory())
 
     with pytest.raises(ToolError, match="list current run artifact titles timed out") as exc:
         await _self_check_now(
             client, EventMapState(final_parts=[_CLAIM]), None, "r1", "",
-            artifact_store=store, principal=principal,
+            artifact_store=SimpleNamespace(), principal=principal,
         )
 
     assert exc.value.code == "workspace.timeout"
-    store.list_run_titles.assert_called_once_with(principal, run_id="r1", exclude_kinds=("plan",))
 
 
 @pytest.mark.asyncio
@@ -515,6 +530,7 @@ def test_source_copies_are_not_a_delivery_count(text):
 
 @pytest.mark.parametrize("text", [
     "已生成 3 份文档：a.docx、b.docx、c.docx",
+    "本次共生成 3 份文档：a.docx、b.docx",
     "交了 3 份文件。", "附上三份表格。", "3 份文档已生成。",
     "3 份文档均已生成完毕",
     "3 份文档均已生成完成。",

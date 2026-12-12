@@ -10,6 +10,7 @@ import pytest
 from pico_orchestrator import delivery_policy
 from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi.client import FakeTransport
+from pico_orchestrator.true_pi.events import EventMapState
 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 from pico_orchestrator.true_pi.self_check import self_check_facts
 from test_openai_compat_rail_trial import rail_client as material_client_fixture
@@ -416,6 +417,36 @@ async def test_runtime_accepts_public_artifact_store_without_private_factory(
     assert result.status == "succeeded"
     models = [call.args[1] for call in emit.call_args_list if call.args[0] == "run.model"]
     assert models[0]["required_outputs"] == (["brief.html"] if named else [])
+
+
+async def test_self_check_reads_current_titles_from_db_for_public_artifact_store(named_gate):
+    from app.db import ArtifactRow, RunRow, TaskRow
+    from pico_orchestrator.true_pi.runtime import _self_check_now
+
+    class PublicStore:
+        async def write(self, principal, *, title, content, kind):
+            return {}
+
+        async def read(self, principal, *, artifact_id, title):
+            return None
+
+        async def list(self, principal, *, limit):
+            return []
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="run", task_id="task"))
+        session.add(ArtifactRow(
+            task_id="task", run_id="run", title="brief.html", kind="html",
+            inline="<html>brief</html>", byte_size=18,
+        ))
+
+    client = SimpleNamespace(bash=AsyncMock(return_value={"output": json.dumps(_report())}))
+    facts = await _self_check_now(
+        client, EventMapState(final_parts=["已生成 brief.html"]), None, "run", "",
+        artifact_store=PublicStore(), principal=_Principal(),
+    )
+    assert facts == []
 
 
 @pytest.mark.parametrize("name", [

@@ -18,7 +18,7 @@ from collections.abc import Awaitable, Callable, Collection
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from pico_orchestrator.delivery_policy import (
     delivery_input_titles,
@@ -31,7 +31,6 @@ from pico_orchestrator.pi_runtime import count_write_tool_successes
 from pico_orchestrator.provider import resolve_provider
 from pico_orchestrator.run_types import EventEmitter, RunCaps, RunResult
 from pico_orchestrator.sandbox_s1 import with_io_timeout
-from pico_orchestrator.sandbox_upload_files import _RunArtifactStore
 from pico_orchestrator.tools_builtin import build_default_gateway
 from pico_orchestrator.true_pi import steer as teacher_steer
 from pico_orchestrator.true_pi.client import (
@@ -2274,16 +2273,37 @@ async def _self_check_now(
             logger.info("true_pi self_check unreadable run_id=%s", rid)
             return []
     had = any(not os.path.basename(p).startswith(".") for p in (before or {}))
-    artifact_titles = (
-        await with_io_timeout(
-            cast(_RunArtifactStore, artifact_store).list_run_titles(
-                principal, run_id=rid, exclude_kinds=("plan",)
-            ),
+    if artifact_store is not None:
+        async def list_current_run_titles() -> dict[str, str]:
+            from app.artifact_store import artifact_version_time
+            from app.db import ArtifactRow, TaskRow, session_factory
+            from sqlalchemy import select
+
+            factory = session_factory()
+            async with factory() as session:
+                rows = await session.execute(
+                    select(ArtifactRow.id, ArtifactRow.title)
+                    .join(TaskRow, ArtifactRow.task_id == TaskRow.id)
+                    .where(
+                        TaskRow.school_id == principal.school_id,
+                        TaskRow.membership_id == principal.membership_id,
+                        ArtifactRow.run_id == rid,
+                        ArtifactRow.kind.notin_(("plan",)),
+                    )
+                    .order_by(artifact_version_time().desc())
+                )
+                return {
+                    str(title): str(artifact_id)
+                    for artifact_id, title in rows
+                    if title
+                }
+
+        artifact_titles = await with_io_timeout(
+            list_current_run_titles(),
             what="list current run artifact titles",
         )
-        if artifact_store is not None
-        else {}
-    )
+    else:
+        artifact_titles = {}
     facts = self_check_facts(
         answer, report, had_files_before=had, asked=asked, artifact_titles=artifact_titles,
         required_outputs=required_outputs,
