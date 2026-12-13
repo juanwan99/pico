@@ -552,30 +552,40 @@ class RunnerTransport(SubprocessTransport):
 
     async def close(self, *, kill: bool = True) -> None:
         ws = self._ws
+        reader = self._reader_task
         if ws is None:
             unregister_proxy(self.run_id)
             return
-        # stdin EOF lets Pi flush the session jsonl; then drop the socket,
-        # which makes the runner kill + remove the container.
-        with contextlib.suppress(Exception):
-            await ws.send(json.dumps({"type": "close"}))
-        # Wait for the runner to close the socket (= box stopped and removed).
-        # Pi exits on stdin EOF; if it does not, dropping the socket makes the
-        # runner kill it, and we still wait for that close.
-        if self._reader_task is not None:
+        closed = False
+        try:
+            # stdin EOF lets Pi flush the session jsonl; then drop the socket,
+            # which makes the runner kill + remove the container.
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(asyncio.shield(self._reader_task), timeout=5.0)
-            if not self._reader_task.done():
-                with contextlib.suppress(Exception):
-                    await ws.close()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(asyncio.shield(self._reader_task), timeout=45.0)
-        with contextlib.suppress(Exception):
-            await ws.close()
-        if self._reader_task is not None:
-            self._reader_task.cancel()
-        self._ws = None
-        unregister_proxy(self.run_id)
+                await ws.send(json.dumps({"type": "close"}))
+            # Wait for the runner to close the socket (= box stopped and removed).
+            # Pi exits on stdin EOF; if it does not, dropping the socket makes the
+            # runner kill it, and we still wait for that close.
+            # asyncio.wait isolates a cancelled reader (e.g. stopped plan park)
+            # while still propagating cancellation of this close() task itself.
+            if reader is not None:
+                await asyncio.wait({reader}, timeout=5.0)
+                if not reader.done():
+                    closed = True
+                    with contextlib.suppress(Exception):
+                        await ws.close()
+                    await asyncio.wait({reader}, timeout=45.0)
+                if reader.done() and not reader.cancelled():
+                    reader.exception()
+        finally:
+            try:
+                if not closed:
+                    with contextlib.suppress(Exception):
+                        await ws.close()
+            finally:
+                if reader is not None and not reader.done():
+                    reader.cancel()
+                self._ws = None
+                unregister_proxy(self.run_id)
 
 
 def _runner_restarted(exc: BaseException) -> bool:

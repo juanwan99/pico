@@ -121,18 +121,50 @@ async def test_cancelled_result_without_text_is_not_empty_reply_error(stream_env
     assert "没有生成" not in content(chunks)
 
 
-async def test_unrequested_runtime_cancel_remains_interrupted(stream_env, monkeypatch):
+@pytest.mark.parametrize("detach", [False, True])
+async def test_unrequested_runtime_cancel_remains_interrupted(stream_env, monkeypatch, detach):
     import pico_orchestrator.runtime as rt
 
     async def runner(**kwargs):
         raise asyncio.CancelledError
 
     monkeypatch.setattr(rt, "run_agent_runtime", runner)
-    iterator, _ = await open_stream(stream_env)
+    settings = stream_env.model_copy(update={"pico_run_detach_on_disconnect": detach})
+    iterator, _ = await open_stream(settings)
     chunks = []
     with pytest.raises(asyncio.CancelledError):
         await collect(iterator, chunks)
     assert not any(b"[DONE]" in chunk for chunk in chunks)
+    assert not any(b'"finish_reason": "stop"' in chunk for chunk in chunks)
+
+
+@pytest.mark.parametrize("detach", [False, True])
+async def test_shutdown_drain_cancel_remains_interrupted_when_connected(
+    stream_env, monkeypatch, detach
+):
+    import pico_orchestrator.runtime as rt
+    from app import run_resume, run_service
+
+    started = asyncio.Event()
+
+    async def runner(*, emit, **kwargs):
+        await emit("message.stream", {"text": "半截正文"})
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(rt, "run_agent_runtime", runner)
+    settings = stream_env.model_copy(update={"pico_run_detach_on_disconnect": detach})
+    iterator, _ = await open_stream(settings)
+    chunks = []
+    reader = asyncio.create_task(collect(iterator, chunks))
+    await asyncio.wait_for(started.wait(), 5)
+    monkeypatch.setattr(run_resume, "shutting_down", lambda: True)
+    await run_service.drain_inflight_runs(timeout_s=0.0)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(reader, 5)
+    assert content(chunks) == "半截正文"
+    assert not any(b"[DONE]" in chunk for chunk in chunks)
+    assert not any(b'"finish_reason": "stop"' in chunk for chunk in chunks)
 
 
 @pytest.mark.parametrize("mode", ["close", "cancel"])
@@ -273,3 +305,138 @@ async def test_stop_does_not_finish_another_teachers_stream(stream_env, monkeypa
         for run_id in runs.values():
             ask_user.cancel(run_id)
         await asyncio.gather(*readers, return_exceptions=True)
+
+
+async def test_legacy_api_restart_and_cancelled_events_refresh_copy(stream_env):
+    from app.db import EventRow, TaskRow, new_id
+    from app.main import run_events
+    from pico_orchestrator.user_errors import FILE_IN_RESULTS, user_message_for_error
+
+    _, principal = await open_stream(stream_env)
+    async with session_factory()() as session:
+        task = TaskRow(
+            id=new_id(),
+            school_id=principal.school_id,
+            membership_id=principal.membership_id,
+            title="legacy-restart",
+        )
+        run = RunRow(
+            id=new_id(),
+            task_id=task.id,
+            status="failed",
+            error="run owner was lost during API restart",
+        )
+        old_restart = (
+            "服务维护或重启导致本次任务中断。"
+            "请点「重新运行」继续；刷新后侧栏与主区状态应一致。"
+        )
+        session.add_all(
+            [
+                task,
+                run,
+                EventRow(
+                    id=new_id(),
+                    run_id=run.id,
+                    seq=1,
+                    type="run.status",
+                    payload_json=json.dumps(
+                        {
+                            "status": "failed",
+                            "reason": "api_restart_reconciliation",
+                            "error": "run owner was lost during API restart",
+                            "code": "api.restart",
+                            "user_message": old_restart,
+                            "retryable": True,
+                            "owner": "infra",
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+                EventRow(
+                    id=new_id(),
+                    run_id=run.id,
+                    seq=2,
+                    type="run.status",
+                    payload_json=json.dumps(
+                        {
+                            "status": "failed",
+                            "reason": "api_restart_reconciliation",
+                            "error": "run owner was lost during API restart",
+                            "code": "api.restart",
+                            "user_message": old_restart + FILE_IN_RESULTS,
+                            "retryable": True,
+                            "owner": "infra",
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+                EventRow(
+                    id=new_id(),
+                    run_id=run.id,
+                    seq=3,
+                    type="run.status",
+                    payload_json=json.dumps(
+                        {
+                            "status": "cancelled",
+                            "code": "cancelled",
+                            "user_message": "云端任务已停止。需要结果时可点「重新运行」。",
+                            "retryable": False,
+                            "owner": "teacher_cancel",
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+                EventRow(
+                    id=new_id(),
+                    run_id=run.id,
+                    seq=4,
+                    type="run.resume",
+                    payload_json=json.dumps(
+                        {
+                            "reason": "api.restart",
+                            "attempt": 1,
+                            "user_message": "服务刚才重启，任务正在从断处接着跑。",
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+            ]
+        )
+        await session.commit()
+
+        data = await run_events(run.id, after_seq=0, principal=principal, session=session)
+        events = data["events"]
+        assert [e["seq"] for e in events] == [1, 2, 3, 4]
+        assert events[0]["created_at"] is not None
+        assert events[0]["payload"]["code"] == "api.restart"
+        assert events[0]["payload"]["retryable"] is True
+        assert events[0]["payload"]["owner"] == "infra"
+        assert events[0]["payload"]["user_message"] == user_message_for_error(
+            "run owner was lost during API restart", code="api.restart"
+        )
+        assert "应一致" not in events[0]["payload"]["user_message"]
+
+        assert events[1]["payload"]["user_message"] == user_message_for_error(
+            "run owner was lost during API restart", code="api.restart", has_deliverable=True
+        )
+        assert FILE_IN_RESULTS in events[1]["payload"]["user_message"]
+        assert "应一致" not in events[1]["payload"]["user_message"]
+
+        assert events[2]["payload"]["code"] == "cancelled"
+        assert "重新运行" not in events[2]["payload"]["user_message"]
+        assert "云端任务已停止" in events[2]["payload"]["user_message"]
+
+        assert events[3]["payload"]["user_message"] == "服务刚才重启，任务正在从断处接着跑。"
+
+
+def test_cancelled_status_omits_missing_rerun_button():
+    from pico_orchestrator.user_errors import cancelled_status, user_message_for_error
+
+    payload = cancelled_status()
+    assert payload["status"] == "cancelled"
+    assert payload["code"] == "cancelled"
+    assert "云端任务已停止" in payload["user_message"]
+    assert "重新运行" not in payload["user_message"]
+    assert "应一致" not in payload["user_message"]
+    assert "重新运行" not in user_message_for_error(None, code="cancelled")
+    assert "重新运行" not in user_message_for_error("tool cancelled", code="wall.stop")

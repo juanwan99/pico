@@ -1681,13 +1681,43 @@ def _run_dict(r) -> dict:
     }
 
 
+_REFRESH_EVENT_CODES = frozenset({"api.restart", "cancelled", "run.cancelled"})
+
+
 def _event_dict(e: EventRow) -> dict:
+    payload = e.payload
+    if e.type in ("run.status", "run.error") and isinstance(payload, dict):
+        code = payload.get("code")
+        refresh_code = (
+            code
+            if isinstance(code, str) and code in _REFRESH_EVENT_CODES
+            else (
+                "cancelled"
+                if payload.get("status") == "cancelled" and "user_message" in payload
+                else None
+            )
+        )
+        if refresh_code is not None:
+            from pico_orchestrator.user_errors import FILE_IN_RESULTS, user_message_for_error
+
+            has_file = bool(payload.get("has_deliverable")) or (
+                FILE_IN_RESULTS in str(payload.get("user_message") or "")
+            )
+            raw = payload.get("reason") or payload.get("error") or payload.get("message")
+            payload = {
+                **payload,
+                "user_message": user_message_for_error(
+                    str(raw) if raw else None,
+                    code=refresh_code,
+                    has_deliverable=has_file,
+                ),
+            }
     return {
         "id": e.id,
         "run_id": e.run_id,
         "seq": e.seq,
         "type": e.type,
-        "payload": e.payload,
+        "payload": payload,
         "created_at": e.created_at.isoformat() if e.created_at else None,
     }
 
