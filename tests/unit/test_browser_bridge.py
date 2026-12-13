@@ -728,3 +728,150 @@ def test_internal_cdp_requires_token_and_matching_person(monkeypatch: pytest.Mon
                     f"/internal/browser-bridge/cdp/{record.connection_id}", headers=headers
                 ).__enter__()
             assert denied.value.code in {4401, 4403}
+
+
+@pytest.mark.asyncio
+async def test_registry_kind_isolates_browser_and_desk_for_same_person() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    browser_sock = FakeSocket()
+    desk_sock = FakeSocket()
+    desk_sock_2 = FakeSocket()
+    browser_calls: list[str] = []
+    desk_calls: list[str] = []
+
+    browser_rec = await _register_with_engine(registry, browser_sock, browser_calls.append)
+    desk_rec = await registry.register(
+        ticket(MEMBER_A),
+        desk_sock,
+        kind="desk",
+        accept=False,
+        caps=("computer",),
+        screen={"w": 1280, "h": 720},
+    )
+    desk_sock.accept.assert_not_awaited()
+    assert desk_rec.kind == "desk"
+    assert desk_rec.caps == ("computer",)
+    assert desk_rec.screen == {"w": 1280, "h": 720}
+    assert registry.connection_for(SCHOOL, MEMBER_A) is browser_rec
+    assert registry.connection_for(SCHOOL, MEMBER_A, kind="browser") is browser_rec
+    assert registry.connection_for(SCHOOL, MEMBER_A, kind="desk") is desk_rec
+
+    # Cross-kind attach is rejected
+    assert await registry.attach_engine(
+        desk_rec.connection_id, SCHOOL, MEMBER_A, FakeSocket(), kind="browser"
+    ) == (None, "bridge.kind_mismatch")
+    assert await registry.attach_engine(
+        browser_rec.connection_id, SCHOOL, MEMBER_A, FakeSocket(), kind="desk"
+    ) == (None, "bridge.kind_mismatch")
+
+    desk_engine = FakeSocket()
+    assert await registry.attach_engine(
+        desk_rec.connection_id, SCHOOL, MEMBER_A, desk_engine, kind="desk"
+    ) == (desk_rec, None)
+    assert registry.set_disconnect_callback(desk_rec.connection_id, desk_engine, desk_calls.append)
+
+    # Replacing desk does not disturb browser
+    desk_rec_2 = await registry.register(
+        ticket(MEMBER_A), desk_sock_2, kind="desk", accept=False
+    )
+    await asyncio.wait_for(desk_sock.close_sent.wait(), 2)
+    assert desk_rec.state == "replaced"
+    assert desk_calls == ["replaced"]
+    assert browser_calls == []
+    assert browser_rec.state == "connected"
+    assert registry.connection_for(SCHOOL, MEMBER_A, kind="browser") is browser_rec
+    assert registry.connection_for(SCHOOL, MEMBER_A, kind="desk") is desk_rec_2
+
+
+@pytest.mark.asyncio
+async def test_slow_browser_disconnect_does_not_block_same_person_desk_register() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow_cb(_reason: str) -> None:
+        started.set()
+        await release.wait()
+
+    old_browser = await _register_with_engine(registry, FakeSocket(), slow_cb)
+    disc = asyncio.create_task(registry.plugin_disconnected(old_browser, "disconnected"))
+    await asyncio.wait_for(started.wait(), 2)
+    try:
+        desk = await asyncio.wait_for(
+            registry.register(ticket(MEMBER_A), FakeSocket(), kind="desk", accept=False), 2
+        )
+        assert registry.connection_for(SCHOOL, MEMBER_A, kind="desk") is desk
+    finally:
+        release.set()
+        await asyncio.wait_for(disc, 2)
+
+
+@pytest.mark.asyncio
+async def test_release_engine_keeps_desk_connected_and_sends_stop() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    desk_sock = FakeSocket()
+    engine1 = FakeSocket()
+    engine2 = FakeSocket()
+    calls: list[str] = []
+
+    record = await registry.register(
+        ticket(MEMBER_A), desk_sock, kind="desk", accept=False, caps=("computer",)
+    )
+    await registry.queue_plugin_message(record, {"text": "stale"})
+    assert await registry.attach_engine(
+        record.connection_id, SCHOOL, MEMBER_A, engine1, kind="desk"
+    ) == (record, None)
+    assert registry.set_disconnect_callback(record.connection_id, engine1, calls.append)
+    await registry.release_engine(record, engine1)
+
+    assert record.state == "connected"
+    assert record.engine is None
+    assert not record.engine_ready
+    assert record.disconnect_callback is None
+    assert not record.pending
+    assert calls == []
+    assert desk_sock.sent == [("text", '{"t": "stop"}')]
+
+    assert await registry.attach_engine(
+        record.connection_id, SCHOOL, MEMBER_A, engine2, kind="desk"
+    ) == (record, None)
+
+
+@pytest.mark.asyncio
+async def test_release_engine_blocks_second_caller_until_stop_sent_and_dedups_stop() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    desk_sock = FakeSocket()
+    engine1, engine2 = FakeSocket(), FakeSocket()
+    sending, allow_finish = asyncio.Event(), asyncio.Event()
+    orig_send = desk_sock.send_text
+
+    async def slow_send(message: str) -> None:
+        sending.set()
+        await allow_finish.wait()
+        await orig_send(message)
+
+    desk_sock.send_text = slow_send  # type: ignore[method-assign]
+    record = await registry.register(
+        ticket(MEMBER_A), desk_sock, kind="desk", accept=False, caps=("computer",)
+    )
+    assert await registry.attach_engine(
+        record.connection_id, SCHOOL, MEMBER_A, engine1, kind="desk"
+    ) == (record, None)
+
+    first_release = asyncio.create_task(registry.release_engine(record, engine1))
+    await asyncio.wait_for(sending.wait(), 2)
+    second_release = asyncio.create_task(registry.release_engine(record, engine1))
+    try:
+        # While stop is still in flight, a second caller cannot cut in ahead of stop.
+        assert await registry.attach_engine(
+            record.connection_id, SCHOOL, MEMBER_A, engine2, kind="desk"
+        ) == (None, "bridge.engine_busy")
+    finally:
+        allow_finish.set()
+        await asyncio.wait_for(asyncio.gather(first_release, second_release), 2)
+
+    assert desk_sock.sent == [("text", '{"t": "stop"}')]
+    assert await registry.attach_engine(
+        record.connection_id, SCHOOL, MEMBER_A, engine2, kind="desk"
+    ) == (record, None)
+
+
