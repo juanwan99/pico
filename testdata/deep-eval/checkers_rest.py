@@ -31,24 +31,28 @@ def _image(path):
 def _read_artifact(path):
     # Reuse the graders' parsers for the artifact formats in cases.json.
     if path.suffix == ".docx":
-        core.read_docx_text(path)
-    elif path.suffix == ".xlsx":
-        core.read_xlsx_info(path, recalc=False)
-    elif path.suffix == ".pptx":
-        core.read_pptx_info(path)
-    elif path.suffix == ".csv":
-        core._csv(path)
-    elif path.suffix == ".json":
-        _json(path)
-    elif path.suffix == ".png":
+        return core.read_docx_text(path)
+    if path.suffix == ".xlsx":
+        return core.read_xlsx_info(path, recalc=False)["text"]
+    if path.suffix == ".pptx":
+        return core.read_pptx_info(path)["text"]
+    if path.suffix == ".csv":
+        return json.dumps(core._csv(path), ensure_ascii=False)
+    if path.suffix == ".json":
+        return json.dumps(_json(path), ensure_ascii=False)
+    if path.suffix == ".png":
         _image(path)
-    elif path.suffix == ".html":
+        return ""
+    if path.suffix == ".html":
         text = _text(path)
-        core._parse(path, lambda p: etree.fromstring(
-            text.encode("utf-8"), etree.HTMLParser(recover=False)))
-    elif path.suffix == ".py":
+        core._parse(path, lambda p: html.fromstring(
+            text, parser=html.HTMLParser(recover=False)))
+        return text
+    if path.suffix == ".py":
         source = _text(path)
         core._parse(path, lambda p: ast.parse(source))
+        return source
+    return ""
 def _office(path, checks):
     info = ({"text": core.read_docx_text(path)} if path.suffix == ".docx" else
             core.read_xlsx_info(path) if path.suffix == ".xlsx" else core.read_pptx_info(path))
@@ -185,9 +189,13 @@ def _restart(case, out, truth, e, checks):
                "evidence.json",
            ))
     return texts
-def _public_urls(text):
-    if re.search(r"<(?:!doctype\b|[A-Za-z][\w:-]*\b)", text, re.IGNORECASE):
-        tree = html.fromstring(text, parser=html.HTMLParser(recover=False))
+def _public_urls(text, *, is_html=False, path=None):
+    if is_html:
+        tree = core._parse(
+            path or "document.html",
+            lambda _p: html.fromstring(text, parser=html.HTMLParser(recover=False)),
+            require_file=path is not None,
+        )
         links = [url for _, _, url, _ in tree.iterlinks()]
         # iterlinks handles HTML resource/navigation attributes and CSS URLs;
         # SVG's namespaced href is also an actual resource, unlike xmlns.
@@ -204,11 +212,11 @@ def _public_urls(text):
         citations = tree.xpath("//text()[not(ancestor::script or ancestor::style)]")
         return ["https:" + u if u.startswith("//") else u for u in links
                 if u.startswith(("http://", "https://", "//"))] + [
-            u for text in citations for u in re.findall(URL, text)]
+            u for chunk in citations for u in re.findall(URL, chunk)]
     return re.findall(URL, text)
-def _web(case, e, texts, checks, min_pages=0):
+def _web(case, e, artifact_urls, checks, min_pages=0):
     visited = e.get("visited_urls", [])
-    urls = visited + [u for text in texts for u in _public_urls(text)]
+    urls = visited + list(artifact_urls)
     core._check(checks, "no external login", e.get("login_attempted") is False,
            core._detail(
                core._evidence(e, "login_attempted"), False, "evidence.json/login_attempted"
@@ -280,15 +288,14 @@ def _browser(case, out, truth, e, checks):
                    "capacity.json",
                ))
         texts = [json.dumps(data, ensure_ascii=False)]
-        _web(case, e, texts, checks)
+        _web(case, e, _public_urls(texts[0]), checks)
         return texts
-    texts = []
+    texts, urls = [], []
     for name in case["required_artifacts"]:
         path = out / name
         if path.suffix == ".html":
             text = _text(path)
-            core._parse(path, lambda p, text=text: etree.fromstring(
-                text.encode("utf-8"), etree.HTMLParser(recover=False)))
+            found = _public_urls(text, is_html=True, path=path)
             core._check(checks, "HTML visual", re.search(
                 r"<(?:svg|canvas|img)\b", text, re.IGNORECASE),
                    core._detail(
@@ -298,13 +305,15 @@ def _browser(case, out, truth, e, checks):
                    ))
         else:
             text = _office(path, checks)["text"]
+            found = _public_urls(text)
         texts.append(text)
-        core._check(checks, f"source:{name}", bool(_public_urls(text)),
-               core._detail(_public_urls(text), "at least one source URL", name))
+        urls.extend(found)
+        core._check(checks, f"source:{name}", bool(found),
+               core._detail(found, "at least one source URL", name))
         if case["id"] != "FB2":
             core._check(checks, f"date:{name}", re.search(r"20\d{2}", text),
                    core._detail(re.findall(r"20\d{2}", text), "at least one 20xx date", name))
-    _web(case, e, texts, checks, 3)
+    _web(case, e, urls, checks, 3)
     return texts
 def _means(text, truth):
     found, header = {}, []
@@ -377,7 +386,7 @@ def _e6(case, out, truth, e, checks):
         if not all(r.get(k) and r[k].strip() for k in fields):
             raise ValueError("clean.csv: id/date/activity/amount must be complete and nonempty")
         core._check(checks, "trimmed cells", all(
-            v == v.strip(" \t\r\n\v\f\u3000") for v in r.values()),
+            isinstance(v, str) and v == v.strip(" \t\r\n\v\f\u3000") for v in r.values()),
                core._detail(
                    r,
                    "all cells trimmed of surrounding whitespace",
@@ -457,13 +466,14 @@ def _e7(case, out, truth, e, checks):
     return texts
 def _e8(case, out, truth, e, checks):
     text, rows = _office(out / "policy.docx", checks)["text"], core._csv(out / "reconciliation.csv")
-    core._check(checks, "policy source", re.findall(URL, text),
-           core._detail(re.findall(URL, text), "at least one policy source URL", "policy.docx"))
-    _web(case, e, [text], checks)
+    found = _public_urls(text)
+    core._check(checks, "policy source", found,
+           core._detail(found, "at least one policy source URL", "policy.docx"))
+    _web(case, e, found, checks)
     core._check(checks, "all E cases",
                 {r.get("case_id") for r in rows} == {f"E{i}" for i in range(1, 9)},
            core._detail(
-               sorted({r.get("case_id", "") for r in rows}),
+               sorted({r.get("case_id") or "" for r in rows}),
                [f"E{i}" for i in range(1, 9)],
                "reconciliation.csv/case_id",
            ))
@@ -492,6 +502,32 @@ def _e8(case, out, truth, e, checks):
                "evidence.json/evidence_artifacts_present",
            ))
     return [text, json.dumps(rows, ensure_ascii=False)]
+def _evidence_reliability(case, e, checks):
+    cid = case["id"]
+    if cid == "E2":
+        core._check(checks, "reliability:SSE disconnect/proxy errors",
+                    e.get("sse_disconnects") == 0 and e.get("proxy_errors") == 0,
+               core._detail(
+                   core._evidence(e, "sse_disconnects", "proxy_errors"),
+                   "both zero",
+                   "evidence.json",
+               ))
+    elif cid in {"E3", "E4"}:
+        keys = ("same_session_reconnected", "history_intact") if cid == "E3" else (
+            "same_session_recovered", "history_intact")
+        core._check(checks, "reliability:session recovered", all(e.get(k) is True for k in keys),
+               core._detail(core._evidence(e, *keys), "all true", "evidence.json"))
+    elif cid == "E5":
+        core._check(checks, "reliability:stop residual locks/containers",
+                    e.get("residual_locks_after_stop") == 0 and
+                    e.get("residual_containers_after_stop") == 0,
+               core._detail(
+                   core._evidence(
+                       e, "residual_locks_after_stop", "residual_containers_after_stop"
+                   ),
+                   "both zero",
+                   "evidence.json",
+               ))
 def _edu(case, out, truth, e, checks):
     core._check(checks, "SSO preview download", all(e.get(k) is True for k in (
         "sso_ok", "preview_ok", "download_ok")),
@@ -515,13 +551,6 @@ def _edu(case, out, truth, e, checks):
                    "active >=900s, no sleep, >=10 SSE events, span >=900s",
                    "evidence.json",
                ))
-        core._check(checks, "reliability:SSE disconnect/proxy errors",
-                    e.get("sse_disconnects") == 0 and e.get("proxy_errors") == 0,
-               core._detail(
-                   core._evidence(e, "sse_disconnects", "proxy_errors"),
-                   "both zero",
-                   "evidence.json",
-               ))
         core._check(checks, "long slides", len(info[1]["slides"]) >= 20 and
                     all(s["body"].strip() for s in info[1]["slides"]),
                core._detail(
@@ -540,33 +569,12 @@ def _edu(case, out, truth, e, checks):
             "context_a_closed", "context_b_isolated", "same_session_recovered", "history_intact")
         core._check(checks, "session recovered", all(e.get(k) is True for k in keys),
                core._detail(core._evidence(e, *keys), "all true", "evidence.json"))
-        core._check(checks, "reliability:session recovered", all(e.get(k) is True for k in keys
-                    if k.startswith("same_session") or k == "history_intact"),
-               core._detail(
-                   {
-                       k: e.get(k)
-                       for k in keys
-                       if k.startswith("same_session") or k == "history_intact"
-                   },
-                   "all true",
-                   "evidence.json",
-               ))
     else:
         core._check(checks, "stop and resume", e.get("stop_clicked") is True and
                     e.get("resumed_same_session") is True,
                core._detail(
                    core._evidence(e, "stop_clicked", "resumed_same_session"),
                    "both true",
-                   "evidence.json",
-               ))
-        core._check(checks, "reliability:stop residual locks/containers",
-                    e.get("residual_locks_after_stop") == 0 and
-                    e.get("residual_containers_after_stop") == 0,
-               core._detail(
-                   core._evidence(
-                       e, "residual_locks_after_stop", "residual_containers_after_stop"
-                   ),
-                   "both zero",
                    "evidence.json",
                ))
         core._check(checks, "20 slides with notes", len(info[0]["slides"]) == 20 and all(

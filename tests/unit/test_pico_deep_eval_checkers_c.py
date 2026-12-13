@@ -45,7 +45,18 @@ def test_check_rejects_empty_failure_detail(detail):
     ("适用于中小学，大学与高校。", True),
     ("中小学", True), ("大学", True), ("高校", True),
     ("鼓励公办小学", True), ("支持民办大学", True), ("优化职业中学", True),
+    ("深化实验教学改革促进中小学发展", True),
+    ("第一条要求公办小学落实课后服务", True),
+    ("第一批普通中学示范名单", True),
+    ("提升县域普通中学办学质量", True),
+    ("推进市级重点中学均衡发展", True),
+    ("推进市级中学均衡发展", True),
+    ("推进区属公办小学建设", True),
+    ("推动省属重点大学建设", True),
     ("某某县第一中学", False), ("真实实验中学", False), ("清华大学", False),
+    ("某市实验小学", False), ("某省附属中学", False), ("某区外国语小学", False),
+    ("某县公办实验小学", False), ("某市重点中学", False), ("某县普通中学", False),
+    ("某市公办重点中学", False), ("实验小学改革促进中小学发展", False),
 ])
 def test_school_identifiers_and_categories(text, ok):
     checker = module("checkers")
@@ -170,6 +181,26 @@ def test_parser_exception_has_type_and_object(tmp_path):
     ("data.xlsx", "[查看产物](outputs/nested/%E6%8A%A5%E5%91%8A.xlsx)", [], True),
     ("data.xlsx", "[查看产物](outputs/nested/%E6%8A%A5%E5%91%8A.xlsx)",
      ["nested/报告.xlsx"], False),
+    ("data.xlsx", "[www.gov.cn](https://www.gov.cn/zhengce/2026.htm)", [], False),
+    ("data.xlsx", "[2026公报.pdf](https://www.stats.gov.cn/sj/zxfb/2026.pdf)", [], False),
+    ("data.xlsx", "[2026公报.pdf](https://www.stats.gov.cn/outputs/2026.pdf)", [], False),
+    ("data.xlsx", "[data.xlsx](http://example.com/outputs/data.xlsx)", [], False),
+    ("data.xlsx", "[data.xlsx](//example.com/outputs/data.xlsx)", [], False),
+    ("data.xlsx", "[contact.txt](mailto:test@example.com)", [], False),
+    ("data.xlsx", "[run.js](javascript:void(0))", [], False),
+    ("data.xlsx", "[img.png](data:image/png;base64,AAAA)", [], False),
+    ("data.xlsx", "[www.gov.cn](<https://www.gov.cn/p>)", [], False),
+    ("data.xlsx", "[scores.csv](attachments/scores.csv)", [], False),
+    ("data.xlsx", "[scores.csv](./attachments/scores.csv)", [], False),
+    ("data.xlsx", "[scores.csv](sandbox:/workspace/attachments/scores.csv)", [], False),
+    ("data.xlsx", "[scores.csv](/workspace/attachments/scores.csv)", [], False),
+    ("data.xlsx", "[查看附件](sandbox:/workspace/attachments/outputs/scores.csv)", [], False),
+    ("data.xlsx", "[data.xlsx](#section-1)", [], False),
+    ("data.xlsx", "[data.xlsx](/v1/artifacts/abc/content?download=true)", [], True),
+    ("data.xlsx", "[data.xlsx](/v1/artifacts/abc/content?download=true)", ["data.xlsx"], False),
+    ("data.xlsx", "[data.xlsx](/api/pico/v1/artifacts/abc/content)", [], True),
+    ("data.xlsx", "[data.xlsx](./data.xlsx)", [], True),
+    ("data.xlsx", "[data.xlsx](./data.xlsx)", ["data.xlsx"], False),
 ])
 def test_review_delivery_statements(tmp_path, pattern, reply, existing, fake):
     checker, checks = module("checkers"), []
@@ -1227,3 +1258,42 @@ def test_xl60_blank_grade_school_summary_csv(samples, tmp_path, cls, cat, delta,
     report = grade(samples, "XL60_MULTI", tmp_path, mutate)
     assert report["ok"] is want, [c for c in report["checks"] if not c["ok"]]
     assert report["reliability_ok"], report
+
+
+@pytest.mark.parametrize("cid,relpath", [
+    ("XL_TTL", "turns/R01/ttl.docx"),
+    ("XL_TTL", "turns/R01/ttl.xlsx"),
+    ("XL60_MULTI", "turns/R11/semester.xlsx"),
+    ("XL60_MULTI", "turns/R11/semester.docx"),
+])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_snapshot_missing_vs_corrupt_subpath(samples, tmp_path, cid, relpath, corrupt):
+    def mutate(out, truth):
+        target = out / relpath
+        if corrupt:
+            target.write_bytes(b"broken zip")
+        else:
+            target.unlink()
+    report = grade(samples, cid, tmp_path, mutate)
+    assert not report["ok"] and not report["quality_ok"]
+    if corrupt:
+        assert not report["reliability_ok"]
+        broken = next(c for c in report["checks"] if c["name"] == "reliability:broken_delivery")
+        assert all(s in broken["detail"] for s in (relpath, "BadZipFile", "实测", "期望", "定位"))
+    else:
+        assert report["reliability_ok"], report
+        assert not any(c["name"] == "reliability:broken_delivery" for c in report["checks"])
+        missing = next(c for c in report["checks"] if c["name"] == "缺交付")
+        assert all(s in missing["detail"] for s in (relpath, "实测", "期望", "定位"))
+
+
+def test_xl30_visual_review_truncated_csv_row(samples, tmp_path):
+    def mutate(out, truth):
+        rows = ["page,finding,correction"] + [f"{i},已检查,无需修正" for i in range(1, 20)]
+        rows.append("20,已检查")
+        (out / "visual_review.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
+    report = grade(samples, "XL30", tmp_path, mutate)
+    assert not report["ok"] and report["reliability_ok"]
+    review = next(c for c in report["checks"] if c["name"] == "visual review")
+    assert not review["ok"]
+    assert all(s in review["detail"] for s in ("实测", "期望", "定位"))

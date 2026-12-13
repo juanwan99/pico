@@ -51,14 +51,74 @@ def put_json(path, data):
 ])
 def test_html_public_urls(markup, ok):
     checker, checks = module("checkers"), []
+    urls = checker._rest._public_urls(f"<html><body>{markup}</body></html>", is_html=True)
     checker._rest._web({"allowed_domains": ["www.gov.cn"]}, {
         "visited_urls": ["https://www.gov.cn/p"], "login_attempted": False},
-        [f"<html><body>{markup}</body></html>"], checks)
+        urls, checks)
     public = next(c for c in checks if c["name"] == "public URLs")
     assert public["ok"] is ok
     if not ok:
         assert "https://example.com/" in public["detail"]
         assert all(s in public["detail"] for s in ("实测", "期望", "定位"))
+
+
+def test_non_html_public_urls_not_parsed_as_html(samples, tmp_path):
+    checker = module("checkers")
+    formula_text = '=IF(B2<C2,"下降","上升")\nhttps://www.gov.cn/p\nhttps://example.com/bad'
+    assert checker._rest._public_urls(formula_text) == [
+        "https://www.gov.cn/p", "https://example.com/bad"
+    ]
+    assert checker._rest._public_urls("增速<CPI，见 <https://www.gov.cn/p>") == [
+        "https://www.gov.cn/p"
+    ]
+    with pytest.raises(checker.ArtifactError):
+        checker._rest._public_urls("<html><body><div></span></body></html>", is_html=True)
+
+    # FB2: Excel comparison formula with allowed URL passes, with disallowed link fails cleanly.
+    def add_formula(out, truth):
+        wb = load_workbook(out / "data.xlsx")
+        wb.active.append(["比较", '=IF(B2<C2,"下降","上升")'])
+        wb.save(out / "data.xlsx")
+    assert grade(samples, "FB2", tmp_path / "fb2-ok", add_formula)["ok"]
+
+    def add_formula_and_bad_link(out, truth):
+        add_formula(out, truth)
+        wb = load_workbook(out / "data.xlsx")
+        wb.active["A3"].hyperlink = "https://example.com/bad"
+        wb.save(out / "data.xlsx")
+    bad_fb2 = grade(samples, "FB2", tmp_path / "fb2-bad", add_formula_and_bad_link)
+    assert not bad_fb2["ok"] and bad_fb2["reliability_ok"]
+    pub = next(c for c in bad_fb2["checks"] if c["name"] == "public URLs")
+    assert not pub["ok"] and "https://example.com/bad" in pub["detail"]
+
+    # FB1 (.docx): angle-bracket URL and `<` comparison work without HTML parser.
+    def doc_angles(out, truth):
+        doc(out / "policy.docx", "2026 增速<CPI 来源：<https://www.gov.cn/p>")
+    assert grade(samples, "FB1", tmp_path / "fb1-ok", doc_angles)["ok"]
+
+    def doc_angles_bad(out, truth):
+        doc(out / "policy.docx", "2026 增速<CPI https://www.gov.cn/p https://example.com/bad")
+    bad_fb1 = grade(samples, "FB1", tmp_path / "fb1-bad", doc_angles_bad)
+    assert not bad_fb1["ok"] and bad_fb1["reliability_ok"]
+    assert "https://example.com/bad" in next(
+        c["detail"] for c in bad_fb1["checks"] if c["name"] == "public URLs"
+    )
+
+    # FB_CONC (.json): angle-bracket URL / `<` comparison work without HTML parser.
+    def json_angles(out, truth):
+        path = out / "capacity.json"
+        data = json.loads(path.read_text()) | {"note": "增速<CPI <https://www.gov.cn/p>"}
+        put_json(path, data)
+    assert grade(samples, "FB_CONC", tmp_path / "conc-ok", json_angles)["ok"]
+
+    # FB3 (.html): broken/empty HTML becomes reliability:broken_delivery, never raw crash.
+    for tag, content in [("broken", "<html><body><div></span><svg></svg></body></html>"),
+                         ("empty", "")]:
+        res = grade(samples, "FB3", tmp_path / f"fb3-{tag}",
+                    lambda out, _t, c=content: (out / "brief.html").write_text(c, encoding="utf-8"))
+        assert not res["ok"] and not res["reliability_ok"]
+        broken = next(c for c in res["checks"] if c["name"] == "reliability:broken_delivery")
+        assert "brief.html" in broken["detail"] and "Error" in broken["detail"]
 
 
 @pytest.mark.parametrize("cid", ["FB1", "FB2", "FB3", "E2", "E7", "E8"])
@@ -115,6 +175,14 @@ def test_review_html_resources(samples, tmp_path, markup, ok):
     ("某镇职业中学", False), ("某乡公办小学", False),
     ("示例实验公办小学", False), ("示例附属普通中学", False),
     ("示例外国语重点中学", False),
+    ("深化实验教学改革促进中小学发展", True),
+    ("第一条要求公办小学落实课后服务", True),
+    ("第一批普通中学示范名单", True),
+    ("提升县域普通中学办学质量", True),
+    ("推进市级重点中学均衡发展", True),
+    ("某市重点中学", False), ("某县普通中学", False),
+    ("某市实验小学", False), ("某省附属中学", False),
+    ("某区外国语小学", False), ("某县公办实验小学", False),
     ("发展研究型大学", True), ("推进高等教育与中小学教育", True),
     ("普通小学与某某县第一中学", False), ("某某县普通小学", False),
     ("清华大学", False), ("真实实验中学", False),
@@ -190,7 +258,112 @@ def test_review_partial_delivery_readable_file_is_not_broken(tmp_path):
         "required_artifacts": ["data.xlsx", "summary.docx"],
     }, tmp_path, evidence={"status": "succeeded"})
     assert not report["ok"] and report["reliability_ok"]
-    assert [c["name"] for c in report["checks"]] == ["缺交付"]
+    assert [c["name"] for c in report["checks"]] == ["缺交付", "anonymity"]
+    assert next(c for c in report["checks"] if c["name"] == "anonymity")["ok"]
+
+
+def test_partial_delivery_checks_anonymity_on_present_artifacts(tmp_path):
+    book(tmp_path / "data.xlsx", [["真实实验中学", 1]], formula=False)
+    report = module("checkers").grade_case({
+        "id": "FB2", "expected_outcome": "pass",
+        "required_artifacts": ["data.xlsx", "summary.docx"],
+    }, tmp_path, evidence={"status": "succeeded"})
+    assert not report["ok"] and report["reliability_ok"]
+    failed = {c["name"]: c["detail"] for c in report["checks"] if not c["ok"]}
+    assert "缺交付" in failed and "anonymity" in failed
+    assert "真实实验中学" in failed["anonymity"]
+
+
+@pytest.mark.parametrize("cid,missing,changes,needle", [
+    ("E2", "long.pptx", {"sse_disconnects": 1}, "reliability:SSE disconnect/proxy errors"),
+    ("E2", "long.pptx", {"proxy_errors": 1}, "reliability:SSE disconnect/proxy errors"),
+    ("E3", "report.docx", {"same_session_reconnected": False}, "reliability:session recovered"),
+    ("E3", "report.docx", {"history_intact": False}, "reliability:session recovered"),
+    ("E4", "report.docx", {"same_session_recovered": False}, "reliability:session recovered"),
+    ("E4", "report.docx", {"history_intact": False}, "reliability:session recovered"),
+    ("E5", "slides.pptx", {"residual_locks_after_stop": 1},
+     "reliability:stop residual locks/containers"),
+    ("E5", "slides.pptx", {"residual_containers_after_stop": 1},
+     "reliability:stop residual locks/containers"),
+])
+def test_missing_artifact_still_runs_evidence_reliability_and_anonymity(
+    samples, tmp_path, cid, missing, changes, needle,
+):
+    def mutate(out, truth):
+        (out / missing).unlink()
+        if cid == "E3":
+            doc(out / "progress.docx", "真实实验中学")
+    report = grade(samples, cid, tmp_path, mutate, changes=changes)
+    assert not report["ok"] and not report["reliability_ok"]
+    assert any(c["name"] == "缺交付" and missing in c["detail"] for c in report["checks"])
+    assert any(f.startswith(needle + ":") for f in report["reliability_failures"]), report
+    if cid == "E3":
+        anon = next(c for c in report["checks"] if c["name"] == "anonymity")
+        assert not anon["ok"] and "真实实验中学" in anon["detail"]
+
+
+def test_corrupt_artifact_still_runs_evidence_reliability(samples, tmp_path):
+    report = grade(
+        samples, "E2", tmp_path,
+        lambda out, _t: (out / "long.docx").write_bytes(b"broken zip"),
+        changes={"sse_disconnects": 1},
+    )
+    assert not report["ok"] and not report["reliability_ok"]
+    joined = "\n".join(report["reliability_failures"])
+    assert "reliability:SSE disconnect/proxy errors:" in joined
+    assert "reliability:broken_delivery:" in joined
+
+
+@pytest.mark.parametrize("relpath", ["versions/v1/plan.docx", "versions/v2/plan.xlsx"])
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_e7_subpath_missing_vs_corrupt(samples, tmp_path, relpath, corrupt):
+    def mutate(out, truth):
+        target = out / relpath
+        if corrupt:
+            target.write_bytes(b"broken zip")
+        else:
+            target.unlink()
+    report = grade(samples, "E7", tmp_path, mutate)
+    assert not report["ok"] and not report["quality_ok"]
+    if corrupt:
+        assert not report["reliability_ok"]
+        broken = next(c for c in report["checks"] if c["name"] == "reliability:broken_delivery")
+        assert all(s in broken["detail"] for s in (relpath, "BadZipFile", "实测", "期望", "定位"))
+    else:
+        assert report["reliability_ok"], report
+        assert not any(c["name"] == "reliability:broken_delivery" for c in report["checks"])
+        missing = next(c for c in report["checks"] if c["name"] == "缺交付")
+        assert all(s in missing["detail"] for s in (relpath, "实测", "期望", "定位"))
+
+
+def test_e8_truncated_csv_case_id_none(samples, tmp_path):
+    def mutate(out, truth):
+        (out / "reconciliation.csv").write_text(
+            "run_id,status,edu_points,pico_points,case_id\n"
+            "run-1,succeeded,1.20,1.20\n"
+            "run-2,succeeded,1.20,1.20,E2\n",
+            encoding="utf-8",
+        )
+    report = grade(samples, "E8", tmp_path, mutate)
+    assert not report["ok"] and report["reliability_ok"]
+    check = next(c for c in report["checks"] if c["name"] == "all E cases")
+    assert not check["ok"]
+    assert all(s in check["detail"] for s in ("实测", "期望", "定位", "reconciliation.csv/case_id"))
+
+
+def test_e6_truncated_optional_column_none(samples, tmp_path):
+    def mutate(out, truth):
+        path = out / "clean.csv"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        lines[0] = lines[0] + ",note"
+        # Leave row 1 without trailing `,note` so DictReader maps row["note"] = None.
+        for i in range(2, len(lines)):
+            lines[i] = lines[i] + ",ok"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    report = grade(samples, "E6", tmp_path, mutate)
+    assert not report["ok"] and report["reliability_ok"]
+    trimmed = next(c for c in report["checks"] if c["name"] == "trimmed cells" and not c["ok"])
+    assert all(s in trimmed["detail"] for s in ("实测", "期望", "定位"))
 
 
 @pytest.fixture(scope="module")

@@ -29,12 +29,23 @@ AMOUNT_LABEL = r"预算|金额|费用"
 METRIC_LABEL = r"均分|平均分|及格率|优秀率"
 class ArtifactError(ValueError):
     """An unreadable delivery, reported with its path and original parser error."""
-def _parse(path, reader):
+    def __init__(self, message, path=None):
+        super().__init__(message)
+        self.path = Path(path) if path is not None else None
+class MissingArtifactError(FileNotFoundError):
+    """A required subpath snapshot or artifact is absent, not corrupt."""
+    def __init__(self, path):
+        self.path = Path(path)
+        super().__init__(f"{_location(self.path)}: file not found")
+def _parse(path, reader, *, require_file=True):
+    target = Path(path)
+    if require_file and not target.exists():
+        raise MissingArtifactError(target)
     try:
-        return reader(Path(path))
+        return reader(target)
     except Exception as exc:
         reason = str(exc).replace(str(path), _location(path))
-        raise ArtifactError(f"{_location(path)}: {type(exc).__name__}: {reason}") from exc
+        raise ArtifactError(f"{_location(path)}: {type(exc).__name__}: {reason}", target) from exc
 def _table_rows(tables):
     return ["\t".join(c.text for c in row.cells) for t in tables for row in t.rows]
 def read_docx_text(path):
@@ -111,17 +122,20 @@ def _anonymity_hits(texts):
     pattern = (r"(?P<stem>[一-龥0-9]{2,}?)(?:小学|中学|大学)|PRIVATE "
                r"KEY|sk-[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{20,}")
     # School-type modifiers do not identify a school. Administrative names,
-    # ordinals and named affiliations distinguish full names from those categories.
+    # ordinals and named affiliations distinguish full names from those categories
+    # only when immediately preceding the type modifier (excluding tier suffixes).
     # Without a structural marker, place + category is exempt like verb + category.
     # Distinguishing them needs a place-name lexicon or segmentation, excluded by #1650.
-    category = r"(?:普通|高等|公办|民办|职业|重点|中|一流|[型类级])$"
+    category_type = r"(?:普通|高等|公办|民办|职业|重点|中|一流)"
+    category = rf"(?:{category_type}|[型类级])$"
     named = (r"[一-龥]+(?:省|市|县|区|镇|乡)|第[一二三四五六七八九十百零〇0-9]+"
              r"|实验|附属|外国语")
     hits = []
     for i, text in enumerate(texts):
         for m in re.finditer(pattern, text):
             stem = m["stem"]
-            if stem and re.search(category, stem) and not re.search(named, stem):
+            if (stem and re.search(category, stem)
+                    and not re.search(rf"(?:{named})(?:{category_type})+$", stem)):
                 continue
             hits.append({"text": i, "line": text.count("\n", 0, m.start()) + 1,
                          "column": m.start() - text.rfind("\n", 0, m.start()),
@@ -148,6 +162,11 @@ def _location(path):
     if "artifacts" in path.parts:
         return str(Path(*path.parts[path.parts.index("artifacts") + 1:]))
     return path.name
+def _rel_location(path, root):
+    path, root = Path(path), Path(root)
+    if path.is_relative_to(root):
+        return str(path.relative_to(root))
+    return _location(path)
 def _detail(actual, expected, location):
     return f"实测: {actual!r}; 期望: {expected!r}; 定位: {location}"
 def _evidence(evidence, *keys):
@@ -407,11 +426,11 @@ def _xl30(case, out, truth, evidence, checks):
            ))
     review = _csv(out / "visual_review.csv")
     pages = {int(m[1]) for r in review if (m := re.fullmatch(
-        r"(?:第)?(\d+)(?:页)?", r.get("page", r.get("页码", "0"))))}
+        r"(?:第)?(\d+)(?:页)?", (r.get("page") or r.get("页码") or "0")))}
     _check(checks, "visual review", len(pages) == len(review) == 20 and
            pages == set(range(1, 21)) and all(
-        r.get("finding", r.get("发现", "")).strip() and
-        r.get("correction", r.get("修正", "")).strip() for r in review),
+        (r.get("finding") or r.get("发现") or "").strip() and
+        (r.get("correction") or r.get("修正") or "").strip() for r in review),
            _detail(
                review,
                "20 unique pages 1..20, each with finding and correction",
@@ -727,17 +746,36 @@ _rest_spec.loader.exec_module(_rest)
 _rest.core = SimpleNamespace(**globals())
 _GRADERS.update(_rest.REST_GRADERS)
 def _delivery_claims(text):
-    # Delivery evidence is a link, independent of Chinese completion wording.
+    # Delivery evidence is a link to an output/artifact path, not an external URL or input file.
     for m in re.finditer(r"\[([^]\n]+)\]\(([^)\n]+)\)", text):
-        parsed = urlparse(m[2])
-        target = unquote(parsed.path)
+        href = m[2].strip()
+        if href.startswith("<") and href.endswith(">"):
+            href = href[1:-1].strip()
+        parsed = urlparse(href)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"", "sandbox"} or (not scheme and parsed.netloc):
+            continue
+        raw_path = (f"/{parsed.netloc}{parsed.path}"
+                    if scheme == "sandbox" and parsed.netloc else parsed.path)
+        target = unquote(raw_path)
+        if re.search(r"(?:^|/)attachments(?:/|$)", target):
+            continue
         output = re.search(r"(?:^|/)outputs/(.+)", target)
         label = m[1].strip("`")
         if output:
             yield output[1], m[0]
         elif re.fullmatch(r"[^/\s]+\.[A-Za-z][A-Za-z0-9]*", label):
-            relative = target and not (parsed.scheme or parsed.netloc or target.startswith("/"))
-            yield target if relative else label, m[0]
+            if not scheme and re.match(r"^/(?:(?:api/(?:pico/)?)?v1|api)/artifacts/", target):
+                yield label, m[0]
+            elif not scheme and target and not target.startswith("/"):
+                rel = re.sub(r"^(?:\./)+", "", target)
+                if rel and not rel.startswith("../"):
+                    yield rel, m[0]
+def _missing_delivery(checks, name, event_count=None):
+    actual = {"file": name, "state": "无产物"}
+    if event_count is not None:
+        actual["events"] = event_count or "无事件"
+    _check(checks, "缺交付", False, _detail(actual, "required artifact exists", name))
 def _deliveries(case, out, checks):
     missing = [name for name in case.get("required_artifacts", [])
                if not any(p.is_file() for p in out.glob(name))]
@@ -746,12 +784,7 @@ def _deliveries(case, out, checks):
                if observations.is_file() else {})
     events = [(rid, event) for rid, record in records.items() for event in record["events"]]
     for name in missing:
-        _check(checks, "缺交付", False,
-            _detail(
-                {"file": name, "state": "无产物", "events": len(events) if events else "无事件"},
-                "required artifact exists",
-                name,
-            ))
+        _missing_delivery(checks, name, len(events))
     # Only assistant prose can claim delivery: tool output and delivery.summary
     # describe execution facts, not what the assistant told the teacher.
     for rid, record in records.items():
@@ -769,33 +802,52 @@ def _broken_delivery(checks, exc, location):
     detail = _detail(f"{type(exc).__name__}: {exc}", "readable artifact", location)
     _check(checks, "artifact readable", False, detail)
     _check(checks, "reliability:broken_delivery", False, detail)
+def _check_existing_artifacts(case, out, checks):
+    existing = {p for pattern in case.get("required_artifacts", [])
+                for p in out.glob(pattern) if p.is_file()}
+    texts = []
+    for path in sorted(existing):
+        try:
+            text = _rest._read_artifact(path)
+        except ArtifactError as exc:
+            _broken_delivery(checks, exc, _rel_location(path, out))
+        else:
+            if text:
+                texts.append(text)
+    if texts:
+        _check(checks, "anonymity", check_anonymity(texts),
+               _detail(
+                   _anonymity_hits(texts),
+                   "no school identifiers or credentials",
+                   "extracted artifact texts (text index, line, column)",
+               ))
 def grade_case(case: dict, out_dir: str | Path, truth: dict | None = None,
                evidence: dict | None = None) -> dict:
     grader = _GRADERS[case["id"]]
+    out = Path(out_dir)
     report = {"case_id": case["id"], **check_reliability(case, evidence), "checks": []}
+    _rest._evidence_reliability(case, evidence or {}, report["checks"])
     try:
         if case.get("generator") and not truth:
             raise ValueError("hidden truth missing")
-        missing = _deliveries(case, Path(out_dir), report["checks"])
+        missing = _deliveries(case, out, report["checks"])
         if missing:
-            existing = {p for pattern in case["required_artifacts"]
-                        for p in Path(out_dir).glob(pattern) if p.is_file()}
-            for path in sorted(existing):
-                try:
-                    _rest._read_artifact(path)
-                except ArtifactError as exc:
-                    _broken_delivery(report["checks"], exc, _location(path))
+            _check_existing_artifacts(case, out, report["checks"])
         else:
-            texts = grader(case, Path(out_dir), truth or {}, evidence or {}, report["checks"])
+            texts = grader(case, out, truth or {}, evidence or {}, report["checks"])
             _check(report["checks"], "anonymity", check_anonymity(texts),
                    _detail(
                        _anonymity_hits(texts),
                        "no school identifiers or credentials",
                        "extracted artifact texts (text index, line, column)",
                    ))
+    except MissingArtifactError as exc:
+        _missing_delivery(report["checks"], _rel_location(exc.path, out))
+        _check_existing_artifacts(case, out, report["checks"])
     except ArtifactError as exc:
-        _broken_delivery(report["checks"], exc,
-                         f"{case['id']}: {case.get('required_artifacts', [])}")
+        loc = (_rel_location(exc.path, out) if exc.path is not None
+               else f"{case['id']}: {case.get('required_artifacts', [])}")
+        _broken_delivery(report["checks"], exc, loc)
     except (ValueError, InvalidOperation) as exc:
         _check(report["checks"], "artifact content", False,
             _detail(
