@@ -158,6 +158,30 @@
       "note": "Vertex list price USD 1.50 in / 7.50 out / 0.15 cached per M x 7.3 (intro 50% off until 2026-12-31 not used). Was New API default ratio 37.5 (~USD 75/M), 50x too high. Vertex channel 4."
     },
     {
+      "id": "new-api:gemini-vertex-trial:gemini-3.5-flash",
+      "kind": "llm",
+      "model": "gemini-3.5-flash",
+      "input_yuan_per_million": 10.95,
+      "output_yuan_per_million": 65.7,
+      "cache_read_yuan_per_million": 1.095
+    },
+    {
+      "id": "new-api:gemini-vertex-trial:gemini-3.1-pro-preview",
+      "kind": "llm",
+      "model": "gemini-3.1-pro-preview",
+      "input_yuan_per_million": 14.6,
+      "output_yuan_per_million": 87.6,
+      "cache_read_yuan_per_million": 1.46
+    },
+    {
+      "id": "new-api:gemini-vertex-trial:gemini-4-hydrogen",
+      "kind": "llm",
+      "model": "gemini-4-hydrogen",
+      "input_yuan_per_million": 10.95,
+      "output_yuan_per_million": 54.75,
+      "cache_read_yuan_per_million": 0.5475
+    },
+    {
       "id": "new-api:deepseek-official:deepseek-flash",
       "kind": "llm",
       "model": "deepseek-flash",

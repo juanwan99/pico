@@ -2109,7 +2109,11 @@ def _workspace_handlers(
                     "url": url,
                 },
             )
-            if not isinstance(out, dict):
+            if (
+                not isinstance(out, dict)
+                or type(out.get("session_ttl_seconds")) is not int
+                or out["session_ttl_seconds"] <= 0
+            ):
                 raise ToolError("sandbox.unavailable", "隔离沙箱返回异常")
             extra_ok = {
                 "workspace_id": out.get("workspace_id") or ws,
@@ -2779,6 +2783,7 @@ def build_default_gateway(
                 "Denies intranet, loopback, metadata, pico-api 18765, and pico.aivia.asia. "
                 "Passwords and verification codes the teacher gives you are typed like any "
                 "other value. The teacher's login is kept for next time. "
+                "一轮结束后会话仍保留，闲置超过打开结果的 session_ttl_seconds 秒后关闭。 "
                 "Before reporting that the login form is open, check the snapshot and, if "
                 "has_password_input is false, find and click a Login or Sign up entry and confirm "
                 "a password field appears. "
