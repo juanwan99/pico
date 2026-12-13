@@ -457,7 +457,13 @@ async def test_responses_failed_after_text(client, monkeypatch):
         monkeypatch,
         lambda _: [
             {"type": "response.output_text.delta", "delta": "第一段"},
-            {"type": "response.failed", "response": {"error": {"message": "server_error"}}},
+            {
+                "type": "response.failed",
+                "response": {
+                    "error": {"message": "server_error"},
+                    "usage": {"input_tokens": 9, "output_tokens": 4},
+                },
+            },
         ],
     )
     response = await _chat(client, direct=True)
@@ -469,6 +475,8 @@ async def test_responses_failed_after_text(client, monkeypatch):
     assert chunk["choices"][0]["delta"]["content"] == "【错误】" + other.json()["error"]["message"]
     async with db_mod.session_factory()() as session:
         assert list(await session.scalars(select(db_mod.RunRow.status))) == ["failed", "failed"]
+        usages = list(await session.scalars(select(db_mod.RunRow.token_usage_json)))
+    assert all(json.loads(raw)["prompt_tokens"] == 9 for raw in usages)
 
 
 @pytest.mark.parametrize("exhausted", [True, False])
@@ -600,7 +608,18 @@ async def test_responses_incomplete_reason(client, monkeypatch, reason):
     )
     response = await _chat(client, direct=True)
     (chunk,) = _error_chunks(response)
-    assert chunk["pico_error"]["retryable"] is (reason != "max_output_tokens")
+    if reason == "content_filter":
+        assert chunk["pico_error"] == {
+            "code": "upstream_error",
+            "retryable": True,
+            "owner": "model_upstream",
+        }
+    else:
+        assert chunk["pico_error"] == {
+            "code": "output_exhausted",
+            "retryable": False,
+            "owner": "model_upstream",
+        }
     async with db_mod.session_factory()() as session:
         usage = await session.scalar(select(db_mod.RunRow.token_usage_json))
         assert json.loads(usage)["prompt_tokens"] == 7
@@ -633,3 +652,50 @@ async def test_blank_final_text_has_one_error_on_original_prompt(client, monkeyp
     assert chunk == _sse_payloads(response)[1]
     assert chunk["pico_error"]["code"] == "empty_output"
     assert chunk["choices"][0]["delta"]["content"] == "这次没有生成可见回复。请再试一次。"
+
+
+async def test_empty_hosted_turn_writes_failed_terminal_event(client, monkeypatch):
+    async def empty(*, emit, **_kwargs):
+        await emit("message.stream", {"text": ""})
+        return RunResult(status="succeeded", final_text="")
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", empty)
+    response = await _chat(client)
+    assert response.status_code == 200
+    async with db_mod.session_factory()() as session:
+        run = await session.scalar(select(db_mod.RunRow))
+        events = list(await session.scalars(select(db_mod.EventRow).where(db_mod.EventRow.run_id == run.id)))
+    assert run.status == "failed"
+    failed = [json.loads(event.payload_json) for event in events if event.type == "run.status"]
+    assert any(item.get("code") == "pi.empty_response" for item in failed)
+    assert "这次没有生成可见回复" in response.text
+
+
+async def test_artifact_markdown_without_real_artifact_is_failed(client, monkeypatch):
+    monkeypatch.setattr(
+        runtime,
+        "run_agent_runtime",
+        AsyncMock(
+            return_value=RunResult(
+                status="succeeded", final_text="", artifact_markdown="# 草稿"
+            )
+        ),
+    )
+    response = await _chat(client, stream=False)
+    assert response.status_code == 502
+    assert response.json()["error"]["code"] == "empty_output"
+
+
+async def test_cancelled_direct_failure_uses_cancelled_message(client, monkeypatch):
+    async def late_error(*_args, **_kwargs):
+        run_id = upstream.CALLER.get().run_id
+        stopped = await client.post(f"/v1/runs/{run_id}/cancel")
+        assert stopped.json()["run"]["status"] == "cancelled"
+        raise RuntimeError("upstream failed")
+
+        yield "unreachable"
+
+    monkeypatch.setattr(provider, "stream_chat", late_error)
+    response = await _chat(client, direct=True, stream=False)
+    assert response.status_code == 409
+    assert response.json()["error"]["message"] == user_message_for_error(None, code="cancelled")

@@ -1614,6 +1614,8 @@ def _failure_response(
         error, status=status, empty=empty, run_code=machine_code or run_code
     )
     message = _failure_message(error, run_code)
+    if status == "cancelled":
+        message = user_message_for_error(None, code="cancelled")
     return JSONResponse(
         status_code=http,
         content={
@@ -2260,12 +2262,12 @@ async def chat_completions(
 
     async def _finish_agent_turn(run_id: str, task_id: str, result: RunResult) -> str | None:
         """Apply the ledger outcome and return the code for machine fields only."""
+        empty_response_reclassified = False
         if (
             result.status == "succeeded"
             and not (result.final_text or "").strip()
             and not result.page_mutations
             and not result.change_proposal
-            and not result.artifact_markdown
         ):
             from app.run_service import run_has_deliverable
 
@@ -2273,6 +2275,7 @@ async def chat_completions(
                 if not await run_has_deliverable(session, run_id):
                     result.status, result.error = "failed", _EMPTY_OUTPUT
                     result.final_text, result.code = "", "pi.empty_response"
+                    empty_response_reclassified = True
         run = await _finalize_run(
             run_id,
             status=result.status,
@@ -2289,6 +2292,22 @@ async def chat_completions(
             if result.status != run.status:
                 result.code = None
             result.status, result.error = run.status, run.error
+            if empty_response_reclassified and run.status == "failed":
+                async with session_factory()() as session:
+                    await append_event(
+                        session,
+                        run_id,
+                        "run.status",
+                        {
+                            "status": "failed",
+                            "code": "pi.empty_response",
+                            "reason": _EMPTY_OUTPUT,
+                            "user_message": _failure_message(
+                                _EMPTY_OUTPUT, "pi.empty_response"
+                            ),
+                            "runtime": "fail-closed",
+                        },
+                    )
         if result.status != "failed":
             return None
         code = result.code
@@ -2687,7 +2706,9 @@ async def chat_completions(
                     status="failed",
                     error=str(e),
                     task_id=task_id,
+                    token_usage=stream_usage or None,
                     bill_to=_bill_to_for_turn(principal),
+                    backend_model=stream_finish.get("model"),
                 )
                 finalized = True
             finally:
