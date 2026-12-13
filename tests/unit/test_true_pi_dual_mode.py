@@ -414,7 +414,7 @@ def test_pi_wire_gemini_backup_under_gpt_primary() -> None:
     assert pi_wire("grok-4.6", thinking_on=False, **wire) == ("openai-responses", "low")
 
 
-@pytest.mark.parametrize("model", ["gpt-5.6-sol", "gemini-3.8-flash", "deepseek-flash"])
+@pytest.mark.parametrize("model", ["gpt-5.6-sol", "gemini-3.8-flash", "gemini-3.5-flash", "deepseek-flash"])
 @pytest.mark.parametrize("entry", ["sidebar", "workbench", "sidebar_box"])
 @pytest.mark.parametrize("deep", [False, True])
 @pytest.mark.parametrize("effort", [None, "", "low", "medium", "high", "none", "off"])
@@ -499,10 +499,11 @@ async def test_request_thinking_runtime_wire(
         effort_wire = model_entry["thinkingLevelMap"][level]
         payload = json.dumps({"model": model, "reasoning_effort": effort_wire}).encode()
         upstream = json.loads(gemini_thinking_body("chat/completions", payload))
+        minimal_supported = model.lower().startswith(("gemini-3.5-flash", "gemini-3-flash"))
         assert upstream == {
             "model": model, "reasoning_effort": "none" if level == "off" else level,
             "extra_body": {"google": {"thinking_config": {
-                "thinking_level": "minimal" if level == "off" else level,
+                "thinking_level": ("minimal" if minimal_supported else "low") if level == "off" else level,
             }}},
         }
     else:
