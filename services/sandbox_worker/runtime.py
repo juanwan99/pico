@@ -420,7 +420,6 @@ class SandboxRuntime:
                 "human_hold": sess.human_hold,
                 "ai_acting": not sess.human_hold
                 and time.time() - sess.ai_acted_at < AI_ACTING_S,
-                **({"session_ttl_seconds": SESSION_TTL_S} if sess.kind == "browser" else {}),
                 **extra,
             },
             sess.secret_fields,
@@ -493,6 +492,7 @@ class SandboxRuntime:
                 raise
         return self._public_meta(
             sess,
+            session_ttl_seconds=SESSION_TTL_S,
             message=(
                 f"已在 sidecar Chromium 打开公开页。{HUMAN_LOGIN_COPY}"
                 f"登录一次后存在你的老师盘上，下次打开自动带上。{browser_session_lifetime_copy()}"
@@ -615,6 +615,7 @@ class SandboxRuntime:
                     await self._sync_after_navigation(sess, loading)
                 return self._public_meta(
                     sess,
+                    session_ttl_seconds=SESSION_TTL_S,
                     message=f"{copy}{HUMAN_LOGIN_COPY}{browser_session_lifetime_copy()}",
                     **loading,
                 )
@@ -634,6 +635,7 @@ class SandboxRuntime:
             raise
         return self._public_meta(
             sess,
+            session_ttl_seconds=SESSION_TTL_S,
             message=(
                 f"已在 sidecar Chromium 打开公开页。{HUMAN_LOGIN_COPY}"
                 f"{browser_session_lifetime_copy()}"

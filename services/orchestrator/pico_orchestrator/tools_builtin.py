@@ -2109,7 +2109,11 @@ def _workspace_handlers(
                     "url": url,
                 },
             )
-            if not isinstance(out, dict):
+            if (
+                not isinstance(out, dict)
+                or type(out.get("session_ttl_seconds")) is not int
+                or out["session_ttl_seconds"] <= 0
+            ):
                 raise ToolError("sandbox.unavailable", "隔离沙箱返回异常")
             extra_ok = {
                 "workspace_id": out.get("workspace_id") or ws,

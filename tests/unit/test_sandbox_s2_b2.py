@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import multiprocessing
 import os
 import re
 import struct
@@ -207,6 +208,7 @@ async def test_browser_open_public_page_and_view_copy(embedded_runtime) -> None:
         owner, "sandbox_browser_screenshot", {"session_id": opened["session_id"]}
     )
     assert shot["mime"] == "image/png"
+    assert "session_ttl_seconds" not in shot
     sess = embedded_runtime.get(opened["session_id"])
     assert sess is not None
     assert sess.screenshot_png.startswith(PNG_MAGIC)
@@ -224,19 +226,48 @@ async def test_browser_open_public_page_and_view_copy(embedded_runtime) -> None:
     assert "可以直接在画面里操作" in html
 
 
-@pytest.mark.asyncio
-async def test_browser_open_reports_configured_session_lifetime(
-    embedded_runtime, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(runtime_module, "SESSION_TTL_S", 17)
+@pytest.mark.parametrize("fields", [{}, {"session_ttl_seconds": 0}, {"session_ttl_seconds": -1}])
+async def test_browser_open_rejects_missing_or_nonpositive_ttl(fields) -> None:
     gw = build_default_gateway(MemoryArtifactStore(run_id="run-b2"))
     owner = P("school-a", "member-a", ["ai:run"])
+    with (
+        patch(
+            "pico_orchestrator.tools_builtin.sidecar_json",
+            return_value={"ok": True, "session_id": "sbox_test", **fields},
+        ),
+        patch("pico_orchestrator.tools_builtin.emit_sandbox_usage") as emit,
+        pytest.raises(ToolError) as exc,
+    ):
+        await gw.invoke(owner, "sandbox_browser_open", {"url": "https://example.com/"})
+    assert exc.value.code == "sandbox.unavailable"
+    emit.assert_awaited_once()
+    assert emit.await_args.kwargs["ok"] is False
+    assert emit.await_args.kwargs["extra"]["error_code"] == exc.value.code
 
-    opened = await gw.invoke(owner, "sandbox_browser_open", {"url": "https://example.com/"})
 
-    assert opened["session_ttl_seconds"] == 17
-    assert "一轮结束后会话仍保留" in opened["message"]
-    assert "闲置超过 17 秒后关闭" in opened["message"]
+def _check_browser_lifetime(ttl: int) -> None:
+    gw = build_default_gateway(MemoryArtifactStore(run_id="run-b2"))
+    owner = P("school-a", "member-a", ["ai:run"])
+    url = "https://example.com/"
+    with (
+        patch.object(RUNTIME, "_open_browser", return_value=FakeChromiumPage(url)),
+        patch("pico_orchestrator.tools_builtin.emit_sandbox_usage"),
+    ):
+        opened = asyncio.run(gw.invoke(owner, "sandbox_browser_open", {"url": url}))
+    assert opened["session_ttl_seconds"] == ttl
+    assert f"一轮结束后会话仍保留，闲置超过 {ttl} 秒后关闭" in opened["message"]
+
+
+@pytest.mark.parametrize("ttl", [17, 41])
+def test_browser_open_reports_configured_session_lifetime(ttl, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("PICO_SANDBOX_TTL_S", str(ttl))
+    monkeypatch.setenv("PICO_SANDBOX_URL", "embedded")
+    monkeypatch.setenv("PICO_SANDBOX_DISK", str(tmp_path))
+    # The worker reads its environment at import time.
+    worker = multiprocessing.get_context("spawn").Process(target=_check_browser_lifetime, args=(ttl,))
+    worker.start()
+    worker.join()
+    assert worker.exitcode == 0
 
 
 @pytest.mark.asyncio
