@@ -564,7 +564,19 @@ def test_gemini_thinking_body_carries_pi_effort() -> None:
     assert got["reasoning_effort"] == "low"
     assert got["extra_body"] == {"google": {"thinking_config": {"thinking_level": "low"}}}
     got = run({"model": "gemini-3.8-flash", "reasoning_effort": "none", "extra_body": {"google": {"x": 1}, "y": 2}})
-    assert got["extra_body"] == {"google": {"x": 1, "thinking_config": {"thinking_level": "minimal"}}, "y": 2}
+    assert got["extra_body"] == {"google": {"x": 1, "thinking_config": {"thinking_level": "low"}}, "y": 2}
+    for model in ("gemini-3.8-flash", "gemini-3.1-pro-preview", "gemini-4-hydrogen", "gemini-future"):
+        for effort in ("none", "minimal"):
+            got = run({"model": model, "reasoning_effort": effort})
+            assert got["extra_body"]["google"]["thinking_config"]["thinking_level"] == "low"
+        for effort in ("medium", "high"):
+            got = run({"model": model, "reasoning_effort": effort})
+            assert got["extra_body"]["google"]["thinking_config"]["thinking_level"] == effort
+    for model in ("gemini-3.5-flash", "gemini-3-flash-preview"):
+        got = run({"model": model, "reasoning_effort": "none"})
+        assert got["extra_body"]["google"]["thinking_config"]["thinking_level"] == "minimal"
+    got = run({"model": "  GEMINI-3.5-FLASH-preview  ", "reasoning_effort": "none"})
+    assert got["extra_body"]["google"]["thinking_config"]["thinking_level"] == "minimal"
     # left as is: own thinking_config, no effort, other model / path, unreadable shapes
     assert run({"model": "gemini-3.8-flash", "reasoning_effort": "low",
                 "extra_body": {"google": {"thinking_config": {"thinking_budget": 0}}}}) is None
@@ -574,6 +586,8 @@ def test_gemini_thinking_body_carries_pi_effort() -> None:
     assert run({"model": "gemini-3.8-flash", "reasoning_effort": "low", "extra_body": "x"}) is None
     assert run({"model": "gemini-3.8-flash", "reasoning_effort": "low", "extra_body": {"google": 1}}) is None
     assert gemini_thinking_body("chat/completions", b"not json") == b"not json"
+    assert gemini_thinking_body("chat/completions", b"") == b""
+    assert gemini_thinking_body("chat/completions", b"[]") == b"[]"
 
 
 def test_member_quota_blocks_new_box(tmp_path: Path) -> None:

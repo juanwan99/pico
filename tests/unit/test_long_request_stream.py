@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import pytest
 from pico_orchestrator import provider
 
+_REAL_ASYNCIO_SLEEP = asyncio.sleep
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
@@ -357,6 +359,43 @@ def _text_stream(*texts: str, fail_after: bool = False) -> object:
     return _Stream()
 
 
+def _delayed_text_stream(delay: float) -> object:
+    class _Stream:
+        def __init__(self) -> None:
+            self._sent = False
+
+        def __aiter__(self) -> _Stream:
+            return self
+
+        async def __anext__(self) -> SimpleNamespace:
+            if self._sent:
+                raise StopAsyncIteration
+            self._sent = True
+            await _REAL_ASYNCIO_SLEEP(delay)
+            return SimpleNamespace(
+                usage=None,
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content="ok"), finish_reason="stop"
+                    )
+                ],
+            )
+
+    return _Stream()
+
+
+def _delayed_client(
+    monkeypatch: pytest.MonkeyPatch, delay: float, calls: dict[str, int]
+) -> None:
+    class _Completions:
+        async def create(self, **_kwargs: object) -> object:
+            calls["n"] += 1
+            return _delayed_text_stream(delay)
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=_Completions()))
+    monkeypatch.setattr("pico_orchestrator.provider._llm_client", lambda _cfg: client)
+
+
 @pytest.mark.asyncio
 async def test_stream_chat_overload_retries_under_the_budget(monkeypatch: pytest.MonkeyPatch) -> None:
     """New API 503 while the host CPU is pegged (#1135): retried at once, no 3-minute backoff (pico#1271)."""
@@ -502,3 +541,93 @@ async def test_stream_chat_first_byte_timeout_resends_once(
     with pytest.raises(RuntimeError, match="first byte timeout"):
         _ = [p async for p in stream_chat("hi", model="pico-fast", thinking=False)]
     assert calls["n"] == 3
+
+
+@pytest.mark.asyncio
+async def test_score_lane_allows_gemini_first_byte_to_120_seconds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pico_orchestrator.grading_models import grading_scope
+
+    _gemini_env(monkeypatch)
+    monkeypatch.setattr("pico_orchestrator.provider.FIRST_BYTE_TIMEOUT_S", 0.02)
+    monkeypatch.setattr("pico_orchestrator.provider.SCORE_FIRST_BYTE_TIMEOUT_S", 0.25)
+    calls = {"n": 0}
+    _delayed_client(monkeypatch, 0.08, calls)
+
+    with grading_scope("school-1"):
+        assert [p async for p in stream_chat("评分", model="pico-fast", thinking=False)] == [
+            "ok"
+        ]
+    assert calls["n"] == 1
+
+
+@pytest.mark.asyncio
+async def test_score_lane_still_retries_after_its_first_byte_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pico_orchestrator.grading_models import grading_scope
+
+    _gemini_env(monkeypatch)
+    monkeypatch.setattr("pico_orchestrator.provider.FIRST_BYTE_TIMEOUT_S", 0.02)
+    monkeypatch.setattr("pico_orchestrator.provider.SCORE_FIRST_BYTE_TIMEOUT_S", 0.05)
+    calls = {"n": 0}
+    _delayed_client(monkeypatch, 0.08, calls)
+
+    with grading_scope("school-1"), pytest.raises(RuntimeError, match="first byte timeout"):
+        _ = [p async for p in stream_chat("评分", model="pico-fast", thinking=False)]
+    assert calls["n"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["pico-fast", "pico-ocr"])
+async def test_non_score_lanes_keep_the_60_second_first_byte_limit(
+    monkeypatch: pytest.MonkeyPatch, model: str,
+) -> None:
+    from pico_orchestrator.grading_models import grading_scope
+
+    _gemini_env(monkeypatch)
+    monkeypatch.setattr("pico_orchestrator.provider.FIRST_BYTE_TIMEOUT_S", 0.02)
+    monkeypatch.setattr("pico_orchestrator.provider.SCORE_FIRST_BYTE_TIMEOUT_S", 0.25)
+    calls = {"n": 0}
+    _delayed_client(monkeypatch, 0.08, calls)
+
+    scope = grading_scope("school-1") if model == "pico-ocr" else grading_scope(None)
+    with scope, pytest.raises(RuntimeError, match="first byte timeout"):
+        _ = [p async for p in stream_chat("请求", model=model, thinking=False)]
+    assert calls["n"] == 3
+
+
+@pytest.mark.asyncio
+async def test_personal_endpoint_keeps_the_60_second_first_byte_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pico_orchestrator.grading_models import grading_scope
+    from pico_orchestrator.provider import ProviderConfig, personal_provider_scope
+
+    _gemini_env(monkeypatch)
+    monkeypatch.setattr("pico_orchestrator.provider.FIRST_BYTE_TIMEOUT_S", 0.02)
+    monkeypatch.setattr("pico_orchestrator.provider.SCORE_FIRST_BYTE_TIMEOUT_S", 0.25)
+    calls = {"n": 0}
+    _delayed_client(monkeypatch, 0.08, calls)
+    personal = ProviderConfig("personal", "sk-personal", "https://example.test/v1", "own-model")
+
+    with (
+        grading_scope("school-1"),
+        personal_provider_scope(personal),
+        pytest.raises(RuntimeError, match="first byte timeout"),
+    ):
+        _ = [p async for p in stream_chat("请求", model="pico-fast", thinking=False)]
+    assert calls["n"] == 3
+
+
+@pytest.mark.asyncio
+async def test_thinking_on_has_no_first_byte_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    _gemini_env(monkeypatch)
+    monkeypatch.setattr("pico_orchestrator.provider.FIRST_BYTE_TIMEOUT_S", 0.02)
+    monkeypatch.setattr("pico_orchestrator.provider.SCORE_FIRST_BYTE_TIMEOUT_S", 0.02)
+    calls = {"n": 0}
+    _delayed_client(monkeypatch, 0.08, calls)
+
+    assert [p async for p in stream_chat("请求", model="pico-fast", thinking=True)] == ["ok"]
+    assert calls["n"] == 1
