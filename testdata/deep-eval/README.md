@@ -57,13 +57,41 @@ B2a接入E1–E8协调器：`--cases E1 --edu-base <edu> --pico-ui-base <pico> -
 每run的`billing.json`含`case_id/runs`，账本客户端提供`pico_billing(run_id,status=...)`、`edu_ledger(run_id)`及`lifecycle(conversation_id,cfg)`（复用现有stack执行守卫兼容客户端）；内存/截止/异常均取消服务端并核实释放、回收浏览器进程组；E5检查点须核零残留才放行，finally逐run采账，失败侧记unknown及脱敏异常类型；浏览器脚本由B2b提供，缺依赖绝不伪绿。
 E8在自身结算、下载后汇总同批全部E题与停止轮，Decimal逐行核账并覆盖模型同名`reconciliation.csv`；unknown不当0、缺题/差额/中止扣费均判红，截图PNG与HAR必须独立存在且非空。
 
-B2b-1：E组实跑须提供 `--edu-ledger-cmd '<只读账本适配器>'` 与 `--pico-probe-cmd '<探针适配器>'`，也可设 `PICO_DEEP_EVAL_EDU_LEDGER_CMD` / `PICO_DEEP_EVAL_PICO_PROBE_CMD`；缺失在派发前拒绝，dry-run/report-only和非E组无需配置。口令只从身份配置的环境变量读取；本步不提供浏览器脚本、不运行真实题目。
+B2b-1：E组实跑须提供 `--edu-ledger-cmd '<只读账本适配器>'` 与 `--pico-probe-cmd '<探针适配器>'`，也可设 `PICO_DEEP_EVAL_EDU_LEDGER_CMD` / `PICO_DEEP_EVAL_PICO_PROBE_CMD`；缺失在派发前拒绝，dry-run/report-only和非E组无需配置。口令只从身份配置的环境变量读取；浏览器入口见 B2b-3。
 两个命令均由 `shlex.split` 拆成参数列表、无shell执行、最多30秒超时（生命周期探针及HTTP认证/401重试共用绝对释放截止，逐次裁剪超时，截止后拒绝调用及迟到回执）；stdin/stdout均为单个JSON对象，失败退出、非法JSON、缺必需字段直接报错，stderr不进入证据。
 - Pico探针：`{"action":"usage_events","run_id":"<id>"}` → `{"events":[{"id":"<event-id>","kind":"llm","points":"0.123","tokens_unknown":false,"estimated":false}]}`；kind为非空字符串，缺失按llm计；search/api/image按次或按张计费，points已知且estimated=false时不因tokens_unknown=true判未知，其余类型仍严格判未知；金额可为null，未知不当0。原始事件来自已有usage_events真源，绝不请求教师代理未注册的usage/events。
 - Pico探针：`{"action":"residuals","conversation_id":"<id>","run_id":"<id>"}` → `{"residual_containers_after_stop":0,"residual_locks_after_stop":0,"workspace_idle":true}`；终态等待与残留轮询共用15秒宽限截止，三项清空立即放行，期满返最后采样，协调器同时核两项计数为0和workspace_idle=true才放行，否则判失败；迟到回执报错。
 - Pico探针：`{"action":"lifecycle_state","conversation_id":"<id>"}` → `{"containers":{"<box-id>":"<run-id>"},"workspace":{"idle":false}}`。
 - Pico受控关闭：`{"action":"close_sandbox","conversation_id":"<id>","session_ids":["<sid>"]}` → `{"<sid>":{"absent":true}}`；须关闭并验证指定会话已不存在。
 - Edu账本：`{"school_id":"<演练校ID>","run_id":"<id>","pico_event_ids":["<event-id>"]}` → `{"rows":[{"pico_event_id":"<event-id>","points":"0.123"}]}`；只读查询 `public.pico_wallet_ledger` 的 `kind='debit' AND billed_to='member'` 原始行，严格按演练校、run及事件ID限定，不另建账本或换算积分。
+
+#1646 起跑适配器（在仓库根目录执行，所有连接值由起跑方注入）：
+
+```bash
+# Python 环境已安装 requirements.txt，另装只读账本驱动：
+python3 -m pip install 'psycopg[binary]>=3,<4'
+# 宿主无 LibreChat node_modules 时，按 loadPlaywright 同样的搜索位置装依赖：
+npm install --global --prefix "$HOME/.npm-global" sse.js@2.8.0
+# Playwright 仍按 scripts/night-sandbox/lib.mjs 的 loadPlaywright 方式准备。
+export PICO_DEEP_EVAL_API_CONTAINER='<目标 Pico API 容器标识>'
+export PICO_DEEP_EVAL_EDU_DSN='<edu 只读 PostgreSQL DSN>'
+# Docker 连接沿用 Docker CLI 的环境配置；API 容器内沿用现有数据库、runner、sandbox 配置。
+export PICO_DEEP_EVAL_PICO_PROBE_CMD='python3 scripts/pico_deep_eval_adapters.py probe'
+export PICO_DEEP_EVAL_EDU_LEDGER_CMD='python3 scripts/pico_deep_eval_adapters.py ledger'
+# 起跑方自己从部署机的 edu 配置转接到 EDU_ACCEPT_PASSWORD，不打印口令或启用 shell 跟踪。
+python3 scripts/pico-deep-eval.py --night 2 --cases E1 \
+  --edu-base '<edu URL>' --pico-ui-base '<Pico UI URL>' --edu-login 'drill.<教师>' \
+  --pico-probe-cmd "$PICO_DEEP_EVAL_PICO_PROBE_CMD" \
+  --edu-ledger-cmd "$PICO_DEEP_EVAL_EDU_LEDGER_CMD" \
+  --precheck-cmd '<无阅卷及负载核查命令>'
+```
+
+先单题 E1，再由线窗在深测窗口补跑 E1–E8。本适配器不接收口令；浏览器仍仅读 `EDU_ACCEPT_PASSWORD`。
+`sse.js` 依次从仓库根 `node_modules`、LibreChat `node_modules`、`$HOME/.npm-global/lib/node_modules`、Node 标准解析位置加载；所有位置都没有时明确报缺包和安装命令并非零退出，包本身加载错误直接失败。
+探针通过 Docker CLI 在目标 API 镜像的工作目录内运行仓内读取函数，使用镜像已有的 `app` / `pico_orchestrator`，不需要宿主安装产品包。数据库以 SQLite `mode=ro` 打开，不调用建表／迁移；用量复用 `usage_ledger.list_usage_events_for_run` 和 `usage_event_dict`，返回整个 run 的原始事件及同源积分，不走教师代理或截断列表。工作区复用 `WorkspaceKey.for_run` 与 runner 的 `outputs?idle_only=true`（200 空闲、409 有锁），容器复用 `pico_deep_eval_stack._StackPico.container_runs` 的标签和 `/workspace` 挂载匹配方法、`pico_deep_eval_special.StackOps` 的目标容器接入方式；锁计数沿用 stack 的 `int(not workspace.idle)` 口径。
+关闭前先从 Task/Run/Event 真源核演练校、会话成员及所有点名 session 的 `sandbox.session` 归属，再经现有 sidecar destroy 接口核学校／成员权限并关闭点名会话，随后 GET 确认 `sandbox.session_not_found`；已不存在也须经 GET 核实。关闭前不做会触发截图与 TTL 清理的 GET。归属不符或其他错误直接失败，不关无权访问或未点名的会话。
+`public.pico_wallet_ledger` 没有 `run_id` 列：ledger 先从上述 Pico 按 run 真源核所传事件全部属于该演练校 run，再用绑定参数按 school_id、事件 ID 以及 `kind='debit' AND billed_to='member'` 查原始行。PostgreSQL 连接强制只读事务和查询超时，积分只转数据库原始 decimal 文本，不重新计价；缺行保持缺行。两个命令均限时，字段缺失、非法 JSON、源读取失败或超时均 stderr 报原因、非零退出。
+
 真实认证经edu登录→web-ticket→Pico免登Cookie→refresh；账单读取 `GET /api/pico/v1/usage/points`，生命周期读取tasks/run/events，取消经run/cancel。401只刷新重试一次；逐run采账从认证、钱包/积分HTTP到两个命令均共用min(本次宽限截止,守卫release_by)，不重置预算，截止后禁止请求且拒绝迟到结果；钱包必须HTTP 200可达，积分按Decimal精确相加，宽限期未结算/缺行记unknown。
 
 B2b-2：`scripts/pico_deep_eval_browser_lib.mjs` 提供演练校/附件守门、HAR脱敏、同源API的SSE与代理指标、run事件汇总及NDJSON握手纯函数；Node 22 ESM，零外部依赖，不发网络请求。
@@ -73,6 +101,6 @@ B2b-2：`scripts/pico_deep_eval_browser_lib.mjs` 提供演练校/附件守门、
 B2b-3：`scripts/pico_deep_eval_browser.mjs` 接入 E1–E8 Playwright 全链路与逐步 NDJSON 握手；口令仅读 `EDU_ACCEPT_PASSWORD`，工作阶段预留最多30秒在硬截止前关闭并脱敏，401共用原截止刷新；超时或宿主拒绝即失败退出。
 离线单测：`TZ=UTC node --test scripts/pico_deep_eval_browser_lib.test.mjs scripts/pico_deep_eval_browser.test.mjs`；注入假页面/接口及真实子进程协议，不访问线上、不调用模型。
 产物存 `out_dir/artifacts/`，E7 四版存 `artifacts/versions/v1–v4/`，E8 对账仍由 Python 协调器结算后生成；产物名单读现有 `cases.json`；文本及各旧版通过结果区现有预览入口核对实际请求的产物ID。
-独立证据存 `out_dir/browser/<case_id>-final.png` 与 `browser/network.har`；上下文关闭后立即脱敏 HAR 并删除原始文件，口令、edu/Pico token、ticket 不进入错误、日志或回执；XHR流复用前端同一 `sse.js` 解析器（需已有LibreChat依赖），final后主动收流记预期断开。
+独立证据存 `out_dir/browser/<case_id>-final.png` 与 `browser/network.har`；上下文关闭后立即脱敏 HAR 并删除原始文件，口令、edu/Pico token、ticket 不进入错误、日志或回执；XHR流复用前端同一 `sse.js` 解析器（加载位置及独立安装见 B2b-1），final后主动收流记预期断开。
 小文本兼容 inline 预览与浏览器 Blob 下载事件，仍独立核验 content API；E3/E4 关闭预览、展开处理过程后采集非空步骤，并在原截止内等待消息、步骤及产物完整恢复；服务端按 run + 事件 ID/seq/位置核对全部事件，页面按来源和消息分组，分开核对思考文本与工具步骤，只允许有同工具事件支持的末步草拟更新和运行态 8 行窗口滑动。
 全部 E 题遇非预期 SSE 断连或代理错误均失败退出；`browser/failure.json` 留脱敏阶段、原因、run 与监控指标，失败现场存 `<case_id>-failed.png`，HAR 仍在关闭上下文后脱敏落盘。
