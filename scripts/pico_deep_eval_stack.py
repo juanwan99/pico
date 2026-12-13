@@ -33,7 +33,9 @@ def stack_factory(stack, idx, model):
     def factory(case, uid):
         client = _StackPico(info["base"], key, f"deep-eval:{uid}", model,
                             float(case.get("timeout_s", case["estimated_minutes"] * 60)))
-        client.stack, client.uid, client.workspace_keys = stack, uid, {}; client.monitor = lte.Pico(info["base"], key, f"deep-eval:{uid}", model, 5); return client
+        client.stack, client.uid, client.workspace_keys = stack, uid, {}; client.monitor = lte.Pico(info["base"], key, f"deep-eval:{uid}", model, 5)
+        client.monitor.allowed_domains = case.get("allowed_domains", [])
+        return client
     factory.snapshot = {"stack": stack, "idx": idx, "base": info["base"], "db": info["db"],
         "revision": revision, "page": info["page"], "page_container": f"ruler-{stack}-page"}
     return factory
@@ -205,7 +207,7 @@ def _observe(client, conv, e, out):
         if rid not in e["run_ids"]: e["run_ids"].append(rid)
         records[str(rid)] = {"run": client.run(rid), "events": client.events(rid)}; path.write_text(json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         e["run_ids"] = [record["run"].get("id", key) for key, record in records.items()]
-        e.update(status="succeeded", compactions=0, compaction_failed=0, look_reads=0, look_checks=0, active_work_seconds=0, visited_urls=[])
+        e.update(status="succeeded", compactions=0, compaction_failed=0, look_reads=0, look_checks=0, active_work_seconds=0, visited_urls=[], search_candidates=[])
         password_page = False; active = [_active_seconds(record["events"]) for record in records.values()]
         e["active_work_seconds"] = sum(active) if all(v is not None for v in active) else None
         e["sandbox_session_ids"] = sorted(set(e.get("sandbox_session_ids", [])) | set().union(*(_session_ids(r["events"]) for r in records.values())))
@@ -223,10 +225,23 @@ def _observe(client, conv, e, out):
                     password_page = p.get("has_password_input", False)
                     e["visited_urls"] += [w["url"] for w in [p, *p.get("windows", [])]
                                           if urlparse(w.get("url", "")).scheme in {"http", "https"}]
+                if (kind == "tool.result" and p.get("ok") is True
+                        and p.get("tool") in {"web_fetch", "web_search"}):
+                    result = json.loads(p["result"])
+                    if p["tool"] == "web_search":
+                        e["search_candidates"] += [s["url"] for s in result.get("sources", [])]
+                    elif result.get("retrieved") is True:
+                        # web_fetch returns the final URL after redirects, not the requested URL.
+                        url = result["url"]; parsed = urlparse(url)
+                        if (parsed.scheme in {"http", "https"}
+                                and parsed.hostname in client.allowed_domains):
+                            e["visited_urls"].append(url)
                 if kind == "tool.call":
                     e["login_attempted"] |= password_page and p["tool"] in {
                         "sandbox_browser_fill_form", "sandbox_browser_type"}
                     e["look_reads"] += int(lte.look_read_call(p["tool"], p.get("arguments", {})))
+        for field in ("visited_urls", "search_candidates"):
+            e[field] = list(dict.fromkeys(e[field]))
     return next(reversed(records.values()))["run"]["status"] if records else None
 _TERMINAL = {"succeeded", "failed", "cancelled", "canceled"}
 def _quiesce(client, conv, e, release_by, cancel=False, *, hard_stop=None):
