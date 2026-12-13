@@ -862,6 +862,8 @@ async def test_release_engine_blocks_second_caller_until_stop_sent_and_dedups_st
     second_release = asyncio.create_task(registry.release_engine(record, engine1))
     try:
         # While stop is still in flight, a second caller cannot cut in ahead of stop.
+        await registry.queue_plugin_message(record, {"text": '{"t":"result","id":"late"}'})
+        assert not record.pending
         assert await registry.attach_engine(
             record.connection_id, SCHOOL, MEMBER_A, engine2, kind="desk"
         ) == (None, "bridge.engine_busy")
@@ -869,9 +871,27 @@ async def test_release_engine_blocks_second_caller_until_stop_sent_and_dedups_st
         allow_finish.set()
         await asyncio.wait_for(asyncio.gather(first_release, second_release), 2)
 
-    assert desk_sock.sent == [("text", '{"t": "stop"}')]
+    await registry.queue_plugin_message(record, {"text": '{"t":"event","kind":"idle"}'})
+    assert not record.pending and desk_sock.sent == [("text", '{"t": "stop"}')]
     assert await registry.attach_engine(
         record.connection_id, SCHOOL, MEMBER_A, engine2, kind="desk"
     ) == (record, None)
+    await registry.activate_engine(record, engine2)
+    assert engine2.sent == []
+
+
+@pytest.mark.asyncio
+async def test_release_engine_notifies_callback_when_stop_send_fails() -> None:
+    registry, desk_sock, engine1 = bridge.BrowserBridgeRegistry(), FakeSocket(), FakeSocket()
+    desk_sock.send_text = AsyncMock(side_effect=RuntimeError("closed"))  # type: ignore[method-assign]
+    calls: list[str] = []
+    rec = await registry.register(ticket(MEMBER_A), desk_sock, kind="desk", accept=False)
+    assert await registry.attach_engine(rec.connection_id, SCHOOL, MEMBER_A, engine1, kind="desk") == (rec, None)
+    assert registry.set_disconnect_callback(rec.connection_id, engine1, calls.append)
+    await registry.release_engine(rec, engine1)
+    assert rec.state == "disconnected" and calls == ["disconnected"]
+    assert registry.connection_for(SCHOOL, MEMBER_A, kind="desk") is None
+    await registry.plugin_disconnected(rec, "disconnected")
+    assert calls == ["disconnected"]
 
 

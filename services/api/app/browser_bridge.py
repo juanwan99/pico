@@ -40,6 +40,7 @@ class ConnectionRecord:
     engine: WebSocket | None = None
     pending: deque[dict[str, Any]] = field(default_factory=deque)
     engine_ready: bool = False
+    releasing_engine: bool = False
     kind: str = "browser"
     caps: tuple[str, ...] = ()
     screen: dict[str, int] | None = None
@@ -191,27 +192,39 @@ class BrowserBridgeRegistry:
         if record.state != "connected" or record.engine is not engine:
             return
         key = (record.school_id, record.membership_id, record.kind)
-        plugin_dead = False
         async with self._registrations.setdefault(key, asyncio.Lock()):
             async with self._lock:
                 if record.state != "connected" or record.engine is not engine:
                     return
                 plugin = record.plugin
                 record.engine_ready = False
-                record.disconnect_callback = None
+                record.releasing_engine = True
                 record.pending.clear()
+            plugin_dead = False
             try:
                 if plugin is not None:
                     await _send_message(plugin, {"text": json.dumps({"t": "stop"})})
             except (OSError, RuntimeError, WebSocketDisconnect):
                 plugin_dead = True
-            finally:
+            else:
                 async with self._lock:
                     if record.engine is engine:
+                        record.disconnect_callback = None
                         record.engine = None
+                        record.releasing_engine = False
                 self._start_close(engine, 4002, "bridge.engine_closed")
-        if plugin_dead:
-            await self.plugin_disconnected(record, "disconnected")
+                return
+            finally:
+                async with self._lock:
+                    record.releasing_engine = False
+                    if not plugin_dead and record.engine is engine:
+                        record.engine = None
+            async with self._lock:
+                if record.state != "connected":
+                    return
+                self._retire(record, "disconnected")
+            self._start_close(engine, 4000, f"{record.kind} client disconnected")
+            await asyncio.create_task(self._notify(record, "disconnected"))
 
     async def queue_plugin_message(self, record: ConnectionRecord, message: dict[str, Any]) -> None:
         async with self._lock:
@@ -219,6 +232,8 @@ class BrowserBridgeRegistry:
                 return
             engine = record.engine
             if engine is None or not record.engine_ready:
+                if record.kind == "desk" and (engine is None or record.releasing_engine):
+                    return
                 record.pending.append(message)
                 return
         try:
