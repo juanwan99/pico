@@ -247,27 +247,33 @@ export async function executeBrowserCase(payload, deps = {}) {
       if (await bounded(() => page.locator('[data-testid="artifact-action-error"]').isVisible())) throw new Error('artifact preview failed');
       if (pane && !/\.(docx|xlsx|pptx)$/.test(artifact.title) && !(await bounded(() => page.locator('[data-testid="artifact-inline-preview"]').textContent())).trim()) throw new Error('empty text preview');
       stage = 'download';
-      let downloadEvent;
+      let downloadEvent, downloadResp;
+      const isDownloadResp = r => new URL(r.url()).pathname === pathname && new URL(r.url()).searchParams.get('download') === 'true';
       const onDownload = dl => { downloadEvent = dl; };
+      const onDownloadResp = r => { if (isDownloadResp(r)) downloadResp = r; };
+      const verifyDownloadFile = async dl => {
+        const dlPath = await bounded(() => dl?.path?.());
+        if (!dlPath || !(await fs.stat(dlPath)).size) throw new Error('UI download missing');
+      };
       page.on('download', onDownload);
+      page.on('response', onDownloadResp);
       try {
         const [outcome] = await bounded(() => Promise.all([Promise.race([
-          page.waitForResponse(r => new URL(r.url()).pathname === pathname && new URL(r.url()).searchParams.get('download') === 'true', { timeout: left() }).then(response => ({ response })),
+          page.waitForResponse(isDownloadResp, { timeout: left() }).then(response => ({ response })),
           page.waitForEvent('download', { timeout: left() }).then(download => ({ download })),
         ]), (pane ? page.locator('[data-testid="artifact-pane-preview"] [data-testid="artifact-download-button"]') : item.locator('[data-testid="main-delivery-download"]')).click()]));
-        const downloaded = outcome.response;
+        const downloaded = outcome.response ?? downloadResp;
         downloadEvent = outcome.download ?? downloadEvent;
         if (downloaded) {
           if (!downloaded.ok()) throw new Error('UI download missing');
           const downloadBody = await bounded(() => downloaded.body());
           if (!downloadBody.length) {
             if (!isEncodedResponse(downloaded)) throw new Error('UI download missing');
-            const dl = downloadEvent ?? await bounded(() => page.waitForEvent('download', { timeout: left() }));
-            const dlPath = await bounded(() => dl.path?.());
-            if (!dlPath || !(await fs.stat(dlPath)).size) throw new Error('UI download missing');
+            downloadEvent = downloadEvent ?? await bounded(() => page.waitForEvent('download', { timeout: left() }));
           }
         }
-      } finally { page.off('download', onDownload); }
+        if (!downloaded || downloadEvent) await verifyDownloadFile(downloadEvent);
+      } finally { page.off('download', onDownload); page.off('response', onDownloadResp); }
       const preview = await api(`${content}?preview=1`, true), download = await api(`${content}?download=true`, true);
       if (!preview.length || !download.length) throw new Error('empty artifact preview/download'); await fs.writeFile(path.join(folder, artifact.title), download);
     }

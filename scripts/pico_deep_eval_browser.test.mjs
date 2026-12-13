@@ -71,7 +71,7 @@ async function fixture(t, id = 'E1', options = {}) {
         if (selector.endsWith('[data-testid="main-delivery-open"]')) { ctx.panel = artifacts().find(a => a.title === title && a.run_id === `r${state.turn}`).id; respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${ctx.panel}/content?preview=1`); }
         if (selector.includes('delivery-download') || selector.includes('artifact-download-button')) {
           if (!options.inline) {
-            respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${ctx.panel}/content?download=true`);
+            if (!options.uiDownloadEventOnly) respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${ctx.panel}/content?download=true`);
             if (options.uiDownloadFileBytes !== undefined) {
               const emitDownload = async () => {
                 const dlFile = path.join(out_dir, `dl-${state.actions.length}-${ctx.panel}`);
@@ -85,7 +85,7 @@ async function fixture(t, id = 'E1', options = {}) {
               else await emitDownload();
             }
           }
-          if (options.inline && !options.noDownload) { state.actions.push(['ui-download', ctx.panel]); for (const fn of ctx.listeners.download ?? []) fn({}); for (const resolve of ctx.downloadWaiters.splice(0)) resolve({}); }
+          if (options.inline && !options.noDownload) { const dlFile = path.join(out_dir, `dl-${state.actions.length}-${ctx.panel}`); await fs.writeFile(dlFile, Buffer.alloc(options.uiDownloadFileBytes ?? 16, 65)); const dl = { path: async () => options.uiDownloadNoPath ? null : dlFile }; state.actions.push(['ui-download', ctx.panel]); for (const fn of ctx.listeners.download ?? []) fn(dl); for (const resolve of ctx.downloadWaiters.splice(0)) resolve(dl); }
         }
         if (selector === 'close-preview') { ctx.preview = false; state.actions.push('preview-closed'); }
         if (selector.includes('pico-thinking-chain')) { ctx.chainExpanded = true; state.actions.push('chain-expanded'); }
@@ -396,6 +396,8 @@ for (const encoding of ['br', 'gzip']) {
     ['zero-byte download file', 'E1', { uiPreviewKind: 'iframe', uiDownloadFileBytes: 0 }, /UI download missing/],
     ['zero-byte async download', 'E1', { uiPreviewKind: 'iframe', uiDownloadFileBytes: 0, uiDownloadAsync: true }, /UI download missing/],
     ['missing download path', 'E1', { uiPreviewKind: 'iframe', uiDownloadFileBytes: 16, uiDownloadNoPath: true }, /UI download missing/],
+    ['download-first 0B file', 'E1', { uiPreviewKind: 'iframe', uiDownloadEventOnly: true, uiDownloadFileBytes: 0 }, /UI download missing/],
+    ['download-first missing path', 'E1', { uiPreviewKind: 'iframe', uiDownloadEventOnly: true, uiDownloadFileBytes: 16, uiDownloadNoPath: true }, /UI download missing/],
   ]) {
     test(`1679 compressed ${encoding} rejects ${label}`, async t => {
       const f = await fixture(t, id, { uiEncoding: encoding, uiEmptyContent: true, ...extra });
@@ -403,6 +405,13 @@ for (const encoding of ['br', 'gzip']) {
     });
   }
 }
+
+test('1679 download-first non-empty file passes while inline 0B download rejects', async t => {
+  const ok = await fixture(t, 'E1', { uiEncoding: 'br', uiEmptyContent: true, uiPreviewKind: 'iframe', uiDownloadEventOnly: true, uiDownloadFileBytes: 16 });
+  assert.ok((await executeBrowserCase(ok.p, ok.deps)).download_ok);
+  const badInline = await fixture(t, 'E6', { inline: true, uiDownloadFileBytes: 0 });
+  await assert.rejects(executeBrowserCase(badInline.p, badInline.deps), /UI download missing/);
+});
 
 for (const encoding of [undefined, 'identity']) {
   test(`1679 uncompressed (${encoding ?? 'none'}) 0B preview or download rejects immediately`, async t => {
