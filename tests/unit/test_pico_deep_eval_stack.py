@@ -103,9 +103,11 @@ def test_stack_factory(tmp_path, monkeypatch, port, key):
         with pytest.raises(ValueError, match="18765|PICO_OPENAI_PROXY_KEY"):
             d.stack_factory("offline", 0, "pico-deep")
     else:
-        factory = d.stack_factory("offline", 0, "pico-deep"); c = factory({"estimated_minutes": 1}, "own")
+        factory = d.stack_factory("offline", 0, "pico-deep"); c = factory({
+            "estimated_minutes": 1, "allowed_domains": ["www.gov.cn"]}, "own")
         try:
             assert c.headers["X-Pico-Membership-Id"] == "deep-eval:own"; assert factory.snapshot["revision"] == "revision-fixture"; assert key not in json.dumps(factory.snapshot)
+            assert c.monitor.allowed_domains == ["www.gov.cn"]
         finally: c.client.close(); c.monitor.client.close()
 def test_workspace_real_infozip(tmp_path, monkeypatch, capsys, client):
     import hashlib
@@ -325,6 +327,84 @@ async def test_raw_timing_and_observe(tmp_path, e, client, seconds, retry):
     assert e["visited_urls"] == ["https://www.gov.cn/a", "http://www.stats.gov.cn/b"]; assert e["compactions"] == e["compaction_failed"] == 1 and e["login_attempted"]
     assert json.loads((tmp_path / "observations.json").read_text())["1"]["events"] == events; assert d._active_seconds([]) is None and e["look_reads"] == e["look_checks"] == 1
     assert e["model"] == "synthetic"
+def web_result(tool, result, *, ok=True):
+    return {"type": "tool.result", "payload": {
+        "tool": tool, "ok": ok, "result": json.dumps(result)}}
+
+
+@pytest.mark.parametrize("ok,retrieved,url,count", [
+    (True, True, "https://www.gov.cn/final", 1),
+    (False, True, "https://www.gov.cn/final", 0),
+    (True, False, "https://www.gov.cn/final", 0),
+    (False, False, "https://www.gov.cn/final", 0),
+    (True, True, "https://www.stats.gov.cn/final", 0),
+    (True, True, "https://www.gov.cn.example.com/final", 0),
+    (True, True, "ftp://www.gov.cn/final", 0),
+])
+def test_observe_fetch_final_url(client, e, tmp_path, ok, retrieved, url, count):
+    client.allowed_domains = ["www.gov.cn"]
+    client.events = lambda rid: [
+        {"type": "tool.call", "payload": {"tool": "web_fetch", "call_id": "fetch",
+            "arguments": {"url": "https://www.gov.cn/requested"}}},
+        web_result("web_fetch", {"url": url, "retrieved": retrieved,
+            "text": "正文链接 https://www.gov.cn/body",
+            "sources": [{"url": "https://www.gov.cn/citation"}]}, ok=ok),
+    ]
+    d._observe(client, "conv", e, tmp_path)
+    assert e["visited_urls"] == ([url] if count else [])
+
+
+@pytest.mark.parametrize("mode", ["no-tools", "search", "bash", "assistant", "browser",
+                                  "fetch-twice", "browser-and-fetch"])
+def test_observe_page_sources(client, e, tmp_path, mode):
+    url = "https://www.gov.cn/page"
+    client.allowed_domains = ["www.gov.cn"]
+    browser = {"type": "sandbox.session", "payload": {
+        "session_id": "own", "url": url, "windows": [{"url": url}]}}
+    fetch = web_result("web_fetch", {"url": url, "retrieved": True})
+    events = {
+        "no-tools": [],
+        "search": [web_result("web_search", {"retrieved": True, "sources": [
+            {"url": url, "title": "candidate"}, {"url": url, "title": "duplicate"},
+            {"url": "https://www.stats.gov.cn/candidate", "title": "other domain"}]}),
+            {"type": "search.sources", "payload": {
+                "tool": "web_search", "retrieved": True, "sources": [{"url": url}]}}],
+        "bash": [{"type": "tool.call", "payload": {"tool": "bash", "call_id": "bash",
+            "arguments": {"command": f"curl {url}"}}},
+            web_result("bash", {"stdout": url, "url": url, "retrieved": True})],
+        "assistant": [{"type": "message.delta", "payload": {"text": f"已读 {url}"}}],
+        "browser": [browser],
+        "fetch-twice": [fetch, fetch],
+        "browser-and-fetch": [browser, fetch],
+    }[mode]
+    client.events = lambda rid: events
+    d._observe(client, "conv", e, tmp_path)
+    assert e["visited_urls"] == ([url] if mode in {
+        "browser", "fetch-twice", "browser-and-fetch"} else [])
+    assert e["search_candidates"] == ([url, "https://www.stats.gov.cn/candidate"]
+                                      if mode == "search" else [])
+
+
+def test_observe_rebuilds_all_runs_and_keeps_callers_separate(client, e, tmp_path):
+    client.allowed_domains = ["www.gov.cn"]
+    events = [web_result("web_fetch", {"url": "https://www.gov.cn/first", "retrieved": True}),
+              web_result("web_search", {"sources": [{"url": "https://www.gov.cn/search"}]})]
+    client.events = lambda rid: events if rid == "1" else []
+    first = tmp_path / "first"; first.mkdir()
+    d._observe(client, "conv", e, first)
+    client.tasks = lambda conv: [{"latest_run": {"id": "2"}}]
+    for _ in range(2):
+        d._observe(client, "conv", e, first)
+        assert e["visited_urls"] == ["https://www.gov.cn/first"]
+        assert e["search_candidates"] == ["https://www.gov.cn/search"]
+        assert e["run_ids"] == ["1", "2"]
+    other = tmp_path / "other"; other.mkdir()
+    state = {"run_ids": [], "login_attempted": False, "error_message": ""}
+    d._observe(client, "other-conv", state, other)
+    assert state["visited_urls"] == state["search_candidates"] == []
+    assert state["run_ids"] == ["2"]
+
+
 @pytest.mark.parametrize("failure", ["tasks", "run", "cancel", "nonterminal", "discovery"])
 def test_quiesce_independent_cleanup(client, e, monkeypatch, failure):
     now, removed, closed = [0], [], []; e["sandbox_session_ids"] = ["own_browser", "own_office"]; client.running = True; monkeypatch.setattr(d.time, "monotonic", lambda: now[0])
