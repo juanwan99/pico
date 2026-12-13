@@ -451,6 +451,11 @@ def is_llm_pass(target: str) -> bool:
     return "/internal/llm-pass/" in target
 
 
+def _gemini_supports_minimal(model: str) -> bool:
+    normalized = model.strip().lower()
+    return normalized.startswith(("gemini-3.5-flash", "gemini-3-flash"))
+
+
 def gemini_thinking_body(path: str, body: bytes) -> bytes:
     """Pi's ``reasoning_effort`` on a Gemini chat call, also as the level New API forwards.
 
@@ -474,6 +479,10 @@ def gemini_thinking_body(path: str, body: bytes) -> bytes:
     if not wire:
         return body
     config = wire["extra_body"]["google"]["thinking_config"]
+    if config["thinking_level"] == "minimal" and not _gemini_supports_minimal(
+        str(payload.get("model") or "")
+    ):
+        config = {"thinking_level": "low"}
     payload["extra_body"] = {**extra, "google": {**google, "thinking_config": config}}
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
