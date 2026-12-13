@@ -667,3 +667,38 @@ def test_implements_browser_hands_protocol() -> None:
     for name in expected | {"title", "close"}:
         assert callable(getattr(ExternalBrowserPage, name, None)), f"missing {name}"
     assert hasattr(ExternalBrowserPage, "url")
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_when_watch_or_active_element_eval_fails() -> None:
+    page = FakePage("http://intranet.test/form")
+    ext, _browser, _ctx, _ = _make_ext([page])
+    await ext.snapshot()
+    ext.begin_control()
+
+    orig_eval = page.evaluate
+
+    async def broken_eval(script: str, arg: Any = None) -> Any:
+        if "activeElement" in script or "__picoExtWatch" in script:
+            raise RuntimeError("execution context destroyed")
+        return await orig_eval(script, arg)
+
+    page.evaluate = broken_eval  # type: ignore[method-assign]
+    with pytest.raises(ToolError) as click_err:
+        await ext.click_ref("e2")
+    assert click_err.value.code == "external_browser.page_changed"
+
+    # Re-establish stamp with working watch, then fail only activeElement on Enter.
+    page.evaluate = orig_eval  # type: ignore[method-assign]
+    await ext.snapshot()
+
+    async def broken_active(script: str, arg: Any = None) -> Any:
+        if "activeElement" in script:
+            raise RuntimeError("frame detached")
+        return await orig_eval(script, arg)
+
+    page.evaluate = broken_active  # type: ignore[method-assign]
+    with pytest.raises(ToolError) as key_err:
+        await ext.press_key("Enter")
+    assert key_err.value.code == "external_browser.page_changed"
+    assert ("key", "Enter") not in page.actions

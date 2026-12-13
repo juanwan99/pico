@@ -95,7 +95,7 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 | 登录态 / `storage_state` | 支持 `save_login` 落盘 `storage_state` | 不提供 `save_login` / `storage_state`，不读写老师登录态 |
 | 视口与 DPR | 按面板动态设置视口与 DPR | 不修改老师窗口视口与 DPR |
 | 导航 URL 校验 | 公网白名单 / 防内网 SSRF | 允许老师本地/内网与公网 `http://`、`https://`；拒绝 `file://`、`chrome://`、`javascript:`、`data:`、`about:` 等非 http(s) 协议（`external_browser.url_forbidden`） |
-| 弹窗处理 | 自动 dismiss 并记录摘要 | 挂起交人，绝不 `accept()` / `dismiss()`，切 `waiting_human` |
-| `upload_files` | 将上传内容写入本地临时文件传给页面 | 步 2b 统一交人（`sandbox.human_required`），不传服务器路径 |
+| 弹窗处理 | 自动 accept 点确定并记录摘要 | 挂起交人，绝不 `accept()` / `dismiss()`，切 `waiting_human` |
+| `upload_files` | 以内存字节（FilePayload）经 `set_input_files` 传给页面 | 步 2b 统一交人（`sandbox.human_required`），不传服务器路径 |
 | `page_fn` / `page_file` | 允许受限页内函数与文件句柄 | 禁用，抛 `external_browser.tool_disabled` |
 | 控制态与重读 | 默认可直接操作 | 默认 `observing`，需显式 `begin_control()`；人改/跳转/切页后强制重读 `snapshot()` |

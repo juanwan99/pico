@@ -16,14 +16,13 @@ from sandbox_worker import browser as _b
 
 logger = logging.getLogger(__name__)
 ControlState = Literal["observing", "acting", "waiting_human", "stopped"]
-HUMAN_REQUIRED_CODE, SECRET_MASK = _b.HUMAN_REQUIRED_CODE, _b.SECRET_MASK
+HUMAN_REQUIRED_CODE, SECRET_MASK, _EVAL_ERR = _b.HUMAN_REQUIRED_CODE, _b.SECRET_MASK, object()
 _NAV: dict[str, Any] = {"wait_until": "domcontentloaded", "timeout": 30_000}
 _INFO_KEYS = ("text", "value", "aria_label", "title", "label", "name")
 _RISK_RE = re.compile(
     r"发送|群发|提交|递交|上报|发布|发表|删除|清空|注销|作废|授权|允许访问|绑定账号|"
     r"\b(?:send|submit|publish|delete|remove|destroy|authorize|grant|approve|consent)\b",
-    re.IGNORECASE,
-)
+    re.IGNORECASE)
 _PW_JS = "()=>[...document.querySelectorAll('input[type=password]')].map(e=>e.value).filter(v=>v)"
 _WATCH_JS = (
     "(d)=>{const g=window;if(!g.__picoExtWatch){const s={seq:0,internal:0};const b=()=>{if(!s."
@@ -37,10 +36,11 @@ _EL_JS = (
     "hp=lo(h.type)||ha,ins=f?q(f,'input,textarea,select').filter(n=>!/^(hidden|submit|button|image"
     "|reset)$/.test(lo(n.type))):[],v=ht==='input'&&/^(submit|button|image)$/.test(hp)?h.value||''"
     ":'',lb=e.labels?[...e.labels].map(l=>l.innerText).join(' '):'';return{tag:e.tagName||'',"
-    "type:t,role:r,in_form:!!f,is_submit:ha==='submit'||(ht==='input'||ht==='button'&&!!h.form)&&"
-    "hp==='submit',is_search_box:t==='search'||r==='searchbox',is_search_form:!!f&&(g(f,'role')"
-    "==='search'||(g(f,'method')||'get')!=='post'&&ins.length>0&&ins.every(n=>lo(n.type)==='search"
-    "'||g(n,'role')==='searchbox')),form_text:f?q(f,'button,input[type=submit],[role=button]').map"
+    "type:t,role:r,in_form:!!f,is_submit:ha==='submit'||(ht==='input'&&(hp==='submit'||hp==='image'"
+    "&&!!h.form))||(ht==='button'&&!!h.form&&hp==='submit'),is_search_box:t==='search'||r==="
+    "'searchbox',is_search_form:!!f&&(g(f,'role')==='search'||(g(f,'method')||'get')!=='post'&&ins."
+    "length>0&&ins.every(n=>lo(n.type)==='search'||g(n,'role')==='searchbox')),form_text:f?q(f,"
+    "'button,input[type=submit],input[type=button],input[type=image],[role=button]').map"
     "(s=>`${s.innerText||''} ${s.value||''} ${g(s,'aria-label')}`).join(' ').slice(0,200):'',text:"
     "[h.innerText,v,g(h,'aria-label'),g(e,'aria-label'),g(h,'title'),g(e,'title'),g(e,'name'),lb]"
     ".filter(Boolean).join(' ').slice(0,200),inside_editable:!!e.isContentEditable&&!e.hasAttribute"
@@ -53,9 +53,8 @@ _ACTIVE_JS = (
 def _eb(code: str, msg: str) -> ToolError:
     return ToolError(f"external_browser.{code}", msg)
 def _risk_hit(text: str, fallback: str) -> str | None:
-    if _b.HANDOFF_RE.search(text) or _RISK_RE.search(text):
-        return text.strip()[:40] or fallback
-    return None
+    hit = _b.HANDOFF_RE.search(text) or _RISK_RE.search(text)
+    return (text.strip()[:40] or fallback) if hit else None
 
 class ExternalBatchError(ToolError):
     """fill_form stopped on first failure or risk; reports the completed prefix."""
@@ -78,10 +77,9 @@ def high_risk_control(info: dict[str, Any]) -> str | None:
 def high_risk_submit(info: dict[str, Any] | None) -> str | None:
     if not info:
         return None
-    if hit := _risk_hit(str(info.get("form_text") or ""), "提交表单"):
-        return hit
-    return None if info.get("is_search_box") or info.get("is_search_form") else (
+    default = None if info.get("is_search_box") or info.get("is_search_form") else (
         "提交表单" if info.get("in_form") else high_risk_control(info))
+    return _risk_hit(str(info.get("form_text") or ""), "提交表单") or default
 
 class ExternalBrowserPage:
     """BrowserHands-compatible thin adapter over a connected external Chromium."""
@@ -191,15 +189,16 @@ class ExternalBrowserPage:
 
     async def _try(self, coro: Awaitable[Any], timeout: float = 1.5, default: Any = None) -> Any:
         try:
-            return default if (res := await asyncio.wait_for(coro, timeout)) is None else res
+            return await asyncio.wait_for(coro, timeout)
         except Exception:
             logger.debug("external best-effort call failed", exc_info=True)
             return default
     async def _verify_stamp(self, page: Any, req: bool) -> None:
         stale = self._needs_reread or (req and self._stamp is None)
         if not stale and self._stamp is not None:
-            seq = int(await self._try(page.evaluate(_WATCH_JS, 0), 1.5, 0))
-            stale = (page, str(page.url or ""), self._nav.get(page, 0), seq) != self._stamp
+            seq = await self._try(page.evaluate(_WATCH_JS, 0), 1.5, _EVAL_ERR)
+            cur = (page, str(page.url or ""), self._nav.get(page, 0), seq)
+            stale = not isinstance(seq, int) or cur != self._stamp
         if stale:
             self._stamp = None
             raise _eb("page_changed", "页面已变化或尚未读取，请先重读 snapshot()")
@@ -249,9 +248,8 @@ class ExternalBrowserPage:
             logger.debug("select_option by value failed, retrying label: %s", exc)
             await loc.select_option(label=vals, timeout=5_000)
     async def _ptitle(self, p: Any, timeout: float = 1.5) -> str:
-        if not p or p.is_closed() or (p is self._page and self.pending_dialog):
-            return ""
-        return str(await self._try(p.title(), timeout, ""))
+        blocked = not p or p.is_closed() or (p is self._page and self.pending_dialog)
+        return "" if blocked else str(await self._try(p.title(), timeout, "") or "")
 
     def take_dialogs(self) -> list[str]:
         out, self._dialogs = self._dialogs, []
@@ -271,11 +269,11 @@ class ExternalBrowserPage:
             self._guard()
             raise _eb("snapshot_failed", "未能生成外部页面快照") from exc
         pws = [str(v) for f in (getattr(page, "frames", None) or ())
-               for v in (await self._try(f.evaluate(_PW_JS), 1.5, [])) if v]
+               for v in (await self._try(f.evaluate(_PW_JS), 1.5, []) or []) if v]
         text = _b.mask_typed_box_values(_b.mask_secret_values(text, pws), self._typed)
         if len(text) > _b.SNAPSHOT_MAX_CHARS:
             text = text[: _b.SNAPSHOT_MAX_CHARS] + "\n- text: …（快照过长已截断）"
-        seq = int(await self._try(page.evaluate(_WATCH_JS, None), 1.5, 0))
+        seq = int(await self._try(page.evaluate(_WATCH_JS, None), 1.5, 0) or 0)
         self.refs.update(text, page=page)
         self._last_url, self._needs_reread = str(page.url or ""), False
         self._stamp = (page, self._last_url, self._nav.get(page, 0), seq)
@@ -302,7 +300,8 @@ class ExternalBrowserPage:
         self._guard()
         target, page = validate_external_url(url), self._guard(True)
         await self._run(page.goto(target, **_NAV), page, "打开页面失败")
-        self._stamp, self._last_url = None, validate_external_url(str(page.url or ""))
+        self._stamp = None
+        self._last_url = validate_external_url(str(page.url or ""))
     async def navigate_back(self) -> None:
         page, before = self._guard(True), str(self._page.url or "")
         res = await self._run(page.go_back(**_NAV), page, "返回失败")
@@ -365,7 +364,8 @@ class ExternalBrowserPage:
             raise ToolError("tool.invalid_arguments", "key 必须是按键名，例如 Enter / Tab")
         await self._verify_stamp(page, False)
         if (low := token.lower()) in {"enter", "return", " ", "space"}:
-            el = await self._try(page.evaluate(_ACTIVE_JS), 2.0)
+            if (el := await self._try(page.evaluate(_ACTIVE_JS), 2.0, _EVAL_ERR)) is _EVAL_ERR:
+                raise _eb("page_changed", "无法确认当前焦点控件，请先重读 snapshot()")
             if step := (high_risk_submit(el) if low in {"enter", "return"}
                         else high_risk_control(el) if isinstance(el, dict) else None):
                 raise self._wait_human(step)
