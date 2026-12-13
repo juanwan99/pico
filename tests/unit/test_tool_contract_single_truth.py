@@ -68,6 +68,9 @@ ANCHORS: dict[str, tuple[str, ...]] = {
     "sandbox_browser_open": (
         "PUBLIC",
         "Denies intranet",
+        "一轮结束后会话仍保留",
+        "闲置超过",
+        "session_ttl_seconds",
         (
             "Before reporting that the login form is open, check the snapshot and, if "
             "has_password_input is false, find and click a Login or Sign up entry and confirm "

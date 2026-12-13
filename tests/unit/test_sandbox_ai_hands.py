@@ -55,7 +55,7 @@ from sandbox_worker.browser import (
     mask_typed_box_values,
     read_login_state,
 )
-from sandbox_worker.runtime import CURRENT_SESSION, LOGIN_FILE, RUNTIME
+from sandbox_worker.runtime import CURRENT_SESSION, LOGIN_FILE, RUNTIME, SESSION_TTL_S
 
 HANDS = (
     "sandbox_browser_snapshot",
@@ -414,6 +414,8 @@ async def test_browser_tool_result_password_fact(tool, args, metadata, expects_f
         "url": "https://example.com/",
         **metadata,
     }
+    if tool == "sandbox_browser_open":
+        sidecar_result["session_ttl_seconds"] = SESSION_TTL_S
     original_items = list(sidecar_result.items())
     with (
         patch(
@@ -441,6 +443,7 @@ async def test_snapshot_uses_current_desk_and_masks_password(hands_runtime) -> N
     assert out["ok"] is True
     assert out["session_id"] == opened["session_id"]
     assert out["action"] == "snapshot"
+    assert "session_ttl_seconds" not in out
     assert "[ref=e1]" in out["snapshot"]
     assert "hunter2" not in out["snapshot"]
     assert SECRET_MASK in out["snapshot"]
@@ -475,6 +478,7 @@ async def test_fill_select_click_act_on_page_and_return_fresh_snapshot(hands_run
     assert "medium" in picked["snapshot"]
     clicked = await gw.invoke(owner, "sandbox_browser_click", {"ref": "e6"})
     assert clicked["url"].endswith("/page2")
+    assert "session_ttl_seconds" not in clicked
     pressed = await gw.invoke(owner, "sandbox_browser_press_key", {"key": "Tab"})
     assert pages[0].keys == ["Tab"]
     assert pressed["action"] == "press_key"
@@ -755,6 +759,33 @@ async def test_page_file_and_page_fn_from_disk(hands_runtime) -> None:
         await gw.invoke(owner, "sandbox_browser_page_file", {})
     with pytest.raises(ToolError):
         await gw.invoke(owner, "sandbox_browser_page_fn", {})
+
+
+@pytest.mark.asyncio
+async def test_browser_reopen_keeps_ttl_when_teacher_switches_to_files(
+    hands_runtime, monkeypatch
+) -> None:
+    runtime, pages = hands_runtime
+    gw = _gw()
+    owner = P("school-a", "member-a", ["ai:run"])
+    desk = await runtime.open_files_desk(
+        school_id=owner.school_id, membership_id=owner.membership_id, run_id=None
+    )
+    assert "session_ttl_seconds" not in desk
+    first = await gw.invoke(owner, "sandbox_browser_open", {"url": "https://example.com/"})
+    assert first["session_id"] == desk["session_id"]
+    assert first["session_ttl_seconds"] == SESSION_TTL_S
+    session = runtime.get(first["session_id"])
+    title = pages[0].title
+
+    async def title_while_switching():
+        await runtime.focus(session, kind="files")
+        return await title()
+
+    monkeypatch.setattr(pages[0], "title", title_while_switching)
+    moved = await gw.invoke(owner, "sandbox_browser_open", {"url": "https://example.org/form"})
+    assert moved["kind"] == "files"
+    assert moved["session_ttl_seconds"] == SESSION_TTL_S
 
 
 @pytest.mark.asyncio

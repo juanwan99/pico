@@ -184,6 +184,37 @@ def test_seed_card_gemini_and_grok_are_priced(monkeypatch: pytest.MonkeyPatch) -
     assert gemini_cached == "0.050"
 
 
+@pytest.mark.parametrize(
+    ("model", "input_price", "output_price", "cache_price"),
+    [
+        ("gemini-3.5-flash", "10.95", "65.7", "1.095"),
+        ("gemini-3.1-pro-preview", "14.6", "87.6", "1.46"),
+        ("gemini-4-hydrogen", "10.95", "54.75", "0.5475"),
+    ],
+)
+def test_seed_card_new_gemini_models_are_priced(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    input_price: str,
+    output_price: str,
+    cache_price: str,
+) -> None:
+    monkeypatch.delenv("PICO_CHANNEL_RATES", raising=False)
+    reset_rate_card()
+    rate = require_rate(kind="llm", model=model)
+    assert str(rate.input_yuan_per_million) == input_price
+    assert str(rate.output_yuan_per_million) == output_price
+    assert str(rate.cache_read_yuan_per_million) == cache_price
+    assert points_from_row(
+        tokens_unknown=False,
+        prompt_tokens=1000,
+        completion_tokens=0,
+        total_tokens=1000,
+        kind="llm",
+        model=model,
+    ) == "0.500"
+
+
 def test_sell_markup_two_point_five() -> None:
     card = load_rate_card()
     rate = card.find(kind="llm", model="gpt-5.6-sol")
