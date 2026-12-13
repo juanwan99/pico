@@ -128,19 +128,17 @@ def pi_bin() -> str:
 
 
 class Stack:
-    def __init__(self, base: str, upstream, api_dir: Path, outbound_log: Path,
-                 run_timeout_s: float = RUN_TIMEOUT_S) -> None:
+    def __init__(self, base: str, upstream, api_dir: Path, outbound_log: Path) -> None:
         self.base = base
         self.upstream = upstream
         self.api_dir = api_dir
         self.outbound_log = outbound_log
         self.upstream_log = api_dir / "upstream.jsonl"
         self.upstream_log.touch()
-        self.run_timeout_s = run_timeout_s
         self.headers = {"Authorization": f"Bearer {PROXY_KEY}",
                         "X-Pico-Membership-Id": MEMBERSHIP}
         self.client = httpx.AsyncClient(base_url=base, headers=self.headers, trust_env=False,
-                                        timeout=httpx.Timeout(run_timeout_s, connect=5.0))
+                                        timeout=httpx.Timeout(RUN_TIMEOUT_S, connect=5.0))
 
     async def get(self, path: str, **params) -> dict:
         resp = await self.client.get(path, params=params)
@@ -162,14 +160,14 @@ class Stack:
                 for choice in json.loads(line[5:]).get("choices") or []:
                     reply.append(str((choice.get("delta") or {}).get("content") or ""))
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + self.run_timeout_s
+        deadline = loop.time() + RUN_TIMEOUT_S
         while True:
             tasks = (await self.get("/v1/tasks", conversation_id=conversation))["tasks"]
             run = tasks[0]["latest_run"] if tasks else None
             if run and run["status"] not in ACTIVE:
                 break
             if loop.time() > deadline:
-                raise AssertionError(f"replay: run still active after {self.run_timeout_s}s: {run}")
+                raise AssertionError(f"replay: run still active after {RUN_TIMEOUT_S}s: {run}")
             await asyncio.sleep(0.2)
         run_id = run["id"]
         return {
@@ -274,8 +272,7 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
             if serving.done():
                 serving.result()
             await asyncio.sleep(0.02)
-        stack = Stack(f"http://127.0.0.1:{api_port}", fake, tmp_path, outbound_log,
-                      run_timeout_s=float(config.get("run_timeout_s", RUN_TIMEOUT_S)))
+        stack = Stack(f"http://127.0.0.1:{api_port}", fake, tmp_path, outbound_log)
         started.append((stack, server, serving, fake, sock))
         return stack
 
@@ -284,6 +281,7 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
         yield start
     finally:
         guard.armed = False
+        errors = []
         for stack, server, serving, fake, sock in started:
             await stack.client.aclose()
             from app import run_service
@@ -291,8 +289,9 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
             pending = [task for task in run_service._inflight_run_tasks if not task.done()]
             for task in pending:
                 task.cancel()
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+            for result in await asyncio.gather(*pending, return_exceptions=True):
+                if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                    errors.append(result)
             server.should_exit = True
             await serving
             fake.shutdown()
@@ -303,3 +302,5 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
         dbmod._Session = None
         os.environ.clear()
         os.environ.update(saved)
+        if errors:
+            raise BaseExceptionGroup("replay: run failed during cancellation", errors)

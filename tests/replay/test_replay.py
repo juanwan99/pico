@@ -137,19 +137,32 @@ def _snapshot_diff(expected: str, actual: str) -> str:
 
 def _stable_timeout_events(events: list[dict]) -> list[dict]:
     """Canonicalise the ask-user park's two concurrent start notifications."""
-    begin = next((i for i, event in enumerate(events)
-                  if event["type"] == "ui.prompt.begin"), None)
-    drafting = next((i for i, event in enumerate(events)
-                     if event["type"] == "tool.drafting"), None)
-    if begin is None or drafting is None:
-        return events
-    indexes = sorted((begin, drafting))
-    ordered = sorted((events[i] for i in indexes),
-                     key=lambda e: (e["type"] != "ui.prompt.begin", e["type"]))
-    out = list(events)
-    for i, event in zip(indexes, ordered):
-        out[i] = event
+    out = []
+    drafting = None
+    for event in events:
+        if event["type"] == "agent.step":
+            drafting = None
+        elif event["type"] == "tool.drafting" and event["payload"]["tool"] == "ask_user":
+            drafting = len(out)
+        elif event["type"] == "ui.prompt.begin" and drafting is not None:
+            out.insert(drafting, event)
+            drafting = None
+            continue
+        out.append(event)
     return out
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_prompt_begin_order(position):
+    begin = {"type": "ui.prompt.begin"}
+    drafting = {"type": "tool.drafting", "payload": {"tool": "ask_user"}}
+    call = {"type": "tool.call", "payload": {"tool": "ask_user"}}
+    previous = [{"type": "tool.drafting", "payload": {"tool": "workspace_write_file"}},
+                {"type": "agent.step", "payload": {"phase": "model"}}]
+    events = [drafting, call]
+    events.insert(position, begin)
+    assert _stable_timeout_events(events) == [begin, drafting, call]
+    assert _stable_timeout_events(previous + events) == previous + [begin, drafting, call]
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -160,8 +173,9 @@ async def test_replay(name, stack_for, offline, update, caplog):
     config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
     stack = await stack_for(scenario)
     turns = []
-    for prompt in config.get("prompts", [PROMPT]):
-        turns.append(await stack.run(CONVERSATION, prompt))
+    async with asyncio.timeout(REAP_S if name == "tool-timeout" else None):
+        for prompt in config.get("prompts", [PROMPT]):
+            turns.append(await stack.run(CONVERSATION, prompt))
     assert all(t["run"]["status"] == "succeeded" for t in turns[:-1])
     out = {**turns[-1], "events": [e for t in turns for e in t["events"]]}
     if name == "tool-timeout":
