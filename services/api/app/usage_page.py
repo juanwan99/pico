@@ -122,8 +122,8 @@ def _usage_html(
     principal: Principal, summary: dict, page: UsagePage, filters: dict[str, list[str]],
 ) -> str:
     rows = []
-    for row in page.rows:
-        ev = teacher_usage_event_dict(row)
+    for row, run_status in page.rows:
+        ev = teacher_usage_event_dict(row, run_status)
         points = ev["points"] or "—"
         bill = ev["extra"]["bill_to"]
         rows.append(

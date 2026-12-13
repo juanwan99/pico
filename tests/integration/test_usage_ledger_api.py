@@ -1425,3 +1425,45 @@ async def test_failed_llm_export_keeps_usage_and_error(client):
         stored = await session.get(UsageEventRow, event["id"])
         assert (stored.prompt_tokens, stored.completion_tokens, stored.total_tokens) == (1000, 20, 1020)
         assert json.loads(stored.extra_json)["http_status"] == 504
+
+
+@pytest.mark.parametrize("view", ["list", "detail", "page", "summary", "admin", "owner"])
+async def test_failed_tool_views_match_export(client, view):
+    from app.db import RunRow, TaskRow, session_factory
+    from app.usage_ledger import owner_usage_today
+
+    async with session_factory()() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="m1"))
+        session.add(RunRow(id="long", task_id="task", status="running"))
+        await session.commit()
+    row = await record_usage_event(school_id="school-a", membership_id="m1", run_id="long",
+                                   kind="search", model="web_search", extra={"ok": True})
+    headers = await _auth(client)
+    url = f"/v1/usage/events/{row.id}"
+    before = (await client.get(url, headers=headers)).json()["event"]
+    assert float(before["points"]) > 0
+    async with session_factory()() as session:
+        run = await session.get(RunRow, "long")
+        run.status = "failed"
+        await session.commit()
+    hook = {"Authorization": "Bearer hook-secret-token"}
+    exported, = (await client.get("/v1/internal/usage/export", headers=hook)).json()["events"]
+    assert exported["id"] == row.id and exported["points"] == "0.000"
+    if view == "list":
+        event, = (await client.get("/v1/usage/events", headers=headers)).json()["events"]
+        assert event == {**before, "points": "0.000"}
+    elif view in ("detail", "admin"):
+        if view == "admin":
+            headers = await _auth(client, member="admin", scopes=["ai:read", "ai:admin"])
+        assert (await client.get(url, headers=headers)).json()["event"] == {**before, "points": "0.000"}
+    elif view == "page":
+        html = (await client.get("/v1/usage", headers=headers)).text
+        assert "<td>0.000</td><td>long</td>" in html and "积分 0.000" in html
+    elif view == "summary":
+        day, = (await client.get("/v1/usage/summary", headers=headers)).json()["days"]
+        assert day["event_count"] == day["calls"] == 1
+        assert day["points"] == "0.000"
+    else:
+        async with session_factory()() as session:
+            summary = await owner_usage_today(session)
+        assert summary["kinds"][0]["points"] == summary["entries"][0]["points"] == "0.000"

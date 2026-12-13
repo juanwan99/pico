@@ -12,6 +12,10 @@ import httpx
 import pico_deep_eval_edu as edu
 import pico_deep_eval_stack as stack
 import pytest
+import test_pico_deep_eval_adapters as adapters
+
+pico_db = adapters.pico_db
+failed_tool_probe = adapters.failed_tool_probe
 
 
 @pytest.fixture
@@ -301,3 +305,12 @@ def test_failed_export_zero_is_authoritative_over_teacher_view(env):
     env.points, env.phase, env.rows = None, 'pending', []
     assert env.client.pico_billing('run', status='failed')['points'] == '0.000'
     assert env.client.edu_ledger('run') == {'points': '0', 'tokens_unknown': False}
+
+
+def test_failed_tool_probe_needs_no_debit(failed_tool_probe, env):
+    env.events, _ = failed_tool_probe
+    env.points, env.rows = '0.000', []
+    bill = env.client.pico_billing('run', status='failed')
+    debit = env.client.edu_ledger('run')
+    assert (bill['points'], debit['points']) == ('0.000', '0')
+    assert len(env.commands) == 2

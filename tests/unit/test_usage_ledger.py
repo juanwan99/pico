@@ -449,18 +449,18 @@ async def test_usage_page_filters_all_rows_before_stable_pagination(usage_db) ->
                 page=2,
             )
             assert first.total == second.total == len(matching)
-            assert [row.id for row in first.rows] == ordered[:50]
-            assert [row.id for row in second.rows] == ordered[50:100]
+            assert [row.id for row, _ in first.rows] == ordered[:50]
+            assert [row.id for row, _ in second.rows] == ordered[50:100]
             assert first.options == second.options == options
 
         personal = await usage_ledger.list_usage_page(
             session, principal, filters={"bill_to": ["personal"]},
         )
-        assert [row.id for row in personal.rows] == ["other-payer"]
+        assert [row.id for row, _ in personal.rows] == ["other-payer"]
         missing_model = await usage_ledger.list_usage_page(
             session, principal, filters={"model": [""]},
         )
-        assert [row.id for row in missing_model.rows] == ["other-model"]
+        assert [row.id for row, _ in missing_model.rows] == ["other-model"]
 
         params = {"filters": filters, "sort": "created_at", "direction": "asc"}
         first = await usage_ledger.list_usage_page(session, principal, **params)
@@ -474,7 +474,7 @@ async def test_usage_page_filters_all_rows_before_stable_pagination(usage_db) ->
             second = await usage_ledger.list_usage_page(
                 session, principal, page=2, **params, **cursor,
             )
-            assert [row.id for row in second.rows] == matching[50:100]
+            assert [row.id for row, _ in second.rows] == matching[50:100]
             assert second.total == 101
             assert second.previous_id == matching[50]
             assert second.next_id == matching[99]
@@ -537,7 +537,8 @@ async def test_fail_run_passes_usage_failure_metadata(usage_db, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_legacy_cursor_on_released_run_does_not_skip_another_teacher(usage_db):
+@pytest.mark.parametrize("with_since", [True, False])
+async def test_legacy_cursor_on_released_run_does_not_skip_another_teacher(usage_db, with_since):
     from app.db import RunRow, TaskRow, session_factory
     from app.usage_ledger import export_usage_events
     t = datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)
@@ -551,10 +552,13 @@ async def test_legacy_cursor_on_released_run_does_not_skip_another_teacher(usage
                          UsageEventRow(id="other-teacher", idempotency_key="other-teacher",
                             school_id="s", membership_id="b", kind="llm", run_id="b", created_at=t + timedelta(seconds=1))])
         await session.commit()
-        page = await export_usage_events(session, since=t.isoformat(), after_id="old-anchor", limit=1)
+        page = await export_usage_events(
+            session, since=t.isoformat() if with_since else None, after_id="old-anchor", limit=1
+        )
         assert [e["id"] for e in page["events"]] == ["other-teacher"]
         repeated = await export_usage_events(session, **page["next"], limit=1)
         assert [e["id"] for e in repeated["events"]] == ["old-anchor"]
+        assert repeated["next"] is None and repeated["events"][0]["points"] == "0.000"
         # Existing edu dedup sees the same ID; no replacement event or double debit.
         assert {"old-anchor"} | {e["id"] for e in page["events"] + repeated["events"]} == {"old-anchor", "other-teacher"}
 
@@ -852,3 +856,97 @@ async def test_review3_failed_tools_do_not_exhaust_allowance(usage_db, status, f
         else:
             with pytest.raises(HTTPException):
                 await enforce_allowance(session, principal)
+
+
+async def test_restart_records_last_cumulative_step_once(usage_db):
+    import json
+
+    from app.db import RunRow, TaskRow, append_event, session_factory
+    from app.run_service import reconcile_orphaned_runs
+    from app.usage_ledger import export_usage_events
+    from sqlalchemy import select
+
+    async with session_factory()() as session:
+        session.add(TaskRow(id="task", school_id="s", membership_id="m"))
+        run = RunRow(id="lost", task_id="task", status="running", model="pico-deep",
+                     token_usage_json='{"skill_snapshot":{"id":"skill"}}')
+        session.add(run)
+        await session.commit()
+        await append_event(session, run.id, "run.model", {"backend_model": "gpt-5.6-sol"})
+        for step, total in enumerate([110, 7120], 1):
+            usage = {"prompt_tokens": total - 10, "completion_tokens": 10,
+                     "total_tokens": total, "cached_tokens": 50}
+            await append_event(session, run.id, "agent.step",
+                               {"phase": "turn_end", "step": step, "usage": usage})
+        await append_event(session, run.id, "agent.step", {"phase": "turn_start"})
+        assert (await reconcile_orphaned_runs(session))["failed"] == 1
+        assert (await reconcile_orphaned_runs(session))["failed"] == 0
+    async with session_factory()() as session:
+        run = await session.get(RunRow, "lost")
+        assert run.status == "failed" and run.ended_at
+        assert json.loads(run.token_usage_json) == {"skill_snapshot": {"id": "skill"}, **usage}
+        row, = (await session.scalars(select(UsageEventRow))).all()
+        assert row.idempotency_key == "llm:lost"
+        event, = (await export_usage_events(session))["events"]
+        assert event["points"] == "0.000" and event["total_tokens"] == 7120
+        assert event["model"] == "gpt-5.6-sol" and event["extra"]["cached_tokens"] == 50
+        assert event["extra"]["status"] == "failed"
+        assert event["extra"]["error_code"] == "api.restart"
+
+
+@pytest.mark.parametrize("existing", [None, "known", "unknown"])
+async def test_failure_code_stable_across_points_reads(usage_db, existing):
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, append_event, session_factory
+    from app.usage_ledger import (
+        emit_llm_usage_after_run,
+        export_usage_events,
+        settle_points_for_run,
+    )
+
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:read"],
+                          iss="t", aud="pico-api", exp=0, raw={})
+    async with session_factory()() as session:
+        session.add(TaskRow(id="task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="compact", task_id="task", status="failed",
+                           token_usage_json='{"total_tokens":9010}', model="gpt-5.6-sol"))
+        await session.commit()
+        await append_event(session, "compact", "run.status",
+                           {"status": "failed", "code": "context.compaction_failed"})
+    if existing:
+        await record_usage_event(school_id="s", membership_id="m", kind="llm", run_id="compact",
+                                 idempotency_key="llm:compact",
+                                 total_tokens=9010 if existing == "known" else None,
+                                 extra={"error_code": "upstream_error"})
+    else:
+        await emit_llm_usage_after_run("compact", source="openai_compat",
+                                       failure={"error_code": "upstream_error", "http_status": 502})
+    async with session_factory()() as session:
+        before, = (await export_usage_events(session))["events"]
+        expected = "upstream_error" if existing else "context.compaction_failed"
+        assert before["extra"]["error_code"] == expected
+        await settle_points_for_run(session, principal, "compact")
+        after, = (await export_usage_events(session))["events"]
+        assert after["extra"]["error_code"] == expected
+        assert after["extra"]["status"] == "failed" and after["total_tokens"] == 9010
+        assert after["id"] == before["id"] and after["points"] == "0.000"
+
+
+async def test_backfill_duplicate_key_only_fills_missing_failure_fields(usage_db):
+    """The emitter wrote the row after settlement looked it up, before its insert."""
+    import json
+
+    event = {
+        "school_id": "s", "membership_id": "m", "kind": "llm", "run_id": "r",
+        "idempotency_key": "llm:r", "total_tokens": 7,
+    }
+    original = await record_usage_event(
+        **event, extra={"status": "failed", "error_code": "upstream_timeout"}
+    )
+    duplicate = await record_usage_event(
+        **event, source="settle-backfill",
+        extra={"status": "failed", "error_code": "upstream_error", "http_status": 504},
+    )
+    assert duplicate.id == original.id
+    extra = json.loads(duplicate.extra_json)
+    assert extra["error_code"] == "upstream_timeout" and extra["http_status"] == 504

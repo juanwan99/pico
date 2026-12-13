@@ -511,6 +511,7 @@ async def reconcile_orphaned_runs(
     from pico_orchestrator.user_errors import enrich_fail_payload
 
     from app.run_resume import resumable
+    from app.usage_ledger import _spent_usage_so_far, emit_llm_usage_after_run
 
     active = (
         await session.execute(
@@ -520,6 +521,7 @@ async def reconcile_orphaned_runs(
         )
     ).scalars().all()
     counts = {"cancelled": 0, "failed": 0, "resumable": 0}
+    spent_runs = []
     for run in active:
         if await resumable(session, run):
             # Left running: startup hands it back to the runtime (#1133).
@@ -538,6 +540,11 @@ async def reconcile_orphaned_runs(
                 has_deliverable=has_file,
             )
         else:
+            # turn_end stores a running total. Keep the last snapshot, never sum steps.
+            usage = await _spent_usage_so_far(session, run.id)
+            if usage:
+                run.token_usage_json = _merge_token_usage(run.token_usage_json, usage, None)
+                spent_runs.append(run.id)
             run.status = "failed"
             # Technical detail for logs/API; UI prefers event user_message.
             run.error = "run owner was lost during API restart"
@@ -560,6 +567,8 @@ async def reconcile_orphaned_runs(
             commit=False,
         )
     await session.commit()
+    for run_id in spent_runs:
+        await emit_llm_usage_after_run(run_id, source="run_service")
     return counts
 
 

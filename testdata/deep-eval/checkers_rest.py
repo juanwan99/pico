@@ -251,9 +251,7 @@ def _e8(case, out, truth, e, checks):
             points.append(Decimal(value) / scale)
         core._check(checks, "row reconciled", all(isinstance(r.get(k), str) and r[k].strip()
                     for k in ("run_id", "status")) and points[0].is_finite() and
-                    points[0] == points[1] and (r["status"] not in {
-                        "failed", "paused", "cancelled", "canceled", "stopped", "aborted",
-                        "interrupted"} or points[0] == 0))
+                    points[0] == points[1] and (r["status"] != "failed" or points[0] == 0))
     core._check(checks, "executor artifacts", e.get("evidence_artifacts_present") is True)
     return [text, json.dumps(rows, ensure_ascii=False)]
 def _edu(case, out, truth, e, checks):

@@ -162,13 +162,21 @@ def test_archive_merge_keeps_repeated_rows(edu, tmp_path):
     path.write_text(json.dumps({'case_id': 'E1', 'runs': [rows()[0]]}))
     e = {}; edu.reconcile_e_batch(tmp_path, rows(), tmp_path, e)
     assert e['reconciliation_error'] == 0; assert len(list(csv.DictReader((tmp_path / 'reconciliation.csv').open()))) == 10
-def test_all_cases_reconcile_after_e8_download_and_settlement(edu, cfg, samples, tmp_path):
+@pytest.mark.parametrize("stop_points", ["0", "4.510"])
+def test_all_cases_reconcile_after_e8_download_and_settlement(edu, cfg, samples, tmp_path, stop_points):
+    account = ledger()
+    account.pico_billing = account.edu_ledger = lambda rid, **kw: {
+        "points": stop_points if rid == "stopped" else "0.100000000000000001"
+    }
     for i in range(1, 9):
-        assert execute(edu, cfg, tmp_path, [samples[f'E{i}'][3]], browser(samples, []))['ok']
+        result = execute(edu, cfg, tmp_path, [samples[f'E{i}'][3]], browser(samples, []),
+                         edu_ledger_client=account)
+        assert result['ok'], read(Path(result['out']) / 'grade.json')
     path = next(tmp_path.glob('runs/E8/*/artifacts/reconciliation.csv'))
     records = list(csv.DictReader(path.open()))
     assert len(records) == 9 and {r['case_id'] for r in records} == {f'E{i}' for i in range(1, 9)}
     assert all(r['match'] == 'true' for r in records)
+    assert next(r for r in records if r['run_id'] == 'stopped')['edu_points'] == stop_points
 def test_edu_window_overlap(edu, cfg, samples, tmp_path):
     times = iter([datetime(2026, 12, 4, 22, tzinfo=runner.cli.BJ)] + [datetime(2026, 12, 5, 4, tzinfo=runner.cli.BJ)] * 2)
     assert not execute(edu, cfg, tmp_path, [samples['E1'][3]], browser(samples, []), clock=lambda: next(times))['ok']
