@@ -124,7 +124,45 @@ async def test_failed_engine_handshake_releases_callback_with_occupancy() -> Non
 
 
 @pytest.mark.asyncio
-async def test_engine_disconnect_notifies_while_plugin_close_waits() -> None:
+@pytest.mark.parametrize("end", ["plugin", "engine"])
+async def test_reconnect_waits_for_disconnect_callback_only_for_same_person(end) -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def callback(reason):
+        started.set()
+        await release.wait()
+
+    old = await _register_with_engine(registry, FakeSocket(), callback)
+    disconnect = asyncio.create_task(
+        registry.plugin_disconnected(old, "disconnected")
+        if end == "plugin"
+        else registry.engine_disconnected(old, old.engine, "engine_closed")
+    )
+    await asyncio.wait_for(started.wait(), 2)
+    new = FakeSocket()
+    attempted = asyncio.Event()
+
+    async def register_again():
+        attempted.set()
+        await registry.register(ticket(MEMBER_A), new)
+
+    reconnect = asyncio.create_task(register_again())
+    try:
+        await asyncio.wait_for(attempted.wait(), 2)
+        other = await asyncio.wait_for(registry.register(ticket(MEMBER_B), FakeSocket()), 2)
+        assert registry.connection_for(SCHOOL, MEMBER_B) is other
+        new.accept.assert_not_awaited()
+        assert registry.connection_for(SCHOOL, MEMBER_A) is None
+    finally:
+        release.set()
+        await asyncio.wait_for(asyncio.gather(disconnect, reconnect), 2)
+    assert registry.connection_for(SCHOOL, MEMBER_A).plugin is new
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["plugin", "engine"])
+async def test_disconnect_notifies_and_allows_reconnect_while_peer_close_waits(end) -> None:
     registry = bridge.BrowserBridgeRegistry()
     plugin, engine = FakeSocket(), FakeSocket()
     closing, release, notified = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -133,21 +171,29 @@ async def test_engine_disconnect_notifies_while_plugin_close_waits() -> None:
         closing.set()
         await release.wait()
 
-    plugin.close = slow_close
+    peer = engine if end == "plugin" else plugin
+    peer.close = slow_close
     record = await registry.register(ticket(MEMBER_A), plugin)
     await registry.attach_engine(record.connection_id, SCHOOL, MEMBER_A, engine)
     assert registry.set_disconnect_callback(record.connection_id, engine, lambda _: notified.set())
-    task = asyncio.create_task(registry.engine_disconnected(record, engine, "engine_closed"))
+    task = asyncio.create_task(
+        registry.plugin_disconnected(record, "disconnected")
+        if end == "plugin"
+        else registry.engine_disconnected(record, engine, "engine_closed")
+    )
     try:
         await asyncio.wait_for(closing.wait(), 2)
         await asyncio.wait_for(notified.wait(), 2)
+        new = await asyncio.wait_for(registry.register(ticket(MEMBER_A), FakeSocket()), 2)
+        assert registry.connection_for(SCHOOL, MEMBER_A) is new
     finally:
         release.set()
         await task
 
 
 @pytest.mark.asyncio
-async def test_reconnect_waits_for_notification_but_not_old_plugin_close(monkeypatch) -> None:
+@pytest.mark.parametrize("slow_peer", ["plugin", "engine"])
+async def test_reconnect_waits_for_notification_but_not_close(monkeypatch, slow_peer) -> None:
     app, _ = _test_app(monkeypatch)
     registry = bridge.registry
     closing, closed = asyncio.Event(), asyncio.Event()
@@ -169,8 +215,8 @@ async def test_reconnect_waits_for_notification_but_not_old_plugin_close(monkeyp
         return {"type": "websocket.disconnect"}
 
     old, new = FakeSocket(), FakeSocket()
-    old.close = slow_close
-    await _register_with_engine(registry, old, callback)
+    record = await _register_with_engine(registry, old, callback)
+    getattr(record, slow_peer).close = slow_close
     new.scope = {}
     new.headers = {"origin": "chrome-extension://allowed"}
     new.receive = receive
@@ -329,10 +375,19 @@ async def test_replacement_not_available_until_old_callback_succeeds(monkeypatch
         raise RuntimeError("callback failed")
 
     old = await _register_with_engine(registry, FakeSocket(), fail)
+    old_engine = old.engine
     monkeypatch.setattr(bridge.secrets, "token_urlsafe", Mock(side_effect=["new-id", "other-id"]))
     replacement = asyncio.create_task(registry.register(ticket(MEMBER_A), FakeSocket()))
     await asyncio.wait_for(started.wait(), timeout=2)
     try:
+        # Both old relays can finish while the replacement is still stopping the task.
+        await asyncio.wait_for(
+            asyncio.gather(
+                registry.plugin_disconnected(old, "disconnected"),
+                registry.engine_disconnected(old, old_engine, "engine_closed"),
+            ),
+            2,
+        )
         current = registry.connection_for(SCHOOL, MEMBER_A)
         attached, error = await registry.attach_engine("new-id", SCHOOL, MEMBER_A, FakeSocket())
         other = await asyncio.wait_for(registry.register(ticket(MEMBER_B), FakeSocket()), 2)
@@ -525,6 +580,11 @@ def test_real_uvicorn_rejection_preserves_websocket_close_reason(caplog, monkeyp
                 )
             assert denied.value.response.status_code == 403
             settings.pico_browser_extension_origins = ""
+            for origin in ("https://teacher.test", None):
+                with pytest.raises(InvalidStatus) as denied:
+                    async with wsc.connect(uri, origin=origin):
+                        pytest.fail("unexpected handshake with disabled bridge")
+                assert denied.value.response.status_code == 403
             async with wsc.connect(
                 uri + "?ticket=misdirected-ticket", origin="chrome-extension://allowed"
             ) as socket:
@@ -583,15 +643,23 @@ def test_origin_and_empty_configuration_are_fail_closed(monkeypatch: pytest.Monk
         assert denied.value.code == 4403
 
 
-@pytest.mark.parametrize("origin", ["https://teacher.test", "chrome-extension://other"])
-def test_mixed_origin_list_only_admits_listed_extensions(monkeypatch, origin) -> None:
+@pytest.mark.parametrize(
+    "origins,origin",
+    [
+        ("chrome-extension://allowed,https://teacher.test", "https://teacher.test"),
+        ("chrome-extension://allowed,https://teacher.test", "chrome-extension://other"),
+        ("", "https://teacher.test"),
+        ("", None),
+    ],
+)
+def test_denied_origin_never_completes_handshake(monkeypatch, origins, origin) -> None:
     app, client = _test_app(monkeypatch)
     settings = app.dependency_overrides[get_settings]()
-    settings.pico_browser_extension_origins = "chrome-extension://allowed,https://teacher.test"
+    settings.pico_browser_extension_origins = origins
     consume = AsyncMock(return_value=ticket(MEMBER_A))
     monkeypatch.setattr(bridge, "consume_browser_ticket", consume)
     with pytest.raises(WebSocketDisconnect) as denied, client.websocket_connect(
-        "/v1/browser-bridge/ws?ticket=t", headers={"origin": origin}
+        "/v1/browser-bridge/ws?ticket=t", headers={"origin": origin} if origin else {}
     ):
         pytest.fail("unexpected handshake")
     assert denied.value.reason.startswith("auth.origin_denied:")

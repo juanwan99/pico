@@ -81,6 +81,12 @@ class BrowserBridgeRegistry:
         record.disconnect_callback = callback
         return True
 
+    def _start_close(self, socket: WebSocket | None, code: int, reason: str) -> None:
+        # Start closing before notifying the task, without waiting for a peer's reply.
+        closing = asyncio.create_task(_close_socket(socket, code, reason))
+        self._closing.add(closing)
+        closing.add_done_callback(self._closing.discard)
+
     async def register(self, ticket: WebTicket, plugin: WebSocket) -> ConnectionRecord:
         connection_id = secrets.token_urlsafe(18)
         key = (ticket.school_id, ticket.membership_id)
@@ -92,14 +98,9 @@ class BrowserBridgeRegistry:
                     if old is not None:
                         self._retire(old, "replaced")
                 if old is not None:
-                    # A lost plugin may never acknowledge the close during the new handshake.
-                    closing = asyncio.create_task(
-                        _close_socket(old.plugin, 4001, "replaced by new connection")
-                    )
-                    self._closing.add(closing)
-                    closing.add_done_callback(self._closing.discard)
-                    await _close_socket(old.engine, 4001, "replaced by new connection")
-                    await self._notify(old, "replaced")
+                    self._start_close(old.plugin, 4001, "replaced by new connection")
+                    self._start_close(old.engine, 4001, "replaced by new connection")
+                    await asyncio.create_task(self._notify(old, "replaced"))
                 await plugin.accept()
                 record = ConnectionRecord(
                     connection_id=connection_id,
@@ -174,24 +175,31 @@ class BrowserBridgeRegistry:
             del self._connections[self._ended.popleft()]
 
     async def plugin_disconnected(self, record: ConnectionRecord, reason: str) -> None:
-        async with self._lock:
-            if record.state != "connected":
-                return
-            self._retire(record, "disconnected")
-        await _close_socket(record.engine, 4000, "browser plugin disconnected")
-        await self._notify(record, reason)
+        # A retiring task may itself be waiting for the old relays to finish.
+        if record.state != "connected":
+            return
+        key = (record.school_id, record.membership_id)
+        async with self._registrations.setdefault(key, asyncio.Lock()):
+            async with self._lock:
+                if record.state != "connected":
+                    return
+                self._retire(record, "disconnected")
+            self._start_close(record.engine, 4000, "browser plugin disconnected")
+            await asyncio.create_task(self._notify(record, reason))
 
     async def engine_disconnected(
         self, record: ConnectionRecord, engine: WebSocket, reason: str
     ) -> None:
-        async with self._lock:
-            if record.state != "connected" or record.engine is not engine:
-                return
-            self._retire(record, "disconnected")
-        await asyncio.gather(
-            _close_socket(record.plugin, 4002, "bridge.engine_closed"),
-            self._notify(record, reason),
-        )
+        if record.state != "connected":
+            return
+        key = (record.school_id, record.membership_id)
+        async with self._registrations.setdefault(key, asyncio.Lock()):
+            async with self._lock:
+                if record.state != "connected" or record.engine is not engine:
+                    return
+                self._retire(record, "disconnected")
+            self._start_close(record.plugin, 4002, "bridge.engine_closed")
+            await asyncio.create_task(self._notify(record, reason))
 
     async def _notify(self, record: ConnectionRecord, reason: str) -> None:
         callback = record.disconnect_callback
@@ -217,14 +225,6 @@ async def _reject(
     if accept:
         await websocket.accept()
     await websocket.close(code=close_code, reason=f"{code}: {message}")
-
-
-def _origin_allowed(websocket: WebSocket, settings: Settings) -> bool:
-    origin = websocket.headers.get("origin", "")
-    return (
-        origin.startswith("chrome-extension://")
-        and origin in settings.browser_extension_origin_list
-    )
 
 
 def _internal_allowed(websocket: WebSocket) -> bool:
@@ -277,7 +277,12 @@ async def browser_bridge_ws(
 ) -> None:
     # FastAPI already extracted the ticket. Uvicorn logs this scope on accept and denial.
     websocket.scope["query_string"] = b""
-    if not settings.browser_extension_origin_list:
+    origin = websocket.headers.get("origin", "")
+    if not origin.startswith("chrome-extension://"):
+        await _reject(websocket, "auth.origin_denied", "extension origin is not allowed")
+        return
+    origins = settings.browser_extension_origin_list
+    if not origins:
         await _reject(
             websocket,
             "bridge.disabled",
@@ -285,7 +290,7 @@ async def browser_bridge_ws(
             accept=True,
         )
         return
-    if not _origin_allowed(websocket, settings):
+    if origin not in origins:
         await _reject(websocket, "auth.origin_denied", "extension origin is not allowed")
         return
     if not ticket:
