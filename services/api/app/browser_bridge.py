@@ -55,6 +55,7 @@ class BrowserBridgeRegistry:
             WeakValueDictionary()
         )
         self._ended: deque[str] = deque()
+        self._closing: set[asyncio.Task[None]] = set()
         self._lock = asyncio.Lock()
 
     def clear(self) -> None:
@@ -70,29 +71,19 @@ class BrowserBridgeRegistry:
         return self._connections.get(connection_id)
 
     def set_disconnect_callback(
-        self, connection_id: str, callback: DisconnectCallback | None
+        self, connection_id: str, engine: WebSocket, callback: DisconnectCallback | None
     ) -> bool:
         record = self._connections.get(connection_id)
         if record is None or record.state != "connected":
             return False
+        if record.engine is None or record.engine is not engine:
+            return False
         record.disconnect_callback = callback
         return True
 
-    async def register(
-        self,
-        ticket: WebTicket,
-        plugin: WebSocket,
-        disconnect_callback: DisconnectCallback | None = None,
-    ) -> ConnectionRecord:
-        record = ConnectionRecord(
-            connection_id=secrets.token_urlsafe(18),
-            school_id=ticket.school_id,
-            membership_id=ticket.membership_id,
-            established_at=datetime.now(UTC),
-            plugin=plugin,
-            disconnect_callback=disconnect_callback,
-        )
-        key = (record.school_id, record.membership_id)
+    async def register(self, ticket: WebTicket, plugin: WebSocket) -> ConnectionRecord:
+        connection_id = secrets.token_urlsafe(18)
+        key = (ticket.school_id, ticket.membership_id)
         try:
             # Serialize replacements for this teacher only, including the old task's callback.
             async with self._registrations.setdefault(key, asyncio.Lock()):
@@ -101,9 +92,22 @@ class BrowserBridgeRegistry:
                     if old is not None:
                         self._retire(old, "replaced")
                 if old is not None:
+                    # A lost plugin may never acknowledge the close during the new handshake.
+                    closing = asyncio.create_task(
+                        _close_socket(old.plugin, 4001, "replaced by new connection")
+                    )
+                    self._closing.add(closing)
+                    closing.add_done_callback(self._closing.discard)
                     await _close_socket(old.engine, 4001, "replaced by new connection")
-                    await _close_socket(old.plugin, 4001, "replaced by new connection")
                     await self._notify(old, "replaced")
+                await plugin.accept()
+                record = ConnectionRecord(
+                    connection_id=connection_id,
+                    school_id=ticket.school_id,
+                    membership_id=ticket.membership_id,
+                    established_at=datetime.now(UTC),
+                    plugin=plugin,
+                )
                 async with self._lock:
                     self._connections[record.connection_id] = record
                     self._by_principal[key] = record.connection_id
@@ -145,6 +149,7 @@ class BrowserBridgeRegistry:
         async with self._lock:
             if record.engine is engine:
                 record.engine = None
+                record.disconnect_callback = None
 
     async def queue_plugin_message(self, record: ConnectionRecord, message: dict[str, Any]) -> None:
         async with self._lock:
@@ -183,8 +188,10 @@ class BrowserBridgeRegistry:
             if record.state != "connected" or record.engine is not engine:
                 return
             self._retire(record, "disconnected")
-        await _close_socket(record.plugin, 4002, "bridge.engine_closed")
-        await self._notify(record, reason)
+        await asyncio.gather(
+            _close_socket(record.plugin, 4002, "bridge.engine_closed"),
+            self._notify(record, reason),
+        )
 
     async def _notify(self, record: ConnectionRecord, reason: str) -> None:
         callback = record.disconnect_callback
@@ -213,8 +220,11 @@ async def _reject(
 
 
 def _origin_allowed(websocket: WebSocket, settings: Settings) -> bool:
-    origin = websocket.headers.get("origin")
-    return bool(origin and origin in settings.browser_extension_origin_list)
+    origin = websocket.headers.get("origin", "")
+    return (
+        origin.startswith("chrome-extension://")
+        and origin in settings.browser_extension_origin_list
+    )
 
 
 def _internal_allowed(websocket: WebSocket) -> bool:
@@ -286,16 +296,14 @@ async def browser_bridge_ws(
         try:
             parsed = await consume_browser_ticket(ticket, session, settings)
         except HTTPException as exc:
-            detail = exc.detail if isinstance(exc.detail, dict) else {}
             await _reject(
                 websocket,
-                str(detail.get("code") or "auth.invalid"),
-                str(detail.get("message") or "invalid ticket"),
+                exc.detail["code"],
+                exc.detail["message"],
                 close_code=4401,
                 accept=True,
             )
             return
-    await websocket.accept()
     record = await registry.register(parsed, websocket)
     try:
         await _relay_plugin(record)

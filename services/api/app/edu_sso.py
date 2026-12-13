@@ -100,7 +100,7 @@ def decode_web_ticket(
             algorithms=["HS256"],
             audience=audience,
             issuer=iss,
-            leeway=60,
+            leeway=0 if audience == BROWSER_AUD else 60,
             options={"require": ["exp", "iat", "iss", "aud"]},
         )
     except jwt.ExpiredSignatureError:
@@ -110,7 +110,7 @@ def decode_web_ticket(
     except jwt.InvalidTokenError as exc:
         msg = str(exc).lower()
         if "audience" in msg or "aud" in msg:
-            _auth_error("auth.aud_mismatch", "ticket is not a web SSO ticket")
+            _auth_error("auth.aud_mismatch", f"ticket audience must be {audience}")
         _auth_error("auth.invalid", "invalid ticket")
 
     if data.get("aud") != audience:

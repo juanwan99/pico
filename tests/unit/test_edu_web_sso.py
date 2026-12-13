@@ -226,6 +226,61 @@ async def sso_session(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,reason",
+    [
+        ("expired", "auth.expired: ticket expired"),
+        ("web", f"auth.aud_mismatch: ticket audience must be {BROWSER_AUD}"),
+        ("api", f"auth.aud_mismatch: ticket audience must be {BROWSER_AUD}"),
+        ("replay", "auth.invalid: ticket already used"),
+    ],
+)
+async def test_browser_rejection_keeps_owner_and_reports_reason(sso_session, kind, reason) -> None:
+    from app import browser_bridge as bridge
+    from app.db import EduSsoJtiRow
+    from app.settings import get_settings
+    from fastapi import WebSocketDisconnect
+    from sqlalchemy import select
+
+    origin = "chrome-extension://allowed"
+    settings = _settings(pico_browser_extension_origins=origin)
+    app = FastAPI()
+    app.include_router(bridge.router)
+    app.dependency_overrides[get_settings] = lambda: settings
+    path = "/v1/browser-bridge/ws?ticket="
+    active = _browser_token(jti="active")
+    token = {
+        "expired": _web_token(aud=BROWSER_AUD, iat=int(time.time()) - 110, exp_offset=-20),
+        "web": _web_token(),
+        "api": _api_token(),
+        "replay": active,
+    }[kind]
+    headers = {"origin": origin}
+    with TestClient(app) as client, client.websocket_connect(path + active, headers=headers):
+        owner = bridge.registry.connection_for(SCHOOL, MEMBER)
+        assert owner is not None
+        with client.websocket_connect(path + token, headers=headers) as rejected:
+            assert bridge.registry.connection_for(SCHOOL, MEMBER) is owner
+            with pytest.raises(WebSocketDisconnect) as closed:
+                rejected.receive_text()
+            assert (closed.value.code, closed.value.reason) == (4401, reason)
+    consumed = await sso_session.scalars(select(EduSsoJtiRow.jti))
+    assert consumed.all() == ["active"]
+
+
+def test_expiry_leeway_is_only_for_web_tickets() -> None:
+    issued = int(time.time()) - 120
+    settings = _settings()
+    web = decode_web_ticket(_web_token(iat=issued, exp_offset=-30), settings)
+    assert web.membership_id == MEMBER
+    with pytest.raises(HTTPException) as expired:
+        decode_web_ticket(
+            _web_token(aud=BROWSER_AUD, iat=issued, exp_offset=-30), settings, audience=BROWSER_AUD
+        )
+    assert expired.value.detail["code"] == "auth.expired"
+
+
+@pytest.mark.asyncio
 async def test_web_ticket_consumed_once(sso_session) -> None:
     settings = _settings()
     token = _web_token(jti="once-only")

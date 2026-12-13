@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
@@ -33,9 +33,12 @@ class FakeSocket:
     def __init__(self) -> None:
         self.closed: list[tuple[int, str]] = []
         self.sent: list[tuple[str, str | bytes]] = []
+        self.close_sent = asyncio.Event()
+        self.accept = AsyncMock()
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
         self.closed.append((code, reason))
+        self.close_sent.set()
 
     async def send_text(self, message: str) -> None:
         self.sent.append(("text", message))
@@ -73,6 +76,123 @@ def ticket(member: str) -> WebTicket:
     return WebTicket(SCHOOL, member, f"jti-{member}", 2_000_000_000, "edu")
 
 
+async def _register_with_engine(registry, plugin, callback, member=MEMBER_A):
+    record = await registry.register(ticket(member), plugin)
+    engine = FakeSocket()
+    attached, error = await registry.attach_engine(record.connection_id, SCHOOL, member, engine)
+    assert attached is record and error is None
+    assert registry.set_disconnect_callback(record.connection_id, engine, callback)
+    return record
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("clear", [False, True])
+async def test_busy_engine_cannot_replace_or_clear_owner_callback(clear) -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    record = await registry.register(ticket(MEMBER_A), FakeSocket())
+    owner, other = FakeSocket(), FakeSocket()
+    notified, rejected = [], []
+    cid = record.connection_id
+    assert await registry.attach_engine(cid, SCHOOL, MEMBER_A, owner) == (record, None)
+    assert registry.set_disconnect_callback(cid, owner, notified.append)
+    changed = registry.set_disconnect_callback(cid, other, None if clear else rejected.append)
+    attached, error = await registry.attach_engine(cid, SCHOOL, MEMBER_A, other)
+    assert attached is None and error == "bridge.engine_busy"
+    await registry.plugin_disconnected(record, "disconnected")
+    assert notified == ["disconnected"] and rejected == []
+    assert not changed
+
+
+@pytest.mark.asyncio
+async def test_failed_engine_handshake_releases_callback_with_occupancy() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    record = await registry.register(ticket(MEMBER_A), FakeSocket())
+    first, second = FakeSocket(), FakeSocket()
+    calls = []
+    cid = record.connection_id
+    assert not registry.set_disconnect_callback(cid, first, calls.append)
+    await registry.attach_engine(cid, SCHOOL, MEMBER_A, first)
+    assert registry.set_disconnect_callback(cid, first, calls.append)
+    await registry.detach_engine(record, first)
+    assert record.disconnect_callback is None
+    await registry.attach_engine(cid, SCHOOL, MEMBER_A, second)
+    assert not registry.set_disconnect_callback(cid, first, calls.append)
+    assert registry.set_disconnect_callback(cid, second, calls.append)
+    assert registry.set_disconnect_callback(cid, second, None)
+    await registry.plugin_disconnected(record, "disconnected")
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_engine_disconnect_notifies_while_plugin_close_waits() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    plugin, engine = FakeSocket(), FakeSocket()
+    closing, release, notified = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def slow_close(code, reason):
+        closing.set()
+        await release.wait()
+
+    plugin.close = slow_close
+    record = await registry.register(ticket(MEMBER_A), plugin)
+    await registry.attach_engine(record.connection_id, SCHOOL, MEMBER_A, engine)
+    assert registry.set_disconnect_callback(record.connection_id, engine, lambda _: notified.set())
+    task = asyncio.create_task(registry.engine_disconnected(record, engine, "engine_closed"))
+    try:
+        await asyncio.wait_for(closing.wait(), 2)
+        await asyncio.wait_for(notified.wait(), 2)
+    finally:
+        release.set()
+        await task
+
+
+@pytest.mark.asyncio
+async def test_reconnect_waits_for_notification_but_not_old_plugin_close(monkeypatch) -> None:
+    app, _ = _test_app(monkeypatch)
+    registry = bridge.registry
+    closing, closed = asyncio.Event(), asyncio.Event()
+    notified, release = asyncio.Event(), asyncio.Event()
+    relaying, stop = asyncio.Event(), asyncio.Event()
+
+    async def slow_close(code, reason):
+        closing.set()
+        await closed.wait()
+
+    async def callback(reason):
+        assert reason == "replaced"
+        notified.set()
+        await release.wait()
+
+    async def receive():
+        relaying.set()
+        await stop.wait()
+        return {"type": "websocket.disconnect"}
+
+    old, new = FakeSocket(), FakeSocket()
+    old.close = slow_close
+    await _register_with_engine(registry, old, callback)
+    new.scope = {}
+    new.headers = {"origin": "chrome-extension://allowed"}
+    new.receive = receive
+    settings = app.dependency_overrides[get_settings]()
+    task = asyncio.create_task(bridge.browser_bridge_ws(new, "t", settings))
+    try:
+        await asyncio.wait_for(closing.wait(), 2)
+        new.accept.assert_not_awaited()
+        await asyncio.wait_for(notified.wait(), 2)
+        new.accept.assert_not_awaited()
+        assert registry.connection_for(SCHOOL, MEMBER_A) is None
+        release.set()
+        await asyncio.wait_for(relaying.wait(), 2)
+        new.accept.assert_awaited_once()
+        assert registry.connection_for(SCHOOL, MEMBER_A).plugin is new
+    finally:
+        closed.set()
+        release.set()
+        stop.set()
+        await asyncio.wait_for(task, 2)
+
+
 @pytest.mark.asyncio
 async def test_registry_replaces_only_same_person_and_calls_disconnect_once() -> None:
     registry = bridge.BrowserBridgeRegistry()
@@ -80,11 +200,10 @@ async def test_registry_replaces_only_same_person_and_calls_disconnect_once() ->
     one = FakeSocket()
     two = FakeSocket()
     other = FakeSocket()
-    await registry.register(ticket(MEMBER_A), one, lambda reason: calls.append((MEMBER_A, reason)))
-    await registry.register(ticket(MEMBER_B), other, lambda reason: calls.append((MEMBER_B, reason)))
-    replacement = await registry.register(
-        ticket(MEMBER_A), two, lambda reason: calls.append((MEMBER_A, reason))
-    )
+    await _register_with_engine(registry, one, lambda reason: calls.append((MEMBER_A, reason)))
+    await _register_with_engine(registry, other, lambda r: calls.append((MEMBER_B, r)), MEMBER_B)
+    replacement = await registry.register(ticket(MEMBER_A), two)
+    await asyncio.wait_for(one.close_sent.wait(), 2)
     assert one.closed and "replaced" in one.closed[0][1]
     assert other.closed == []
     assert registry.connection_for(SCHOOL, MEMBER_A).plugin is two
@@ -98,7 +217,7 @@ async def test_plugin_disconnect_marks_record_and_notifies_once() -> None:
     registry = bridge.BrowserBridgeRegistry()
     plugin = FakeSocket()
     reasons: list[str] = []
-    record = await registry.register(ticket(MEMBER_A), plugin, reasons.append)
+    record = await _register_with_engine(registry, plugin, reasons.append)
     await registry.plugin_disconnected(record, "network_lost")
     await registry.plugin_disconnected(record, "network_lost_again")
     assert record.state == "disconnected"
@@ -130,9 +249,10 @@ async def test_engine_disconnect_closes_plugin_and_cannot_reconnect() -> None:
     plugin = FakeSocket()
     engine = FakeSocket()
     reasons: list[str] = []
-    record = await registry.register(ticket(MEMBER_A), plugin, reasons.append)
+    record = await registry.register(ticket(MEMBER_A), plugin)
     attached, error = await registry.attach_engine(record.connection_id, SCHOOL, MEMBER_A, engine)
     assert attached is record and error is None
+    assert registry.set_disconnect_callback(record.connection_id, engine, reasons.append)
     await registry.engine_disconnected(record, engine, "engine_closed")
     assert record.state == "disconnected"
     assert plugin.closed == [(4002, "bridge.engine_closed")]
@@ -147,9 +267,10 @@ async def test_plugin_send_failure_closes_plugin_and_marks_connection_disconnect
     plugin = FakeSocket()
     engine = FailingSocket()
     reasons: list[str] = []
-    record = await registry.register(ticket(MEMBER_A), plugin, reasons.append)
+    record = await registry.register(ticket(MEMBER_A), plugin)
     attached, error = await registry.attach_engine(record.connection_id, SCHOOL, MEMBER_A, engine)
     assert attached is record and error is None
+    assert registry.set_disconnect_callback(record.connection_id, engine, reasons.append)
     await registry.activate_engine(record, engine)
     await registry.queue_plugin_message(record, {"type": "websocket.receive", "text": "x"})
     assert record.engine is None
@@ -166,9 +287,10 @@ async def test_queued_send_failure_closes_plugin_and_notifies_once() -> None:
     plugin = FakeSocket()
     engine = FailingAfterFirstSocket()
     reasons: list[str] = []
-    record = await registry.register(ticket(MEMBER_A), plugin, reasons.append)
+    record = await registry.register(ticket(MEMBER_A), plugin)
     attached, error = await registry.attach_engine(record.connection_id, SCHOOL, MEMBER_A, engine)
     assert attached is record and error is None
+    assert registry.set_disconnect_callback(record.connection_id, engine, reasons.append)
     await registry.queue_plugin_message(record, {"type": "websocket.receive", "text": "x"})
     await registry.queue_plugin_message(record, {"type": "websocket.receive", "text": "y"})
     await registry.activate_engine(record, engine)
@@ -186,12 +308,13 @@ async def test_replacement_callback_failure_does_not_revive_old_record() -> None
     async def fail(_reason: str) -> None:
         raise RuntimeError("callback failed")
 
-    old = await registry.register(ticket(MEMBER_A), old_plugin, fail)
+    old = await _register_with_engine(registry, old_plugin, fail)
     with pytest.raises(RuntimeError, match="callback failed"):
         await registry.register(ticket(MEMBER_A), new_plugin)
     assert old.state == "replaced"
     assert registry.get(old.connection_id) is old
     assert registry.connection_for(SCHOOL, MEMBER_A) is None
+    new_plugin.accept.assert_not_awaited()
     assert new_plugin.closed == [(4003, "bridge.registration_failed")]
 
 
@@ -205,7 +328,7 @@ async def test_replacement_not_available_until_old_callback_succeeds(monkeypatch
         await release.wait()
         raise RuntimeError("callback failed")
 
-    old = await registry.register(ticket(MEMBER_A), FakeSocket(), fail)
+    old = await _register_with_engine(registry, FakeSocket(), fail)
     monkeypatch.setattr(bridge.secrets, "token_urlsafe", Mock(side_effect=["new-id", "other-id"]))
     replacement = asyncio.create_task(registry.register(ticket(MEMBER_A), FakeSocket()))
     await asyncio.wait_for(started.wait(), timeout=2)
@@ -233,14 +356,18 @@ async def test_plugin_send_disconnect_closes_engine_before_notification(monkeypa
         "x-pico-school-id": SCHOOL,
         "x-pico-membership-id": MEMBER_A,
     }
-    engine.accept = AsyncMock()
     engine.receive = AsyncMock(return_value={"type": "websocket.receive", "text": "command"})
     calls = []
 
     async def callback(reason: str) -> None:
         calls.append((reason, list(engine.closed)))
 
-    record = await bridge.registry.register(ticket(MEMBER_A), plugin, callback)
+    record = await bridge.registry.register(ticket(MEMBER_A), plugin)
+
+    async def accept():
+        assert bridge.registry.set_disconnect_callback(record.connection_id, engine, callback)
+
+    engine.accept = accept
     await bridge.browser_bridge_cdp(engine, record.connection_id)
     await bridge.registry.plugin_disconnected(record, "disconnected")
     assert calls == [("disconnected", [(4000, "browser plugin disconnected")])]
@@ -253,9 +380,10 @@ async def test_ended_record_releases_sockets_callback_and_frames(end: str) -> No
     registry = bridge.BrowserBridgeRegistry()
     engine = FakeSocket()
     calls = []
-    record = await registry.register(ticket(MEMBER_A), FakeSocket(), calls.append)
+    record = await registry.register(ticket(MEMBER_A), FakeSocket())
     await registry.queue_plugin_message(record, {"text": "early"})
     await registry.attach_engine(record.connection_id, SCHOOL, MEMBER_A, engine)
+    assert registry.set_disconnect_callback(record.connection_id, engine, calls.append)
     if end == "plugin":
         await registry.plugin_disconnected(record, "disconnected")
     elif end == "engine":
@@ -453,6 +581,38 @@ def test_origin_and_empty_configuration_are_fail_closed(monkeypatch: pytest.Monk
         with pytest.raises(WebSocketDisconnect) as denied:
             socket.receive_text()
         assert denied.value.code == 4403
+
+
+@pytest.mark.parametrize("origin", ["https://teacher.test", "chrome-extension://other"])
+def test_mixed_origin_list_only_admits_listed_extensions(monkeypatch, origin) -> None:
+    app, client = _test_app(monkeypatch)
+    settings = app.dependency_overrides[get_settings]()
+    settings.pico_browser_extension_origins = "chrome-extension://allowed,https://teacher.test"
+    consume = AsyncMock(return_value=ticket(MEMBER_A))
+    monkeypatch.setattr(bridge, "consume_browser_ticket", consume)
+    with pytest.raises(WebSocketDisconnect) as denied, client.websocket_connect(
+        "/v1/browser-bridge/ws?ticket=t", headers={"origin": origin}
+    ):
+        pytest.fail("unexpected handshake")
+    assert denied.value.reason.startswith("auth.origin_denied:")
+    consume.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "detail,error", [("unexpected", TypeError), ({"code": "auth.expired"}, KeyError)]
+)
+async def test_malformed_ticket_error_is_not_masked(monkeypatch, detail, error) -> None:
+    app, _ = _test_app(monkeypatch)
+    plugin = FakeSocket()
+    plugin.scope = {}
+    plugin.headers = {"origin": "chrome-extension://allowed"}
+    monkeypatch.setattr(
+        bridge, "consume_browser_ticket", AsyncMock(side_effect=HTTPException(401, detail))
+    )
+    with pytest.raises(error):
+        await bridge.browser_bridge_ws(plugin, "t", app.dependency_overrides[get_settings]())
+    plugin.accept.assert_not_awaited()
 
 
 def test_cdp_relay_is_raw_and_engine_closure_ends_connection(monkeypatch: pytest.MonkeyPatch) -> None:
