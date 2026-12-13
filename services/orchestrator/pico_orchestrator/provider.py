@@ -721,11 +721,11 @@ def _responses_completed_text(event: object) -> str:
 
 
 def _responses_completed_usage(event: object) -> dict | None:
-    """Official Responses ``response.completed`` usage — native, not char/4."""
+    """Native Responses usage, including output spent on an incomplete reply."""
     et = getattr(event, "type", None)
     if et is None and isinstance(event, dict):
         et = event.get("type")
-    if et != "response.completed":
+    if et not in {"response.completed", "response.incomplete"}:
         return None
     body = getattr(event, "response", None)
     if body is None and isinstance(event, dict):
@@ -755,6 +755,7 @@ async def _iter_openai_responses(
     max_tokens: int,
     thinking: bool | None,
     usage_out: dict | None = None,
+    finish_out: dict | None = None,
     purpose: str = "direct",
     require_completed: bool = False,
 ) -> AsyncIterator[str]:
@@ -790,7 +791,7 @@ async def _iter_openai_responses(
             etype = event.get("type") if isinstance(event, dict) else getattr(event, "type", None)
             if etype == "response.completed":
                 saw_completed = True
-            elif require_completed and etype in {"response.failed", "response.incomplete"}:
+            elif etype in {"response.failed", "response.incomplete"}:
                 resp_obj = (
                     event.get("response")
                     if isinstance(event, dict)
@@ -806,7 +807,14 @@ async def _iter_openai_responses(
                     or (event.get("error") if isinstance(event, dict) else getattr(event, "error", None))
                     or etype
                 )
-                raise RuntimeError(f"模型调用失败：{etype}: {str(detail)[:200]}")
+                if etype == "response.failed" or require_completed:
+                    raise RuntimeError(f"模型调用失败：{etype}: {str(detail)[:200]}")
+                reason = (
+                    detail.get("reason") if isinstance(detail, dict)
+                    else getattr(detail, "reason", None)
+                )
+                if reason == "max_output_tokens" and finish_out is not None:
+                    finish_out["finish_reason"] = "length"
             usage = _responses_completed_usage(event)
             if usage:
                 _apply_usage_out(usage_out, usage)
@@ -974,6 +982,7 @@ async def stream_chat(
                     max_tokens=max_tokens,
                     thinking=think,
                     usage_out=usage_out,
+                    finish_out=finish_out,
                     require_completed=verify_lane,
                 ):
                     yield piece

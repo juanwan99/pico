@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from app import db as db_mod
@@ -11,8 +13,10 @@ from app.auth import issue_test_token
 from app.main import app
 from app.rate_limit import get_chat_admission
 from app.settings import get_settings
-from httpx import ASGITransport, AsyncClient
-from pico_orchestrator import provider, runtime, upstream
+from httpx import ASGITransport, AsyncClient, Request
+from openai import APIConnectionError
+from pico_orchestrator import pi_runtime, provider, runtime, upstream
+from pico_orchestrator.page_mutations import PageMutationBook
 from pico_orchestrator.pi_runtime import _failed_result
 from pico_orchestrator.run_types import RunResult
 from pico_orchestrator.user_errors import user_message_for_error
@@ -382,3 +386,250 @@ def test_failure_response_owner_and_retryability_are_shared() -> None:
     assert set(body["error"]) == {"code", "retryable", "owner", "message", "detail", "type"}
     assert body["error"]["owner"] == "budget_limit"
     assert body["error"]["retryable"] is False
+
+
+@pytest.mark.parametrize("cancel", [True, False])
+async def test_sidebar_cancel_after_proposal(client, monkeypatch, cancel):
+    async def propose(*, caps, run_id, **_kwargs):
+        book = PageMutationBook(caps.page_affordances)
+        assert book.propose({"affordanceId": "shell.nav", "params": {"tab": "home"}})["direct"]
+        if cancel:
+            stopped = await client.post(f"/v1/runs/{run_id}/cancel")
+            assert stopped.json()["run"]["status"] == "cancelled"
+        return RunResult(
+            status="succeeded",
+            final_text="已跳转",
+            page_mutations=book.mutations,
+            change_proposal=book.change_proposal(),
+            token_usage={"completion_tokens": 17},
+        )
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", propose)
+    response = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "pico-fast",
+            "stream": True,
+            "messages": [
+                {"role": "system", "content": openai_compat.EDU_SIDEBAR_MARK},
+                {"role": "user", "content": "回到首页"},
+            ],
+            "metadata": {"affordances": [{"id": "shell.nav", "direct": True}]},
+        },
+    )
+    chunks = _sse_payloads(response)
+    async with db_mod.session_factory()() as session:
+        run = await session.scalar(select(db_mod.RunRow))
+        assert run.status == ("cancelled" if cancel else "succeeded")
+        assert json.loads(run.token_usage_json)["completion_tokens"] == 17
+    assert not _error_chunks(response)
+    assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+    assert response.text.endswith("data: [DONE]\n\n")
+    if cancel:
+        assert chunks[-1]["pico_mutations"] == []
+        assert all("content" not in c["choices"][0]["delta"] for c in chunks)
+    else:
+        assert chunks[-1]["pico_mutations"][0]["affordanceId"] == "shell.nav"
+        assert "已跳转" in response.text
+
+
+def _responses(monkeypatch, events):
+    cfg = provider.ProviderConfig("deepseek", "test", "", "gpt-test")
+    monkeypatch.setattr(provider, "resolve_provider", lambda: cfg)
+
+    async def create(*, max_output_tokens, **_kwargs):
+        stream = MagicMock()
+        stream.__aiter__.return_value = events(max_output_tokens)
+        stream.close = AsyncMock()
+        return stream
+
+    monkeypatch.setattr(
+        provider,
+        "_llm_client",
+        lambda _: SimpleNamespace(
+            responses=SimpleNamespace(create=create),
+        ),
+    )
+
+
+async def test_responses_failed_after_text(client, monkeypatch):
+    _responses(
+        monkeypatch,
+        lambda _: [
+            {"type": "response.output_text.delta", "delta": "第一段"},
+            {"type": "response.failed", "response": {"error": {"message": "server_error"}}},
+        ],
+    )
+    response = await _chat(client, direct=True)
+    other = await _chat(client, direct=True, stream=False)
+    assert _sse_payloads(response)[1]["choices"][0]["delta"]["content"] == "第一段"
+    (chunk,) = _error_chunks(response)
+    assert other.status_code == 502 and "response.failed" in other.json()["error"]["detail"]
+    assert chunk["pico_error"] == _machine_fields(other)
+    assert chunk["choices"][0]["delta"]["content"] == "【错误】" + other.json()["error"]["message"]
+    async with db_mod.session_factory()() as session:
+        assert list(await session.scalars(select(db_mod.RunRow.status))) == ["failed", "failed"]
+
+
+@pytest.mark.parametrize("exhausted", [True, False])
+async def test_responses_incomplete_usage(client, monkeypatch, exhausted):
+    def events(limit):
+        spent = limit if exhausted else 10
+        return [
+            SimpleNamespace(
+                type="response.incomplete",
+                response=SimpleNamespace(
+                    incomplete_details=SimpleNamespace(reason="max_output_tokens"),
+                    usage=SimpleNamespace(
+                        input_tokens=7,
+                        output_tokens=spent,
+                        output_tokens_details={"reasoning_tokens": spent},
+                    ),
+                ),
+            )
+        ]
+
+    _responses(monkeypatch, events)
+    response = await _chat(client, direct=True)
+    other = await _chat(client, direct=True, stream=False)
+    (chunk,) = _error_chunks(response)
+    assert (
+        chunk["pico_error"]
+        == _machine_fields(other)
+        == {
+            "code": "output_exhausted" if exhausted else "empty_output",
+            "retryable": not exhausted,
+            "owner": "model_upstream",
+        }
+    )
+    assert _sse_payloads(response)[-1]["choices"][0]["finish_reason"] == "length"
+    async with db_mod.session_factory()() as session:
+        runs = list(await session.scalars(select(db_mod.RunRow)))
+        assert len(runs) == 2
+        for run in runs:
+            usage = json.loads(run.token_usage_json)
+            assert run.status == "failed"
+            assert usage["completion_tokens"] == usage["reasoning_tokens"] > 0
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("empty", [True, False])
+async def test_hosted_empty_or_connection_error(client, monkeypatch, stream, empty):
+    monkeypatch.setattr(runtime, "_PI_IMPL", pi_runtime.run_pi_agent)
+    cfg = provider.ProviderConfig("deepseek", "test", "", "test")
+    monkeypatch.setattr(pi_runtime, "resolve_provider", lambda: cfg)
+    monkeypatch.setattr(pi_runtime, "_llm_client", lambda _: None)
+    message = SimpleNamespace(content="", tool_calls=[])
+    call = AsyncMock(return_value=SimpleNamespace(choices=[SimpleNamespace(message=message)]))
+    if not empty:
+        call.side_effect = APIConnectionError(request=Request("POST", "https://example.org"))
+    monkeypatch.setattr(pi_runtime, "call_once", call)
+    response = await _chat(client, stream=stream)
+    call.assert_awaited_once()
+    if stream:
+        (chunk,) = _error_chunks(response)
+        fields = chunk["pico_error"]
+        text = chunk["choices"][0]["delta"]["content"]
+        assert chunk == _sse_payloads(response)[1]
+    else:
+        assert response.status_code == 502
+        fields = _machine_fields(response)
+        text = response.json()["error"]["message"]
+    assert fields == {
+        "code": "empty_output" if empty else "upstream_error",
+        "owner": "model_upstream" if empty else "infra",
+        "retryable": empty,
+    }
+    if empty:
+        assert text == (
+            "这次没有生成可见回复。请再试一次。" if stream else "这次没有返回内容，请再发一次。"
+        )
+    else:
+        assert text == "这次没连上，请检查网络或稍后重试。"
+    async with db_mod.session_factory()() as session:
+        assert await session.scalar(select(db_mod.RunRow.status)) == "failed"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_file_without_text_is_not_empty(client, monkeypatch, stream):
+    async def deliver(*, principal, artifact_store, **_kwargs):
+        await artifact_store.write(principal, title="教案.md", content="教学目标", kind="file")
+        return RunResult(status="succeeded", final_text="")
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", deliver)
+    response = await _chat(client, stream=stream)
+    assert response.status_code == 200 and not _error_chunks(response)
+    async with db_mod.session_factory()() as session:
+        assert await session.scalar(select(db_mod.RunRow.status)) == "succeeded"
+
+
+@pytest.mark.parametrize("outcome", ["exception", "empty", "success"])
+async def test_direct_nonstream_cancel(client, monkeypatch, outcome):
+    async def late_reply(*_args, **_kwargs):
+        stopped = await client.post(f"/v1/runs/{upstream.CALLER.get().run_id}/cancel")
+        assert stopped.json()["run"]["status"] == "cancelled"
+        if outcome == "exception":
+            raise RuntimeError("upstream failed")
+        if outcome == "success":
+            yield "迟到的回答"
+
+    monkeypatch.setattr(provider, "stream_chat", late_reply)
+    response = await _chat(client, direct=True, stream=False)
+    assert response.status_code == 409
+    assert _machine_fields(response) == {
+        "code": "run_cancelled",
+        "owner": "teacher_cancel",
+        "retryable": False,
+    }
+    assert response.json()["error"]["detail"] == ""
+
+
+@pytest.mark.parametrize("reason", ["max_output_tokens", "content_filter"])
+async def test_responses_incomplete_reason(client, monkeypatch, reason):
+    _responses(
+        monkeypatch,
+        lambda limit: [
+            {
+                "type": "response.incomplete",
+                "response": {
+                    "incomplete_details": {"reason": reason},
+                    "usage": {"input_tokens": 7, "output_tokens": limit},
+                },
+            }
+        ],
+    )
+    response = await _chat(client, direct=True)
+    (chunk,) = _error_chunks(response)
+    assert chunk["pico_error"]["retryable"] is (reason != "max_output_tokens")
+    async with db_mod.session_factory()() as session:
+        usage = await session.scalar(select(db_mod.RunRow.token_usage_json))
+        assert json.loads(usage)["prompt_tokens"] == 7
+
+
+@pytest.mark.parametrize("raised", [True, False])
+async def test_event_code_does_not_change_appended_text(client, monkeypatch, raised):
+    raw = "Pi agent model error (APIConnectionError)"
+
+    async def fail(*, emit, **_kwargs):
+        await emit("message.stream", {"text": "第一段"})
+        await emit("run.status", {"status": "failed", "code": "pi.runtime_error"})
+        if raised:
+            raise RuntimeError(raw)
+        return RunResult(status="failed", final_text="第一段", error=raw)
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", fail)
+    (chunk,) = _error_chunks(await _chat(client))
+    assert chunk["pico_error"]["owner"] == "infra"
+    assert chunk["choices"][0]["delta"]["content"].strip() == "【错误】" + user_message_for_error(
+        raw
+    )
+
+
+async def test_blank_final_text_has_one_error_on_original_prompt(client, monkeypatch):
+    response = await _compat_stream(
+        client, monkeypatch, RunResult(status="succeeded", final_text="  \n")
+    )
+    (chunk,) = _error_chunks(response)
+    assert chunk == _sse_payloads(response)[1]
+    assert chunk["pico_error"]["code"] == "empty_output"
+    assert chunk["choices"][0]["delta"]["content"] == "这次没有生成可见回复。请再试一次。"
