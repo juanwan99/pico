@@ -35,10 +35,12 @@ from pico_orchestrator.sse_keepalive import (
     SSE_STREAM_HEADERS,
     iter_with_idle_ticks,
 )
+from pico_orchestrator.true_pi.events import EMPTY_RESPONSE_ERROR
 from pico_orchestrator.usage_hook import entry_of, use_entry_of
 from pico_orchestrator.user_errors import (
     FAIL_CODES,
     OWNER_MODEL,
+    enrich_fail_payload,
     is_wall_timeout_code,
     user_message_for_error,
 )
@@ -1088,6 +1090,8 @@ async def _finalize_run(
     token_usage: dict[str, Any] | None = None,
     bill_to: str | None = None,
     backend_model: str | None = None,
+    failed_status_event: dict[str, Any] | None = None,
+    claimed_out: dict[str, bool] | None = None,
 ) -> RunRow | None:
     """Return the ledger outcome, including a stop that won the terminal update."""
     from sqlalchemy import case, select, update
@@ -1130,6 +1134,8 @@ async def _finalize_run(
             .values(**values)
         )
         if claimed.rowcount != 1:
+            if claimed_out is not None:
+                claimed_out["won"] = False
             await session.rollback()
             from app.run_service import bill_stopped_run
 
@@ -1166,6 +1172,14 @@ async def _finalize_run(
                 run_id,
                 "run.status",
                 {"status": "cancelled"},
+                commit=False,
+            )
+        elif status == "failed" and failed_status_event is not None:
+            await append_event(
+                session,
+                run_id,
+                "run.status",
+                enrich_fail_payload(failed_status_event),
                 commit=False,
             )
 
@@ -1379,6 +1393,8 @@ async def _finalize_run(
                     await append_event(session, run_id, "message.final", payload, commit=False)
 
         await session.commit()
+        if claimed_out is not None:
+            claimed_out["won"] = True
 
         # #1175 PR-3: succeeded + conversation bound to a school field →
         # page/material artifacts land as grey drafts. Background, never flips the run.
@@ -1554,7 +1570,11 @@ def _failure_code(error: str | None, *, status: str, empty: bool = False) -> tup
         return 409, "run_cancelled", False
     if error == _EXHAUSTED_OUTPUT:
         return 502, "output_exhausted", False
-    if empty or error == _EMPTY_OUTPUT:
+    if (
+        empty
+        or error in (_EMPTY_OUTPUT, EMPTY_RESPONSE_ERROR)
+        or "empty model response" in low
+    ):
         return 502, "empty_output", True
     if any(mark in low for mark in _TIMEOUT_MARKS):
         return 504, "upstream_timeout", True
@@ -1595,9 +1615,11 @@ def _pico_error_extra(
 def _failure_message(error: str | None, run_code: str | None = None) -> str:
     if error == _EXHAUSTED_OUTPUT:
         return "模型把这次的额度都用在推理上，没写出内容；原样再问也一样。"
+    if run_code:
+        return user_message_for_error(error, code=run_code)
     if not error or error == _EMPTY_OUTPUT:
         return "这次没有返回内容，请再发一次。"
-    return user_message_for_error(error, code=run_code)
+    return user_message_for_error(error)
 
 
 def _failure_response(
@@ -2273,9 +2295,20 @@ async def chat_completions(
 
             async with session_factory()() as session:
                 if not await run_has_deliverable(session, run_id):
-                    result.status, result.error = "failed", _EMPTY_OUTPUT
+                    result.status, result.error = "failed", EMPTY_RESPONSE_ERROR
                     result.final_text, result.code = "", "pi.empty_response"
                     empty_response_reclassified = True
+        claimed: dict[str, bool] = {}
+        failed_status_event = (
+            {
+                "status": "failed",
+                "code": "pi.empty_response",
+                "reason": result.error,
+                "runtime": "fail-closed",
+            }
+            if empty_response_reclassified
+            else None
+        )
         run = await _finalize_run(
             run_id,
             status=result.status,
@@ -2287,27 +2320,13 @@ async def chat_completions(
             change_proposal=getattr(result, "change_proposal", None),
             token_usage=getattr(result, "token_usage", None),
             bill_to=_bill_to_for_turn(principal),
+            failed_status_event=failed_status_event,
+            claimed_out=claimed,
         )
         if run is not None:
-            if result.status != run.status:
+            if not claimed.get("won") or result.status != run.status:
                 result.code = None
             result.status, result.error = run.status, run.error
-            if empty_response_reclassified and run.status == "failed":
-                async with session_factory()() as session:
-                    await append_event(
-                        session,
-                        run_id,
-                        "run.status",
-                        {
-                            "status": "failed",
-                            "code": "pi.empty_response",
-                            "reason": _EMPTY_OUTPUT,
-                            "user_message": _failure_message(
-                                _EMPTY_OUTPUT, "pi.empty_response"
-                            ),
-                            "runtime": "fail-closed",
-                        },
-                    )
         if result.status != "failed":
             return None
         code = result.code
@@ -3264,7 +3283,7 @@ async def chat_completions(
                             text = getattr(result, "error", None) or ""
                         if not str(text).strip():
                             text = user_message_for_error(
-                                "Pi agent received empty model response",
+                                EMPTY_RESPONSE_ERROR,
                                 code="pi.empty_response",
                             )
                         # small pieces if only final blob

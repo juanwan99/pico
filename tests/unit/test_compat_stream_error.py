@@ -19,7 +19,8 @@ from pico_orchestrator import pi_runtime, provider, runtime, upstream
 from pico_orchestrator.page_mutations import PageMutationBook
 from pico_orchestrator.pi_runtime import _failed_result
 from pico_orchestrator.run_types import RunResult
-from pico_orchestrator.user_errors import user_message_for_error
+from pico_orchestrator.true_pi.events import EMPTY_RESPONSE_ERROR
+from pico_orchestrator.user_errors import FAIL_CODES, enrich_fail_payload, user_message_for_error
 from sqlalchemy import select
 
 
@@ -549,13 +550,15 @@ async def test_hosted_empty_or_connection_error(client, monkeypatch, stream, emp
         "retryable": empty,
     }
     if empty:
-        assert text == (
-            "这次没有生成可见回复。请再试一次。" if stream else "这次没有返回内容，请再发一次。"
-        )
+        assert text == FAIL_CODES["pi.empty_response"].text
     else:
         assert text == "这次没连上，请检查网络或稍后重试。"
     async with db_mod.session_factory()() as session:
-        assert await session.scalar(select(db_mod.RunRow.status)) == "failed"
+        run = await session.scalar(select(db_mod.RunRow))
+        assert run.status == "failed"
+        if empty:
+            assert run.error == EMPTY_RESPONSE_ERROR
+            assert user_message_for_error(run.error) == FAIL_CODES["pi.empty_response"].text
 
 
 @pytest.mark.parametrize("stream", [True, False])
@@ -664,11 +667,152 @@ async def test_empty_hosted_turn_writes_failed_terminal_event(client, monkeypatc
     assert response.status_code == 200
     async with db_mod.session_factory()() as session:
         run = await session.scalar(select(db_mod.RunRow))
-        events = list(await session.scalars(select(db_mod.EventRow).where(db_mod.EventRow.run_id == run.id)))
+        events = list(
+            await session.scalars(select(db_mod.EventRow).where(db_mod.EventRow.run_id == run.id))
+        )
     assert run.status == "failed"
+    assert run.error == EMPTY_RESPONSE_ERROR
     failed = [json.loads(event.payload_json) for event in events if event.type == "run.status"]
-    assert any(item.get("code") == "pi.empty_response" for item in failed)
-    assert "这次没有生成可见回复" in response.text
+    (empty_ev,) = [item for item in failed if item.get("code") == "pi.empty_response"]
+    want = FAIL_CODES["pi.empty_response"]
+    assert empty_ev["status"] == "failed"
+    assert empty_ev["reason"] == EMPTY_RESPONSE_ERROR
+    assert empty_ev["runtime"] == "fail-closed"
+    assert empty_ev["retryable"] is want.retryable
+    assert empty_ev["owner"] == want.owner
+    assert empty_ev["user_message"] == want.text
+    assert want.text in response.text
+    tasks = (await client.get("/v1/tasks")).json()["tasks"]
+    assert len(tasks) == 1
+    latest = tasks[0]["latest_run"]
+    assert latest["code"] == "pi.empty_response"
+    assert latest["user_message"] == want.text
+    assert "empty model output" not in latest["user_message"]
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_direct_pi_empty_response_maps_to_empty_output(client, monkeypatch, stream):
+    assert openai_compat._failure_code(EMPTY_RESPONSE_ERROR, status="failed") == (
+        502,
+        "empty_output",
+        True,
+    )
+
+    async def empty_fail(*, emit, **_kwargs):
+        await emit(
+            "run.status",
+            enrich_fail_payload(
+                {
+                    "status": "failed",
+                    "code": "pi.empty_response",
+                    "reason": EMPTY_RESPONSE_ERROR,
+                }
+            ),
+        )
+        return RunResult(
+            status="failed",
+            final_text="",
+            error=EMPTY_RESPONSE_ERROR,
+            code="pi.empty_response",
+        )
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", empty_fail)
+    response = await _chat(client, stream=stream)
+    want = FAIL_CODES["pi.empty_response"]
+    if stream:
+        (chunk,) = _error_chunks(response)
+        fields = chunk["pico_error"]
+        text = chunk["choices"][0]["delta"]["content"]
+    else:
+        assert response.status_code == 502
+        fields = _machine_fields(response)
+        text = response.json()["error"]["message"]
+    assert fields == {
+        "code": "empty_output",
+        "retryable": want.retryable,
+        "owner": want.owner,
+    }
+    assert text == want.text
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_empty_reclassify_does_not_overwrite_prior_failed_run(client, monkeypatch, stream):
+    async def raced_empty(*, run_id, **_kwargs):
+        async with db_mod.session_factory()() as session:
+            run = await session.get(db_mod.RunRow, run_id)
+            run.status = "failed"
+            run.error = "runner box killed"
+            await db_mod.append_event(
+                session,
+                run_id,
+                "run.status",
+                enrich_fail_payload(
+                    {
+                        "status": "failed",
+                        "code": "runner.box_killed",
+                        "reason": "runner box killed",
+                    }
+                ),
+                commit=False,
+            )
+            await session.commit()
+        return RunResult(status="succeeded", final_text="")
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", raced_empty)
+    response = await _chat(client, stream=stream)
+    async with db_mod.session_factory()() as session:
+        run = await session.scalar(select(db_mod.RunRow))
+        events = list(
+            await session.scalars(select(db_mod.EventRow).where(db_mod.EventRow.run_id == run.id))
+        )
+    status_events = [json.loads(ev.payload_json) for ev in events if ev.type == "run.status"]
+    assert [ev.get("code") for ev in status_events] == ["runner.box_killed"]
+    assert run.status == "failed" and run.error == "runner box killed"
+    if stream:
+        (chunk,) = _error_chunks(response)
+        fields = chunk["pico_error"]
+        text = chunk["choices"][0]["delta"]["content"]
+    else:
+        assert response.status_code == 502
+        fields = _machine_fields(response)
+        text = response.json()["error"]["message"]
+    assert fields == {
+        "code": "upstream_error",
+        "retryable": False,
+        "owner": "infra",
+    }
+    assert FAIL_CODES["pi.empty_response"].text not in text
+    assert user_message_for_error("runner box killed") in text
+    tasks = (await client.get("/v1/tasks")).json()["tasks"]
+    assert tasks[0]["latest_run"]["code"] == "runner.box_killed"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_empty_reclassify_does_not_append_event_after_cancel(client, monkeypatch, stream):
+    async def cancelled_empty(*, run_id, **_kwargs):
+        stopped = await client.post(f"/v1/runs/{run_id}/cancel")
+        assert stopped.json()["run"]["status"] == "cancelled"
+        return RunResult(status="succeeded", final_text="")
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", cancelled_empty)
+    response = await _chat(client, stream=stream)
+    async with db_mod.session_factory()() as session:
+        run = await session.scalar(select(db_mod.RunRow))
+        events = list(
+            await session.scalars(select(db_mod.EventRow).where(db_mod.EventRow.run_id == run.id))
+        )
+    status_events = [json.loads(ev.payload_json) for ev in events if ev.type == "run.status"]
+    assert all(ev.get("code") != "pi.empty_response" for ev in status_events)
+    assert run.status == "cancelled"
+    if stream:
+        assert not _error_chunks(response)
+    else:
+        assert response.status_code == 409
+        assert _machine_fields(response) == {
+            "code": "run_cancelled",
+            "retryable": False,
+            "owner": "teacher_cancel",
+        }
 
 
 async def test_artifact_markdown_without_real_artifact_is_failed(client, monkeypatch):
