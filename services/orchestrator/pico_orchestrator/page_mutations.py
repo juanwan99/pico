@@ -176,6 +176,10 @@ class PageMutationBook:
                 name = hand_command.get("name")
                 command_params = hand_command.get("params")
                 command_params = command_params if isinstance(command_params, dict) else {}
+            elif isinstance(hand_command, str):
+                name = hand_command
+                command_params = row.get("params")
+                command_params = command_params if isinstance(command_params, dict) else {}
             else:
                 continue
             if name != command:
@@ -253,7 +257,13 @@ class PageMutationBook:
                 continue
 
             merged = self._merged_action_params(action)
-            missing = [k for k in _required_keys(hand) if not str(merged.get(k) or "").strip()]
+            missing = [
+                k
+                for k in _required_keys(hand)
+                if k not in merged
+                or merged[k] is None
+                or (isinstance(merged[k], str) and not merged[k].strip())
+            ]
             if missing:
                 results.append(
                     {

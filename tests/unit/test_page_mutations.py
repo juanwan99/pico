@@ -106,6 +106,18 @@ def _action_book() -> PageMutationBook:
     return PageMutationBook(affordances=normalize_affordances(ACTION_HANDS))
 
 
+def test_new_action_matches_flattened_hand_shape() -> None:
+    flat_hand = {
+        **ACTION_HANDS[0],
+        "command": "ctl.click",
+        "params": {"object": "button", "action": "submit"},
+    }
+    book = PageMutationBook(affordances=normalize_affordances([flat_hand]))
+    out = book.propose({"actions": [_click()]})
+    assert out["staged"] == 1
+    assert book.proposal_call() == {"tool": TOOL_NAME, "actions": [_click()]}
+
+
 def _click(key: str = "click-1") -> dict[str, object]:
     return {
         "command": "ctl.click",
@@ -201,6 +213,7 @@ def test_action_contract_definitions_match_edu_core() -> None:
             encoding="utf-8"
         )
     )
+    assert schema["properties"]["actions"]["items"] == {"$ref": "#/$defs/action"}
     assert schema["$defs"]["text"] == {
         "type": "string",
         "minLength": 1,
@@ -458,6 +471,8 @@ def _without(action: dict, field: str) -> dict:
         ({**_table(), "params": {"cells": [{"row": 2, "field": "name", "value": "英语"}]}}, None),
         ({**_click(), "rows": ["r1"]}, None),
         ({**_click(), "params": {"rows": ["r1"]}}, None),
+        ({**_click(), "params": {"rows": "6"}}, None),
+        ({**_click(), "params": {"rows": 6}}, None),
         ({**_click(), "params": {"rows": 6, "cols": 5}}, None),
         ({**_click(), "action": "required", "params": {"reason": "申请"}}, None),
         *[({**_click(), k: "x"}, "Additional properties are not allowed")
@@ -468,10 +483,6 @@ def _without(action: dict, field: str) -> dict:
         ({**_fill(), "params": {"cells": []}}, "cells 不能同时"),
         (_without(_click(), "action"), "action"),
         ({**_click(), "rows": [{}]}, "rows[0]"),
-        *[({**_click(), "params": {"rows": bad}}, "params.rows")
-          for bad in ({"id": "r1"}, "r1", True, None)],
-        ({**_click(), "params": {"rows": [{}]}}, "params.rows[0]"),
-        ({**_click(), "params": {"rows": ["r1", " "]}}, "params.rows[1]"),
         *[({**make(), "rows": [bad]}, "rows[0]") for make in (_click, _table) for bad in (1, "")],
         (_without(_fill(), "cells"), "cells"),
         ({**_without(_fill(), "cells"), "params": {"cells": []}}, "cells"),
@@ -530,6 +541,25 @@ def test_new_and_old_arguments_cannot_be_mixed(field: str) -> None:
     with pytest.raises(ToolError) as extra:
         book.propose({"actions": [_click()], "unexpected": True})
     assert extra.value.code == "tool.invalid_arguments"
+
+
+@pytest.mark.parametrize("key,value", [("enabled", False), ("quantity", 0)])
+def test_required_action_params_accept_false_and_zero(key: str, value: bool | int) -> None:
+    book = PageMutationBook(affordances=[{**ACTION_HANDS[0], "required": [key]}])
+    valid = {**_click(), "params": {key: value}}
+    actions = [
+        _click("missing"),
+        {**_click("null"), "params": {key: None}},
+        {**_click("empty"), "params": {key: ""}},
+        {**_click("blank"), "params": {key: " \t "}},
+        valid,
+    ]
+    out = book.propose({"actions": actions})
+    for result in out["results"][:-1]:
+        assert result["staged"] is False and key in result["reason"]
+    assert out["results"][-1]["staged"] is True
+    assert out["staged"] == 1
+    assert book.proposal_call()["actions"][0]["params"][key] is value
 
 
 def test_action_matching_writable_required_and_conflicts() -> None:
