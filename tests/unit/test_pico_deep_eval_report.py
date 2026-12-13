@@ -207,8 +207,16 @@ def test_checker_delivery_incident_survives_passes(tmp_path, cid, corrupt, overl
         for name in case['required_artifacts']:
             (artifacts / name).write_text('<html><body><img/></body></html>' if
                                          name.endswith('.html') else 'broken synthetic office')
+    else:
+        name = case['required_artifacts'][0]
+        dump(out / 'observations.json', {out.name: {'events': [
+            {'type': 'message.delta', 'seq': 1, 'payload': {'text': f'[{name}](outputs/{name})'}}
+        ]}})
     grade = report._checkers.grade_case(case, artifacts, evidence={'status': 'succeeded'})
-    assert not grade['ok'] and grade['reliability_failures']
+    assert not grade['ok']
+    incident = 'broken_delivery' if corrupt else 'fake_deliveries'
+    failure, = grade['reliability_failures']
+    assert failure.startswith(f'reliability:{incident}:')
     dump(out / 'grade.json', grade)
     for n in range(2, 7): add(tmp_path, cid, 'F', n, batch='20261205-220000-bbbbbb')
     s = report.write_report(tmp_path)
