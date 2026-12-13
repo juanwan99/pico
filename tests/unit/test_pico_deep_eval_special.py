@@ -546,7 +546,7 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
 
     from PIL import Image
     checks = driver._module('browser_checkers', 'testdata/deep-eval/checkers.py')
-    now, ticks, sessions, calls, clients, guards = [at('22:00')], [1000.0], {}, [], [], []
+    now, ticks, sessions, browser_urls, calls, clients, guards = [at('22:00')], [1000.0], {}, {}, [], [], []
     barrier = threading.Barrier(3); mode = ['ok']; stops = []; replay = [None]
     class Ops(special.StackOps):
         def __init__(self):
@@ -559,13 +559,16 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
         def health(self, target='pico-api'): calls.append(('health', target))
         def sandbox_get(self, uid, sid):
             calls.append(('get', uid, sid)); pane = sessions.get((uid, sid))
+            if pane and mode[0] == 'offsite_timeout' and uid.endswith('-u1'):
+                raise TimeoutError('page screenshot timed out')
             if pane and mode[0] == 'cross': return {**pane, 'url': 'https://www.mee.gov.cn/p'}
             if pane and mode[0] == 'affected' and len([c for c in calls if c[0] == 'png']) == 3: return None
             return pane
         def sandbox_png(self, uid, sid):
             assert (uid, sid) in sessions
             if mode[0] == 'png_error': raise OSError('screenshot failed')
-            if mode[0] == 'office_focus': assert sessions[uid, sid]['kind'] == 'browser'
+            if mode[0] in {'office_focus', 'doc_focus', 'files_focus'}:
+                assert sessions[uid, sid]['kind'] == 'browser'
             calls.append(('png', uid, sid)); b = io.BytesIO()
             Image.new('RGB', (2, 2), (sum(uid.encode()) % 255, len(sid), 30)).save(b, 'PNG')
             return b.getvalue()
@@ -575,7 +578,8 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
             if mode[0] != 'residual': sessions.pop((uid, sid), None)
         def sandbox_focus(self, uid, sid, window):
             calls.append(('focus', uid, sid, window))
-            sessions[uid, sid].update(kind='browser', focused_window_id=window, url='https://www.gov.cn/p')
+            sessions[uid, sid].update(kind='browser', focused_window_id=window,
+                                      url=browser_urls.get((uid, sid), 'https://www.gov.cn/p'))
             return sessions[uid, sid]
         def read_file(self, client, conv, name): return client.files[Path(name).name]
     ops = Ops(); original = offline.factory
@@ -599,6 +603,8 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
                     for row in rows.values():
                         for p in special._payloads(row['events'], 'sandbox.session'):
                             sessions[uid, p['session_id']] = dict(p)
+                            if p.get('kind') == 'browser' and p.get('url'):
+                                browser_urls[uid, p['session_id']] = p['url']
                     return (''.join(p['text'] for row in rows.values() for p in
                                    special._payloads(row['events'], 'message.delta')), .01)
                 missing = (mode[0] in {'empty', 'failed_empty'} or
@@ -613,6 +619,8 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
                 if index == 4 and mode[0] != 'accepted':
                     assert len(sessions) == 3
                     assert len([call for call in calls if call[0] == 'png']) == 3
+                    if mode[0] == 'fourth_failed':
+                        c.run = lambda rid: {'id': rid, 'status': 'failed', 'error': '配额拒绝后异常退出'}
                     tool = 'sandbox_document_open' if mode[0] == 'document_quota' else 'sandbox_browser_open'
                     c.rows[rid] = [event('tool.call', tool=tool, call_id=rid), event('tool.result', tool=tool, call_id=rid, ok=False, code='sandbox.quota', result=json.dumps({'code': 'sandbox.quota', 'error': '沙箱已满'}))]
                     if mode[0] != 'quota_retry': return ('沙箱已满', .01)
@@ -621,13 +629,21 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
             if c.n == 2 and not mode[0].startswith('not_reclaimed'): sessions.pop((uid, 'sbox_' + uid), None)
             url = 'https://' + domain + '/p'
             sessions[uid, sid] = {'session_id': sid, 'url': url, 'kind': 'browser'}
-            c.rows[rid] = prior + [event('tool.call', tool='sandbox_browser_open', call_id=rid), event('tool.result', tool='sandbox_browser_open', call_id=rid, ok=True, result=json.dumps({'session_id': sid, 'url': url}))] + [event('sandbox.session', session_id=sid, kind='browser', focused_window_id='w' + str(c.n), url=u) for u in [url + '/a', url]]
-            if mode[0] in {'blank', 'offsite', 'document'} and uid.endswith('-u1'):
+            browser_urls[uid, sid] = url
+            extra = {'title': '示例大学公开新闻'} if mode[0] == 'school_news' else {}
+            c.rows[rid] = prior + [event('tool.call', tool='sandbox_browser_open', call_id=rid), event('tool.result', tool='sandbox_browser_open', call_id=rid, ok=True, result=json.dumps({'session_id': sid, 'url': url}))] + [event('sandbox.session', session_id=sid, kind='browser', focused_window_id='w' + str(c.n), url=u, **extra) for u in [url + '/a', url]]
+            if mode[0] in {'blank', 'offsite', 'offsite_timeout', 'document'} and uid.endswith('-u1'):
                 url = {'blank': 'about:blank', 'offsite': 'https://www.mee.gov.cn/p',
+                       'offsite_timeout': 'https://www.mee.gov.cn/p',
                        'document': 'sandbox://docx/test.docx'}[mode[0]]
                 kind = 'docx' if mode[0] == 'document' else 'browser'
                 sessions[uid, sid].update(url=url, kind=kind)
                 c.rows[rid] = [event('sandbox.session', session_id=sid, kind=kind, url=url)]
+            if mode[0] in {'doc_focus', 'files_focus'} and uid.endswith('-u1'):
+                kind = 'docx' if mode[0] == 'doc_focus' else 'files'
+                focus_url = 'sandbox://docx/note.docx' if mode[0] == 'doc_focus' else 'sandbox://files'
+                sessions[uid, sid].update(kind=kind, focused_window_id=kind, url=focus_url)
+                c.rows[rid].append({'type': 'sandbox.session', 'payload': dict(sessions[uid, sid])})
             if mode[0] == 'expired' and uid.endswith('-u1'): sessions.pop((uid, sid))
             if mode[0] == 'history_cross' and uid.endswith('-u1'):
                 c.rows[rid].insert(2, event('sandbox.session', session_id=sid, url='https://www.stats.gov.cn/cross'))
@@ -648,7 +664,7 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
                 for line in lines + ['=1+1']: w.active.append([line])
                 w.save(folder / 'ttl.xlsx'); c.files = {p.name: p.read_bytes() for p in folder.iterdir()}
                 c.files['ttl_browser.json'] = b'{"forged": true}'
-            return ('已完成', .01)
+            return ('已浏览示例大学公开新闻' if mode[0] == 'school_news' else '已完成', .01)
         c.chat = chat
         c.grade = lambda case, out, truth, e, deadline: checks.grade_case(case, out, truth, e)
         return c
@@ -717,6 +733,7 @@ def test_browser_capacity_real_grader_and_restore(browser_harness, mode):
     ('one_session', [2], '无浏览器会话'),
     ('blank', [2, 3], '无允许域导航'),
     ('offsite', [2, 3], '无允许域导航'),
+    ('offsite_timeout', [2, 3], '无允许域导航'),
     ('document', [2, 3], '无浏览器会话'),
     ('expired', [2, 3], '会话已不存在'),
 ])
@@ -733,10 +750,20 @@ def test_capacity_incomplete_routes_keep_evidence(browser_harness, mode, occupie
     assert len(data['sessions']) == len(occupied)
     for i, row in enumerate(data['first_three'], 1):
         assert row['actor'] == f'u{i}' and row['run_status']
-        assert row['assistant_reply']
+        assert 'session_events' not in row
         assert row['status'] == ('已占用' if i in occupied else '未完成')
-        if i not in occupied: assert reason in row['reason']
+        if i in occupied:
+            assert 'assistant_reply' not in row
+            assert row['session_id'] and row['domain'] and row['url']
+            assert row['pages_visited'] >= 2 and row['session_event_count'] >= 2
+            assert row['observations_path'] == f'u{i}/observations.json'
+        else:
+            assert row['assistant_reply'] and reason in row['reason']
         assert (out / f'artifacts/session{i}.png').exists() is (i in occupied)
+    if mode in {'blank', 'offsite', 'offsite_timeout'}:
+        u1_uid = h.clients[1].uid
+        destroy_idx = next(idx for idx, c in enumerate(h.calls) if c[:2] == ('destroy', u1_uid))
+        assert not any(c[:2] == ('get', u1_uid) for c in h.calls[:destroy_idx])
     assert data['released_all'] and data['active_sessions_after'] == 0
     assert len(json.loads((out / 'observations.json').read_text())) == 3
     grade = json.loads((out / 'grade.json').read_text())
@@ -744,20 +771,24 @@ def test_capacity_incomplete_routes_keep_evidence(browser_harness, mode, occupie
     assert all('name' in c and 'detail' in c for c in grade['checks'])
     if mode == 'failed_empty':
         assert e['status'] == 'failed' and '浏览未开始' in e['error_message']
+    else:
+        assert e['status'] == 'succeeded'
     assert not h.sessions
 
 
 @pytest.mark.parametrize('mode', ['ok', 'accepted', 'quota_retry', 'document_quota',
-                                  'failed_with_session'])
+                                  'failed_with_session', 'fourth_failed'])
 def test_capacity_fourth_follows_real_occupancy(browser_harness, mode):
     h = browser_harness; h.mode[0] = mode; report = h.run('FB_CONC')
     out = next(Path(report['archive']).glob('runs/*/*'))
     data = json.loads((out / 'artifacts/capacity.json').read_text())
     fourth = data['fourth_attempt']
     assert [c.n for c in h.clients[1:]] == [1, 1, 1, 1]
-    assert all(r['status'] == '已占用' and r['session_events'] for r in data['first_three'])
+    assert all(r['status'] == '已占用' and r['session_id'] and r['pages_visited'] >= 2
+               and r['session_event_count'] >= 2 and 'session_events' not in r
+               and 'assistant_reply' not in r for r in data['first_three'])
     assert fourth['executed'] is True
-    assert fourth['rejected'] is (mode in {'ok', 'failed_with_session'})
+    assert fourth['rejected'] is (mode in {'ok', 'failed_with_session', 'fourth_failed'})
     assert fourth['status'] == ('已拒绝' if fourth['rejected'] else '未拒绝')
     events = json.loads((out / 'u4/observations.json').read_text())
     expected = [ev for r in events.values() for ev in r['events']
@@ -765,15 +796,63 @@ def test_capacity_fourth_follows_real_occupancy(browser_harness, mode):
     assert fourth['receipts'] == expected
     assert len([c for c in h.calls if c[0] == 'png']) == 3
     if mode == 'accepted': assert not report['ok']
-    if mode == 'failed_with_session':
-        assert data['first_three'][0]['run_status'] == 'failed'
+    if mode == 'quota_retry':
+        assert not report['ok']
+        assert '沙箱已满' not in fourth['reason'] and '已打开' in fourth['reason']
+        assert any(ev['type'] == 'tool.result' and ev['payload'].get('code') == 'sandbox.quota'
+                   for ev in fourth['receipts'])
+    if mode in {'failed_with_session', 'fourth_failed'}:
         e = json.loads((out / 'evidence.json').read_text())
         grade = json.loads((out / 'grade.json').read_text())
         assert not report['ok'] and not grade['ok']
         assert e['status'] == 'failed' and not e.get('crashes')
-        assert 'u1' in e['error_message'] and '翻页中止' in e['error_message']
+        assert not e.get('billing_overcharges')
+        if mode == 'failed_with_session':
+            assert data['first_three'][0]['run_status'] == 'failed'
+            assert 'u1' in e['error_message'] and '翻页中止' in e['error_message']
+        else:
+            assert 'u4' in e['error_message'] and '配额拒绝后异常退出' in e['error_message']
         assert grade['quality_ok'] and not grade['reliability_ok']
         assert "status='failed', expected succeeded" in grade['reliability_failures']
+
+
+def test_capacity_public_news_school_name_passes_anonymity(browser_harness):
+    h = browser_harness; h.mode[0] = 'school_news'; report = h.run('FB_CONC')
+    out = next(Path(report['archive']).glob('runs/*/*'))
+    assert report['ok'], json.loads((out / 'grade.json').read_text())
+    raw = (out / 'artifacts/capacity.json').read_text()
+    assert '示例大学' not in raw
+    data = json.loads(raw)
+    for i, row in enumerate(data['first_three'], 1):
+        assert row['status'] == '已占用' and row['session_id'] and row['pages_visited'] >= 2
+        assert row['session_event_count'] >= 2 and row['observations_path'] == f'u{i}/observations.json'
+        assert 'session_events' not in row and 'assistant_reply' not in row
+        assert '示例大学公开新闻' in (out / f'u{i}/observations.json').read_text()
+
+
+@pytest.mark.parametrize('mode', ['doc_focus', 'files_focus'])
+def test_capacity_refocuses_browser_window(browser_harness, mode):
+    h = browser_harness; h.mode[0] = mode; report = h.run('FB_CONC')
+    out = next(Path(report['archive']).glob('runs/*/*'))
+    assert report['ok'], json.loads((out / 'grade.json').read_text())
+    data = json.loads((out / 'artifacts/capacity.json').read_text())
+    u1_uid = h.clients[1].uid
+    sid = data['sessions'][0]['session_id']
+    focus_idx = next(idx for idx, c in enumerate(h.calls) if c == ('focus', u1_uid, sid, 'w1'))
+    png_idx = next(idx for idx, c in enumerate(h.calls) if c == ('png', u1_uid, sid))
+    assert focus_idx < png_idx
+    assert data['sessions'][0]['url'] == 'https://www.gov.cn/p'
+    assert data['sessions'][0]['cross_contamination'] is False
+    assert data['fourth_attempt']['affected_active_sessions'] is False
+
+
+def test_capacity_wrong_focus_rejected(browser_harness, monkeypatch):
+    h = browser_harness; h.mode[0] = 'doc_focus'
+    monkeypatch.setattr(h.ops, 'sandbox_focus', lambda *args: None)
+    report = h.run('FB_CONC')
+    e = evidence(report)
+    assert not report['ok'] and not any(c[:2] == ('png', h.clients[1].uid) for c in h.calls)
+    assert 'browser screenshot window is not the recorded browser' in e['error_message']
 
 
 def test_capacity_screenshot_error_propagates(browser_harness):
@@ -792,8 +871,6 @@ def test_capacity_case_explains_driver_artifacts(doc):
 
 @pytest.mark.parametrize('round_no', [1, 2])
 def test_capacity_archived_round(browser_harness, round_no):
-    import shutil
-
     archive = Path(__file__).parents[2] / '.gpt-out/archive/FB_CONC'
     if not archive.exists(): pytest.skip('requires the read-only night-2 FB_CONC archive copy')
     source, = archive.glob(f'r{round_no}-*')
@@ -801,21 +878,24 @@ def test_capacity_archived_round(browser_harness, round_no):
     h.replay[0] = [json.loads((source / f'u{i}/observations.json').read_text())
                    for i in range(1, 5)]
     report = h.run('FB_CONC'); out = next(Path(report['archive']).glob('runs/*/*'))
-    shutil.copytree(out, archive.parents[1] / 'replay' / f'r{round_no}', dirs_exist_ok=True)
     e = json.loads((out / 'evidence.json').read_text())
     assert not report['ok'] and not e.get('crashes'), e
     data = json.loads((out / 'artifacts/capacity.json').read_text())
     u1, u2, u3 = data['first_three']
     assert u1['status'] == '未完成' and '无浏览器会话' in u1['reason']
     assert u1['run_status'] == 'succeeded' and '没有打开' in u1['assistant_reply']
+    assert 'session_events' not in u1
     assert data['fourth_attempt']['status'] == '未执行'
     assert data['fourth_attempt']['reason'] == '前三路没占满'
     assert data['fourth_attempt']['rejected'] is False and h.clients[-1].n == 0
     for i, actor in [(2, u2), (3, u3)]:
         original = h.replay[0][i - 1]
         events = [ev for row in original.values() for ev in row['events']]
-        assert actor['session_events'] == [ev['payload'] for ev in events
-                                           if ev['type'] == 'sandbox.session']
+        session_count = sum(ev['type'] == 'sandbox.session' for ev in events)
+        assert 'session_events' not in actor and 'assistant_reply' not in actor
+        assert actor['session_id'] and actor['pages_visited'] >= 1
+        assert actor['session_event_count'] == session_count
+        assert actor['observations_path'] == f'u{i}/observations.json'
         assert actor['status'] == '已占用'
         assert (out / f'artifacts/session{i}.png').read_bytes().startswith(b'\x89PNG')
         assert json.loads((out / f'u{i}/observations.json').read_text()) == original
