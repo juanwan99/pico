@@ -584,6 +584,7 @@ def _is_model_missing_error(exc: Exception) -> bool:
 # Resending (429 / 5xx, next model) is handled in stream_chat, under
 # one budget (pico#1271): nothing here retries in place.
 FIRST_BYTE_TIMEOUT_S = 60.0
+SCORE_FIRST_BYTE_TIMEOUT_S = 120.0
 
 
 _CLIENTS: dict[tuple[int, str, str], AsyncOpenAI] = {}
@@ -997,7 +998,9 @@ async def stream_chat(
         finally:
             release()
 
-    first_byte_s = FIRST_BYTE_TIMEOUT_S if effective_thinking is False else None
+    first_byte_s = (
+        SCORE_FIRST_BYTE_TIMEOUT_S if score_lane else FIRST_BYTE_TIMEOUT_S
+    ) if effective_thinking is False else None
 
     async def _first_byte_guard(provider: ProviderConfig, mid: str) -> AsyncIterator[str]:
         yielded = False

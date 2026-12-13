@@ -139,6 +139,8 @@ class Settings(BaseSettings):
         "http://localhost:3080,http://127.0.0.1:3080,"
         "https://pico.aivia.asia"
     )
+    # Browser extension WebSocket origins. Empty disables the bridge.
+    pico_browser_extension_origins: str = ""
 
     pico_agent_file: str = "services/orchestrator/agents/pico.yaml"
     pico_dangerous_tools_enabled: bool = False
@@ -189,6 +191,10 @@ class Settings(BaseSettings):
     @property
     def cors_origin_list(self) -> list[str]:
         return [o.strip() for o in self.pico_cors_origins.split(",") if o.strip()]
+
+    @property
+    def browser_extension_origin_list(self) -> list[str]:
+        return [o.strip() for o in self.pico_browser_extension_origins.split(",") if o.strip()]
 
     @property
     def auth_issuer_mode(self) -> str:

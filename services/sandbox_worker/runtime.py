@@ -220,6 +220,9 @@ def isolation_tuple(school_id: str, membership_id: str, run_id: str | None) -> t
     )
 
 
+def browser_session_lifetime_copy() -> str:
+    return f"一轮结束后会话仍保留，闲置超过 {SESSION_TTL_S} 秒后关闭。"
+
 
 def redact_secrets(payload: dict[str, Any], secret_fields: set[str] | None = None) -> dict[str, Any]:
     """Drop password-like values from anything that might be logged or returned."""
@@ -489,9 +492,10 @@ class SandboxRuntime:
                 raise
         return self._public_meta(
             sess,
+            session_ttl_seconds=SESSION_TTL_S,
             message=(
                 f"已在 sidecar Chromium 打开公开页。{HUMAN_LOGIN_COPY}"
-                "登录一次后存在你的老师盘上，下次打开自动带上。"
+                f"登录一次后存在你的老师盘上，下次打开自动带上。{browser_session_lifetime_copy()}"
             ),
             **loading,
         )
@@ -609,7 +613,12 @@ class SandboxRuntime:
                         loading = _loading_meta(item.surface)
                     sess.focused_id = item.window_id
                     await self._sync_after_navigation(sess, loading)
-                return self._public_meta(sess, message=f"{copy}{HUMAN_LOGIN_COPY}", **loading)
+                return self._public_meta(
+                    sess,
+                    session_ttl_seconds=SESSION_TTL_S,
+                    message=f"{copy}{HUMAN_LOGIN_COPY}{browser_session_lifetime_copy()}",
+                    **loading,
+                )
         page = await self._open_browser(
             url, login_state=self._login_path(sess.school_id, sess.membership_id)
         )
@@ -626,7 +635,11 @@ class SandboxRuntime:
             raise
         return self._public_meta(
             sess,
-            message=f"已在 sidecar Chromium 打开公开页。{HUMAN_LOGIN_COPY}",
+            session_ttl_seconds=SESSION_TTL_S,
+            message=(
+                f"已在 sidecar Chromium 打开公开页。{HUMAN_LOGIN_COPY}"
+                f"{browser_session_lifetime_copy()}"
+            ),
             **loading,
         )
 
