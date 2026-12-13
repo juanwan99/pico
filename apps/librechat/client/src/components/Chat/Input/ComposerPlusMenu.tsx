@@ -1,6 +1,10 @@
 import { useRef } from 'react';
+import type { ReactNode } from 'react';
 import type { TConversation } from 'librechat-data-provider';
 import type { ExtendedFile, FileSetter } from '~/common';
+import type { PicoComposerState } from '~/hooks/Pico/usePicoComposer';
+import { ComposerMaterialsChip } from '~/components/Chat/ComposerMaterials';
+import { PicoIcon } from '~/components/ui/pico-icons';
 import { useFileHandlingNoChatContext } from '~/hooks';
 import { cn } from '~/utils';
 
@@ -136,4 +140,42 @@ export function useComposerAttachInput({
   );
 
   return { input, openPicker, handleFiles };
+}
+
+export function PicoComposerToolbar({
+  composer,
+  isRTL,
+  children,
+}: {
+  composer: PicoComposerState;
+  isRTL: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className={cn(
+        'pico-wb-composer-row relative flex w-full items-center gap-1.5 px-2 pb-2 pt-1',
+        isRTL ? 'flex-row-reverse' : 'flex-row',
+      )}
+      data-testid="composer-toolbar"
+    >
+      <div className="relative z-50 shrink-0">
+        {composer.attach.input}
+        <button
+          type="button"
+          data-testid="composer-plus"
+          aria-label="上传附件"
+          className="pico-hit inline-flex items-center justify-center rounded-lg text-[color:var(--pico-ink-2)] hover:bg-[color:var(--pico-surface-2)] hover:text-[color:var(--pico-ink)]"
+          onClick={composer.attach.openPicker}
+        >
+          <PicoIcon name="plus" />
+        </button>
+      </div>
+      <div className="min-w-0 flex-1" />
+      <ComposerMaterialsChip open={composer.materials.open} onToggle={composer.materials.toggle} />
+      <ComposerModeSwitch value={composer.picoMode} onChange={composer.applyPicoMode} />
+      <ComposerPlanToggle on={composer.picoPlanOn} onChange={composer.applyPicoPlan} />
+      <div className="shrink-0">{children}</div>
+    </div>
+  );
 }
