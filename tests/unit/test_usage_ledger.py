@@ -894,6 +894,81 @@ async def test_restart_records_last_cumulative_step_once(usage_db):
         assert event["extra"]["error_code"] == "api.restart"
 
 
+async def test_restart_cancelled_run_bills_saved_usage(usage_db):
+    import json
+
+    from app.db import RunRow, TaskRow, append_event, session_factory
+    from app.run_service import reconcile_orphaned_runs
+    from app.usage_ledger import export_usage_events
+
+    async with session_factory()() as session:
+        session.add(TaskRow(id="cancel-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="cancel-run", task_id="cancel-task", status="running",
+                           cancel_requested=1, model="gpt-5.6-sol"))
+        await session.commit()
+        await append_event(
+            session,
+            "cancel-run",
+            "agent.step",
+            {"phase": "turn_end", "step": 1,
+             "usage": {"prompt_tokens": 1000, "completion_tokens": 20, "total_tokens": 1020}},
+        )
+        assert (await reconcile_orphaned_runs(session))["cancelled"] == 1
+    async with session_factory()() as session:
+        run = await session.get(RunRow, "cancel-run")
+        assert run.status == "cancelled"
+        assert json.loads(run.token_usage_json)["total_tokens"] == 1020
+        events = (await export_usage_events(session))["events"]
+        assert len(events) == 1 and events[0]["points"] != "0.000"
+        assert events[0]["extra"]["status"] == "cancelled"
+
+
+async def test_restart_usage_sums_segments_across_resume(usage_db):
+    from app.db import RunRow, TaskRow, append_event, session_factory
+    from app.usage_ledger import _spent_usage_so_far
+
+    async with session_factory()() as session:
+        session.add(TaskRow(id="segment-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="segment-run", task_id="segment-task", status="running"))
+        await session.commit()
+        await append_event(session, "segment-run", "agent.step",
+                           {"phase": "turn_end", "step": 1,
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 10,
+                                       "total_tokens": 110}})
+        await append_event(session, "segment-run", "run.resume", {"reason": "api.restart"})
+        await append_event(session, "segment-run", "agent.step",
+                           {"phase": "turn_end", "step": 1,
+                            "usage": {"prompt_tokens": 200, "completion_tokens": 20,
+                                       "total_tokens": 220}})
+        usage = await _spent_usage_so_far(session, "segment-run")
+        assert usage == {"prompt_tokens": 300, "completion_tokens": 30, "total_tokens": 330}
+
+
+async def test_explicit_failure_code_wins_over_terminal_event_code(usage_db):
+    import json
+
+    from app.db import RunRow, TaskRow, append_event, session_factory
+    from app.usage_ledger import emit_llm_usage_after_run
+    from sqlalchemy import select
+
+    async with session_factory()() as session:
+        session.add(TaskRow(id="code-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="code-run", task_id="code-task", status="failed",
+                           error="provider failed", model="gpt-5.6-sol"))
+        await session.commit()
+        await append_event(session, "code-run", "run.status",
+                           {"status": "failed", "code": "context.compaction_failed"})
+    await emit_llm_usage_after_run(
+        "code-run", token_usage={"total_tokens": 7},
+        failure={"error_code": "upstream_timeout", "http_status": 504},
+    )
+    async with session_factory()() as session:
+        row = await session.scalar(select(UsageEventRow).where(UsageEventRow.run_id == "code-run"))
+        extra = json.loads(row.extra_json)
+        assert extra["error_code"] == "upstream_timeout"
+        assert extra["http_status"] == 504
+
+
 @pytest.mark.parametrize("existing", [None, "known", "unknown"])
 async def test_failure_code_stable_across_points_reads(usage_db, existing):
     from app.auth import Principal
@@ -923,7 +998,7 @@ async def test_failure_code_stable_across_points_reads(usage_db, existing):
                                        failure={"error_code": "upstream_error", "http_status": 502})
     async with session_factory()() as session:
         before, = (await export_usage_events(session))["events"]
-        expected = "upstream_error" if existing else "context.compaction_failed"
+        expected = "upstream_error"
         assert before["extra"]["error_code"] == expected
         await settle_points_for_run(session, principal, "compact")
         after, = (await export_usage_events(session))["events"]

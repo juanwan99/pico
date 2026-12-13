@@ -15,6 +15,7 @@ from typing import Any
 
 from pico_orchestrator.grading_models import LANE_TAG, current_grading_school
 from pico_orchestrator.usage_parse import (
+    add_usage,
     billed_model_id,
     is_ui_lane,
     parse_usage_blob,
@@ -643,7 +644,7 @@ async def emit_llm_usage_after_run(
             # The terminal event has the runtime code. The HTTP caller may only
             # have a broad classification derived from the error text.
             extra.update({k: v for k, v in (failure or {}).items() if v not in (None, "")})
-            extra.update(committed_failure)
+            extra.update(_missing_failure_fields(extra, committed_failure))
     if fields.tokens_unknown:
         extra.setdefault("reason", "provider_usage_missing")
         if run_status == "failed":
@@ -1222,25 +1223,41 @@ _LLM_ROW_GRACE = timedelta(seconds=60)
 
 
 async def _spent_usage_so_far(session: AsyncSession, run_id: str) -> dict[str, Any] | None:
-    """Latest running total the runtime put on a turn_end step (#1171)."""
+    """Sum the last running total from each owner segment (#1171, #1582)."""
     from app.db import EventRow
+    from app.run_resume import REASON as RESTART_REASON
 
     result = await session.execute(
-        select(EventRow.payload_json)
+        select(EventRow.type, EventRow.payload_json)
         .where(
             EventRow.run_id == run_id,
-            EventRow.type == "agent.step",
-            EventRow.payload_json.like('%"usage"%'),
+            EventRow.type.in_(("agent.step", "run.resume")),
         )
-        .order_by(EventRow.seq.desc())
-        .limit(1)
+        .order_by(EventRow.seq.asc())
     )
-    raw = result.scalar_one_or_none()
-    try:
-        usage = json.loads(raw).get("usage") if raw else None
-    except (json.JSONDecodeError, AttributeError):
-        return None
-    return usage if isinstance(usage, dict) else None
+    total: dict[str, Any] | None = None
+    segment: dict[str, Any] | None = None
+    for event_type, raw in result.all():
+        if event_type == "run.resume":
+            try:
+                payload = json.loads(raw) if raw else {}
+            except (json.JSONDecodeError, AttributeError):
+                payload = {}
+            if isinstance(payload, dict) and payload.get("reason") == RESTART_REASON:
+                total = add_usage(total, segment)
+                segment = None
+            continue
+        try:
+            usage = json.loads(raw).get("usage") if raw else None
+        except (json.JSONDecodeError, AttributeError):
+            usage = None
+        if isinstance(usage, dict):
+            segment = usage
+    result = add_usage(total, segment)
+    if result:
+        result.pop("input_tokens", None)
+        result.pop("output_tokens", None)
+    return result
 
 
 def sum_non_llm_millipoints(rows: list[UsageEventRow]) -> tuple[int, bool]:

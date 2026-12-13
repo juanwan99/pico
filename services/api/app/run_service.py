@@ -522,6 +522,7 @@ async def reconcile_orphaned_runs(
     ).scalars().all()
     counts = {"cancelled": 0, "failed": 0, "resumable": 0}
     spent_runs = []
+    stopped_runs = []
     for run in active:
         if await resumable(session, run):
             # Left running: startup hands it back to the runtime (#1133).
@@ -540,7 +541,7 @@ async def reconcile_orphaned_runs(
                 has_deliverable=has_file,
             )
         else:
-            # turn_end stores a running total. Keep the last snapshot, never sum steps.
+            # Sum the last snapshot from each owner segment across API restarts.
             usage = await _spent_usage_so_far(session, run.id)
             if usage:
                 run.token_usage_json = _merge_token_usage(run.token_usage_json, usage, None)
@@ -557,6 +558,10 @@ async def reconcile_orphaned_runs(
                 },
                 has_deliverable=has_file,
             )
+        if run.cancel_requested:
+            usage = await _spent_usage_so_far(session, run.id)
+            if usage:
+                stopped_runs.append((run.id, usage))
         run.ended_at = _utcnow()
         counts[run.status] += 1
         await append_event(
@@ -567,6 +572,8 @@ async def reconcile_orphaned_runs(
             commit=False,
         )
     await session.commit()
+    for run_id, usage in stopped_runs:
+        await bill_stopped_run(run_id, usage, source="run_service")
     for run_id in spent_runs:
         await emit_llm_usage_after_run(run_id, source="run_service")
     return counts
