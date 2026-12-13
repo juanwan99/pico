@@ -143,10 +143,16 @@ _COPIES = re.compile(
     r"(?:" + _COMPLETED_DELIVERY + r"(?:了)?|" + _DELIVERY_WITH_COUNT
     + r"(?:了)?|附上|交了)\s*"
     + _NUM + r"\s*份(?!" + _COPY_NOUN_PHRASE + r"的)|"
-    + r"(?:^|[，。；：\n,;:！？!?])\s*" + _NUM
+    + r"(?:^|[，。；：\n,;:！？!?])\s*(?:(?:本次\s*)?共(?:计)?\s*)?" + _NUM
     + r"\s*份[^的，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY
     + r"(?:完毕|完成|好)?了?(?=\s*(?:[，。；：\n,;:！？!?]|$))"
 )
+_MD_ITALIC = re.compile(r"(?<!\w)\*([^*\n]+?)\*(?!\w)|(?<!\w)_([^_\n]+?)_(?!\w)")
+
+
+def _strip_md_emphasis(text: str) -> str:
+    clean = text.replace("**", "").replace("__", "")
+    return _MD_ITALIC.sub(lambda m: m.group(1) or m.group(2), clean)
 
 
 def _num(raw: str) -> int:
@@ -166,7 +172,7 @@ def answer_claims_files(answer: str) -> bool:
         looks_like_delivery_claim(text)
         or looks_like_redelivery_claim(text)
         or _NAMED_FILE.search(text)
-        or _COPIES.search(text)
+        or _COPIES.search(_strip_md_emphasis(text))
     )
 
 
@@ -243,7 +249,7 @@ def self_check_facts(
             facts.append(f"{pdfs[0].get('name')} 有 {have} 页，回答说 {said.pop()} 页。")
     # Only copies claimed as delivered; counts of source materials say nothing about delivery.
     # One combined file remains a choice, not a miss.
-    said = {_num(m.group(1) or m.group(2)) for m in _COPIES.finditer(text)} - {0}
+    said = {_num(m.group(1) or m.group(2)) for m in _COPIES.finditer(_strip_md_emphasis(text))} - {0}
     delivered_titles = {str(f.get("name") or "") for f in files}
     delivered_titles.update(named.keys() & artifact_titles)
     count = len(delivered_titles)

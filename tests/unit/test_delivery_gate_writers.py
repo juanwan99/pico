@@ -297,3 +297,72 @@ async def test_review_mixed_filename_matches_full_input_and_output(named_gate, d
     assert run.status == ("succeeded" if delivered else "failed")
     if not delivered:
         assert "成绩汇总.xlsx" in run.error and "高三A班.xlsx" not in run.error
+
+
+@pytest.mark.parametrize("delivered", [("a.txt",), ("a.txt", "b.txt")])
+async def test_review_r2_gate_merges_steered_named_outputs(named_gate, delivered):
+    from app.db import ArtifactRow, EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="s", membership_id="m"))
+        run = RunRow(id="run", task_id="task", status="succeeded")
+        session.add(run)
+        for title in delivered:
+            session.add(ArtifactRow(
+                task_id="task", run_id="run", title=title, kind="txt",
+                inline="body", byte_size=4,
+            ))
+        await session.flush()
+        await append_event(session, "run", "run.model", {
+            "workspace_files_before": [], "writers_visible": True,
+            "required_outputs": ["a.txt"],
+        }, commit=False)
+        await append_event(session, "run", "run.steer", {
+            "text": "再交 b.txt", "required_outputs": ["b.txt"],
+        }, commit=False)
+        mark_turn_writers(True)
+        await apply_delivery_gate(session, run, final_text="已完成", user_prompt="交 a.txt")
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary",
+        ))).one().payload
+        assert summary["min_required"] == 2
+        if len(delivered) == 2:
+            assert run.status == "succeeded" and summary["ok"] is True
+        else:
+            assert run.status == "failed" and summary["ok"] is False
+            assert "b.txt" in (run.error or "")
+
+
+@pytest.mark.parametrize("approved", [False, True])
+async def test_review_r2_gate_skips_named_outputs_when_plan_not_approved(named_gate, approved):
+    from app.db import EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="s", membership_id="m"))
+        run = RunRow(id="run", task_id="task", status="succeeded")
+        session.add(run)
+        await session.flush()
+        await append_event(session, "run", "run.model", {
+            "workspace_files_before": [], "writers_visible": True,
+            "required_outputs": ["brief.html"],
+        }, commit=False)
+        await append_event(session, "run", "run.plan", {
+            "approved": approved, "answer": "确认执行" if approved else "先不执行",
+        }, commit=False)
+        mark_turn_writers(True)
+        await apply_delivery_gate(
+            session, run, final_text="计划已生成，先不执行。", user_prompt="先计划，再交 brief.html",
+        )
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary",
+        ))).one().payload
+        if approved:
+            assert summary["min_required"] == 1 and summary["ok"] is False
+            assert run.status == "failed" and "brief.html" in (run.error or "")
+        else:
+            assert summary["min_required"] == 0 and summary["ok"] is True
+            assert run.status == "succeeded"

@@ -126,6 +126,44 @@ def _content_text(content: str | list[Any] | None) -> str:
     return "\n".join(parts)
 
 
+def _content_text_only(content: str | list[Any] | None) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    parts: list[str] = []
+    for p in content:
+        if isinstance(p, str):
+            parts.append(p)
+        elif isinstance(p, dict) and p.get("type") == "text":
+            parts.append(str(p.get("text") or ""))
+    return "\n".join(parts)
+
+
+def _message_file_names(message: ChatMessage) -> tuple[str, ...]:
+    names: list[str] = []
+    seen: set[str] = set()
+    if isinstance(message.content, list):
+        for p in message.content:
+            if not isinstance(p, dict) or p.get("type") == "text":
+                continue
+            name = _part_filename(p)
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    for blob in (message.files, message.attachments):
+        if not isinstance(blob, list):
+            continue
+        for part in blob:
+            if not isinstance(part, dict):
+                continue
+            name = _part_filename(part)
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    return tuple(names)
+
+
 def _sibling_file_names(message: ChatMessage) -> str:
     names: list[str] = []
     seen: set[str] = set()
@@ -595,6 +633,18 @@ def _last_user_prompt(messages: list[ChatMessage]) -> str:
     ).strip() or "hello"
 
 
+def _last_user_teacher_input(messages: list[ChatMessage]) -> tuple[str, tuple[str, ...]]:
+    for m in reversed(messages):
+        if m.role == "user":
+            t = _content_text(m.content).strip()
+            extra = _sibling_file_names(m)
+            if extra:
+                t = f"{t}\n{extra}".strip() if t else extra
+            if t:
+                return _content_text_only(m.content).strip(), _message_file_names(m)
+    return _last_user_prompt(messages), ()
+
+
 def _history_for_agent(messages: list[ChatMessage]) -> list[dict[str, Any]]:
     """Prior turns only (exclude the latest user message — runner appends it)."""
     if not messages:
@@ -748,9 +798,12 @@ async def _ledger_task_run(
     conversation_id: str | None,
     workspace_id: str | None,
     skill_snapshot: dict[str, Any] | None = None,
+    delivery_basis: dict[str, Any] | None = None,
     status: str = "running",
 ) -> tuple[str, str]:
     """Create Task+Run rows for any chat completion path."""
+    from pico_orchestrator.delivery_policy import DELIVERY_BASIS_KEY
+
     from app.db import _utcnow, init_db
 
     await init_db()
@@ -760,6 +813,11 @@ async def _ledger_task_run(
     title = prompt[:80]
     # Running rows must stamp started_at so A5/G9 overlap timelines are auditable.
     started = _utcnow() if status == "running" else None
+    initial_usage: dict[str, Any] = {}
+    if skill_snapshot:
+        initial_usage["skill_snapshot"] = skill_snapshot
+    if delivery_basis is not None:
+        initial_usage[DELIVERY_BASIS_KEY] = delivery_basis
     async with factory() as session:
         session.add(
             TaskRow(
@@ -780,42 +838,16 @@ async def _ledger_task_run(
                 prompt=prompt,
                 model=model or "",
                 started_at=started,
-                token_usage_json=json.dumps(
-                    {"skill_snapshot": skill_snapshot} if skill_snapshot else {},
-                    ensure_ascii=False,
-                ),
+                token_usage_json=json.dumps(initial_usage, ensure_ascii=False),
             )
         )
         await session.commit()
     return task_id, run_id
 
 
-def _extract_file_artifacts(text: str) -> list[tuple[str, str]]:
-    """Parse fenced file blocks into (filename, body).
-
-    Protected extensions (.html/.docx/.pptx) are never accepted from fences —
-    those must come from generate_*_document tools (fail-closed anti-fake).
-    """
-    import re
-
-    from pico_orchestrator.artifact_types import title_protected_extension
-
-    out: list[tuple[str, str]] = []
-    if not text:
-        return out
-    for m in re.finditer(
-        r"```(?:file:)?([\w.\-]+\.[A-Za-z0-9]{1,12})\s*\n([\s\S]*?)```",
-        text,
-    ):
-        name = m.group(1).strip()
-        body = m.group(2).rstrip()
-        if not name:
-            continue
-        if title_protected_extension(name):
-            # Drop pseudo Office/HTML fences rather than storing fake bytes.
-            continue
-        out.append((name[:200], body[:50000]))
-    return out
+from pico_orchestrator.delivery_policy import (
+    extract_file_artifacts as _extract_file_artifacts,
+)
 
 
 def _this_round_delivery_plan(
@@ -1167,9 +1199,13 @@ async def _finalize_run(
             )
 
         usage = _json_dict(run.token_usage_json)
+        from pico_orchestrator.delivery_policy import DELIVERY_BASIS_KEY
+
         from app.run_resume import SPEC_KEY
 
-        if usage.pop(SPEC_KEY, None) is not None and not token_usage:
+        removed_spec = usage.pop(SPEC_KEY, None) is not None
+        removed_basis = usage.pop(DELIVERY_BASIS_KEY, None) is not None
+        if (removed_spec or removed_basis) and not token_usage:
             # Terminal: nothing left to resume (#1133).
             run.token_usage_json = json.dumps(usage, ensure_ascii=False)
         if token_usage:
@@ -1922,9 +1958,20 @@ async def chat_completions(
     m_proj = re.search(r"【项目指令：([^】]+)】", raw_prompt)
     project_instruction = m_proj.group(1).strip() if m_proj else ""
     user_text = _strip_pico_markers(raw_prompt).strip() or raw_prompt
-    from pico_orchestrator.delivery_policy import turn_teacher_prompt
+    raw_teacher_text, turn_attached_files = _last_user_teacher_input(body.messages)
+    teacher_text = _strip_pico_markers(raw_teacher_text).strip()
+    from pico_orchestrator.delivery_policy import (
+        DELIVERY_BASIS_KEY,
+        turn_input_files,
+        turn_teacher_prompt,
+    )
 
-    turn_teacher_prompt.set(user_text)
+    turn_teacher_prompt.set(teacher_text)
+    turn_input_files.set(turn_attached_files)
+    delivery_basis = {
+        "teacher_prompt": teacher_text,
+        "input_files": list(turn_attached_files),
+    }
     prompt = user_text
     # Left-page hands (edu-core#604): only a sidebar Pi turn whose page reported
     # affordances gets propose_page_mutation. json_only keeps its own envelope.
@@ -2322,6 +2369,7 @@ async def chat_completions(
             conversation_id=conversation_id,
             workspace_id=workspace_id,
             skill_snapshot=skill_snapshot,
+            delivery_basis=delivery_basis,
         )
         if use_direct:
             from pico_orchestrator.provider import stream_chat
@@ -2549,6 +2597,7 @@ async def chat_completions(
                 conversation_id=conversation_id,
                 workspace_id=workspace_id,
                 skill_snapshot=skill_snapshot,
+                delivery_basis=delivery_basis,
             )
             system = (
                 client_system
@@ -2689,6 +2738,9 @@ async def chat_completions(
             )
             from app.db import _utcnow
 
+            initial_usage: dict[str, Any] = {DELIVERY_BASIS_KEY: delivery_basis}
+            if skill_snapshot:
+                initial_usage["skill_snapshot"] = skill_snapshot
             session.add(
                 RunRow(
                     id=run_id,
@@ -2697,10 +2749,7 @@ async def chat_completions(
                     prompt=prompt,
                     model=model,
                     started_at=_utcnow(),
-                    token_usage_json=json.dumps(
-                        {"skill_snapshot": skill_snapshot} if skill_snapshot else {},
-                        ensure_ascii=False,
-                    ),
+                    token_usage_json=json.dumps(initial_usage, ensure_ascii=False),
                 )
             )
             await session.commit()

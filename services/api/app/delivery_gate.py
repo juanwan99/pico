@@ -26,6 +26,7 @@ from pico_orchestrator.delivery_policy import (
     looks_like_delivery_claim,
     looks_like_redelivery_claim,
     missing_named_outputs,
+    plan_execution_skipped,
 )
 from pico_orchestrator.document_generators import office_shell_reason
 
@@ -172,9 +173,12 @@ async def apply_delivery_gate(
         [(kind, title, byte_size) for kind, title, byte_size, _inline, _enc in art_list]
     )
     prior_artifact_count = await _prior_user_artifact_count(session, run)
+    plan_skipped = await plan_execution_skipped(session, run_id)
     delivery_model = await first_delivery_model(session, run_id)
     required_outputs = (
-        (delivery_model or {}).get("required_outputs", []) if turn_can_write() else []
+        (delivery_model or {}).get("required_outputs", [])
+        if turn_can_write() and not plan_skipped
+        else []
     )
     missing = missing_named_outputs(required_outputs, titles)
 
@@ -217,6 +221,7 @@ async def apply_delivery_gate(
     # file claim at all (#1334).
     empty_turn = (
         turn_can_write()
+        and not plan_skipped
         and status == "succeeded"
         and user_art_count == 0
         and not looks_like_clarification(final_text or "")

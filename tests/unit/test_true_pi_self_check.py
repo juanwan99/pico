@@ -555,3 +555,25 @@ def test_review_copy_count_binds_to_the_delivered_object(text, count):
     report = _report([{"name": n, "ext": ".docx", "chars": 300}
                       for n in ("a.docx", "b.docx")])
     assert bool(self_check_facts(text, report, had_files_before=False)) is count
+
+
+@pytest.mark.parametrize("text,should_flag", [
+    ("已生成 **3 份文档**", True),
+    ("已生成 **3** 份文档", True),
+    ("已生成 __3 份文档__", True),
+    ("已生成 *3 份文档*", True),
+    ("共 3 份文档已生成", True),
+    ("共3份文档已生成。", True),
+    ("本次共 3 份文档已生成完毕", True),
+    ("共 3 份统计公报的汇总已生成", False),
+    ("参考了 **3 份**统计公报，已生成 `a.docx` 和 `b.docx`。", False),
+])
+def test_review_r2_copy_count_strips_markdown_and_allows_leading_gong(text, should_flag):
+    report = _report([{"name": n, "ext": ".docx", "chars": 300}
+                      for n in ("a.docx", "b.docx")])
+    facts = self_check_facts(text, report, had_files_before=False)
+    if should_flag:
+        assert facts == ["这一轮有 2 个新文件，回答说 3 份。"]
+        assert answer_claims_files(text) is True
+    else:
+        assert facts == []
