@@ -16,7 +16,15 @@ async function fixture(t, id = 'E1', options = {}) {
     ({ id: `${i + 1}-${title}`, title, run_id: `r${i + 1}` }))).flat().filter(a =>
       !(options.missingVersion && a.run_id === 'r2') && !(options.lostOldVersion && state.turn === 4 && a.run_id === 'r1') && !(id === 'E3' && state.polls < 2));
   const response = body => new Response(typeof body === 'string' ? body : JSON.stringify(body)); const emit = (ctx, name, data) => ctx.handlers[`Network.${name}`]?.(data);
-  function respond(ctx, url) { const r = { url: () => url, request: () => ({ method: () => url.endsWith('/refresh') ? 'POST' : 'GET' }), ok: () => !url.includes('/artifacts/') || !options.uiContentError, json: async () => ({ token: secrets[3] }), body: async () => Buffer.from(options.uiEmptyContent ? '' : 'preview') }; state.actions.push(['ui-response', url]); for (const fn of ctx.listeners.response ?? []) fn(r); for (const w of [...ctx.waiters]) if (w.predicate(r)) { ctx.waiters.splice(ctx.waiters.indexOf(w), 1); w.resolve(r); } }
+  function respond(ctx, url) {
+    const isArtifact = url.includes('/artifacts/'), isDownload = url.includes('download=true');
+    const emptyBody = options.uiEmptyContent || (options.uiEmptyDownloadOnly && isDownload);
+    const headers = () => options.uiEncoding && isArtifact ? { 'content-encoding': options.uiEncoding } : {};
+    const r = { url: () => url, request: () => ({ method: () => url.endsWith('/refresh') ? 'POST' : 'GET' }), headers, ok: () => !isArtifact || !options.uiContentError, json: async () => ({ token: secrets[3] }), body: async () => Buffer.from(emptyBody ? '' : 'preview') };
+    state.actions.push(['ui-response', url]);
+    for (const fn of ctx.listeners.response ?? []) fn(r);
+    for (const w of [...ctx.waiters]) if (w.predicate(r)) { ctx.waiters.splice(ctx.waiters.indexOf(w), 1); w.resolve(r); }
+  }
   function locator(selector, ctx) {
     const title = selector.match(/p\[title="([^"]+)"\]/)?.[1], choices = artifacts().filter(a => a.title === title && !(options.oldUiMissing && state.turn === 4 && a.id.startsWith('1-')));
     return { first() { return this; }, nth(i) { return locator(`${selector}@${i}`, ctx); }, filter({ hasText }) { return locator(`${selector}:${hasText}`, ctx); },
@@ -26,24 +34,68 @@ async function fixture(t, id = 'E1', options = {}) {
         return selector.includes('human-delivery-chip') ? choices.length : 1;
       },
       async isVisible() { return selector.includes('artifact-action-error') ? !!options.previewError : selector.includes('stop-') ? !state.stopped : true; },
-      async textContent() { return options.emptyInline ? '  ' : 'synthetic text preview'; }, async getAttribute() { return ctx.expanded ? 'true' : 'false'; },
-      async waitFor() { if (options.previewMissing && selector.includes('preview')) throw Error('preview missing ' + secrets[3]); },
+      async textContent() { return options.emptyInline ? '  ' : 'synthetic text preview'; },
+      async getAttribute(name) {
+        if (selector.includes('composer-plus-mode-pico-deep') && name === 'aria-pressed') return ctx.deepMode ? 'true' : 'false';
+        return ctx.expanded ? 'true' : 'false';
+      },
+      async evaluate(fn) {
+        assert.ok(selector.includes('artifact-pane-preview') || selector.includes('main-delivery-html-preview'));
+        const kind = options.uiPreviewKind ?? (/\.(py|csv|json)$/.test(selector) ? 'inline' : 'iframe');
+        const empty = !!options.uiPreviewEmpty;
+        const mediaSrc = options.uiMediaSrc ?? 'blob:https://pico.example/synthetic';
+        const el = (attrs, textContent = '') => ({ getAttribute: k => attrs[k] ?? null, textContent });
+        const root = {
+          querySelector(q) {
+            if (q === 'iframe' && kind === 'iframe') return el({ srcdoc: empty ? '' : '<html><body>synthetic preview</body></html>' });
+            if (q === '[data-testid="artifact-inline-preview"]' && kind === 'inline') return el({}, empty ? '  ' : 'synthetic text preview');
+            if (q === 'img[src], embed[src]' && ['img', 'embed'].includes(kind)) return el({ src: mediaSrc });
+            return null;
+          },
+        };
+        const mockFetch = async url => {
+          assert.equal(url, mediaSrc);
+          return { ok: !options.uiMediaError, blob: async () => ({ size: empty ? 0 : 128 }) };
+        };
+        return await runInNewContext(`(${fn.toString()})`, { fetch: mockFetch })(root);
+      },
+      async waitFor() {
+        if (options.previewMissing && selector.includes('preview')) throw Error('preview missing ' + secrets[3]);
+        if (options.deepModeMissing && selector.includes('composer-plus-mode-pico-deep')) throw Error('deep mode missing ' + secrets[3]);
+        if (selector.includes('composer-plus-mode-pico-deep') && selector.includes('aria-pressed="true"') && !ctx.deepMode) throw Error('deep mode stuck ' + secrets[3]);
+      },
       async setInputFiles(files) { state.actions.push(['upload', files]); state.uploadReady = !options.delayedUpload; }, async fill(value) { ctx.input = value; },
       async press() { await this.click(); }, async click() {
+        if (selector.includes('composer-plus-mode-pico-deep')) { state.actions.push('deep-mode'); if (!options.deepModeStuck) ctx.deepMode = true; }
         if (selector.includes('artifact-open-button')) { const a = choices[Number(selector.match(/@(\d+)$/)?.[1] ?? 0)]; ctx.panel = a.id; ctx.preview = true; state.actions.push(['pane-open', a.id]); if (!options.inline) respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${a.id}/content?preview=1`); }
         if (selector.endsWith('[data-testid="main-delivery-open"]')) { ctx.panel = artifacts().find(a => a.title === title && a.run_id === `r${state.turn}`).id; respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${ctx.panel}/content?preview=1`); }
         if (selector.includes('delivery-download') || selector.includes('artifact-download-button')) {
-          if (!options.inline) respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${ctx.panel}/content?download=true`);
-          if (options.inline && !options.noDownload) { state.actions.push(['ui-download', ctx.panel]); for (const fn of ctx.listeners.download ?? []) fn({}); for (const resolve of ctx.downloadWaiters) resolve({}); }
+          if (!options.inline) {
+            respond(ctx, `${p.pico_ui_base}/api/pico/v1/artifacts/${ctx.panel}/content?download=true`);
+            if (options.uiDownloadFileBytes !== undefined) {
+              const emitDownload = async () => {
+                const dlFile = path.join(out_dir, `dl-${state.actions.length}-${ctx.panel}`);
+                await fs.writeFile(dlFile, Buffer.alloc(options.uiDownloadFileBytes, 65));
+                const dl = { path: async () => options.uiDownloadNoPath ? null : dlFile };
+                state.actions.push(['ui-download-file', ctx.panel, options.uiDownloadFileBytes]);
+                for (const fn of ctx.listeners.download ?? []) fn(dl);
+                for (const resolve of ctx.downloadWaiters.splice(0)) resolve(dl);
+              };
+              if (options.uiDownloadAsync) setImmediate(() => { void emitDownload(); });
+              else await emitDownload();
+            }
+          }
+          if (options.inline && !options.noDownload) { state.actions.push(['ui-download', ctx.panel]); for (const fn of ctx.listeners.download ?? []) fn({}); for (const resolve of ctx.downloadWaiters.splice(0)) resolve({}); }
         }
         if (selector === 'close-preview') { ctx.preview = false; state.actions.push('preview-closed'); }
         if (selector.includes('pico-thinking-chain')) { ctx.chainExpanded = true; state.actions.push('chain-expanded'); }
         if (selector.includes('toggle')) ctx.expanded = true;
         if (selector.includes('stop-')) { state.stopped = true; state.actions.push('stop'); emit(ctx, 'loadingFailed', { requestId: 's', canceled: true }); }
         if (selector === 'send') {
+          assert.equal(ctx.deepMode, true, 'sent prompt without deep mode');
           assert.notEqual(state.uploadReady, false, 'sent before final file metadata');
           if (id === 'E5' && state.turn) assert.ok(state.authorized, 'resume before host approval');
-          ctx.started = true; state.turn++; state.polls = 0; ctx.url = `${p.pico_ui_base}/c/${options.urlFromTasks ? 'new' : cid}`; state.actions.push(['send', ctx.input]);
+          ctx.started = true; state.turn++; state.polls = 0; if (options.resetDeepEachTurn) ctx.deepMode = false; ctx.url = `${p.pico_ui_base}/c/${options.urlFromTasks ? 'new' : cid}`; state.actions.push(['send', ctx.input]);
           emit(ctx, 'requestWillBeSent', { requestId: 's', request: { url: `${p.pico_ui_base}/api/events` } });
           if (options.preheaderFailure) emit(ctx, 'loadingFailed', { requestId: 's', canceled: false });
           emit(ctx, 'responseReceived', { requestId: 's', type: options.xhr ? 'XHR' : 'EventSource', response: { url: `${p.pico_ui_base}/api/events`, status: options.proxyStatus ?? 200, mimeType: 'text/event-stream' } });
@@ -80,7 +132,7 @@ async function fixture(t, id = 'E1', options = {}) {
     throw Error('unexpected fake request');
   }, launchBrowser: async () => ({ async close() { state.actions.push('browser-close'); }, async newContext(config) {
     assert.equal(config.storageState, undefined); assert.equal(config.recordHar.content, 'omit');
-    const ctx = { handlers: {}, closed: false, url: `${p.pico_ui_base}/c/new`, expanded: false, waiters: [], listeners: {}, downloadWaiters: [], preview: !!options.previewOpen, chainExpanded: false };
+    const ctx = { handlers: {}, closed: false, url: `${p.pico_ui_base}/c/new`, expanded: false, deepMode: !!options.deepModeAlready, waiters: [], listeners: {}, downloadWaiters: [], preview: !!options.previewOpen, chainExpanded: false };
     state.contexts.push(ctx); state.actions.push('context-open');
     const page = { async waitForFunction(fn, names) { assert.equal(names.length, p.turns[0].attachments.length); await new Promise(resolve => setImmediate(resolve)); if (options.uploadFailed) throw Error('upload failed ' + secrets.slice(0, 4).join(' ')); state.uploadReady = true; },
       async evaluate(fn) {
@@ -282,3 +334,81 @@ for (const thought of [false, true]) for (const variant of ['progress', 'call', 
   if (['progress', 'call', 'rolling', 'rolling-progress', 'rolling-all', 'completed-full', 'growing-thought'].includes(variant)) assert.ok((await executeBrowserCase(f.p, f.deps)).history_intact);
   else await assert.rejects(executeBrowserCase(f.p, f.deps), /recovered history incomplete/);
 });
+
+test('1679 explicit deep mode selection across turns, reopened context and fail-closed errors', async t => {
+  const fresh = await fixture(t, 'E1'), eFresh = await executeBrowserCase(fresh.p, fresh.deps);
+  assert.equal(eFresh.deep_mode_selected, true);
+  assert.equal(fresh.state.actions.filter(a => a === 'deep-mode').length, 1);
+
+  const already = await fixture(t, 'E1', { deepModeAlready: true }), eAlready = await executeBrowserCase(already.p, already.deps);
+  assert.equal(eAlready.deep_mode_selected, true);
+  assert.equal(already.state.actions.filter(a => a === 'deep-mode').length, 0);
+
+  const e4 = await fixture(t, 'E4'), r4 = await executeBrowserCase(e4.p, e4.deps);
+  assert.equal(r4.deep_mode_selected, true);
+  assert.equal(e4.state.contexts.length, 2);
+  assert.ok(e4.state.contexts.every(c => c.deepMode));
+  assert.equal(e4.state.actions.filter(a => a === 'deep-mode').length, 2);
+
+  for (const id of ['E5', 'E7']) {
+    const multi = await fixture(t, id), eMulti = await executeBrowserCase(multi.p, multi.deps);
+    assert.equal(eMulti.deep_mode_selected, true);
+    assert.equal(multi.state.actions.filter(a => a === 'deep-mode').length, 1);
+    const reselect = await fixture(t, id, { resetDeepEachTurn: true }), eReselect = await executeBrowserCase(reselect.p, reselect.deps);
+    assert.equal(eReselect.deep_mode_selected, true);
+    assert.equal(reselect.state.actions.filter(a => a === 'deep-mode').length, id === 'E5' ? 2 : 4);
+  }
+
+  for (const options of [{ deepModeStuck: true }, { deepModeMissing: true }]) {
+    const blocked = await fixture(t, 'E1', options);
+    await assert.rejects(executeBrowserCase(blocked.p, blocked.deps), error => !secrets.some(s => error.message.includes(s)));
+    assert.equal(blocked.state.turn, 0);
+    const failure = JSON.parse(await fs.readFile(path.join(blocked.p.out_dir, 'browser/failure.json'), 'utf8'));
+    assert.equal(failure.stage, 'mode');
+    assert.equal(failure.deep_mode_selected, false);
+  }
+});
+
+for (const encoding of ['br', 'gzip']) {
+  test(`1679 compressed ${encoding} 0B body passes when preview DOM and downloaded file are non-empty`, async t => {
+    for (const [id, extra] of [
+      ['E1', { uiPreviewKind: 'iframe', uiDownloadAsync: false }],
+      ['E1', { uiPreviewKind: 'iframe', uiDownloadAsync: true }],
+      ['E6', { uiPreviewKind: 'inline', uiDownloadAsync: false }],
+      ['E1', { uiPreviewKind: 'img', uiDownloadAsync: false }],
+      ['E1', { uiPreviewKind: 'embed', uiDownloadAsync: true }],
+      ['E7', { uiPreviewKind: 'iframe', uiDownloadAsync: true }],
+    ]) {
+      const f = await fixture(t, id, { uiEncoding: encoding, uiEmptyContent: true, uiDownloadFileBytes: 16, ...extra });
+      const e = await executeBrowserCase(f.p, f.deps);
+      assert.ok(e.preview_ok && e.download_ok);
+      assert.ok(f.state.actions.some(a => Array.isArray(a) && a[0] === 'ui-download-file' && a[2] === 16));
+    }
+  });
+
+  for (const [label, id, extra, expected] of [
+    ['empty iframe srcdoc', 'E1', { uiPreviewKind: 'iframe', uiPreviewEmpty: true, uiDownloadFileBytes: 16 }, /UI preview content missing/],
+    ['empty inline text', 'E6', { uiPreviewKind: 'inline', uiPreviewEmpty: true, uiDownloadFileBytes: 16 }, /UI preview content missing/],
+    ['empty blob img', 'E1', { uiPreviewKind: 'img', uiPreviewEmpty: true, uiDownloadFileBytes: 16 }, /UI preview content missing/],
+    ['failed blob embed', 'E1', { uiPreviewKind: 'embed', uiMediaError: true, uiDownloadFileBytes: 16 }, /UI preview content missing/],
+    ['no-preview fallback', 'E1', { uiPreviewKind: 'fallback', uiDownloadFileBytes: 16 }, /UI preview content missing/],
+    ['http error status', 'E1', { uiContentError: true, uiDownloadFileBytes: 16 }, /UI preview content missing/],
+    ['zero-byte download file', 'E1', { uiPreviewKind: 'iframe', uiDownloadFileBytes: 0 }, /UI download missing/],
+    ['zero-byte async download', 'E1', { uiPreviewKind: 'iframe', uiDownloadFileBytes: 0, uiDownloadAsync: true }, /UI download missing/],
+    ['missing download path', 'E1', { uiPreviewKind: 'iframe', uiDownloadFileBytes: 16, uiDownloadNoPath: true }, /UI download missing/],
+  ]) {
+    test(`1679 compressed ${encoding} rejects ${label}`, async t => {
+      const f = await fixture(t, id, { uiEncoding: encoding, uiEmptyContent: true, ...extra });
+      await assert.rejects(executeBrowserCase(f.p, f.deps), expected);
+    });
+  }
+}
+
+for (const encoding of [undefined, 'identity']) {
+  test(`1679 uncompressed (${encoding ?? 'none'}) 0B preview or download rejects immediately`, async t => {
+    const previewEmpty = await fixture(t, 'E1', { uiEncoding: encoding, uiEmptyContent: true, uiPreviewKind: 'iframe', uiDownloadFileBytes: 16 });
+    await assert.rejects(executeBrowserCase(previewEmpty.p, previewEmpty.deps), /UI preview content missing/);
+    const downloadEmpty = await fixture(t, 'E1', { uiEncoding: encoding, uiEmptyDownloadOnly: true, uiPreviewKind: 'iframe', uiDownloadFileBytes: 16 });
+    await assert.rejects(executeBrowserCase(downloadEmpty.p, downloadEmpty.deps), /UI download missing/);
+  });
+}
