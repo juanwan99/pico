@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import multiprocessing
 import os
 import re
 import struct
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ sys.path.insert(0, str(ROOT / "services" / "api"))
 
 os.environ.setdefault("PICO_JWT_SECRET", "test-secret-at-least-32-bytes-long!!")
 
+import sandbox_worker.runtime as runtime_module
 from pico_orchestrator.gateway import ToolError
 from pico_orchestrator.sandbox_s2 import PNG_MAGIC, RASTER_HEIGHT, RASTER_WIDTH, encode_rgb_png
 from pico_orchestrator.sandbox_view import LOGIN_COPY, render_session_view_html
@@ -205,6 +208,7 @@ async def test_browser_open_public_page_and_view_copy(embedded_runtime) -> None:
         owner, "sandbox_browser_screenshot", {"session_id": opened["session_id"]}
     )
     assert shot["mime"] == "image/png"
+    assert "session_ttl_seconds" not in shot
     sess = embedded_runtime.get(opened["session_id"])
     assert sess is not None
     assert sess.screenshot_png.startswith(PNG_MAGIC)
@@ -220,6 +224,67 @@ async def test_browser_open_public_page_and_view_copy(embedded_runtime) -> None:
     )
     assert LOGIN_COPY in html
     assert "可以直接在画面里操作" in html
+
+
+@pytest.mark.parametrize("fields", [{}, {"session_ttl_seconds": 0}, {"session_ttl_seconds": -1}])
+async def test_browser_open_rejects_missing_or_nonpositive_ttl(fields) -> None:
+    gw = build_default_gateway(MemoryArtifactStore(run_id="run-b2"))
+    owner = P("school-a", "member-a", ["ai:run"])
+    with (
+        patch(
+            "pico_orchestrator.tools_builtin.sidecar_json",
+            return_value={"ok": True, "session_id": "sbox_test", **fields},
+        ),
+        patch("pico_orchestrator.tools_builtin.emit_sandbox_usage") as emit,
+        pytest.raises(ToolError) as exc,
+    ):
+        await gw.invoke(owner, "sandbox_browser_open", {"url": "https://example.com/"})
+    assert exc.value.code == "sandbox.unavailable"
+    emit.assert_awaited_once()
+    assert emit.await_args.kwargs["ok"] is False
+    assert emit.await_args.kwargs["extra"]["error_code"] == exc.value.code
+
+
+def _check_browser_lifetime(ttl: int) -> None:
+    gw = build_default_gateway(MemoryArtifactStore(run_id="run-b2"))
+    owner = P("school-a", "member-a", ["ai:run"])
+    url = "https://example.com/"
+    with (
+        patch.object(RUNTIME, "_open_browser", return_value=FakeChromiumPage(url)),
+        patch("pico_orchestrator.tools_builtin.emit_sandbox_usage"),
+    ):
+        opened = asyncio.run(gw.invoke(owner, "sandbox_browser_open", {"url": url}))
+    assert opened["session_ttl_seconds"] == ttl
+    assert f"一轮结束后会话仍保留，闲置超过 {ttl} 秒后关闭" in opened["message"]
+
+
+@pytest.mark.parametrize("ttl", [17, 41])
+def test_browser_open_reports_configured_session_lifetime(ttl, monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("PICO_SANDBOX_TTL_S", str(ttl))
+    monkeypatch.setenv("PICO_SANDBOX_URL", "embedded")
+    monkeypatch.setenv("PICO_SANDBOX_DISK", str(tmp_path))
+    # The worker reads its environment at import time.
+    worker = multiprocessing.get_context("spawn").Process(target=_check_browser_lifetime, args=(ttl,))
+    worker.start()
+    worker.join()
+    assert worker.exitcode == 0
+
+
+@pytest.mark.asyncio
+async def test_expired_browser_session_stays_closed_for_next_round(embedded_runtime) -> None:
+    gw = build_default_gateway(MemoryArtifactStore(run_id="run-b2"))
+    owner = P("school-a", "member-a", ["ai:run"])
+    opened = await gw.invoke(owner, "sandbox_browser_open", {"url": "https://example.com/"})
+    session = embedded_runtime.get(opened["session_id"])
+    assert session is not None
+    session.last_used = time.time() - runtime_module.SESSION_TTL_S - 1
+
+    await embedded_runtime._purge()
+
+    assert embedded_runtime.get(opened["session_id"]) is None
+    with pytest.raises(ToolError) as exc:
+        await gw.invoke(owner, "sandbox_browser_snapshot", {})
+    assert exc.value.code == "sandbox.session_not_found"
 
 
 @pytest.mark.parametrize(
