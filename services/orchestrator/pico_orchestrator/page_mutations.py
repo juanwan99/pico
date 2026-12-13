@@ -31,6 +31,16 @@ TOOL_DESCRIPTION = (
     "Args: affordance_id, params, label."
 )
 
+TOOL_PARAMETERS = {
+    "type": "object",
+    "properties": {
+        "affordance_id": {"type": "string"},
+        "params": {"type": "object"},
+        "label": {"type": "string"},
+    },
+    "required": ["affordance_id"],
+}
+
 SIDEBAR_NO_HANDS_HINT = (
     "左边这一页今天没有报能力表（affordances）：这轮不能代填、代勾、代点，也没有 propose_page_mutation 这只手。"
     "老师要改左页，如实说这页今天没有手，把要填的内容用文字给出让老师自己填。"

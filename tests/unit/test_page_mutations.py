@@ -9,16 +9,19 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from test_first_turn_bytes import TS, _call_args
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "services" / "api"))
 sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
+from pico_orchestrator import page_mutations
 from pico_orchestrator.capability_loading import (
     CORE_VISIBLE_TOOLS,
     EXTENDED_TOOLS,
@@ -27,6 +30,7 @@ from pico_orchestrator.capability_loading import (
 from pico_orchestrator.gateway import ToolError
 from pico_orchestrator.page_mutations import (
     SIDEBAR_PAGE_HANDS_HINT,
+    TOOL_DESCRIPTION,
     TOOL_NAME,
     PageMutationBook,
     affordances_from_request,
@@ -34,7 +38,7 @@ from pico_orchestrator.page_mutations import (
     page_title_from_request,
 )
 from pico_orchestrator.run_types import RunCaps
-from pico_orchestrator.tools_builtin import build_default_gateway
+from pico_orchestrator.tools_builtin import build_default_gateway, openai_tool_schemas
 from pico_orchestrator.true_pi.config import ALLOWED_GATEWAY_TOOLS
 
 AFFORDANCES = [
@@ -50,6 +54,59 @@ class _P:
     school_id: str = "s1"
     membership_id: str = "m1"
     scopes: tuple[str, ...] = ("ai:run",)
+
+
+def _ts_page_tool_definition() -> dict[str, object]:
+    src = TS.read_text(encoding="utf-8")
+    calls = [
+        _call_args(src, match.end())
+        for match in re.finditer(r"registerTool\(", src)
+    ]
+    (args,) = [call for call in calls if call[:2] == ["pi", json.dumps(TOOL_NAME)]]
+    assert args[3].startswith("Type.Object(")
+    fields = _call_args(args[3], len("Type.Object("))[0]
+    properties = {}
+    required = []
+    # Reuse the first-turn gate's splitter for the object fields and Optional call too.
+    for field in _call_args(fields, 1):
+        if not field:
+            continue
+        name, value = (part.strip() for part in field.split(":", 1))
+        optional = value.startswith("Type.Optional(")
+        if optional:
+            (value,) = _call_args(value, len("Type.Optional("))
+        else:
+            required.append(name)
+        kind = re.fullmatch(r"Type\.(String|Object)\(.*\)", value, re.DOTALL)
+        assert kind, f"unexpected parameter definition: {value}"
+        properties[name] = {"type": kind[1].lower()}
+    return {
+        "description": json.loads(args[2]),
+        "parameters": {"type": "object", "properties": properties, "required": required},
+    }
+
+
+@pytest.mark.parametrize("part", ["description", "parameters"])
+def test_page_mutation_tool_definitions_align(part: str) -> None:
+    (schema,) = openai_tool_schemas(allowed_tools=[TOOL_NAME])
+    assert _ts_page_tool_definition()[part] == schema["function"][part]
+
+
+def test_page_mutation_openai_schema_uses_page_parameters() -> None:
+    (schema,) = openai_tool_schemas(allowed_tools=[TOOL_NAME])
+    function = schema["function"]
+    assert function["parameters"] == {
+        "type": "object",
+        "properties": {
+            "affordance_id": {"type": "string"},
+            "params": {"type": "object"},
+            "label": {"type": "string"},
+        },
+        "required": ["affordance_id"],
+    }
+    assert function["parameters"] is page_mutations.TOOL_PARAMETERS
+    assert function["description"] == TOOL_DESCRIPTION
+    assert "Only ids from this page's affordances are accepted" in TOOL_DESCRIPTION
 
 
 def test_normalize_keeps_ids_and_dedups() -> None:
@@ -92,9 +149,11 @@ def test_book_stages_only_known_writable_ids() -> None:
     # final-tier affordance is still only a proposal; tier travels with it
     book.propose({"affordanceId": "action:writeback", "label": "回写"})
     assert book.mutations[1]["tier"] == "final"
-    with pytest.raises(ToolError) as unknown:
-        book.propose({"affordance_id": "cell:nope"})
-    assert unknown.value.code == "page.affordance_unknown"
+    for aid in ("cell:nope", "home.draft.grey"):
+        with pytest.raises(ToolError) as unknown:
+            book.propose({"affordance_id": aid})
+        assert unknown.value.code == "page.affordance_unknown"
+    assert len(book.mutations) == 2
     with pytest.raises(ToolError) as readonly:
         book.propose({"affordance_id": "check:rule:9"})
     assert readonly.value.code == "page.affordance_readonly"
