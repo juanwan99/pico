@@ -201,7 +201,7 @@ async def test_replay(name, stack_for, offline, update, caplog):
                    for line in stack.upstream_log.read_text(encoding="utf-8").splitlines())
         assert out["usage"]
     elif name == "tool-timeout":
-        assert out["run"]["status"] in {"succeeded", "failed"}
+        assert out["run"]["status"] == "succeeded"
         assert not left
         assert any(e["type"] == "tool.result" and not e["payload"].get("ok", True)
                    for e in out["events"])
