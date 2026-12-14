@@ -212,6 +212,10 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
             # API builds RunCaps from this policy, then Pi writes its official models.json.
             # Keep the production window and official_compaction_settings untouched.
             monkeypatch.setattr(provider, "runtime_policy_for_model", replay_policy)
+        if "tool_hang_seconds" in config:
+            monkeypatch.setenv("PICO_TOOL_HANG_SECONDS", str(config["tool_hang_seconds"]))
+        else:
+            monkeypatch.delenv("PICO_TOOL_HANG_SECONDS", raising=False)
         guard.hits.clear()
         guard.armed = True
         for key in list(os.environ):
@@ -277,8 +281,17 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
         yield start
     finally:
         guard.armed = False
+        errors = []
         for stack, server, serving, fake, sock in started:
             await stack.client.aclose()
+            from app import run_service
+
+            pending = [task for task in run_service._inflight_run_tasks if not task.done()]
+            for task in pending:
+                task.cancel()
+            for result in await asyncio.gather(*pending, return_exceptions=True):
+                if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                    errors.append(result)
             server.should_exit = True
             await serving
             fake.shutdown()
@@ -289,3 +302,5 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
         dbmod._Session = None
         os.environ.clear()
         os.environ.update(saved)
+        if errors:
+            raise BaseExceptionGroup("replay: run failed during cancellation", errors)

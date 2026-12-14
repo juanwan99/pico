@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import inspect
+import json
 import secrets
 from collections import deque
 from collections.abc import Awaitable, Callable
@@ -39,6 +40,10 @@ class ConnectionRecord:
     engine: WebSocket | None = None
     pending: deque[dict[str, Any]] = field(default_factory=deque)
     engine_ready: bool = False
+    releasing_engine: bool = False
+    kind: str = "browser"
+    caps: tuple[str, ...] = ()
+    screen: dict[str, int] | None = None
 
     @property
     def status(self) -> str:
@@ -50,8 +55,8 @@ class BrowserBridgeRegistry:
 
     def __init__(self) -> None:
         self._connections: dict[str, ConnectionRecord] = {}
-        self._by_principal: dict[tuple[str, str], str] = {}
-        self._registrations: WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
+        self._by_principal: dict[tuple[str, str, str], str] = {}
+        self._registrations: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = (
             WeakValueDictionary()
         )
         self._ended: deque[str] = deque()
@@ -63,8 +68,10 @@ class BrowserBridgeRegistry:
         self._by_principal.clear()
         self._ended.clear()
 
-    def connection_for(self, school_id: str, membership_id: str) -> ConnectionRecord | None:
-        connection_id = self._by_principal.get((school_id, membership_id))
+    def connection_for(
+        self, school_id: str, membership_id: str, kind: str = "browser"
+    ) -> ConnectionRecord | None:
+        connection_id = self._by_principal.get((school_id, membership_id, kind))
         return self._connections.get(connection_id) if connection_id else None
 
     def get(self, connection_id: str) -> ConnectionRecord | None:
@@ -87,11 +94,20 @@ class BrowserBridgeRegistry:
         self._closing.add(closing)
         closing.add_done_callback(self._closing.discard)
 
-    async def register(self, ticket: WebTicket, plugin: WebSocket) -> ConnectionRecord:
+    async def register(
+        self,
+        ticket: WebTicket,
+        plugin: WebSocket,
+        *,
+        kind: str = "browser",
+        accept: bool = True,
+        caps: tuple[str, ...] = (),
+        screen: dict[str, int] | None = None,
+    ) -> ConnectionRecord:
         connection_id = secrets.token_urlsafe(18)
-        key = (ticket.school_id, ticket.membership_id)
+        key = (ticket.school_id, ticket.membership_id, kind)
         try:
-            # Serialize replacements for this teacher only, including the old task's callback.
+            # Serialize replacements for this teacher and kind only, including the old callback.
             async with self._registrations.setdefault(key, asyncio.Lock()):
                 async with self._lock:
                     old = self.connection_for(*key)
@@ -101,13 +117,17 @@ class BrowserBridgeRegistry:
                     self._start_close(old.plugin, 4001, "replaced by new connection")
                     self._start_close(old.engine, 4001, "replaced by new connection")
                     await asyncio.create_task(self._notify(old, "replaced"))
-                await plugin.accept()
+                if accept:
+                    await plugin.accept()
                 record = ConnectionRecord(
                     connection_id=connection_id,
                     school_id=ticket.school_id,
                     membership_id=ticket.membership_id,
                     established_at=datetime.now(UTC),
                     plugin=plugin,
+                    kind=kind,
+                    caps=tuple(caps),
+                    screen=dict(screen) if screen is not None else None,
                 )
                 async with self._lock:
                     self._connections[record.connection_id] = record
@@ -118,7 +138,13 @@ class BrowserBridgeRegistry:
         return record
 
     async def attach_engine(
-        self, connection_id: str, school_id: str, membership_id: str, engine: WebSocket
+        self,
+        connection_id: str,
+        school_id: str,
+        membership_id: str,
+        engine: WebSocket,
+        *,
+        kind: str = "browser",
     ) -> tuple[ConnectionRecord | None, str | None]:
         async with self._lock:
             record = self._connections.get(connection_id)
@@ -126,10 +152,20 @@ class BrowserBridgeRegistry:
                 return None, "bridge.no_connection"
             if (record.school_id, record.membership_id) != (school_id, membership_id):
                 return None, "auth.principal_mismatch"
+            if record.kind != kind:
+                return None, "bridge.kind_mismatch"
             if record.engine is not None:
                 return None, "bridge.engine_busy"
             record.engine = engine
             return record, None
+
+    async def _handle_engine_send_error(
+        self, record: ConnectionRecord, engine: WebSocket
+    ) -> None:
+        if record.kind == "desk":
+            await self.release_engine(record, engine)
+        else:
+            await self.engine_disconnected(record, engine, "engine_closed")
 
     async def activate_engine(self, record: ConnectionRecord, engine: WebSocket) -> None:
         while True:
@@ -143,7 +179,7 @@ class BrowserBridgeRegistry:
             try:
                 await _send_message(engine, message)
             except (OSError, RuntimeError, WebSocketDisconnect):
-                await self.engine_disconnected(record, engine, "engine_closed")
+                await self._handle_engine_send_error(record, engine)
                 return
 
     async def detach_engine(self, record: ConnectionRecord, engine: WebSocket) -> None:
@@ -152,24 +188,64 @@ class BrowserBridgeRegistry:
                 record.engine = None
                 record.disconnect_callback = None
 
+    async def release_engine(self, record: ConnectionRecord, engine: WebSocket) -> None:
+        if record.state != "connected" or record.engine is not engine:
+            return
+        key = (record.school_id, record.membership_id, record.kind)
+        async with self._registrations.setdefault(key, asyncio.Lock()):
+            async with self._lock:
+                if record.state != "connected" or record.engine is not engine:
+                    return
+                plugin = record.plugin
+                record.engine_ready = False
+                record.releasing_engine = True
+                record.pending.clear()
+            plugin_dead = False
+            try:
+                if plugin is not None:
+                    await _send_message(plugin, {"text": json.dumps({"t": "stop"})})
+            except (OSError, RuntimeError, WebSocketDisconnect):
+                plugin_dead = True
+            else:
+                async with self._lock:
+                    if record.engine is engine:
+                        record.disconnect_callback = None
+                        record.engine = None
+                        record.releasing_engine = False
+                self._start_close(engine, 4002, "bridge.engine_closed")
+                return
+            finally:
+                async with self._lock:
+                    record.releasing_engine = False
+                    if not plugin_dead and record.engine is engine:
+                        record.engine = None
+            async with self._lock:
+                if record.state != "connected":
+                    return
+                self._retire(record, "disconnected")
+            self._start_close(engine, 4000, f"{record.kind} client disconnected")
+            await asyncio.create_task(self._notify(record, "disconnected"))
+
     async def queue_plugin_message(self, record: ConnectionRecord, message: dict[str, Any]) -> None:
         async with self._lock:
             if record.state != "connected":
                 return
             engine = record.engine
             if engine is None or not record.engine_ready:
+                if record.kind == "desk" and (engine is None or record.releasing_engine):
+                    return
                 record.pending.append(message)
                 return
         try:
             await _send_message(engine, message)
         except (OSError, RuntimeError, WebSocketDisconnect):
-            await self.engine_disconnected(record, engine, "engine_closed")
+            await self._handle_engine_send_error(record, engine)
 
     def _retire(self, record: ConnectionRecord, state: str) -> None:
         record.state = state
         record.engine_ready = False
         record.pending.clear()
-        del self._by_principal[(record.school_id, record.membership_id)]
+        del self._by_principal[(record.school_id, record.membership_id, record.kind)]
         self._ended.append(record.connection_id)
         if len(self._ended) > MAX_ENDED_CONNECTIONS:
             del self._connections[self._ended.popleft()]
@@ -178,13 +254,18 @@ class BrowserBridgeRegistry:
         # A retiring task may itself be waiting for the old relays to finish.
         if record.state != "connected":
             return
-        key = (record.school_id, record.membership_id)
+        key = (record.school_id, record.membership_id, record.kind)
         async with self._registrations.setdefault(key, asyncio.Lock()):
             async with self._lock:
                 if record.state != "connected":
                     return
                 self._retire(record, "disconnected")
-            self._start_close(record.engine, 4000, "browser plugin disconnected")
+            close_reason = (
+                "browser plugin disconnected"
+                if record.kind == "browser"
+                else f"{record.kind} client disconnected"
+            )
+            self._start_close(record.engine, 4000, close_reason)
             await asyncio.create_task(self._notify(record, reason))
 
     async def engine_disconnected(
@@ -192,7 +273,7 @@ class BrowserBridgeRegistry:
     ) -> None:
         if record.state != "connected":
             return
-        key = (record.school_id, record.membership_id)
+        key = (record.school_id, record.membership_id, record.kind)
         async with self._registrations.setdefault(key, asyncio.Lock()):
             async with self._lock:
                 if record.state != "connected" or record.engine is not engine:

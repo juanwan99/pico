@@ -207,8 +207,16 @@ def test_checker_delivery_incident_survives_passes(tmp_path, cid, corrupt, overl
         for name in case['required_artifacts']:
             (artifacts / name).write_text('<html><body><img/></body></html>' if
                                          name.endswith('.html') else 'broken synthetic office')
+    else:
+        name = case['required_artifacts'][0]
+        dump(out / 'observations.json', {out.name: {'events': [
+            {'type': 'message.delta', 'seq': 1, 'payload': {'text': f'[{name}](outputs/{name})'}}
+        ]}})
     grade = report._checkers.grade_case(case, artifacts, evidence={'status': 'succeeded'})
-    assert not grade['ok'] and grade['reliability_failures']
+    assert not grade['ok']
+    incident = 'broken_delivery' if corrupt else 'fake_deliveries'
+    failure, = grade['reliability_failures']
+    assert failure.startswith(f'reliability:{incident}:')
     dump(out / 'grade.json', grade)
     for n in range(2, 7): add(tmp_path, cid, 'F', n, batch='20261205-220000-bbbbbb')
     s = report.write_report(tmp_path)
@@ -286,4 +294,18 @@ def test_redlines_dedup_preserves_order_unique_items_and_idempotency(tmp_path):
     assert json.loads(csv_by_path[str(dup_a)]['redlines']) == ['billing_overcharges=1']
     md_lines = [ln for ln in first_files['report.md'].splitlines() if str(dup_a) in ln]
     assert md_lines and all(ln.count('billing_overcharges=1') == 1 for ln in md_lines)
+
+
+def test_grade_case_redlines_dedup_with_report(tmp_path):
+    run_dir = add(tmp_path, 'CAP3', 'CAP', 1, ok=False, expected='fail_clean',
+                  status='failed', lock_leaks=2, billing_overcharges=1)
+    case = json.loads((run_dir / 'meta.json').read_text(encoding='utf-8'))['case']
+    evidence = json.loads((run_dir / 'evidence.json').read_text(encoding='utf-8'))
+    artifacts = run_dir / 'artifacts'
+    artifacts.mkdir()
+    grade = report._checkers.grade_case(case, artifacts, evidence=evidence)
+    dump(run_dir / 'grade.json', grade)
+    row, = report.discover_runs(tmp_path)
+    assert row['redlines'] == ['lock_leaks=2', 'billing_overcharges=1']
+
 

@@ -60,6 +60,7 @@ from app.db import (
     lock_sqlite_writer,
     new_id,
 )
+from app.desk_bridge import router as desk_bridge_router
 from app.edu_files import router as edu_files_router
 from app.edu_kb_ingest import router as edu_kb_ingest_router
 from app.edu_school import router as edu_school_router
@@ -261,6 +262,7 @@ app.include_router(html_pages_router)
 app.include_router(llm_pass_router)
 app.include_router(ws_proxy_router)
 app.include_router(browser_bridge_router)
+app.include_router(desk_bridge_router)
 app.include_router(usage_page.router)
 app.include_router(workbench_daily.router)
 app.include_router(conversations_route.router)

@@ -25,6 +25,10 @@ export async function loadSse() {
   throw new Error('sse.js not found; install with npm install --no-save --package-lock=false sse.js@2.8.0 in the repository root');
 }
 const { SSE } = await loadSse();
+function isEncodedResponse(response) {
+  const encoding = (response.headers?.()?.['content-encoding'] || '').trim().toLowerCase();
+  return Boolean(encoding) && encoding !== 'identity';
+}
 export async function executeBrowserCase(payload, deps = {}) {
   validateBrowserPayload(payload);
   const password = process.env.EDU_ACCEPT_PASSWORD;
@@ -119,6 +123,17 @@ export async function executeBrowserCase(payload, deps = {}) {
     ({ token } = await bounded(() => refresh.json()));
     if (!token) throw new Error('Pico token missing'); secrets.push(token); evidence.sso_ok = true;
   }
+  async function selectDeepMode() {
+    stage = 'mode';
+    evidence.deep_mode_selected = false;
+    const deep = page.locator('[data-testid="composer-plus-mode-pico-deep"]').first();
+    await bounded(() => deep.waitFor({ state: 'visible' }));
+    if (await bounded(() => deep.getAttribute('aria-pressed')) !== 'true') {
+      await bounded(() => deep.click());
+      await bounded(() => page.locator('[data-testid="composer-plus-mode-pico-deep"][aria-pressed="true"]').first().waitFor({ state: 'visible' }));
+    }
+    evidence.deep_mode_selected = true;
+  }
   async function showDelivery() {
     const toggle = page.locator('[data-testid="main-delivery-toggle"]').first(); await bounded(() => toggle.waitFor({ state: 'visible' }));
     if (await bounded(() => toggle.getAttribute('aria-expanded')) !== 'true') await bounded(() => toggle.click());
@@ -204,17 +219,61 @@ export async function executeBrowserCase(payload, deps = {}) {
       try {
         if (inline) await bounded(open);
         else [opened] = await bounded(() => Promise.all([page.waitForResponse(previewResponse), open()]));
-        await bounded(() => page.locator('[data-testid="artifact-pane-preview"], [data-testid="main-delivery-html-preview"]').filter({ hasText: artifact.title }).first().waitFor({ state: 'visible' }));
-        if (opened && (!opened.ok() || !(await bounded(() => opened.body())).length)) throw new Error('UI preview content missing');
+        const previewPane = page.locator('[data-testid="artifact-pane-preview"], [data-testid="main-delivery-html-preview"]').filter({ hasText: artifact.title }).first();
+        await bounded(() => previewPane.waitFor({ state: 'visible' }));
+        if (opened) {
+          if (!opened.ok()) throw new Error('UI preview content missing');
+          const previewBody = await bounded(() => opened.body());
+          if (!previewBody.length) {
+            if (!isEncodedResponse(opened)) throw new Error('UI preview content missing');
+            const rendered = await bounded(() => previewPane.evaluate(async root => {
+              const iframe = root.querySelector('iframe');
+              if (iframe) return Boolean(iframe.getAttribute('srcdoc')?.trim());
+              const text = root.querySelector('[data-testid="artifact-inline-preview"]');
+              if (text) return Boolean(text.textContent?.trim());
+              const media = root.querySelector('img[src], embed[src]');
+              if (media) {
+                const src = media.getAttribute('src');
+                if (!src) return false;
+                const blob = await fetch(src).then(r => r.ok ? r.blob() : null);
+                return Boolean(blob && blob.size > 0);
+              }
+              return false;
+            }));
+            if (!rendered) throw new Error('UI preview content missing');
+          }
+        }
       } finally { if (inline) page.off('response', observe); }
       if (await bounded(() => page.locator('[data-testid="artifact-action-error"]').isVisible())) throw new Error('artifact preview failed');
       if (pane && !/\.(docx|xlsx|pptx)$/.test(artifact.title) && !(await bounded(() => page.locator('[data-testid="artifact-inline-preview"]').textContent())).trim()) throw new Error('empty text preview');
       stage = 'download';
-      const [{ response: downloaded }] = await bounded(() => Promise.all([Promise.race([
-        page.waitForResponse(r => new URL(r.url()).pathname === pathname && new URL(r.url()).searchParams.get('download') === 'true', { timeout: left() }).then(response => ({ response })),
-        page.waitForEvent('download', { timeout: left() }).then(download => ({ download })),
-      ]), (pane ? page.locator('[data-testid="artifact-pane-preview"] [data-testid="artifact-download-button"]') : item.locator('[data-testid="main-delivery-download"]')).click()]));
-      if (downloaded && (!downloaded.ok() || !(await bounded(() => downloaded.body())).length)) throw new Error('UI download missing');
+      let downloadEvent, downloadResp;
+      const isDownloadResp = r => new URL(r.url()).pathname === pathname && new URL(r.url()).searchParams.get('download') === 'true';
+      const onDownload = dl => { downloadEvent = dl; };
+      const onDownloadResp = r => { if (isDownloadResp(r)) downloadResp = r; };
+      const verifyDownloadFile = async dl => {
+        const dlPath = await bounded(() => dl?.path?.());
+        if (!dlPath || !(await fs.stat(dlPath)).size) throw new Error('UI download missing');
+      };
+      page.on('download', onDownload);
+      page.on('response', onDownloadResp);
+      try {
+        const [outcome] = await bounded(() => Promise.all([Promise.race([
+          page.waitForResponse(isDownloadResp, { timeout: left() }).then(response => ({ response })),
+          page.waitForEvent('download', { timeout: left() }).then(download => ({ download })),
+        ]), (pane ? page.locator('[data-testid="artifact-pane-preview"] [data-testid="artifact-download-button"]') : item.locator('[data-testid="main-delivery-download"]')).click()]));
+        const downloaded = outcome.response ?? downloadResp;
+        downloadEvent = outcome.download ?? downloadEvent;
+        if (downloaded) {
+          if (!downloaded.ok()) throw new Error('UI download missing');
+          const downloadBody = await bounded(() => downloaded.body());
+          if (!downloadBody.length) {
+            if (!isEncodedResponse(downloaded)) throw new Error('UI download missing');
+            downloadEvent = downloadEvent ?? await bounded(() => page.waitForEvent('download', { timeout: left() }));
+          }
+        }
+        if (!downloaded || downloadEvent) await verifyDownloadFile(downloadEvent);
+      } finally { page.off('download', onDownload); page.off('response', onDownloadResp); }
       const preview = await api(`${content}?preview=1`, true), download = await api(`${content}?download=true`, true);
       if (!preview.length || !download.length) throw new Error('empty artifact preview/download'); await fs.writeFile(path.join(folder, artifact.title), download);
     }
@@ -230,6 +289,7 @@ export async function executeBrowserCase(payload, deps = {}) {
       for (const [index, turn] of turns.entries()) {
         const before = new Set((await api(`tasks${conversation_id ? `?conversation_id=${encodeURIComponent(conversation_id)}` : ''}`)).tasks.map(t => t.latest_run?.id));
         await bounded(async () => (await messageInput(page)).waitFor({ state: 'visible' }));
+        await selectDeepMode();
         if (turn.attachments?.length) {
           stage = 'upload';
           await bounded(() => page.locator('input[type="file"]').setInputFiles(turn.attachments));
@@ -282,6 +342,7 @@ export async function executeBrowserCase(payload, deps = {}) {
         await openContext(); evidence.context_b_isolated = true;
         await bounded(() => page.goto(new URL(`/c/${conversation_id}`, payload.pico_ui_base).href, { waitUntil: 'domcontentloaded' }));
         await history(beforeClose); evidence.same_session_recovered = true;
+        await selectDeepMode();
       }
       const rows = await artifacts(), final = payload.case_id === 'E7' ? versions.at(-1) : names.map(name => rows.find(a => a.title === name && run_statuses[a.run_id] === 'succeeded'));
       if (final.some(a => !a)) throw new Error('final artifact missing');
