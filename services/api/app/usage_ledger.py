@@ -705,17 +705,21 @@ async def last_known_billable_milli(
     q = (
         select(UsageEventRow)
         .join(TaskRow, UsageEventRow.task_id == TaskRow.id)
+        .outerjoin(RunRow, UsageEventRow.run_id == RunRow.id)
         .where(
             UsageEventRow.school_id == school,
             UsageEventRow.membership_id == member,
             TaskRow.conversation_id == cid,
             _personal_bill_clause(),
+            or_(RunRow.status.is_(None), RunRow.status != "failed"),
         )
         .order_by(UsageEventRow.created_at.desc())
         .limit(20)
     )
     rows = list((await session.execute(q)).scalars().all())
     for row in rows:
+        if _row_extra(row).get("status") == "failed":
+            continue
         milli = milli_from_row(**_row_meter_kwargs(row))
         if milli is not None:
             return milli

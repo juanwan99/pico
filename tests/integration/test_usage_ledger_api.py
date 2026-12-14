@@ -1377,9 +1377,10 @@ async def test_run_release_export_and_legacy_cursors(client, outcome):
             cursor = page["next"]
         assert set(baseline) <= seen.keys()
         for eid, points in baseline.items():
-            assert seen[eid]["points"] == ("0.000" if outcome == "failed" else points)
+            expected = (None if points is None else "0.000") if outcome == "failed" else points
+            assert seen[eid]["points"] == expected
         if outcome == "failed":
-            assert sum(Decimal(seen[eid]["points"]) for eid in baseline) == 0
+            assert sum(Decimal(seen[eid]["points"]) for eid in baseline if seen[eid]["points"] is not None) == 0
     if outcome == "failed":
         # The isolated deep runner reads this existing billing endpoint.
         bill = await client.get("/v1/usage/points", headers=await _auth(client),
@@ -1467,3 +1468,54 @@ async def test_failed_tool_views_match_export(client, view):
         async with session_factory()() as session:
             summary = await owner_usage_today(session)
         assert summary["kinds"][0]["points"] == summary["entries"][0]["points"] == "0.000"
+
+
+@pytest.mark.parametrize("had_prior_success", [False, True])
+async def test_points_quote_ignores_failed_runs_in_conversation(client, had_prior_success):
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    from app.db import RunRow, TaskRow, UsageEventRow, session_factory
+
+    headers = await _auth(client)
+    t = datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)
+    cid = f"quote-fail-{had_prior_success}"
+    factory = session_factory()
+    async with factory() as session:
+        session.add(TaskRow(id="t1", school_id="school-a", membership_id="m1", conversation_id=cid))
+        if had_prior_success:
+            session.add(RunRow(id="r-ok", task_id="t1", status="succeeded", ended_at=t))
+        session.add(RunRow(id="r-fail", task_id="t1", status="failed", ended_at=t + timedelta(seconds=10)))
+        await session.commit()
+    if had_prior_success:
+        ok_row = await record_usage_event(
+            school_id="school-a", membership_id="m1", kind="llm", model="gpt-5.6-sol",
+            task_id="t1", run_id="r-ok", prompt_tokens=120_000, completion_tokens=500,
+            total_tokens=120_500, idempotency_key=f"{cid}:ok",
+        )
+        async with factory() as session:
+            stored = await session.get(UsageEventRow, ok_row.id)
+            stored.created_at = t
+            await session.commit()
+    baseline_resp = await client.post(
+        "/v1/usage/points/quote", headers=headers, json={"input_chars": 20, "conversation_id": cid},
+    )
+    assert baseline_resp.status_code == 200, baseline_resp.text
+    baseline_quote = Decimal(baseline_resp.json()["points"])
+    assert baseline_quote > 0
+
+    fail_row = await record_usage_event(
+        school_id="school-a", membership_id="m1", kind="llm", model="gpt-5.6-sol",
+        task_id="t1", run_id="r-fail", prompt_tokens=2000, completion_tokens=10,
+        total_tokens=2010, extra={"status": "failed"}, idempotency_key=f"{cid}:fail",
+    )
+    async with factory() as session:
+        stored = await session.get(UsageEventRow, fail_row.id)
+        stored.created_at = t + timedelta(seconds=10)
+        await session.commit()
+
+    after_resp = await client.post(
+        "/v1/usage/points/quote", headers=headers, json={"input_chars": 20, "conversation_id": cid},
+    )
+    assert after_resp.status_code == 200, after_resp.text
+    assert Decimal(after_resp.json()["points"]) == baseline_quote

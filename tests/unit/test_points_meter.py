@@ -206,3 +206,29 @@ def test_run_outcome_prices_without_changing_provider_tokens(status, expected):
     assert tokens_from_row(**row) == 1000
     assert points_from_row(**row, kind="llm", model="gpt-5.6-sol",
                            extra={"status": status, "bill_to": "personal"}) == "0.000"
+
+
+def test_failed_run_keeps_unpriced_and_not_ok_rows_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    card = {
+        **SIMPLE,
+        "channels": [
+            *SIMPLE["channels"],
+            {"id": "t:search", "kind": "search", "model": "web_search", "per_call_yuan": 0.02},
+        ],
+    }
+    monkeypatch.setenv("PICO_CHANNEL_RATES", json.dumps(card))
+    reset_rate_card()
+    unknown = {
+        "tokens_unknown": True,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "total_tokens": None,
+    }
+    assert points_from_row(**unknown, kind="sandbox", model=None, extra={"status": "failed", "ok": True}) is None
+    assert points_from_row(**unknown, kind="api", model=None, extra={"status": "failed"}) is None
+    assert points_from_row(**unknown, kind="search", model="web_search",
+                           extra={"status": "failed", "ok": False}) is None
+    assert points_from_row(**unknown, kind="llm", model="gpt-5.6-sol",
+                           extra={"status": "failed"}) == "0.000"
+    assert points_from_row(**unknown, kind="search", model="web_search",
+                           extra={"status": "failed", "ok": True}) == "0.000"
