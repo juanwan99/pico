@@ -22,6 +22,9 @@ Each POST to .../chat/completions consumes the next line of ``<dir>/script.jsonl
 
     {"kind": "text", "text": "..."}                    answer text, finish "stop"
     {"kind": "tool", "calls": [{"name": "...", "arguments": {...}}], "text": "..."}
+    {"kind": "tool_call_cut", "calls": [{"name": "...", "arguments": {...}}]}
+                                                        name and half the arguments, then drop
+                                                        before the finish chunk
     {"kind": "empty"}                                  200, no content (same body as mode empty)
     {"kind": "status", "status": 503}                  SCRIPT_STATUS: 403 / 429 / 500 / 502 / 503
     {"kind": "cut_before_first"}                       200 head, then the connection drops
@@ -59,7 +62,7 @@ HOP = {"host", "content-length", "connection", "transfer-encoding", "keep-alive"
 
 
 SCRIPT_KINDS = frozenset({"text", "tool", "empty", "status", "cut_before_first",
-                          "cut_after_first", "headers_only"})
+                          "cut_after_first", "headers_only", "tool_call_cut"})
 SCRIPT_KEYS = frozenset({"kind", "text", "calls", "status", "delay_s", "hold_s", "usage", "note"})
 # Script mode only (the state-file modes keep FAULTS as it was): the FAULTS bodies + 500 / 503.
 SCRIPT_STATUS: dict[int, dict] = {status: body for status, body in FAULTS.values()} | {
@@ -82,8 +85,8 @@ def load_script(path) -> list[dict]:
             raise ValueError(f"{path.name}:{n}: unknown keys {sorted(unknown)}")
         if step["kind"] == "status" and step.get("status") not in SCRIPT_STATUS:
             raise ValueError(f"{path.name}:{n}: status must be one of {sorted(SCRIPT_STATUS)}")
-        if step["kind"] == "tool" and not step.get("calls"):
-            raise ValueError(f"{path.name}:{n}: tool needs calls")
+        if step["kind"] in {"tool", "tool_call_cut"} and not step.get("calls"):
+            raise ValueError(f"{path.name}:{n}: {step['kind']} needs calls")
         steps.append(step)
     return steps
 
@@ -282,6 +285,15 @@ def make_server(host, port, target, state_path, log_path, *, script=None) -> Thr
                      for i, call in enumerate(step.get("calls") or [])]
             if calls:
                 delta["tool_calls"] = calls
+            if kind == "tool_call_cut":
+                # Send a syntactically incomplete arguments fragment on the final
+                # call with no finish_reason, matching a relay cut during streaming.
+                call = calls[-1]
+                arguments = call["function"]["arguments"]
+                call["function"]["arguments"] = arguments[:max(1, len(arguments) // 2)]
+                self._chunk(_sse(model, line, delta))
+                self._drop()
+                return
             usage = {**SCRIPT_USAGE, **(step.get("usage") or {})}
             usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
             self._chunk(_sse(model, line, delta))

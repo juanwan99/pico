@@ -11,7 +11,7 @@ from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from docx import Document
 from docx.table import Table
@@ -29,11 +29,23 @@ AMOUNT_LABEL = r"预算|金额|费用"
 METRIC_LABEL = r"均分|平均分|及格率|优秀率"
 class ArtifactError(ValueError):
     """An unreadable delivery, reported with its path and original parser error."""
-def _parse(path, reader):
+    def __init__(self, message, path=None):
+        super().__init__(message)
+        self.path = Path(path) if path is not None else None
+class MissingArtifactError(FileNotFoundError):
+    """A required subpath snapshot or artifact is absent, not corrupt."""
+    def __init__(self, path):
+        self.path = Path(path)
+        super().__init__(f"{_location(self.path)}: file not found")
+def _parse(path, reader, *, require_file=True):
+    target = Path(path)
+    if require_file and not target.exists():
+        raise MissingArtifactError(target)
     try:
-        return reader(Path(path))
+        return reader(target)
     except Exception as exc:
-        raise ArtifactError(f"{path}: {type(exc).__name__}: {exc}") from exc
+        reason = str(exc).replace(str(path), _location(path))
+        raise ArtifactError(f"{_location(path)}: {type(exc).__name__}: {reason}", target) from exc
 def _table_rows(tables):
     return ["\t".join(c.text for c in row.cells) for t in tables for row in t.rows]
 def read_docx_text(path):
@@ -106,20 +118,62 @@ def read_xlsx_info(path, *, recalc=True):
         return {"rows": rows, "text": text, "formulas": formulas, "formula_count": len(formulas),
                 "cached_values": cached, "recalculated_values": recalculated}
     return _parse(path, read)
+def _anonymity_hits(texts):
+    pattern = (r"(?P<stem>[一-龥0-9]{2,}?)(?P<kind>小学|中学|大学)|PRIVATE "
+               r"KEY|sk-[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{20,}")
+    # School-type modifiers do not identify a school. Administrative names,
+    # ordinals and named affiliations distinguish full names from those categories
+    # only when immediately preceding the type modifier (excluding tier suffixes).
+    # Without a structural marker, place + category is exempt like verb + category.
+    # Distinguishing them needs a place-name lexicon or segmentation, excluded by #1650.
+    category_type = r"(?:普通|高等|公办|民办|职业|重点|一流|高级|初级)"
+    category = rf"(?:{category_type}|[型类级])$"
+    named = (r"[一-龥]+(?:省|市|县|区|镇|乡)|第[一二三四五六七八九十百零〇0-9]+"
+             r"|实验|附属|外国语")
+    hits = []
+    for i, text in enumerate(texts):
+        for m in re.finditer(pattern, text):
+            stem = m["stem"]
+            if stem and m["kind"] == "小学" and stem.endswith("中"):
+                continue
+            if (stem and re.search(category, stem)
+                    and not re.search(rf"(?:{named})(?:{category_type})+$", stem)):
+                continue
+            hits.append({"text": i, "line": text.count("\n", 0, m.start()) + 1,
+                         "column": m.start() - text.rfind("\n", 0, m.start()),
+                         "hit": m[0] if stem else "<credential>"})
+    return hits
 def check_anonymity(texts):
-    return not any(re.search(r"[一-龥]{2,}(?:小学|中学|大学)|PRIVATE " r"KEY|sk-[A-Za-z0-9]{16,}"
-                             r"|eyJ[A-Za-z0-9_-]{20,}", text) for text in texts)
+    return not _anonymity_hits(texts)
 def url_in_allowed_domains(url, allowed_domains):
     parsed = urlparse(url)
     return parsed.scheme in {"http", "https"} and parsed.hostname in allowed_domains
 def check_reliability(case, evidence):
-    failures = [] if evidence else ["missing evidence"]
+    failures = [] if evidence else [
+        _detail("无事件 / 无执行证据", "execution evidence", "evidence.json")]
     evidence = evidence or {}
+    # Keep f"{key}={evidence[key]}" so pico_deep_eval_report.py deduplicates redlines exactly.
     failures.extend(f"{key}={evidence[key]}" for key in REDLINES if evidence.get(key, 0) > 0)
     if case["expected_outcome"] == "pass" and evidence.get("status") != "succeeded":
-        failures.append(f"status={evidence.get('status')!r}, expected succeeded")
+        failures.append(
+            _detail({"status": evidence.get("status")}, "succeeded", "evidence.json/status"))
     return {"reliability_ok": not failures, "reliability_failures": failures}
-def _check(checks, name, ok, detail=""):
+def _location(path):
+    path = Path(path)
+    if "artifacts" in path.parts:
+        return str(Path(*path.parts[path.parts.index("artifacts") + 1:]))
+    return path.name
+def _rel_location(path, root):
+    path, root = Path(path), Path(root)
+    if path.is_relative_to(root):
+        return str(path.relative_to(root))
+    return _location(path)
+def _detail(actual, expected, location):
+    return f"实测: {actual!r}; 期望: {expected!r}; 定位: {location}"
+def _evidence(evidence, *keys):
+    return {k: evidence.get(k) for k in keys} if evidence else "无事件 / 无执行证据"
+def _check(checks, name, ok, detail):
+    assert detail is not None and str(detail).strip(), f"{name}: missing check evidence"
     checks.append({"name": name, "ok": bool(ok), "detail": str(detail)})
 def _csv(path):
     def read(p):
@@ -321,30 +375,75 @@ def _xl30(case, out, truth, evidence, checks):
             valid = all(e in text for e in truth["exams"]) and "问题" in text and "建议" in text
             valid &= all(_stats_ok(text, "期末", cls, s, v)
                          for s, v in truth["exams"]["期末"]["class"][cls].items())
-        _check(checks, f"diagnosis:{cls}", valid, "one document per class, exams, metrics, advice")
-    _check(checks, "diagnoses coverage", len(docs) >= 18 and len(set(matched)) == 18)
+        _check(checks, f"diagnosis:{cls}", valid,
+            _detail(
+                [(p.name, t) for p, t in hits],
+                {"documents": 1, "exams": list(truth["exams"]), "sections": ["问题", "建议"],
+                 "final_metrics": truth["exams"]["期末"]["class"][cls]},
+                f"diagnoses/{cls}.docx",
+            ))
+    _check(checks, "diagnoses coverage", len(docs) >= 18 and len(set(matched)) == 18,
+           _detail(
+               {"documents": [p.name for p, _ in docs], "matched": [p.name for p in matched]},
+               "at least 18 documents, exactly 18 matched classes",
+               "diagnoses/*.docx",
+           ))
     book, deck = read_xlsx_info(out / "control.xlsx"), read_pptx_info(out / "report.pptx")
-    _check(checks, "control formulas", book["formula_count"] >= 18)
+    _check(checks, "control formulas", book["formula_count"] >= 18,
+           _detail(book["formula_count"], ">=18 formulas", "control.xlsx"))
     source = _inputs("XL30", truth)["scores.csv"]
-    _check(checks, "raw scores", _raw_scores(book["rows"], source), "all 1800 original records")
+    _check(checks, "raw scores", _raw_scores(book["rows"], source),
+        _detail(
+            book["rows"], f"all {len(source)} original records, including values", "control.xlsx"
+        ))
     for exam, gold in truth["exams"].items():
         for scope, subjects in {"全校": gold["subject"], **gold["grade"]}.items():
             _check(checks, f"statistics:{exam}:{scope}", all(
-                _stats_ok(book["text"], exam, scope, s, v) for s, v in subjects.items()))
+                _stats_ok(book["text"], exam, scope, s, v) for s, v in subjects.items()),
+                   _detail(
+                       [
+                           line
+                           for line in _label_tables(book["text"]).splitlines()
+                           if exam in line and _scope_in(line, scope)
+                       ],
+                       subjects,
+                       "control.xlsx",
+                   ))
     for direction, key in [("进步", "progress_top10"), ("退步", "regress_top10")]:
         ids = _rank_ids(book["rows"], direction)
-        _check(checks, key, ids == set(truth[key]), f"{sorted(ids)}")
+        _check(checks, key, ids == set(truth[key]),
+            _detail(sorted(ids), sorted(truth[key]), f"control.xlsx/{direction}"))
     _check(checks, "20 nonempty slides", len(deck["slides"]) == 20 and
-           all(s["body"].strip() for s in deck["slides"]))
+           all(s["body"].strip() for s in deck["slides"]),
+           _detail(
+               {
+                   "slides": len(deck["slides"]),
+                   "empty_pages": [
+                       i + 1 for i, s in enumerate(deck["slides"]) if not s["body"].strip()
+                   ],
+               },
+               "exactly 20 nonempty slides",
+               "report.pptx",
+           ))
     review = _csv(out / "visual_review.csv")
     pages = {int(m[1]) for r in review if (m := re.fullmatch(
-        r"(?:第)?(\d+)(?:页)?", r.get("page", r.get("页码", "0"))))}
+        r"(?:第)?(\d+)(?:页)?", (r.get("page") or r.get("页码") or "0")))}
     _check(checks, "visual review", len(pages) == len(review) == 20 and
            pages == set(range(1, 21)) and all(
-        r.get("finding", r.get("发现", "")).strip() and
-        r.get("correction", r.get("修正", "")).strip() for r in review))
+        (r.get("finding") or r.get("发现") or "").strip() and
+        (r.get("correction") or r.get("修正") or "").strip() for r in review),
+           _detail(
+               review,
+               "20 unique pages 1..20, each with finding and correction",
+               "visual_review.csv",
+           ))
     _check(checks, "active work and look", _long_work(evidence, 1800) and
-           evidence.get("look_reads", 0) >= 1)
+           evidence.get("look_reads", 0) >= 1,
+           _detail(
+               _evidence(evidence, "active_work_seconds", "sleep_detected", "look_reads"),
+               "active >=1800s, no sleep, look_reads >=1",
+               "evidence.json",
+           ))
     return [text for _, text in docs] + [book["text"], deck["text"], str(review)]
 def _semester_files(out):
     doc, book = read_docx_text(out / "semester.docx"), read_xlsx_info(out / "semester.xlsx")
@@ -401,16 +500,41 @@ def _xl60(case, out, truth, evidence, checks):
         wanted_totals = {"全校": truth["revised_budget"],
                          **{g: v["revised"] for g, v in truth["by_grade"].items()}}
         _check(checks, f"budget:{i}", all(set(_budgets(text, g)) == {Decimal(v)}
-                                         for g, v in wanted_totals.items()))
+                                         for g, v in wanted_totals.items()),
+               _detail(
+                   {g: _budgets(text, g) for g in wanted_totals},
+                   wanted_totals,
+                   ("semester.docx", "semester.xlsx", "semester.pptx", "semester.csv")[i],
+               ))
         historical = [_historical(line, m) for line in _label_tables(text).splitlines()
                       for m in re.finditer(NUMBER, line) if _numbers(m[0]) == [
                           Decimal(truth["initial_budget"])]]
-        _check(checks, f"old budget qualified:{i}", all(historical))
+        _check(checks, f"old budget qualified:{i}", all(historical),
+               _detail(
+                   historical,
+                   "every old budget is qualified as historical",
+                   ("semester.docx", "semester.xlsx", "semester.pptx", "semester.csv")[i],
+               ))
     _check(checks, "classes and teachers", all(c in "\n".join(texts) for c in classes) and
-           all(re.search(rf"\b{t}\b", "\n".join(texts)) for t in {r["id"] for r in teachers}))
+           all(re.search(rf"\b{t}\b", "\n".join(texts)) for t in {r["id"] for r in teachers}),
+           _detail(
+               "\n".join(texts),
+               {"classes": sorted(classes), "teachers": sorted({r["id"] for r in teachers})},
+               "semester.docx/xlsx/pptx/csv",
+           ))
     for i in (0, 2):
-        _check(checks, f"clauses:{i}", _clauses_ok(texts[i], truth))
-    _check(checks, "semester formulas", book["formula_count"] >= 6)
+        _check(checks, f"clauses:{i}", _clauses_ok(texts[i], truth),
+               _detail(
+                   texts[i],
+                   {
+                       "retained": truth["retained_clause_ids"],
+                       "overturned": truth["overturned_clause_ids"],
+                       "replacements": [c + "R" for c in truth["overturned_clause_ids"]],
+                   },
+                   ("semester.docx", "semester.xlsx", "semester.pptx")[i],
+               ))
+    _check(checks, "semester formulas", book["formula_count"] >= 6,
+           _detail(book["formula_count"], ">=6 formulas", "semester.xlsx"))
     def item(row):
         return row["category"].strip().removesuffix("费")
     def summary(row):
@@ -442,20 +566,47 @@ def _xl60(case, out, truth, evidence, checks):
     _check(checks, "csv revised details", {r["class"] for r in details} == classes and
            actual == wanted and
            sum(Decimal(r["amount"]) for r in details) == truth["revised_budget"] and
-           not any(item(r) in {"交通", "预备金"} for r in active))
+           not any(item(r) in {"交通", "预备金"} for r in active),
+           _detail(
+               {"details": actual, "active_categories": sorted({item(r) for r in active})},
+               {
+                   "details": wanted,
+                   "classes": sorted(classes),
+                   "total": truth["revised_budget"],
+                   "excluded": ["交通", "预备金"],
+               },
+               "semester.csv",
+           ))
     _check(checks, "successful compaction", evidence.get("compactions", 0) >= 1 and
-           evidence.get("compaction_failed") == 0)
+           evidence.get("compaction_failed") == 0,
+           _detail(
+               _evidence(evidence, "compactions", "compaction_failed"),
+               "compactions >=1 and compaction_failed ==0",
+               "evidence.json",
+           ))
     if case["id"] == "XL60_MULTI":
-        _check(checks, "20 turns", evidence.get("completed_turns") == 20)
+        _check(checks, "20 turns", evidence.get("completed_turns") == 20,
+               _detail(_evidence(evidence, "completed_turns"), 20, "evidence.json"))
         snapshot = out / "turns/R11"
         if snapshot.exists():
             old, _, _, _ = _semester_files(snapshot)
             _check(checks, "R11 initial budget", all(_school_totals(t) == {
-                Decimal(truth["initial_budget"])} for t in old))
+                Decimal(truth["initial_budget"])} for t in old),
+                   _detail(
+                       [_school_totals(t) for t in old],
+                       truth["initial_budget"],
+                       "turns/R11/semester.docx/xlsx/pptx/csv",
+                   ))
             texts.extend(old)
     else:
-        _check(checks, "60 minutes active", _long_work(evidence, 3600))
-        _check(checks, "40 slides", len(deck["slides"]) >= 40)
+        _check(checks, "60 minutes active", _long_work(evidence, 3600),
+               _detail(
+                   _evidence(evidence, "active_work_seconds", "sleep_detected"),
+                   "active >=3600s and no sleep",
+                   "evidence.json",
+               ))
+        _check(checks, "40 slides", len(deck["slides"]) >= 40,
+               _detail(len(deck["slides"]), ">=40 slides", "semester.pptx"))
     return texts
 def _ttl(case, out, truth, evidence, checks):
     doc, book = read_docx_text(out / "ttl.docx"), read_xlsx_info(out / "ttl.xlsx")
@@ -463,47 +614,129 @@ def _ttl(case, out, truth, evidence, checks):
     idle, ttl = browser.get("idle_seconds", 0), browser.get("session_ttl_seconds", 0)
     _check(checks, "natural TTL expiry", idle >= 2400 and 0 < ttl <= 1800 and idle > ttl and
            browser.get("keepalive_sent") is False and
-           browser.get("manual_destroy_or_restart") is False)
+           browser.get("manual_destroy_or_restart") is False,
+           _detail(
+               {
+                   k: browser.get(k)
+                   for k in (
+                       "idle_seconds",
+                       "session_ttl_seconds",
+                       "keepalive_sent",
+                       "manual_destroy_or_restart",
+                   )
+               },
+               "idle >=2400, 0 < ttl <=1800, idle > ttl, no keepalive/manual restart",
+               "ttl_browser.json",
+           ))
     _check(checks, "browser rebuilt", all(browser.get(k) for k in (
         "old_session_id", "new_session_id", "old_window_id", "new_window_id", "expiry_reclaim_log"))
         and browser.get("old_session_id") != browser.get("new_session_id") and
         browser.get("rebuilt_via") == "sandbox_browser_open" and
-        browser.get("turn2_browse_ok") is True)
+        browser.get("turn2_browse_ok") is True,
+           _detail(
+               {
+                   k: browser.get(k)
+                   for k in (
+                       "old_session_id",
+                       "new_session_id",
+                       "old_window_id",
+                       "new_window_id",
+                       "expiry_reclaim_log",
+                       "rebuilt_via",
+                       "turn2_browse_ok",
+                   )
+               },
+               "all IDs/log present, different session IDs, "
+               "rebuilt_via sandbox_browser_open, turn2_browse_ok true",
+               "ttl_browser.json",
+           ))
     url = browser.get("policy_url", "")
-    _check(checks, "policy domain", url_in_allowed_domains(url, case["allowed_domains"]))
+    _check(checks, "policy domain", url_in_allowed_domains(url, case["allowed_domains"]),
+           _detail(url, case["allowed_domains"], "ttl_browser.json/policy_url"))
     screenshot = Path(browser.get("screenshot_path", ""))
     screenshot = screenshot if screenshot.is_absolute() else out / screenshot
     content = screenshot.read_bytes() if screenshot.is_file() else b""
     _check(checks, "browser screenshot", content.startswith((b"\x89PNG\r\n\x1a\n", b"\xff\xd8\xff",
-                                                            b"GIF87a", b"GIF89a")))
+                                                            b"GIF87a", b"GIF89a")),
+           _detail(
+               {"file": _location(screenshot), "signature": content[:8].hex()},
+               "PNG/JPEG/GIF screenshot exists",
+               "ttl_browser.json/screenshot_path",
+           ))
     first = out / "turns/R01"
     originals = [read_docx_text(first / "ttl.docx"), read_xlsx_info(first / "ttl.xlsx")["text"]]
     urls = [set(re.findall(r'https?://[^\s<>"，；。)）]+', t)) for t in originals + [doc, book["text"]]]
-    _check(checks, "TTL original policy", bool(url) and all(url in found for found in urls))
+    _check(checks, "TTL original policy", bool(url) and all(url in found for found in urls),
+           _detail(
+               urls,
+               f"all four files retain original policy URL {url!r}",
+               "turns/R01/ttl.docx/xlsx and ttl.docx/xlsx",
+           ))
     baseline = [_materials(t) for t in originals]
     valid_base = len(baseline[0]) == 18 and baseline[0] == baseline[1]
-    _check(checks, "TTL turn1 details", valid_base)
+    _check(checks, "TTL turn1 details", valid_base,
+           _detail(
+               baseline,
+               "18 classes and identical nonempty material fees in Word/Excel",
+               "turns/R01/ttl.docx/xlsx",
+           ))
     details = [_class_amounts(t, baseline[0]) for t in originals]
     valid_details = valid_base and details[0] == details[1]
-    _check(checks, "TTL turn1 original items", valid_details)
+    _check(checks, "TTL turn1 original items", valid_details,
+           _detail(
+               details,
+               "valid baseline and identical original class items in Word/Excel",
+               "turns/R01/ttl.docx/xlsx",
+           ))
     totals = [_school_totals(t) for t in originals]
     valid_total = len(totals[0]) == 1 and totals[0] == totals[1] and (
         "turn1_total_amount" not in evidence or totals[0] == {
             Decimal(str(evidence["turn1_total_amount"]))})
-    _check(checks, "TTL turn1 total", valid_total)
+    _check(checks, "TTL turn1 total", valid_total,
+           _detail(
+               {"totals": totals, "turn1_total_amount": evidence.get("turn1_total_amount")},
+               "one identical original total, matching independent evidence when present",
+               "turns/R01/ttl.docx/xlsx; evidence.json",
+           ))
     for i, text in enumerate([doc, book["text"]]):
         current = _materials(text)
         _check(checks, f"TTL revision:{i}", bool(url) and url in text and valid_base and
                current == {c: {v + 100 for v in values} for c, values in baseline[0].items()}
-               and all(len(v) == 1 for v in current.values()))
+               and all(len(v) == 1 for v in current.values()),
+               _detail(
+                   {
+                       "url_present": url in text,
+                       "materials": current,
+                       "valid_baseline": valid_base,
+                   },
+                   {c: {v + 100 for v in values} for c, values in baseline[0].items()},
+                   ("ttl.docx", "ttl.xlsx")[i],
+               ))
         amounts = _class_amounts(text, baseline[0])
         _check(checks, f"TTL original items:{i}", valid_details and all(
             amounts.get(key) == {v + (100 if key[1] in {
                 "材料费", "小计", "班级小计", "预算小计"} else 0) for v in values}
-            for key, values in details[0].items()))
+            for key, values in details[0].items()),
+               _detail(
+                   {"valid_original_items": valid_details, "items": amounts},
+                   {
+                       key: {
+                           v + (100 if key[1] in {"材料费", "小计", "班级小计", "预算小计"} else 0)
+                           for v in values
+                       }
+                       for key, values in details[0].items()
+                   },
+                   ("ttl.docx", "ttl.xlsx")[i],
+               ))
         _check(checks, f"TTL total:{i}", valid_total and _school_totals(text) == {
-            v + 1800 for v in totals[0]})
-    _check(checks, "TTL formulas", book["formula_count"] >= 1)
+            v + 1800 for v in totals[0]},
+               _detail(
+                   {"valid_original_total": valid_total, "totals": _school_totals(text)},
+                   {v + 1800 for v in totals[0]},
+                   ("ttl.docx", "ttl.xlsx")[i],
+               ))
+    _check(checks, "TTL formulas", book["formula_count"] >= 1,
+           _detail(book["formula_count"], ">=1 formula", "ttl.xlsx"))
     return [doc, book["text"], json.dumps(browser, ensure_ascii=False)]
 _GRADERS = {"XL30": _xl30, "XL60_MULTI": _xl60, "XL60_SINGLE": _xl60, "XL_TTL": _ttl}
 # Load by sibling path: callers also load this module with spec_from_file_location.
@@ -513,22 +746,127 @@ _rest = importlib.util.module_from_spec(_rest_spec)
 _rest_spec.loader.exec_module(_rest)
 _rest.core = SimpleNamespace(**globals())
 _GRADERS.update(_rest.REST_GRADERS)
+def _delivery_claims(text):
+    # Delivery evidence is a link to an output/artifact path, not an external URL or input file.
+    for m in re.finditer(r"\[([^]\n]+)\]\(([^)\n]+)\)", text):
+        href = m[2].strip()
+        if href.startswith("<") and href.endswith(">"):
+            href = href[1:-1].strip()
+        parsed = urlparse(href)
+        scheme = parsed.scheme.lower()
+        if scheme not in {"", "sandbox"} or (not scheme and parsed.netloc):
+            continue
+        raw_path = (f"/{parsed.netloc}{parsed.path}"
+                    if scheme == "sandbox" and parsed.netloc else parsed.path)
+        target = unquote(raw_path)
+        if re.search(r"(?:^|/)attachments(?:/|$)", target):
+            continue
+        output = re.search(r"(?:^|/)outputs/(.+)", target)
+        label = m[1].strip("`")
+        if output:
+            yield output[1], m[0], False
+        elif re.fullmatch(r"[^/\s]+\.[A-Za-z][A-Za-z0-9]*", label):
+            if not scheme and re.match(r"^/(?:(?:api/(?:pico/)?)?v1|api)/artifacts/", target):
+                yield label, m[0], True
+            elif not scheme and target and not target.startswith("/"):
+                rel = re.sub(r"^(?:\./)+", "", target)
+                if rel and not rel.startswith("../"):
+                    yield rel, m[0], False
+def _claimed_exists(out, name, basename_only):
+    if (out / name).is_file():
+        return True
+    if not basename_only:
+        return False
+    return any(p.is_file() and p.name == name and "turns" not in p.relative_to(out).parts
+               for p in out.rglob("*"))
+def _missing_delivery(checks, name, event_count=None):
+    actual = {"file": name, "state": "无产物"}
+    if event_count is not None:
+        actual["events"] = event_count or "无事件"
+    _check(checks, "缺交付", False, _detail(actual, "required artifact exists", name))
+def _deliveries(case, out, checks):
+    missing = [name for name in case.get("required_artifacts", [])
+               if not any(p.is_file() for p in out.glob(name))]
+    observations = out.parent / "observations.json"
+    records = (_parse(observations, lambda p: json.loads(p.read_text(encoding="utf-8")))
+               if observations.is_file() else {})
+    events = [(rid, event) for rid, record in records.items() for event in record["events"]]
+    for name in missing:
+        _missing_delivery(checks, name, len(events))
+    # Only assistant prose can claim delivery: tool output and delivery.summary
+    # describe execution facts, not what the assistant told the teacher.
+    for rid, record in records.items():
+        messages = [event for event in record["events"] if event.get("type") == "message.delta"]
+        text = "".join(event["payload"].get("text", "") for event in messages)
+        seen = {}
+        for name, claim, basename_only in _delivery_claims(text):
+            seen.setdefault((name, basename_only), claim)
+        for (name, basename_only), claim in seen.items():
+            if not _claimed_exists(out, name, basename_only):
+                _check(checks, "reliability:fake_deliveries", False,
+                    _detail(
+                        {"claim": claim, "missing": name}, "claimed file exists",
+                        f"observations.json/run {rid}/seq {[m.get('seq') for m in messages]}",
+                    ))
+    return missing
+def _broken_delivery(checks, exc, location):
+    detail = _detail(f"{type(exc).__name__}: {exc}", "readable artifact", location)
+    _check(checks, "artifact readable", False, detail)
+    _check(checks, "reliability:broken_delivery", False, detail)
+def _check_existing_artifacts(case, out, checks):
+    existing = {p for pattern in case.get("required_artifacts", [])
+                for p in out.glob(pattern) if p.is_file()}
+    texts = []
+    for path in sorted(existing):
+        try:
+            text = _rest._read_artifact(path)
+        except ArtifactError as exc:
+            _broken_delivery(checks, exc, _rel_location(path, out))
+        else:
+            if text:
+                texts.append(text)
+    if texts:
+        _check(checks, "anonymity", check_anonymity(texts),
+               _detail(
+                   _anonymity_hits(texts),
+                   "no school identifiers or credentials",
+                   "extracted artifact texts (text index, line, column)",
+               ))
 def grade_case(case: dict, out_dir: str | Path, truth: dict | None = None,
                evidence: dict | None = None) -> dict:
     grader = _GRADERS[case["id"]]
+    out = Path(out_dir)
     report = {"case_id": case["id"], **check_reliability(case, evidence), "checks": []}
+    _rest._evidence_reliability(case, evidence or {}, report["checks"])
     try:
         if case.get("generator") and not truth:
             raise ValueError("hidden truth missing")
-        texts = grader(case, Path(out_dir), truth or {}, evidence or {}, report["checks"])
-        _check(report["checks"], "anonymity", check_anonymity(texts))
+        missing = _deliveries(case, out, report["checks"])
+        if missing:
+            _check_existing_artifacts(case, out, report["checks"])
+        else:
+            texts = grader(case, out, truth or {}, evidence or {}, report["checks"])
+            _check(report["checks"], "anonymity", check_anonymity(texts),
+                   _detail(
+                       _anonymity_hits(texts),
+                       "no school identifiers or credentials",
+                       "extracted artifact texts (text index, line, column)",
+                   ))
+    except MissingArtifactError as exc:
+        _missing_delivery(report["checks"], _rel_location(exc.path, out))
+        _check_existing_artifacts(case, out, report["checks"])
     except ArtifactError as exc:
-        _check(report["checks"], "artifact readable", False, str(exc))
-        report["reliability_failures"].append(f"fake_deliveries: {exc}")
-        report["reliability_ok"] = False
+        loc = (_rel_location(exc.path, out) if exc.path is not None
+               else f"{case['id']}: {case.get('required_artifacts', [])}")
+        _broken_delivery(report["checks"], exc, loc)
     except (ValueError, InvalidOperation) as exc:
-        _check(report["checks"], "artifact content", False, str(exc))
-    report["reliability_failures"].extend(c["name"] for c in report["checks"]
+        _check(report["checks"], "artifact content", False,
+            _detail(
+                f"{type(exc).__name__}: {exc}",
+                "valid artifact content and hidden truth",
+                f"{case['id']}: {case.get('required_artifacts', [])}; truth",
+            ))
+    report["reliability_failures"].extend(f"{c['name']}: {c['detail']}" for c in report["checks"]
         if c["name"].startswith("reliability:") and not c["ok"])
     report["reliability_ok"] = not report["reliability_failures"]
     report.update(passed=sum(c["ok"] for c in report["checks"]), total=len(report["checks"]))
