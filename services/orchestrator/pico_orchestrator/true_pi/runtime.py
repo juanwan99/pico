@@ -22,12 +22,12 @@ from typing import Any, cast
 
 from pico_orchestrator.delivery_policy import (
     DELIVERY_BASIS_KEY,
+    collapse_named_outputs,
     delivery_basis_of,
     delivery_input_titles,
     extract_file_artifacts,
     first_delivery_model,
     has_self_check_resume,
-    missing_named_outputs,
     named_outputs,
     turn_input_files,
     turn_teacher_prompt,
@@ -1183,6 +1183,7 @@ async def _run_true_pi_once(
                     if item_id:
                         standalone_before_ids.add(item_id)
 
+        workspace_snapshotted = bool(workspace_files_before)
         if required_outputs and delivery_model is None:
             from pico_orchestrator.true_pi.self_check import (
                 CHECK_TIMEOUT_S,
@@ -1198,6 +1199,7 @@ async def _run_true_pi_once(
                     raise TruePiClientError("读取交付核对的工作区文件失败")
                 workspace_files_before.update(report.get("names") or [])
                 workspace_files_before.update(report.get("others") or [])
+                workspace_snapshotted = True
             existing_files.update(workspace_files_before)
             required_outputs = named_outputs(asked, existing_files)
         delivery_model = {
@@ -1206,14 +1208,30 @@ async def _run_true_pi_once(
         }
 
         async def _record_steer(said: str, *, late: bool = False) -> None:
-            nonlocal required_outputs
+            nonlocal required_outputs, workspace_snapshotted
             added: list[str] = []
             if turn_can_write() and named_outputs(said):
                 await _load_existing_inputs()
+                if ws_on and not workspace_snapshotted:
+                    from pico_orchestrator.true_pi.self_check import (
+                        CHECK_TIMEOUT_S,
+                        box_check_command,
+                        parse_box_report,
+                    )
+
+                    data = await client.bash(box_check_command(ws_before), timeout=CHECK_TIMEOUT_S)
+                    report = parse_box_report(str(data.get("output") or ""))
+                    if data.get("exitCode") not in (0, None) or report is None:
+                        raise TruePiClientError("读取交付核对的工作区文件失败")
+                    others = report.get("others") or []
+                    workspace_files_before.update(others)
+                    existing_files.update(others)
+                    workspace_snapshotted = True
                 steered_req = named_outputs(said, existing_files)
-                added = [name for name in steered_req if name not in required_outputs]
-                if added:
-                    required_outputs = sorted(set(required_outputs) | set(added))
+                merged_req = collapse_named_outputs([*required_outputs, *steered_req])
+                added = [name for name in merged_req if name not in required_outputs]
+                if merged_req != required_outputs:
+                    required_outputs = merged_req
                     delivery_model["required_outputs"] = list(required_outputs)
             state.event_kinds.append("run.steer")
             payload: dict[str, Any] = {"text": said[:500], **tag}
@@ -2425,10 +2443,7 @@ async def _self_check_now(
                 if title:
                     artifact_titles[title] = item_id
     fenced = extract_file_artifacts(answer) if (not report["files"] and not artifact_titles) else []
-    if fenced and (
-        not required_outputs
-        or not missing_named_outputs(required_outputs, [name for name, _ in fenced])
-    ):
+    if fenced:
         can_land_fenced = True
         if artifact_store is not None and hasattr(artifact_store, "list_run_titles"):
             all_run_titles = await with_io_timeout(
@@ -2439,19 +2454,8 @@ async def _self_check_now(
             )
             can_land_fenced = not all_run_titles
         if can_land_fenced:
-            seen_fenced: set[str] = set()
-            for name, body in fenced:
-                if name in seen_fenced:
-                    continue
-                seen_fenced.add(name)
-                if artifact_store is not None:
-                    written = await with_io_timeout(
-                        artifact_store.write(principal, title=name, content=body, kind="file"),
-                        what=f"land fenced artifact {name}",
-                    )
-                    artifact_titles[name] = str((written or {}).get("id") or "")
-                else:
-                    artifact_titles[name] = ""
+            for name, _body in fenced:
+                artifact_titles.setdefault(name, "")
     facts = self_check_facts(
         answer, report, had_files_before=had, asked=asked, artifact_titles=artifact_titles,
         required_outputs=required_outputs,

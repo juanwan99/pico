@@ -577,3 +577,24 @@ def test_review_r2_copy_count_strips_markdown_and_allows_leading_gong(text, shou
         assert answer_claims_files(text) is True
     else:
         assert facts == []
+
+
+@pytest.mark.parametrize("text,should_flag", [
+    ("如需按年级再生成 3 份分表，请告诉我。", False),
+    ("暂未导出 3 份独立报告，已合并为以上 2 个文件。", False),
+    ("如果还需要创建 3 份补充材料，随时告诉我。", False),
+    ("后续可按班级交付 3 份明细表。", False),
+    ("共生成 3 份文档：a.docx、b.docx", True),
+    ("共计导出 3 份表格", True),
+    ("生成了 3 份文档", True),
+    ("本次共交付了 3 份材料", True),
+])
+def test_review_r3_bare_verb_without_completion_or_gong_is_not_copy_claim(text, should_flag):
+    report = _report([{"name": n, "ext": ".docx", "chars": 300}
+                      for n in ("a.docx", "b.docx")])
+    facts = self_check_facts(text, report, had_files_before=False)
+    if should_flag:
+        assert facts == ["这一轮有 2 个新文件，回答说 3 份。"]
+        assert answer_claims_files(text) is True
+    else:
+        assert facts == []

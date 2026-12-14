@@ -183,6 +183,13 @@ async def apply_delivery_gate(
     missing = missing_named_outputs(required_outputs, titles)
 
     status = run.status
+    last_status = await session.scalar(select(EventRow).where(
+        EventRow.run_id == run_id, EventRow.type == "run.status",
+    ).order_by(EventRow.seq.desc()).limit(1))
+    last_status_code = str(
+        (last_status.payload if last_status is not None else {}).get("code") or ""
+    )
+    paused_stop = last_status_code in {"wall.stop", "spend.stop"}
     if status in ("succeeded", "failed", "cancelled"):
         await append_event(
             session,
@@ -201,7 +208,7 @@ async def apply_delivery_gate(
                 "structure_item_count": 0,
                 "prior_artifact_count": prior_artifact_count,
                 "writers_visible": _turn_writers_visible.get(),
-                "ok": status == "succeeded" and not missing,
+                "ok": status == "succeeded" and (paused_stop or not missing),
                 "human_titles": titles[:40],
                 "note": (
                     "Prefer run.status + delivery.summary + artifact list over "
@@ -226,7 +233,7 @@ async def apply_delivery_gate(
         and user_art_count == 0
         and not looks_like_clarification(final_text or "")
     )
-    if turn_can_write() and status == "succeeded" and missing:
+    if turn_can_write() and status == "succeeded" and missing and not paused_stop:
         run.status = "failed"
         run.error = f"老师点名要交的 {'、'.join(missing)} 这一轮没有。"
     elif empty_turn and prior_artifact_count == 0 and looks_like_delivery_claim(final_text or ""):

@@ -1540,3 +1540,435 @@ async def test_review_r2_standalone_memory_store_without_run_row_succeeds(
     assert result.status == ("succeeded" if delivered else "failed")
     if not delivered:
         assert result.code == "delivery.self_check" and "live-l1-notes.md" in (result.error or "")
+
+
+@pytest.mark.parametrize("raw,want", [
+    ("概括 教学要求.docx 的要点", []),
+    ("按 教学要求.docx 交 brief.html", ["brief.html"]),
+])
+async def test_review_r3_named_school_material_referenced_by_teacher_is_input(
+    material_client, monkeypatch, raw, want,
+):
+    from app import db, edu_files, edu_school
+    from pico_orchestrator import runtime
+    from pico_orchestrator.true_pi import runner
+    from sqlalchemy import select
+
+    excerpt = "明确教学目标，按课程标准组织课堂。" * 40
+    material = {"id": "mat-1", "title": "教学要求.docx", "excerpt": excerpt}
+    monkeypatch.setattr(edu_school, "excerpts_for_conversation", AsyncMock(return_value=[material]))
+    monkeypatch.setattr(edu_files, "uploads_for_conversation", AsyncMock(return_value=[]))
+    monkeypatch.setattr(edu_files, "native_files_from_rows", AsyncMock(return_value=[]))
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
+    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
+    results = []
+
+    async def scripted_runtime(*, prompt, principal, emit, is_cancelled, caps,
+                               artifact_store, run_id, **kwargs):
+        answer = "开始之前请确认：用哪个模板？" if want else "要点概括：明确教学目标。"
+        peer = FakeTransport(
+            scripted=_turn(answer), scripted_after_prompt=[_turn(answer)], assistant_text="",
+            bash_outputs=[json.dumps(_report())] * 4,
+        )
+        peer.runner = SimpleNamespace(key="named-material-ref")
+        res = await run_true_pi_agent(
+            prompt=prompt, principal=principal, emit=emit, is_cancelled=is_cancelled,
+            caps=caps, artifact_store=artifact_store, run_id=run_id, transport=peer,
+        )
+        results.append(res)
+        return res
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", scripted_runtime)
+    response = await material_client.post("/v1/chat/completions", json={
+        "model": "pico-fast", "stream": True, "conversation_id": "named-material-ref",
+        "messages": [{"role": "user", "content": raw}],
+    })
+    assert response.status_code == 200, response.text
+    assert len(results) == 1
+    assert results[0].status == ("failed" if want else "succeeded")
+    async with db.session_factory()() as session:
+        model = (await session.scalars(select(db.EventRow).where(
+            db.EventRow.type == "run.model",
+        ))).one().payload
+        summary = (await session.scalars(select(db.EventRow).where(
+            db.EventRow.type == "delivery.summary",
+        ))).one().payload
+        assert model["required_outputs"] == want
+        assert summary["min_required"] == len(want)
+        assert summary["ok"] is (not want)
+
+
+@pytest.mark.parametrize("case", ["correction_updates", "failed_no_leak", "unknown_skill_no_leak"])
+async def test_review_r3_fenced_block_not_landed_before_self_check_passes(
+    monkeypatch, named_gate, case,
+):
+    from app import openai_compat
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import ArtifactRow, EventRow, RunRow, TaskRow, append_event
+    from sqlalchemy import select
+
+    monkeypatch.setattr(openai_compat, "session_factory", lambda: named_gate)
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        token_usage_json = (
+            json.dumps({"skill_snapshot": {"name": "skill.unknown"}})
+            if case == "unknown_skill_no_leak"
+            else None
+        )
+        session.add(RunRow(
+            id="run", task_id="task", status="running", token_usage_json=token_usage_json,
+        ))
+    store = LedgerArtifactStore(named_gate, run_id="run")
+    if case == "correction_updates":
+        prompt = "交 a.txt 和 b.txt"
+        first = (
+            "已生成 3 份文档：`a.txt`、`b.txt`\n"
+            "```file:a.txt\nv1\n```\n```file:b.txt\nv1\n```"
+        )
+        second = (
+            "已生成 2 份文档：`a.txt`、`b.txt`\n"
+            "```file:a.txt\nv2\n```\n```file:b.txt\nv2\n```"
+        )
+    elif case == "failed_no_leak":
+        prompt = "交 a.txt 和 b.txt"
+        first = "先交 `a.txt`：\n```file:a.txt\npartial\n```"
+        second = "仍然只有 `a.txt`：\n```file:a.txt\npartial2\n```"
+    else:
+        prompt = "交 hello.txt"
+        first = "已生成 `hello.txt`：\n```file:hello.txt\nhello\n```"
+        second = first
+    peer = FakeTransport(
+        scripted=_turn(first), scripted_after_prompt=[_turn(second)], assistant_text="",
+    )
+
+    async def emit(kind, payload):
+        async with named_gate.begin() as session:
+            await append_event(session, "run", kind, payload, commit=False)
+
+    result = await run_true_pi_agent(
+        prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        transport=peer, artifact_store=store, run_id="run",
+        caps=RunCaps(edu_sidebar=True, max_seconds=5),
+    )
+    async with named_gate.begin() as session:
+        pre_arts = list(await session.scalars(select(ArtifactRow).where(ArtifactRow.run_id == "run")))
+        assert pre_arts == []
+    await openai_compat._finalize_run(
+        "run", status=result.status, error=result.error, final_text=result.final_text,
+        task_id="task", user_prompt=prompt,
+    )
+    async with named_gate.begin() as session:
+        arts = list(await session.scalars(select(ArtifactRow).where(ArtifactRow.run_id == "run")))
+        run = await session.get(RunRow, "run")
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary",
+        ))).one().payload
+        if case == "correction_updates":
+            assert result.status == "succeeded" and run.status == "succeeded" and summary["ok"] is True
+            assert sorted((a.title, a.inline) for a in arts) == [("a.txt", "v2"), ("b.txt", "v2")]
+        elif case == "failed_no_leak":
+            assert result.status == "failed" and run.status == "failed" and arts == []
+        else:
+            assert result.status == "succeeded" and arts == []
+
+
+@pytest.mark.parametrize("prompt,existing,want", [
+    ("参考 成绩.xlsx，交 汇总成绩.xlsx", ["成绩.xlsx"], ["汇总成绩.xlsx"]),
+    ("参考《报告.docx》，交《终版报告.docx》", ["报告.docx"], ["终版报告.docx"]),
+    ("参考 data.xlsx，交 汇总data.xlsx", ["data.xlsx"], ["汇总data.xlsx"]),
+    (
+        "参考《2026 教学计划.docx》，交《终版 2026 教学计划.docx》",
+        ["2026 教学计划.docx"],
+        ["终版 2026 教学计划.docx"],
+    ),
+    (
+        "参考 2026 教学计划.docx，交《终版 2026 教学计划.docx》",
+        ["2026 教学计划.docx"],
+        ["终版 2026 教学计划.docx"],
+    ),
+    (
+        "参考 2026 教学计划.docx 和 `2026 教学计划.docx`，交 report.docx",
+        ["2026 教学计划.docx"],
+        ["report.docx"],
+    ),
+])
+def test_review_r3_existing_suffix_does_not_truncate_new_chinese_filename(prompt, existing, want):
+    assert delivery_policy.named_outputs(prompt, existing) == want
+
+
+def test_review_r3_duplicate_glued_reference_collapses_in_prompt():
+    assert delivery_policy.named_outputs("生成 brief.html，并把brief.html做成手机版") == ["brief.html"]
+    assert delivery_policy.named_outputs("交《报告.docx》和《终版报告.docx》") == [
+        "报告.docx", "终版报告.docx",
+    ]
+
+
+async def test_review_r3_steer_glued_reference_to_existing_required_output_collapses(named_gate):
+    import asyncio
+
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from pico_orchestrator.true_pi import steer as teacher_steer
+    from pico_orchestrator.true_pi.client import RpcEvent
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(
+            id="task", school_id="school-a", membership_id="member-a",
+            conversation_id="steer-collapse",
+        ))
+        session.add(RunRow(id="run", task_id="task"))
+    store = LedgerArtifactStore(named_gate, run_id="run")
+    steered_text = "给brief.html加个目录"
+    key = teacher_steer.turn_key("school-a", "member-a", "steer-collapse")
+
+    class SteerCollapsePi(FakeTransport):
+        async def start(self):
+            for item in self.scripted:
+                await self._event_q.put(RpcEvent(item))
+
+        async def send(self, command):
+            await super().send(command)
+            if command.get("type") == "steer" and self.after_steer:
+                for item in self.after_steer:
+                    await self._event_q.put(RpcEvent(item))
+                self.after_steer = []
+
+    msg_done = {
+        "role": "assistant", "content": [{"type": "text", "text": "已按要求交付 brief.html。"}],
+        "stopReason": "stop",
+    }
+    transport = SteerCollapsePi(
+        scripted=[{"type": "agent_start"}, {"type": "turn_start"}],
+        scripted_after_prompt=[_turn("已按要求交付 brief.html。")],
+        assistant_text="",
+    )
+    transport.after_steer = [
+        {"type": "message_start", "message": {
+            "role": "user", "content": [{"type": "text", "text": steered_text}],
+        }},
+        {"type": "message_end", "message": {
+            "role": "user", "content": [{"type": "text", "text": steered_text}],
+        }},
+        {"type": "message_end", "message": msg_done},
+        {"type": "turn_end", "toolResults": [], "message": msg_done},
+        {"type": "agent_end", "willRetry": False, "messages": []},
+    ]
+
+    wrote = False
+
+    async def emit(kind, payload):
+        nonlocal wrote
+        if kind == "run.steer" and not wrote:
+            wrote = True
+            await store.write(
+                _Principal(), title="brief.html", kind="html",
+                content="<html><body>目录与正文</body></html>",
+            )
+        async with named_gate.begin() as session:
+            await append_event(session, "run", kind, payload, commit=False)
+
+    async def _send_steer():
+        for _ in range(200):
+            live = teacher_steer._LIVE.get(key)
+            if live is not None and live.open:
+                return await teacher_steer.steer(key, steered_text)
+            await asyncio.sleep(0.01)
+        raise AssertionError("turn never went live")
+
+    run_task = asyncio.create_task(run_true_pi_agent(
+        prompt="生成 brief.html", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=store, run_id="run", conversation_id="steer-collapse",
+        transport=transport, caps=RunCaps(edu_sidebar=True, max_seconds=5),
+    ))
+    assert await _send_steer() is True
+    result = await run_task
+    assert result.status == "succeeded", result.error
+    async with named_gate.begin() as session:
+        steers = [row.payload for row in (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "run.steer",
+        ))).all()]
+        assert steers and all("required_outputs" not in p for p in steers)
+        model = await delivery_policy.first_delivery_model(session, "run")
+        assert model["required_outputs"] == ["brief.html"]
+        run = await session.get(RunRow, "run")
+        run.status = result.status
+        mark_turn_writers(True)
+        await apply_delivery_gate(session, run, final_text=result.final_text, user_prompt="生成 brief.html")
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary",
+        ))).one().payload
+        assert run.status == "succeeded" and summary["min_required"] == 1 and summary["ok"] is True
+
+
+@pytest.mark.parametrize("code,expect_fail", [
+    ("wall.stop", False),
+    ("spend.stop", False),
+    ("", True),
+])
+async def test_review_r3_wall_and_spend_stop_skip_named_missing_fail_closed(
+    named_gate, code, expect_fail,
+):
+    from app.db import EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="s", membership_id="m"))
+        run = RunRow(id="run", task_id="task", status="succeeded")
+        session.add(run)
+        await session.flush()
+        await append_event(session, "run", "run.model", {
+            "workspace_files_before": [], "writers_visible": True,
+            "required_outputs": ["brief.html"],
+        }, commit=False)
+        status_payload = {"status": "succeeded"}
+        if code:
+            status_payload["code"] = code
+        await append_event(session, "run", "run.status", status_payload, commit=False)
+        mark_turn_writers(True)
+        await apply_delivery_gate(
+            session, run, final_text="先停在这里，你可以继续让我接着做。", user_prompt="交 brief.html",
+        )
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary",
+        ))).one().payload
+        statuses = [row.payload for row in (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "run.status",
+        ).order_by(EventRow.seq))).all()]
+        assert summary["min_required"] == 1
+        if expect_fail:
+            assert run.status == "failed" and summary["ok"] is False
+            assert statuses[-1].get("reason") == "deliverable_missing_artifact"
+        else:
+            assert run.status == "succeeded" and run.error is None and summary["ok"] is True
+            assert not any(p.get("reason") == "deliverable_missing_artifact" for p in statuses)
+
+
+async def test_review_r3_steer_filters_existing_workspace_other_file_on_unnamed_turn(
+    monkeypatch, named_gate,
+):
+    import asyncio
+    import io
+
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from pico_orchestrator.true_pi import runner
+    from pico_orchestrator.true_pi import steer as teacher_steer
+    from pico_orchestrator.true_pi.client import RpcEvent
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(
+            id="task", school_id="school-a", membership_id="member-a",
+            conversation_id="steer-ws-others",
+        ))
+        session.add(RunRow(id="run", task_id="task"))
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
+    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
+    store = LedgerArtifactStore(named_gate, run_id="run")
+    steered_text = "参考 raw.csv 生成 summary.xlsx"
+    key = teacher_steer.turn_key("school-a", "member-a", "steer-ws-others")
+
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    wb.active["A1"] = "汇总"
+    buf = io.BytesIO()
+    wb.save(buf)
+
+    before_others = {**_report(), "others": ["raw.csv"]}
+    after_done = {
+        **_report([{"name": "summary.xlsx", "ext": ".xlsx", "cells": 1}]),
+        "others": ["raw.csv"],
+    }
+
+    wrote = False
+
+    class SteerWsPi(FakeTransport):
+        async def start(self):
+            for item in self.scripted:
+                await self._event_q.put(RpcEvent(item))
+
+        async def send(self, command):
+            if command.get("type") == "bash":
+                cmd = str(command.get("command") or "")
+                out = "" if "self-check.txt" in cmd else json.dumps(
+                    after_done if wrote else before_others
+                )
+                self.bash_outputs.append(out)
+            await super().send(command)
+            if command.get("type") == "steer" and self.after_steer:
+                for item in self.after_steer:
+                    await self._event_q.put(RpcEvent(item))
+                self.after_steer = []
+
+    msg_done = {
+        "role": "assistant", "content": [{"type": "text", "text": "已生成 summary.xlsx。"}],
+        "stopReason": "stop",
+    }
+    transport = SteerWsPi(
+        scripted=[{"type": "agent_start"}, {"type": "turn_start"}],
+        scripted_after_prompt=[_turn("已生成 summary.xlsx。")],
+        assistant_text="",
+    )
+    transport.runner = SimpleNamespace(key="steer-ws-others")
+    transport.after_steer = [
+        {"type": "message_start", "message": {
+            "role": "user", "content": [{"type": "text", "text": steered_text}],
+        }},
+        {"type": "message_end", "message": {
+            "role": "user", "content": [{"type": "text", "text": steered_text}],
+        }},
+        {"type": "tool_execution_start", "toolName": "write"},
+        {"type": "message_end", "message": msg_done},
+        {"type": "turn_end", "toolResults": [], "message": msg_done},
+        {"type": "agent_end", "willRetry": False, "messages": []},
+    ]
+
+    async def emit(kind, payload):
+        nonlocal wrote
+        if kind == "run.steer" and not wrote:
+            wrote = True
+            await store.write(
+                _Principal(), title="summary.xlsx", kind="xlsx", content=buf.getvalue(),
+            )
+        async with named_gate.begin() as session:
+            await append_event(session, "run", kind, payload, commit=False)
+
+    async def _send_steer():
+        for _ in range(200):
+            live = teacher_steer._LIVE.get(key)
+            if live is not None and live.open:
+                return await teacher_steer.steer(key, steered_text)
+            await asyncio.sleep(0.01)
+        raise AssertionError("turn never went live")
+
+    run_task = asyncio.create_task(run_true_pi_agent(
+        prompt="先分析当前工作区的数据", principal=_Principal(), emit=emit,
+        is_cancelled=_not_cancelled, artifact_store=store, run_id="run",
+        conversation_id="steer-ws-others", transport=transport,
+        caps=RunCaps(max_seconds=5),
+    ))
+    assert await _send_steer() is True
+    result = await run_task
+    assert result.status == "succeeded", result.error
+    async with named_gate.begin() as session:
+        steers = [row.payload for row in (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "run.steer",
+        ))).all()]
+        assert any(p.get("required_outputs") == ["summary.xlsx"] for p in steers)
+        model = await delivery_policy.first_delivery_model(session, "run")
+        assert model["required_outputs"] == ["summary.xlsx"]
+        run = await session.get(RunRow, "run")
+        run.status = result.status
+        mark_turn_writers(True)
+        await apply_delivery_gate(
+            session, run, final_text=result.final_text, user_prompt="先分析当前工作区的数据",
+        )
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary",
+        ))).one().payload
+        assert run.status == "succeeded" and summary["min_required"] == 1 and summary["ok"] is True

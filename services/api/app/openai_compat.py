@@ -2081,6 +2081,7 @@ async def chat_completions(
                 runner_enabled,
             )
 
+            box_files: list[tuple[str, bytes]] = []
             if conversation_id and runner_enabled(principal.membership_id):
                 # Workspace box reads every upload itself (card #1093).
                 from app.edu_files import inline_workspace_files, workspace_files_from_rows
@@ -2095,11 +2096,31 @@ async def chat_completions(
                 turn_images,
                 await images_from_upload_rows(named_session, upload_items),
             )
+        extra_inputs: list[str] = list(turn_attached_files)
         if not edu_sidebar:
+            for row in named_items or []:
+                if isinstance(row, dict):
+                    for key in ("title", "filename", "workspace_title"):
+                        val = str(row.get(key) or "").strip()
+                        if val:
+                            extra_inputs.append(val)
+            for row in upload_items or []:
+                if isinstance(row, dict):
+                    for key in ("attachment_name", "title", "filename", "workspace_title"):
+                        val = str(row.get(key) or "").strip()
+                        if val:
+                            extra_inputs.append(val)
             prompt = inject_named_school_materials(prompt, named_items)
             from app.edu_files import inject_conversation_uploads
 
             prompt = inject_conversation_uploads(prompt, upload_items)
+        for path_or_name, _raw in box_files:
+            base = str(path_or_name or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+            if base:
+                extra_inputs.append(base)
+        merged_inputs = tuple(dict.fromkeys(extra_inputs))
+        turn_input_files.set(merged_inputs)
+        delivery_basis["input_files"] = list(merged_inputs)
     except Exception:
         if box_turn:
             # The draft + cw only reach attachments/ here: no box without them.
