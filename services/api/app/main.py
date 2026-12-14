@@ -682,7 +682,7 @@ async def usage_events(
     return {
         "billing": False,
         "school_id": principal.school_id,
-        "events": [teacher_usage_event_dict(r) for r in rows],
+        "events": [teacher_usage_event_dict(row, status) for row, status in rows],
     }
 
 
@@ -697,7 +697,7 @@ async def usage_event_detail(
     row = await get_usage_event_for_principal(session, event_id, principal)
     if row is None:
         raise HTTPException(status_code=404, detail="usage event not found")
-    return {"billing": False, "event": teacher_usage_event_dict(row)}
+    return {"billing": False, "event": teacher_usage_event_dict(*row)}
 
 
 class PointsQuoteRequest(BaseModel):

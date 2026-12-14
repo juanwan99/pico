@@ -162,6 +162,11 @@ def milli_from_row(
     cached = _extra_int(extra, "cached_tokens", "cache_read", "cacheRead")
     write = _extra_int(extra, "cache_write_tokens", "cache_write", "cacheWrite")
     ok = extra.get("ok")
+    if ok is False:
+        return None
+    # #1582: keep provider usage for cost reconciliation; failed runs are free.
+    if extra.get("status") == "failed":
+        return 0
     # The model's own tag still gates the pipe; its tokens sell at the one teacher price.
     teacher = card.teacher_rate if rate.kind == "llm" else None
     cost = cost_micro_yuan(

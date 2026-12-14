@@ -76,7 +76,22 @@ async def _auth(client: AsyncClient, **kwargs) -> dict[str, str]:
     return {"Authorization": f"Bearer {await _token(client, **kwargs)}"}
 
 
+async def _seed_export_run(run_id, school="school-a", member="m1"):
+    from app.db import RunRow, TaskRow, _utcnow, session_factory
+    async with session_factory()() as session:
+        run = await session.get(RunRow, run_id)
+        if run is None:
+            task_id = f"task:{run_id}"
+            session.add(TaskRow(id=task_id, school_id=school, membership_id=member))
+            run = RunRow(id=run_id, task_id=task_id)
+            session.add(run)
+        run.status = "succeeded"
+        run.ended_at = _utcnow()
+        await session.commit()
+
+
 async def _seed_llm(*, school: str, member: str, run_id: str, tokens: dict | None) -> str:
+    await _seed_export_run(run_id, school, member)
     row = await record_usage_event(
         school_id=school,
         membership_id=member,
@@ -383,6 +398,7 @@ async def test_emit_provider_usage_is_native_not_estimated(client: AsyncClient):
     assert "token" not in r.text.lower()
 
     hook = {"Authorization": "Bearer hook-secret-token"}
+    await _seed_export_run(run_id)
     exported = await client.get(
         "/v1/internal/usage/export",
         headers=hook,
@@ -702,6 +718,7 @@ async def test_emit_true_pi_aliases_fills_ledger_and_hides_formula(client: Async
     assert "token" not in settled.text.lower()
 
     hook = {"Authorization": "Bearer hook-secret-token"}
+    await _seed_export_run(run_id)
     exported = await client.get(
         "/v1/internal/usage/export",
         headers=hook,
@@ -831,6 +848,7 @@ async def test_honest_points_cover_suitcase_and_quote_tracks_last_billable(
         assert placeholder.json()["points"] == floor_quote, cid
 
     hook = {"Authorization": "Bearer hook-secret-token"}
+    await _seed_export_run(run_id)
     exported = await client.get(
         "/v1/internal/usage/export",
         headers=hook,
@@ -896,6 +914,7 @@ async def test_write_path_expands_cache_split_and_bills_weighted(client: AsyncCl
     assert settled.json()["points"] == cache_pts
 
     hook = {"Authorization": "Bearer hook-secret-token"}
+    await _seed_export_run(run_id)
     exported = await client.get(
         "/v1/internal/usage/export",
         headers=hook,
@@ -924,6 +943,7 @@ async def test_school_bill_to_shown_to_teacher_tagged_and_in_export(client: Asyn
 
     async with _sf()() as session:
         used_before = await used_millipoints_today(session, _principal())
+    await _seed_export_run("run-school-bill")
     school_row = await record_usage_event(
         school_id="school-a",
         membership_id="m1",
@@ -1238,6 +1258,7 @@ async def test_chat_run_row_records_answered_calls(client: AsyncClient):
     from app.usage_ledger import emit_llm_usage_after_run
     from pico_orchestrator import upstream
 
+    await _seed_export_run("run-calls-1")
     for _ in range(3):
         upstream.note_answered("run-calls-1")
     await emit_llm_usage_after_run(
@@ -1287,3 +1308,214 @@ async def test_failed_turn_is_on_the_bill_with_why_and_filters_by_status(client:
     r = await client.get("/v1/usage/events", headers=headers, params={"status": "broken"})
     assert r.status_code == 400
     assert r.json()["detail"]["code"] == "usage.bad_status"
+
+
+@pytest.mark.parametrize("outcome", ["failed", "succeeded", "cancelled", "paused"])
+async def test_run_release_export_and_legacy_cursors(client, outcome):
+    """#1582: three tools precede another teacher; pull before and after finalization."""
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    from app.db import RunRow, TaskRow, UsageEventRow, session_factory
+    from app.usage_ledger import usage_event_dict
+
+    t = datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)
+    factory = session_factory()
+    async with factory() as session:
+        session.add_all([TaskRow(id="long-task", school_id="school-a", membership_id="m1"),
+                         TaskRow(id="other-task", school_id="school-a", membership_id="m2")])
+        session.add_all([RunRow(id="long", task_id="long-task", status="running"),
+                         RunRow(id="other", task_id="other-task", status="succeeded",
+                                ended_at=t + timedelta(seconds=4))])
+        await session.commit()
+    baseline = {}
+    for i, (kind, model) in enumerate([("search", "web_search"),
+                                      ("image", "gemini-3-pro-image"),
+                                      ("sandbox", None), ("llm", "gpt-5.6-sol")]):
+        row = await record_usage_event(school_id="school-a", membership_id="m1", kind=kind,
+            model=model, run_id="long", task_id="long-task", prompt_tokens=1000,
+            completion_tokens=10, total_tokens=1010, extra={"ok": True},
+            idempotency_key=f"release:{kind}")
+        async with factory() as session:
+            stored = await session.get(UsageEventRow, row.id)
+            stored.created_at = t + timedelta(seconds=i)
+            await session.commit()
+        baseline[row.id] = usage_event_dict(row)["points"]
+    other = await record_usage_event(school_id="school-a", membership_id="m2", kind="llm",
+        run_id="other", model="gpt-5.6-sol", prompt_tokens=1000, completion_tokens=0,
+        total_tokens=1000, idempotency_key="release:other")
+    async with factory() as session:
+        stored = await session.get(UsageEventRow, other.id)
+        stored.created_at = t + timedelta(seconds=4)
+        await session.commit()
+    hook = {"Authorization": "Bearer hook-secret-token"}
+    async def pull(**params):
+        response = await client.get("/v1/internal/usage/export", headers=hook, params=params)
+        assert response.status_code == 200, response.text
+        return response.json()
+    before = await pull(limit=1)
+    assert [e["id"] for e in before["events"]] == [other.id]
+    assert Decimal(before["events"][0]["points"]) > 0
+    assert before["next"] is None
+    async with factory() as session:
+        run = await session.get(RunRow, "long")
+        run.status = outcome
+        run.ended_at = t + timedelta(seconds=10)
+        await session.commit()
+    # Legacy cursor, and edu's last-page created_at + after_id combination.
+    cursors = [{"after_id": other.id},
+               {"after_id": other.id, "since": before["events"][-1]["created_at"]},
+               {"since": before["events"][-1]["created_at"]}]
+    for cursor in cursors:
+        seen = {}
+        while True:
+            page = await pull(limit=1, **cursor)
+            seen.update({e["id"]: e for e in page["events"]})
+            if not page["next"]: break
+            seconds = 4 if page["events"][-1]["id"] == other.id else 10
+            assert page["next"]["since"] == (t + timedelta(seconds=seconds)).isoformat()
+            cursor = page["next"]
+        assert set(baseline) <= seen.keys()
+        for eid, points in baseline.items():
+            expected = (None if points is None else "0.000") if outcome == "failed" else points
+            assert seen[eid]["points"] == expected
+        if outcome == "failed":
+            assert sum(Decimal(seen[eid]["points"]) for eid in baseline if seen[eid]["points"] is not None) == 0
+    if outcome == "failed":
+        # The isolated deep runner reads this existing billing endpoint.
+        bill = await client.get("/v1/usage/points", headers=await _auth(client),
+                                params={"run_id": "long"})
+        assert bill.json()["points"] == "0.000"
+    # A paused run re-enters running, then finishes: the same IDs are safe to deduplicate.
+    if outcome == "paused":
+        async with factory() as session:
+            run = await session.get(RunRow, "long")
+            run.status = "running"
+            await session.commit()
+        assert not set(baseline) & {e["id"] for e in (await pull())["events"]}
+        async with factory() as session:
+            run = await session.get(RunRow, "long")
+            run.status = "succeeded"
+            run.ended_at = t + timedelta(seconds=20)
+            await session.commit()
+        repeated = await pull(since=(t + timedelta(seconds=10)).isoformat())
+        assert {e["id"] for e in repeated["events"]} == set(baseline)
+
+
+async def test_failed_llm_export_keeps_usage_and_error(client):
+    import json
+    from datetime import UTC, datetime
+
+    from app.db import RunRow, TaskRow, UsageEventRow, session_factory
+    async with session_factory()() as session:
+        session.add(TaskRow(id="failed-task", school_id="school-a", membership_id="m1"))
+        session.add(RunRow(id="failed-run", task_id="failed-task", status="failed",
+                           ended_at=datetime(2026, 12, 11, tzinfo=UTC), model="gpt-5.6-sol"))
+        await session.commit()
+    await emit_llm_usage_after_run("failed-run",
+        token_usage={"prompt_tokens": 1000, "completion_tokens": 20, "total_tokens": 1020},
+        failure={"error_code": "upstream_timeout", "http_status": 504, "error": "timeout"})
+    exported = await client.get("/v1/internal/usage/export",
+                               headers={"Authorization": "Bearer hook-secret-token"})
+    event, = exported.json()["events"]
+    assert event["points"] == "0.000"
+    assert event["total_tokens"] == 1020
+    assert event["extra"]["status"] == "failed"
+    assert event["extra"]["error_code"] == "upstream_timeout"
+    async with session_factory()() as session:
+        stored = await session.get(UsageEventRow, event["id"])
+        assert (stored.prompt_tokens, stored.completion_tokens, stored.total_tokens) == (1000, 20, 1020)
+        assert json.loads(stored.extra_json)["http_status"] == 504
+
+
+@pytest.mark.parametrize("view", ["list", "detail", "page", "summary", "admin", "owner"])
+async def test_failed_tool_views_match_export(client, view):
+    from app.db import RunRow, TaskRow, session_factory
+    from app.usage_ledger import owner_usage_today
+
+    async with session_factory()() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="m1"))
+        session.add(RunRow(id="long", task_id="task", status="running"))
+        await session.commit()
+    row = await record_usage_event(school_id="school-a", membership_id="m1", run_id="long",
+                                   kind="search", model="web_search", extra={"ok": True})
+    headers = await _auth(client)
+    url = f"/v1/usage/events/{row.id}"
+    before = (await client.get(url, headers=headers)).json()["event"]
+    assert float(before["points"]) > 0
+    async with session_factory()() as session:
+        run = await session.get(RunRow, "long")
+        run.status = "failed"
+        await session.commit()
+    hook = {"Authorization": "Bearer hook-secret-token"}
+    exported, = (await client.get("/v1/internal/usage/export", headers=hook)).json()["events"]
+    assert exported["id"] == row.id and exported["points"] == "0.000"
+    if view == "list":
+        event, = (await client.get("/v1/usage/events", headers=headers)).json()["events"]
+        assert event == {**before, "points": "0.000"}
+    elif view in ("detail", "admin"):
+        if view == "admin":
+            headers = await _auth(client, member="admin", scopes=["ai:read", "ai:admin"])
+        assert (await client.get(url, headers=headers)).json()["event"] == {**before, "points": "0.000"}
+    elif view == "page":
+        html = (await client.get("/v1/usage", headers=headers)).text
+        assert "<td>0.000</td><td>long</td>" in html and "积分 0.000" in html
+    elif view == "summary":
+        day, = (await client.get("/v1/usage/summary", headers=headers)).json()["days"]
+        assert day["event_count"] == day["calls"] == 1
+        assert day["points"] == "0.000"
+    else:
+        async with session_factory()() as session:
+            summary = await owner_usage_today(session)
+        assert summary["kinds"][0]["points"] == summary["entries"][0]["points"] == "0.000"
+
+
+@pytest.mark.parametrize("had_prior_success", [False, True])
+async def test_points_quote_ignores_failed_runs_in_conversation(client, had_prior_success):
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+
+    from app.db import RunRow, TaskRow, UsageEventRow, session_factory
+
+    headers = await _auth(client)
+    t = datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)
+    cid = f"quote-fail-{had_prior_success}"
+    factory = session_factory()
+    async with factory() as session:
+        session.add(TaskRow(id="t1", school_id="school-a", membership_id="m1", conversation_id=cid))
+        if had_prior_success:
+            session.add(RunRow(id="r-ok", task_id="t1", status="succeeded", ended_at=t))
+        session.add(RunRow(id="r-fail", task_id="t1", status="failed", ended_at=t + timedelta(seconds=10)))
+        await session.commit()
+    if had_prior_success:
+        ok_row = await record_usage_event(
+            school_id="school-a", membership_id="m1", kind="llm", model="gpt-5.6-sol",
+            task_id="t1", run_id="r-ok", prompt_tokens=120_000, completion_tokens=500,
+            total_tokens=120_500, idempotency_key=f"{cid}:ok",
+        )
+        async with factory() as session:
+            stored = await session.get(UsageEventRow, ok_row.id)
+            stored.created_at = t
+            await session.commit()
+    baseline_resp = await client.post(
+        "/v1/usage/points/quote", headers=headers, json={"input_chars": 20, "conversation_id": cid},
+    )
+    assert baseline_resp.status_code == 200, baseline_resp.text
+    baseline_quote = Decimal(baseline_resp.json()["points"])
+    assert baseline_quote > 0
+
+    fail_row = await record_usage_event(
+        school_id="school-a", membership_id="m1", kind="llm", model="gpt-5.6-sol",
+        task_id="t1", run_id="r-fail", prompt_tokens=2000, completion_tokens=10,
+        total_tokens=2010, extra={"status": "failed"}, idempotency_key=f"{cid}:fail",
+    )
+    async with factory() as session:
+        stored = await session.get(UsageEventRow, fail_row.id)
+        stored.created_at = t + timedelta(seconds=10)
+        await session.commit()
+
+    after_resp = await client.post(
+        "/v1/usage/points/quote", headers=headers, json={"input_chars": 20, "conversation_id": cid},
+    )
+    assert after_resp.status_code == 200, after_resp.text
+    assert Decimal(after_resp.json()["points"]) == baseline_quote

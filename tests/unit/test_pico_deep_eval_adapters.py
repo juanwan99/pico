@@ -451,3 +451,33 @@ async def test_review_close_without_screenshot_get(adapter, pico_db, monkeypatch
         assert runtime._sessions == {}
         assert closed == (['session-a'] if state == 'expired' else [])
     assert synced == []
+
+
+@pytest.fixture
+async def failed_tool_probe(pico_db):
+    from app.db import RunRow, UsageEventRow
+    from app.usage_ledger import export_usage_events
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    engine = create_async_engine(f'sqlite+aiosqlite:///{pico_db}')
+    async with AsyncSession(engine) as session:
+        run = await session.get(RunRow, 'run-empty')
+        run.status = 'failed'
+        for kind, model in [('search', 'web_search'), ('image', 'gemini-3-pro-image')]:
+            session.add(UsageEventRow(id=kind, kind=kind, model=model, idempotency_key=kind,
+                school_id=DRILL_SCHOOL_ID, membership_id='member-a', run_id=run.id,
+                tokens_unknown=1, extra_json='{"ok":true}'))
+        await session.commit()
+        exported = (await export_usage_events(session, limit=1000))['events']
+    await engine.dispose()
+    probe = await importlib.import_module('pico_deep_eval_adapters').pico_data(
+        {'action': 'usage_events', 'run_id': 'run-empty'}, DRILL_SCHOOL_ID)
+    return probe['events'], [e for e in exported if e['run_id'] == 'run-empty']
+
+
+def test_failed_tool_probe_matches_export(failed_tool_probe):
+    events, exported = failed_tool_probe
+    assert {e['id']: e['points'] for e in exported} == {'search': '0.000', 'image': '0.000'}
+    assert {e['id']: e for e in events} == {
+        e['id']: {key: e[key] for key in EVENT} for e in exported
+    }
