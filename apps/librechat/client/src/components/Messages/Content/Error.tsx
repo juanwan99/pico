@@ -133,7 +133,7 @@ const errorMessages = {
 export function humanizeChatErrorText(raw: string): string {
   const text = (raw || '').trim();
   if (!text) {
-    return '出了点问题，请重试。可点「重新运行」或刷新后再试。';
+    return '出了点问题，请刷新后再试。';
   }
   const low = text.toLowerCase();
   // LibreChat wraps agent failures as: "An error occurred while processing the request: terminated"
@@ -144,7 +144,7 @@ export function humanizeChatErrorText(raw: string): string {
     /(^|[^a-z])terminated([^a-z]|$)/i.test(text) ||
     low.includes('processing the request: terminated')
   ) {
-    return '服务维护或重启导致本次任务中断。请点「重新运行」继续；侧栏失败说明与主区应一致。';
+    return '本次回复中断，可能是服务维护、重启或连接断开。请刷新查看任务状态，需要的话再发一次。';
   }
   if (low.includes('econnreset') || low.includes('socket hang up') || low.includes('network error')) {
     return '网络中断，任务可能未跑完。请刷新查看侧栏状态，必要时点「重新运行」。';
@@ -164,7 +164,7 @@ export function humanizeChatErrorText(raw: string): string {
     }
   }
   if (low.includes('traceback') || text.length > 200) {
-    return '服务暂时出错，请点「重新运行」或稍后重试。';
+    return '服务暂时出错，请稍后重试。';
   }
   // Already Chinese human copy — pass through
   if (/[\u4e00-\u9fff]/.test(text) && !/something went wrong/i.test(text)) {
