@@ -28,15 +28,19 @@ from pico_orchestrator.edu_sidebar import (
 from pico_orchestrator.gateway import ToolError as ChannelToolError
 from pico_orchestrator.grading_models import enter_grading
 from pico_orchestrator.provider import personal_provider_scope
+from pico_orchestrator.run_types import RunResult
 from pico_orchestrator.sse_keepalive import (
     SSE_COMMENT_KEEPALIVE,
     SSE_KEEPALIVE_SECONDS,
     SSE_STREAM_HEADERS,
     iter_with_idle_ticks,
 )
+from pico_orchestrator.true_pi.events import EMPTY_RESPONSE_ERROR
 from pico_orchestrator.usage_hook import entry_of, use_entry_of
 from pico_orchestrator.user_errors import (
     FAIL_CODES,
+    OWNER_MODEL,
+    enrich_fail_payload,
     is_wall_timeout_code,
     user_message_for_error,
 )
@@ -1086,7 +1090,10 @@ async def _finalize_run(
     token_usage: dict[str, Any] | None = None,
     bill_to: str | None = None,
     backend_model: str | None = None,
-) -> None:
+    failed_status_event: dict[str, Any] | None = None,
+    claimed_out: dict[str, bool] | None = None,
+) -> RunRow | None:
+    """Return the ledger outcome, including a stop that won the terminal update."""
     from sqlalchemy import case, select, update
 
     from app.db import ArtifactRow, ChangeProposalRow, EventRow, TaskRow, _utcnow
@@ -1127,13 +1134,15 @@ async def _finalize_run(
             .values(**values)
         )
         if claimed.rowcount != 1:
+            if claimed_out is not None:
+                claimed_out["won"] = False
             await session.rollback()
             from app.run_service import bill_stopped_run
 
             await bill_stopped_run(
                 run_id, token_usage, source="openai_compat", bill_to=bill_to
             )
-            return
+            return await session.get(RunRow, run_id)
 
         run = await session.get(RunRow, run_id)
         if not run:
@@ -1163,6 +1172,14 @@ async def _finalize_run(
                 run_id,
                 "run.status",
                 {"status": "cancelled"},
+                commit=False,
+            )
+        elif status == "failed" and failed_status_event is not None:
+            await append_event(
+                session,
+                run_id,
+                "run.status",
+                enrich_fail_payload(failed_status_event),
                 commit=False,
             )
 
@@ -1376,6 +1393,8 @@ async def _finalize_run(
                     await append_event(session, run_id, "message.final", payload, commit=False)
 
         await session.commit()
+        if claimed_out is not None:
+            claimed_out["won"] = True
 
         # #1175 PR-3: succeeded + conversation bound to a school field →
         # page/material artifacts land as grey drafts. Background, never flips the run.
@@ -1386,10 +1405,11 @@ async def _finalize_run(
     # Usage meter is best-effort and must never roll back the Run path.
     from app.usage_ledger import emit_llm_usage_after_run
 
+    status, error = run.status, run.error
     failure = None
     if status != "succeeded":
         # Failed turns are on the bill too, with why (edu-core#5295).
-        http, code, _ = _failure_code(error, status=status, empty=error in (_EMPTY_OUTPUT, _EXHAUSTED_OUTPUT))
+        http, code, _ = _failure_code(error, status=status)
         failure = {"error_code": code, "http_status": http, "error": str(error or "")[:200]}
     await emit_llm_usage_after_run(
         run_id,
@@ -1402,6 +1422,7 @@ async def _finalize_run(
         model=backend_model,
         failure=failure,
     )
+    return run
 
 
 async def _run_and_collect(
@@ -1549,13 +1570,56 @@ def _failure_code(error: str | None, *, status: str, empty: bool = False) -> tup
         return 409, "run_cancelled", False
     if error == _EXHAUSTED_OUTPUT:
         return 502, "output_exhausted", False
-    if empty:
+    if (
+        empty
+        or error in (_EMPTY_OUTPUT, EMPTY_RESPONSE_ERROR)
+        or "empty model response" in low
+    ):
         return 502, "empty_output", True
     if any(mark in low for mark in _TIMEOUT_MARKS):
         return 504, "upstream_timeout", True
     if any(mark in low for mark in _OVERLOAD_MARKS):
         return 503, "upstream_overloaded", True
     return 502, "upstream_error", True
+
+
+def _failure_details(
+    error: str | None,
+    *,
+    status: str,
+    empty: bool = False,
+    run_code: str | None = None,
+) -> tuple[int, str, bool, str]:
+    """Return the shared machine failure fields for bodies and SSE chunks."""
+    http, code, retryable = _failure_code(error, status=status, empty=empty)
+    entry = FAIL_CODES.get(run_code or "")
+    if entry is None and status == "cancelled":
+        entry = FAIL_CODES.get("cancelled")
+    if entry is not None:
+        retryable = entry.retryable
+    owner = entry.owner if entry is not None else OWNER_MODEL
+    return http, code, retryable, owner
+
+
+def _pico_error_extra(
+    error: str | None,
+    *,
+    status: str,
+    run_code: str | None = None,
+) -> dict[str, Any]:
+    """Top-level SSE metadata for a failed turn."""
+    _, code, retryable, owner = _failure_details(error, status=status, run_code=run_code)
+    return {"pico_error": {"code": code, "retryable": retryable, "owner": owner}}
+
+
+def _failure_message(error: str | None, run_code: str | None = None) -> str:
+    if error == _EXHAUSTED_OUTPUT:
+        return "模型把这次的额度都用在推理上，没写出内容；原样再问也一样。"
+    if run_code:
+        return user_message_for_error(error, code=run_code)
+    if not error or error == _EMPTY_OUTPUT:
+        return "这次没有返回内容，请再发一次。"
+    return user_message_for_error(error)
 
 
 def _failure_response(
@@ -1565,21 +1629,15 @@ def _failure_response(
     run_id: str,
     empty: bool = False,
     run_code: str | None = None,
+    machine_code: str | None = None,
 ) -> JSONResponse:
-    """OpenAI-style error body with a machine ``code`` and ``retryable``."""
-    http, code, retryable = _failure_code(error, status=status, empty=empty)
-    entry = FAIL_CODES.get(run_code or "")
-    if entry is not None:
-        # The run's own code decides, as on its event stream (pico#1595).
-        retryable = entry.retryable
-    if code == "output_exhausted":
-        message = "模型把这次的额度都用在推理上，没写出内容；原样再问也一样。"
-    else:
-        message = (
-            user_message_for_error(error, code=run_code)
-            if error
-            else "这次没有返回内容，请再发一次。"
-        )
+    """Use the original runtime code for copy, even when the ledger supplies metadata."""
+    http, code, retryable, owner = _failure_details(
+        error, status=status, empty=empty, run_code=machine_code or run_code
+    )
+    message = _failure_message(error, run_code)
+    if status == "cancelled":
+        message = user_message_for_error(None, code="cancelled")
     return JSONResponse(
         status_code=http,
         content={
@@ -1588,7 +1646,8 @@ def _failure_response(
                 "type": "upstream_error",
                 "code": code,
                 "retryable": retryable,
-                "detail": str(error or "")[:500],
+                "owner": owner,
+                "detail": "" if error == _EMPTY_OUTPUT else str(error or "")[:500],
             },
             "pico_run_id": run_id,
         },
@@ -2223,6 +2282,73 @@ async def chat_completions(
     completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
     created = int(time.time())
 
+    async def _finish_agent_turn(run_id: str, task_id: str, result: RunResult) -> str | None:
+        """Apply the ledger outcome and return the code for machine fields only."""
+        empty_response_reclassified = False
+        if (
+            result.status == "succeeded"
+            and not (result.final_text or "").strip()
+            and not result.page_mutations
+            and not result.change_proposal
+        ):
+            from app.run_service import run_has_deliverable
+
+            async with session_factory()() as session:
+                if not await run_has_deliverable(session, run_id):
+                    result.status, result.error = "failed", EMPTY_RESPONSE_ERROR
+                    result.final_text, result.code = "", "pi.empty_response"
+                    empty_response_reclassified = True
+        claimed: dict[str, bool] = {}
+        failed_status_event = (
+            {
+                "status": "failed",
+                "code": "pi.empty_response",
+                "reason": result.error,
+                "runtime": "fail-closed",
+            }
+            if empty_response_reclassified
+            else None
+        )
+        run = await _finalize_run(
+            run_id,
+            status=result.status,
+            error=result.error,
+            final_text=result.final_text,
+            task_id=task_id,
+            user_prompt=prompt,
+            display_prompt=user_text,
+            change_proposal=getattr(result, "change_proposal", None),
+            token_usage=getattr(result, "token_usage", None),
+            bill_to=_bill_to_for_turn(principal),
+            failed_status_event=failed_status_event,
+            claimed_out=claimed,
+        )
+        if run is not None:
+            if not claimed.get("won") or result.status != run.status:
+                result.code = None
+            result.status, result.error = run.status, run.error
+        if result.status != "failed":
+            return None
+        code = result.code
+        if not code:
+            # Hosted Pi records the code on run.status but omits it from RunResult.
+            from sqlalchemy import func, select
+
+            from app.db import EventRow
+
+            async with session_factory()() as session:
+                code = await session.scalar(
+                    select(func.json_extract(EventRow.payload_json, "$.code"))
+                    .where(
+                        EventRow.run_id == run_id,
+                        EventRow.type == "run.status",
+                        func.json_extract(EventRow.payload_json, "$.status") == "failed",
+                    )
+                    .order_by(EventRow.seq.desc())
+                    .limit(1)
+                )
+        return "timeout" if is_wall_timeout_code(code, result.error) else code
+
     # Direct Kimi (or DeepSeek) for non-agent models — real HTTPS API, not mock
     if not body.stream:
         replay_key: str | None = None
@@ -2364,35 +2490,16 @@ async def chat_completions(
                     )
                     raise
                 except Exception as e:  # noqa: BLE001
-                    await _finalize_run(
-                        run_id,
-                        status="failed",
-                        error=str(e),
-                        task_id=task_id,
-                        bill_to=_bill_to_for_turn(principal),
-                    )
-                    return _failure_response(str(e), status="failed", run_id=run_id)
-                if not text.strip():
-                    empty_error = _empty_output_error(
+                    text, error = "", str(e)
+                else:
+                    error = None if text.strip() else _empty_output_error(
                         direct_finish.get("finish_reason"), direct_usage, effective_max_tokens
                     )
-                    await _finalize_run(
-                        run_id,
-                        status="failed",
-                        error=empty_error,
-                        task_id=task_id,
-                        token_usage=direct_usage or None,
-                        bill_to=_bill_to_for_turn(principal),
-                    )
-                    return _failure_response(
-                        empty_error if empty_error == _EXHAUSTED_OUTPUT else None,
-                        status="failed",
-                        run_id=run_id,
-                        empty=True,
-                    )
-                await _finalize_run(
+                status = "failed" if error is not None else "succeeded"
+                run = await _finalize_run(
                     run_id,
-                    status="succeeded",
+                    status=status,
+                    error=error,
                     final_text=text,
                     task_id=task_id,
                     user_prompt=prompt,
@@ -2401,6 +2508,10 @@ async def chat_completions(
                     bill_to=_bill_to_for_turn(principal),
                     backend_model=direct_finish.get("model"),
                 )
+                if run is not None:
+                    status, error = run.status, run.error
+                if status != "succeeded":
+                    return _failure_response(error, status=status, run_id=run_id)
                 return _reply(text, direct_finish.get("finish_reason"), direct_usage, None)
 
             # pico#1331: the task copies the contextvar at creation time, so
@@ -2455,34 +2566,16 @@ async def chat_completions(
             try:
                 result = work.result()
             except Exception as e:  # noqa: BLE001
-                await _finalize_run(
-                    run_id,
-                    status="failed",
-                    error=str(e),
-                    task_id=task_id,
-                    bill_to=_bill_to_for_turn(principal),
-                )
-                return _failure_response(str(e), status="failed", run_id=run_id)
+                result = RunResult(status="failed", final_text="", error=str(e))
+            machine_code = await _finish_agent_turn(run_id, task_id, result)
             text = result.final_text or ""
-            await _finalize_run(
-                run_id,
-                status=result.status,
-                error=result.error,
-                final_text=result.final_text,
-                task_id=task_id,
-                user_prompt=prompt,
-                display_prompt=user_text,
-                change_proposal=getattr(result, "change_proposal", None),
-                token_usage=getattr(result, "token_usage", None),
-                bill_to=_bill_to_for_turn(principal),
-            )
-            if result.status != "succeeded" or not text.strip():
+            if result.status != "succeeded":
                 return _failure_response(
                     result.error,
                     status=result.status,
                     run_id=run_id,
-                    empty=result.status == "succeeded",
                     run_code=result.code,
+                    machine_code=machine_code,
                 )
         return _reply(
             text,
@@ -2609,10 +2702,15 @@ async def chat_completions(
                         if piece:
                             parts.append(piece)
                             yield chunk({"content": piece})
-                await _finalize_run(
+                text = "".join(parts)
+                empty_error = None if text.strip() else _empty_output_error(
+                    stream_finish.get("finish_reason"), stream_usage, effective_max_tokens
+                )
+                run = await _finalize_run(
                     run_id,
-                    status="succeeded",
-                    final_text="".join(parts),
+                    status="failed" if empty_error else "succeeded",
+                    error=empty_error,
+                    final_text=text,
                     task_id=task_id,
                     user_prompt=prompt,
                     display_prompt=user_text,
@@ -2621,26 +2719,15 @@ async def chat_completions(
                     backend_model=stream_finish.get("model"),
                 )
                 finalized = True
-            except (asyncio.CancelledError, GeneratorExit):
-                await asyncio.shield(
-                    _finalize_run(
-                        run_id,
-                        status="cancelled",
-                        error="stream disconnected",
-                        task_id=task_id,
-                        bill_to=_bill_to_for_turn(principal),
-                    )
-                )
-                finalized = True
-                raise
             except Exception as e:  # noqa: BLE001
-                yield chunk({"content": f"【错误】{user_message_for_error(str(e))}"})
-                await _finalize_run(
+                run = await _finalize_run(
                     run_id,
                     status="failed",
                     error=str(e),
                     task_id=task_id,
+                    token_usage=stream_usage or None,
                     bill_to=_bill_to_for_turn(principal),
+                    backend_model=stream_finish.get("model"),
                 )
                 finalized = True
             finally:
@@ -2654,6 +2741,11 @@ async def chat_completions(
                             bill_to=_bill_to_for_turn(principal),
                         )
                     )
+            if run is not None and run.status == "failed":
+                yield chunk(
+                    {"content": f"【错误】{_failure_message(run.error)}"},
+                    extra=_pico_error_extra(run.error, status=run.status),
+                )
             yield chunk(
                 {},
                 finish=stream_finish.get("finish_reason") or "stop",
@@ -2989,19 +3081,8 @@ async def chat_completions(
                     result = await asyncio.shield(runtime_task)
                 if result.status == "failed" and await run_resume.should_defer_to_reconcile(run_id):
                     return
-                await _finalize_run(
-                    run_id,
-                    status=result.status,
-                    error=result.error,
-                    final_text=result.final_text,
-                    task_id=task_id,
-                    user_prompt=prompt,
-                    display_prompt=user_text,
-                    change_proposal=getattr(result, "change_proposal", None),
-                    token_usage=getattr(result, "token_usage", None),
-                    bill_to=_bill_to_for_turn(principal),
-                )
-                await q.put(("done", result))
+                machine_code = await _finish_agent_turn(run_id, task_id, result)
+                await q.put(("done", (result, machine_code)))
             except asyncio.CancelledError:
                 # Stream disconnect / explicit stop / shutdown drain cancels this task.
                 from pico_orchestrator.true_pi.config import HOSTED_RUNTIME_LABEL, RUNTIME_LABEL
@@ -3082,43 +3163,14 @@ async def chat_completions(
                 )
                 raise
             except Exception as e:  # noqa: BLE001
-                # If stop already requested, do not report failed+sqlite noise.
-                factory_local = session_factory()
-                cancel_hit = False
-                async with factory_local() as session:
-                    run = await session.get(RunRow, run_id)
-                    cancel_hit = bool(run and (run.cancel_requested or run.status == "cancelled"))
-                if cancel_hit:
-                    await _finalize_run(
-                        run_id,
-                        status="cancelled",
-                        error=None,
-                        task_id=task_id,
-                        bill_to=_bill_to_for_turn(principal),
-                    )
-                    await q.put(
-                        (
-                            "done",
-                            type(
-                                "R",
-                                (),
-                                {"final_text": "", "error": None, "status": "cancelled"},
-                            )(),
-                        )
-                    )
-                else:
-                    from app import run_resume
+                from app import run_resume
 
-                    if await run_resume.should_defer_to_reconcile(run_id):
-                        return
-                    await _finalize_run(
-                        run_id,
-                        status="failed",
-                        error=str(e),
-                        task_id=task_id,
-                        bill_to=_bill_to_for_turn(principal),
-                    )
-                    await q.put(("error", e))
+                if await run_resume.should_defer_to_reconcile(run_id):
+                    return
+                result = RunResult(status="failed", final_text="", error=str(e))
+                machine_code = await _finish_agent_turn(run_id, task_id, result)
+                kind = "error" if result.status == "failed" else "done"
+                await q.put((kind, (result, machine_code)))
 
         # pico#1331: the task copies the contextvar at creation time, so
         # the scope only needs to wrap this call, not the later await.
@@ -3187,25 +3239,40 @@ async def chat_completions(
                             yield chunk({"content": p})
                     last_wire = time.monotonic()
                     has_file = await _deliverable()
-                    raw = str(payload)
-                    msg = user_message_for_error(raw, has_deliverable=has_file)
-                    prefix = "" if is_wall_timeout_code(None, raw) else "【错误】"
-                    yield chunk({"content": f"{prefix}{msg}"})
+                    result, machine_code = payload
+                    raw, code = result.error, result.code
+                    msg = user_message_for_error(raw, code=code, has_deliverable=has_file)
+                    prefix = "" if is_wall_timeout_code(code, raw) else "【错误】"
+                    yield chunk(
+                        {"content": f"{prefix}{msg}"},
+                        extra=_pico_error_extra(raw, status="failed", run_code=machine_code),
+                    )
                     break
                 elif kind == "done":
-                    result = payload
+                    result, machine_code = payload
                     native_usage = _compat_usage_payload(
                         prompt,
                         getattr(result, "final_text", None) or "",
                         getattr(result, "token_usage", None),
                     )
+                    if result.status == "cancelled":
+                        break
                     native_mutations = getattr(result, "page_mutations", None)
+                    failed = getattr(result, "status", None) == "failed"
+                    code = getattr(result, "code", None)
+                    failure_extra = (
+                        _pico_error_extra(
+                            result.error, status="failed", run_code=machine_code
+                        )
+                        if failed
+                        else None
+                    )
                     if not saw_text:
                         # final_text is already complete + human-package cleaned;
                         # buffered chrome must NOT be prepended (would re-pollute
                         # the bubble with「正在准备…」).
                         text = getattr(result, "final_text", None) or ""
-                        if not text and getattr(result, "status", None) == "failed":
+                        if not text and failed:
                             # Prefer Chinese user_message for timeout / max_steps / token_cap
                             text = user_message_for_error(
                                 getattr(result, "error", None),
@@ -3216,16 +3283,24 @@ async def chat_completions(
                             text = getattr(result, "error", None) or ""
                         if not str(text).strip():
                             text = user_message_for_error(
-                                "Pi agent received empty model response",
+                                EMPTY_RESPONSE_ERROR,
                                 code="pi.empty_response",
                             )
                         # small pieces if only final blob
                         step = 32
                         for i in range(0, len(text), step):
                             last_wire = time.monotonic()
-                            yield chunk({"content": text[i : i + step]})
-                    if getattr(result, "status", None) == "failed":
-                        code = getattr(result, "code", None)
+                            yield chunk(
+                                {"content": text[i : i + step]},
+                                extra=(
+                                    failure_extra
+                                    if i == 0
+                                    and failed
+                                    and not getattr(result, "final_text", None)
+                                    else None
+                                ),
+                            )
+                    if failed:
                         if code == "output.truncated":
                             native_finish = "length"
                         if saw_text or getattr(result, "final_text", None):
@@ -3235,7 +3310,10 @@ async def chat_completions(
                             )
                             prefix = "" if is_wall_timeout_code(code, raw) else "【错误】"
                             last_wire = time.monotonic()
-                            yield chunk({"content": f"\n\n{prefix}{msg}"})
+                            yield chunk(
+                                {"content": f"\n\n{prefix}{msg}"},
+                                extra=failure_extra,
+                            )
                     break
         except (asyncio.CancelledError, GeneratorExit):
             # Client closed the SSE. Durable default: keep bg_task alive.
