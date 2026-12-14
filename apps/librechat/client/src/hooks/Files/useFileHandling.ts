@@ -17,7 +17,7 @@ import type { EModelEndpoint, TEndpointsConfig, TError } from 'librechat-data-pr
 import type { TConversation } from 'librechat-data-provider';
 import type { ExtendedFile, FileSetter } from '~/common';
 import { logger, validateFiles, cachePreview, getCachedPreview, removePreviewEntry } from '~/utils';
-import { ensurePendingConvoId } from '~/utils/picoPendingConvo';
+import { applyPicoUploadForm, shouldShortCircuitAgentUpload } from '~/utils/picoUploadForm';
 import { useGetFileConfig, useUploadFileMutation } from '~/data-provider';
 import useLocalize, { TranslationKeys } from '~/hooks/useLocalize';
 import { useDelayedUploadToast } from './useDelayedUploadToast';
@@ -120,8 +120,7 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
     {
       onSuccess: (data, formData) => {
         clearUploadTimer(data.temp_file_id);
-        const isMessageFile = formData?.get?.('message_file') === 'true';
-        if (agent_id && !isMessageFile) {
+        if (shouldShortCircuitAgentUpload(agent_id, formData)) {
           queryClient.refetchQueries([QueryKeys.agent, agent_id]);
           return;
         }
@@ -197,12 +196,12 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
     formData.append('endpointType', endpointType ?? '');
     formData.append('file', extendedFile.file as File, encodeURIComponent(filename));
     formData.append('file_id', extendedFile.file_id);
-    if (isConversationUpload && conversation?.conversationId) {
-      if (conversation.conversationId !== Constants.NEW_CONVO) {
-        formData.append('conversationId', conversation.conversationId);
-      } else if (!isTemporary) {
-        formData.append('conversationId', ensurePendingConvoId());
-      }
+    if (
+      isConversationUpload &&
+      conversation?.conversationId &&
+      conversation.conversationId !== Constants.NEW_CONVO
+    ) {
+      formData.append('conversationId', conversation.conversationId);
     }
     if (isTemporary && isConversationUpload) {
       formData.append('isTemporary', 'true');
@@ -226,13 +225,18 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
       }
     }
 
+    applyPicoUploadForm(formData, {
+      isConversationUpload,
+      conversationId: conversation?.conversationId,
+      isTemporary,
+      isAssistants: isAssistantsEndpoint(endpointType ?? endpoint),
+      toolResource: extendedFile.tool_resource,
+    });
+
     if (!isAssistantsEndpoint(endpointType ?? endpoint)) {
       const tool_resource = extendedFile.tool_resource;
       if (tool_resource != null) {
         formData.append('tool_resource', tool_resource);
-      } else if (formData.get('message_file') == null) {
-        /** Chat attach for AI this turn — Pico paperclip has no destination menu. */
-        formData.append('message_file', 'true');
       }
       if (conversation?.agent_id != null && formData.get('agent_id') == null) {
         formData.append('agent_id', conversation.agent_id);

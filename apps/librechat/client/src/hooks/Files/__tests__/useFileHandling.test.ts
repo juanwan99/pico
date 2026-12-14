@@ -118,7 +118,6 @@ const mockValidateFiles = jest.requireMock('~/utils').validateFiles;
 describe('useFileHandling', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    sessionStorage.clear();
     mockProcessFileForUpload.mockImplementation(async (file: File) => file);
     mockConversation = {};
     mockIsTemporary = false;
@@ -246,7 +245,6 @@ describe('useFileHandling', () => {
       const formData: FormData = mockMutate.mock.calls[0][0];
       expect(formData.get('endpoint')).toBe(EModelEndpoint.agents);
       expect(formData.get('endpointType')).toBe(EModelEndpoint.agents);
-      expect(formData.get('message_file')).toBe('true');
       expect(formData.get('conversationId')).toBeNull();
     });
 
@@ -274,7 +272,7 @@ describe('useFileHandling', () => {
       expect(mockMutate).toHaveBeenCalledTimes(1);
       const formData: FormData = mockMutate.mock.calls[0][0];
       expect(formData.get('endpoint')).toBe(EModelEndpoint.agents);
-      expect(formData.get('message_file')).toBe('true');
+      expect(formData.get('message_file')).toBeNull();
       expect(formData.get('version')).toBeNull();
       expect(formData.get('model')).toBeNull();
       expect(formData.get('assistant_id')).toBeNull();
@@ -323,7 +321,7 @@ describe('useFileHandling', () => {
       expect(mockMutate).toHaveBeenCalledTimes(1);
       const formData: FormData = mockMutate.mock.calls[0][0];
       expect(formData.get('endpoint')).toBe('default');
-      expect(String(formData.get('conversationId') || '')).toMatch(/^pending_/);
+      expect(formData.get('conversationId')).toBeNull();
     });
 
     it('sends temporary flag for temporary chat uploads', async () => {
