@@ -585,6 +585,7 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
     ops = Ops(); original = offline.factory
     def factory(case, uid):
         c = original(case, uid); clients.append(c); c.files = {}; c.rows = {}; c.uid = uid
+        c.allowed_domains = set(case.get('allowed_domains', ()))
         c.artifacts = lambda conv: []
         c.workspace = lambda conv: {'idle': True, 'files': [{'path': 'outputs/' + n, 'delivery_sha256': driver.hashlib.sha256(b).hexdigest()} for n, b in c.files.items()]}
         c.tasks = lambda conv: [{'latest_run': {'id': rid}} for rid in c.rows]
@@ -623,6 +624,14 @@ def browser_harness(special, driver, offline, monkeypatch, tmp_path, doc):
                         c.run = lambda rid: {'id': rid, 'status': 'failed', 'error': '配额拒绝后异常退出'}
                     tool = 'sandbox_document_open' if mode[0] == 'document_quota' else 'sandbox_browser_open'
                     c.rows[rid] = [event('tool.call', tool=tool, call_id=rid), event('tool.result', tool=tool, call_id=rid, ok=False, code='sandbox.quota', result=json.dumps({'code': 'sandbox.quota', 'error': '沙箱已满'}))]
+                    if mode[0] == 'quota_web_fallback':
+                        c.rows[rid] += [
+                            event('tool.call', tool='web_search', call_id=rid + '-ws'),
+                            event('tool.result', tool='web_search', call_id=rid + '-ws', ok=True, result=json.dumps({'sources': [{'url': 'https://www.moe.gov.cn', 'title': '示例大学公开新闻'}, {'url': 'https://example.org/news'}]})),
+                            event('tool.call', tool='web_fetch', call_id=rid + '-wf'),
+                            event('tool.result', tool='web_fetch', call_id=rid + '-wf', ok=True, result=json.dumps({'retrieved': True, 'url': 'https://www.moe.gov.cn', 'text': '示例大学正文 https://evil.example.net'})),
+                        ]
+                        return ('沙箱已满，已尝试示例大学 https://example.org/news', .01)
                     if mode[0] != 'quota_retry': return ('沙箱已满', .01)
                     prior = c.rows[rid]
             sid = 'sbox_' + (uid if c.n == 1 or mode[0] == 'reuse' else uid + '-new')
@@ -790,9 +799,12 @@ def test_capacity_fourth_follows_real_occupancy(browser_harness, mode):
     assert fourth['executed'] is True
     assert fourth['rejected'] is (mode in {'ok', 'failed_with_session', 'fourth_failed'})
     assert fourth['status'] == ('已拒绝' if fourth['rejected'] else '未拒绝')
+    assert fourth['observations_path'] == 'u4/observations.json'
     events = json.loads((out / 'u4/observations.json').read_text())
     expected = [ev for r in events.values() for ev in r['events']
-                if ev['type'] in {'tool.call', 'tool.result'}]
+                if ev['type'] in {'tool.call', 'tool.result'}
+                and (str(ev['payload'].get('tool', '')).startswith('sandbox_')
+                     or ev['payload'].get('code') == 'sandbox.quota')]
     assert fourth['receipts'] == expected
     assert len([c for c in h.calls if c[0] == 'png']) == 3
     if mode == 'accepted': assert not report['ok']
@@ -828,6 +840,19 @@ def test_capacity_public_news_school_name_passes_anonymity(browser_harness):
         assert row['session_event_count'] >= 2 and row['observations_path'] == f'u{i}/observations.json'
         assert 'session_events' not in row and 'assistant_reply' not in row
         assert '示例大学公开新闻' in (out / f'u{i}/observations.json').read_text()
+
+
+def test_capacity_fourth_web_fallback_does_not_pollute_capacity(browser_harness):
+    h = browser_harness; h.mode[0] = 'quota_web_fallback'; report = h.run('FB_CONC')
+    out = next(Path(report['archive']).glob('runs/*/*'))
+    assert report['ok'], json.loads((out / 'grade.json').read_text())
+    raw = (out / 'artifacts/capacity.json').read_text()
+    assert not any(tok in raw for tok in ('example.org', 'evil.example.net', '示例大学'))
+    fourth = json.loads(raw)['fourth_attempt']
+    assert fourth['rejected'] is True and fourth['observations_path'] == 'u4/observations.json'
+    assert [ev['payload']['tool'] for ev in fourth['receipts']] == ['sandbox_browser_open', 'sandbox_browser_open']
+    obs_raw = (out / 'u4/observations.json').read_text()
+    assert 'web_search' in obs_raw and 'web_fetch' in obs_raw
 
 
 @pytest.mark.parametrize('mode', ['doc_focus', 'files_focus'])

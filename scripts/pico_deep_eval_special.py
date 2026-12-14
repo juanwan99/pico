@@ -415,15 +415,21 @@ def browser_capacity(case, factory, uid, out, e, bills, ops, stop, deadline):
                       'reason': '前三路没占满', 'affected_active_sessions': False, 'receipts': []}
             if len(sessions) == 3:
                 reply = browse(3)
-                fourth.update(executed=True, status='未拒绝', reason=reply)
+                fourth.update(executed=True, status='未拒绝', reason=reply,
+                              observations_path='u4/observations.json')
                 fourth_events = _events(actors[3][3])
-                fourth['receipts'] = [ev for ev in fourth_events if
-                    ev.get('type', ev.get('kind')) in {'tool.call', 'tool.result'}]
+                fourth['receipts'] = [
+                    ev for ev in fourth_events
+                    if ev.get('type', ev.get('kind')) in {'tool.call', 'tool.result'}
+                    and (str((ev.get('payload') or {}).get('tool') or '').startswith('sandbox_')
+                         or (ev.get('payload') or {}).get('code') == 'sandbox.quota')
+                ]
                 calls = {p['call_id'] for p in _payloads(fourth_events, 'tool.call') if p['tool'] == 'sandbox_browser_open'}
                 for p in _payloads(fourth_events, 'tool.result'):
+                    if p.get('call_id') not in calls or p.get('tool') != 'sandbox_browser_open':
+                        continue
                     result = json.loads(p.get('result', '{}'))
-                    if (p.get('call_id') in calls and p.get('tool') == 'sandbox_browser_open' and
-                            (p.get('code') == 'sandbox.quota' or result.get('code') == 'sandbox.quota')):
+                    if p.get('code') == 'sandbox.quota' or result.get('code') == 'sandbox.quota':
                         fourth.update(rejected=True, reason=result.get('error') or p.get('message'))
                 opened_ids = actors[3][2]['sandbox_session_ids']
                 if (opened_ids or any(p.get('call_id') in calls and
