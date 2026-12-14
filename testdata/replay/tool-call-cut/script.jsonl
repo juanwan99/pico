@@ -1,0 +1,4 @@
+{"kind": "tool", "calls": [{"name": "workspace_write_file", "arguments": {"title": "before.md", "content": "截断前已写。\n", "kind": "doc"}}], "note": "先完成一个工具调用，下一轮再截断"}
+{"kind": "tool_call_cut", "calls": [{"name": "workspace_write_file", "arguments": {"title": "half.md", "content": "这次不应落盘。", "kind": "doc"}}], "note": "工具调用参数只发到一半，随后断流"}
+{"kind": "tool", "calls": [{"name": "workspace_write_file", "arguments": {"title": "notes.md", "content": "完整调用已重发。\n", "kind": "doc"}}], "note": "重发完整工具调用"}
+{"kind": "text", "text": "已写好 notes.md。", "note": "工具完成后的最终回复"}
