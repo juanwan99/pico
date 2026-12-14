@@ -435,12 +435,17 @@ def test_recognized_extensions_are_named_outputs(name):
 
 
 def test_fb_conc_original_prompt_has_no_named_outputs():
-    from pathlib import Path
-
-    cases = json.loads((Path(__file__).resolve().parents[2]
-                        / "testdata/deep-eval/cases.json").read_text())
-    case = next(case for case in cases["cases"] if case["id"] == "FB_CONC")
-    assert delivery_policy.named_outputs(case["turns"][0]["prompt"]) == []
+    original_prompt = (
+        "三位匿名执行者分别在独立会话浏览www.gov.cn、www.stats.gov.cn、"
+        "www.nsfc.gov.cn公开页面，每路多步翻页并截图，验证无串页；保持三路占用时"
+        "发起第四路，应明确提示沙箱已满，不影响前三路，完成后释放会话。绝不登录。"
+    )
+    assert delivery_policy.named_outputs(original_prompt) == []
+    lane_prompt = (
+        "只用沙箱浏览器打开https://www.gov.cn/，仅允许此域名，翻阅至少2个不同公开页，"
+        "禁止登录，保持会话占用，不要释放。"
+    )
+    assert delivery_policy.named_outputs(lane_prompt) == []
 
 
 @pytest.mark.parametrize("tools", [[], ["web_search"]])
