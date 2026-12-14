@@ -825,7 +825,7 @@ def test_capacity_fourth_follows_real_occupancy(browser_harness, mode):
         else:
             assert 'u4' in e['error_message'] and '配额拒绝后异常退出' in e['error_message']
         assert grade['quality_ok'] and not grade['reliability_ok']
-        assert "status='failed', expected succeeded" in grade['reliability_failures']
+        assert "实测: {'status': 'failed'}; 期望: 'succeeded'; 定位: evidence.json/status" in grade['reliability_failures']
 
 
 def test_capacity_public_news_school_name_passes_anonymity(browser_harness):
