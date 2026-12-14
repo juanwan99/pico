@@ -1,0 +1,400 @@
+"""Thin CDP adapter over the teacher's external Chromium (pico#1682)."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import re
+from collections.abc import Awaitable, Callable
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from pico_orchestrator.gateway import ToolError
+from playwright import async_api as _pw
+
+from sandbox_worker import browser as _b
+
+logger = logging.getLogger(__name__)
+ControlState = Literal["observing", "acting", "waiting_human", "stopped"]
+HUMAN_REQUIRED_CODE, SECRET_MASK, _EVAL_ERR = _b.HUMAN_REQUIRED_CODE, _b.SECRET_MASK, object()
+_NAV: dict[str, Any] = {"wait_until": "domcontentloaded", "timeout": 30_000}
+_INFO_KEYS = ("text", "value", "aria_label", "title", "label", "name")
+_RISK_RE = re.compile(
+    r"发送|群发|提交|递交|上报|发布|发表|删除|清空|注销|作废|授权|允许访问|绑定账号|"
+    r"\b(?:send|submit|publish|delete|remove|destroy|authorize|grant|approve|consent)\b",
+    re.IGNORECASE)
+_PW_JS = "()=>[...document.querySelectorAll('input[type=password]')].map(e=>e.value).filter(v=>v)"
+_WATCH_JS = (
+    "(d)=>{const g=window;if(!g.__picoExtWatch){const s={seq:0,internal:0};const b=()=>{if(!s."
+    "internal)s.seq+=1;};for(const e of['pointerdown','keydown','input','change'])document."
+    "addEventListener(e,b,true);g.__picoExtWatch=s;}const s=g.__picoExtWatch;s.internal=d===null?"
+    "0:Math.max(0,s.internal+d);return s.seq;}")
+_EL_JS = (
+    "(e)=>{const lo=v=>String(v||'').toLowerCase(),g=(n,k)=>lo(n.getAttribute?.(k)),q=(n,s)=>[..."
+    "n.querySelectorAll(s)],t=lo(e.type)||g(e,'type'),r=g(e,'role'),f=e.form||e.closest?.('form'),"
+    "h=e.closest?.('button,a,[role=button],[role=link]')||e,ht=lo(h.tagName),ha=g(h,'type'),"
+    "hp=lo(h.type)||ha,ins=f?q(f,'input,textarea,select').filter(n=>!/^(hidden|submit|button|image"
+    "|reset)$/.test(lo(n.type))):[],v=ht==='input'&&/^(submit|button|image)$/.test(hp)?h.value||''"
+    ":'',lb=e.labels?[...e.labels].map(l=>l.innerText).join(' '):'';return{tag:e.tagName||'',"
+    "type:t,role:r,in_form:!!f,is_submit:ha==='submit'||(ht==='input'&&(hp==='submit'||hp==='image'"
+    "&&!!h.form))||(ht==='button'&&!!h.form&&hp==='submit'),is_search_box:t==='search'||r==="
+    "'searchbox',is_search_form:!!f&&(g(f,'role')==='search'||(g(f,'method')||'get')!=='post'&&ins."
+    "length>0&&ins.every(n=>lo(n.type)==='search'||g(n,'role')==='searchbox')),form_text:f?q(f,"
+    "'button,input[type=submit],input[type=button],input[type=image],[role=button]').map"
+    "(s=>`${s.innerText||''} ${s.value||''} ${g(s,'aria-label')}`).join(' ').slice(0,200):'',text:"
+    "[h.innerText,v,g(h,'aria-label'),g(e,'aria-label'),g(h,'title'),g(e,'title'),g(e,'name'),lb]"
+    ".filter(Boolean).join(' ').slice(0,200),inside_editable:!!e.isContentEditable&&!e.hasAttribute"
+    "('contenteditable')};}")
+_ACTIVE_JS = (
+    "()=>{let e=document.activeElement;try{while(e&&e.tagName==='IFRAME'&&e.contentDocument&&e."
+    f"contentDocument.activeElement)e=e.contentDocument.activeElement;}}catch(_){{}}"
+    f"return e?({_EL_JS})(e):null;}}")
+
+def _eb(code: str, msg: str) -> ToolError:
+    return ToolError(f"external_browser.{code}", msg)
+def _risk_hit(text: str, fallback: str) -> str | None:
+    hit = _b.HANDOFF_RE.search(text) or _RISK_RE.search(text)
+    return (text.strip()[:40] or fallback) if hit else None
+
+class ExternalBatchError(ToolError):
+    """fill_form stopped on first failure or risk; reports the completed prefix."""
+    def __init__(self, code: str, msg: str, *, completed_refs: list[str],
+                 failed_index: int, failed_ref: str) -> None:
+        super().__init__(code, msg)
+        self.completed_refs, self.failed_index, self.failed_ref = (
+            list(completed_refs), failed_index, failed_ref)
+
+def validate_external_url(url: str) -> str:
+    parts = urlsplit(raw := (url or "").strip())
+    if parts.scheme.lower() not in {"http", "https"} or not parts.netloc:
+        raise _eb("url_forbidden", f"只允许 http(s) 网页：{raw[:80]}")
+    return raw
+def high_risk_control(info: dict[str, Any]) -> str | None:
+    t = " ".join(str(info.get(k) or "") for k in _INFO_KEYS).strip()
+    if hit := _risk_hit(t, "高风险操作"):
+        return hit
+    return (t[:40] or "提交表单") if info.get("is_submit") and not info.get("is_search_form") else None
+def high_risk_submit(info: dict[str, Any] | None) -> str | None:
+    if not info:
+        return None
+    default = None if info.get("is_search_box") or info.get("is_search_form") else (
+        "提交表单" if info.get("in_form") else high_risk_control(info))
+    return _risk_hit(str(info.get("form_text") or ""), "提交表单") or default
+
+class ExternalBrowserPage:
+    """BrowserHands-compatible thin adapter over a connected external Chromium."""
+
+    def __init__(self, browser: Any, *, playwright: Any = None,
+                 on_disconnect: Callable[[str], Any] | None = None) -> None:
+        self._browser, self._pw, self._on_disconnect = browser, playwright, on_disconnect
+        self.state: ControlState = "observing"
+        self.stop_reason = self.pending_dialog = self._stamp = self._page = None
+        self._disconnected, self._needs_reread, self._waiting_reason = False, False, ""
+        self._dialogs, self._typed, self.refs, self.page_token = [], [], _b.RefBook(), 0
+        self._ctxs, self._watched, self._nav = set(), set(), {}
+        self._inflight, self._bg, self._interrupt = set(), set(), asyncio.Event()
+        self._open_pages()
+        self.page_token, self._last_url = 0, (str(self._page.url or "") if self._page else "")
+        browser.on("disconnected", lambda *_: self.stop("disconnected", disconnected=True))
+
+    @property
+    def url(self) -> str:
+        if self.state != "stopped" and self._page and not self._page.is_closed():
+            self._last_url = str(self._page.url or "")
+        return self._last_url
+
+    def _watch(self, p: Any) -> Any:
+        if p not in self._watched:
+            self._watched.add(p)
+            self._nav[p] = 0
+            p.on("dialog", self._on_dialog)
+            p.on("close", lambda _=p: self._on_close(p))
+            p.on("framenavigated", lambda f, p=p: self._nav.__setitem__(
+                p, self._nav.get(p, 0) + 1) if f is p.main_frame else None)
+        if not self._page or self._page.is_closed():
+            self._page, self.page_token = p, self.page_token + 1
+        return p
+    def _open_pages(self) -> list[Any]:
+        for c in getattr(self._browser, "contexts", None) or ():
+            if c not in self._ctxs:
+                self._ctxs.add(c)
+                c.on("page", self._watch)  # Never auto-close teacher tabs > 8 (B16).
+        return [self._watch(p) for c in self._ctxs
+                for p in (getattr(c, "pages", None) or ()) if not p.is_closed()]
+    def _on_close(self, p: Any) -> None:
+        self._watched.discard(p)
+        self._nav.pop(p, None)
+        if p is self._page:
+            self._page = rest[-1] if (rest := self._open_pages()) else None
+            self._stamp, self._needs_reread, self.page_token = None, True, self.page_token + 1
+    def _on_dialog(self, d: Any) -> None:
+        # Leave modal dialog pending for the teacher: never accept() or dismiss() (B09).
+        k, m = str(getattr(d, "type", "") or "dialog"), str(getattr(d, "message", "") or "").strip()
+        self.pending_dialog = note = f"{k}: {m[:_b.DIALOG_NOTE_MAX]}" if m else k
+        self._dialogs.append(note)
+        if self.state != "stopped":
+            self._wait_human(f"页面弹窗（{note}）")
+        self._interrupt.set()
+
+    def _guard(self, acting: bool = False) -> Any:
+        if self.state == "stopped":
+            c = "disconnected" if self._disconnected else "stopped"
+            raise _eb(c, f"外部浏览器会话已停止（{self.stop_reason or c}）")
+        if not acting:
+            return None
+        if self.state == "observing":
+            raise _eb("control_required", "观察态不能动手，请先 begin_control()")
+        if self.state == "waiting_human":
+            raise _eb("waiting_human", f"正等待老师处理（{self._waiting_reason}）")
+        if not self._page or self._page.is_closed():
+            raise _eb("no_page", "当前浏览器没有可操作的网页标签")
+        return self._page
+    def _wait_human(self, step: str) -> ToolError:
+        self.state, self._waiting_reason, self._stamp, self._needs_reread = (
+            "waiting_human", step, None, True)
+        return ToolError(HUMAN_REQUIRED_CODE, f"这一步（{step}）需老师亲自处理，完成后再继续。")
+    def begin_control(self) -> None:
+        self._guard()
+        if self.state == "waiting_human":
+            raise _eb("waiting_human", "等待老师处理中，请调用 resume_after_human()")
+        self.state = "acting"
+    def release_control(self) -> None:
+        if self.state == "acting":
+            self.state = "observing"
+    def resume_after_human(self, *, acting: bool = True) -> None:
+        self._guard()
+        self.pending_dialog, self._waiting_reason, self._stamp = None, "", None
+        self._needs_reread, self.state = True, ("acting" if acting else "observing")
+    def stop(self, reason: str = "stopped", *, disconnected: bool = False) -> None:
+        if self.state == "stopped":
+            return
+        self.state, self.stop_reason = "stopped", reason
+        self._disconnected = disconnected or reason == "disconnected"
+        self.pending_dialog, self._waiting_reason, self._stamp = None, "", None
+        self._interrupt.set()
+        for t in list(self._inflight):
+            t.cancel()
+        cb, self._on_disconnect = self._on_disconnect, None
+        if cb and hasattr(res := cb(reason), "__await__"):
+            self._bg.add(t := asyncio.get_running_loop().create_task(self._try(res, 30.0)))
+            t.add_done_callback(self._bg.discard)
+    async def close(self) -> None:
+        """Disconnect CDP only — never close the teacher's tabs or context (B16)."""
+        self.stop("closed")
+        pw, self._pw = self._pw, None
+        for obj, m in ((self._browser, "close"), (pw, "stop")):
+            if obj is not None:
+                await self._try(getattr(obj, m)(), 5.0)
+        await asyncio.gather(*list(self._bg), return_exceptions=True)
+
+    async def _try(self, coro: Awaitable[Any], timeout: float = 1.5, default: Any = None) -> Any:
+        try:
+            return await asyncio.wait_for(coro, timeout)
+        except Exception:
+            logger.debug("external best-effort call failed", exc_info=True)
+            return default
+    async def _verify_stamp(self, page: Any, req: bool) -> None:
+        stale = self._needs_reread or (req and self._stamp is None)
+        if not stale and self._stamp is not None:
+            seq = await self._try(page.evaluate(_WATCH_JS, 0), 1.5, _EVAL_ERR)
+            cur = (page, str(page.url or ""), self._nav.get(page, 0), seq)
+            stale = not isinstance(seq, int) or cur != self._stamp
+        if stale:
+            self._stamp = None
+            raise _eb("page_changed", "页面已变化或尚未读取，请先重读 snapshot()")
+    async def _run(self, coro: Any, page: Any = None, err: str = "", sec: Any = None) -> Any:
+        self._guard(True)
+        if page:
+            await self._try(page.evaluate(_WATCH_JS, 1), 1.0, 0)
+        self._interrupt.clear()
+        op, wake = asyncio.create_task(coro), asyncio.create_task(self._interrupt.wait())
+        self._inflight.add(op)
+        try:
+            _, pending = await asyncio.wait((op, wake), return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            await self._try(asyncio.gather(*pending, return_exceptions=True), 1.0)
+            if self.state == "stopped" or self.pending_dialog:
+                op.done() and not op.cancelled() and op.exception()
+                self._guard()
+                raise ToolError(HUMAN_REQUIRED_CODE, f"页面弹窗（{self.pending_dialog}），留给老师处理。")
+            return op.result()
+        except ToolError:
+            raise
+        except Exception as exc:
+            d = _b.mask_secret_values(str(exc), list(sec)) if sec else str(exc)
+            raise _eb("action_failed", f"{err}：{d}" if err else d) from exc
+        finally:
+            self._inflight.discard(op)
+            wake.cancel()
+            op.cancel()
+            if page and self.state == "acting" and not self.pending_dialog and not page.is_closed():
+                await self._try(page.evaluate(_WATCH_JS, -1), 1.0, 0)
+    async def _prepare_ref(self, ref: str) -> tuple[Any, Any, dict[str, Any]]:
+        page, token = self._guard(True), (ref or "").strip()
+        await self._verify_stamp(page, True)
+        if not _b.REF_RE.fullmatch(token):
+            raise ToolError("tool.invalid_arguments", "ref 必须是快照里的编号，例如 e8")
+        try:
+            raw = await (loc := page.locator(f"aria-ref={token}")).evaluate(_EL_JS, timeout=5_000)
+            return page, loc, dict(raw) if isinstance(raw, dict) else {}
+        except Exception as exc:
+            raise _eb("ref_stale", "编号找不到，请重读 snapshot()") from exc
+    async def _sel(self, loc: Any, val: Any) -> None:
+        vals = [str(v) for v in (val if isinstance(val, list) else [val])]
+        try:
+            await loc.select_option(vals, timeout=5_000)
+        except _pw.Error as exc:
+            logger.debug("select_option by value failed, retrying label: %s", exc)
+            await loc.select_option(label=vals, timeout=5_000)
+    async def _ptitle(self, p: Any, timeout: float = 1.5) -> str:
+        blocked = not p or p.is_closed() or (p is self._page and self.pending_dialog)
+        return "" if blocked else str(await self._try(p.title(), timeout, "") or "")
+
+    def take_dialogs(self) -> list[str]:
+        out, self._dialogs = self._dialogs, []
+        return out
+    async def title(self) -> str:
+        self._guard()
+        return await self._ptitle(self._page, 2.0)
+    async def snapshot(self) -> str:
+        self._guard()
+        if not (page := self._page) or page.is_closed():
+            return ""
+        if self.pending_dialog:
+            return f"（页面有未处理的弹窗「{self.pending_dialog}」，等待老师处理后再读取。）"
+        try:
+            text = str(await page.aria_snapshot(mode="ai", timeout=10_000) or "")
+        except Exception as exc:
+            self._guard()
+            raise _eb("snapshot_failed", "未能生成外部页面快照") from exc
+        pws = [str(v) for f in (getattr(page, "frames", None) or ())
+               for v in (await self._try(f.evaluate(_PW_JS), 1.5, []) or []) if v]
+        text = _b.mask_typed_box_values(_b.mask_secret_values(text, pws), self._typed)
+        if len(text) > _b.SNAPSHOT_MAX_CHARS:
+            text = text[: _b.SNAPSHOT_MAX_CHARS] + "\n- text: …（快照过长已截断）"
+        seq = int(await self._try(page.evaluate(_WATCH_JS, None), 1.5, 0) or 0)
+        self.refs.update(text, page=page)
+        self._last_url, self._needs_reread = str(page.url or ""), False
+        self._stamp = (page, self._last_url, self._nav.get(page, 0), seq)
+        return text
+    async def tabs(self, action: str = "list", index: int = 0) -> list[dict[str, Any]]:
+        self._guard()
+        if (verb := (action or "list").strip().lower()) == "close":
+            raise _eb("close_tab_forbidden", "外部浏览器禁止关闭老师标签页")
+        if verb not in {"list", "select"}:
+            raise ToolError("tool.invalid_arguments", "tabs 的 action 只支持 list / select")
+        if verb == "select":
+            self._guard(True)
+            pages = self._open_pages()
+            if not 0 <= (idx := int(index)) < len(pages):
+                raise ToolError("tool.invalid_arguments", f"没有第 {index} 个标签页（共 {len(pages)} 个）")
+            if (target := pages[idx]) is not self._page:
+                self._page, self._stamp, self._needs_reread = target, None, True
+                self.page_token += 1
+            await self._run(target.bring_to_front(), err="切标签失败")
+        return [{"index": i, "url": str(p.url or ""), "current": p is self._page,
+                 "title": (await self._ptitle(p))[:120]} for i, p in enumerate(self._open_pages())]
+
+    async def navigate(self, url: str) -> None:
+        self._guard()
+        target, page = validate_external_url(url), self._guard(True)
+        await self._run(page.goto(target, **_NAV), page, "打开页面失败")
+        self._stamp = None
+        self._last_url = validate_external_url(str(page.url or ""))
+    async def navigate_back(self) -> None:
+        page, before = self._guard(True), str(self._page.url or "")
+        res = await self._run(page.go_back(**_NAV), page, "返回失败")
+        if res is None and str(page.url or "") == before:
+            raise _eb("action_failed", "这个标签页没有上一页")
+        self._stamp = None
+    async def click_ref(self, ref: str, *, double: bool = False) -> None:
+        page, loc, info = await self._prepare_ref(ref)
+        if step := high_risk_control(info):
+            raise self._wait_human(step)
+        await self._run((loc.dblclick if double else loc.click)(timeout=5_000), page, "点不到元素")
+    async def hover_ref(self, ref: str) -> None:
+        page, loc, _ = await self._prepare_ref(ref)
+        await self._run(loc.hover(timeout=5_000), page, "移不到元素上")
+    async def select_ref(self, ref: str, values: list[str]) -> None:
+        page, loc, _ = await self._prepare_ref(ref)
+        await self._run(self._sel(loc, values), page, "下拉框选项选不进去")
+    async def type_ref(self, ref: str, text: str, *, submit: bool, slowly: bool = False) -> None:
+        page, loc, info = await self._prepare_ref(ref)
+        if submit and (step := high_risk_submit(info)):
+            raise self._wait_human(step)
+        t = loc.locator(_b.EDIT_HOST_XPATH) if info.get("inside_editable") else loc
+        self._typed.append(text)
+        fn, ms = (t.press_sequentially, 5_000 + 50 * len(text)) if slowly else (t.fill, 5_000)
+        await self._run(fn(text, timeout=ms), page, "无法输入文字", [text])
+        if submit:
+            await self._run(t.press("Enter", timeout=5_000), page, "无法输入文字", [text])
+    async def fill_form(self, fields: list[dict[str, Any]]) -> None:
+        self._guard(True)
+        if not fields or len(fields) > _b.FILL_FORM_MAX:
+            raise ToolError("tool.invalid_arguments", f"fields 要 1–{_b.FILL_FORM_MAX} 格")
+        done: list[str] = []
+        for idx, f in enumerate(fields):
+            ref, val = str(f.get("ref") or "").strip(), f.get("value")
+            try:
+                page, loc, info = await self._prepare_ref(ref)
+                tag, kind, role = (str(info.get(k) or "").lower() for k in ("tag", "type", "role"))
+                if tag == "input" and kind == "file":
+                    raise self._wait_human("上传文件")
+                chk = kind in {"checkbox", "radio"} or role in _b.CHECK_ROLES
+                if (chk or info.get("is_submit") or tag == "button" or kind in {"submit", "button"}
+                        or role in {"button", "link"}) and (step := high_risk_control(info)):
+                    raise self._wait_human(step)
+                if chk:
+                    coro, sec = loc.set_checked(_b.is_checked_value(val), timeout=5_000), None
+                elif tag == "select":
+                    coro, sec = self._sel(loc, val), None
+                else:
+                    self._typed.append(txt := "" if val is None else str(val))
+                    coro, sec = loc.fill(txt, timeout=5_000), [txt]
+                await self._run(coro, page, "填写失败", sec)
+                done.append(ref)
+            except ToolError as exc:
+                msg = f"第 {idx + 1} 格（{ref}）停止，前 {len(done)} 格已完成：{exc.message}"
+                raise ExternalBatchError(exc.code, msg, completed_refs=done,
+                                         failed_index=idx, failed_ref=ref) from exc
+    async def press_key(self, key: str) -> None:
+        page, token = self._guard(True), (key or "").strip()
+        if not token or len(token) > 32:
+            raise ToolError("tool.invalid_arguments", "key 必须是按键名，例如 Enter / Tab")
+        await self._verify_stamp(page, False)
+        if (low := token.lower()) in {"enter", "return", " ", "space"}:
+            if (el := await self._try(page.evaluate(_ACTIVE_JS), 2.0, _EVAL_ERR)) is _EVAL_ERR:
+                raise _eb("page_changed", "无法确认当前焦点控件，请先重读 snapshot()")
+            if step := (high_risk_submit(el) if low in {"enter", "return"}
+                        else high_risk_control(el) if isinstance(el, dict) else None):
+                raise self._wait_human(step)
+        await self._run(page.keyboard.press(token), page, "按键失败")
+    async def wait_for(self, *, text: str = "", text_gone: str = "", seconds: float = 0.0) -> None:
+        page, sec = self._guard(True), max(0.0, min(float(seconds or 0.0), _b.WAIT_MAX_S))
+        ms = int((sec or _b.WAIT_MAX_S) * 1000)
+        if not text and not text_gone:
+            await self._run(asyncio.sleep(sec), err="等待超时")
+        for s, st in ((text, "visible"), (text_gone, "hidden")):
+            if s:
+                await self._run(page.get_by_text(s).first.wait_for(state=st, timeout=ms), err="超时")
+    async def upload_files(self, ref: str, files: list[tuple[str, str, bytes]]) -> None:
+        self._guard(True)
+        raise self._wait_human("上传本地文件")
+    async def page_file(self, files: list[tuple[str, str, bytes]]) -> dict[str, Any]:
+        self._guard()
+        raise _eb("tool_disabled", "外部浏览器模式下禁用 page_file")
+    async def page_fn(self, fn: str, args: list[Any]) -> Any:
+        self._guard()
+        raise _eb("tool_disabled", "外部浏览器模式下禁用 page_fn")
+
+async def connect_external_browser(
+    cdp_url: str, *, headers: dict[str, str] | None = None, timeout_ms: int = 15_000,
+    on_disconnect: Callable[[str], Any] | None = None) -> ExternalBrowserPage:
+    pw = await _pw.async_playwright().start()
+    try:
+        browser = await pw.chromium.connect_over_cdp(cdp_url, headers=headers, timeout=timeout_ms)
+    except Exception as exc:
+        await pw.stop()
+        raise _eb("connect_failed", f"连不上外部浏览器：{exc}") from exc
+    return ExternalBrowserPage(browser, playwright=pw, on_disconnect=on_disconnect)
