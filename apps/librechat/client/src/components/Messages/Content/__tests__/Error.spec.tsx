@@ -2,7 +2,9 @@ import React from 'react';
 import { ErrorTypes } from 'librechat-data-provider';
 import { render, screen } from '@testing-library/react';
 import translation from '~/locales/en/translation.json';
-import Error from '../Error';
+import Error, { humanizeChatErrorText } from '../Error';
+
+jest.mock('../CodeBlock', () => () => null);
 
 /**
  * Resolves keys against the real English catalog rather than a stub, so a typed error whose
@@ -38,5 +40,31 @@ describe('Error — typed provider errors', () => {
     expect(
       screen.getByText(new RegExp(raw.slice(0, 30).replace(/[[\]]/g, '\\$&'))),
     ).toBeInTheDocument();
+  });
+});
+
+describe('Pico interrupted reply copy', () => {
+  it.each([
+    'terminated',
+    'An error occurred while processing the request: terminated',
+    'run owner was lost during API restart',
+    'Something went wrong. Error message we encountered: terminated',
+  ])('keeps an interruption visible without invented controls: %s', (raw) => {
+    render(<Error text={raw} />);
+    expect(screen.getByText(/中断/)).toBeInTheDocument();
+    expect(screen.queryByText(/重新运行|应一致|侧栏失败说明/)).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['403 status code (no body)', '这次没完成。请再发一次。'],
+    ['network error', '网络中断，任务可能未跑完。请刷新查看侧栏状态，必要时点「重新运行」。'],
+    ['econnreset', '网络中断，任务可能未跑完。请刷新查看侧栏状态，必要时点「重新运行」。'],
+    ['老师可见的错误说明', '老师可见的错误说明'],
+  ])('preserves unrelated copy: %s', (raw, expected) => {
+    expect(humanizeChatErrorText(raw)).toBe(expected);
+  });
+
+  it.each(['', 'Traceback: failed'])('does not advertise a missing retry button: %s', (raw) => {
+    expect(humanizeChatErrorText(raw)).not.toContain('重新运行');
   });
 });

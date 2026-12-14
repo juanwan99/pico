@@ -3186,6 +3186,7 @@ async def chat_completions(
         native_mutations: list[dict[str, Any]] | None = None
         native_finish = "stop"
         last_wire = time.monotonic()
+        client_disconnected = False
         try:
             while True:
                 try:
@@ -3255,7 +3256,7 @@ async def chat_completions(
                         getattr(result, "final_text", None) or "",
                         getattr(result, "token_usage", None),
                     )
-                    if result.status == "cancelled":
+                    if getattr(result, "status", None) == "cancelled":
                         break
                     native_mutations = getattr(result, "page_mutations", None)
                     failed = getattr(result, "status", None) == "failed"
@@ -3316,6 +3317,7 @@ async def chat_completions(
                             )
                     break
         except (asyncio.CancelledError, GeneratorExit):
+            client_disconnected = True
             # Client closed the SSE. Durable default: keep bg_task alive.
             if detach and not bg_task.done():
                 with CancelScope(shield=True):
@@ -3332,7 +3334,7 @@ async def chat_completions(
                 return
             raise
         finally:
-            if not detach:
+            if not detach and client_disconnected:
                 # ASGI disconnect cancellation must not interrupt ledger/box cleanup.
                 with CancelScope(shield=True):
                     if not bg_task.done():
@@ -3352,8 +3354,9 @@ async def chat_completions(
                             bg_task.cancel()
                     with suppress(asyncio.CancelledError):
                         await bg_task
-            elif bg_task.done():
-                # Detach mode but job already finished while client was connected.
+            elif not detach or bg_task.done():
+                # Client stayed connected: surface background cancellation instead
+                # of ending the SSE with a normal completion chunk.
                 with suppress(Exception):
                     await bg_task
 

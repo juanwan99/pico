@@ -106,7 +106,7 @@ _INPUT_TOO_LONG_TEXT = "输入过长。请缩短问题后重试；系统不会�
 _ASK_TIMEOUT_TEXT = "超时未选，没有继续。请再发一次。"
 _TOKEN_CAP_TEXT = "本次回答超出长度上限。可点「再跑一次」，或缩短问题后重试。"
 _STREAM_CLOSED_TEXT = "执行中途断开，可能是服务维护或重启，请再试一次。"
-_CANCELLED_TEXT = "云端任务已停止。需要结果时可点「重新运行」。"
+_CANCELLED_TEXT = "云端任务已停止。"
 # Tool timeout codes worded by their own branch in _map_error.
 _OWN_TIMEOUT_CODES = ("diagram.timeout", "image.timeout", "office.timeout")
 _SAME_STEP_TEXT = "Pico 卡在同一步、反复得到同样的结果，已停下。"
@@ -114,7 +114,7 @@ _EMPTY_REPLY_TEXT = "这次没有生成可见回复。请再试一次。"
 _RUNTIME_ADMIN_TEXT = "Pico 这会儿用不了，请告诉学校管理员。"
 _API_RESTART_TEXT = (
     "服务维护或重启导致本次任务中断。"
-    "请点「重新运行」继续；刷新后侧栏与主区状态应一致。"
+    "请点「重新运行」继续。"
 )
 _STEP_LIMIT_TEXT = "步骤过多已停止。可点「再跑一次」继续，或把任务拆成更小步骤。"
 _NO_PROGRESS_TEXT = (

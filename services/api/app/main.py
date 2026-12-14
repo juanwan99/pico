@@ -1683,13 +1683,57 @@ def _run_dict(r) -> dict:
     }
 
 
+_REFRESH_EVENT_CODES = frozenset({"api.restart", "cancelled", "run.cancelled"})
+_LEGACY_DEV_NOTE = "应一致"
+_LEGACY_CANCELLED_TEXT = "云端任务已停止。需要结果时可点「重新运行」。"
+
+
 def _event_dict(e: EventRow) -> dict:
+    payload = e.payload
+    if isinstance(payload, dict):
+        if e.type in ("run.status", "run.error"):
+            code = payload.get("code")
+            user_msg = str(payload.get("user_message") or "")
+            should_refresh = (
+                (isinstance(code, str) and code in _REFRESH_EVENT_CODES)
+                or (payload.get("status") == "cancelled" and "user_message" in payload)
+                or (_LEGACY_DEV_NOTE in user_msg)
+            )
+            if should_refresh:
+                from pico_orchestrator.user_errors import FILE_IN_RESULTS, user_message_for_error
+
+                refresh_code = (
+                    code
+                    if isinstance(code, str) and code
+                    else ("cancelled" if payload.get("status") == "cancelled" else None)
+                )
+                has_file = bool(payload.get("has_deliverable")) or (FILE_IN_RESULTS in user_msg)
+                raw = payload.get("reason") or payload.get("error") or payload.get("message")
+                payload = {
+                    **payload,
+                    "user_message": user_message_for_error(
+                        str(raw) if raw else None,
+                        code=refresh_code,
+                        has_deliverable=has_file,
+                    ),
+                }
+        elif e.type == "tool.result" and payload.get("ok") is False:
+            code = payload.get("code")
+            user_msg = str(payload.get("user_message") or "")
+            if code in ("cancelled", "run.cancelled") or user_msg == _LEGACY_CANCELLED_TEXT:
+                from pico_orchestrator.user_errors import user_message_for_error
+
+                cancelled_text = user_message_for_error(None, code="cancelled")
+                updated = {**payload, "user_message": cancelled_text}
+                if payload.get("message") == payload.get("user_message"):
+                    updated["message"] = cancelled_text
+                payload = updated
     return {
         "id": e.id,
         "run_id": e.run_id,
         "seq": e.seq,
         "type": e.type,
-        "payload": e.payload,
+        "payload": payload,
         "created_at": e.created_at.isoformat() if e.created_at else None,
     }
 
@@ -2176,7 +2220,6 @@ async def cancel_run(
 
     from app.db import append_event
 
-    cancel_ask(run_id)
     run = await run_service.get_run_for_principal(session, run_id, principal)
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
@@ -2198,6 +2241,8 @@ async def cancel_run(
     # cancellation still returns its durable terminal state.
     run_payload = _run_dict(result.run)
     cancelled_run_id = run_payload["id"]
+    # The stream must see the committed stop before its parked Future wakes.
+    cancel_ask(cancelled_run_id)
     if result.request_recorded:
         await append_event(session, cancelled_run_id, "run.cancel_requested", {})
     if result.status_changed:
