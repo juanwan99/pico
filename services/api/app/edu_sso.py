@@ -17,6 +17,12 @@ from app.settings import Settings, get_settings
 
 WEB_AUD = "pico-web"
 BROWSER_AUD = "pico-browser"
+DESK_AUD = "pico-desk"
+_TICKET_LABELS = {
+    WEB_AUD: "web ticket",
+    BROWSER_AUD: "browser ticket",
+    DESK_AUD: "desk ticket",
+}
 WEB_MAX_TTL_SECONDS = 180
 FORBIDDEN_CLAIMS = frozenset(
     {"field", "student", "page", "material", "field_id", "student_id"}
@@ -100,7 +106,7 @@ def decode_web_ticket(
             algorithms=["HS256"],
             audience=audience,
             issuer=iss,
-            leeway=0 if audience == BROWSER_AUD else 60,
+            leeway=0 if audience in (BROWSER_AUD, DESK_AUD) else 60,
             options={"require": ["exp", "iat", "iss", "aud"]},
         )
     except jwt.ExpiredSignatureError:
@@ -136,7 +142,7 @@ def decode_web_ticket(
     except (KeyError, TypeError, ValueError):
         _auth_error("auth.invalid", "iat/exp required")
     if exp - iat > WEB_MAX_TTL_SECONDS:
-        label = "web ticket" if audience == WEB_AUD else "browser ticket"
+        label = _TICKET_LABELS.get(audience, f"{audience} ticket")
         _auth_error("auth.invalid", f"{label} ttl too long")
 
     return WebTicket(
@@ -188,6 +194,14 @@ async def consume_browser_ticket(
     settings: Settings | None = None,
 ) -> WebTicket:
     return await _consume_ticket(token, session, settings, audience=BROWSER_AUD)
+
+
+async def consume_desk_ticket(
+    token: str,
+    session: AsyncSession,
+    settings: Settings | None = None,
+) -> WebTicket:
+    return await _consume_ticket(token, session, settings, audience=DESK_AUD)
 
 
 @router.post("/v1/edu-sso/consume")
