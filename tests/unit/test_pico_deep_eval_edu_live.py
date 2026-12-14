@@ -314,3 +314,164 @@ def test_failed_tool_probe_needs_no_debit(failed_tool_probe, env):
     debit = env.client.edu_ledger('run')
     assert (bill['points'], debit['points']) == ('0.000', '0')
     assert len(env.commands) == 2
+
+
+@pytest.mark.parametrize('direct', [False, True])
+@pytest.mark.parametrize('sandbox_row', [
+    None,
+    {'pico_event_id': 'sb-free', 'points': None},
+    {'pico_event_id': 'sb-free', 'points': '0'},
+])
+def test_free_sandbox_reconciles_as_zero_with_paid_llm(env, direct, sandbox_row):
+    env.events = [
+        {'id': 'llm-1', 'kind': 'llm', 'points': '0.3',
+         'tokens_unknown': False, 'estimated': False},
+        {'id': 'sb-free', 'kind': 'sandbox', 'points': None,
+         'tokens_unknown': True, 'estimated': False},
+    ]
+    env.points = '0.3'
+    env.phase = 'settled'
+    env.rows = [{'pico_event_id': 'llm-1', 'points': '0.3'}] + (
+        [sandbox_row] if sandbox_row is not None else []
+    )
+    if not direct:
+        assert env.client.pico_billing('run') == {
+            'points': '0.3', 'tokens_unknown': False, 'pico_event_ids': ['llm-1', 'sb-free'],
+        }
+    assert env.client.edu_ledger('run') == {'points': '0.3', 'tokens_unknown': False}
+
+
+@pytest.mark.parametrize('direct', [False, True])
+@pytest.mark.parametrize('tokens_unknown', [False, True])
+def test_estimated_sandbox_stays_unknown(env, direct, tokens_unknown):
+    env.events = [
+        {'id': 'llm-1', 'kind': 'llm', 'points': '0.3',
+         'tokens_unknown': False, 'estimated': False},
+        {'id': 'sb-est', 'kind': 'sandbox', 'points': None,
+         'tokens_unknown': tokens_unknown, 'estimated': True},
+    ]
+    env.points = '0.3'
+    env.rows = [{'pico_event_id': 'llm-1', 'points': '0.3'}]
+    if not direct:
+        assert env.client.pico_billing('run') == {
+            'points': None, 'tokens_unknown': True, 'pico_event_ids': ['llm-1', 'sb-est'],
+        }
+    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
+
+
+@pytest.mark.parametrize('rows,expected', [
+    ([{'pico_event_id': 'llm-1', 'points': '0.2'}, {'pico_event_id': 'sb-paid', 'points': '0.1'}],
+     {'points': '0.3', 'tokens_unknown': False}),
+    ([{'pico_event_id': 'llm-1', 'points': '0.2'}],
+     {'points': None, 'tokens_unknown': True}),
+    ([{'pico_event_id': 'llm-1', 'points': '0.2'}, {'pico_event_id': 'sb-paid', 'points': None}],
+     {'points': None, 'tokens_unknown': True}),
+])
+def test_paid_sandbox_must_be_billed_and_in_ledger(env, rows, expected):
+    env.events = [
+        {'id': 'llm-1', 'kind': 'llm', 'points': '0.2',
+         'tokens_unknown': False, 'estimated': False},
+        {'id': 'sb-paid', 'kind': 'sandbox', 'points': '0.1',
+         'tokens_unknown': False, 'estimated': False},
+    ]
+    env.points = '0.3'
+    env.rows = rows
+    assert env.client.pico_billing('run') == {
+        'points': '0.3', 'tokens_unknown': False, 'pico_event_ids': ['llm-1', 'sb-paid'],
+    }
+    assert env.client.edu_ledger('run') == expected
+
+
+@pytest.mark.parametrize('points', ['0.1', '0'])
+@pytest.mark.parametrize('direct', [False, True])
+def test_priced_sandbox_with_tokens_unknown_stays_unknown(env, points, direct):
+    env.events = [
+        {'id': 'sb-paid', 'kind': 'sandbox', 'points': points,
+         'tokens_unknown': True, 'estimated': False},
+    ]
+    env.points = points
+    env.rows = [{'pico_event_id': 'sb-paid', 'points': points}]
+    if not direct:
+        assert env.client.pico_billing('run') == {
+            'points': None, 'tokens_unknown': True, 'pico_event_ids': ['sb-paid'],
+        }
+    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
+
+
+def test_free_sandbox_unexpected_edu_debit_exposes_mismatch(env):
+    env.events = [
+        {'id': 'llm-1', 'kind': 'llm', 'points': '0.2',
+         'tokens_unknown': False, 'estimated': False},
+        {'id': 'sb-free', 'kind': 'sandbox', 'points': None,
+         'tokens_unknown': True, 'estimated': False},
+    ]
+    env.points = '0.2'
+    env.rows = [
+        {'pico_event_id': 'llm-1', 'points': '0.2'},
+        {'pico_event_id': 'sb-free', 'points': '0.1'},
+    ]
+    assert env.client.pico_billing('run')['points'] == '0.2'
+    assert env.client.edu_ledger('run') == {'points': '0.3', 'tokens_unknown': False}
+
+
+@pytest.mark.parametrize('rows', [
+    [],
+    [{'pico_event_id': 'sb-free', 'points': '0'}],
+    [{'pico_event_id': 'llm-1', 'points': None}],
+    [{'pico_event_id': 'llm-1', 'points': '0.2'}, {'pico_event_id': 'foreign', 'points': '0'}],
+    [{'pico_event_id': 'llm-1', 'points': '0.2'}, {'pico_event_id': 'llm-1', 'points': None}],
+])
+def test_free_sandbox_still_rejects_missing_paid_null_or_foreign_rows(env, rows):
+    env.events = [
+        {'id': 'llm-1', 'kind': 'llm', 'points': '0.2',
+         'tokens_unknown': False, 'estimated': False},
+        {'id': 'sb-free', 'kind': 'sandbox', 'points': None,
+         'tokens_unknown': True, 'estimated': False},
+    ]
+    env.points = '0.2'
+    env.rows = rows
+    assert env.client.pico_billing('run')['points'] == '0.2'
+    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
+
+
+@pytest.mark.parametrize('kind', ['llm', 'search', 'api', 'image', 'rerank'])
+def test_non_sandbox_none_points_stays_unknown(env, kind):
+    env.events = [
+        {'id': 'ev-1', 'kind': kind, 'points': None,
+         'tokens_unknown': False, 'estimated': False},
+    ]
+    env.points = '0'
+    env.rows = []
+    assert env.client.pico_billing('run')['tokens_unknown']
+    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
+
+
+@pytest.mark.parametrize('rows', [
+    [],
+    [{'pico_event_id': 'sb-free', 'points': None}],
+    [{'pico_event_id': 'sb-free', 'points': '0'}],
+])
+def test_only_free_sandbox_settled_zero(env, rows):
+    env.events = [
+        {'id': 'sb-free', 'kind': 'sandbox', 'points': None,
+         'tokens_unknown': True, 'estimated': False},
+    ]
+    env.points = '0'
+    env.phase = 'settled'
+    env.rows = rows
+    assert env.client.pico_billing('run') == {
+        'points': '0', 'tokens_unknown': False, 'pico_event_ids': ['sb-free'],
+    }
+    assert env.client.edu_ledger('run') == {'points': '0', 'tokens_unknown': False}
+
+
+@pytest.mark.parametrize('points,phase', [('0.1', 'settled'), ('0', 'pending'), (None, 'settled')])
+def test_only_free_sandbox_rejects_unsettled_or_nonzero_points_view(env, points, phase):
+    env.events = [
+        {'id': 'sb-free', 'kind': 'sandbox', 'points': None,
+         'tokens_unknown': True, 'estimated': False},
+    ]
+    env.points, env.phase = points, phase
+    assert env.client.pico_billing('run') == {
+        'points': None, 'tokens_unknown': True, 'pico_event_ids': ['sb-free'],
+    }

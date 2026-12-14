@@ -46,8 +46,26 @@ def _events(body):
         if event['points'] is not None: _amount(event['points'])
     return events
 
+def _is_free_sandbox(event):
+    return event.get('kind') == 'sandbox' and event['points'] is None
+
+
 def _unknown(events):
-    return any(e['estimated'] or e['points'] is None or _amount(e['points']) != 0 and e['tokens_unknown'] and e.get('kind', 'llm') not in {'search', 'api', 'image'} for e in events)
+    return any(
+        e['estimated']
+        or (
+            not _is_free_sandbox(e)
+            and (
+                e['points'] is None
+                or (
+                    e['tokens_unknown']
+                    and e.get('kind', 'llm') not in {'search', 'api', 'image'}
+                    and (e.get('kind') == 'sandbox' or _amount(e['points']) != 0)
+                )
+            )
+        )
+        for e in events
+    )
 
 class _DrillClient:
     def __init__(self, edu_config, *, pico_probe_cmd=None, http_client=None, subprocess_run=subprocess.run, sleep_fn=time.sleep,
@@ -120,7 +138,10 @@ class LiveEduLedgerClient(_DrillClient):
             bill = self._json('/v1/usage/points', params={'run_id': run_id}, deadline=deadline); events = _events(self.probe('usage_events', run_id=run_id, deadline=deadline))
             self.raw_events[run_id] = events; ids = [e['id'] for e in events]
             result = {'points': None, 'tokens_unknown': True, 'pico_event_ids': ids}; known = not _unknown(events)
-            total = sum((_amount(e['points']) for e in events), Decimal(0)) if known else None
+            total = sum(
+                (Decimal(0) if _is_free_sandbox(e) else _amount(e['points']) for e in events),
+                Decimal(0),
+            ) if known else None
             if (events and known and (status == 'failed' or (
                     bill.get('phase') == 'settled' and bill.get('points') is not None
                     and _amount(bill['points']) == total))):
@@ -143,15 +164,25 @@ class LiveEduLedgerClient(_DrillClient):
         ids = [e['id'] for e in events]
         if not ids:
             zero = status in STOPPED or self.billing.get(run_id, {}).get('points') == '0'; return {'points': '0' if zero else None, 'tokens_unknown': not zero}
-        required = {e['id'] for e in events if _amount(e['points']) > 0}
+        free_sandbox_ids = {e['id'] for e in events if _is_free_sandbox(e)}
+        required = {
+            e['id'] for e in events
+            if e['id'] not in free_sandbox_ids and _amount(e['points']) > 0
+        }
         while True:
             rows = _invoke(self.ledger_cmd, {'school_id': self.cfg.school_id, 'run_id': run_id,
                 'pico_event_ids': ids}, self.run_command, deadline=deadline).get('rows')
             if not isinstance(rows, list) or any(not isinstance(r, dict)
                     or not isinstance(r.get('pico_event_id'), str) or 'points' not in r for r in rows):
                 raise ValueError('ledger missing row fields')
-            if required <= {r['pico_event_id'] for r in rows} <= set(ids) and all(r['points'] is not None for r in rows):
-                return {'points': str(sum((_amount(r['points']) for r in rows), Decimal(0))), 'tokens_unknown': False}
+            row_ids = {r['pico_event_id'] for r in rows}
+            if (required <= row_ids <= set(ids)
+                    and all(r['points'] is not None or r['pico_event_id'] in free_sandbox_ids for r in rows)):
+                total = sum(
+                    (Decimal(0) if r['points'] is None else _amount(r['points']) for r in rows),
+                    Decimal(0),
+                )
+                return {'points': str(total), 'tokens_unknown': False}
             if not self._poll(deadline) or time.monotonic() >= deadline: return {'points': None, 'tokens_unknown': True}
     def lifecycle(self, conversation_id, edu_config):
         validate_edu_config(edu_config)
