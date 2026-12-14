@@ -8,13 +8,17 @@ Nothing here executes a school command.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import re
+import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from jsonschema import Draft202012Validator
 from test_first_turn_bytes import TS, _call_args
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +36,7 @@ from pico_orchestrator.page_mutations import (
     SIDEBAR_PAGE_HANDS_HINT,
     TOOL_DESCRIPTION,
     TOOL_NAME,
+    TOOL_PARAMETERS,
     PageMutationBook,
     affordances_from_request,
     normalize_affordances,
@@ -47,6 +52,90 @@ AFFORDANCES = [
     {"id": "action:writeback", "kind": "action", "label": "回写日常", "tier": "final"},
     {"id": "check:rule:9", "kind": "check", "label": "硬规则9", "writable": False},
 ]
+
+ACTION_HANDS = [
+    {
+        "id": "button:submit",
+        "label": "提交",
+        "writable": True,
+        "command": {"name": "ctl.click", "params": {"object": "button", "action": "submit"}},
+    },
+    {
+        "id": "form:lesson",
+        "label": "课程表",
+        "writable": True,
+        "command": {"name": "ctl.fill", "params": {"object": "form"}},
+        "required": ["cells"],
+    },
+    {
+        "id": "nav:home",
+        "label": "首页",
+        "writable": True,
+        "direct": True,
+        "command": {"name": "shell.nav", "params": {}},
+    },
+    {
+        "id": "table:lesson",
+        "label": "课表单元格",
+        "writable": True,
+        "command": {"name": "web.table.fill_cells", "params": {"object": "table"}},
+    },
+    {
+        "id": "row:lesson",
+        "label": "新增课程",
+        "writable": True,
+        "command": {"name": "ctl.add", "params": {"object": "row"}},
+    },
+    {
+        "id": "button:readonly",
+        "label": "只读按钮",
+        "writable": False,
+        "command": {"name": "ctl.click", "params": {"object": "button", "action": "readonly"}},
+    },
+    {
+        "id": "button:required",
+        "label": "带必填按钮",
+        "writable": True,
+        "command": {"name": "ctl.click", "params": {"object": "button", "action": "required"}},
+        "required": ["reason"],
+    },
+]
+
+
+def _action_book() -> PageMutationBook:
+    return PageMutationBook(affordances=normalize_affordances(ACTION_HANDS))
+
+
+def test_new_action_matches_flattened_hand_shape() -> None:
+    flat_hand = {
+        **ACTION_HANDS[0],
+        "command": "ctl.click",
+        "params": {"object": "button", "action": "submit"},
+    }
+    book = PageMutationBook(affordances=normalize_affordances([flat_hand]))
+    out = book.propose({"actions": [_click()]})
+    assert out["staged"] == 1
+    assert book.proposal_call() == {"tool": TOOL_NAME, "actions": [_click()]}
+
+
+def _click(key: str = "click-1") -> dict[str, object]:
+    return {
+        "command": "ctl.click",
+        "object": "button",
+        "action": "submit",
+        "summary": "提交课程",
+        "idempotency_key": key,
+    }
+
+
+def _fill(key: str = "fill-1") -> dict[str, object]:
+    return {
+        "command": "ctl.fill",
+        "object": "form",
+        "summary": "填写课程",
+        "idempotency_key": key,
+        "cells": [{"row": "1", "field": "name", "value": "数学"}],
+    }
 
 
 @dataclass
@@ -107,6 +196,15 @@ def test_page_mutation_openai_schema_uses_page_parameters() -> None:
     assert function["parameters"] is page_mutations.TOOL_PARAMETERS
     assert function["description"] == TOOL_DESCRIPTION
     assert "Only ids from this page's affordances are accepted" in TOOL_DESCRIPTION
+
+
+def test_page_mutation_model_definition_is_unchanged() -> None:
+    assert hashlib.sha256(TOOL_DESCRIPTION.encode()).hexdigest() == (
+        "b7b40cf49da38afaf90e4b6bdb5dfefa6c5a0cf95e25895d36c84bfd9117228a"
+    )
+    assert hashlib.sha256(
+        json.dumps(TOOL_PARAMETERS, sort_keys=True).encode()
+    ).hexdigest() == "c6e50f7777e9b8648d095c4463c0b2790d325f8274efafc9916022f0e7105d64"
 
 
 def test_normalize_keeps_ids_and_dedups() -> None:
@@ -199,6 +297,263 @@ def test_required_params_sent_back_to_fill() -> None:
     # 没标 required 的手照旧
     book.propose({"affordance_id": "cell:c1:mon:3"})
     assert len(book.mutations) == 2
+
+
+def test_services_only_image_imports_without_contracts(tmp_path: Path) -> None:
+    # sandbox_worker/Dockerfile copies services, without packages/contracts.
+    for directory in ("orchestrator/pico_orchestrator", "sandbox_worker"):
+        shutil.copytree(ROOT / "services" / directory, tmp_path / "services" / directory)
+    script = """
+import sys
+sys.path[:0] = ["services", "services/orchestrator"]
+import sandbox_worker.app
+from pico_orchestrator.office import pptx_helpers
+from pico_orchestrator.page_mutations import PageMutationBook
+
+PageMutationBook([{"id": "legacy"}]).propose({"affordance_id": "legacy"})
+"""
+    subprocess.run([sys.executable, "-I", "-c", script], cwd=tmp_path, check=True)
+
+
+def _nav() -> dict[str, object]:
+    return {
+        "command": "shell.nav",
+        "object": "nav:home",
+        "summary": "回首页",
+        "idempotency_key": "nav-1",
+        "params": {"reason": "完成后回首页"},
+    }
+
+
+def test_new_action_batch_stages_in_order_and_records_proposal_call() -> None:
+    book = _action_book()
+    actions = [_click(), _fill(), _nav()]
+    out = book.propose({"actions": actions})
+    assert out["staged"] == 3 and out["count"] == 3
+    assert out["results"] == [
+        {"idempotency_key": "click-1", "staged": True},
+        {"idempotency_key": "fill-1", "staged": True},
+        {"idempotency_key": "nav-1", "staged": True, "direct": True},
+    ]
+    assert "2 项等老师在左边确认" in out["note"]
+    assert "学校什么都没改" not in out["note"]
+    assert "1 项" in out["note"] and "不出确认条" in out["note"]
+    assert book.proposal_call() == {"tool": TOOL_NAME, "actions": actions}
+
+
+def test_no_new_actions_note_for_rejected_or_repeated_batch() -> None:
+    book = _action_book()
+    rejected = book.propose({"actions": [{"bad": True}, {**_click(), "action": "readonly"}]})
+    assert book.proposal_call() is None
+    staged = book.propose({"actions": [_click()]})
+    assert "等老师在左边确认" in staged["note"] and "未确认前" in staged["note"]
+    repeated = book.propose({"actions": [_click()]})
+    for out in (rejected, repeated):
+        assert out["staged"] == 0 and "没有新增提案" in out["note"]
+        assert "确认" not in out["note"] and "已记入" not in out["note"]
+
+
+@pytest.mark.parametrize("others", [[], [{"bad": True}]])
+def test_direct_only_note_ignores_rejected_items_and_prior_calls(others: list) -> None:
+    book = _action_book()
+    book.propose({"actions": [_click()]})
+    out = book.propose({"actions": [_nav(), *others]})
+    assert out["staged"] == 1 and out["count"] == 2
+    assert "不出确认条" in out["note"] and "等老师" not in out["note"]
+
+
+def _add() -> dict[str, object]:
+    return {
+        "command": "ctl.add", "object": "row", "summary": "新增课程",
+        "idempotency_key": "add-1", "rows": [{"name": "数学"}],
+    }
+
+
+def _table() -> dict[str, object]:
+    return {
+        "command": "web.table.fill_cells",
+        "object": "table:lesson",
+        "summary": "填写表格",
+        "idempotency_key": "table-1",
+        "params": {"reason": "按课表填写", "cells": [{"r": 2, "c": 3, "value": "英语"}]},
+    }
+
+
+def _without(action: dict, field: str) -> dict:
+    return {k: v for k, v in action.items() if k != field}
+
+
+@pytest.mark.parametrize(
+    ("action", "reason"),
+    [
+        (_click(), None), (_fill(), None), (_nav(), None), (_table(), None), (_add(), None),
+        ({**_table(), "params": {"cells": [{"row": 2, "field": "name", "value": "英语"}]}}, None),
+        ({**_click(), "rows": ["r1"]}, None),
+        ({**_click(), "params": {"rows": ["r1"]}}, None),
+        ({**_click(), "params": {"rows": "6"}}, None),
+        ({**_click(), "params": {"rows": 6}}, None),
+        ({**_click(), "params": {"rows": 6, "cols": 5}}, None),
+        ({**_click(), "action": "required", "params": {"reason": "申请"}}, None),
+        *[({**_click(), k: "x"}, "Additional properties are not allowed")
+          for k in ("do", "stale_check", "reason", "extra")],
+        *[({**_click(), "params": {k: "x"}}, f"params 不得包含 {k}")
+          for k in ("object", "action", "do", "stale_check")],
+        ({**_click(), "rows": ["a"], "params": {"rows": ["b"]}}, "rows 不能同时"),
+        ({**_fill(), "params": {"cells": []}}, "cells 不能同时"),
+        (_without(_click(), "action"), "action"),
+        ({**_click(), "rows": [{}]}, "rows[0]"),
+        *[({**make(), "rows": [bad]}, "rows[0]") for make in (_click, _table) for bad in (1, "")],
+        (_without(_fill(), "cells"), "cells"),
+        ({**_without(_fill(), "cells"), "params": {"cells": []}}, "cells"),
+        ({**_fill(), "cells": [{"row": "1", "field": "x"}]}, "value"),
+        ({**_fill(), "cells": [{**_fill()["cells"][0], "extra": 1}]}, "Additional properties"),
+        *[({**_fill(), "cells": [*_fill()["cells"], {"row": "2", "field": "x", "value": 1, k: v}]},
+           f"cells[1].{k}") for k, v in (("row", ""), ("field", 1))],
+        ({**_add(), "rows": "bad"}, "array"),
+        ({**_add(), "rows": ["r1"]}, "rows[0]"),
+        (_without(_add(), "rows"), "rows"),
+        ({**_click(), "command": " "}, "does not match"),
+        *[(_without(_click(), k), k) for k in ("command", "object", "summary", "idempotency_key")],
+    ],
+)
+def test_action_schema_and_book_agree_for_all_contract_examples(
+    action: dict, reason: str | None
+) -> None:
+    schema = json.loads(
+        (ROOT / "packages/contracts/schemas/page-mutation-actions.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    accepted = Draft202012Validator(schema).is_valid({"actions": [action]})
+    book = _action_book()
+    sibling = _click("valid")
+    out = book.propose({"actions": [action, sibling]})
+    first, second = out["results"]
+    assert accepted is (reason is None)
+    assert first["idempotency_key"] == action.get("idempotency_key")
+    assert first["staged"] is accepted
+    assert second == {"idempotency_key": "valid", "staged": True}
+    expected = [action, sibling] if accepted else [sibling]
+    assert out["staged"] == out["count"] == len(expected)
+    assert book.proposal_call() == {"tool": TOOL_NAME, "actions": expected}
+    if reason is not None:
+        assert reason in first["reason"]
+        assert "actions[0]" not in first["reason"]
+
+
+@pytest.mark.parametrize("args", [{"actions": []}, {"actions": "bad"}, {"actions": None}])
+def test_invalid_action_batch_is_rejected_as_a_whole(args: dict[str, object]) -> None:
+    book = _action_book()
+    with pytest.raises(ToolError) as exc:
+        book.propose(args)
+    assert exc.value.code == "tool.invalid_arguments"
+    assert book.proposal_call() is None
+
+
+@pytest.mark.parametrize("field", ["label", "affordance_id", "affordanceId"])
+def test_new_and_old_arguments_cannot_be_mixed(field: str) -> None:
+    book = _action_book()
+    with pytest.raises(ToolError) as exc:
+        book.propose({"actions": [_click()], field: "旧字段"})
+    assert exc.value.code == "tool.invalid_arguments"
+    assert book.proposal_call() is None
+    with pytest.raises(ToolError) as extra:
+        book.propose({"actions": [_click()], "unexpected": True})
+    assert extra.value.code == "tool.invalid_arguments"
+
+
+@pytest.mark.parametrize("key,value", [("enabled", False), ("quantity", 0)])
+def test_required_action_params_accept_false_and_zero(key: str, value: bool | int) -> None:
+    book = PageMutationBook(affordances=[{**ACTION_HANDS[0], "required": [key]}])
+    valid = {**_click(), "params": {key: value}}
+    actions = [
+        _click("missing"),
+        {**_click("null"), "params": {key: None}},
+        {**_click("empty"), "params": {key: ""}},
+        {**_click("blank"), "params": {key: " \t "}},
+        valid,
+    ]
+    out = book.propose({"actions": actions})
+    for result in out["results"][:-1]:
+        assert result["staged"] is False and key in result["reason"]
+    assert out["results"][-1]["staged"] is True
+    assert out["staged"] == 1
+    assert book.proposal_call()["actions"][0]["params"][key] is value
+
+
+def test_action_matching_writable_required_and_conflicts() -> None:
+    book = _action_book()
+    unknown = {**_click("unknown"), "object": "wrong"}
+    readonly = {**_click("readonly"), "action": "readonly"}
+    required = {**_click("required"), "action": "required"}
+    out = book.propose({"actions": [unknown, readonly, required, _click("ok")]})
+    assert out["staged"] == 1
+    assert "当前手不存在或 command 与 object 不匹配" in out["results"][0]["reason"]
+    assert "没有写权" in out["results"][1]["reason"]
+    assert "reason" in out["results"][2]["reason"]
+    assert out["results"][3]["staged"] is True
+    same = book.propose({"actions": [_click("ok")]})
+    assert same["staged"] == 0 and same["results"][0]["reason"] == "已在提案里"
+    changed = {**_click("ok"), "summary": "不同内容"}
+    conflict = book.propose({"actions": [changed]})
+    assert conflict["staged"] == 0 and "conflict" in conflict["results"][0]["reason"]
+    assert book.proposal_call()["actions"] == [_click("ok")]
+
+
+def test_new_actions_share_mutation_cap_and_empty_book_is_still_no_hands() -> None:
+    book = PageMutationBook(
+        affordances=normalize_affordances(
+            [{"id": "legacy", "label": "旧手", "writable": True}, *ACTION_HANDS]
+        )
+    )
+    for i in range(page_mutations._MAX_MUTATIONS):
+        book.propose({"affordance_id": "legacy", "params": {"n": i}})
+    out = book.propose({"actions": [_click("over")]})
+    assert out["staged"] == 0 and "这一轮提案已满" in out["results"][0]["reason"]
+    empty = build_default_gateway()
+    with pytest.raises(ToolError) as exc:
+        asyncio.run(empty.invoke(_P(), TOOL_NAME, {"actions": [_click()]}))
+    assert exc.value.code == "page.no_affordances"
+
+
+def test_old_actions_cannot_exceed_cap_after_new_actions() -> None:
+    book = PageMutationBook(
+        affordances=normalize_affordances(
+            [{"id": "legacy", "label": "旧手", "writable": True}, *ACTION_HANDS]
+        )
+    )
+    for i in range(page_mutations._MAX_MUTATIONS - 1):
+        book.propose({"affordance_id": "legacy", "params": {"n": i}})
+    book.propose({"actions": [_click("last")]})
+    with pytest.raises(ToolError) as exc:
+        book.propose({"affordance_id": "legacy", "params": {"n": "over"}})
+    assert exc.value.code == "page.too_many_mutations"
+
+
+@pytest.mark.parametrize("number,flag", [(0, False), (1, True)])
+def test_same_key_distinguishes_json_booleans_from_numbers(number: int, flag: bool) -> None:
+    book = _action_book()
+    original = {**_fill(), "cells": [{"row": "1", "field": "x", "value": number}]}
+    same = {**_fill(), "cells": [{"value": number, "field": "x", "row": "1"}]}
+    changed = {**_fill(), "cells": [{"row": "1", "field": "x", "value": flag}]}
+    out = book.propose({"actions": [original, same, changed]})
+    assert out["staged"] == 1 and out["results"][1]["reason"] == "已在提案里"
+    assert "conflict" in out["results"][2]["reason"]
+    assert "conflict" in book.propose({"actions": [changed]})["results"][0]["reason"]
+    assert type(book.proposal_call()["actions"][0]["cells"][0]["value"]) is int
+
+
+def test_same_key_is_local_to_each_run_and_uses_current_hands() -> None:
+    one, two = _action_book(), _action_book()
+    other = {**_click(), "summary": "另一人的提案"}
+    assert one.propose({"actions": [_click()]})["staged"] == 1
+    assert two.propose({"actions": [other]})["staged"] == 1
+    assert one.proposal_call()["actions"] == [_click()]
+    assert two.proposal_call()["actions"] == [other]
+    for hands in ([], [{**ACTION_HANDS[0], "writable": False}]):
+        book = PageMutationBook(affordances=hands)
+        assert book.propose({"actions": [_click()]})["staged"] == 0
+        assert book.proposal_call() is None
 
 
 def test_change_proposal_shape_matches_handoff_contract() -> None:
