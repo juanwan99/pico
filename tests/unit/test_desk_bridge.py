@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import socket
 import sys
+import threading
 import time
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 import jwt
 import pytest
+import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
+from websockets.exceptions import ConnectionClosedError
+from websockets.sync.client import connect as ws_connect
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "services" / "api"))
@@ -291,14 +297,24 @@ def test_desk_ticket_rejected_by_web_consume_and_browser_bridge(desk_client) -> 
         assert closed.value.reason.startswith("auth.aud_mismatch:")
 
 
-def test_active_desk_connection_survives_after_ticket_expires(desk_client) -> None:
+def test_active_desk_connection_survives_after_ticket_expires(
+    desk_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
     client, settings = desk_client
-    exp = int(time.time()) + 1
+    now = [1_800_000_000]
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(now[0], tz=tz or UTC)
+
+    monkeypatch.setattr(jwt.api_jwt, "datetime", _FixedDatetime)
+    exp = now[0] + 10
     token = jwt.encode(
         {
             "iss": EDU_ISS,
             "aud": DESK_AUD,
-            "iat": exp - 2,
+            "iat": exp - 10,
             "exp": exp,
             "school_id": SCHOOL,
             "membership_id": MEMBER_A,
@@ -312,8 +328,7 @@ def test_active_desk_connection_survives_after_ticket_expires(desk_client) -> No
         desk.send_json(_hello())
         hello_ok = desk.receive_json()
         assert hello_ok["t"] == "hello_ok"
-        while time.time() <= exp + 0.05:
-            time.sleep(0.05)
+        now[0] = exp + 1
         with pytest.raises(HTTPException) as exc:
             decode_web_ticket(token, settings, audience=DESK_AUD)
         assert exc.value.detail["code"] == "auth.expired"
@@ -427,6 +442,8 @@ def test_proto_unsupported_sends_error_then_closes_and_preserves_live(
         lambda f: f.update({"app": None}),
         lambda f: f.pop("os"),
         lambda f: f.update({"os": ""}),
+        lambda f: f.update({"os": "win32"}),
+        lambda f: f.update({"os": "linux"}),
         lambda f: f.update({"os": 11}),
         lambda f: f.pop("caps"),
         lambda f: f.update({"caps": "computer"}),
@@ -492,11 +509,14 @@ def test_kind_coexistence_replacement_and_cross_kind_internal_rejection(desk_cli
         assert bad_cdp.value.code == 4403
         assert bad_cdp.value.reason.startswith("bridge.kind_mismatch:")
 
-        with pytest.raises(WebSocketDisconnect) as bad_ops:
+        with (
             client.websocket_connect(
                 f"/internal/desk-bridge/ops/{br_rec.connection_id}",
                 headers=_internal_headers(MEMBER_A),
-            ).__enter__()
+            ) as bad_ops_ws,
+            pytest.raises(WebSocketDisconnect) as bad_ops,
+        ):
+            bad_ops_ws.receive_text()
         assert bad_ops.value.code == 4403
         assert bad_ops.value.reason.startswith("bridge.kind_mismatch:")
 
@@ -530,7 +550,47 @@ def test_main_app_mounts_desk_bridge_routes() -> None:
             ws.receive_text()
         assert missing.value.code == 4401
         assert missing.value.reason.startswith("auth.missing:")
-    with pytest.raises(WebSocketDisconnect) as denied:
-        client.websocket_connect("/internal/desk-bridge/ops/test-conn").__enter__()
+    with (
+        client.websocket_connect("/internal/desk-bridge/ops/test-conn") as ops_ws,
+        pytest.raises(WebSocketDisconnect) as denied,
+    ):
+        ops_ws.receive_text()
     assert denied.value.code == 4401
     assert denied.value.reason.startswith("auth.denied:")
+
+
+def test_internal_ops_rejection_codes_over_real_uvicorn(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PICO_RUNNER_TOKEN", RUNNER_TOKEN)
+    bridge.registry.clear()
+    app = FastAPI()
+    app.include_router(desk_bridge.router)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    server.install_signal_handlers = lambda: None
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    try:
+        deadline = time.monotonic() + 5.0
+        while not server.started:
+            assert thread.is_alive() and time.monotonic() < deadline
+            time.sleep(0.01)
+        url = f"ws://127.0.0.1:{port}/internal/desk-bridge/ops/missing"
+        for headers, code, prefix in (
+            ({}, 4401, "auth.denied:"),
+            ({"x-pico-runner-token": RUNNER_TOKEN}, 4403, "auth.principal_required:"),
+            (_internal_headers(), 4403, "bridge.no_connection:"),
+        ):
+            with ws_connect(url, additional_headers=headers) as ws, pytest.raises(
+                ConnectionClosedError
+            ) as closed:
+                ws.recv()
+            assert closed.value.rcvd is not None
+            assert closed.value.rcvd.code == code
+            assert closed.value.rcvd.reason.startswith(prefix)
+    finally:
+        server.should_exit = True
+        thread.join(timeout=5)
+        sock.close()
+        bridge.registry.clear()

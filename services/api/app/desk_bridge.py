@@ -76,7 +76,7 @@ async def _handshake_hello(
         not isinstance(app_ver, str)
         or not app_ver.strip()
         or not isinstance(os_name, str)
-        or not os_name.strip()
+        or os_name not in ("win10", "win11")
         or not isinstance(caps, list)
         or not all(isinstance(item, str) for item in caps)
         or not isinstance(screen, dict)
@@ -137,19 +137,30 @@ async def desk_bridge_ws(
 @router.websocket("/internal/desk-bridge/ops/{connection_id}")
 async def desk_bridge_ops(websocket: WebSocket, connection_id: str) -> None:
     if not _internal_allowed(websocket):
-        await _reject(websocket, "auth.denied", "internal bridge token required", close_code=4401)
+        await _reject(
+            websocket,
+            "auth.denied",
+            "internal bridge token required",
+            close_code=4401,
+            accept=True,
+        )
         return
     school_id = (websocket.headers.get("x-pico-school-id") or "").strip()
     membership_id = (websocket.headers.get("x-pico-membership-id") or "").strip()
     if not school_id or not membership_id:
-        await _reject(websocket, "auth.principal_required", "school and membership are required")
+        await _reject(
+            websocket,
+            "auth.principal_required",
+            "school and membership are required",
+            accept=True,
+        )
         return
     engine = websocket
     record, error = await registry.attach_engine(
         connection_id, school_id, membership_id, engine, kind="desk"
     )
     if error:
-        await _reject(websocket, error, "connection is unavailable")
+        await _reject(websocket, error, "connection is unavailable", accept=True)
         return
     try:
         await websocket.accept()
@@ -158,7 +169,7 @@ async def desk_bridge_ops(websocket: WebSocket, connection_id: str) -> None:
         raise
     try:
         await websocket.send_json(
-            {"t": "hello", "caps": list(record.caps), "screen": dict(record.screen or {})}
+            {"t": "hello", "caps": list(record.caps), "screen": dict(record.screen)}
         )
         await registry.activate_engine(record, engine)
         await _relay_engine(record, engine)
