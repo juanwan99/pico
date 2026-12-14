@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import socket
+import struct
 import sys
 import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import jwt
 import pytest
@@ -29,6 +33,8 @@ from app.edu_sso import (
     BROWSER_AUD,
     DESK_AUD,
     WEB_AUD,
+    WebTicket,
+    consume_desk_ticket,
     decode_web_ticket,
 )
 from app.edu_sso import router as edu_sso_router
@@ -109,6 +115,37 @@ def _internal_headers(member: str = MEMBER_A, token: str = RUNNER_TOKEN) -> dict
     if token:
         headers["x-pico-runner-token"] = token
     return headers
+
+
+def _pack_binary_frame(header: dict[str, object], payload: bytes) -> bytes:
+    head = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    return struct.pack(">I", len(head)) + head + payload
+
+
+class _FakeSocket:
+    def __init__(self) -> None:
+        self.closed: list[tuple[int, str]] = []
+        self.sent: list[tuple[str, str | bytes]] = []
+        self.accept = AsyncMock()
+        self.scope: dict[str, object] = {}
+        self.headers: dict[str, str] = {}
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        self.closed.append((code, reason))
+
+    async def send_text(self, message: str) -> None:
+        self.sent.append(("text", message))
+
+    async def send_bytes(self, message: bytes) -> None:
+        self.sent.append(("bytes", message))
+
+    async def send_json(self, data: dict[str, object]) -> None:
+        self.sent.append(("text", json.dumps(data)))
+
+
+class _FailingSocket(_FakeSocket):
+    async def send_text(self, _message: str) -> None:
+        raise RuntimeError("socket closed")
 
 
 @pytest.fixture
@@ -538,7 +575,303 @@ def test_kind_coexistence_replacement_and_cross_kind_internal_rejection(desk_cli
             assert browser_ws is not None
 
 
-# 5. Main app route registration
+# 5. Internal ops guards, hello summary & verbatim text/binary relay
+
+
+def test_internal_ops_guards_hello_and_verbatim_text_binary_relay(desk_client) -> None:
+    client, _ = desk_client
+    token = _mint_ticket(jti="ops-relay")
+    with client.websocket_connect(f"/v1/desk-bridge/ws?ticket={token}") as desk:
+        desk.send_json(_hello(w=1920, h=1080, caps=["computer", "fs.read"]))
+        ok = desk.receive_json()
+        cid = ok["conn"]
+
+        # Auth, principal, missing conn guards
+        for path, headers, expected_code, prefix in (
+            (f"/internal/desk-bridge/ops/{cid}", {}, 4401, "auth.denied:"),
+            (
+                f"/internal/desk-bridge/ops/{cid}",
+                _internal_headers(MEMBER_A, "wrong"),
+                4401,
+                "auth.denied:",
+            ),
+            (
+                f"/internal/desk-bridge/ops/{cid}",
+                {"x-pico-runner-token": RUNNER_TOKEN},
+                4403,
+                "auth.principal_required:",
+            ),
+            (
+                f"/internal/desk-bridge/ops/{cid}",
+                _internal_headers(MEMBER_B),
+                4403,
+                "auth.principal_mismatch:",
+            ),
+            (
+                "/internal/desk-bridge/ops/no-such-conn",
+                _internal_headers(MEMBER_A),
+                4403,
+                "bridge.no_connection:",
+            ),
+        ):
+            with (
+                client.websocket_connect(path, headers=headers) as bad_ws,
+                pytest.raises(WebSocketDisconnect) as denied,
+            ):
+                bad_ws.receive_text()
+            assert denied.value.code == expected_code
+            assert denied.value.reason.startswith(prefix)
+
+        with client.websocket_connect(
+            f"/internal/desk-bridge/ops/{cid}", headers=_internal_headers(MEMBER_A)
+        ) as ops:
+            # First frame to internal caller is hello summary
+            assert ops.receive_json() == {
+                "t": "hello",
+                "caps": ["computer", "fs.read"],
+                "screen": {"w": 1280, "h": 720},
+            }
+
+            # Second simultaneous internal caller is rejected
+            with (
+                client.websocket_connect(
+                    f"/internal/desk-bridge/ops/{cid}", headers=_internal_headers(MEMBER_A)
+                ) as busy_ws,
+                pytest.raises(WebSocketDisconnect) as busy,
+            ):
+                busy_ws.receive_text()
+            assert busy.value.code == 4403
+            assert busy.value.reason.startswith("bridge.engine_busy:")
+
+            # Exact 40-char Chinese task_title relayed verbatim byte-for-byte
+            task_title = "打开表格把高一三班期末数学成绩按总分从高到低排好序然后另存成新的汇总表并做好备份"
+            assert len(task_title) == 40
+            raw_op = json.dumps(
+                {
+                    "t": "op",
+                    "id": "op-shot-1",
+                    "task": "task-1",
+                    "task_title": task_title,
+                    "op": "computer",
+                    "args": {"action": "screenshot"},
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            ops.send_text(raw_op)
+            assert desk.receive_text() == raw_op
+
+            # Fake PNG result text + 2 binary chunks with 4-byte big-endian JSON header
+            png_part1 = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
+            png_part2 = b"\x00\x00\x00\x00IEND\xaeB`\x82"
+            raw_result = json.dumps(
+                {
+                    "t": "result",
+                    "id": "op-shot-1",
+                    "ok": True,
+                    "data": {
+                        "w": 1280,
+                        "h": 720,
+                        "format": "png",
+                        "bytes": len(png_part1) + len(png_part2),
+                    },
+                },
+                separators=(",", ":"),
+            )
+            frame1 = _pack_binary_frame({"id": "op-shot-1", "seq": 0, "last": False}, png_part1)
+            frame2 = _pack_binary_frame({"id": "op-shot-1", "seq": 1, "last": True}, png_part2)
+
+            desk.send_text(raw_result)
+            desk.send_bytes(frame1)
+            desk.send_bytes(frame2)
+
+            assert ops.receive_text() == raw_result
+            assert ops.receive_bytes() == frame1
+            assert ops.receive_bytes() == frame2
+
+            # Bidirectional binary frame from internal caller to desk
+            down_bin = _pack_binary_frame({"id": "op-bin", "seq": 0, "last": True}, b"\x01\x02\x03")
+            ops.send_bytes(down_bin)
+            assert desk.receive_bytes() == down_bin
+
+
+# 6. Disconnect semantics & edge failure handling
+
+
+def test_internal_disconnect_sends_stop_keeps_desk_and_allows_reattach(desk_client) -> None:
+    client, _ = desk_client
+    token = _mint_ticket(jti="reattach-desk")
+    with client.websocket_connect(f"/v1/desk-bridge/ws?ticket={token}") as desk:
+        desk.send_json(_hello())
+        cid = desk.receive_json()["conn"]
+        record = bridge.registry.connection_for(SCHOOL, MEMBER_A, kind="desk")
+        assert record is not None
+
+        with client.websocket_connect(
+            f"/internal/desk-bridge/ops/{cid}", headers=_internal_headers(MEMBER_A)
+        ) as ops1:
+            assert ops1.receive_json()["t"] == "hello"
+            ops1.send_text('{"t":"op","id":"1"}')
+            assert desk.receive_text() == '{"t":"op","id":"1"}'
+
+        # Internal caller closed -> desk receives {"t":"stop"} and stays connected
+        assert desk.receive_json() == {"t": "stop"}
+        assert record.state == "connected"
+        assert bridge.registry.connection_for(SCHOOL, MEMBER_A, kind="desk") is record
+
+        # Second internal caller attaches to the same connection_id and relays cleanly
+        with client.websocket_connect(
+            f"/internal/desk-bridge/ops/{cid}", headers=_internal_headers(MEMBER_A)
+        ) as ops2:
+            assert ops2.receive_json() == {
+                "t": "hello",
+                "caps": ["computer"],
+                "screen": {"w": 1280, "h": 720},
+            }
+            ops2.send_text('{"t":"op","id":"2"}')
+            assert desk.receive_text() == '{"t":"op","id":"2"}'
+            desk.send_text('{"t":"result","id":"2","ok":true}')
+            assert ops2.receive_text() == '{"t":"result","id":"2","ok":true}'
+
+
+@pytest.mark.asyncio
+async def test_desk_disconnect_closes_internal_notifies_once_and_marks_disconnected() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    desk_sock = _FakeSocket()
+    engine_sock = _FakeSocket()
+    reasons: list[str] = []
+    wt = WebTicket(SCHOOL, MEMBER_A, "jti-disc", 2_000_000_000, EDU_ISS)
+    record = await registry.register(
+        wt, desk_sock, kind="desk", accept=False, caps=("computer",), screen={"w": 1280, "h": 720}
+    )
+    attached, err = await registry.attach_engine(
+        record.connection_id, SCHOOL, MEMBER_A, engine_sock, kind="desk"
+    )
+    assert attached is record and err is None
+    assert registry.set_disconnect_callback(record.connection_id, engine_sock, reasons.append)
+
+    await registry.plugin_disconnected(record, "disconnected")
+    await registry.plugin_disconnected(record, "disconnected_again")
+    await asyncio.sleep(0)
+
+    assert record.state == "disconnected"
+    assert registry.connection_for(SCHOOL, MEMBER_A, kind="desk") is None
+    assert engine_sock.closed and engine_sock.closed[0][0] == 4000
+    assert reasons == ["disconnected"]
+
+
+@pytest.mark.asyncio
+async def test_desk_engine_send_failure_releases_engine_not_desk() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    desk_sock = _FakeSocket()
+    failing_engine = _FailingSocket()
+    wt = WebTicket(SCHOOL, MEMBER_A, "jti-rel", 2_000_000_000, EDU_ISS)
+    record = await registry.register(
+        wt, desk_sock, kind="desk", accept=False, caps=("computer",), screen={"w": 1280, "h": 720}
+    )
+    await registry.attach_engine(
+        record.connection_id, SCHOOL, MEMBER_A, failing_engine, kind="desk"
+    )
+    await registry.activate_engine(record, failing_engine)
+    await registry.queue_plugin_message(record, {"text": '{"t":"result","id":"1","ok":true}'})
+
+    assert record.state == "connected"
+    assert record.engine is None
+    assert desk_sock.sent == [("text", '{"t": "stop"}')]
+
+    next_engine = _FakeSocket()
+    attached, err = await registry.attach_engine(
+        record.connection_id, SCHOOL, MEMBER_A, next_engine, kind="desk"
+    )
+    assert attached is record and err is None
+
+
+@pytest.mark.asyncio
+async def test_release_engine_marks_disconnected_when_desk_socket_dead() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    dead_desk = _FailingSocket()
+    engine = _FakeSocket()
+    reasons: list[str] = []
+    wt = WebTicket(SCHOOL, MEMBER_A, "jti-dead", 2_000_000_000, EDU_ISS)
+    record = await registry.register(
+        wt, dead_desk, kind="desk", accept=False, caps=("computer",), screen={"w": 1280, "h": 720}
+    )
+    await registry.attach_engine(record.connection_id, SCHOOL, MEMBER_A, engine, kind="desk")
+    assert registry.set_disconnect_callback(record.connection_id, engine, reasons.append)
+    await registry.release_engine(record, engine)
+    assert record.state == "disconnected"
+    assert registry.connection_for(SCHOOL, MEMBER_A, kind="desk") is None
+
+
+@pytest.mark.asyncio
+async def test_desk_ws_clears_query_string_and_cleans_up_if_hello_ok_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge.registry.clear()
+    sock = _FakeSocket()
+    sock.scope = {"query_string": b"ticket=secret-token"}
+    sock.receive = AsyncMock(return_value={"type": "websocket.receive", "text": json.dumps(_hello())})
+    sock.send_json = AsyncMock(side_effect=WebSocketDisconnect(1006))
+
+    class _Ctx:
+        async def __aenter__(self):
+            return None
+
+        async def __aexit__(self, *_args):
+            return None
+
+    monkeypatch.setattr(desk_bridge, "session_factory", lambda: lambda: _Ctx())
+    monkeypatch.setattr(
+        desk_bridge,
+        "consume_desk_ticket",
+        AsyncMock(return_value=WebTicket(SCHOOL, MEMBER_A, "jti-q", 2_000_000_000, EDU_ISS)),
+    )
+    await desk_bridge.desk_bridge_ws(sock, "secret-token", _settings())
+    assert sock.scope["query_string"] == b""
+    assert bridge.registry.connection_for(SCHOOL, MEMBER_A, kind="desk") is None
+
+
+@pytest.mark.asyncio
+async def test_consume_desk_ticket_once_and_rejects_replay(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path}/desk-jti.db")
+    get_settings.cache_clear()
+    dbmod._engine = None
+    dbmod._Session = None
+    await dbmod.init_db()
+    settings = _settings()
+    token = _mint_ticket(jti="consume-desk-once")
+    async with dbmod.session_factory()() as session:
+        parsed = await consume_desk_ticket(token, session, settings)
+        assert (parsed.school_id, parsed.membership_id) == (SCHOOL, MEMBER_A)
+        with pytest.raises(HTTPException) as replay:
+            await consume_desk_ticket(token, session, settings)
+        assert replay.value.detail["code"] == "auth.invalid"
+    dbmod._engine = None
+    dbmod._Session = None
+    get_settings.cache_clear()
+
+
+@pytest.mark.asyncio
+async def test_desk_activate_flush_failure_releases_engine_not_desk() -> None:
+    registry = bridge.BrowserBridgeRegistry()
+    desk_sock = _FakeSocket()
+    failing_engine = _FailingSocket()
+    wt = WebTicket(SCHOOL, MEMBER_A, "jti-flush", 2_000_000_000, EDU_ISS)
+    record = await registry.register(
+        wt, desk_sock, kind="desk", accept=False, caps=("computer",), screen={"w": 1280, "h": 720}
+    )
+    await registry.attach_engine(
+        record.connection_id, SCHOOL, MEMBER_A, failing_engine, kind="desk"
+    )
+    await registry.queue_plugin_message(record, {"text": '{"t":"event","kind":"settings_changed"}'})
+    await registry.activate_engine(record, failing_engine)
+    assert record.state == "connected"
+    assert record.engine is None
+    assert not record.pending
+    assert desk_sock.sent == [("text", '{"t": "stop"}')]
+
+
+# 7. Main app route registration
 
 
 def test_main_app_mounts_desk_bridge_routes() -> None:
