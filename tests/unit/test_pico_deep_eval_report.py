@@ -295,3 +295,17 @@ def test_redlines_dedup_preserves_order_unique_items_and_idempotency(tmp_path):
     md_lines = [ln for ln in first_files['report.md'].splitlines() if str(dup_a) in ln]
     assert md_lines and all(ln.count('billing_overcharges=1') == 1 for ln in md_lines)
 
+
+def test_grade_case_redlines_dedup_with_report(tmp_path):
+    run_dir = add(tmp_path, 'CAP3', 'CAP', 1, ok=False, expected='fail_clean',
+                  status='failed', lock_leaks=2, billing_overcharges=1)
+    case = json.loads((run_dir / 'meta.json').read_text(encoding='utf-8'))['case']
+    evidence = json.loads((run_dir / 'evidence.json').read_text(encoding='utf-8'))
+    artifacts = run_dir / 'artifacts'
+    artifacts.mkdir()
+    grade = report._checkers.grade_case(case, artifacts, evidence=evidence)
+    dump(run_dir / 'grade.json', grade)
+    row, = report.discover_runs(tmp_path)
+    assert row['redlines'] == ['lock_leaks=2', 'billing_overcharges=1']
+
+

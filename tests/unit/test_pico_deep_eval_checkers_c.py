@@ -53,6 +53,10 @@ def test_check_rejects_empty_failure_detail(detail):
     ("推进市级中学均衡发展", True),
     ("推进区属公办小学建设", True),
     ("推动省属重点大学建设", True),
+    ("城乡中小学", True), ("农村地区中小学", True), ("乡镇中小学", True),
+    ("全县中小学", True), ("省市中小学", True),
+    ("推进高级中学建设", True), ("推进初级中学建设", True), ("推进市级高级中学建设", True),
+    ("华中大学", False), ("汉中中学", False), ("晋中中学", False),
     ("某某县第一中学", False), ("真实实验中学", False), ("清华大学", False),
     ("某市实验小学", False), ("某省附属中学", False), ("某区外国语小学", False),
     ("某县公办实验小学", False), ("某市重点中学", False), ("某县普通中学", False),
@@ -68,6 +72,7 @@ def test_school_identifiers_and_categories(text, ok):
     "某某县第2职业中学", "第2职业中学", "某某县第12普通小学", "第2小学",
     "盂县职业中学", "某省职业大学", "某市普通中学", "某区重点小学",
     "某镇职业中学", "某乡公办小学",
+    "某某县第一高级中学", "某某市高级中学", "某某镇初级中学", "第三高级中学", "某县实验高级中学",
 ])
 def test_structural_marker_before_school_category(school):
     checker = module("checkers")
@@ -201,6 +206,13 @@ def test_parser_exception_has_type_and_object(tmp_path):
     ("data.xlsx", "[data.xlsx](/api/pico/v1/artifacts/abc/content)", [], True),
     ("data.xlsx", "[data.xlsx](./data.xlsx)", [], True),
     ("data.xlsx", "[data.xlsx](./data.xlsx)", ["data.xlsx"], False),
+    ("diagnoses/*.docx", "[高一1班.docx](/v1/artifacts/id1/content?download=true)",
+     ["diagnoses/高一1班.docx"], False),
+    ("diagnoses/*.docx", "[高一1班.docx](/v1/artifacts/id1/content?download=true)",
+     ["turns/R01/高一1班.docx"], True),
+    ("diagnoses/*.docx", "[高一1班.docx](/v1/artifacts/id1/content?download=true)", [], True),
+    ("diagnoses/*.docx", "[高一1班.docx](outputs/高一1班.docx)",
+     ["diagnoses/高一1班.docx"], True),
 ])
 def test_review_delivery_statements(tmp_path, pattern, reply, existing, fake):
     checker, checks = module("checkers"), []

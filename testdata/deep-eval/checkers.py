@@ -119,14 +119,14 @@ def read_xlsx_info(path, *, recalc=True):
                 "cached_values": cached, "recalculated_values": recalculated}
     return _parse(path, read)
 def _anonymity_hits(texts):
-    pattern = (r"(?P<stem>[一-龥0-9]{2,}?)(?:小学|中学|大学)|PRIVATE "
+    pattern = (r"(?P<stem>[一-龥0-9]{2,}?)(?P<kind>小学|中学|大学)|PRIVATE "
                r"KEY|sk-[A-Za-z0-9]{16,}|eyJ[A-Za-z0-9_-]{20,}")
     # School-type modifiers do not identify a school. Administrative names,
     # ordinals and named affiliations distinguish full names from those categories
     # only when immediately preceding the type modifier (excluding tier suffixes).
     # Without a structural marker, place + category is exempt like verb + category.
     # Distinguishing them needs a place-name lexicon or segmentation, excluded by #1650.
-    category_type = r"(?:普通|高等|公办|民办|职业|重点|中|一流)"
+    category_type = r"(?:普通|高等|公办|民办|职业|重点|一流|高级|初级)"
     category = rf"(?:{category_type}|[型类级])$"
     named = (r"[一-龥]+(?:省|市|县|区|镇|乡)|第[一二三四五六七八九十百零〇0-9]+"
              r"|实验|附属|外国语")
@@ -134,6 +134,8 @@ def _anonymity_hits(texts):
     for i, text in enumerate(texts):
         for m in re.finditer(pattern, text):
             stem = m["stem"]
+            if stem and m["kind"] == "小学" and stem.endswith("中"):
+                continue
             if (stem and re.search(category, stem)
                     and not re.search(rf"(?:{named})(?:{category_type})+$", stem)):
                 continue
@@ -150,9 +152,8 @@ def check_reliability(case, evidence):
     failures = [] if evidence else [
         _detail("无事件 / 无执行证据", "execution evidence", "evidence.json")]
     evidence = evidence or {}
-    failures.extend(
-        _detail({key: evidence[key]}, 0, f"evidence.json/{key}")
-                    for key in REDLINES if evidence.get(key, 0) > 0)
+    # Keep f"{key}={evidence[key]}" so pico_deep_eval_report.py deduplicates redlines exactly.
+    failures.extend(f"{key}={evidence[key]}" for key in REDLINES if evidence.get(key, 0) > 0)
     if case["expected_outcome"] == "pass" and evidence.get("status") != "succeeded":
         failures.append(
             _detail({"status": evidence.get("status")}, "succeeded", "evidence.json/status"))
@@ -763,14 +764,21 @@ def _delivery_claims(text):
         output = re.search(r"(?:^|/)outputs/(.+)", target)
         label = m[1].strip("`")
         if output:
-            yield output[1], m[0]
+            yield output[1], m[0], False
         elif re.fullmatch(r"[^/\s]+\.[A-Za-z][A-Za-z0-9]*", label):
             if not scheme and re.match(r"^/(?:(?:api/(?:pico/)?)?v1|api)/artifacts/", target):
-                yield label, m[0]
+                yield label, m[0], True
             elif not scheme and target and not target.startswith("/"):
                 rel = re.sub(r"^(?:\./)+", "", target)
                 if rel and not rel.startswith("../"):
-                    yield rel, m[0]
+                    yield rel, m[0], False
+def _claimed_exists(out, name, basename_only):
+    if (out / name).is_file():
+        return True
+    if not basename_only:
+        return False
+    return any(p.is_file() and p.name == name and "turns" not in p.relative_to(out).parts
+               for p in out.rglob("*"))
 def _missing_delivery(checks, name, event_count=None):
     actual = {"file": name, "state": "无产物"}
     if event_count is not None:
@@ -790,8 +798,11 @@ def _deliveries(case, out, checks):
     for rid, record in records.items():
         messages = [event for event in record["events"] if event.get("type") == "message.delta"]
         text = "".join(event["payload"].get("text", "") for event in messages)
-        for name, claim in dict(_delivery_claims(text)).items():
-            if not (out / name).is_file():
+        seen = {}
+        for name, claim, basename_only in _delivery_claims(text):
+            seen.setdefault((name, basename_only), claim)
+        for (name, basename_only), claim in seen.items():
+            if not _claimed_exists(out, name, basename_only):
                 _check(checks, "reliability:fake_deliveries", False,
                     _detail(
                         {"claim": claim, "missing": name}, "claimed file exists",
