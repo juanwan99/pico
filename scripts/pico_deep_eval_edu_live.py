@@ -57,7 +57,11 @@ def _unknown(events):
             not _is_free_sandbox(e)
             and (
                 e['points'] is None
-                or (e['tokens_unknown'] and e.get('kind', 'llm') not in {'search', 'api', 'image'})
+                or (
+                    e['tokens_unknown']
+                    and e.get('kind', 'llm') not in {'search', 'api', 'image'}
+                    and (e.get('kind') == 'sandbox' or _amount(e['points']) != 0)
+                )
             )
         )
         for e in events
@@ -138,8 +142,9 @@ class LiveEduLedgerClient(_DrillClient):
                 (Decimal(0) if _is_free_sandbox(e) else _amount(e['points']) for e in events),
                 Decimal(0),
             ) if known else None
-            if (events and known and bill.get('phase') == 'settled'
-                    and bill.get('points') is not None and _amount(bill['points']) == total):
+            if (events and known and (status == 'failed' or (
+                    bill.get('phase') == 'settled' and bill.get('points') is not None
+                    and _amount(bill['points']) == total))):
                 result.update(points=str(total), tokens_unknown=False); break
             if not self._poll(deadline) or time.monotonic() >= deadline:
                 if (not events and status in STOPPED
@@ -159,7 +164,11 @@ class LiveEduLedgerClient(_DrillClient):
         ids = [e['id'] for e in events]
         if not ids:
             zero = status in STOPPED or self.billing.get(run_id, {}).get('points') == '0'; return {'points': '0' if zero else None, 'tokens_unknown': not zero}
-        paid_ids = {e['id'] for e in events if not _is_free_sandbox(e)}
+        free_sandbox_ids = {e['id'] for e in events if _is_free_sandbox(e)}
+        required = {
+            e['id'] for e in events
+            if e['id'] not in free_sandbox_ids and _amount(e['points']) > 0
+        }
         while True:
             rows = _invoke(self.ledger_cmd, {'school_id': self.cfg.school_id, 'run_id': run_id,
                 'pico_event_ids': ids}, self.run_command, deadline=deadline).get('rows')
@@ -167,8 +176,8 @@ class LiveEduLedgerClient(_DrillClient):
                     or not isinstance(r.get('pico_event_id'), str) or 'points' not in r for r in rows):
                 raise ValueError('ledger missing row fields')
             row_ids = {r['pico_event_id'] for r in rows}
-            if (paid_ids <= row_ids <= set(ids)
-                    and all(r['points'] is not None or r['pico_event_id'] not in paid_ids for r in rows)):
+            if (required <= row_ids <= set(ids)
+                    and all(r['points'] is not None or r['pico_event_id'] in free_sandbox_ids for r in rows)):
                 total = sum(
                     (Decimal(0) if r['points'] is None else _amount(r['points']) for r in rows),
                     Decimal(0),

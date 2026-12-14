@@ -61,8 +61,8 @@ async def pico_data(request, school):
                                             scopes=[])
                 rows = await list_usage_events_for_run(session, principal, run.id)
                 fields = ('id', 'kind', 'points', 'tokens_unknown', 'estimated')
-                return {'events': [{k: body[k] for k in fields}
-                                   for body in map(usage_event_dict, rows)]}
+                events = (usage_event_dict(row, run.status) for row in rows)
+                return {'events': [{k: body[k] for k in fields} for body in events]}
             tasks = list((await session.scalars(select(TaskRow).where(
                 TaskRow.conversation_id == request['conversation_id']))).all())
             if (not tasks or any(t.school_id != school for t in tasks)

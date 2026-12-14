@@ -424,9 +424,11 @@ async def test_workspace_shutdown_defers_to_reconcile(db, monkeypatch, outcome, 
         x_pico_output=None, x_pico_plan=None, settings=settings,
     )
 
+    chunks: list[str] = []
+
     async def consume():
-        async for _chunk in response.body_iterator:
-            pass
+        async for chunk in response.body_iterator:
+            chunks.append(chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk))
 
     consumer = asyncio.create_task(consume())
     try:
@@ -444,7 +446,12 @@ async def test_workspace_shutdown_defers_to_reconcile(db, monkeypatch, outcome, 
         else:
             release.set()
             await asyncio.wait_for(asyncio.gather(*list(_inflight_run_tasks)), timeout=2)
-        await asyncio.wait_for(consumer, timeout=2)
+        if not detach and outcome in {"cancel", "user-stop"}:
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(consumer, timeout=2)
+            assert not any("[DONE]" in c for c in chunks)
+        else:
+            await asyncio.wait_for(consumer, timeout=2)
         async with db() as session:
             run = await session.get(RunRow, seen[0])
             if outcome in {"upstream", "user-stop"}:
@@ -600,9 +607,11 @@ async def test_shutdown_during_preparation_hands_off_without_starting_runtime(
         x_pico_output=None, x_pico_plan=None, settings=settings,
     )
 
+    chunks: list[str] = []
+
     async def consume():
-        async for _chunk in response.body_iterator:
-            pass
+        async for chunk in response.body_iterator:
+            chunks.append(chunk.decode("utf-8") if isinstance(chunk, bytes) else str(chunk))
 
     consumer = asyncio.create_task(consume())
     try:
@@ -610,11 +619,12 @@ async def test_shutdown_during_preparation_hands_off_without_starting_runtime(
         run_resume.mark_shutting_down()
         run_service.cancel_shutdown_runs()
         release.set()
-        # A connected detach-mode SSE can close with its cancelled owner.
+        # A connected SSE closes with its cancelled owner instead of emitting [DONE].
         results = await asyncio.wait_for(
             asyncio.gather(consumer, return_exceptions=True), timeout=3
         )
-        assert results[0] is None or (detach and isinstance(results[0], asyncio.CancelledError))
+        assert isinstance(results[0], asyncio.CancelledError)
+        assert not any("[DONE]" in c for c in chunks)
         await run_service.drain_inflight_runs(timeout_s=45, cancel_shutdown_tasks=True)
         assert calls == []  # The listener is closing; execution must wait for the next process.
         async with db() as session:

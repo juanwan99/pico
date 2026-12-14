@@ -105,7 +105,7 @@ async def _evidence(stack, out: dict, crashes: list[str], left: list[str]) -> di
         "hung_or_zombies": len(left),
         "compaction_failed": sum(e["type"] == "compaction.failed" for e in events),
         "fake_deliveries": len(unreadable) + int(status == "succeeded" and not listed),
-        "billing_overcharges": int(status in {"failed", "cancelled"} and billed != 0),
+        "billing_overcharges": int(status == "failed" and billed != 0),
         "lost_results_without_notice": len(set(announced) - set(listed)) + int(silent),
     }
 

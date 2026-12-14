@@ -240,7 +240,8 @@ async def test_tool_stopped_with_the_run_keeps_its_card_copy(code: str) -> None:
     ``{"code": …, "error": "tool cancelled"}``; that code reaches
     ``user_message_for_error`` from the tool card, not from a run."""
     msg = await _tool_card_message(code, "tool cancelled")
-    assert msg == "云端任务已停止。需要结果时可点「重新运行」。"
+    assert msg == ue._CANCELLED_TEXT
+    assert "重新运行" not in msg
 
 
 @pytest.mark.parametrize("code", ["spend.stop", "true_pi.assistant_error"])

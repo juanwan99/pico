@@ -449,18 +449,18 @@ async def test_usage_page_filters_all_rows_before_stable_pagination(usage_db) ->
                 page=2,
             )
             assert first.total == second.total == len(matching)
-            assert [row.id for row in first.rows] == ordered[:50]
-            assert [row.id for row in second.rows] == ordered[50:100]
+            assert [row.id for row, _ in first.rows] == ordered[:50]
+            assert [row.id for row, _ in second.rows] == ordered[50:100]
             assert first.options == second.options == options
 
         personal = await usage_ledger.list_usage_page(
             session, principal, filters={"bill_to": ["personal"]},
         )
-        assert [row.id for row in personal.rows] == ["other-payer"]
+        assert [row.id for row, _ in personal.rows] == ["other-payer"]
         missing_model = await usage_ledger.list_usage_page(
             session, principal, filters={"model": [""]},
         )
-        assert [row.id for row in missing_model.rows] == ["other-model"]
+        assert [row.id for row, _ in missing_model.rows] == ["other-model"]
 
         params = {"filters": filters, "sort": "created_at", "direction": "asc"}
         first = await usage_ledger.list_usage_page(session, principal, **params)
@@ -474,7 +474,554 @@ async def test_usage_page_filters_all_rows_before_stable_pagination(usage_db) ->
             second = await usage_ledger.list_usage_page(
                 session, principal, page=2, **params, **cursor,
             )
-            assert [row.id for row in second.rows] == matching[50:100]
+            assert [row.id for row, _ in second.rows] == matching[50:100]
             assert second.total == 101
             assert second.previous_id == matching[50]
             assert second.next_id == matching[99]
+
+
+@pytest.mark.asyncio
+async def test_export_empty_no_run_and_unknown_run(usage_db):
+    from app.db import session_factory
+    from app.usage_ledger import export_usage_events
+    async with session_factory()() as session:
+        assert (await export_usage_events(session))["events"] == []
+    standalone = await record_usage_event(school_id="s", membership_id="m", kind="search",
+        model="web_search", extra={"ok": False}, idempotency_key="standalone")
+    await record_usage_event(school_id="s", membership_id="m", kind="search",
+        model="web_search", run_id="missing", idempotency_key="missing-run")
+    async with session_factory()() as session:
+        exported = await export_usage_events(session)
+    assert [e["id"] for e in exported["events"]] == [standalone.id]
+    assert exported["events"][0]["points"] is None  # failed tool remains unpriced
+
+
+@pytest.mark.asyncio
+async def test_failed_run_release_time_is_set_at_commit(usage_db, monkeypatch):
+    from app import run_service
+    from app.db import RunRow, TaskRow, session_factory
+    now = [datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)]
+    monkeypatch.setattr(run_service, "_utcnow", lambda: now[0])
+    async def deliverable(session, run_id):
+        now[0] += timedelta(seconds=5)
+        return False
+    monkeypatch.setattr(run_service, "run_has_deliverable", deliverable)
+    async with session_factory()() as session:
+        session.add(TaskRow(id="release-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="release-run", task_id="release-task", status="running"))
+        await session.commit()
+    await run_service.fail_run("release-run", None, RuntimeError("upstream failed"))
+    async with session_factory()() as session:
+        run = await session.get(RunRow, "release-run")
+        assert run.status == "failed" and run.ended_at == now[0]
+
+
+@pytest.mark.asyncio
+async def test_fail_run_passes_usage_failure_metadata(usage_db, monkeypatch):
+    from app import run_service, usage_ledger
+    from app.db import RunRow, TaskRow, session_factory
+
+    factory = session_factory()
+    async with factory() as session:
+        session.add(TaskRow(id="crash-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="crash-run", task_id="crash-task", status="running"))
+        await session.commit()
+    captured = {}
+
+    async def emit(*args, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(usage_ledger, "emit_llm_usage_after_run", emit)
+    await run_service.fail_run("crash-run", None, RuntimeError("database is locked"))
+    assert captured["failure"] == {"error": "database is locked"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_since", [True, False])
+async def test_legacy_cursor_on_released_run_does_not_skip_another_teacher(usage_db, with_since):
+    from app.db import RunRow, TaskRow, session_factory
+    from app.usage_ledger import export_usage_events
+    t = datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)
+    async with session_factory()() as session:
+        session.add_all([TaskRow(id="a", school_id="s", membership_id="a"),
+                         TaskRow(id="b", school_id="s", membership_id="b")])
+        session.add_all([RunRow(id="a", task_id="a", status="failed", ended_at=t + timedelta(seconds=2)),
+                         RunRow(id="b", task_id="b", status="succeeded", ended_at=t + timedelta(seconds=1))])
+        session.add_all([UsageEventRow(id="old-anchor", idempotency_key="old-anchor",
+                            school_id="s", membership_id="a", kind="search", model="web_search", run_id="a", created_at=t),
+                         UsageEventRow(id="other-teacher", idempotency_key="other-teacher",
+                            school_id="s", membership_id="b", kind="llm", run_id="b", created_at=t + timedelta(seconds=1))])
+        await session.commit()
+        page = await export_usage_events(
+            session, since=t.isoformat() if with_since else None, after_id="old-anchor", limit=1
+        )
+        assert [e["id"] for e in page["events"]] == ["other-teacher"]
+        repeated = await export_usage_events(session, **page["next"], limit=1)
+        assert [e["id"] for e in repeated["events"]] == ["old-anchor"]
+        assert repeated["next"] is None and repeated["events"][0]["points"] == "0.000"
+        # Existing edu dedup sees the same ID; no replacement event or double debit.
+        assert {"old-anchor"} | {e["id"] for e in page["events"] + repeated["events"]} == {"old-anchor", "other-teacher"}
+
+
+@pytest.mark.asyncio
+async def test_review1_final_outcome_is_atomic_before_export(usage_db, monkeypatch):
+    from types import SimpleNamespace
+
+    from app import delivery_gate, edu_auto_land, run_service
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, session_factory
+    from app.usage_ledger import export_usage_events
+    factory = session_factory()
+    async with factory() as session:
+        session.add(TaskRow(id="atomic-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="atomic", task_id="atomic-task", status="running"))
+        await session.commit()
+    await record_usage_event(school_id="s", membership_id="m", kind="search", model="web_search",
+                             run_id="atomic", idempotency_key="atomic-tool", extra={"ok": True})
+    observed = []
+    now = datetime(2026, 12, 11, tzinfo=UTC).replace(tzinfo=None)
+    monkeypatch.setattr(run_service, "_utcnow", lambda: now)
+    async def gate(session, run, **kwargs):
+        nonlocal now
+        async with factory() as reader:
+            observed.extend((await export_usage_events(reader))["events"])
+        now += timedelta(seconds=5)
+        run.status = "failed"
+    monkeypatch.setattr(delivery_gate, "apply_delivery_gate", gate)
+    monkeypatch.setattr(edu_auto_land, "schedule_auto_land", lambda rid: None)
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:run"],
+                          iss="t", aud="pico-api", exp=0, raw={})
+    result = SimpleNamespace(status="succeeded", error=None, final_text="done", token_usage=None,
+                             artifact_markdown=None, change_proposal=None)
+    await run_service._finish_run("atomic", principal, result, is_mobile=False)
+    assert observed == []
+    async with factory() as session:
+        run = await session.get(RunRow, "atomic")
+        assert run.status == "failed" and run.ended_at == now
+        assert all(e["points"] == "0.000" for e in (await export_usage_events(session))["events"])
+
+
+@pytest.mark.asyncio
+async def test_finish_run_bills_cancel_after_initial_status_read(usage_db, monkeypatch):
+    from types import SimpleNamespace
+
+    from app import run_service
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, session_factory
+
+    factory = session_factory()
+    async with factory() as session:
+        session.add(TaskRow(id="race-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="race-run", task_id="race-task", status="running"))
+        await session.commit()
+
+    async def cancel_before_finish(_session):
+        async with factory() as other:
+            run = await other.get(RunRow, "race-run")
+            run.status = "cancelled"
+            run.ended_at = datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)
+            await other.commit()
+
+    billed = []
+
+    async def bill(*args, **kwargs):
+        billed.append((args, kwargs))
+
+    monkeypatch.setattr(run_service, "lock_sqlite_writer", cancel_before_finish)
+    monkeypatch.setattr(run_service, "bill_stopped_run", bill)
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:run"],
+                          iss="t", aud="pico", exp=0, raw={})
+    result = SimpleNamespace(status="succeeded", error=None, final_text="done",
+                             token_usage={"total_tokens": 7}, artifact_markdown=None,
+                             change_proposal=None)
+    await run_service._finish_run("race-run", principal, result, is_mobile=False)
+    assert billed and billed[0][0][0] == "race-run"
+    assert billed[0][0][1] == {"total_tokens": 7}
+
+
+@pytest.mark.asyncio
+async def test_finish_failed_run_passes_usage_failure_metadata(usage_db, monkeypatch):
+    from types import SimpleNamespace
+
+    from app import delivery_gate, edu_auto_land, run_service, usage_ledger
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, session_factory
+
+    factory = session_factory()
+    async with factory() as session:
+        session.add(TaskRow(id="failure-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="failure-run", task_id="failure-task", status="running"))
+        await session.commit()
+    async def gate(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(delivery_gate, "apply_delivery_gate", gate)
+    monkeypatch.setattr(edu_auto_land, "schedule_auto_land", lambda _run_id: None)
+    captured = {}
+
+    async def emit(*args, **kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(usage_ledger, "emit_llm_usage_after_run", emit)
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:run"],
+                          iss="t", aud="pico", exp=0, raw={})
+    result = SimpleNamespace(status="failed", error="upstream timeout", code="upstream_timeout",
+                             final_text="", token_usage={"total_tokens": 7},
+                             artifact_markdown=None, change_proposal=None)
+    await run_service._finish_run("failure-run", principal, result, is_mobile=False)
+    assert captured["failure"] == {"error_code": "upstream_timeout", "error": "upstream timeout"}
+
+
+@pytest.mark.asyncio
+async def test_finish_run_delivery_failure_uses_committed_failure_metadata(usage_db, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from app import delivery_gate, edu_auto_land, run_service
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, UsageEventRow, append_event, session_factory
+    from sqlalchemy import select
+
+    factory = session_factory()
+    async with factory() as session:
+        session.add(TaskRow(id="delivery-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="delivery-run", task_id="delivery-task", status="running"))
+        await session.commit()
+
+    async def gate(session, run, **kwargs):
+        run.status = "failed"
+        run.error = "delivery artifact missing"
+        await append_event(
+            session,
+            run.id,
+            "run.status",
+            {
+                "status": "failed",
+                "reason": "deliverable_missing_artifact",
+                "user_message": run.error,
+                "runtime": "fail-closed",
+            },
+            commit=False,
+        )
+
+    monkeypatch.setattr(delivery_gate, "apply_delivery_gate", gate)
+    monkeypatch.setattr(edu_auto_land, "schedule_auto_land", lambda _run_id: None)
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:run"],
+                          iss="t", aud="pico", exp=0, raw={})
+    result = SimpleNamespace(status="succeeded", error=None, final_text="done",
+                             token_usage={"total_tokens": 7}, artifact_markdown=None,
+                             change_proposal=None)
+    await run_service._finish_run("delivery-run", principal, result, is_mobile=False)
+
+    async with factory() as session:
+        row = await session.scalar(
+            select(UsageEventRow).where(UsageEventRow.idempotency_key == "llm:delivery-run")
+        )
+        extra = json.loads(row.extra_json)
+        assert extra["status"] == "failed"
+        assert extra["error_code"] == "deliverable_missing_artifact"
+        assert extra["error"] == "delivery artifact missing"
+
+
+@pytest.mark.asyncio
+async def test_finish_run_keeps_caller_failure_code_over_event_reason(usage_db, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from app import delivery_gate, edu_auto_land, run_service
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, UsageEventRow, append_event, session_factory
+    from sqlalchemy import select
+
+    factory = session_factory()
+    async with factory() as session:
+        session.add(TaskRow(id="reason-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="reason-run", task_id="reason-task", status="running"))
+        await session.commit()
+
+    async def gate(session, run, **kwargs):
+        await append_event(
+            session,
+            run.id,
+            "run.status",
+            {"status": "failed", "reason": "database is locked"},
+            commit=False,
+        )
+
+    monkeypatch.setattr(delivery_gate, "apply_delivery_gate", gate)
+    monkeypatch.setattr(edu_auto_land, "schedule_auto_land", lambda _run_id: None)
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:run"],
+                          iss="t", aud="pico", exp=0, raw={})
+    result = SimpleNamespace(status="failed", error="database is locked", code="upstream_timeout",
+                             final_text="", token_usage={"total_tokens": 7},
+                             artifact_markdown=None, change_proposal=None)
+    await run_service._finish_run("reason-run", principal, result, is_mobile=False)
+
+    async with factory() as session:
+        row = await session.scalar(
+            select(UsageEventRow).where(UsageEventRow.idempotency_key == "llm:reason-run")
+        )
+        assert json.loads(row.extra_json)["error_code"] == "upstream_timeout"
+
+
+@pytest.mark.asyncio
+async def test_failed_points_backfill_keeps_failure_metadata(usage_db):
+    import json
+
+    from app.auth import Principal
+    from app.db import EventRow, RunRow, TaskRow, UsageEventRow, session_factory
+    from app.usage_ledger import emit_llm_usage_after_run, settle_points_for_run
+    from sqlalchemy import select
+
+    factory = session_factory()
+    async with factory() as session:
+        session.add(TaskRow(id="backfill-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="backfill-run", task_id="backfill-task", status="failed",
+                           error="upstream timeout",
+                           token_usage_json=json.dumps({"total_tokens": 7}), model="gpt-5.6-sol"))
+        await session.commit()
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:read"],
+                          iss="t", aud="pico", exp=0, raw={})
+    async with factory() as session:
+        points = await settle_points_for_run(session, principal, "backfill-run")
+        assert points["points"] == "0.000"
+    async with factory() as session:
+        session.add(EventRow(id="backfill-status", run_id="backfill-run", seq=1,
+                             type="run.status", payload_json=json.dumps(
+                                 {"status": "failed", "code": "upstream_timeout",
+                                  "http_status": 504})))
+        await session.commit()
+    await emit_llm_usage_after_run(
+        "backfill-run",
+        failure={"error_code": "upstream_timeout", "http_status": 504, "error": "upstream timeout"},
+    )
+    async with factory() as session:
+        row = await session.scalar(
+            select(UsageEventRow).where(UsageEventRow.idempotency_key == "llm:backfill-run")
+        )
+        extra = json.loads(row.extra_json)
+        assert extra["status"] == "failed"
+        assert extra["error_code"] == "upstream_timeout"
+        assert extra["http_status"] == 504
+        assert extra["error"] == "upstream timeout"
+
+
+@pytest.mark.asyncio
+async def test_review2_resumed_anchor_preserves_saved_release_boundary(usage_db):
+    from app.db import RunRow, TaskRow, session_factory
+    from app.usage_ledger import export_usage_events
+    t = datetime(2026, 12, 11, tzinfo=UTC).replace(tzinfo=None)
+    async with session_factory()() as session:
+        session.add(TaskRow(id="resume", school_id="s", membership_id="a"))
+        session.add(RunRow(id="resume", task_id="resume", status="paused", ended_at=t + timedelta(seconds=10)))
+        session.add_all([UsageEventRow(id=key, idempotency_key=key, school_id="s", membership_id="a",
+                                       kind="search", run_id="resume", created_at=t)
+                         for key in ("anchor", "remaining")])
+        await session.commit()
+        first = await export_usage_events(session, limit=1)
+        assert first["next"]["since"] == (t + timedelta(seconds=10)).isoformat()
+        run = await session.get(RunRow, "resume")
+        run.status = "running"
+        await session.commit()
+        session.add(UsageEventRow(id="other", idempotency_key="other", school_id="s", membership_id="b",
+                                  kind="llm", created_at=t + timedelta(seconds=15)))
+        run.status, run.ended_at = "succeeded", t + timedelta(seconds=20)
+        await session.commit()
+        page = await export_usage_events(session, **first["next"])
+        assert {e["id"] for e in page["events"]} == {"other", "anchor", "remaining"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,free", [("failed", True), ("cancelled", False),
+                                         ("paused", False), ("succeeded", False), ("running", False)])
+async def test_review3_failed_tools_do_not_exhaust_allowance(usage_db, status, free):
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, session_factory
+    from app.usage_ledger import enforce_allowance, used_millipoints_today
+    from fastapi import HTTPException
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:run"],
+                          iss="t", aud="pico-api", exp=0, raw={"allowance_points_today": "1"})
+    async with session_factory()() as session:
+        session.add(TaskRow(id="allowance", school_id="s", membership_id="m"))
+        session.add(RunRow(id="allowance", task_id="allowance", status=status))
+        await session.commit()
+    for kind, model in [("search", "web_search"), ("image", "gemini-3-pro-image")]:
+        await record_usage_event(school_id="s", membership_id="m", kind=kind, model=model,
+                                 run_id="allowance", idempotency_key=kind, extra={"ok": True})
+    async with session_factory()() as session:
+        used = await used_millipoints_today(session, principal)
+        assert (used == 0) is free
+        if free:
+            assert (await enforce_allowance(session, principal))["used_milli"] == 0
+        else:
+            with pytest.raises(HTTPException):
+                await enforce_allowance(session, principal)
+
+
+async def test_restart_records_last_cumulative_step_once(usage_db):
+    import json
+
+    from app.db import RunRow, TaskRow, append_event, session_factory
+    from app.run_service import reconcile_orphaned_runs
+    from app.usage_ledger import export_usage_events
+    from sqlalchemy import select
+
+    async with session_factory()() as session:
+        session.add(TaskRow(id="task", school_id="s", membership_id="m"))
+        run = RunRow(id="lost", task_id="task", status="running", model="pico-deep",
+                     token_usage_json='{"skill_snapshot":{"id":"skill"}}')
+        session.add(run)
+        await session.commit()
+        await append_event(session, run.id, "run.model", {"backend_model": "gpt-5.6-sol"})
+        for step, total in enumerate([110, 7120], 1):
+            usage = {"prompt_tokens": total - 10, "completion_tokens": 10,
+                     "total_tokens": total, "cached_tokens": 50}
+            await append_event(session, run.id, "agent.step",
+                               {"phase": "turn_end", "step": step, "usage": usage})
+        await append_event(session, run.id, "agent.step", {"phase": "turn_start"})
+        assert (await reconcile_orphaned_runs(session))["failed"] == 1
+        assert (await reconcile_orphaned_runs(session))["failed"] == 0
+    async with session_factory()() as session:
+        run = await session.get(RunRow, "lost")
+        assert run.status == "failed" and run.ended_at
+        assert json.loads(run.token_usage_json) == {"skill_snapshot": {"id": "skill"}, **usage}
+        row, = (await session.scalars(select(UsageEventRow))).all()
+        assert row.idempotency_key == "llm:lost"
+        event, = (await export_usage_events(session))["events"]
+        assert event["points"] == "0.000" and event["total_tokens"] == 7120
+        assert event["model"] == "gpt-5.6-sol" and event["extra"]["cached_tokens"] == 50
+        assert event["extra"]["status"] == "failed"
+        assert event["extra"]["error_code"] == "api.restart"
+
+
+async def test_restart_cancelled_run_bills_saved_usage(usage_db):
+    import json
+
+    from app.db import RunRow, TaskRow, append_event, session_factory
+    from app.run_service import reconcile_orphaned_runs
+    from app.usage_ledger import export_usage_events
+
+    async with session_factory()() as session:
+        session.add(TaskRow(id="cancel-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="cancel-run", task_id="cancel-task", status="running",
+                           cancel_requested=1, model="gpt-5.6-sol"))
+        await session.commit()
+        await append_event(
+            session,
+            "cancel-run",
+            "agent.step",
+            {"phase": "turn_end", "step": 1,
+             "usage": {"prompt_tokens": 1000, "completion_tokens": 20, "total_tokens": 1020}},
+        )
+        assert (await reconcile_orphaned_runs(session))["cancelled"] == 1
+    async with session_factory()() as session:
+        run = await session.get(RunRow, "cancel-run")
+        assert run.status == "cancelled"
+        assert json.loads(run.token_usage_json)["total_tokens"] == 1020
+        events = (await export_usage_events(session))["events"]
+        assert len(events) == 1 and events[0]["points"] != "0.000"
+        assert events[0]["extra"]["status"] == "cancelled"
+
+
+async def test_restart_usage_sums_segments_across_resume(usage_db):
+    from app.db import RunRow, TaskRow, append_event, session_factory
+    from app.usage_ledger import _spent_usage_so_far
+
+    async with session_factory()() as session:
+        session.add(TaskRow(id="segment-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="segment-run", task_id="segment-task", status="running"))
+        await session.commit()
+        await append_event(session, "segment-run", "agent.step",
+                           {"phase": "turn_end", "step": 1,
+                            "usage": {"prompt_tokens": 100, "completion_tokens": 10,
+                                       "total_tokens": 110}})
+        await append_event(session, "segment-run", "run.resume", {"reason": "api.restart"})
+        await append_event(session, "segment-run", "agent.step",
+                           {"phase": "turn_end", "step": 1,
+                            "usage": {"prompt_tokens": 200, "completion_tokens": 20,
+                                       "total_tokens": 220}})
+        usage = await _spent_usage_so_far(session, "segment-run")
+        assert usage == {"prompt_tokens": 300, "completion_tokens": 30, "total_tokens": 330}
+
+
+async def test_explicit_failure_code_wins_over_terminal_event_code(usage_db):
+    import json
+
+    from app.db import RunRow, TaskRow, append_event, session_factory
+    from app.usage_ledger import emit_llm_usage_after_run
+    from sqlalchemy import select
+
+    async with session_factory()() as session:
+        session.add(TaskRow(id="code-task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="code-run", task_id="code-task", status="failed",
+                           error="provider failed", model="gpt-5.6-sol"))
+        await session.commit()
+        await append_event(session, "code-run", "run.status",
+                           {"status": "failed", "code": "context.compaction_failed"})
+    await emit_llm_usage_after_run(
+        "code-run", token_usage={"total_tokens": 7},
+        failure={"error_code": "upstream_timeout", "http_status": 504},
+    )
+    async with session_factory()() as session:
+        row = await session.scalar(select(UsageEventRow).where(UsageEventRow.run_id == "code-run"))
+        extra = json.loads(row.extra_json)
+        assert extra["error_code"] == "upstream_timeout"
+        assert extra["http_status"] == 504
+
+
+@pytest.mark.parametrize("existing", [None, "known", "unknown"])
+async def test_failure_code_stable_across_points_reads(usage_db, existing):
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, append_event, session_factory
+    from app.usage_ledger import (
+        emit_llm_usage_after_run,
+        export_usage_events,
+        settle_points_for_run,
+    )
+
+    principal = Principal(school_id="s", membership_id="m", scopes=["ai:read"],
+                          iss="t", aud="pico-api", exp=0, raw={})
+    async with session_factory()() as session:
+        session.add(TaskRow(id="task", school_id="s", membership_id="m"))
+        session.add(RunRow(id="compact", task_id="task", status="failed",
+                           token_usage_json='{"total_tokens":9010}', model="gpt-5.6-sol"))
+        await session.commit()
+        await append_event(session, "compact", "run.status",
+                           {"status": "failed", "code": "context.compaction_failed"})
+    if existing:
+        await record_usage_event(school_id="s", membership_id="m", kind="llm", run_id="compact",
+                                 idempotency_key="llm:compact",
+                                 total_tokens=9010 if existing == "known" else None,
+                                 extra={"error_code": "upstream_error"})
+    else:
+        await emit_llm_usage_after_run("compact", source="openai_compat",
+                                       failure={"error_code": "upstream_error", "http_status": 502})
+    async with session_factory()() as session:
+        before, = (await export_usage_events(session))["events"]
+        expected = "upstream_error"
+        assert before["extra"]["error_code"] == expected
+        await settle_points_for_run(session, principal, "compact")
+        after, = (await export_usage_events(session))["events"]
+        assert after["extra"]["error_code"] == expected
+        assert after["extra"]["status"] == "failed" and after["total_tokens"] == 9010
+        assert after["id"] == before["id"] and after["points"] == "0.000"
+
+
+async def test_backfill_duplicate_key_only_fills_missing_failure_fields(usage_db):
+    """The emitter wrote the row after settlement looked it up, before its insert."""
+    import json
+
+    event = {
+        "school_id": "s", "membership_id": "m", "kind": "llm", "run_id": "r",
+        "idempotency_key": "llm:r", "total_tokens": 7,
+    }
+    original = await record_usage_event(
+        **event, extra={"status": "failed", "error_code": "upstream_timeout"}
+    )
+    duplicate = await record_usage_event(
+        **event, source="settle-backfill",
+        extra={"status": "failed", "error_code": "upstream_error", "http_status": 504},
+    )
+    assert duplicate.id == original.id
+    extra = json.loads(duplicate.extra_json)
+    assert extra["error_code"] == "upstream_timeout" and extra["http_status"] == 504
