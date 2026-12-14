@@ -548,7 +548,7 @@ async def test_legacy_cursor_on_released_run_does_not_skip_another_teacher(usage
         session.add_all([RunRow(id="a", task_id="a", status="failed", ended_at=t + timedelta(seconds=2)),
                          RunRow(id="b", task_id="b", status="succeeded", ended_at=t + timedelta(seconds=1))])
         session.add_all([UsageEventRow(id="old-anchor", idempotency_key="old-anchor",
-                            school_id="s", membership_id="a", kind="search", run_id="a", created_at=t),
+                            school_id="s", membership_id="a", kind="search", model="web_search", run_id="a", created_at=t),
                          UsageEventRow(id="other-teacher", idempotency_key="other-teacher",
                             school_id="s", membership_id="b", kind="llm", run_id="b", created_at=t + timedelta(seconds=1))])
         await session.commit()
