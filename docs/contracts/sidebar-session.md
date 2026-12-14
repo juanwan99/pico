@@ -61,6 +61,37 @@ field, present even when empty:
 
 edu must: show the confirm card from `pico_mutations`, run its own commands after confirm, and **not** take `content` prose as instructions.
 
+## 3b. Stream status fields
+
+Failure metadata is carried on the SSE chunk that contains the existing human
+error text. The text is unchanged, so old clients continue to render the same
+message. A failed stream has:
+
+```json
+{"pico_error":{"code":"upstream_timeout","retryable":true,"owner":"model_upstream"}}
+```
+
+`pico_error.code` uses the same `_failure_code` classification as the
+non-stream error body. When the run has a registered `FAIL_CODES` code, its
+`retryable` and `owner` values take precedence. `retryable` tells the caller
+whether sending the same turn again may help. `owner` identifies the failure
+side, such as `model_upstream`, `budget_limit`, `tool`, `input`, or
+`teacher_cancel`. Cancellation and client disconnects do not emit
+`pico_error`.
+
+When the shared pass-through retry layer retries a request, the intended stream
+status frame is:
+
+```json
+{"pico_retry":{"attempt":2,"wait_s":2.0}}
+```
+
+`attempt` starts at 2, and `wait_s` is the delay before that attempt. The frame
+does not expose a model, URL, or other internal detail. The current pass-through
+helper owns retrying inside `ws_proxy_router._stream` and exposes no stream
+callback, so this version does not emit `pico_retry`; that wiring is tracked in
+#1672. Existing clients may ignore both top-level fields.
+
 ## 4. Left-page table reads
 
 `page.table` is a 16×12 viewport, not the table. Pico has no window hand for the
