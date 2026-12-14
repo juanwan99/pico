@@ -286,9 +286,9 @@ def make_server(host, port, target, state_path, log_path, *, script=None) -> Thr
             if calls:
                 delta["tool_calls"] = calls
             if kind == "tool_call_cut":
-                # Send a syntactically incomplete arguments fragment with no
-                # finish_reason, matching a relay cut during tool-call streaming.
-                call = calls[0]
+                # Send a syntactically incomplete arguments fragment on the final
+                # call with no finish_reason, matching a relay cut during streaming.
+                call = calls[-1]
                 arguments = call["function"]["arguments"]
                 call["function"]["arguments"] = arguments[:max(1, len(arguments) // 2)]
                 self._chunk(_sse(model, line, delta))

@@ -139,30 +139,45 @@ def _stable_timeout_events(events: list[dict]) -> list[dict]:
     """Canonicalise the ask-user park's two concurrent start notifications."""
     out = []
     drafting = None
+    pending = []
     for event in events:
         if event["type"] == "agent.step":
             drafting = None
         elif event["type"] == "tool.drafting" and event["payload"]["tool"] == "ask_user":
-            drafting = len(out)
-        elif event["type"] == "ui.prompt.begin" and drafting is not None:
-            out.insert(drafting, event)
-            drafting = None
+            if pending:
+                out.extend(pending)
+                pending.clear()
+            else:
+                drafting = len(out)
+        elif event["type"] == "ui.prompt.begin":
+            if drafting is not None:
+                out.insert(drafting, event)
+                drafting = None
+            else:
+                pending.append(event)
             continue
         out.append(event)
+    if pending:
+        out.extend(pending)
     return out
 
 
-@pytest.mark.parametrize("position", [0, 1, 2])
+@pytest.mark.parametrize("position", range(6))
 def test_prompt_begin_order(position):
     begin = {"type": "ui.prompt.begin"}
+    model = {"type": "run.model"}
+    status = {"type": "run.status"}
+    step = {"type": "agent.step", "payload": {"phase": "model"}}
     drafting = {"type": "tool.drafting", "payload": {"tool": "ask_user"}}
     call = {"type": "tool.call", "payload": {"tool": "ask_user"}}
-    previous = [{"type": "tool.drafting", "payload": {"tool": "workspace_write_file"}},
-                {"type": "agent.step", "payload": {"phase": "model"}}]
-    events = [drafting, call]
+    previous = [{"type": "tool.drafting", "payload": {"tool": "workspace_write_file"}}]
+    turn = [model, status, step, drafting, call]
+    events = list(turn)
     events.insert(position, begin)
-    assert _stable_timeout_events(events) == [begin, drafting, call]
-    assert _stable_timeout_events(previous + events) == previous + [begin, drafting, call]
+    want = [model, status, step, begin, drafting, call]
+    assert _stable_timeout_events(events) == want
+    assert _stable_timeout_events(previous + events) == previous + want
+    assert _stable_timeout_events([model, begin, status]) == [model, status, begin]
 
 
 @pytest.mark.parametrize("name", NAMES)
