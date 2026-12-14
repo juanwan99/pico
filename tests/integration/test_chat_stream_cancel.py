@@ -68,7 +68,7 @@ async def test_stop_parked_plan_finishes_stream(stream_env, monkeypatch, detach,
     parked = asyncio.Event()
     run_id = None
 
-    async def runner(*, emit, caps, run_id: str, **kwargs):
+    async def runner(*, emit, caps, run_id: str, is_cancelled, **kwargs):
         assert caps.plan_on
         if partial:
             await emit("message.stream", {"text": "已经写出的正文"})
@@ -79,7 +79,17 @@ async def test_stop_parked_plan_finishes_stream(stream_env, monkeypatch, detach,
             if kind == "ui.prompt.begin":
                 parked.set()
 
-        await ask_user.park(run_id, "确认计划？", ["继续", "修改"], on_event)
+        # Mirror true_pi tool_server: ask_user.park runs in a child task and
+        # the runtime returns RunResult(status="cancelled") when stopped.
+        park_task = asyncio.create_task(
+            ask_user.park(run_id, "确认计划？", ["继续", "修改"], on_event)
+        )
+        try:
+            await park_task
+        except asyncio.CancelledError:
+            if await is_cancelled():
+                return RunResult(status="cancelled", final_text="")
+            raise
         return RunResult(status="succeeded", final_text="完成")
 
     monkeypatch.setattr(rt, "run_agent_runtime", runner)
@@ -134,6 +144,32 @@ async def test_unrequested_runtime_cancel_remains_interrupted(stream_env, monkey
     chunks = []
     with pytest.raises(asyncio.CancelledError):
         await collect(iterator, chunks)
+    assert not any(b"[DONE]" in chunk for chunk in chunks)
+    assert not any(b'"finish_reason": "stop"' in chunk for chunk in chunks)
+
+
+async def test_runtime_cancelled_error_after_stop_is_not_swallowed(stream_env, monkeypatch):
+    import pico_orchestrator.runtime as rt
+
+    started = asyncio.Event()
+    leak = asyncio.Event()
+
+    async def runner(**kwargs):
+        started.set()
+        await leak.wait()
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(rt, "run_agent_runtime", runner)
+    iterator, principal = await open_stream(stream_env)
+    chunks = []
+    reader = asyncio.create_task(collect(iterator, chunks))
+    await asyncio.wait_for(started.wait(), 5)
+    async with session_factory()() as session:
+        run_id = (await session.scalars(select(RunRow.id))).one()
+        await cancel_run(run_id, principal=principal, session=session)
+    leak.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(reader, 5)
     assert not any(b"[DONE]" in chunk for chunk in chunks)
     assert not any(b'"finish_reason": "stop"' in chunk for chunk in chunks)
 
@@ -272,7 +308,7 @@ async def test_stop_does_not_finish_another_teachers_stream(stream_env, monkeypa
     waiting = {member: asyncio.Event() for member in ("teacher-a", "teacher-b")}
     runs = {}
 
-    async def runner(*, emit, principal, run_id, **kwargs):
+    async def runner(*, emit, principal, run_id, is_cancelled, **kwargs):
         member = principal.membership_id
         runs[member] = run_id
 
@@ -281,7 +317,15 @@ async def test_stop_does_not_finish_another_teachers_stream(stream_env, monkeypa
             if kind == "ui.prompt.begin":
                 waiting[member].set()
 
-        await ask_user.park(run_id, "确认计划？", ["继续", "修改"], on_event)
+        park_task = asyncio.create_task(
+            ask_user.park(run_id, "确认计划？", ["继续", "修改"], on_event)
+        )
+        try:
+            await park_task
+        except asyncio.CancelledError:
+            if await is_cancelled():
+                return RunResult(status="cancelled", final_text="")
+            raise
         return RunResult(status="succeeded", final_text="完成")
 
     monkeypatch.setattr(rt, "run_agent_runtime", runner)
@@ -400,13 +444,88 @@ async def test_legacy_api_restart_and_cancelled_events_refresh_copy(stream_env):
                         ensure_ascii=False,
                     ),
                 ),
+                EventRow(
+                    id=new_id(),
+                    run_id=run.id,
+                    seq=5,
+                    type="run.status",
+                    payload_json=json.dumps(
+                        {
+                            "status": "failed",
+                            "reason": "run owner was lost during API restart",
+                            "user_message": old_restart,
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+                EventRow(
+                    id=new_id(),
+                    run_id=run.id,
+                    seq=6,
+                    type="run.error",
+                    payload_json=json.dumps(
+                        {
+                            "code": "true_pi.assistant_error",
+                            "reason": "terminated",
+                            "user_message": old_restart,
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+                EventRow(
+                    id=new_id(),
+                    run_id=run.id,
+                    seq=7,
+                    type="tool.result",
+                    payload_json=json.dumps(
+                        {
+                            "tool": "run_command",
+                            "ok": False,
+                            "message": "云端任务已停止。需要结果时可点「重新运行」。",
+                            "user_message": "云端任务已停止。需要结果时可点「重新运行」。",
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+                EventRow(
+                    id=new_id(),
+                    run_id=run.id,
+                    seq=8,
+                    type="tool.result",
+                    payload_json=json.dumps(
+                        {
+                            "tool": "ask_user",
+                            "ok": False,
+                            "code": "cancelled",
+                            "message": "云端任务已停止。需要结果时可点「重新运行」。",
+                            "user_message": "云端任务已停止。需要结果时可点「重新运行」。",
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
+                EventRow(
+                    id=new_id(),
+                    run_id=run.id,
+                    seq=9,
+                    type="tool.result",
+                    payload_json=json.dumps(
+                        {
+                            "tool": "web_search",
+                            "ok": False,
+                            "code": "run.cancelled",
+                            "message": "raw tool msg",
+                            "user_message": "云端任务已停止。需要结果时可点「重新运行」。",
+                        },
+                        ensure_ascii=False,
+                    ),
+                ),
             ]
         )
         await session.commit()
 
         data = await run_events(run.id, after_seq=0, principal=principal, session=session)
         events = data["events"]
-        assert [e["seq"] for e in events] == [1, 2, 3, 4]
+        assert [e["seq"] for e in events] == [1, 2, 3, 4, 5, 6, 7, 8, 9]
         assert events[0]["created_at"] is not None
         assert events[0]["payload"]["code"] == "api.restart"
         assert events[0]["payload"]["retryable"] is True
@@ -427,6 +546,24 @@ async def test_legacy_api_restart_and_cancelled_events_refresh_copy(stream_env):
         assert "云端任务已停止" in events[2]["payload"]["user_message"]
 
         assert events[3]["payload"]["user_message"] == "服务刚才重启，任务正在从断处接着跑。"
+
+        assert events[4]["payload"]["user_message"] == user_message_for_error(
+            "run owner was lost during API restart", code=None
+        )
+        assert "应一致" not in events[4]["payload"]["user_message"]
+
+        assert events[5]["payload"]["user_message"] == user_message_for_error(
+            "terminated", code="true_pi.assistant_error"
+        )
+        assert "应一致" not in events[5]["payload"]["user_message"]
+
+        expected_cancelled = user_message_for_error(None, code="cancelled")
+        assert events[6]["payload"]["user_message"] == expected_cancelled
+        assert events[6]["payload"]["message"] == expected_cancelled
+        assert events[7]["payload"]["user_message"] == expected_cancelled
+        assert events[7]["payload"]["message"] == expected_cancelled
+        assert events[8]["payload"]["user_message"] == expected_cancelled
+        assert events[8]["payload"]["message"] == "raw tool msg"
 
 
 def test_cancelled_status_omits_missing_rerun_button():

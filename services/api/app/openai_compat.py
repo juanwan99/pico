@@ -3151,13 +3151,6 @@ async def chat_completions(
                                         ),
                                     })
                                     break
-                # Disconnect also commits the cancel flag, but cancels bg_task itself.
-                # Only a parked Future's cancellation should finish the live SSE.
-                teacher_stopped = (
-                    not bg_task.cancelling()
-                    and not run_resume.shutting_down()
-                    and await is_cancelled()
-                )
                 await asyncio.shield(
                     _finalize_run(
                         run_id,
@@ -3168,21 +3161,6 @@ async def chat_completions(
                         bill_to=_bill_to_for_turn(principal),
                     )
                 )
-                if teacher_stopped:
-                    # A stopped plan cancels its parked Future, not the HTTP
-                    # subscriber. Drain queued text, then send the normal SSE end.
-                    await q.put((
-                        "done",
-                        (
-                            RunResult(
-                                status="cancelled",
-                                final_text=getattr(result, "final_text", ""),
-                                token_usage=token_usage,
-                            ),
-                            None,
-                        ),
-                    ))
-                    return
                 raise
             except Exception as e:  # noqa: BLE001
                 from app import run_resume
