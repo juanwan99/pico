@@ -258,7 +258,6 @@ async def test_cdp_disconnect_marks_disconnected_and_fires_once() -> None:
     assert reasons == ["disconnected"]
 
 
-@pytest.mark.asyncio
 
 def test_implements_browser_hands_protocol() -> None:
     expected = {
