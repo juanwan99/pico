@@ -44,11 +44,14 @@ it('keeps the latest plan in the panel and delivery strip without linking it', (
   expect(files.byFilename.size).toBe(0);
 });
 
-it('excludes internal plans before picking the latest original for the panel and links', () => {
-  const upload = { id: 'upload', kind: 'md', title: '计划.md' };
-  const files = conversationFiles([{ ...upload, id: 'plan', kind: 'plan' }, upload]);
-  expect(files.artifacts).toEqual([upload]);
-  expect(files.byFilename.get(upload.title)).toBe(upload);
+it('keeps the newest plan ahead of a same-name file from an older run', () => {
+  const upload = { id: 'upload', kind: 'md', title: '计划.md', run_id: 'old' };
+  const plan = { ...upload, id: 'plan', kind: 'plan', run_id: 'current' };
+  const files = conversationFiles([plan, upload]);
+  expect(files.artifacts).toEqual([plan]);
+  expect(primaryDeliverables(artifactsForRun(files.artifacts, 'current'))).toEqual([plan]);
+  expect(files.byFilename.has(plan.title)).toBe(false);
+  expect(conversationFiles([upload, plan]).byFilename.get(upload.title)).toBe(upload);
 });
 
 describe('latestArtifactsByFilename', () => {

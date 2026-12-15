@@ -371,7 +371,7 @@ export default function ResultPanel({
   } | null>(null);
   const [websiteError, setWebsiteError] = useState<string | null>(null);
   const [chromeOpen, setChromeOpen] = useState(false);
-  const openedWebsiteRef = useRef<string | null>(null);
+  const openedWebsiteRef = useRef<{ url: string } | null>(null);
   const autoWebsiteAttemptRef = useRef<WebsiteAttempt | null>(null);
   const [paneWidth, setPaneWidth] = useState(() =>
     readStoredResultPaneWidth(
@@ -459,8 +459,8 @@ export default function ResultPanel({
       setLocalSandbox(null);
     }
   }, [runSandboxId]);
-  const previewActive = Boolean(
-    previewHtml || previewImage || previewPdf || previewText || previewOffice,
+  const previewActive = [previewHtml, previewImage, previewPdf, previewText, previewOffice].some(
+    (value) => value !== null,
   );
   const messageArts = useMemo(() => collectArtifacts(messages), [messages]);
   const artifacts = useMemo(() => {
@@ -479,23 +479,26 @@ export default function ResultPanel({
             artifact.user_label?.trim() || artifact.title?.trim() || UNNAMED_ARTIFACT;
           const kindLabel = artifact.kind?.trim() || UNKNOWN_KIND;
           const encoding = (artifact.content_encoding || 'utf8').toLowerCase();
-          // Binary (base64) must never be treated as UTF-8 text in the panel.
-          const body =
-            encoding === 'utf8' && typeof artifact.inline === 'string'
-              ? artifact.inline
-              : undefined;
+          const kind = artifactGlyphKind(name, kindLabel);
+          // The content endpoint resolves HTML ledger references into image data URLs.
+          const inline = encoding === 'utf8' && typeof artifact.inline === 'string'
+            ? artifact.inline
+            : undefined;
+          const body = kind === 'html' && inline && /pico-artifact:/i.test(inline)
+            ? undefined
+            : inline;
           const byteSize =
             typeof artifact.byte_size === 'number' && artifact.byte_size >= 0
               ? artifact.byte_size
-              : body !== undefined
-                ? inlineArtifactBlob(body, name).size
+              : inline !== undefined
+                ? inlineArtifactBlob(inline, name).size
                 : undefined;
           return {
             id: artifact.id,
             name,
             kindLabel,
             sizeLabel: formatSize(byteSize) || '—',
-            kind: artifactGlyphKind(name, kindLabel),
+            kind,
             url: undefined as string | undefined,
             body,
             picoArtifact: true,
@@ -613,13 +616,15 @@ export default function ResultPanel({
     if (attempt && autoWebsiteAttemptRef.current === attempt) {
       return;
     }
-    if (!url || openedWebsiteRef.current === url) {
+    if (!url || openedWebsiteRef.current?.url === url) {
       if (url && sandboxSession) {
         setView('web');
       }
       return;
     }
-    openedWebsiteRef.current = url;
+    // A retry may use the same URL. Only the current opening owns the response.
+    const opening = { url };
+    openedWebsiteRef.current = opening;
     setWebsiteError(null);
     clearFilePreview();
     try {
@@ -638,6 +643,7 @@ export default function ResultPanel({
         autoWebsiteAttemptRef.current.request = request;
       }
       const meta = await request;
+      if (openedWebsiteRef.current !== opening) return;
       const sessionId = String(meta.session_id || '').trim();
       if (!sessionId.startsWith('sbox_')) {
         throw new Error(WEBSITE_OPEN_FAILED);
@@ -650,19 +656,15 @@ export default function ResultPanel({
         kind: String(meta.kind || 'browser'),
       });
     } catch (err) {
-      if (openedWebsiteRef.current === url) {
-        openedWebsiteRef.current = null;
-      }
+      if (openedWebsiteRef.current !== opening) return;
+      openedWebsiteRef.current = null;
       const message = err instanceof PicoHttpError ? err.message : null;
       // picoFetch may already have replaced an unsafe server message.
       setWebsiteError(teacherSafe(message === GENERIC_RETRY ? null : message, WEBSITE_OPEN_FAILED));
     }
   };
 
-  const matchOfficeArtifact = (intent: OfficeOpenIntent, artifactId?: string) => {
-    if (artifactId) {
-      return artifacts.find((item) => item.id === artifactId);
-    }
+  const matchOfficeArtifact = (intent: OfficeOpenIntent) => {
     const want = (intent.filename || '').trim().toLowerCase();
     return artifacts.find((item) => {
       const name = item.name || '';
@@ -679,13 +681,13 @@ export default function ResultPanel({
     });
   };
 
-  const openOfficeInPane = async (intent: OfficeOpenIntent, artifactId?: string) => {
-    const match = matchOfficeArtifact(intent, artifactId);
+  const openOfficeInPane = async (intent: OfficeOpenIntent, source: 'manual' | 'auto') => {
+    const match = matchOfficeArtifact(intent);
     if (!match) {
       setWebsiteError('没有可打开的文件。请先生成或上传，再点结果区打开。');
       return;
     }
-    await openArtifact(match);
+    await openArtifact(match, source);
   };
 
   useEffect(() => {
@@ -704,7 +706,7 @@ export default function ResultPanel({
           return;
         }
         openedOfficeRef.current = match.id;
-        void openOfficeInPane(office);
+        void openArtifact(match, 'auto');
         return;
       }
       // 「打开一个测试word」fires before generate finishes. Wait — do not
@@ -713,7 +715,7 @@ export default function ResultPanel({
       if (runBusy || artifacts.length === 0) {
         return;
       }
-      void openOfficeInPane(office);
+      void openOfficeInPane(office, 'auto');
       return;
     }
     const userMessage = site
@@ -870,7 +872,8 @@ export default function ResultPanel({
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
   };
 
-  const openArtifact = async (artifact: ArtifactItem) => {
+  const openArtifact = async (artifact: ArtifactItem, source: 'manual' | 'auto') => {
+    explicitPreviewRef.current = source === 'manual';
     const requestId = ++openRequestIdRef.current;
     dismissOverlayMenus();
     setArtifactAction({ id: artifact.id, type: 'open' });
@@ -885,6 +888,7 @@ export default function ResultPanel({
         }
         const parsed = new URL(url);
         if (parsed.origin !== window.location.origin) {
+          explicitPreviewRef.current = false;
           await openWebsiteInPane(url);
           return;
         }
@@ -928,8 +932,7 @@ export default function ResultPanel({
         return;
       }
       takePendingPreviewId();
-      explicitPreviewRef.current = true;
-      void openArtifact(match);
+      void openArtifact(match, 'manual');
     };
     consume();
     window.addEventListener(PICO_PENDING_PREVIEW_EVENT, consume);
@@ -957,7 +960,7 @@ export default function ResultPanel({
         picoArtifact: true,
         contentEncoding: 'base64',
       } satisfies ArtifactItem);
-    void openArtifact(match);
+    void openArtifact(match, 'auto');
     // Agent open lands in the 沙箱 pane as a content box, not a screenshot session.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [officeBox, artifacts, ledgerConversationId, runId]);
@@ -1418,7 +1421,7 @@ export default function ResultPanel({
                         type="button"
                         data-testid="artifact-open-button"
                         className="h-9 rounded-lg border border-black/[0.08] bg-white px-3 text-[12px] font-medium text-[#3d3d3d] hover:bg-[#f7f7f7] disabled:cursor-not-allowed disabled:opacity-60 dark:border-border-light dark:bg-surface-secondary dark:text-text-primary"
-                        onClick={() => void openArtifact(a)}
+                        onClick={() => void openArtifact(a, 'manual')}
                         disabled={artifactAction !== null}
                         aria-busy={
                           artifactAction?.id === a.id && artifactAction.type === 'open'
@@ -1494,10 +1497,10 @@ export default function ResultPanel({
                     return;
                   }
                   if (kind && kind !== 'browser' && kind !== 'files') {
-                    void openOfficeInPane({
-                      kind: kind as OfficeOpenIntent['kind'],
-                      filename: sandboxSession.title,
-                    });
+                    void openOfficeInPane(
+                      { kind: kind as OfficeOpenIntent['kind'], filename: sandboxSession.title },
+                      'manual',
+                    );
                     return;
                   }
                   if (url) {
@@ -1507,10 +1510,11 @@ export default function ResultPanel({
                 onOpenOfficeFile={(filename) => {
                   const match = artifacts.find((item) => item.name === filename);
                   if (match) {
-                    void openArtifact(match);
+                    void openArtifact(match, 'manual');
                     return;
                   }
                   // The conversation/run layout effect and every new preview invalidate this lookup.
+                  explicitPreviewRef.current = true;
                   const requestId = ++openRequestIdRef.current;
                   void (async () => {
                     try {
@@ -1518,6 +1522,7 @@ export default function ResultPanel({
                       if (requestId !== openRequestIdRef.current) return;
                       const aid = String(meta.artifact_id || '').trim();
                       if (!aid) {
+                        explicitPreviewRef.current = false;
                         setWebsiteError('没有可打开的文件。请先生成或上传，再点结果区打开。');
                         return;
                       }
@@ -1529,9 +1534,10 @@ export default function ResultPanel({
                         kind: 'file',
                         picoArtifact: true,
                         contentEncoding: 'base64',
-                      });
+                      }, 'manual');
                     } catch {
                       if (requestId === openRequestIdRef.current) {
+                        explicitPreviewRef.current = false;
                         setWebsiteError('打开文档失败，请稍后重试');
                       }
                     }

@@ -576,6 +576,70 @@ describe('ResultPanel T-RESULT-OPEN-IN-PANE', () => {
     },
   };
 
+  it('opens HTML with ledger images using the rendered content response', async () => {
+    const page = { id: 'html', title: '课件.html', kind: 'html', inline: '<img src="pico-artifact:cover">' };
+    const html = '<img src="data:image/png;base64,YQ==">';
+    mockGetPicoArtifactContent.mockResolvedValue(new Blob([html], { type: 'text/plain' }));
+    stashPendingPreviewId(page.id);
+    render(previewPanel('a', [page], []));
+    const frame = await screen.findByTestId('artifact-html-iframe');
+    expect(frame).toHaveAttribute('srcdoc', html);
+    expect(mockGetPicoArtifactContent).toHaveBeenCalledWith(page.id, false);
+  });
+
+  it.each(['empty.txt', 'empty.py', 'empty.html'])('allows closing an empty preview of %s', async (title) => {
+    const file = { id: 'empty', title, kind: title.split('.')[1], inline: '' };
+    mockGetPicoArtifactContent.mockResolvedValue(new Blob(['<article>自动</article>'], { type: 'text/html' }));
+    stashPendingPreviewId(file.id);
+    const { rerender } = render(previewPanel('a', [file], []));
+    await act(async () => {});
+    expect(screen.getByTestId('artifact-pane-preview')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '关闭预览' }));
+    rerender(previewPanel('a', [file], [openDoc]));
+    expect(await screen.findByTestId('artifact-office-iframe')).toHaveAttribute('title', officeFile.title);
+  });
+
+  it.each(['panel', 'sandbox', 'lookup'])('protects a manual selection from the %s until close', async (source) => {
+    const manual = { id: 'manual', title: '练习.docx', kind: 'docx' };
+    const events = source === 'panel' ? [] : [browserEvent];
+    const files = source === 'lookup' ? [] : [manual];
+    jest.mocked(getPicoSandboxSession).mockResolvedValue({
+      kind: 'files', files: [{ name: manual.title }],
+    });
+    jest.mocked(openPicoSandboxDocument).mockResolvedValue({ artifact_id: manual.id });
+    mockGetPicoArtifactContent.mockResolvedValue(new Blob(['<article>预览</article>'], { type: 'text/html' }));
+    const { rerender } = render(previewPanel('a', files, events));
+    const button = source === 'panel' ? 'artifact-open-button' : 'sandbox-file-' + manual.title;
+    fireEvent.click(await screen.findByTestId(button));
+    expect(await screen.findByTestId('artifact-office-iframe')).toHaveAttribute('title', manual.title);
+    const later = [...events, { ...openDoc, seq: 2 }];
+    rerender(previewPanel('a', files, later));
+    expect(mockGetPicoArtifactContent).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: '关闭预览' }));
+    rerender(previewPanel('a', files, [...later, { ...openDoc, seq: 3 }]));
+    expect(await screen.findByTestId('artifact-office-iframe')).toHaveAttribute('title', officeFile.title);
+  });
+
+  it('reserves a sandbox selection while looking it up and releases it on failure', async () => {
+    jest.mocked(getPicoSandboxSession).mockResolvedValue({
+      kind: 'files', files: [{ name: officeFile.title }],
+    });
+    let fail!: () => void;
+    jest.mocked(openPicoSandboxDocument).mockReturnValueOnce(new Promise((_, reject) => {
+      fail = () => reject(new Error('503'));
+    }));
+    mockGetPicoArtifactContent.mockResolvedValue(new Blob(['<article>自动</article>'], { type: 'text/html' }));
+    const { rerender } = render(previewPanel('a', [], [browserEvent]));
+    fireEvent.click(await screen.findByTestId('sandbox-file-' + officeFile.title));
+    const later = [browserEvent, { ...openDoc, seq: 2 }];
+    rerender(previewPanel('a', [], later));
+    await act(async () => fail());
+    expect(mockGetPicoArtifactContent).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent('打开文档失败');
+    rerender(previewPanel('a', [], [...later, { ...openDoc, seq: 3 }]));
+    expect(await screen.findByTestId('artifact-office-iframe')).toHaveAttribute('title', officeFile.title);
+  });
+
   it('ignores out-of-order Office polls but allows a later open in the same run', async () => {
     const newer = { id: 'sheet', title: '课表.xlsx', kind: 'xlsx' };
     const files = [officeFile, newer];
@@ -1573,6 +1637,30 @@ describe('ResultPanel sandbox web pane', () => {
         .mocked(getPicoSandboxSession)
         .mockImplementation(async (id) => (id === oldId ? oldDesk : newDesk));
       jest.mocked(getPicoSandboxScreenshot).mockResolvedValue(new Blob());
+    });
+
+    it.each(['success', 'failure', 'newer'])('ignores stale browser responses (%s)', async (mode) => {
+      let finish!: () => void;
+      jest.mocked(openPicoSandboxBrowser).mockReturnValueOnce(new Promise((resolve, reject) => {
+        finish = () => mode === 'failure' ? reject(new Error('503')) : resolve(oldDesk);
+      }));
+      const first = { ...shortcut, messageId: 'delayed-' + mode };
+      const { rerender } = render(panel([first]));
+      expect(openPicoSandboxBrowser).toHaveBeenCalledWith(oldDesk.url);
+      if (mode === 'newer') {
+        jest.mocked(openPicoSandboxBrowser).mockResolvedValueOnce(newDesk);
+        rerender(panel([first, { ...template, messageId: 'newer-site', text: '打开 ' + newDesk.url }]));
+        await screen.findByTestId('sandbox-web-viewport');
+      } else {
+        rerender(panel([], [], 'another-chat'));
+      }
+      await act(async () => finish());
+      expect(screen.queryByTestId('artifact-action-error')).not.toBeInTheDocument();
+      if (mode === 'newer') {
+        expect(screen.getByTestId('sandbox-web-viewport')).toHaveAttribute('data-session-id', newId);
+      } else {
+        expect(screen.getByTestId('sandbox-empty')).toBeInTheDocument();
+      }
     });
 
     it.each(['shortcut', 'ledger'])(

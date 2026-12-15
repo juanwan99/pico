@@ -126,16 +126,17 @@ const EMPTY_FILES = conversationFiles([]);
 
 const HISTORY_BATCH_SIZE = 4;
 
-type FileSource = { listed: PicoArtifact[]; current: PicoTask; tasks: PicoTask[] };
+type FileSource = { listed: PicoArtifact[] | null; current: PicoTask; tasks: PicoTask[] };
 
 async function inBatches<T>(items: T[], read: (item: T) => Promise<void>) {
+  let failure: PromiseRejectedResult | undefined;
   for (let i = 0; i < items.length; i += HISTORY_BATCH_SIZE) {
     const batch = items.slice(i, i + HISTORY_BATCH_SIZE);
     const results = await Promise.allSettled(batch.map(read));
-    for (const result of results) {
-      if (result.status === 'rejected') throw result.reason;
-    }
+    // Other batches can still confirm that a file was moved.
+    failure ??= results.find((result): result is PromiseRejectedResult => result.status === 'rejected');
   }
+  if (failure) throw failure.reason;
 }
 
 function createHistory() {
@@ -187,55 +188,63 @@ async function orderHistory(items: PicoArtifact[], history: TaskHistory) {
   return items.sort((a, b) => version(b).localeCompare(version(a)));
 }
 
+function recordTaskFiles(history: TaskHistory, task: PicoTask, artifacts: PicoArtifact[]) {
+  const previous = history.tasks.get(task.id);
+  history.tasks.set(task.id, { runId: task.latest_run?.id, artifacts });
+  if (!previous || !history.tail.length) return;
+  // A later failure must not restore a file this task no longer owns.
+  const removed = new Set(previous.artifacts.map((item) => item.id));
+  for (const item of artifacts) removed.delete(item.id);
+  if (removed.size) history.tail = history.tail.filter((item) => !removed.has(item.id));
+}
+
 // Share one pass across live polls. Fill the first task page in batches, then
 // revisit one batch per poll: moving a file does not change its parent run.
 async function refreshHistory(
   tasks: PicoTask[],
   history: TaskHistory,
   listed: Map<string, PicoArtifact>,
+  joined: boolean,
 ) {
+  const recheck = history.recheck;
+  history.recheck = false;
   const missing = tasks.filter((task) => {
     const cached = history.tasks.get(task.id);
     // A row leaving the window may have been moved, or displaced by a new
     // revision. Only fresh task details can distinguish those cases.
     return (
+      recheck ||
       !cached ||
       cached.runId !== task.latest_run?.id ||
       cached.artifacts.some((item) => history.listed.has(item.id) && !listed.has(item.id))
     );
   });
   let batch = missing;
-  if (!batch.length) {
+  if (!batch.length && !joined) {
     batch = tasks.slice(history.cursor, history.cursor + HISTORY_BATCH_SIZE);
     history.cursor += batch.length;
     if (history.cursor >= tasks.length) history.cursor = 0;
   }
   await inBatches(batch, async (task) => {
     const { artifacts } = await getPicoTask(task.id);
-    history.tasks.set(task.id, { runId: task.latest_run?.id, artifacts });
+    recordTaskFiles(history, task, artifacts);
   });
   history.listed = listed;
 }
 
 async function mergeConversationArtifacts(
-  { listed: convo, tasks, current }: FileSource,
+  convo: PicoArtifact[],
+  { tasks, current }: FileSource,
+  currentFiles: PicoArtifact[],
   history: TaskHistory,
+  joined: boolean,
 ) {
   const convoById = new Map(convo.map((item) => [item.id, item]));
-  const batches = [(await getPicoTask(current.id)).artifacts];
+  const batches = [currentFiles];
   if (convo.length >= CONVERSATION_ARTIFACT_LIMIT) {
     const past = tasks.filter((task) => task.id !== current.id);
-    // A tab switch can span several batches. Finish the old reads before
-    // rechecking membership so they cannot refill an invalidated cache.
-    if (history.recheck && history.pending) await history.pending;
-    if (history.recheck) {
-      history.tasks.clear();
-      history.recheck = false;
-    }
-    history.pending ??= refreshHistory(past, history, convoById).finally(() => {
-      history.pending = null;
-    });
-    await history.pending;
+    recordTaskFiles(history, current, currentFiles);
+    await refreshHistory(past, history, convoById, joined);
     for (const task of past) {
       const cached = history.tasks.get(task.id);
       if (cached && cached.runId === task.latest_run?.id) {
@@ -246,7 +255,7 @@ async function mergeConversationArtifacts(
   // Enrich matching IDs in place without disturbing conversation version order.
   const listedNames = new Set(
     convo
-      .filter((item) => item.kind !== 'plan' && !isDerivedArtifact(item))
+      .filter((item) => !isDerivedArtifact(item))
       .map((item) => normalizeArtifactLinkName(item.user_label || item.title)),
   );
   const extras = batches.flatMap((batch) => {
@@ -984,7 +993,7 @@ export function usePicoTaskLedger(
         } catch {
           // Leave the last successful snapshot intact, and keep tracking the live run.
           if (!cancelled) {
-            setFileSource(null);
+            setFileSource({ listed: null, tasks, current: preferred.task });
             setLoadError('会话文件列表刷新失败，请刷新页面重试');
           }
         }
@@ -1046,23 +1055,52 @@ export function usePicoTaskLedger(
     const { listed } = fileSource;
     const publish = (items: PicoArtifact[]) =>
       setFiles((previous) => conversationFiles(items, previous.byFilename));
-    if (listed.length < CONVERSATION_ARTIFACT_LIMIT) {
+    if (listed && listed.length < CONVERSATION_ARTIFACT_LIMIT) {
       history.tail = [];
       history.tasks.clear();
     }
-    if (listed.length) publish([...listed, ...history.tail]);
-    void mergeConversationArtifacts(fileSource, history).then(
-      (merged) => {
-        if (cancelled) return;
-        history.tail = merged.tail;
-        publish([...merged.listed, ...merged.tail]);
-      },
-      () => {
-        if (cancelled) return;
-        publish([...listed, ...history.tail]);
-        setLoadError('历史文件刷新失败，请刷新页面重试');
-      },
-    );
+    if (listed?.length) publish([...listed, ...history.tail]);
+    const reportFailure = () => {
+      if (cancelled) return;
+      if (listed) publish([...listed, ...history.tail]);
+      setLoadError(
+        listed ? '历史文件刷新失败，请刷新页面重试' : '会话文件列表和任务详情刷新失败，请刷新页面重试',
+      );
+    };
+    const loadFiles = async () => {
+      const { artifacts: current } = await getPicoTask(fileSource.current.id);
+      if (cancelled) return;
+      if (!listed) {
+        // Task details can supply chips, but cannot establish conversation-wide versions.
+        setFiles((previous) => ({
+          artifacts: latestConversationArtifacts([...previous.artifacts, ...current]),
+          byFilename: previous.byFilename,
+        }));
+        return;
+      }
+
+      // One history pass covers both task details and selection events. Only
+      // the most recent waiting snapshot needs to merge the completed reads.
+      const truncated = listed.length >= CONVERSATION_ARTIFACT_LIMIT;
+      const pending = truncated && history.pending;
+      if (pending) await pending;
+      if (cancelled) return;
+      const merge = mergeConversationArtifacts(listed, fileSource, current, history, !!pending).then(
+        (merged) => {
+          if (cancelled) return;
+          history.tail = merged.tail;
+          publish([...merged.listed, ...merged.tail]);
+        },
+        reportFailure,
+      );
+      // A waiting refresh shares the reads, not the previous snapshot's error.
+      if (truncated) {
+        history.pending = merge.finally(() => {
+          history.pending = null;
+        });
+      }
+    };
+    void loadFiles().catch(reportFailure);
     return () => {
       cancelled = true;
     };

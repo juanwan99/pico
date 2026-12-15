@@ -78,12 +78,7 @@ export function normalizeArtifactLinkName(value: string): string {
 }
 
 export function latestConversationArtifacts(items: PicoArtifact[]) {
-  // A plan still has a chip. On a name collision keep the actual file openable by ID.
-  const originals = items.filter((item) => !isDerivedArtifact(item));
-  return latestArtifactsByFilename([
-    ...originals.filter((item) => item.kind !== 'plan'),
-    ...originals.filter((item) => item.kind === 'plan'),
-  ]);
+  return latestArtifactsByFilename(items.filter((item) => !isDerivedArtifact(item)));
 }
 
 export function conversationFiles(
