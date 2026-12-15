@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -128,37 +129,99 @@ def pi_bin() -> str:
 
 
 class Stack:
-    def __init__(self, base: str, upstream, api_dir: Path, outbound_log: Path) -> None:
+    def __init__(
+        self, base: str, upstream, api_dir: Path, outbound_log: Path, actions: list[dict] | None = None
+    ) -> None:
         self.base = base
         self.upstream = upstream
         self.api_dir = api_dir
         self.outbound_log = outbound_log
         self.upstream_log = api_dir / "upstream.jsonl"
         self.upstream_log.touch()
+        self.actions = list(actions or [])
+        self.action_results: dict[str, list[dict | bool]] = {}
+        self.control = None
         self.headers = {"Authorization": f"Bearer {PROXY_KEY}",
                         "X-Pico-Membership-Id": MEMBERSHIP}
-        self.client = httpx.AsyncClient(base_url=base, headers=self.headers, trust_env=False,
-                                        timeout=httpx.Timeout(RUN_TIMEOUT_S, connect=5.0))
+        self.client = self._new_client()
+
+    def _new_client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(base_url=self.base, headers=self.headers, trust_env=False,
+                                 timeout=httpx.Timeout(RUN_TIMEOUT_S, connect=5.0))
 
     async def get(self, path: str, **params) -> dict:
         resp = await self.client.get(path, params=params)
         resp.raise_for_status()
         return resp.json()
 
-    async def run(self, conversation: str, prompt: str) -> dict:
-        """One workbench turn through the real door; returns everything the test checks."""
+    def upstream_calls(self) -> int:
+        consumed = set()
+        for raw in self.upstream_log.read_text(encoding="utf-8").splitlines():
+            if not raw.strip():
+                continue
+            line = json.loads(raw).get("line")
+            if isinstance(line, int) and line > 0:
+                consumed.add(line)
+        return len(consumed)
+
+    async def _read_turn(
+        self, client: httpx.AsyncClient, conversation: str, prompt: str, allow_interrupt: bool
+    ) -> str:
         body = {"model": "pico-deep", "stream": True,
                 "messages": [{"role": "user", "content": prompt}]}
         headers = {"X-Conversation-Id": conversation, "Accept": "text/event-stream"}
         reply: list[str] = []
-        async with self.client.stream("POST", "/v1/chat/completions", json=body,
-                                      headers=headers) as resp:
-            resp.raise_for_status()
-            async for line in resp.aiter_lines():
-                if not line.startswith("data:") or line[5:].strip() == "[DONE]":
-                    continue
-                for choice in json.loads(line[5:]).get("choices") or []:
-                    reply.append(str((choice.get("delta") or {}).get("content") or ""))
+        try:
+            async with client.stream("POST", "/v1/chat/completions", json=body,
+                                     headers=headers) as resp:
+                resp.raise_for_status()
+                async for line in resp.aiter_lines():
+                    if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                        continue
+                    for choice in json.loads(line[5:]).get("choices") or []:
+                        reply.append(str((choice.get("delta") or {}).get("content") or ""))
+        except httpx.HTTPError:
+            if not allow_interrupt:
+                raise
+        return "".join(reply)
+
+    async def _watch_actions(self, conversation: str) -> None:
+        for action in self.actions:
+            when = action.get("when") or {}
+            need_calls = int(when.get("upstream_calls", 0))
+            need_event = when.get("event")
+            need_match = when.get("match") or {}
+            while True:
+                calls_ok = self.upstream_calls() >= need_calls
+                event_ok = not need_event
+                if need_event:
+                    tasks = (await self.get("/v1/tasks", conversation_id=conversation))["tasks"]
+                    run = tasks[0]["latest_run"] if tasks else None
+                    if run is not None:
+                        events = (await self.get(f"/v1/runs/{run['id']}/events"))["events"]
+                        event_ok = any(
+                            event["type"] == need_event
+                            and all(event.get("payload", {}).get(k) == v for k, v in need_match.items())
+                            for event in events
+                        )
+                if calls_ok and event_ok:
+                    break
+                await asyncio.sleep(0.05)
+            kind = action.get("do")
+            if kind == "cancel":
+                tasks = (await self.get("/v1/tasks", conversation_id=conversation))["tasks"]
+                run = tasks[0]["latest_run"] if tasks else None
+                assert run is not None, "replay cancel: run not visible yet"
+                resp = await self.client.post(f"/v1/runs/{run['id']}/cancel")
+                resp.raise_for_status()
+                self.action_results.setdefault("cancel", []).append(resp.json())
+            elif kind == "restart":
+                await self.control.restart()
+                self.action_results.setdefault("restart", []).append(True)
+            else:
+                raise AssertionError(f"replay: unknown action {kind!r}")
+
+    async def _wait_terminal(self, conversation: str) -> tuple[list[dict], dict]:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + RUN_TIMEOUT_S
         while True:
@@ -169,9 +232,32 @@ class Stack:
             if loop.time() > deadline:
                 raise AssertionError(f"replay: run still active after {RUN_TIMEOUT_S}s: {run}")
             await asyncio.sleep(0.2)
+        return tasks, run
+
+    async def run(self, conversation: str, prompt: str) -> dict:
+        """One workbench turn through the real door; returns everything the test checks."""
+        allow_interrupt = any(a.get("do") == "restart" for a in self.actions)
+        stream_client = self.client
+        if self.actions:
+            watcher = asyncio.create_task(self._watch_actions(conversation))
+            read = asyncio.create_task(
+                self._read_turn(stream_client, conversation, prompt, allow_interrupt)
+            )
+            try:
+                reply, _ = await asyncio.gather(read, watcher)
+            except BaseException:
+                for task in (read, watcher):
+                    if not task.done():
+                        task.cancel()
+                raise
+        else:
+            reply = await self._read_turn(stream_client, conversation, prompt, False)
+        if stream_client is not self.client:
+            await stream_client.aclose()
+        tasks, run = await self._wait_terminal(conversation)
         run_id = run["id"]
         return {
-            "reply": "".join(reply),
+            "reply": reply,
             "task": tasks[0],
             "run": (await self.get(f"/v1/runs/{run_id}"))["run"],
             "events": (await self.get(f"/v1/runs/{run_id}/events"))["events"],
@@ -203,6 +289,7 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
     async def start(scenario: Path) -> Stack:
         config_path = scenario / "scenario.json"
         config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+        actions = list(config.get("actions") or [])
         if "max_context" in config:
             policy_for_model = provider.runtime_policy_for_model
 
@@ -255,6 +342,19 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
             monkeypatch.setenv(key, value)
         for key in ("PICO_RUNNER_URL", "PICO_RUNNER_MEMBERSHIPS", "PICO_RUN_RESUME_MAX"):
             monkeypatch.delenv(key, raising=False)
+        if any(action.get("do") == "restart" for action in actions):
+            # Replay keeps the local SubprocessTransport (no pi-runner process), but restart
+            # resume only arms runs for runner-enabled members. Turn the gate on and keep
+            # box_mode off so the same local Pi session is persisted and resumed.
+            monkeypatch.setenv("PICO_RUNNER_URL", "http://127.0.0.1:9")
+            from pico_orchestrator.true_pi import runtime as rt_mod
+
+            monkeypatch.setattr(rt_mod, "box_mode_for", lambda *a, **kw: False)
+
+            async def _no_wait_runner() -> None:
+                return None
+
+            monkeypatch.setattr(run_resume, "_wait_runner", _no_wait_runner)
         monkeypatch.setattr(upstream, "RESUME_BACKOFF_S", (0.0,))
         monkeypatch.setattr(run_resume, "_shutting_down", False)
         get_settings.cache_clear()
@@ -265,15 +365,49 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
         # uvicorn's default LOGGING_CONFIG (here, or left by an earlier in-process uvicorn) stops
         # "uvicorn" propagating: "Exception in ASGI application" would never reach caplog.
         monkeypatch.setattr(logging.getLogger("uvicorn"), "propagate", True)
-        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on",
-                                               log_config=None))
-        serving = asyncio.create_task(server.serve(sockets=[sock]))
-        while not server.started:
-            if serving.done():
-                serving.result()
-            await asyncio.sleep(0.02)
-        stack = Stack(f"http://127.0.0.1:{api_port}", fake, tmp_path, outbound_log)
-        started.append((stack, server, serving, fake, sock))
+        async def launch_http(bound_sock) -> tuple[uvicorn.Server, asyncio.Task]:
+            node = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="on",
+                                                 log_config=None))
+            task = asyncio.create_task(node.serve(sockets=[bound_sock]))
+            while not node.started:
+                if task.done():
+                    task.result()
+                await asyncio.sleep(0.02)
+            return node, task
+
+        server, serving = await launch_http(sock)
+        stack = Stack(f"http://127.0.0.1:{api_port}", fake, tmp_path, outbound_log, actions=actions)
+        state = {"stack": stack, "server": server, "serving": serving, "fake": fake, "sock": sock}
+
+        async def restart_http() -> None:
+            from app import run_service
+
+            # Same two steps as the SIGTERM handler in main._shutdown_on_sigterm:
+            # mark shutdown, cancel runs that allow shutdown cancellation, then stop uvicorn.
+            run_resume.mark_shutting_down()
+            run_service.cancel_shutdown_runs()
+            state["server"].should_exit = True
+            await state["serving"]
+            state["sock"].close()
+            run_resume._shutting_down = False
+            from app import main as main_mod
+
+            new_owner = dbmod.new_id()
+            monkeypatch.setattr(main_mod, "RUN_OWNER_ID", new_owner)
+            monkeypatch.setattr(run_resume, "RUN_OWNER_ID", new_owner)
+            get_settings.cache_clear()
+            new_sock = socket.socket()
+            new_sock.bind(("127.0.0.1", 0))
+            new_port = new_sock.getsockname()[1]
+            stack.base = f"http://127.0.0.1:{new_port}"
+            os.environ["PICO_API_PORT"] = str(new_port)
+            os.environ["PICO_API_BACKEND_PORT"] = str(new_port)
+            stack.client = stack._new_client()
+            new_server, new_serving = await launch_http(new_sock)
+            state.update(server=new_server, serving=new_serving, sock=new_sock)
+
+        stack.control = SimpleNamespace(restart=restart_http)
+        started.append(state)
         return stack
 
     saved = dict(os.environ)
@@ -282,7 +416,8 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
     finally:
         guard.armed = False
         errors = []
-        for stack, server, serving, fake, sock in started:
+        for state in started:
+            stack = state["stack"]
             await stack.client.aclose()
             from app import run_service
 
@@ -292,11 +427,11 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
             for result in await asyncio.gather(*pending, return_exceptions=True):
                 if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
                     errors.append(result)
-            server.should_exit = True
-            await serving
-            fake.shutdown()
-            fake.server_close()
-            sock.close()
+            state["server"].should_exit = True
+            await state["serving"]
+            state["fake"].shutdown()
+            state["fake"].server_close()
+            state["sock"].close()
         get_settings.cache_clear()
         dbmod._engine = None
         dbmod._Session = None
