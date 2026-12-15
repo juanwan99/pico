@@ -38,11 +38,14 @@ def _amount(value):
 def _events(body):
     events = body.get('events')
     if not isinstance(events, list): raise ValueError('probe missing usage events')  # noqa: TRY004 — external JSON protocol
+    seen = set()
     for event in events:
         if (not isinstance(event, dict) or not isinstance(event.get('id'), str) or not event['id'] or 'points' not in event
                 or not isinstance(event.get('kind', 'llm'), str) or not event.get('kind', 'llm') or type(event.get('tokens_unknown')) is not bool
                 or type(event.get('estimated')) is not bool):
             raise ValueError('probe missing raw event fields')
+        if event['id'] in seen: raise ValueError('duplicate usage event id')
+        seen.add(event['id'])
         if event['points'] is not None: _amount(event['points'])
     return events
 
@@ -131,7 +134,7 @@ class LiveEduLedgerClient(_DrillClient):
         validate_edu_config(edu_config); self.ledger_cmd = _command(edu_ledger_cmd)
         super().__init__(edu_config, pico_probe_cmd=pico_probe_cmd, http_client=http_client,
             subprocess_run=subprocess_run, sleep_fn=sleep_fn, grace_s=grace_s, poll_interval_s=poll_interval_s)
-        self.billing = {}; self.raw_events = {}; self.release_by = float('inf')
+        self.billing = {}; self.raw_events = {}; self.raw_rows = {}; self.release_by = float('inf')
     def pico_billing(self, run_id, *, status=''):
         deadline = min(time.monotonic() + self.grace_s, self.release_by)
         while True:
@@ -142,9 +145,10 @@ class LiveEduLedgerClient(_DrillClient):
                 (Decimal(0) if _is_free_sandbox(e) else _amount(e['points']) for e in events),
                 Decimal(0),
             ) if known else None
+            # /v1/usage/points only tells us whether settlement finished (#1662);
+            # the raw usage_events are the only authoritative total.
             if (events and known and (status == 'failed' or (
-                    bill.get('phase') == 'settled' and bill.get('points') is not None
-                    and _amount(bill['points']) == total))):
+                    bill.get('phase') == 'settled' and bill.get('points') is not None))):
                 result.update(points=str(total), tokens_unknown=False); break
             if not self._poll(deadline) or time.monotonic() >= deadline:
                 if (not events and status in STOPPED
@@ -154,6 +158,7 @@ class LiveEduLedgerClient(_DrillClient):
         self.billing[run_id] = result; return result
     def edu_ledger(self, run_id, *, status=''):
         deadline = min(time.monotonic() + self.grace_s, self.release_by)
+        self.raw_rows.setdefault(run_id, [])
         if not self.token: self._authenticate(deadline)
         fetch_wallet_snapshot(self.cfg, self.edu_token, http_get=lambda url, **kw:
                               self._request('GET', url, edu=True, deadline=deadline, **kw))
@@ -175,15 +180,34 @@ class LiveEduLedgerClient(_DrillClient):
             if not isinstance(rows, list) or any(not isinstance(r, dict)
                     or not isinstance(r.get('pico_event_id'), str) or 'points' not in r for r in rows):
                 raise ValueError('ledger missing row fields')
-            row_ids = {r['pico_event_id'] for r in rows}
-            if (required <= row_ids <= set(ids)
-                    and all(r['points'] is not None or r['pico_event_id'] in free_sandbox_ids for r in rows)):
+            self.raw_rows[run_id] = [
+                {'pico_event_id': r['pico_event_id'], 'points': r['points']} for r in rows
+            ]
+            row_ids = [r['pico_event_id'] for r in rows]
+            unique_row_ids = set(row_ids)
+            points_valid = True
+            for r in rows:
+                if r['points'] is None:
+                    if r['pico_event_id'] not in free_sandbox_ids:
+                        points_valid = False
+                else:
+                    try: _amount(r['points'])
+                    except ValueError: points_valid = False
+            if (len(row_ids) == len(unique_row_ids)
+                    and required <= unique_row_ids <= set(ids)
+                    and points_valid):
                 total = sum(
                     (Decimal(0) if r['points'] is None else _amount(r['points']) for r in rows),
                     Decimal(0),
                 )
                 return {'points': str(total), 'tokens_unknown': False}
             if not self._poll(deadline) or time.monotonic() >= deadline: return {'points': None, 'tokens_unknown': True}
+    def run_events(self, run_id):
+        deadline = min(time.monotonic() + self.grace_s, self.release_by)
+        body = self._json(f'/v1/runs/{run_id}/events', deadline=deadline)
+        events = body.get('events') if isinstance(body, dict) else None
+        if not isinstance(events, list): raise ValueError('run events missing')  # noqa: TRY004 — external JSON protocol
+        return events
     def lifecycle(self, conversation_id, edu_config):
         validate_edu_config(edu_config)
         if edu_config != self.cfg: raise ValueError('lifecycle identity differs from ledger')
