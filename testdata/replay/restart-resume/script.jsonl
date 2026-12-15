@@ -1,0 +1,3 @@
+{"kind": "tool", "calls": [{"name": "workspace_write_file", "arguments": {"title": "notes.md", "content": "# 笔记\n断点前已写。\n", "kind": "doc"}}], "note": "先落一份 notes.md，下一轮模型调用进行中重启"}
+{"kind": "headers_only", "hold_s": 30, "note": "第二次模型调用挂住，测试触发 pico-api 正常关停"}
+{"kind": "text", "text": "已从断处接着完成，notes.md 已写好。", "note": "重启续跑后的最终回复"}
