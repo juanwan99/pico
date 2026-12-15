@@ -225,19 +225,7 @@ export function normalizeLocale(locale?: string | null): SupportedLocale {
 }
 
 export function detectInitialLanguage() {
-  const cookieLang = readCookie('lang');
-  const storedLang = readStoredLanguage();
-  const picked = cookieLang || storedLang;
-  const resolved = resolvePicoInitialLocale(picked);
-  if (resolved === PICO_DEFAULT_LOCALE) {
-    return PICO_DEFAULT_LOCALE;
-  }
-  const normalized = normalizeLocale(resolved);
-  // Product default: bare English leftover from sandbox → 简体中文
-  if (normalized === 'en') {
-    return PICO_DEFAULT_LOCALE;
-  }
-  return normalized;
+  return normalizeLocale(resolvePicoInitialLocale(readCookie('lang') || readStoredLanguage()));
 }
 
 export async function ensureLocale(locale?: string | null): Promise<SupportedLocale> {

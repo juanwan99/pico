@@ -1,7 +1,11 @@
 import { createHash } from 'crypto';
+import { readFileSync } from 'fs';
+import { resolve } from 'path';
+import { runInNewContext } from 'vm';
 import i18n, {
   changeLanguageSafely,
   detectInitialLanguage,
+  initializeI18n,
   syncDocumentLanguage,
 } from '~/locales/i18n';
 import {
@@ -17,6 +21,13 @@ import zhBrand from '~/locales/pico/zh-Hans.brand.json';
 import zhBackfill from '~/locales/pico/zh-Hans.upstream-backfill.json';
 import upstreamEn from '~/locales/en/translation.json';
 import upstreamZh from '~/locales/zh-Hans/translation.json';
+
+function runLocaleBootstrap() {
+  const html = readFileSync(resolve(__dirname, '../../../index.html'), 'utf8');
+  const page = new DOMParser().parseFromString(html, 'text/html');
+  const script = Array.from(page.scripts).find((s) => s.text.includes("getItem('lang')"));
+  runInNewContext(script!.text, { localStorage, document, console });
+}
 
 const canonicalDigest = (table: object) => {
   const hash = createHash('sha256');
@@ -36,6 +47,7 @@ const PRE_MIGRATION_EN_ACTIVE_DIGEST =
 describe('Pico i18n overlay', () => {
   afterEach(() => {
     window.localStorage.clear();
+    document.cookie = 'lang=; max-age=0; path=/';
   });
 
   it('merges overlay layers with brand priority over upstream and backfill', () => {
@@ -103,8 +115,8 @@ describe('Pico i18n overlay', () => {
     expect(resolvePicoInitialLocale(null)).toBe('zh-Hans');
     expect(resolvePicoInitialLocale('')).toBe('zh-Hans');
     expect(resolvePicoInitialLocale('en')).toBe('zh-Hans');
-    expect(resolvePicoInitialLocale('en-US')).toBe('zh-Hans');
-    expect(resolvePicoInitialLocale('en_GB')).toBe('zh-Hans');
+    expect(resolvePicoInitialLocale('en-US')).toBe('en-US');
+    expect(resolvePicoInitialLocale('en_GB')).toBe('en_GB');
     expect(resolvePicoInitialLocale('fr')).toBe('fr');
     expect(resolvePicoInitialLocale('zh-CN')).toBe('zh-CN');
 
@@ -119,7 +131,46 @@ describe('Pico i18n overlay', () => {
     expect(detectInitialLanguage()).toBe('zh-Hans');
 
     window.localStorage.setItem('lang', JSON.stringify('en-US'));
-    expect(detectInitialLanguage()).toBe('zh-Hans');
+    expect(detectInitialLanguage()).toBe('en');
+  });
+
+  it.each(['en-US', 'en-GB', 'en_AU'])('keeps explicit %s across a refresh', async (locale) => {
+    localStorage.setItem('lang', JSON.stringify(locale));
+    document.cookie = `lang=${locale}; path=/`;
+    runLocaleBootstrap();
+    expect(localStorage.getItem('lang')).toBe(JSON.stringify(locale));
+    expect(document.cookie).toContain(`lang=${locale}`);
+    await expect(initializeI18n()).resolves.toBe('en');
+    expect(i18n.t('com_ui_task_input_placeholder')).toBe(enOverride.com_ui_task_input_placeholder);
+  });
+
+  it('keeps an explicit language cookie when local storage is empty', async () => {
+    document.cookie = 'lang=en-US; path=/';
+    runLocaleBootstrap();
+    await expect(initializeI18n()).resolves.toBe('en');
+  });
+
+  it.each([null, 'en', '"en"'])('boots in Chinese for stored %p', async (stored) => {
+    if (stored !== null) {
+      localStorage.setItem('lang', stored);
+    }
+    runLocaleBootstrap();
+    await expect(initializeI18n()).resolves.toBe('zh-Hans');
+    expect(localStorage.getItem('lang')).toBe('"zh-Hans"');
+  });
+
+  it('reports quota failures at boot and initialization while keeping Chinese in memory', async () => {
+    const error = new DOMException('Storage full', 'QuotaExceededError');
+    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw error;
+    });
+    runLocaleBootstrap();
+    await expect(initializeI18n()).resolves.toBe('zh-Hans');
+    expect(i18n.language).toBe('zh-Hans');
+    expect(localStorage.getItem('lang')).toBeNull();
+    expect(log).toHaveBeenNthCalledWith(1, expect.any(String), error);
+    expect(log).toHaveBeenNthCalledWith(2, expect.any(String), error);
   });
 
   it('persists only the product default without clobbering explicit choices', () => {

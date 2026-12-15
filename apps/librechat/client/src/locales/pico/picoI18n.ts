@@ -22,21 +22,9 @@ export const picoTranslationZhHans = {
   ...picoZhHansBrand,
 };
 
-const BARE_ENGLISH_LOCALES = new Set(['en', 'en-us', 'en-gb']);
-
-/**
- * Prefer an explicit user choice; otherwise Pico ships in Simplified Chinese.
- * Sandbox / Playwright often leave bare `en` — treat it as unset for product.
- */
+/** Check before normalization: the English selector saves en-US, not bare en. */
 export function resolvePicoInitialLocale(candidate?: string | null): string {
-  if (!candidate) {
-    return PICO_DEFAULT_LOCALE;
-  }
-  const normalized = String(candidate).replace(/_/g, '-').toLowerCase();
-  if (BARE_ENGLISH_LOCALES.has(normalized)) {
-    return PICO_DEFAULT_LOCALE;
-  }
-  return String(candidate);
+  return !candidate || candidate === 'en' ? PICO_DEFAULT_LOCALE : candidate;
 }
 
 /** Persist the product default so the next visit stays Chinese. */
@@ -46,11 +34,11 @@ export function persistPicoDefaultLocale(initialLanguage: string): void {
   }
   try {
     const raw = localStorage.getItem('lang');
-    if (!raw || raw === '"en"' || raw === 'en') {
+    if (!raw || raw === '""' || raw === '"en"' || raw === 'en') {
       localStorage.setItem('lang', JSON.stringify(PICO_DEFAULT_LOCALE));
     }
-  } catch {
-    /* Storage can throw in private mode; the in-memory default still applies. */
+  } catch (error) {
+    console.error('[i18n] Failed to persist the default language', error);
   }
 }
 

@@ -248,3 +248,88 @@ Batch coverage: 6/6 upstream files (2 restored verbatim, 4 retain thin Pico call
 - `client/src/locales/pico/en.override.json` — 3 active Pico English keys + `com_nav_stop_generating` (4 entries).
 - `client/src/locales/pico/picoI18n.ts` — `PICO_DEFAULT_LOCALE`, merged `picoTranslationEn` / `picoTranslationZhHans` (`{ ...upstream, ...backfill, ...brand }`), and helpers `resolvePicoInitialLocale`, `persistPicoDefaultLocale`, `syncPicoDocumentLanguage`.
 - Tests: `client/src/utils/__tests__/picoI18nOverlay.spec.ts`.
+
+---
+
+## 1a reconciliation against the first import (`#1689`, Refs `#1669`)
+
+At `6994de56`, 129 paths from the first import differed, including `package-lock.json`.
+Since then 13 paths returned to the imported version and three gained changes
+(`client/src/@types/i18next.d.ts`, `client/src/hooks/useLocalize.ts` and
+`client/src/components/Messages/Content/__tests__/Error.spec.tsx`).
+The 1a ledger covers all 118 remaining non-lock paths (114 modified, four deleted).
+To repeat the check, compare `git diff --name-only --diff-filter=MD 19be8f60 -- apps/librechat/`
+with the first column of all tables, stripping the directory prefix and excluding the lockfile.
+The following entries complete the earlier batches. Paths refer to the first import.
+
+### Server, sign-in and uploads
+
+| Upstream file (`apps/librechat/...`) | Change to account for during 1b |
+| --- | --- |
+| `.env.example` | MongoDB example port. |
+| `api/server/index.js` | Demo user seed, chat size limit and Pico API and public routes. |
+| `api/server/routes/index.js` | Export the Pico router. |
+| `api/server/routes/agents/chat.js` | Apply `picoChatSizeLimit` to agent chat. |
+| `api/server/controllers/agents/client.js` | Register and unregister the active stream with `picoSteer` and deliver queued steers in order. |
+| `api/server/controllers/agents/steer.js` | Forward accepted steers to the running turn. |
+| `api/server/routes/auth.js` | Register the school SSO ticket handler. |
+| `api/server/services/AuthService.js` | Allow SSO to opt into Lax cookies while retaining Strict for password login. |
+| `api/server/services/AuthService.spec.js` | Check both sign-in cookie modes. |
+| `api/server/services/Files/process.js` | Pass composer uploads to `picoOfficeIngest` before temporary files disappear. |
+| `api/server/services/Files/process.spec.js` | Check attachment path and original filename passed to ingestion. |
+| `api/server/utils/fallback.js` | Exclude document and archive requests from the HTML fallback. |
+
+### Messages, streaming and navigation
+
+| Upstream file (`apps/librechat/...`) | Change to account for during 1b |
+| --- | --- |
+| `client/src/components/Chat/Messages/Content/ContentParts.tsx` | Render thinking and latest run steps in `PicoThinkingChain`, separate from reply text. |
+| `client/src/components/Chat/Messages/Content/__tests__/ContentParts.test.tsx` | Check the thinking chain and separation of THINK parts. |
+| `client/src/components/Chat/Messages/Content/MessageContent.tsx` | Strip Pico control markers from displayed user text. |
+| `client/src/components/Chat/Messages/Content/markdownConfig.ts` | Load KaTeX styles and copy support with Markdown. |
+| `client/src/components/Chat/Messages/HoverButtons.tsx` | Simplify message actions and restrict editing to user messages. |
+| `client/src/components/Chat/Messages/Message.tsx` | Render `TurnPointsFooter`. |
+| `client/src/components/Chat/Messages/MessageParts.tsx` | Render turn points and adjust avatar layout for multipart messages. |
+| `client/src/components/Chat/Messages/MessageIcon.tsx` | Use `WeiyujiMark` for assistant messages and the user icon for teachers. |
+| `client/src/components/Chat/Messages/__tests__/MessageIcon.render.test.tsx` | Check assistant branding and user icons. |
+| `client/src/components/Chat/Messages/SearchMessage.tsx` | Format assistant names with `picoAssistantLabel`. |
+| `client/src/components/Chat/Messages/ui/MessageRender.tsx` | Apply Pico typography and keep the sender heading for screen readers. |
+| `client/src/components/Messages/Content/Error.tsx` | Use `humanizeChatErrorText` for teacher-facing stream errors. |
+| `client/src/components/Messages/Content/__tests__/Error.spec.tsx` | Check interrupted replies and error wording. |
+| `client/src/components/Messages/ContentRender.tsx` | Adjust the avatar container. |
+| `client/src/components/Messages/MessageContent.tsx` | Include turn points in this rendering path too. |
+| `client/src/hooks/Endpoint/Icons.tsx` | Map OpenAI and Azure icons to `WeiyujiMark`. |
+| `client/src/hooks/Endpoint/UnknownIcon.tsx` | Use the branded OpenAI icon asset. |
+| `client/src/hooks/Messages/useMessageActions.tsx` | Format assistant labels for message actions. |
+| `client/src/hooks/Messages/useSubmitMessage.ts` | Bind project, workspace, expert and membership context and handle pending conversation IDs. |
+| `client/src/hooks/Messages/__tests__/useSubmitMessage.spec.ts` | Check project scope, sensitive bindings and membership markers. |
+| `client/src/hooks/SSE/useEventHandlers.ts` | Derive and persist first-turn titles while preserving named conversations. |
+| `client/src/hooks/SSE/__tests__/useEventHandlers.spec.ts` | Check automatic titles and teacher edits. |
+| `client/src/hooks/SSE/useResumableSSE.ts` | Persist first-message titles during optimistic updates and show readable stream startup errors. |
+| `client/src/hooks/SSE/__tests__/useResumableSSE.spec.ts` | Mock title updates and check the extracted error text. |
+| `client/src/components/Chat/Menus/Bookmarks/BookmarkMenuItems.tsx` | Deleted from the chat menu. |
+| `client/src/hooks/Nav/useUnifiedSidebarLinks.ts` | Deleted from sidebar navigation. |
+| `e2e/specs/mock/conversation-management.spec.ts` | Check conversation menu actions, pinning and archiving. |
+
+### Workspace packages and build
+
+| Upstream file (`apps/librechat/...`) | Change to account for during 1b |
+| --- | --- |
+| `package.json` | Workspace dependencies for telemetry, animation, virtual lists and log rotation. |
+| `client/package.json` | Vite version and legacy browser plugin. |
+| `packages/api/src/endpoints/openai/llm.ts` | Forward enabled `pico_plan` through `modelKwargs`. |
+| `packages/api/src/endpoints/openai/llm.spec.ts` | Check placement and omission of the plan flag. |
+| `packages/api/src/utils/env.ts` | Retain school identity in the safe user and resolve the Pico membership header. |
+| `packages/api/src/utils/env.spec.ts` | Check membership resolution with and without SSO. |
+| `packages/api/src/utils/files.ts` | Preserve Chinese ledger ingestion errors. |
+| `packages/api/src/utils/files.spec.ts` | Check upload error wording. |
+| `packages/client/src/components/DataTable/DataTable.tsx` | Support client sorting, sorted virtual rows and a custom empty state. |
+| `packages/client/src/components/DataTable/DataTable.types.ts` | Expose `manualSorting` and `emptyState`. |
+| `packages/client/src/components/DataTable/DataTableComponents.tsx` | Export the row component used for client sorting. |
+| `packages/client/src/components/DropdownPopup.tsx` | Use menu item IDs as test selectors. |
+| `packages/client/src/components/index.ts` | Export `DataTableV2` and `TableColumn`. |
+| `packages/data-provider/src/config.ts` | Recognize Pico vision models. |
+| `packages/data-provider/src/createPayload.ts` | Prefix payload text with the selected Pico skill marker. |
+| `packages/data-provider/src/schemas.ts` | Carry the optional per-turn `pico_plan` flag. |
+| `packages/data-schemas/src/schema/user.ts` | Store school and membership IDs with a partial unique membership index. |
+| `packages/data-schemas/src/types/user.ts` | Declare the two optional school identity fields. |

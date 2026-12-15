@@ -6,14 +6,15 @@
       /* Pico: product default locale = 简体中文 */
       (function () {
         try {
-          var raw = localStorage.getItem('lang');
-          var lang = raw;
-          try { lang = raw ? JSON.parse(raw) : null; } catch (e) { lang = raw; }
-          if (!lang || lang === 'en' || lang === 'en-US' || lang === 'en-GB') {
+          var cookie = document.cookie.match(/(?:^|;\s*)lang=([^;]*)/);
+          var lang = (cookie && cookie[1]) || localStorage.getItem('lang');
+          if (!lang || lang === '""' || lang === 'en' || lang === '"en"') {
             localStorage.setItem('lang', JSON.stringify('zh-Hans'));
             document.cookie = 'lang=zh-Hans;path=/;max-age=31536000;SameSite=Lax';
           }
-        } catch (e) {}
+        } catch (error) {
+          console.error('[i18n] Failed to set the default language at startup', error);
+        }
       })();
     </script>
 
