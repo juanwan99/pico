@@ -1,0 +1,76 @@
+# Upstream
+
+Source: https://github.com/danny-avila/LibreChat
+
+- Repository: `danny-avila/LibreChat`
+- First import base in this repo: `19be8f60` (closest upstream commit: `f7bc50ae5b752e50fab7f97ee00531ca1264ea05`, 2026-07-28, v0.8.7 lineage)
+- Planned upgrade target (1b): v0.8.9 `d4e85d2205c78413ee27d631d7e3b7313556f21d` (2026-11-17)
+
+This ledger records every Pico modification to upstream LibreChat files, the call sites retained for 1b rebasing, and the matching upstream locations in v0.8.9. Batches ②–⑤ append new sections below.
+
+---
+
+## Batch 1a-①: Composer & Input (`#1670`, Refs `#1669`)
+
+Scope paths checked against `19be8f60`:
+`client/src/components/Chat/Input/`, `client/src/hooks/Input/`, `client/src/hooks/Files/`, `client/src/utils/files.ts`, `client/src/utils/index.ts`.
+
+### 1. Upstream files retaining Pico call sites
+
+| Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
+| --- | --- | --- | --- |
+| `client/src/components/Chat/Input/ChatForm.tsx` | Calls `usePicoComposer(...)`, renders `<PicoComposerToolbar>` slot, keeps one-row composer layout (`data-testid="composer-one-row"`), removes `BadgeRow` / `AudioRecorder` / `TokenUsage` (see config audit below), forwards `conversation?.pico_plan` and `stableSetConversation` in `ChatFormWrapper`. | `client/src/hooks/Pico/usePicoComposer.ts`, `client/src/components/Chat/Input/ComposerPlusMenu.tsx` | `client/src/components/Chat/Input/ChatForm.tsx` (check `packages/chat` split during 1b) |
+| `client/src/hooks/Input/useTextarea.ts` | Replaces inline `handlePaste` + document capture listener with single `usePicoPaste(...)` call. | `client/src/hooks/Pico/usePicoPaste.ts` | `client/src/hooks/Input/useTextarea.ts` |
+| `client/src/hooks/Files/useFileHandling.ts` | Calls `applyPicoUploadForm(...)` in `startUpload` (replaces upstream `if (!agent_id)` block), calls `shouldShortCircuitAgentUpload(agent_id, formData)` + trailing `refetchQueries` in `onSuccess`, sets `filename: originalFile.name` on `initialExtendedFile`. | `client/src/utils/picoUploadForm.ts`, `client/src/utils/picoPendingConvo.ts` | `client/src/hooks/Files/useFileHandling.ts` |
+| `client/src/hooks/Files/useDragHelpers.ts` | Replaces `options.length === 0 / 1` branch with `resolveUploadRoute(item.files, options)` (unchanged in 1a-①; already a thin call site). | `client/src/utils/picoUploadRoute.ts` | `client/src/hooks/Files/useDragHelpers.ts` |
+| `client/src/utils/index.ts` | Re-exports `./pasteFiles`, `./picoUploadRoute`, and `getSsoLoginMessage`. | `client/src/utils/pasteFiles.ts`, `client/src/utils/picoUploadRoute.ts`, `client/src/utils/getSsoLoginMessage.ts` | `client/src/utils/index.ts` |
+
+### 2. Small icon / marker tweaks left in place for 1b (not touched in 1a-①)
+
+| Upstream file (`apps/librechat/...`) | Retained diff | Upstream v0.8.9 location & 1b notes |
+| --- | --- | --- |
+| `client/src/components/Chat/Input/Files/FileRow.tsx` | Adds `data-testid="composer-attached-file"` and `data-filename` on attachment chip wrapper (`+2/-0`). | `client/src/components/Chat/Input/Files/FileRow.tsx` |
+| `client/src/components/Chat/Input/CollapseChat.tsx` | Replaces `lucide-react` chevron icons with `<PicoIcon name="chevron" />` (`+6/-6`). | Moved to `packages/chat/src/components/composer/CollapseChat.tsx` in v0.8.9 — re-apply icon swap there during 1b. |
+| `client/src/components/Chat/Input/SendButton.tsx` | Replaces `SendIcon` + pill styling with `<PicoIcon name="arrow-up" />` and Pico tokens (`+4/-5`). | Removed/migrated into `packages/chat` in v0.8.9 — port button slot during 1b. |
+| `client/src/components/Chat/Input/StopButton.tsx` | Replaces inline SVG with `<PicoIcon name="stop" />`, adds `title` and clarifying comment (`+10/-13`). | Removed/migrated into `packages/chat` in v0.8.9 — port stop button slot during 1b. |
+| `client/src/components/Chat/Input/DuringRunSendButton.tsx` | Replaces `SendIcon` and `lucide-react` (`Zap`/`Clock`/`OctagonPause`) with `<PicoIcon>` (`+6/-9`). | Removed/migrated into `packages/chat` in v0.8.9 — port during-run menu icons during 1b. |
+
+### 3. Upstream files restored to `19be8f60` verbatim (`0/0` diff)
+
+| Upstream file (`apps/librechat/...`) | Reason restored | Upstream v0.8.9 notes |
+| --- | --- | --- |
+| `client/src/components/Chat/Input/Files/AttachFileChat.tsx` | Dead code (unrendered; replaced by `ComposerPlusMenu` / `useComposerAttachInput`). Companion test `utils/__tests__/picoAttachFileChat.spec.tsx` deleted. | Removed/migrated into `packages/chat` in v0.8.9. |
+| `client/src/components/Chat/Input/Files/AttachFileMenu.tsx` | Dead code (only referenced by unrendered `AttachFileChat`). Dead i18n key `com_ui_attach_file_options` removed from `locales/zh-Hans/translation.json`. | Removed/migrated into `packages/chat` in v0.8.9. |
+| `client/src/components/Chat/Input/Files/__tests__/AttachFileChat.spec.tsx` | Test for dead `AttachFileChat`. | Removed/migrated in v0.8.9. |
+| `client/src/components/Chat/Input/ToolsDropdown.tsx` | Dead code (only referenced by unrendered `BadgeRow`). Dead i18n key `com_ui_tools_options` removed from `locales/zh-Hans/translation.json`. | Removed/migrated into `packages/chat` in v0.8.9. |
+| `client/src/hooks/Files/__tests__/useFileHandling.test.ts` | Pico upload assertions moved to `client/src/utils/__tests__/picoUploadForm.spec.ts`. Two upstream assertions (`does not enter assistants upload path when override is agents` expecting `message_file === null`, and `falls back to "default" when no conversation endpoint and no override` expecting `conversationId === null`) intentionally contradict Pico upload behavior; upstream jest is outside CI. | Keep upstream verbatim on 1b upgrade. |
+| `client/src/utils/files.ts` | `UploadRouteDecision` and `resolveUploadRoute` moved to `client/src/utils/picoUploadRoute.ts` and re-exported from `client/src/utils/index.ts`. | Keep upstream verbatim on 1b upgrade. |
+
+### 4. Upstream files deleted prior to 1a-① (recorded for completeness)
+
+| Upstream file (`apps/librechat/...`) | Status vs `19be8f60` | Notes |
+| --- | --- | --- |
+| `client/src/components/Chat/Input/ActiveSetting.tsx` | Deleted (`4f353f97`) | Unused upstream input header setting component removed in product cleanup. |
+| `client/src/components/Chat/Input/HeaderOptions.tsx` | Deleted (`4f353f97`) | Unused upstream model/preset header options removed in product cleanup. |
+
+### 5. Pico-owned files in this area (not upstream)
+
+- `client/src/components/Chat/Input/ComposerPlusMenu.tsx` — `ComposerModeSwitch`, `ComposerPlanToggle`, `useComposerAttachInput`, `PicoComposerToolbar` (plus archived `ComposerMyEndpointBadge`).
+- `client/src/components/Chat/Input/WorkspaceSelector.tsx` — Pico workspace selector (`035a9648`).
+- `client/src/hooks/Pico/usePicoComposer.ts` — Composer state (`materials`, `picoMode`, `picoPlanOn`, `applyPicoMode`, `applyPicoPlan`, `NEW_CONVO` reset, `attach`).
+- `client/src/hooks/Pico/usePicoPaste.ts` — Clipboard file/text paste handler and document capture-phase listener.
+- `client/src/utils/picoUploadRoute.ts` — Single-destination upload route resolver (`resolveUploadRoute`).
+- `client/src/utils/picoUploadForm.ts` — Lazy `pending_*` conversation binding, default `message_file='true'`, and agent upload `onSuccess` short-circuit rule.
+- Tests: `client/src/hooks/Pico/__tests__/usePicoComposer.spec.tsx`, `client/src/hooks/Pico/__tests__/usePicoPaste.spec.tsx`, `client/src/utils/__tests__/picoUploadForm.spec.ts`, `client/src/utils/__tests__/picoResolveUploadRoute.spec.ts`.
+
+### 6. Audit notes (upstream config switches & upload metadata)
+
+- **`BadgeRow` / `AudioRecorder` / `TokenUsage` in `ChatForm.tsx`**:
+  - `BadgeRow`: Upstream `hideBadgeRow` only exists on `modelSpecs.list[]` entries (Pico does not define `modelSpecs`), and `BadgeRow.tsx` still mounts `<BadgeRowProvider>`, a wrapper `<div>`, and `<ToolDialogs />` even when `showEphemeralBadges={false}`. Kept removed in `ChatForm.tsx`.
+  - `AudioRecorder`: Controlled by Recoil `store.speechToText`, which defaults to `true` via `atomWithLocalStorage('speechToText', true)` and can be re-enabled from settings/localStorage. Kept removed in `ChatForm.tsx`.
+  - `TokenUsage`: Upstream checks `startupConfig?.interface?.contextUsage === false` (defaults to `true` in `packages/data-provider/src/config.ts`). Current `librechat.yaml` and `e2e/config/librechat.e2e.yaml` do not set `interface.contextUsage: false` and are outside this card's scope; restoring `<TokenUsage />` here would expose the meter unexpectedly. Kept removed for now; can return to upstream once `interface.contextUsage: false` is set in config during 1b.
+- **Why `useFileHandling.ts` cannot use `additionalMetadata` alone**:
+  1. `additionalMetadata` is built at render time, whereas `ensurePendingConvoId()` must run lazily on actual upload so `/c/new` never writes `sessionStorage['pico:pendingConvo']` before a file is uploaded.
+  2. Drag-and-drop (`useDragHelpers.ts`) and paste (`usePicoPaste.ts`) go through `useFileUploadRouter.ts` -> parameterless `useFileHandling()`, without passing `additionalMetadata` or reading `isTemporary`.
+  3. `message_file='true'` depends on per-file `tool_resource == null` (even when `agent_id` is present) and must be omitted when `tool_resource` is set; `additionalMetadata` cannot vary per file or suppress upstream `if (!agent_id)`.
+  4. `onSuccess` needs `formData.get('message_file') === 'true'` to keep agent message attachments updating chip progress, and `initialExtendedFile` needs `filename: originalFile.name` immediately.
