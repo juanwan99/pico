@@ -304,9 +304,10 @@ export async function changeLanguageSafely(locale?: string | null) {
 }
 
 export async function initializeI18n() {
-  const initialLanguage = detectInitialLanguage();
+  const choice = resolvePicoInitialLocale();
+  persistPicoDefaultLocale(choice);
+  const initialLanguage = normalizeLocale(choice);
   await changeLanguageSafely(initialLanguage);
-  persistPicoDefaultLocale(initialLanguage);
   return initialLanguage;
 }
 

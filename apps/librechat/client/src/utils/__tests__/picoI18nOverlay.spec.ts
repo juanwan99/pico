@@ -3,8 +3,9 @@ import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { runInNewContext } from 'vm';
 import { createElement } from 'react';
-import { RecoilRoot } from 'recoil';
-import { fireEvent, render } from '@testing-library/react';
+import { RecoilRoot, useRecoilState } from 'recoil';
+import { act, fireEvent, render, renderHook } from '@testing-library/react';
+import language from '~/store/language';
 import { LangSetting } from '~/components/Nav/Settings/controls';
 import i18n, {
   changeLanguageSafely,
@@ -175,7 +176,8 @@ describe('Pico i18n overlay', () => {
     ['en', 'en-US', 'en-US', 'en'],
     ['fr-FR', 'en', 'fr-FR', 'fr'],
     ['en-US', 'fr-FR', 'en-US', 'en'],
-    ['zh-Hans', 'fr-FR', 'zh-Hans', 'zh-Hans'],
+    ['zh-Hans', 'fr-FR', 'fr-FR', 'fr'],
+    ['en-US', 'zh-Hans', 'en-US', 'en'],
   ])(
     'resolves cookie %s and storage %s consistently on refresh',
     async (cookie, stored, choice, locale) => {
@@ -193,8 +195,9 @@ describe('Pico i18n overlay', () => {
         expect(lang).toBe(choice);
       });
       await expect(initializeI18n()).resolves.toBe(locale);
-      expect(localStorage.getItem('lang')).toBe(stored === null ? null : JSON.stringify(stored));
-      expect(document.cookie).toContain(`lang=${cookie}`);
+      const saved = !stored || stored === 'en' || stored === 'zh-Hans' ? choice : stored;
+      expect(localStorage.getItem('lang')).toBe(JSON.stringify(saved));
+      expect(document.cookie).toContain(`lang=${cookie === 'en' || cookie === 'zh-Hans' ? choice : cookie}`);
     },
   );
 
@@ -232,12 +235,56 @@ describe('Pico i18n overlay', () => {
     await expect(initializeI18n()).resolves.toBe('zh-Hans');
     expect(document.cookie).toContain('lang=zh-Hans');
     expect(log).toHaveBeenCalledWith(expect.any(String), error);
+    expect(log).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps the settings language and cookie when a Recoil write exceeds quota', () => {
+  it('warns once per blocked source when Recoil and i18n start together', async () => {
+    const log = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const blockedCookie = new DOMException('Cookies blocked', 'SecurityError');
+    const blockedStorage = new DOMException('Storage blocked', 'SecurityError');
+    jest.spyOn(document, 'cookie', 'get').mockImplementation(() => {
+      throw blockedCookie;
+    });
+    jest.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw blockedStorage;
+    });
+    await jest.isolateModulesAsync(async () => {
+      const { snapshot_UNSTABLE } = await import('recoil');
+      const { default: language } = await import('~/store/language');
+      const { initializeI18n } = await import('~/locales/i18n');
+      expect(snapshot_UNSTABLE().getLoadable(language.lang).valueOrThrow()).toBe('zh-Hans');
+      await expect(initializeI18n()).resolves.toBe('zh-Hans');
+    });
+    expect(log).toHaveBeenCalledWith(expect.any(String), blockedCookie);
+    expect(log).toHaveBeenCalledWith(expect.any(String), blockedStorage);
+    expect(log).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a Recoil selection in storage when writing its cookie fails', async () => {
+    document.cookie = 'lang=zh-Hans; path=/';
+    const error = new DOMException('Cookies blocked', 'SecurityError');
+    const log = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const cookie = jest.spyOn(document, 'cookie', 'set').mockImplementation(() => {
+      throw error;
+    });
+    const { result } = renderHook(() => useRecoilState(language.lang), { wrapper: RecoilRoot });
+    act(() => result.current[1]('en-US'));
+    expect(result.current[0]).toBe('en-US');
+    expect(localStorage.getItem('lang')).toBe('"en-US"');
+    expect(cookie).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(expect.any(String), error);
+    cookie.mockRestore();
+    await expect(initializeI18n()).resolves.toBe('en');
+    expect(document.cookie).toContain('lang=en-US');
+  });
+
+  it('keeps the settings language and cookie when a Recoil write exceeds quota', async () => {
     const error = new DOMException('Storage full', 'QuotaExceededError');
     const log = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
-    jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    localStorage.setItem('lang', '"zh-Hans"');
+    const cookie = jest.spyOn(document, 'cookie', 'set');
+    const write = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw error;
     });
     const view = render(createElement(RecoilRoot, null, createElement(LangSetting)));
@@ -245,6 +292,13 @@ describe('Pico i18n overlay', () => {
     expect(view.getByRole('button').textContent).toBe('fr-FR');
     expect(document.cookie).toContain('lang=fr-FR');
     expect(log).toHaveBeenCalledWith(expect.any(String), error);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(cookie).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
+    write.mockRestore();
+    await expect(initializeI18n()).resolves.toBe('fr');
+    expect(localStorage.getItem('lang')).toBe('"fr-FR"');
+    expect(cookie).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -301,6 +355,12 @@ describe('Pico i18n overlay', () => {
     expect(document.cookie).toContain('lang=zh-Hans');
     expect(log).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalledWith(expect.any(String), error);
+    write.mockRestore();
+    const cookie = jest.spyOn(document, 'cookie', 'set');
+    await expect(initializeI18n()).resolves.toBe('zh-Hans');
+    expect(localStorage.getItem('lang')).toBe('"zh-Hans"');
+    expect(cookie).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the stored and in-memory default when the cookie write fails', async () => {
@@ -316,6 +376,12 @@ describe('Pico i18n overlay', () => {
     expect(cookie).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalledWith(expect.any(String), error);
+    cookie.mockRestore();
+    const write = jest.spyOn(Storage.prototype, 'setItem');
+    await expect(initializeI18n()).resolves.toBe('zh-Hans');
+    expect(document.cookie).toContain('lang=zh-Hans');
+    expect(write).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledTimes(1);
   });
 
   it('persists only the product default without clobbering explicit choices', () => {

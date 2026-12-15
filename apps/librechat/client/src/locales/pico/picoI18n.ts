@@ -28,11 +28,21 @@ function preferredLocale(value: string | undefined) {
   return value && value !== 'en' ? value : undefined;
 }
 
+// Recoil and i18next both resolve the initial language on the same page.
+const reportedReadFailures = new Set<string>();
+
+function reportReadFailure(source: string, error: unknown) {
+  if (!reportedReadFailures.has(source)) {
+    reportedReadFailures.add(source);
+    console.warn(`[i18n] Failed to read the language from ${source}`, error);
+  }
+}
+
 function readCookieLocale() {
   try {
     return preferredLocale(Cookies.get('lang'));
   } catch (error) {
-    console.warn('[i18n] Failed to read the language cookie', error);
+    reportReadFailure('cookie', error);
     return null;
   }
 }
@@ -45,17 +55,24 @@ function readStoredLocale() {
     // Recoil stores JSON-quoted language tags. Older values can be plain tags.
     return preferredLocale(localStorage.getItem('lang')?.replace(/^"(.*)"$/, '$1'));
   } catch (error) {
-    console.warn('[i18n] Failed to read the language from localStorage', error);
+    reportReadFailure('localStorage', error);
     return null;
   }
 }
 
-export function resolvePicoInitialLocale(): string {
-  const locale = readCookieLocale() ?? readStoredLocale();
-  return locale?.replace(/_/g, '-') ?? PICO_DEFAULT_LOCALE;
+function readPreferredLocale() {
+  const cookie = readCookieLocale();
+  const stored = readStoredLocale();
+  // A previous partial write can leave the product default beside an explicit choice.
+  const choice = cookie && cookie !== PICO_DEFAULT_LOCALE ? cookie : stored ?? cookie;
+  return choice?.replace(/_/g, '-');
 }
 
-export function storePicoLocale(locale: string): void {
+export function resolvePicoInitialLocale(): string {
+  return readPreferredLocale() ?? PICO_DEFAULT_LOCALE;
+}
+
+function writeLocalLocale(locale: string) {
   try {
     localStorage.setItem('lang', JSON.stringify(locale));
   } catch (error) {
@@ -63,26 +80,35 @@ export function storePicoLocale(locale: string): void {
   }
 }
 
-/** Persist the product default so the next visit stays Chinese. */
-export function persistPicoDefaultLocale(initialLanguage: string): void {
-  if (initialLanguage !== PICO_DEFAULT_LOCALE) {
-    return;
+function writeCookieLocale(locale: string) {
+  try {
+    Cookies.set('lang', locale, { expires: 365, sameSite: 'Lax' });
+  } catch (error) {
+    console.warn('[i18n] Failed to set the language cookie', error);
   }
+}
+
+export function writeStoredLocale(locale: string): void {
+  writeLocalLocale(locale);
+  // The upstream language selectors also set the cookie before Recoil commits.
+  if (readCookieLocale() !== locale) {
+    writeCookieLocale(locale);
+  }
+}
+
+/** Fill missing preferences, including a stale default left by a partial save. */
+export function persistPicoDefaultLocale(initialLanguage: string): void {
   const cookie = readCookieLocale();
   const stored = readStoredLocale();
-  const choice = cookie ?? stored;
-  if (choice && choice !== PICO_DEFAULT_LOCALE) {
+  const isExplicit = (value: string | null | undefined) => value && value !== PICO_DEFAULT_LOCALE;
+  if (initialLanguage === PICO_DEFAULT_LOCALE && (isExplicit(cookie) || isExplicit(stored))) {
     return;
   }
-  if (stored === undefined) {
-    storePicoLocale(PICO_DEFAULT_LOCALE);
+  if (stored === undefined || (stored === PICO_DEFAULT_LOCALE && stored !== initialLanguage)) {
+    writeLocalLocale(initialLanguage);
   }
-  if (cookie === undefined && typeof document !== 'undefined') {
-    try {
-      document.cookie = `lang=${PICO_DEFAULT_LOCALE};path=/;max-age=31536000;SameSite=Lax`;
-    } catch (error) {
-      console.warn('[i18n] Failed to set the default language cookie', error);
-    }
+  if (cookie === undefined || (cookie === PICO_DEFAULT_LOCALE && cookie !== initialLanguage)) {
+    writeCookieLocale(initialLanguage);
   }
 }
 
