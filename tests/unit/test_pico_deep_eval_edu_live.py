@@ -95,9 +95,9 @@ def test_unknown_events(env, change, direct):
     env.events[0].update(change)
     if not direct: assert env.client.pico_billing('run')['tokens_unknown']
     assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
-@pytest.mark.parametrize('points,phase', [('0.4', 'settled'), (None, 'pending'), ('0.3', 'live')])
-def test_unknown_points_view(env, points, phase):
-    env.points, env.phase = points, phase; assert env.client.pico_billing('run')['points'] is None
+@pytest.mark.parametrize('points,phase,expected', [('0.4', 'settled', '0.3'), (None, 'pending', None), ('0.3', 'live', None)])
+def test_unknown_points_view(env, points, phase, expected):
+    env.points, env.phase = points, phase; assert env.client.pico_billing('run')['points'] == expected
 @pytest.mark.parametrize('rows', [[], [{'pico_event_id': 'event-a', 'points': '0.1'}],
     [{'pico_event_id': 'event-a', 'points': None}, {'pico_event_id': 'event-b', 'points': '0.2'}]])
 def test_missing_ledger_never_zero(env, rows):
@@ -472,6 +472,43 @@ def test_only_free_sandbox_rejects_unsettled_or_nonzero_points_view(env, points,
          'tokens_unknown': True, 'estimated': False},
     ]
     env.points, env.phase = points, phase
-    assert env.client.pico_billing('run') == {
-        'points': None, 'tokens_unknown': True, 'pico_event_ids': ['sb-free'],
-    }
+    if phase == 'settled' and points is not None:
+        assert env.client.pico_billing('run') == {
+            'points': '0', 'tokens_unknown': False, 'pico_event_ids': ['sb-free'],
+        }
+    else:
+        assert env.client.pico_billing('run') == {
+            'points': None, 'tokens_unknown': True, 'pico_event_ids': ['sb-free'],
+        }
+
+
+def test_duplicate_raw_event_id_and_ledger_row_fail_closed(env):
+    env.events = [dict(env.events[0]), {**env.events[1], 'id': env.events[0]['id']}]
+    with pytest.raises(ValueError, match='duplicate'):
+        env.client.pico_billing('run')
+    env.events = [
+        {'id': 'event-a', 'points': '0.1', 'tokens_unknown': False, 'estimated': False},
+        {'id': 'event-b', 'points': '0.2', 'tokens_unknown': False, 'estimated': False},
+    ]
+    env.rows = [
+        {'pico_event_id': 'event-a', 'points': '0.1'},
+        {'pico_event_id': 'event-a', 'points': '0.1'},
+        {'pico_event_id': 'event-b', 'points': '0.2'},
+    ]
+    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
+    assert len(env.client.raw_rows['run']) == 3
+
+
+def test_nonfinite_ledger_points_fail_closed(env):
+    env.events = [{'id': 'event-a', 'points': '0.1', 'tokens_unknown': False, 'estimated': False}]
+    env.rows = [{'pico_event_id': 'event-a', 'points': 'NaN'}]
+    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
+
+
+def test_run_events_uses_shared_deadline_and_validates_shape(env):
+    events = env.client.run_events('run')
+    assert events == [{'type': 'sandbox.session', 'payload': {'session_id': 'session'}}]
+    assert env.calls[-1].url.path.endswith('/v1/runs/run/events')
+    env.client.release_by = 99.0
+    with pytest.raises(TimeoutError):
+        env.client.run_events('run')

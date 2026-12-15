@@ -626,6 +626,7 @@ async def _run_true_pi_once(
     tag = {"runtime": RUNTIME_LABEL, **({"shadow": True} if shadow else {})}
 
     if await is_cancelled():
+        await _emit_stop_evidence(emit, run_id=rid, kind="cancel", at=time.time(), tag=tag)
         await emit("run.status", cancelled_status(**tag))
         if continuation is not None:
             return _result("cancelled", continuation.state, principal=principal)
@@ -1148,6 +1149,9 @@ async def _run_true_pi_once(
                     await asyncio.wait({start_task})
                     if not start_task.cancelled():
                         start_task.exception()
+                    await _emit_stop_evidence(
+                        emit, run_id=rid, kind="cancel", at=time.time(), tag=tag
+                    )
                     await emit("run.status", cancelled_status(**tag))
                     return _result("cancelled", state, principal=principal)
         finally:
@@ -1329,6 +1333,7 @@ async def _run_true_pi_once(
         active_provider_now = resolve_provider()
         personal_turn = active_provider_now is not None and active_provider_now.name == "personal"
         spend_seen, spent_milli, spend_tripped, terminal_aborted = 0, 0, False, False
+        spend_stop_at: float | None = None
         llm_milli: int | None = None
         tool_seen: tuple[int, int, int] | None = None
         tool_milli: int | None = None
@@ -1394,7 +1399,11 @@ async def _run_true_pi_once(
                     await _send_abort()
 
         async def _finish_spend_stop() -> RunResult:
+            stop_at = spend_stop_at if spend_stop_at is not None else time.time()
             await _abort_run(closing=True, code="spend.stop")
+            await _emit_stop_evidence(
+                emit, run_id=rid, kind="spend", at=stop_at, tag=tag
+            )
             await salvage_outputs()
             await _spend_exceeded(force_tools=True)
             return await _spend_stop(
@@ -1403,9 +1412,10 @@ async def _run_true_pi_once(
             )
 
         async def _check_spend_gate() -> bool:
-            nonlocal spend_tripped
+            nonlocal spend_tripped, spend_stop_at
             if not spend_tripped and await _spend_exceeded(force_tools=True):
                 spend_tripped = True
+                spend_stop_at = spend_stop_at if spend_stop_at is not None else time.time()
                 spend_wake.set()
             if spend_tripped:
                 await _abort_run(closing=True, code="spend.stop")
@@ -1421,9 +1431,10 @@ async def _run_true_pi_once(
 
         async def _drive(prompt_text: str, images: list[dict[str, Any]]) -> RunResult | None:
             """One prompt on the live Pi session. Returns a RunResult only on an early stop."""
-            nonlocal spend_tripped, limit_warned, limit_warn_task
+            nonlocal spend_tripped, limit_warned, limit_warn_task, spend_stop_at
             if spend_tripped or await _spend_exceeded():
                 spend_tripped = True
+                spend_stop_at = spend_stop_at if spend_stop_at is not None else time.time()
                 return await _finish_spend_stop()
 
             async def _consume() -> None:
@@ -1563,11 +1574,18 @@ async def _run_true_pi_once(
                         )
                     if await is_cancelled():
                         await _abort_run(closing=True, code="run.cancelled")
+                        await _emit_stop_evidence(
+                            emit, run_id=rid, kind="cancel", at=time.time(), tag=tag
+                        )
                         await emit("run.status", cancelled_status(**tag))
                         return _result("cancelled", state, principal=principal)
                     if timed_out.is_set() or wall_expired(loop.time(), deadline):
+                        stop_at = time.time()
                         await _abort_run(closing=True, code="wall.stop")
                         await salvage_outputs()
+                        await _emit_stop_evidence(
+                            emit, run_id=rid, kind="wall", at=stop_at, tag=tag
+                        )
                         return await _wall_stop(
                             emit,
                             toolless=toolless,
@@ -1579,6 +1597,7 @@ async def _run_true_pi_once(
                         )
                     if spend_tripped or await _spend_exceeded():
                         spend_tripped = True
+                        spend_stop_at = spend_stop_at if spend_stop_at is not None else time.time()
                         break
                     if not limit_warned and not toolless and not state.settled:
                         wall_near = (
@@ -2045,12 +2064,19 @@ async def _run_true_pi_once(
         if await is_cancelled():
             await _abort_run(closing=True, code="run.cancelled")
             await salvage_outputs()
+            await _emit_stop_evidence(
+                emit, run_id=rid, kind="cancel", at=time.time(), tag=tag
+            )
             await emit("run.status", cancelled_status(**tag))
             return _result("cancelled", state, principal=principal)
 
         if timed_out.is_set() or wall_expired(loop.time(), deadline):
+            stop_at = time.time()
             await _abort_run(closing=True, code="wall.stop")
             await salvage_outputs()
+            await _emit_stop_evidence(
+                emit, run_id=rid, kind="wall", at=stop_at, tag=tag
+            )
             return await _wall_stop(
                 emit,
                 toolless=toolless,
@@ -2646,6 +2672,30 @@ def tool_hang_prompt(why: str) -> str:
         f"刚才那条命令被系统中断了：{why}。很可能是死循环、规模太大或在等输入。"
         "不要原样重跑。先想清楚原因，换更快的办法（缩小规模、加进度输出、"
         "给 bash 传 timeout 参数），然后从中断处继续完成原任务，已写好的文件不要重做。"
+    )
+
+
+async def _emit_stop_evidence(
+    emit: EventEmitter,
+    *,
+    run_id: str,
+    kind: str,
+    at: float,
+    tag: dict[str, Any],
+) -> None:
+    """Independent stop boundary and upstream request ledger for cancel/pause exits (#1662)."""
+    from pico_orchestrator import upstream
+
+    requests = upstream.llm_requests(run_id)
+    await emit(
+        "run.stop_evidence",
+        {
+            "kind": kind,
+            "at": at,
+            "request_count": len(requests),
+            "requests": requests,
+            **tag,
+        },
     )
 
 

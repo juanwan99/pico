@@ -27,7 +27,19 @@ def ledger():
     original_run = client.run
     client.run = lambda rid: {'id': rid, 'status': 'cancelled'} if rid == 'stopped' else original_run(rid)
     client.events = lambda rid: [{'type': 'run.status', 'payload': {'status': 'cancelled'}}] if rid == 'stopped' else []
-    client.client.post = cancel; return NS(pico_billing=lambda rid, **kw: {'points': '0' if rid == 'stopped' else '0.100000000000000001'}, edu_ledger=lambda rid: {'points': '0' if rid == 'stopped' else '0.100000000000000001'}, lifecycle=lambda *a: client)
+    stop_events = [
+        {'type': 'run.cancel_requested', 'payload': {'at': 10.0}},
+        {'type': 'run.stop_evidence', 'payload': {
+            'kind': 'cancel', 'at': 11.0,
+            'requests': [{'at': 9.0, 'mono': 0.0}]}},
+    ]
+    client.client.post = cancel
+    return NS(
+        pico_billing=lambda rid, **kw: {'points': '0' if rid == 'stopped' else '0.100000000000000001'},
+        edu_ledger=lambda rid: {'points': '0' if rid == 'stopped' else '0.100000000000000001'},
+        run_events=lambda rid: stop_events if rid == 'stopped' else [],
+        lifecycle=lambda *a: client,
+    )
 def browser(samples, seen, **changes):
     def call(spec, *, checkpoint, stop):
         seen.append(spec); cid = spec['case_id']; source, _, evidence, _ = samples[cid]
@@ -318,3 +330,86 @@ def test_e8_reconciles_exported_points(edu, tmp_path, status, pico, paid, bad):
     e = {}
     edu.reconcile_e_batch(tmp_path, records, tmp_path, e)
     assert (e['reconciliation_error'] > 0) is bad
+
+
+def test_raw_reconciliation_red_and_green(edu):
+    events = [
+        {'id': 'llm-1', 'kind': 'llm', 'points': '0.2',
+         'tokens_unknown': False, 'estimated': False},
+        {'id': 'llm-2', 'kind': 'llm', 'points': '0.1',
+         'tokens_unknown': False, 'estimated': False},
+        {'id': 'sb-free', 'kind': 'sandbox', 'points': None,
+         'tokens_unknown': True, 'estimated': False},
+    ]
+    good_rows = [
+        {'pico_event_id': 'llm-1', 'points': '0.2'},
+        {'pico_event_id': 'llm-2', 'points': '0.1'},
+    ]
+    ok = edu.raw_reconciliation(events, good_rows)
+    assert ok['ok'] is True and ok['pico_total'] == '0.3' and ok['edu_total'] == '0.3'
+    cases = [
+        (events, good_rows[:1]),
+        (events, [*good_rows, {'pico_event_id': 'foreign', 'points': '0'}]),
+        (events, [*good_rows, {'pico_event_id': 'llm-1', 'points': '0.2'}]),
+        ([*events, dict(events[0])], good_rows),
+        ([{**events[0], 'estimated': True}, events[1]], good_rows),
+        (events, [{'pico_event_id': 'llm-1', 'points': 'NaN'}, good_rows[1]]),
+        (events, [{'pico_event_id': 'llm-1', 'points': '0.1'}, good_rows[1]]),
+        ([{**events[0], 'points': None}, events[1]], good_rows),
+    ]
+    for pico_events, rows in cases:
+        assert edu.raw_reconciliation(pico_events, rows)['ok'] is False, (pico_events, rows)
+    free_ok = edu.raw_reconciliation(events, [
+        *good_rows, {'pico_event_id': 'sb-free', 'points': None},
+    ])
+    assert free_ok['ok'] is True
+
+
+@pytest.mark.parametrize('requests,ok', [
+    ([{'at': 99.0, 'mono': 0.0}, {'at': 101.0, 'mono': 1.0, 'status': 504}], False),
+    ([{'at': 99.0, 'mono': 0.0}, {'at': 100.0, 'mono': 0.5}], True),
+])
+def test_e5_stop_after_model_call_is_red(edu, cfg, samples, tmp_path, requests, ok):
+    account = ledger()
+    # Runtime's evidence timestamp is later than the server cancel boundary; the
+    # server's run.cancel_requested.at is authoritative.
+    account.run_events = lambda rid: [
+        {'type': 'run.cancel_requested', 'payload': {'at': 100.0}},
+        {'type': 'run.stop_evidence', 'payload': {
+            'kind': 'cancel', 'at': 110.0, 'requests': requests}},
+    ] if rid == 'stopped' else []
+    result = execute(edu, cfg, tmp_path, [samples['E5'][3]], browser(samples, []),
+                     edu_ledger_client=account)
+    e = read(next(Path(tmp_path).glob('runs/E5/*/evidence.json')))
+    assert result['ok'] is ok and e['stop_evidence_ok'] is True
+    assert e['model_calls_after_stop'] == (0 if ok else 1)
+
+
+def test_e5_missing_stop_evidence_is_red(edu, cfg, samples, tmp_path):
+    account = ledger()
+    account.run_events = lambda rid: []
+    result = execute(edu, cfg, tmp_path, [samples['E5'][3]], browser(samples, []),
+                     edu_ledger_client=account)
+    e = read(next(Path(tmp_path).glob('runs/E5/*/evidence.json')))
+    assert not result['ok'] and e['stop_evidence_ok'] is False
+    assert e['stop_evidence_error']
+
+
+def test_e8_raw_reconciliation_red_even_when_points_equal(edu, tmp_path):
+    records = rows()
+    for record in records:
+        event = {'id': f"ev-{record['run_id']}", 'kind': 'llm',
+                 'points': record['pico_points'], 'tokens_unknown': False,
+                 'estimated': False}
+        record['pico_events'] = [event]
+        record['edu_rows'] = [{'pico_event_id': event['id'], 'points': record['edu_points']}]
+    errors = {}
+    edu.reconcile_e_batch(tmp_path, records, tmp_path, errors)
+    assert errors['reconciliation_error'] == 0
+    bad = json.loads(json.dumps(records))
+    bad[0]['edu_rows'].append(dict(bad[0]['edu_rows'][0]))
+    e_bad = {}
+    edu.reconcile_e_batch(tmp_path, bad, tmp_path, e_bad)
+    assert e_bad['reconciliation_error'] > 0
+    csv_rows = list(csv.DictReader((tmp_path / 'reconciliation.csv').open()))
+    assert list(csv_rows[0]) == ['case_id', 'run_id', 'status', 'pico_points', 'edu_points', 'match']

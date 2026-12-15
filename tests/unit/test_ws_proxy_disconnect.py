@@ -327,6 +327,77 @@ async def test_llm_disconnect_before_first_byte_releases_entry_and_relay_slots(
         await srv.wait_closed()
 
 
+@pytest.mark.asyncio
+async def test_open_request_ledger_records_retry_failures_and_pre_chunk_cancel() -> None:
+    upstream.reset()
+    run_id = "run-stop-ledger"
+    modes = iter(("429", "504", "ok", "cancel"))
+    head_sent = asyncio.Event()
+    unblock = asyncio.Event()
+
+    async def relay(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await _read_http_request(reader)
+            mode = next(modes)
+            if mode in {"429", "504"}:
+                writer.write(_http_reply(f"{mode} Error", "application/json", b"{}"))
+            elif mode == "ok":
+                writer.write(_http_reply("200 OK", "text/event-stream", b"data: ok\n\n"))
+            else:
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                )
+            await writer.drain()
+            if mode == "cancel":
+                head_sent.set()
+                await asyncio.wait_for(unblock.wait(), timeout=5.0)
+        finally:
+            writer.close()
+            with contextlib.suppress(OSError):
+                await writer.wait_closed()
+
+    srv = await asyncio.start_server(relay, "127.0.0.1", 0)
+    port = srv.sockets[0].getsockname()[1]
+    target = f"http://127.0.0.1:{port}/v1/chat/completions"
+    try:
+        for status in (429, 504):
+            with pytest.raises(wpr._Status) as err:
+                await wpr._open(
+                    "POST", target, {"content-type": "application/json"}, b"{}",
+                    key="test-key", purpose="pi_step", bill_run=run_id,
+                )
+            assert err.value.status == status
+        opened = await wpr._open(
+            "POST", target, {"content-type": "application/json"}, b"{}",
+            key="test-key", purpose="pi_step", bill_run=run_id,
+        )
+        assert opened[2].startswith(b"data: ok")
+        await wpr._close_upstream(opened[0], opened[1], opened[4])
+        task = asyncio.create_task(
+            wpr._open(
+                "POST", target, {"content-type": "application/json"}, b"{}",
+                key="test-key", purpose="pi_step", bill_run=run_id,
+            )
+        )
+        await asyncio.wait_for(head_sent.wait(), timeout=2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        unblock.set()
+        rows = upstream.llm_requests(run_id)
+        assert [(r["outcome"], r["status"]) for r in rows] == [
+            ("http", 429), ("http", 504), ("ok", 200), ("cancelled", None),
+        ]
+        assert all(isinstance(r["at"], float) and isinstance(r["mono"], float) for r in rows)
+        assert rows[2]["first_mono"] is not None
+    finally:
+        unblock.set()
+        srv.close()
+        await srv.wait_closed()
+        upstream.reset()
+
+
 async def test_slow_response_and_error_statuses_pass_through(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
