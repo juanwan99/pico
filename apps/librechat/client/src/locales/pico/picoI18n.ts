@@ -25,7 +25,7 @@ export const picoTranslationZhHans = {
 
 // undefined is unset (including bare en); null is unreadable and must not be overwritten.
 function preferredLocale(value: string | undefined) {
-  return value && value !== 'en' ? value : undefined;
+  return value && value !== 'en' ? value.replace(/_/g, '-') : undefined;
 }
 
 // Recoil and i18next both resolve the initial language on the same page.
@@ -64,8 +64,7 @@ function readPreferredLocale() {
   const cookie = readCookieLocale();
   const stored = readStoredLocale();
   // A previous partial write can leave the product default beside an explicit choice.
-  const choice = cookie && cookie !== PICO_DEFAULT_LOCALE ? cookie : stored ?? cookie;
-  return choice?.replace(/_/g, '-');
+  return cookie && cookie !== PICO_DEFAULT_LOCALE ? cookie : stored ?? cookie;
 }
 
 export function resolvePicoInitialLocale(): string {
@@ -77,6 +76,15 @@ function writeLocalLocale(locale: string) {
     localStorage.setItem('lang', JSON.stringify(locale));
   } catch (error) {
     console.warn('[i18n] Failed to store the language in localStorage', error);
+    // A stale explicit choice would take precedence over a newly selected Chinese cookie.
+    const stored = readStoredLocale();
+    if (stored && stored !== locale && readCookieLocale() === locale) {
+      try {
+        localStorage.removeItem('lang');
+      } catch (removeError) {
+        console.warn('[i18n] Failed to remove the stale language from localStorage', removeError);
+      }
+    }
   }
 }
 
@@ -89,14 +97,14 @@ function writeCookieLocale(locale: string) {
 }
 
 export function writeStoredLocale(locale: string): void {
-  writeLocalLocale(locale);
   // The upstream language selectors also set the cookie before Recoil commits.
   if (readCookieLocale() !== locale) {
     writeCookieLocale(locale);
   }
+  writeLocalLocale(locale);
 }
 
-/** Fill missing preferences, including a stale default left by a partial save. */
+/** Synchronize readable preferences with the choice resolved at startup. */
 export function persistPicoDefaultLocale(initialLanguage: string): void {
   const cookie = readCookieLocale();
   const stored = readStoredLocale();
@@ -104,7 +112,7 @@ export function persistPicoDefaultLocale(initialLanguage: string): void {
   if (initialLanguage === PICO_DEFAULT_LOCALE && (isExplicit(cookie) || isExplicit(stored))) {
     return;
   }
-  if (stored === undefined || (stored === PICO_DEFAULT_LOCALE && stored !== initialLanguage)) {
+  if (stored !== null && stored !== initialLanguage) {
     writeLocalLocale(initialLanguage);
   }
   if (cookie === undefined || (cookie === PICO_DEFAULT_LOCALE && cookie !== initialLanguage)) {

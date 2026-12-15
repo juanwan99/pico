@@ -195,7 +195,7 @@ describe('Pico i18n overlay', () => {
         expect(lang).toBe(choice);
       });
       await expect(initializeI18n()).resolves.toBe(locale);
-      const saved = !stored || stored === 'en' || stored === 'zh-Hans' ? choice : stored;
+      const saved = stored?.replace(/_/g, '-') === choice ? stored : choice;
       expect(localStorage.getItem('lang')).toBe(JSON.stringify(saved));
       expect(document.cookie).toContain(`lang=${cookie === 'en' || cookie === 'zh-Hans' ? choice : cookie}`);
     },
@@ -275,6 +275,40 @@ describe('Pico i18n overlay', () => {
     expect(log).toHaveBeenCalledTimes(1);
     expect(log).toHaveBeenCalledWith(expect.any(String), error);
     cookie.mockRestore();
+    await expect(initializeI18n()).resolves.toBe('en');
+    expect(document.cookie).toContain('lang=en-US');
+  });
+
+  it('keeps Chinese after switching from French when storage is full', async () => {
+    const { result } = renderHook(() => useRecoilState(language.lang), { wrapper: RecoilRoot });
+    act(() => result.current[1]('fr-FR'));
+    expect(localStorage.getItem('lang')).toBe('"fr-FR"');
+    const error = new DOMException('Storage full', 'QuotaExceededError');
+    const log = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const write = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw error;
+    });
+    act(() => result.current[1]('zh-Hans'));
+    expect(document.cookie).toContain('lang=zh-Hans');
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(expect.any(String), error);
+    expect(localStorage.getItem('lang')).toBeNull();
+    write.mockRestore();
+    await expect(initializeI18n()).resolves.toBe('zh-Hans');
+    expect(localStorage.getItem('lang')).toBe('"zh-Hans"');
+  });
+
+  it('retains the winning English choice when the cookie later expires', async () => {
+    document.cookie = 'lang=en-US; path=/';
+    localStorage.setItem('lang', '"fr-FR"');
+    const write = jest.spyOn(Storage.prototype, 'setItem');
+    const cookie = jest.spyOn(document, 'cookie', 'set');
+    await expect(initializeI18n()).resolves.toBe('en');
+    await initializeI18n();
+    expect(cookie).not.toHaveBeenCalled();
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(localStorage.getItem('lang')).toBe('"en-US"');
+    document.cookie = 'lang=; max-age=0; path=/';
     await expect(initializeI18n()).resolves.toBe('en');
     expect(document.cookie).toContain('lang=en-US');
   });
