@@ -101,6 +101,9 @@ def test_history_and_chrome_source_locks() -> None:
 def test_nav_layout_type_and_school_docs() -> None:
     tokens = (ROOT / "apps/librechat/client/src/style/pico-tokens.css").read_text()
     landing = (ROOT / "apps/librechat/client/src/components/Chat/Landing.tsx").read_text()
+    pico_landing = (
+        ROOT / "apps/librechat/client/src/components/Chat/PicoLanding.tsx"
+    ).read_text()
     bar = (ROOT / "apps/librechat/client/src/components/Chat/SchoolMaterialsBar.tsx").read_text()
     archive = (ROOT / "apps/librechat/client/src/components/Chat/ArchiveFolderBar.tsx").read_text()
     chat_form = (ROOT / "apps/librechat/client/src/components/Chat/Input/ChatForm.tsx").read_text()
@@ -128,11 +131,12 @@ def test_nav_layout_type_and_school_docs() -> None:
     assert "pico-type-sidebar min-w-0 flex-1 truncate text-left" in files_dir
     assert 'data-testid={`my-files-folder-${folder.id}`}' in files_dir
     assert "pico-type-sidebar flex items-center gap-1" in school_dir
-    assert "pico-type-title" in landing
-    assert "text-[30px]" not in landing
-    assert "text-[34px]" not in landing
-    assert "ComposerMaterialsPanel" in landing
-    assert "composer-toolbar" in landing
+    assert "export { default } from './PicoLanding'" in landing
+    assert "pico-type-title" in pico_landing
+    assert "text-[30px]" not in pico_landing
+    assert "text-[34px]" not in pico_landing
+    assert "ComposerMaterialsPanel" in pico_landing
+    assert "composer-toolbar" in pico_landing
     materials = (ROOT / "apps/librechat/client/src/components/Chat/ComposerMaterials.tsx").read_text()
     convo_row = (ROOT / "apps/librechat/client/src/components/Conversations/Convo.tsx").read_text()
     convo_link = (ROOT / "apps/librechat/client/src/components/Conversations/ConvoLink.tsx").read_text()

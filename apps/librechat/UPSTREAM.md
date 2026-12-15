@@ -77,6 +77,36 @@ Scope paths checked against `19be8f60`:
 
 ---
 
+## Batch 1a-③a: Home, Header & ChatView (`#1683`, Refs `#1669`)
+
+Scope paths checked against `19be8f60`:
+`client/src/components/Chat/Landing.tsx`, `client/src/components/Chat/Header.tsx`, `client/src/components/Chat/ChatView.tsx`, `client/src/components/Chat/Footer.tsx`, `client/src/components/Chat/__tests__/Landing.agent-contact.spec.tsx`.
+
+### 1. Upstream files retaining Pico call sites
+
+| Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
+| --- | --- | --- | --- |
+| `client/src/components/Chat/Landing.tsx` | One-line forward `export { default } from './PicoLanding'`; upstream module path stays for `ChatView` / route call sites. | `client/src/components/Chat/PicoLanding.tsx` | `client/src/components/Chat/Landing.tsx` — keep the forwarder and port the Pico home/two-row composer there during 1b. |
+| `client/src/components/Chat/Header.tsx` | One-line forward `export { default } from './PicoHeader'`; upstream module path stays for `ChatView` / route call sites. | `client/src/components/Chat/PicoHeader.tsx` | `client/src/components/Chat/Header.tsx` — keep the forwarder and port the Pico centered 797px header (`OpenSidebar` + `ChatTitleEditor` + `ExportAndShareMenu`) there during 1b. |
+| `client/src/components/Chat/ChatView.tsx` | Keeps `<MainDeliveryStrip />`, `assistantMessageIds`, the composer container and `<Header />` / `<Landing />` call sites; removes dead `ConversationStarters` and `Footer` imports. Pico state/intent/ledger/auto-open effects move to the hook; task bar and right rail move to chrome. | `client/src/hooks/Pico/usePicoChatViewState.ts`, `client/src/components/Chat/PicoChatChrome.tsx` | `client/src/components/Chat/ChatView.tsx` (check `packages/chat` split during 1b) — re-apply the minimal call-site additions. |
+| `client/src/components/Chat/Footer.tsx` | Retained in place: default brand copy only changed to Pico (`+2/-4`); `ShareView.tsx` still imports it. | — | `client/src/components/Chat/Footer.tsx` — re-apply brand copy if still used by `ShareView.tsx` after 1b. |
+
+### 2. Upstream files restored to `19be8f60` verbatim (`0/0` diff)
+
+| Upstream file (`apps/librechat/...`) | Reason restored | Upstream v0.8.9 notes |
+| --- | --- | --- |
+| `client/src/components/Chat/__tests__/Landing.agent-contact.spec.tsx` | Removes the Pico dirty-patch mocks that only served the removed upstream `AgentContact` / `SplitText` path; Pico home tests live in Pico-owned specs. | Keep upstream verbatim on 1b upgrade. |
+
+### 3. Pico-owned files in this area (not upstream)
+
+- `client/src/components/Chat/PicoLanding.tsx` — Pico home greeting and two-row composer (materials, mode/plan switch, file picker, paste/send).
+- `client/src/components/Chat/PicoHeader.tsx` — Pico centered 797px chat header (small-screen sidebar opener, title editor, export/share menu).
+- `client/src/components/Chat/PicoChatChrome.tsx` — `PicoChatTaskBar` (`TaskRunBar` + ledger error + `ChangeConfirmBanner`) and `PicoChatResultRail` (`ResultPanel` + `PaneChatDock` + `PaneHandBack` + floating「结果区」button).
+- `client/src/hooks/Pico/usePicoChatViewState.ts` — compact breakpoint, result-panel auto-open/manual close, open-site/office intent, task title, and task ledger/run state (`canCancelTask`, `cancellableRunId`, `runSteps`, `waitingAsk`, `runStatusLabel`).
+- Tests: `client/src/hooks/Pico/__tests__/usePicoChatViewState.spec.ts`.
+
+---
+
 ## Batch 1a-③b: Projects workspace (`#1684`, Refs `#1669`)
 
 Scope path checked against `19be8f60`: `client/src/components/Projects/`.

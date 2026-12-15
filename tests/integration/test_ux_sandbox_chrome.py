@@ -19,6 +19,9 @@ def _sha(raw: bytes) -> str:
 
 def test_source_locks_composer_and_dead_chrome() -> None:
     landing = (ROOT / "apps/librechat/client/src/components/Chat/Landing.tsx").read_text()
+    pico_landing = (
+        ROOT / "apps/librechat/client/src/components/Chat/PicoLanding.tsx"
+    ).read_text()
     chat_form = (ROOT / "apps/librechat/client/src/components/Chat/Input/ChatForm.tsx").read_text()
     composer_toolbar = (
         ROOT / "apps/librechat/client/src/components/Chat/Input/ComposerPlusMenu.tsx"
@@ -29,8 +32,10 @@ def test_source_locks_composer_and_dead_chrome() -> None:
     chat_view = (ROOT / "apps/librechat/client/src/components/Chat/ChatView.tsx").read_text()
 
     assert "调用技能与指令" not in landing
+    assert "调用技能与指令" not in pico_landing
     assert "调用技能与指令" not in zh
-    assert "composer-plus" in landing
+    assert "export { default } from './PicoLanding'" in landing
+    assert "composer-plus" in pico_landing
     assert "PicoComposerToolbar" in chat_form
     assert "composer-plus" in composer_toolbar
     # 2026-08 业主指示：主栏要有成品打开/下载入口（旧锁「主栏无成品条」解除）。
