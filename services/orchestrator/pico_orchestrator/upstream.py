@@ -173,6 +173,14 @@ class RelayFailure:
     retry_after_s: float | None
 
 
+@dataclass(frozen=True)
+class RetryNotice:
+    """One retry / failover scheduled by ``race()`` for the current run."""
+
+    attempt: int
+    wait_s: float
+
+
 @dataclass
 class RunState:
     spare: int = RUN_SPARE
@@ -183,6 +191,8 @@ class RunState:
     answered: int = 0
     # Pi model calls on the loop clock: (reached pico-api, relay's first body chunk) (edu-core#5227).
     llm_calls: list[tuple[float, float]] = field(default_factory=list)
+    # Retry / failover notices for the current run, read by chat-completion streams (#1672).
+    retries: list[RetryNotice] = field(default_factory=list)
     _llm_inflight: dict[Callable[[], None], float] = field(default_factory=dict)
 
     @property
@@ -242,6 +252,11 @@ def note_llm_call(run_id: str | None, arrived: float, first: float) -> None:
 def llm_calls(run_id: str | None) -> list[tuple[float, float]]:
     st = _RUNS.get(run_id or "")
     return [] if st is None else list(st.llm_calls)
+
+
+def retry_notices(run_id: str | None) -> list[RetryNotice]:
+    st = _RUNS.get(run_id or "")
+    return [] if st is None else list(st.retries)
 
 
 def answered_calls(run_id: str | None) -> int | None:
@@ -310,6 +325,7 @@ async def race[T](
     """
     attempt = 0
     last_exc: Exception | None = None
+    st = run_state(call.run_id or CALLER.get().run_id)
     while call.allow():
         aw = start(attempt)
         if aw is None:
@@ -322,7 +338,10 @@ async def race[T](
             if not relaunch(exc):
                 raise
             last_exc = exc
-            wait = pause(exc, attempt) if call.can_extra() else 0.0
+            extra = call.can_extra()
+            wait = pause(exc, attempt) if extra else 0.0
+            if extra and st is not None:
+                st.retries.append(RetryNotice(attempt + 2, float(wait)))
         if wait > 0:
             await asyncio.sleep(wait)
         attempt += 1
