@@ -521,8 +521,8 @@ async def test_dialog_stays_pending_and_interrupts_inflight_click() -> None:
     assert ext.state == "waiting_human"
     assert not dialog.accepted
     assert not dialog.dismissed
-    assert ext.pending_dialog and "确定要继续吗？" in ext.pending_dialog
-    assert ext.take_dialogs() == ["confirm: 确定要继续吗？"]
+    assert ext.pending_dialog == "confirm: 请在浏览器中查看并处理弹窗"
+    assert ext.take_dialogs() == [ext.pending_dialog]
     assert "弹窗" in await ext.snapshot()
 
 
@@ -700,5 +700,6 @@ async def test_fail_closed_when_watch_or_active_element_eval_fails() -> None:
     page.evaluate = broken_active  # type: ignore[method-assign]
     with pytest.raises(ToolError) as key_err:
         await ext.press_key("Enter")
-    assert key_err.value.code == "external_browser.page_changed"
+    assert key_err.value.code == HUMAN_REQUIRED_CODE
+    assert ext.state == "waiting_human"
     assert ("key", "Enter") not in page.actions
