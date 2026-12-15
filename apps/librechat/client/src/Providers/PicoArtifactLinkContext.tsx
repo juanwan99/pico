@@ -7,9 +7,6 @@ import {
 } from '~/utils/picoLatestArtifacts';
 import { stashPendingPreviewId } from '~/utils/picoOpenInPane';
 
-const FILE_LIKE_EXT =
-  /\.(?:docx?|pptx?|xlsx?|pdf|md|txt|csv|json|ya?ml|html?|png|jpe?g|gif|webp|zip)$/i;
-
 function isLinkableArtifact(artifact: PicoArtifact): boolean {
   if (!artifact?.id) {
     return false;
@@ -37,29 +34,26 @@ export function normalizeArtifactLinkName(value: string): string {
   return base.trim().toLowerCase();
 }
 
-/** 仅整段是单个文件名或单个路径时返回可比对的名字；列表文本不匹配。 */
-export function artifactLinkLookupName(value: string): string {
-  const trimmed = String(value ?? '').trim();
-  if (!trimmed || /[\r\n,，、;；]/.test(trimmed)) {
-    return '';
+function findArtifact(text: string, byFilename: ReadonlyMap<string, PicoArtifact>) {
+  const name = text.trim().toLowerCase();
+  const exact = byFilename.get(name);
+  if (exact) {
+    return exact;
   }
-  if (/\s[\\/]|[\\/]\s/.test(trimmed)) {
-    return '';
+  if (!/[\\/]/.test(name) || /[\r\n]|\s[\\/]|[\\/]\s/.test(name)) {
+    return null;
   }
-  if (/[\\/]/.test(trimmed)) {
-    const segments = trimmed.split(/[\\/]/);
-    if (segments.some((segment) => !segment.trim())) {
-      return '';
-    }
-    if (
-      segments
-        .slice(0, -1)
-        .some((segment) => FILE_LIKE_EXT.test(segment.trim()))
-    ) {
-      return '';
-    }
+
+  // 绝对路径允许开头的空段。前段也是会话文件时，整段是列表。
+  const segments = name.split(/[\\/]/);
+  const filename = segments.pop()!;
+  const isList = segments.some(
+    (part, i) => (i > 0 && !part) || byFilename.has(part) || /[,，、;；]/.test(part),
+  );
+  if (isList) {
+    return null;
   }
-  return normalizeArtifactLinkName(trimmed);
+  return byFilename.get(filename) ?? null;
 }
 
 export type PicoArtifactLinkContextValue = {
@@ -100,10 +94,7 @@ export function PicoArtifactLinkProvider({
   const value = useMemo<PicoArtifactLinkContextValue>(
     () => ({
       byFilename,
-      findArtifact: (text: string) => {
-        const key = artifactLinkLookupName(text);
-        return key ? byFilename.get(key) ?? null : null;
-      },
+      findArtifact: (text) => findArtifact(text, byFilename),
       openArtifact: (artifactId: string) => {
         if (!artifactId) {
           return;

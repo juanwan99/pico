@@ -393,7 +393,14 @@ export default function ResultPanel({
   const runSandboxId = runSandbox?.sessionId;
   const lastRunSandboxIdRef = useRef<string>();
   const ledgerSandbox = runSandbox || lastRunSandbox;
-  const officeBox = useMemo(() => collectPicoOfficeContentBox(runEvents), [runEvents]);
+  const runId = run?.id;
+  const officeBox = useMemo(() => {
+    // 台账按运行整批拉取事件，切换运行时旧批次可能还在。
+    if (runId && runEvents?.[0]?.run_id !== runId) {
+      return null;
+    }
+    return collectPicoOfficeContentBox(runEvents);
+  }, [runEvents, runId]);
   const latestUserMessageId = useMemo(() => {
     const list = messages || [];
     for (let index = list.length - 1; index >= 0; index -= 1) {
@@ -403,11 +410,9 @@ export default function ResultPanel({
     }
     return null;
   }, [messages]);
-  const latestUserMessageIdRef = useRef<string | null>(latestUserMessageId);
-  latestUserMessageIdRef.current = latestUserMessageId;
   const sandboxSession = localSandbox || ledgerSandbox;
   const openedOfficeRef = useRef<string | null>(null);
-  const explicitPreviewRef = useRef<{ id: string; userId: string | null } | null>(null);
+  const explicitPreviewRef = useRef(false);
   const openRequestIdRef = useRef(0);
   const ledgerConversationId = resolveLedgerConversationId(
     conversationId,
@@ -432,12 +437,19 @@ export default function ResultPanel({
     lastRunSandboxIdRef.current = undefined;
     openedWebsiteRef.current = null;
     autoWebsiteAttemptRef.current = null;
-    openedOfficeRef.current = null;
-    explicitPreviewRef.current = null;
     openRequestIdRef.current += 1;
     setWebsiteError(null);
     artifactControlsRef.current();
   }, [conversationId, ledgerConversationId]);
+
+  // 「再跑一次」沿用用户消息，点击优先级和自动打开去重只在本次运行内有效。
+  useEffect(() => {
+    openedOfficeRef.current = null;
+  }, [ledgerConversationId, runId]);
+
+  useEffect(() => {
+    explicitPreviewRef.current = false;
+  }, [ledgerConversationId, runId, latestUserMessageId]);
 
   useEffect(() => {
     if (runSandboxId && runSandboxId !== lastRunSandboxIdRef.current) {
@@ -503,16 +515,12 @@ export default function ResultPanel({
     return messageArts;
   }, [picoArtifacts, messageArts]);
 
-  const explicitPreviewForCurrentTurn = (): string | null => {
+  const hasExplicitPreview = () => {
     const pending = peekPendingPreviewId();
-    if (pending && artifacts.some((item) => item.id === pending)) {
-      return pending;
-    }
-    const explicit = explicitPreviewRef.current;
-    if (explicit?.id && explicit.userId === latestUserMessageIdRef.current) {
-      return explicit.id;
-    }
-    return null;
+    return (
+      explicitPreviewRef.current ||
+      (pending !== null && artifacts.some((item) => item.id === pending))
+    );
   };
 
   const artifactControls = usePicoListControls(artifacts, {
@@ -681,7 +689,7 @@ export default function ResultPanel({
   useEffect(() => {
     const office = latestUserOpenOfficeIntent(messages);
     const site = latestUserOpenWebsiteIntent(messages);
-    if (explicitPreviewForCurrentTurn()) {
+    if (hasExplicitPreview()) {
       return;
     }
     if (office) {
@@ -732,7 +740,7 @@ export default function ResultPanel({
     );
     // Intent is derived from the latest user turn; reopen when the file lands.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, ledgerSandbox, artifacts, run?.status]);
+  }, [messages, ledgerSandbox, artifacts, run?.status, runId]);
 
   const readArtifactBlob = async (artifact: ArtifactItem, download: boolean): Promise<Blob> => {
     // Binary artifacts always fetch bytes from the content API (bytes-safe).
@@ -761,13 +769,8 @@ export default function ResultPanel({
     }
   };
 
-  const applyBlobPreview = async (
-    artifact: ArtifactItem,
-    blob: Blob,
-    requestId?: number,
-  ) => {
-    const isCurrent = () =>
-      requestId === undefined || openRequestIdRef.current === requestId;
+  const applyBlobPreview = async (artifact: ArtifactItem, blob: Blob, requestId: number) => {
+    const isCurrent = () => openRequestIdRef.current === requestId;
     if (!isCurrent()) {
       return;
     }
@@ -911,7 +914,7 @@ export default function ResultPanel({
         return;
       }
       takePendingPreviewId();
-      explicitPreviewRef.current = { id: pending, userId: latestUserMessageIdRef.current };
+      explicitPreviewRef.current = true;
       if (officeBox?.artifactId) {
         openedOfficeRef.current = officeBox.artifactId;
       }
@@ -931,7 +934,7 @@ export default function ResultPanel({
     if (openedOfficeRef.current === officeBox.artifactId) {
       return;
     }
-    if (explicitPreviewForCurrentTurn()) {
+    if (hasExplicitPreview()) {
       openedOfficeRef.current = officeBox.artifactId;
       return;
     }
@@ -950,7 +953,7 @@ export default function ResultPanel({
     void openArtifact(match);
     // Agent open lands in the 沙箱 pane as a content box, not a screenshot session.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [officeBox?.artifactId, artifacts, latestUserMessageId]);
+  }, [officeBox?.artifactId, artifacts, latestUserMessageId, runId]);
 
   const downloadArtifact = async (artifact: ArtifactItem) => {
     dismissOverlayMenus();

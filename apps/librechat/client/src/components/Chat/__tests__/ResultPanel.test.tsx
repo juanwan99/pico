@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import type { TMessage } from 'librechat-data-provider';
@@ -466,53 +466,95 @@ describe('ResultPanel T-RESULT-OPEN-IN-PANE', () => {
     });
   });
 
-  it('explicit pending preview B wins over this run auto-preview event A', async () => {
-    sessionStorage.clear();
-    stashPendingPreviewId('art-b');
-    mockGetPicoArtifactContent.mockResolvedValue(
-      new Blob(
-        [
-          '<!doctype html><html><body><article class="page"><h1>自动 A</h1></article></body></html>',
-        ],
-        { type: 'text/html' },
-      ),
+  it.each([true, false])(
+    'keeps the click on B for this run only, then previews A on retry (prior event: %s)',
+    async (priorEvent) => {
+      const messages = [
+        {
+          messageId: 'u1',
+          conversationId: 'c1',
+          parentMessageId: null,
+          isCreatedByUser: true,
+          text: '准备报告',
+        },
+      ];
+      const files = [
+        { id: 'art-a', title: '报告A.docx', kind: 'docx' },
+        { id: 'art-b', title: '笔记B.md', kind: 'markdown', inline: 'B 文件正文' },
+      ];
+      const openA = (runId: string): PicoRunEvent => ({
+        id: 'open-' + runId,
+        run_id: runId,
+        seq: 1,
+        type: 'tool.result',
+        payload: {
+          tool: 'sandbox_document_open',
+          ok: true,
+          result: {
+            view: 'content-box',
+            artifact_id: 'art-a',
+            filename: '报告A.docx',
+            kind: 'writer',
+          },
+        },
+      });
+      const panel = (id: string, events: PicoRunEvent[], turns = messages) => (
+        <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+          <ResultPanel
+            messages={turns}
+            picoArtifacts={files}
+            run={{ ...run(), id }}
+            runEvents={events}
+          />
+        </MemoryRouter>
+      );
+      mockGetPicoArtifactContent.mockResolvedValue(
+        new Blob(['<article>自动 A</article>'], { type: 'text/html' }),
+      );
+      stashPendingPreviewId('art-b');
+      const { rerender } = render(panel('run-1', priorEvent ? [openA('run-1')] : []));
+      expect(await screen.findByTestId('artifact-inline-preview')).toHaveTextContent('B 文件正文');
+      expect(peekPendingPreviewId()).toBeNull();
+      expect(mockGetPicoArtifactContent).not.toHaveBeenCalled();
+
+      // 再跑一次清空事件，沿用同一条用户消息。
+      rerender(panel('run-2', []));
+      rerender(panel('run-2', [openA('run-2')]));
+      expect(await screen.findByTestId('artifact-office-iframe')).toHaveAttribute(
+        'title',
+        '报告A.docx',
+      );
+      expect(mockGetPicoArtifactContent).toHaveBeenCalledTimes(1);
+      expect(mockGetPicoArtifactContent).toHaveBeenCalledWith('art-a', false, { preview: true });
+
+      // 下一条消息先到，台账随后更新运行，最后才返回新运行的事件。
+      act(() => stashPendingPreviewId('art-b'));
+      expect(await screen.findByTestId('artifact-inline-preview')).toHaveTextContent('B 文件正文');
+      const nextMessages = [...messages, { ...messages[0], messageId: 'u2', text: '再写份笔记' }];
+      rerender(panel('run-2', [openA('run-2')], nextMessages));
+      expect(mockGetPicoArtifactContent).toHaveBeenCalledTimes(1);
+      rerender(panel('run-3', [openA('run-2')], nextMessages));
+      expect(mockGetPicoArtifactContent).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('ignores a late blob from the previous click after the next preview is visible', async () => {
+    let finish!: (blob: Blob) => void;
+    mockGetPicoArtifactContent.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
     );
-    render(
-      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-        <ResultPanel
-          picoArtifacts={[
-            { id: 'art-a', title: '报告A.docx', kind: 'docx' },
-            { id: 'art-b', title: '笔记B.md', kind: 'markdown', inline: 'B 文件正文' },
-          ]}
-          run={run()}
-          runStatusLabel="已完成"
-          runEvents={[
-            {
-              id: 'open-a',
-              run_id: 'run-1',
-              seq: 1,
-              type: 'tool.result',
-              payload: {
-                tool: 'sandbox_document_open',
-                ok: true,
-                result: {
-                  view: 'content-box',
-                  artifact_id: 'art-a',
-                  filename: '报告A.docx',
-                  kind: 'writer',
-                },
-              },
-            },
-          ]}
-        />
-      </MemoryRouter>,
-    );
-    expect(await screen.findByTestId('artifact-inline-preview')).toHaveTextContent('B 文件正文');
-    expect(screen.getByTestId('artifact-pane-preview')).toHaveAttribute('data-kind', 'text');
-    expect(mockGetPicoArtifactContent).not.toHaveBeenCalledWith('art-a', false, {
-      preview: true,
-    });
-    expect(peekPendingPreviewId()).toBeNull();
+    renderPanel([
+      { id: 'slow', title: '旧版.txt', kind: 'text' },
+      { id: 'fast', title: '新版.txt', kind: 'text', inline: '新正文' },
+    ]);
+    act(() => stashPendingPreviewId('slow'));
+    act(() => stashPendingPreviewId('fast'));
+    expect(await screen.findByTestId('artifact-inline-preview')).toHaveTextContent('新正文');
+    await act(async () => finish(new Blob(['旧正文'], { type: 'text/plain' })));
+    expect(screen.getByTestId('artifact-inline-preview')).toHaveTextContent('新正文');
+    expect(screen.getByTestId('artifact-pane-preview')).toHaveTextContent('新版.txt');
   });
 
   it('T8: opening a PDF attachment previews in-pane and never mistakes it for HTML', async () => {

@@ -6,11 +6,11 @@ import type { PicoArtifact } from '~/data-provider/pico/api';
 import { ArtifactProvider, CodeBlockProvider } from '~/Providers';
 import {
   PicoArtifactLinkProvider,
-  artifactLinkLookupName,
   normalizeArtifactLinkName,
 } from '~/Providers/PicoArtifactLinkContext';
 import { getMarkdownComponents } from '../markdownConfig';
 import MarkdownLite from '../MarkdownLite';
+import Markdown from '../Markdown';
 
 jest.mock('~/components/Messages/Content/CodeBlock', () => ({
   __esModule: true,
@@ -159,15 +159,64 @@ describe('Markdown file links (#1612)', () => {
     expect(screen.getByText('仅提取.txt').tagName).toBe('CODE');
   });
 
-  it('matches one filename or one path, but rejects combined/whitespace lists', () => {
-    expect(artifactLinkLookupName('outputs/单元教案.DOCX')).toBe('单元教案.docx');
-    expect(artifactLinkLookupName('教案.docx / 练习.docx')).toBe('');
-    expect(artifactLinkLookupName('教案.docx/练习.docx')).toBe('');
-    expect(artifactLinkLookupName('教案.docx、练习.docx')).toBe('');
+  it.each([
+    ['/workspace/outputs/期中考试通知.docx', '期中考试通知.docx'],
+    ['一、二年级课表.xlsx', '一、二年级课表.xlsx'],
+    ['outputs/一、二年级课表.XLSX', '一、二年级课表.xlsx'],
+  ])('opens the exact ledger file for %s', (text, title) => {
+    renderMarkdown(`**${text}** 和 \`${text}\``, [artifact('original', title)]);
+    const links = screen.getAllByTestId('pico-artifact-file-link');
+    expect(links).toHaveLength(2);
+    fireEvent.click(links[0]);
+    expect(sessionStorage.getItem('pico.pendingPreviewArtifactId')).toBe('original');
+  });
 
+  it('updates stored replies after revisions, reload and a change of ledger', () => {
+    const files = Array.from({ length: 60 }, (_, i) =>
+      artifact('v1-' + i, i + '、课表.xlsx', 'xlsx'),
+    );
+    const reply = (items: PicoArtifact[]) => (
+      <RecoilRoot>
+        <PicoArtifactLinkProvider artifacts={items}>
+          <Markdown content={'**/workspace/outputs/59、课表.xlsx**'} isLatestMessage={false} />
+        </PicoArtifactLinkProvider>
+      </RecoilRoot>
+    );
+    const click = (expectedId: string) => {
+      fireEvent.click(screen.getByTestId('pico-artifact-file-link'));
+      expect(sessionStorage.getItem('pico.pendingPreviewArtifactId')).toBe(expectedId);
+    };
+    const { rerender, unmount } = render(reply(files));
+    click('v1-59');
+    const revised = [
+      artifact('v3', files[59].title, 'xlsx'),
+      artifact('v2', files[59].title, 'xlsx'),
+      ...files,
+    ];
+    rerender(reply(revised));
+    click('v3');
+    unmount();
+    sessionStorage.clear();
+    const restored = render(reply(revised));
+    click('v3');
+    restored.rerender(reply(files.slice(0, 59)));
+    expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
+  });
+
+  it('does not turn two scripts into a link to the last script', () => {
+    renderMarkdown('**grade_stats.py/run.sh** 和 `outputs/GRADE_STATS.PY/run.sh`', [
+      artifact('stats', 'grade_stats.py', 'text'),
+      artifact('shell', 'run.sh', 'text'),
+    ]);
+    expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
+  });
+
+  it('matches one filename or one path, but rejects combined/whitespace lists', () => {
     renderMarkdown(
       [
-        '**outputs/单元教案.docx**',
+        '**outputs/单元教案.DOCX**',
+        '',
+        '**教案.docx/练习.docx**',
         '',
         '**教案.docx / 练习.docx** 和 **教案.docx 练习.docx** 以及 `教案.docx、练习.docx`',
       ].join('\n'),
@@ -179,8 +228,9 @@ describe('Markdown file links (#1612)', () => {
     );
     expect(screen.getAllByTestId('pico-artifact-file-link')).toHaveLength(1);
     expect(screen.getByTestId('pico-artifact-file-link')).toHaveTextContent(
-      'outputs/单元教案.docx',
+      'outputs/单元教案.DOCX',
     );
+    expect(screen.getByText('教案.docx/练习.docx').tagName).toBe('STRONG');
     expect(screen.getByText('教案.docx / 练习.docx').tagName).toBe('STRONG');
     expect(screen.getByText('教案.docx 练习.docx').tagName).toBe('STRONG');
     expect(screen.getByText('教案.docx、练习.docx').tagName).toBe('CODE');
