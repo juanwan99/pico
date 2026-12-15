@@ -182,6 +182,28 @@ class RetryNotice:
 
 
 @dataclass
+class LlmRequest:
+    """One relay attempt: wall time for stop boundaries, loop time for durations."""
+
+    at: float
+    mono: float
+    outcome: str = "open"
+    status: int | None = None
+    first_mono: float | None = None
+    done_mono: float | None = None
+
+    def as_dict(self) -> dict[str, object]:
+        return {
+            "at": self.at,
+            "mono": self.mono,
+            "outcome": self.outcome,
+            "status": self.status,
+            "first_mono": self.first_mono,
+            "done_mono": self.done_mono,
+        }
+
+
+@dataclass
 class RunState:
     spare: int = RUN_SPARE
     # Failure of the latest model call, if any (the proxy's own 401/403 never land here).
@@ -193,6 +215,8 @@ class RunState:
     llm_calls: list[tuple[float, float]] = field(default_factory=list)
     # Retry / failover notices for the current run, read by chat-completion streams (#1672).
     retries: list[RetryNotice] = field(default_factory=list)
+    # Every relay attempt, including failures and cancellations before the first chunk (#1662).
+    llm_requests: list[LlmRequest] = field(default_factory=list)
     _llm_inflight: dict[Callable[[], None], float] = field(default_factory=dict)
 
     @property
@@ -257,6 +281,38 @@ def llm_calls(run_id: str | None) -> list[tuple[float, float]]:
 def retry_notices(run_id: str | None) -> list[RetryNotice]:
     st = _RUNS.get(run_id or "")
     return [] if st is None else list(st.retries)
+
+
+def start_llm_request(run_id: str | None) -> LlmRequest | None:
+    """Record one attempt at dispatch time (before any await on the relay)."""
+    st = run_state(run_id)
+    if st is None:
+        return None
+    rec = LlmRequest(at=time.time(), mono=asyncio.get_running_loop().time())
+    st.llm_requests.append(rec)
+    return rec
+
+
+def finish_llm_request(
+    rec: LlmRequest | None,
+    outcome: str,
+    *,
+    status: int | None = None,
+    first_mono: float | None = None,
+) -> None:
+    if rec is None:
+        return
+    rec.outcome = outcome
+    rec.status = status
+    if first_mono is not None:
+        rec.first_mono = first_mono
+    rec.done_mono = asyncio.get_running_loop().time()
+
+
+def llm_requests(run_id: str | None) -> list[dict[str, object]]:
+    """Snapshot of this run's relay attempts (serializable for stop evidence)."""
+    st = _RUNS.get(run_id or "")
+    return [] if st is None else [r.as_dict() for r in st.llm_requests]
 
 
 def answered_calls(run_id: str | None) -> int | None:

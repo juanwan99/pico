@@ -153,15 +153,19 @@ async def _open(
     release = (lambda: None) if not key else await upstream.acquire(key, purpose)
     client = httpx.AsyncClient(timeout=_TIMEOUT, follow_redirects=False)
     resp = None
+    record = None
     try:
         req = client.build_request(method, target, headers=headers, content=body or None)
         # Only the hop holding the relay slot starts the clock, including llm-pass.
         run = upstream.run_state(bill_run) if key and method == "POST" else None
         if run is not None:
             release = run.track_llm_request(release)
+        if key and method == "POST":
+            record = upstream.start_llm_request(bill_run)
         resp = await client.send(req, stream=True)
         if resp.status_code >= 400:
             raw = await resp.aread()
+            upstream.finish_llm_request(record, "http", status=resp.status_code)
             raise _Status(resp.status_code, raw, dict(resp.headers))
         if bill_run and key:
             upstream.note_answered(bill_run)
@@ -171,8 +175,21 @@ async def _open(
             if chunk:
                 first = chunk
                 break
+        upstream.finish_llm_request(
+            record,
+            "ok",
+            status=resp.status_code,
+            first_mono=asyncio.get_running_loop().time() if first else None,
+        )
         return client, resp, first, chunks, release
-    except BaseException:
+    except BaseException as exc:
+        if record is not None and record.outcome == "open":
+            status = getattr(exc, "status", None) if isinstance(exc, _Status) else None
+            upstream.finish_llm_request(
+                record,
+                "cancelled" if isinstance(exc, asyncio.CancelledError) else "error",
+                status=status if isinstance(status, int) else None,
+            )
         await _close_upstream(client, resp, release)
         raise
 
