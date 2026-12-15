@@ -1404,6 +1404,39 @@ describe('continue across ledger updates (#1607)', () => {
     },
   );
 
+  it('reports the last event read failure without dropping a loaded snapshot', async () => {
+    const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
+    await waitFor(() => expect(result.current.eventsStatus).toBe('loaded'));
+    mockedListEvents.mockRejectedValue(new Error('502 unavailable'));
+    await act(async () => { jest.advanceTimersByTime(500); });
+    expect(result.current.eventsStatus).toBe('error');
+    expect(result.current.eventsError).toContain('暂时不可用');
+    expect(result.current.events).toEqual([pause]);
+    expect(result.current.continueKind).toBeNull();
+    mockedListEvents.mockResolvedValue({ events: [pause] });
+    await act(async () => result.current.retryEvents());
+    expect(result.current.eventsError).toBeNull();
+    expect(result.current.continueKind).toBe('pause');
+  });
+
+  it('selects by start order even if an older retry finishes later', async () => {
+    const retry = { ...run, id: 'retry', task_id: 'old', ended_at: '2026-12-14T12:00:00' };
+    const next = { ...run, started_at: '2026-12-14T11:00:00', ended_at: '2026-12-14T11:05:00' };
+    const tasks = [
+      { ...task, latest_run: next },
+      { id: 'old', title: '旧任务', latest_run: retry },
+    ];
+    mockedListTasks.mockResolvedValue({ tasks });
+    mockedListRuns.mockImplementation(async (id) => ({ runs: [id === task.id ? next : retry] }));
+    const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
+    await waitFor(() => expect(result.current.eventsStatus).toBe('loaded'));
+    expect(result.current.run?.id).toBe(next.id);
+    await expect(verifyLatestRunForContinue('conversation', next)).resolves.toBe('ok');
+    await expect(verifyLatestRunForContinue('conversation', retry)).resolves.toBe('stale');
+    retry.status = 'running';
+    await expect(verifyLatestRunForContinue('conversation', next)).resolves.toBe('stale');
+  });
+
   it('selects and verifies the latest completed retry even beyond the five newest tasks', async () => {
     const retry = { ...run, id: 'retry', task_id: 'old', started_at: '2026-12-14T11:00:00' };
     const tasks = [
@@ -1422,13 +1455,14 @@ describe('continue across ledger updates (#1607)', () => {
     const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
     await waitFor(() => expect(result.current.eventsStatus).toBe('loaded'));
     expect(result.current.run?.id).toBe(retry.id);
+    expect(result.current.turns.map(({ task }) => task.id)).toEqual(['old', 'task']);
     expect(recoveryTaskCandidates(tasks, task.id, false)).toContain(tasks.at(-1));
     await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('stale');
     await expect(verifyLatestRunForContinue('conversation', retry)).resolves.toBe('ok');
   });
 
   it('rejects a stale pause when the newer terminal run belongs to an older task', async () => {
-    const retry = { ...run, id: 'retry', task_id: 'old', ended_at: '2026-12-14T11:00:00' };
+    const retry = { ...run, id: 'retry', task_id: 'old', started_at: '2026-12-14T10:59:00', ended_at: '2026-12-14T11:00:00' };
     mockedListTasks.mockResolvedValue({
       tasks: [
         { ...task, latest_run: run },
@@ -1455,7 +1489,7 @@ describe('continue across ledger updates (#1607)', () => {
     });
     const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
     await waitFor(() => expect(result.current.continueKind).toBe('pause'));
-    expect(result.current.replyRun?.id).toBe(run.id);
+    expect(result.current.turns.map(({ runs }) => runs)).toEqual([[retry, run]]);
     expect(result.current.run?.id).toBe(retry.id);
   });
 });

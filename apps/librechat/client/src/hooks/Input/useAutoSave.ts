@@ -6,6 +6,7 @@ import { LocalStorageKeys, Constants } from 'librechat-data-provider';
 import type { TFile } from 'librechat-data-provider';
 import type { ExtendedFile } from '~/common';
 import { clearAllDrafts, encodeBase64, getDraft, isAskAnswerDraftId, setDraft } from '~/utils';
+import { ensurePendingConvoId } from '~/utils/picoPendingConvo';
 import { useChatFormContext } from '~/Providers';
 import { useGetFiles } from '~/data-provider';
 import store from '~/store';
@@ -31,7 +32,7 @@ export const useAutoSave = ({
   isSubmitting?: boolean;
   conversationId?: string | null;
   /** Explicit draft-key override — wins over the conversation id AND the
-   *  PENDING_CONVO redirect. Set while an `ask_user_question` pause turns the
+   *  temporary first-send key. Set while an `ask_user_question` pause turns the
    *  composer into the answer box: the answer phase drafts under its own key,
    *  and the key change itself drives the save/restore swap below, so the
    *  conversation draft is stashed on entry and restored when the question
@@ -49,8 +50,13 @@ export const useAutoSave = ({
   toast.current = showToast;
   const saveDrafts = useRecoilValue<boolean>(store.saveDrafts);
   // Keep a conversation's draft key throughout its stream. Only a first send lacks a real key.
-  const conversationId = draftId ?? (
-    isSubmitting && _conversationId === Constants.NEW_CONVO ? Constants.PENDING_CONVO : _conversationId
+  const conversationId = useMemo(
+    () => draftId ?? (
+      saveDrafts && isSubmitting && _conversationId === Constants.NEW_CONVO
+        ? ensurePendingConvoId()
+        : _conversationId
+    ),
+    [_conversationId, draftId, isSubmitting, saveDrafts],
   );
 
   const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
@@ -180,7 +186,7 @@ export const useAutoSave = ({
 
     try {
       if (
-        currentConversationId === Constants.PENDING_CONVO &&
+        currentConversationId?.startsWith('pending_') &&
         !isAskAnswerDraftId(conversationId) &&
         conversationId !== Constants.NEW_CONVO
       ) {
@@ -189,23 +195,17 @@ export const useAutoSave = ({
         const textKey = LocalStorageKeys.TEXT_DRAFT + conversationId;
         const filesKey = LocalStorageKeys.FILES_DRAFT + conversationId;
         if (!getDraft(conversationId) && !localStorage.getItem(filesKey)) {
+          const liveText = textAreaRef?.current?.value ?? '';
+          if (liveText || fileIds.length) {
+            saveDraftText(conversationId, liveText);
+            clearAllDrafts(currentConversationId);
+            setCurrentConversationId(conversationId);
+            return;
+          }
           const text = localStorage.getItem(LocalStorageKeys.TEXT_DRAFT + currentConversationId);
           const attachments = localStorage.getItem(
             LocalStorageKeys.FILES_DRAFT + currentConversationId,
           );
-          // Keep the live composer. Only retire our own pending copy.
-          const liveText = textAreaRef?.current?.value ?? '';
-          if (liveText || fileIds.length) {
-            saveDraftText(conversationId, liveText);
-            if (
-              (text ?? '') === encodeBase64(liveText) &&
-              (attachments ?? '[]') === JSON.stringify(fileIds)
-            ) {
-              clearAllDrafts(currentConversationId);
-            }
-            setCurrentConversationId(conversationId);
-            return;
-          }
           if (text) {
             localStorage.setItem(textKey, text);
           }
@@ -217,14 +217,15 @@ export const useAutoSave = ({
       } else if (currentConversationId) {
         saveText(currentConversationId);
       }
-
-      setFiles(new Map());
-      restoreText(conversationId);
-      restoreFiles(conversationId);
-    } catch (e) {
-      console.error(e);
+    } catch (error) {
+      console.error(error);
+      toast.current({ message: '草稿保存失败', status: 'error' });
     }
 
+    // Saving the outgoing draft must never prevent a composer swap.
+    setFiles(new Map());
+    restoreText(conversationId);
+    restoreFiles(conversationId);
     setCurrentConversationId(conversationId);
   }, [
     currentConversationId,

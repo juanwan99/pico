@@ -3,6 +3,8 @@ import { v5 as uuidv5 } from 'uuid';
 import type { TMessage } from 'librechat-data-provider';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import { pauseCodeForRun, type PicoLedgerState } from '~/hooks/Pico/usePicoTaskLedger';
+import { syncPicoTaskConversations } from '~/data-provider/pico/api';
+import { getPicoModelMode } from '~/utils/picoModelPref';
 import { useSubmitMessage } from '~/hooks';
 import { useChatContext, useChatFormContext } from '~/Providers';
 import ChangeConfirmBanner from './ChangeConfirmBanner';
@@ -14,51 +16,77 @@ import TaskRunBar from './TaskRunBar';
 
 type TaskRunBarProps = ComponentProps<typeof TaskRunBar>;
 
-function parseRunTimestamp(raw?: string | null): number | null {
-  const value = String(raw ?? '').trim();
-  if (!value) {
-    return null;
-  }
-  const hasZone = /[zZ]|[+-]\d{2}:?\d{2}$/.test(value);
-  const parsed = Date.parse(hasZone ? value : `${value}Z`);
-  return Number.isNaN(parsed) ? null : parsed;
+function isMobile(task: PicoLedgerState['task']) {
+  return task && 'source' in task && task.source === 'mobile';
 }
 
 function replyForTask(messages: TMessage[] | null | undefined, ledger: PicoLedgerState) {
-  const { task, run, replyRun } = ledger;
-  if (task && 'source' in task && task.source === 'mobile' && run) {
-    // picoTaskConversation imports one pair per task. A retry may be the
-    // first import, or the original pair may already be linked.
-    const imported = (id: string) => {
-      const messageId = uuidv5(`${id}:assistant`, uuidv5.URL);
-      return messages?.find((message) => message.messageId === messageId);
-    };
-    const reply = imported(run.id) ?? (replyRun && replyRun.id !== run.id && imported(replyRun.id));
-    if (reply) {
-      return reply;
-    }
-    const hasBody =
-      pauseCodeForRun(run, ledger.events) === 'output.truncated' &&
-      ledger.events.some(({ type, run_id, payload }) =>
-        run_id === run.id && type === 'message.final' && payload.kind !== 'error' &&
-        typeof payload.text === 'string' && payload.text.trim(),
-      );
-    // Only failures the bridge skips can continue from the preceding turn.
-    return run.status === 'failed' && !hasBody ? messages?.at(-1) : undefined;
-  }
-  // History is ordered by creation. Ledger-only retries have no new reply,
-  // so match the first persisted assistant message after the original start.
-  const started = parseRunTimestamp(replyRun?.started_at);
-  if (started == null) {
+  const { run, turns, events } = ledger;
+  if (!run || !messages) {
     return;
   }
-  return messages?.find((message) => {
-    if (message.isCreatedByUser !== false) {
-      return false;
+  let index = turns.findIndex(({ runs }) => runs.some(({ id }) => id === run.id));
+  // The mobile bridge commits a single pair per task. Any successful
+  // import in its retry chain may have supplied that pair.
+  while (index >= 0 && isMobile(turns[index].task)) {
+    const { task, runs } = turns[index];
+    for (const candidate of runs) {
+      if (candidate.status !== 'succeeded' && candidate.status !== 'failed') {
+        continue;
+      }
+      const id = uuidv5(`${candidate.id}:assistant`, uuidv5.URL);
+      const imported = messages.find((message) => message.messageId === id);
+      if (imported) {
+        return imported;
+      }
     }
-    const created = parseRunTimestamp(message.createdAt);
-    return created != null && created >= started;
-  });
+    const latest = task.latest_run;
+    const truncated = runs[0].id === run.id
+      ? pauseCodeForRun(run, events) === 'output.truncated' &&
+        events.some(({ type, run_id, payload }) =>
+          run_id === run.id && type === 'message.final' && payload.kind !== 'error' &&
+          typeof payload.text === 'string' && payload.text.trim(),
+        )
+      : latest && 'code' in latest && latest.code === 'output.truncated';
+    if (runs.some(({ status }) => status === 'succeeded') || truncated) {
+      return;
+    }
+    // No imported body for this failure. Resolve the preceding turn by
+    // its own identity, even when this tab has not fetched it yet.
+    index--;
+  }
+  if (index < 0) {
+    return;
+  }
+
+  // Desktop user messages are written at submission. Reserve their slots
+  // before pairing replies by parent, independent of assistant write order.
+  // Regenerations share a parent but have their own task. Ledger retries do not.
+  const mobileUsers = new Set(
+    turns.filter(({ task }) => isMobile(task))
+      .flatMap(({ runs }) => runs.map(({ id }) => uuidv5(`${id}:user`, uuidv5.URL))),
+  );
+  const slots = new Map<string, number>();
+  const replies: Array<TMessage | undefined> = [];
+  for (const message of messages) {
+    if (message.isCreatedByUser && !mobileUsers.has(message.messageId)) {
+      slots.set(message.messageId, replies.length);
+      replies.push(undefined);
+    } else if (message.isCreatedByUser === false && message.parentMessageId) {
+      const slot = slots.get(message.parentMessageId);
+      if (slot != null) {
+        if (replies[slot]) {
+          replies.push(message);
+        } else {
+          replies[slot] = message;
+        }
+      }
+    }
+  }
+  const position = turns.slice(0, index).filter(({ task }) => !isMobile(task)).length;
+  // Undated SSE placeholders need a history refresh before sending.
+  const reply = replies[position];
+  return reply?.createdAt ? reply : undefined;
 }
 
 function TaskRunBarWithContinue({
@@ -161,13 +189,37 @@ export function PicoChatTaskBar({
   const continueRunId = !canCancelTask && ledger.continueKind ? ledger.run?.id : null;
   const reply = continueRunId ? replyForTask(messages, ledger) : null;
   const needsReply = Boolean(continueRunId && !reply);
-  // LibreChat can persist the reply after Pico commits its terminal event.
-  // Each successful tail poll or explicit retry publishes a fresh events array.
+  const [replyRetry, setReplyRetry] = useState(0);
+  const mobile = isMobile(ledger.task);
+  const sync = useRef<{ id: string; retry: number; pending: Promise<unknown> }>();
+  // Wait for the bridge once per run or manual retry. Each terminal poll
+  // can then re-read history without starting another import.
   useEffect(() => {
-    if (needsReply) {
-      void refetchMessages({ cancelRefetch: false });
+    if (!needsReply || !continueRunId) {
+      return;
     }
-  }, [needsReply, continueRunId, ledger.events, refetchMessages]);
+    if (!mobile) {
+      void refetchMessages({ cancelRefetch: false });
+      return;
+    }
+    if (sync.current?.id !== continueRunId || sync.current.retry !== replyRetry) {
+      sync.current = {
+        id: continueRunId,
+        retry: replyRetry,
+        pending: syncPicoTaskConversations(getPicoModelMode()),
+      };
+    }
+    let cancelled = false;
+    void sync.current.pending.then(
+      () => {
+        if (!cancelled) {
+          void refetchMessages({ cancelRefetch: false });
+        }
+      },
+      (error) => console.error('Pico task conversation sync failed', error),
+    );
+    return () => { cancelled = true; };
+  }, [needsReply, continueRunId, mobile, ledger.events, replyRetry, refetchMessages]);
 
   const [sendFailed, setSendFailed] = useState(false);
   useEffect(() => {
@@ -175,9 +227,7 @@ export function PicoChatTaskBar({
   }, [ledger.run?.id, latestMessageId]);
   const runStatus = ledger.run?.status || '';
   const confirming = runStatus === 'succeeded' && ledger.eventsStatus !== 'loaded';
-  const showEventsError =
-    (runStatus === 'succeeded' || runStatus === 'failed') &&
-    ledger.eventsStatus === 'error';
+  const showEventsError = ledger.eventsStatus === 'error';
   const canContinue = Boolean(reply?.messageId && reply.messageId === latestMessageId);
   const completedLabel =
     // Terminal ledger labels always surface (even if stream isSubmitting).
@@ -222,6 +272,19 @@ export function PicoChatTaskBar({
       {sendFailed && (
         <div role="alert" data-testid="task-continue-error" className="text-center text-xs text-red-700">
           没送出去，再点一次
+        </div>
+      )}
+      {needsReply && (
+        <div className="flex items-center justify-between gap-2 px-4 py-1.5 text-xs">
+          <span>还没同步到这次回复</span>
+          <button
+            type="button"
+            data-testid="task-reply-retry"
+            className="rounded-full border border-current px-2 py-0.5"
+            onClick={() => setReplyRetry((value) => value + 1)}
+          >
+            重试同步
+          </button>
         </div>
       )}
       {showEventsError ? (

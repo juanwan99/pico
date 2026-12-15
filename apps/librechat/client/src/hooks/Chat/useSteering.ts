@@ -12,6 +12,7 @@ import {
   useMarkFilesUsageMutation,
 } from '~/data-provider';
 import { carriedSteerContext, clearAllDrafts } from '~/utils';
+import { ensurePendingConvoId } from '~/utils/picoPendingConvo';
 import useSteerConvert from '~/hooks/Chat/useSteerConvert';
 import { useSetFilesToDelete } from '~/hooks/Files';
 import useLocalize from '~/hooks/useLocalize';
@@ -364,17 +365,11 @@ export default function useSteering({
     [conversationId],
   );
 
-  /** Consumes the composer's autosaved draft once its text has been taken into
-   *  a steer or queued item. The composer clears via the form's `reset()`,
-   *  which is programmatic and never fires the `input` event `useAutoSave`
-   *  listens on — so the draft would outlive the submit. It is keyed under
-   *  `PENDING_CONVO` here (every caller is gated on `duringRunActive`, which
-   *  requires `isSubmitting` and rules out the answer-mode draft key), and
-   *  run end migrates a surviving pending draft onto the conversation and
-   *  restores it — resurfacing text the user already sent. */
+  // Programmatic composer reset fires no input event. Consume the same
+  // conversation or first-send draft that useAutoSave wrote during this run.
   const takeComposerDraft = useCallback(() => {
-    clearAllDrafts(Constants.PENDING_CONVO);
-  }, []);
+    clearAllDrafts(hasRealConvoId ? conversationId : ensurePendingConvoId());
+  }, [conversationId, hasRealConvoId]);
 
   const removeQueued = useRecoilCallback(
     ({ set }) =>

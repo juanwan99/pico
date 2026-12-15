@@ -33,8 +33,8 @@ const PAUSE_REASON_BY_CODE: Record<string, string> = {
 export type PicoLedgerState = {
   task: PicoTask | null;
   run: PicoRun | null;
-  /** A ledger-only retry still belongs to the original chat reply. */
-  replyRun: PicoRun | null;
+  /** Chat turns oldest first. Retries share a task and one chat reply. */
+  turns: Array<{ task: PicoTask; runs: PicoRun[] }>;
   events: PicoRunEvent[];
   artifacts: PicoArtifact[];
   statusLabel: string | null;
@@ -161,10 +161,7 @@ function latestByRun<T>(items: T[], getRun: (item: T) => PicoTaskLatestRun | nul
     if (!run) {
       continue;
     }
-    if (ACTIVE_RUN_STATUSES.has(run.status)) {
-      return item;
-    }
-    const time = Date.parse(run.ended_at || run.started_at || '') || 0;
+    const time = Date.parse(run.started_at || '') || 0;
     if (!latest || time > latestTime) {
       latest = item;
       latestTime = time;
@@ -179,7 +176,12 @@ export function pickPreferredTaskRuns(
   if (!entries.length) {
     return null;
   }
-  const chosen = latestByRun(entries, (entry) => pickPreferredRun(entry.runs)) ?? entries[0];
+  // Keep cancellation available while any task is active. Once all finish,
+  // completion order cannot change which turn was submitted last.
+  const active = entries.filter(({ runs }) => runs.some(isActiveRun));
+  const chosen =
+    latestByRun(active.length ? active : entries, (entry) => pickPreferredRun(entry.runs)) ??
+    entries[0];
   return {
     task: chosen.task,
     runs: chosen.runs,
@@ -214,6 +216,9 @@ export async function verifyLatestRunForContinue(
     return 'error';
   }
   if (!tasks.length) {
+    return 'stale';
+  }
+  if (tasks.some(({ latest_run }) => latest_run && ACTIVE_RUN_STATUSES.has(latest_run.status))) {
     return 'stale';
   }
   const newestWithRun = latestByRun(tasks, (task) => task.latest_run);
@@ -295,7 +300,8 @@ export function recoveryTaskCandidates(
     ? tasks.find((candidate) => candidate.id === trackedTaskId)
     : undefined;
   const latest = latestByRun(tasks, (task) => task.latest_run);
-  for (const task of [tracked, latest]) {
+  const active = tasks.filter(({ latest_run }) => latest_run && ACTIVE_RUN_STATUSES.has(latest_run.status));
+  for (const task of [tracked, latest, ...active]) {
     if (task && !candidates.includes(task)) {
       candidates.push(task);
     }
@@ -677,7 +683,7 @@ export function usePicoTaskLedger(
 ): PicoLedgerState {
   const [task, setTask] = useState<PicoTask | null>(null);
   const [run, setRun] = useState<PicoRun | null>(null);
-  const [replyRun, setReplyRun] = useState<PicoRun | null>(null);
+  const [turns, setTurns] = useState<PicoLedgerState['turns']>([]);
   const [events, setEvents] = useState<PicoRunEvent[]>([]);
   const [eventsStatus, setEventsStatus] = useState<EventsLoadStatus>('idle');
   const [eventsError, setEventsError] = useState<string | null>(null);
@@ -713,7 +719,9 @@ export function usePicoTaskLedger(
     setEventsError(null);
   }, []);
   const resetEvents = useCallback((status: 'idle' | 'loading') => {
-    setReplyRun(null);
+    if (status === 'idle') {
+      setTurns([]);
+    }
     setEvents([]);
     beginEventPhase(status);
   }, [beginEventPhase]);
@@ -1060,31 +1068,31 @@ export function usePicoTaskLedger(
         } else if (isActiveRun(previousRun) !== isActiveRun(nextRun)) {
           beginEventPhase('loading');
         }
-        // Tail polls may overlap. Only a request made for this exact run
-        // and phase can publish events or report a failure.
-        const phase = eventsStateRef.current;
+        // The first scan is exhaustive. Later polls only re-read selected
+        // tasks, so retain older turns (including mobile retry chains) in order.
+        setTurns((previous) =>
+          tasks.slice().reverse().flatMap((task) => {
+            const entry = entries.find((item) => item.task.id === task.id) ??
+              previous.find((item) => item.task.id === task.id);
+            return entry?.runs.length ? [entry] : [];
+          }),
+        );
+        // Even within a single phase, only the newest overlapping poll
+        // can publish events or report a failure.
+        const phase = { status: eventsStateRef.current.status };
+        eventsStateRef.current = phase;
         try {
           const eventsRes = await listPicoRunEvents(nextRun.id);
           if (phase !== eventsStateRef.current) {
             return;
           }
           const currentEvents = eventsRes.events.filter((event) => event.run_id === nextRun.id);
-          const sourceId = currentEvents.find((event) => event.type === 'run.retry_created')
-            ?.payload.source_run_id;
-          // Each chat turn creates a task. Further runs on that task are
-          // ledger retries, so even a chain of retries has just one reply.
-          let original: PicoRun | null = nextRun;
-          if (sourceId) {
-            const source = preferred.runs.find((item) => item.id === sourceId);
-            original = source ? preferred.runs[preferred.runs.length - 1] : null;
-          }
-          setReplyRun(original);
           setEvents(currentEvents);
           phase.status = 'loaded';
           setEventsStatus('loaded');
           setEventsError(null);
         } catch (error) {
-          if (phase === eventsStateRef.current && phase.status !== 'loaded') {
+          if (phase === eventsStateRef.current) {
             reportEventsError(error);
           }
         }
@@ -1154,7 +1162,7 @@ export function usePicoTaskLedger(
   return {
     task,
     run,
-    replyRun,
+    turns,
     events,
     artifacts,
     statusLabel: computeRunStatusLabel(run, isSubmitting, artifacts, events, { eventsStatus }),

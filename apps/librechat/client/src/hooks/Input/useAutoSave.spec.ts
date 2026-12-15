@@ -3,7 +3,8 @@ jest.mock('recoil', () => ({
   useRecoilValue: jest.fn(),
 }));
 
-jest.mock('@librechat/client', () => ({ useToastContext: () => ({ showToast: jest.fn() }) }));
+const mockToast = jest.fn();
+jest.mock('@librechat/client', () => ({ useToastContext: () => ({ showToast: mockToast }) }));
 
 jest.mock('~/store', () => ({
   saveDrafts: { key: 'saveDrafts', default: true },
@@ -281,11 +282,12 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
 
   beforeEach(() => {
     Object.assign(global, { TextEncoder, TextDecoder });
+    sessionStorage.setItem('pico:pendingConvo', 'pending_first');
     mockGetDraft.mockImplementation(drafts.getDraft);
     mockSetDraft.mockImplementation(drafts.setDraft);
     (useGetFiles as jest.Mock).mockReturnValue({ data: uploads });
   });
-  afterEach(() => localStorage.clear());
+  afterEach(() => { localStorage.clear(); sessionStorage.clear(); });
 
   function openTab(id: string) {
     const textAreaRef = makeTextAreaRef();
@@ -313,6 +315,36 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       current: () => [textarea.value, ...tab.result.current.files.keys()],
     };
   }
+
+  it('isolates two simultaneous first sends before either tab has an assigned id', () => {
+    const a = openTab(Constants.NEW_CONVO);
+    a.show(Constants.NEW_CONVO, true);
+    a.type('甲的草稿', uploads[0]);
+    sessionStorage.setItem('pico:pendingConvo', 'pending_second');
+    const b = openTab(Constants.NEW_CONVO);
+    b.show(Constants.NEW_CONVO, true);
+    expect(b.current()).toEqual(['']);
+    b.type('乙的草稿', uploads[1]);
+    b.show('chat-b', false);
+    sessionStorage.setItem('pico:pendingConvo', 'pending_first');
+    a.show('chat-a', false);
+    expect(a.current()).toEqual(['甲的草稿', 'alpha']);
+    expect(b.current()).toEqual(['乙的草稿', 'beta']);
+  });
+
+  it('clears the last composer and restores the target even when saving throws', () => {
+    const tab = openTab('chat-a');
+    tab.type('不能带到乙', uploads[0]);
+    drafts.setDraft({ id: 'chat-b', value: '乙原稿' });
+    localStorage.setItem(LocalStorageKeys.FILES_DRAFT + 'chat-b', '["beta"]');
+    const failure = new DOMException('quota', 'QuotaExceededError');
+    mockSetDraft.mockImplementationOnce(() => { throw failure; });
+    const report = jest.spyOn(console, 'error').mockImplementation(() => {});
+    tab.show('chat-b', false);
+    expect(tab.current()).toEqual(['乙原稿', 'beta']);
+    expect(report).toHaveBeenCalledWith(failure);
+    expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ status: 'error' }));
+  });
 
   it('keeps two live tabs separate through simultaneous generation and SSE cleanup', () => {
     const first = openTab('chat-a');
@@ -346,22 +378,22 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     const tab = openTab(Constants.NEW_CONVO);
     tab.show(Constants.NEW_CONVO, true);
     tab.type('自己的草稿', uploads[0]);
-    drafts.setDraft({ id: Constants.PENDING_CONVO, value: '自己的草稿' });
+    drafts.setDraft({ id: 'pending_first', value: '自己的草稿' });
     tab.show('chat-a', false);
     expect(tab.current()).toEqual(['自己的草稿', 'alpha']);
-    expect(drafts.getDraft(Constants.PENDING_CONVO)).toBe('');
-    expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO)).toBeNull();
+    expect(drafts.getDraft('pending_first')).toBe('');
+    expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'pending_first')).toBeNull();
   });
 
   it('moves pending once when both the live composer and assigned id are empty', () => {
     const tab = openTab(Constants.NEW_CONVO);
     tab.show(Constants.NEW_CONVO, true);
-    drafts.setDraft({ id: Constants.PENDING_CONVO, value: '原稿' });
-    localStorage.setItem(LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO, '["alpha"]');
+    drafts.setDraft({ id: 'pending_first', value: '原稿' });
+    localStorage.setItem(LocalStorageKeys.FILES_DRAFT + 'pending_first', '["alpha"]');
     tab.show('chat-a', false);
     expect(tab.current()).toEqual(['原稿', 'alpha']);
-    expect(drafts.getDraft(Constants.PENDING_CONVO)).toBe('');
-    expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO)).toBeNull();
+    expect(drafts.getDraft('pending_first')).toBe('');
+    expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'pending_first')).toBeNull();
   });
 
   it.each(['text', 'files'])('does not migrate shared pending over target %s', (staged) => {
