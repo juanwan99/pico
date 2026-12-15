@@ -94,3 +94,49 @@ Scope path checked against `19be8f60`: `client/src/components/Projects/`.
 - `client/src/components/Projects/PicoProjectWorkspace.tsx` — Pico 4-tab project workspace (动态/计划/任务/资产) and right configuration rail.
 - `client/src/components/Projects/PicoProjectDeleteAction.tsx` — project delete trigger / second-confirm buttons and delete error alert.
 - Tests: `client/src/components/Projects/__tests__/ProjectWorkspace.sortFilter.test.tsx`, `client/src/components/Projects/__tests__/PicoProjectDeleteAction.spec.tsx`.
+
+---
+
+## Batch 1a-④: Left sidebar (`#1685`, Refs `#1669`)
+
+Scope paths checked against `19be8f60`: `client/src/components/UnifiedSidebar/`, `client/src/components/Conversations/`, `client/src/components/Nav/`.
+
+### 1. Upstream files retaining Pico call sites
+
+| Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
+| --- | --- | --- | --- |
+| `client/src/components/UnifiedSidebar/Sidebar.tsx` | Replaced with 1-line forwarder `export { default } from './PicoSidebar';`. | `client/src/components/UnifiedSidebar/PicoSidebar.tsx` | `UnifiedSidebar/Sidebar.tsx` — re-apply Pico left rail on 1b upgrade. |
+| `client/src/components/UnifiedSidebar/UnifiedSidebar.tsx` | Calls `useSyncPicoTaskConversations()` for focus/mount task-conversation sync. | `client/src/hooks/Pico/useSyncPicoTaskConversations.ts` | `UnifiedSidebar/UnifiedSidebar.tsx` — keep task-conversation sync hook call. |
+| `client/src/components/UnifiedSidebar/ConversationsSection.tsx` | Thin in-place enhancement (+20/-7) retained with upstream `ConversationsSection.spec.tsx`. | — (in place) | `UnifiedSidebar/ConversationsSection.tsx` — preserve thin Pico conversation rows. |
+| `client/src/components/UnifiedSidebar/__tests__/ConversationsSection.spec.tsx` | Thin upstream test adjustment retained in place (+1/-4). | — (in place) | `UnifiedSidebar/__tests__/ConversationsSection.spec.tsx` |
+| `client/src/components/Conversations/ProjectsSection.tsx` | Uses Pico list sort/filter definitions and bar wrapper; keeps Pico projects section UI. | `client/src/components/Conversations/PicoProjectsListControls.tsx` | `Conversations/ProjectsSection.tsx` — keep Pico projects sort/filter wiring. |
+| `client/src/components/Conversations/Conversations.tsx` | Thin in-place Pico status-map wiring and list styling retained. | — (in place) | `Conversations/Conversations.tsx` — preserve Pico conversation status map and styling. |
+| `client/src/components/Conversations/Convo.tsx` | Thin in-place Pico ledger status and layout kept; dead `useState(true)` restored to `useState(false)`. | — (in place) | `Conversations/Convo.tsx` — preserve Pico ledger status and row layout. |
+| `client/src/components/Conversations/ConvoLink.tsx` | Thin in-place Pico row link layout and menu wiring retained. | — (in place) | `Conversations/ConvoLink.tsx` |
+| `client/src/components/Conversations/ConversationEndpointIcon.tsx` | Thin in-place endpoint icon tweaks retained. | — (in place) | `Conversations/ConversationEndpointIcon.tsx` |
+| `client/src/components/Conversations/ConvoOptions/ConvoOptions.tsx` | Thin in-place menu ordering/trigger retained. | — (in place) | `Conversations/ConvoOptions/ConvoOptions.tsx` |
+| `client/src/components/Conversations/ConvoOptions/DeleteButton.tsx` | Thin in-place delete menu item retained. | — (in place) | `ConvoOptions/DeleteButton.tsx` |
+| `client/src/components/Conversations/ConvoOptions/ProjectButton.tsx` | Thin in-place move-to-project menu item retained. | — (in place) | `ConvoOptions/ProjectButton.tsx` |
+| `client/src/components/Nav/AccountSettings.tsx` | Thin in-place Pico account entry retained. | — (in place) | `Nav/AccountSettings.tsx` |
+| `client/src/components/Nav/SearchBar.tsx` | Thin in-place Pico search entry retained. | — (in place) | `Nav/SearchBar.tsx` |
+| `client/src/components/Nav/Settings/registry.tsx` | Thin in-place settings registry entry retained. | — (in place) | `Nav/Settings/registry.tsx` |
+| `client/src/components/Nav/SettingsTabs/About/About.tsx` | Thin in-place Pico about entry retained. | — (in place) | `Nav/SettingsTabs/About/About.tsx` |
+| `client/src/components/Nav/SettingsTabs/Account/Avatar.tsx` | Thin in-place Pico avatar fallback retained. | — (in place) | `Nav/SettingsTabs/Account/Avatar.tsx` |
+| `client/src/components/Nav/SettingsTabs/General/ArchivedChatsModal.tsx` | Thin in-place Pico archived-chat wiring retained. | — (in place) | `Nav/SettingsTabs/General/ArchivedChatsModal.tsx` |
+| `client/src/components/Nav/SettingsTabs/General/ArchivedChatsTable.tsx` | Thin in-place Pico archived-chat styling retained. | — (in place) | `Nav/SettingsTabs/General/ArchivedChatsTable.tsx` |
+
+### 2. Upstream files restored to `19be8f60` verbatim (`0/0` diff)
+
+| Upstream file (`apps/librechat/...`) | Reason restored | Upstream v0.8.9 notes |
+| --- | --- | --- |
+| `client/src/components/UnifiedSidebar/ExpandedPanel.tsx` | Dead Pico change (0 production references; only upstream tests). | Keep upstream verbatim on 1b upgrade. |
+| `client/src/components/Conversations/__tests__/Conversations.test.tsx` | Pico `pico#1328` status test moved to `Conversations.picoStatus.test.tsx`; expired `TeacherTaskHome` test removed with dead component. | Keep upstream verbatim on 1b upgrade. |
+
+### 3. Pico-owned files in this area (not upstream)
+
+- `client/src/components/UnifiedSidebar/PicoSidebar.tsx` — Pico left rail (新对话/搜索/技能与连接器/我的文件/学校材料/项目夹/未分组会话).
+- `client/src/components/Conversations/PicoProjectsListControls.tsx` — Pico project/inline-chat sort & filter definitions and `PicoListControlsBar` wrapper.
+- `client/src/hooks/Pico/useSyncPicoTaskConversations.ts` — focus/mount task-conversation sync effect.
+- `client/src/components/Nav/SettingsTabs/MyModelEndpoint/*` — sealed Pico personal endpoint settings (`pico#1349`, retained in place; not an upstream file).
+- Deleted Pico-added dead files: `client/src/components/Conversations/TeacherTaskHome.tsx`, `client/src/components/Conversations/TeacherTaskHome.test.tsx` (0 production/test references).
+- Tests: `client/src/hooks/Pico/__tests__/useSyncPicoTaskConversations.spec.ts`, `client/src/components/Conversations/__tests__/Conversations.picoStatus.test.tsx`, `client/src/components/Conversations/__tests__/ProjectsSection.sortFilter.test.tsx`, `client/src/components/Conversations/ConvoLink.test.tsx`, `client/src/components/Conversations/__tests__/ConversationEndpointIcon.test.tsx`.
