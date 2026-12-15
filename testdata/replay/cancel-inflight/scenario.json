@@ -1,1 +1,1 @@
-{"actions": [{"do": "cancel", "when": {"upstream_calls": 1}}], "expected_status": "cancelled", "expected_upstream_calls": 1, "expected_artifacts": []}
+{"actions": [{"do": "cancel", "when": {"upstream_calls": 1}}], "expected_status": "cancelled", "expected_upstream_calls": 1, "expected_artifacts": [], "expected_stream_end": ["finish:stop", "[DONE]"]}

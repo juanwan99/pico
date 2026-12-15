@@ -2,6 +2,7 @@
 import { ViolationTypes, ErrorTypes, alternateName } from 'librechat-data-provider';
 import type { LocalizeFunction } from '~/common';
 import { formatJSON, extractJson, isJson } from '~/utils/json';
+import { humanizeChatErrorText, humanizeUnknownJsonError } from '~/utils/picoChatError';
 import { useLocalize } from '~/hooks';
 import CodeBlock from './CodeBlock';
 
@@ -129,50 +130,6 @@ const errorMessages = {
   },
 };
 
-/** Pico: never show bare English stream death in the main bubble (owner-visible). */
-export function humanizeChatErrorText(raw: string): string {
-  const text = (raw || '').trim();
-  if (!text) {
-    return '出了点问题，请刷新后再试。';
-  }
-  const low = text.toLowerCase();
-  // LibreChat wraps agent failures as: "An error occurred while processing the request: terminated"
-  if (
-    low.includes('owner was lost') ||
-    low.includes('api restart') ||
-    low.includes('greenlet') ||
-    /(^|[^a-z])terminated([^a-z]|$)/i.test(text) ||
-    low.includes('processing the request: terminated')
-  ) {
-    return '本次回复中断，可能是服务维护、重启或连接断开。请刷新查看任务状态，需要的话再发一次。';
-  }
-  if (low.includes('econnreset') || low.includes('socket hang up') || low.includes('network error')) {
-    return '网络中断，任务可能未跑完。请刷新查看侧栏状态，必要时点「重新运行」。';
-  }
-  if (
-    low.includes('an error occurred while processing') ||
-    (low.includes('403') && low.includes('status code')) ||
-    low.includes('status code (no body)')
-  ) {
-    return '这次没完成。请再发一次。';
-  }
-  if (low.includes('something went wrong') && low.includes('error message we encountered')) {
-    const m = text.match(/encountered:\s*(.+)$/i);
-    const inner = (m?.[1] || '').trim();
-    if (inner) {
-      return humanizeChatErrorText(inner);
-    }
-  }
-  if (low.includes('traceback') || text.length > 200) {
-    return '服务暂时出错，请稍后重试。';
-  }
-  // Already Chinese human copy — pass through
-  if (/[\u4e00-\u9fff]/.test(text) && !/something went wrong/i.test(text)) {
-    return text.length > 240 ? `${text.slice(0, 240)}…` : text;
-  }
-  return `未能完成：${text.length > 160 ? `${text.slice(0, 160)}…` : text}`;
-}
-
 const Error = ({ text }: { text: string }) => {
   const localize = useLocalize();
   const jsonString = extractJson(text);
@@ -194,9 +151,7 @@ const Error = ({ text }: { text: string }) => {
   } else if (keyExists) {
     return errorMessages[errorKey];
   } else {
-    // JSON without known code — still humanize message/info fields
-    const blob = [json.message, json.info, json.error, text].filter(Boolean).join(' ');
-    return humanizeChatErrorText(String(blob));
+    return humanizeUnknownJsonError(json, text);
   }
 };
 

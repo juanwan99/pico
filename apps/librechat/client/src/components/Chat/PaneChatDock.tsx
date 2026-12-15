@@ -10,7 +10,7 @@ import { PicoIcon } from '~/components/ui/pico-icons';
 import { useSubmitMessage } from '~/hooks';
 import { useChatContext } from '~/Providers';
 import { getAllContentText } from '~/utils/messages';
-import { humanizeChatErrorText } from '../Messages/Content/Error';
+import { humanizeChatErrorText } from '~/utils/picoChatError';
 
 export function latestReplyText(messages?: TMessage[] | null): string {
   const list = messages ?? [];
