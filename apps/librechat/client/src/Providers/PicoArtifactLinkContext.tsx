@@ -44,13 +44,13 @@ function findArtifact(text: string, byFilename: ReadonlyMap<string, PicoArtifact
     return null;
   }
 
-  // 绝对路径允许开头的空段。前段也是会话文件时，整段是列表。
+  // 只检查目录部分，避免把命令或说明当作路径，文件名本身可以含空格和标点。
   const segments = name.split(/[\\/]/);
   const filename = segments.pop()!;
-  const isList = segments.some(
-    (part, i) => (i > 0 && !part) || byFilename.has(part) || /[,，、;；]/.test(part),
+  const invalidPath = segments.some(
+    (part, i) => (i > 0 && !part) || byFilename.has(part) || /[\s,，、;；：]/.test(part),
   );
-  if (isList) {
+  if (invalidPath) {
     return null;
   }
   return byFilename.get(filename) ?? null;

@@ -203,6 +203,20 @@ describe('Markdown file links (#1612)', () => {
     expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
   });
 
+  it('leaves commands and descriptions plain even when they end in a known path', () => {
+    renderMarkdown(
+      '`python outputs/grade_stats.py` 和 **请查看 outputs/grade_stats.py** 和 **脚本：outputs/grade_stats.py**',
+      [artifact('stats', 'grade_stats.py', 'text')],
+    );
+    expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
+    expect(screen.getByText('python outputs/grade_stats.py').tagName).toBe('CODE');
+  });
+
+  it('still matches a single file with spaces in its name under a directory', () => {
+    renderMarkdown('`outputs/Grade Stats.py`', [artifact('stats', 'Grade Stats.py', 'text')]);
+    expect(screen.getByTestId('pico-artifact-file-link')).toHaveTextContent('outputs/Grade Stats.py');
+  });
+
   it('does not turn two scripts into a link to the last script', () => {
     renderMarkdown('**grade_stats.py/run.sh** 和 `outputs/GRADE_STATS.PY/run.sh`', [
       artifact('stats', 'grade_stats.py', 'text'),

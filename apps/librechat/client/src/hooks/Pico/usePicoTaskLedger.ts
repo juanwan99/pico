@@ -122,22 +122,20 @@ async function mergeConversationArtifacts(
   } catch {
     /* keep this-task chips */
   }
+  // 会话接口已按版本倒序排列。更新同一 ID 不改变 Map 顺序，任务独有的文件排在末尾。
   const convoById = new Map(convo.map((item) => [item.id, item]));
-  const enriched = (taskArtifacts || []).map((item) => {
+  for (const item of taskArtifacts) {
     const match = convoById.get(item.id);
-    if (!match) {
-      return item;
-    }
-    return {
+    convoById.set(item.id, {
       ...match,
       ...item,
-      created_at: item.created_at ?? match.created_at,
-      byte_size: item.byte_size ?? match.byte_size,
-      run_id: item.run_id ?? match.run_id,
-    };
-  });
+      created_at: item.created_at ?? match?.created_at,
+      byte_size: item.byte_size ?? match?.byte_size,
+      run_id: item.run_id ?? match?.run_id,
+    });
+  }
   return latestArtifactsByFilename(
-    [...enriched, ...convo].filter((artifact) => !isDerivedArtifact(artifact)),
+    [...convoById.values()].filter((artifact) => !isDerivedArtifact(artifact)),
   );
 }
 

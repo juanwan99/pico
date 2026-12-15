@@ -538,6 +538,85 @@ describe('ResultPanel T-RESULT-OPEN-IN-PANE', () => {
     },
   );
 
+  const note = { id: 'note', title: '笔记.md', kind: 'markdown', inline: '会话 A 的正文' };
+  const browserEvent: PicoRunEvent = {
+    id: 'web',
+    run_id: 'run-1',
+    seq: 1,
+    type: 'sandbox.session',
+    payload: { session_id: 'sbox_aaaaaaaaaaaaaaaaaaaaaaaa', url: 'https://example.com/' },
+  };
+  const previewPanel = (conversationId: string, files: PicoArtifact[], events: PicoRunEvent[]) => (
+    <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <ResultPanel
+        conversationId={conversationId}
+        picoArtifacts={files}
+        run={run()}
+        runEvents={events}
+      />
+    </MemoryRouter>
+  );
+
+  it('clears a displayed file on conversation switch', async () => {
+    stashPendingPreviewId(note.id);
+    const { rerender } = render(previewPanel('a', [note], []));
+    expect(await screen.findByTestId('artifact-inline-preview')).toHaveTextContent(note.inline);
+    rerender(previewPanel('b', [], []));
+    expect(screen.queryByTestId('artifact-pane-preview')).not.toBeInTheDocument();
+    expect(screen.getByTestId('sandbox-empty')).toBeInTheDocument();
+  });
+
+  it('clears file errors when switching conversations', async () => {
+    mockGetPicoArtifactContent.mockRejectedValueOnce(new Error('pico 404: gone'));
+    stashPendingPreviewId(note.id);
+    const { rerender } = render(previewPanel('a', [{ ...note, inline: null }], []));
+    expect(await screen.findByRole('alert')).toHaveTextContent('产物不存在或无权限');
+    rerender(previewPanel('b', [], []));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('keeps the explicit file when a browser event arrives later in the same run', async () => {
+    stashPendingPreviewId(note.id);
+    const { rerender } = render(previewPanel('a', [note], []));
+    await screen.findByTestId('artifact-inline-preview');
+    rerender(previewPanel('a', [note], [browserEvent]));
+    expect(screen.getByTestId('artifact-inline-preview')).toHaveTextContent(note.inline);
+    expect(screen.queryByTestId('sandbox-web-pane')).not.toBeInTheDocument();
+  });
+
+  it('returns to the existing browser session on closing a file preview', async () => {
+    render(previewPanel('a', [note], [browserEvent]));
+    await screen.findByTestId('sandbox-web-viewport');
+    act(() => stashPendingPreviewId(note.id));
+    await screen.findByTestId('artifact-inline-preview');
+    fireEvent.click(screen.getByRole('button', { name: '关闭预览' }));
+    expect(await screen.findByTestId('sandbox-web-viewport')).toHaveAttribute(
+      'data-session-id',
+      browserEvent.payload.session_id,
+    );
+    expect(mockOpenBrowser).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [401, '登录已失效'],
+    [403, '产物不存在或无权限'],
+    [404, '产物不存在或无权限'],
+    [502, '服务暂时出错'],
+  ])('reports Office preview HTTP %i without suggesting download', async (status, message) => {
+    mockGetPicoArtifactContent.mockRejectedValueOnce(new Error(`pico ${status}: request failed`));
+    stashPendingPreviewId('doc');
+    renderPanel([{ id: 'doc', title: '教案.docx', kind: 'docx' }]);
+    expect(await screen.findByRole('alert')).toHaveTextContent(String(message));
+    expect(screen.queryByTestId('artifact-office-download')).not.toBeInTheDocument();
+  });
+
+  it('keeps download guidance for unsupported Office previews', async () => {
+    mockGetPicoArtifactContent.mockRejectedValueOnce(new Error('pico 415: unsupported preview'));
+    stashPendingPreviewId('doc');
+    renderPanel([{ id: 'doc', title: '教案.docx', kind: 'docx' }]);
+    expect(await screen.findByTestId('artifact-office-download')).toHaveTextContent('请下载');
+  });
+
   it('ignores a late blob from the previous click after the next preview is visible', async () => {
     let finish!: (blob: Blob) => void;
     mockGetPicoArtifactContent.mockReturnValueOnce(

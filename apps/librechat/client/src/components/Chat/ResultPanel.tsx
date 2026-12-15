@@ -4,7 +4,7 @@
  * Chat column carries MainDeliveryStrip (open/download first); this panel
  * keeps the engineer timeline + full chips.
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import type { TMessage } from 'librechat-data-provider';
 import {
@@ -425,6 +425,13 @@ export default function ResultPanel({
 
   const artifactControlsRef = useRef<() => void>(() => undefined);
 
+  useLayoutEffect(() => {
+    openRequestIdRef.current += 1;
+    clearFilePreview();
+    setArtifactAction(null);
+    setArtifactError(null);
+  }, [ledgerConversationId]);
+
   useEffect(() => {
     const previous = previousConversation.current;
     previousConversation.current = { routeId: conversationId, ledgerId: ledgerConversationId };
@@ -437,7 +444,6 @@ export default function ResultPanel({
     lastRunSandboxIdRef.current = undefined;
     openedWebsiteRef.current = null;
     autoWebsiteAttemptRef.current = null;
-    openRequestIdRef.current += 1;
     setWebsiteError(null);
     artifactControlsRef.current();
   }, [conversationId, ledgerConversationId]);
@@ -531,7 +537,7 @@ export default function ResultPanel({
   artifactControlsRef.current = artifactControls.clearFilters;
 
   useEffect(() => {
-    if (officeBox?.artifactId) {
+    if (officeBox?.artifactId || hasExplicitPreview()) {
       return;
     }
     if (sandboxSession) {
@@ -582,7 +588,7 @@ export default function ResultPanel({
     window.addEventListener('pointerup', onUp);
   };
 
-  const clearFilePreview = () => {
+  function clearFilePreview() {
     setPreviewText(null);
     setPreviewHtml(null);
     setPreviewImage(null);
@@ -590,7 +596,8 @@ export default function ResultPanel({
     setPreviewOffice(null);
     setPreviewTitle(null);
     setPreviewArtifactId(null);
-  };
+    setView('web');
+  }
 
   const openWebsiteInPane = async (rawUrl: string, message?: TMessage) => {
     const url = rawUrl.trim();
@@ -619,7 +626,6 @@ export default function ResultPanel({
     openedWebsiteRef.current = url;
     setWebsiteError(null);
     clearFilePreview();
-    setView('web');
     try {
       const request = attempt?.request ?? openPicoSandboxBrowser(url);
       if (key) {
@@ -823,11 +829,10 @@ export default function ResultPanel({
             setWebsiteError(null);
             return;
           }
-        } catch {
-          if (!isCurrent()) {
-            return;
+        } catch (error) {
+          if (!(error instanceof Error && error.message.startsWith('pico 415:'))) {
+            throw error;
           }
-          /* fall through to honest copy */
         }
       }
       if (!isCurrent()) {

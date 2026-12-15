@@ -130,6 +130,34 @@ describe('usePicoTaskLedger — terminal artifacts refresh (#461 PR-A2)', () => 
     expect(mockedApi.getPicoTask.mock.calls.length).toBe(afterTail);
   }, 15_000);
 
+  it('keeps conversation version order while tracking an older active task', async () => {
+    const old = { id: 'v1', title: '教案.docx', kind: 'docx', run_id: runId };
+    const notes = { id: 'notes', title: '笔记.md', kind: 'markdown' };
+    const latest = { ...old, id: 'v3', run_id: 'new-run' };
+    const current = terminalTask();
+    mockedApi.listPicoTasks.mockResolvedValue({ tasks: [{ ...current, id: 'new' }, current] });
+    mockedApi.listPicoTaskRuns.mockImplementation(async (id) => ({
+      runs: id === taskId
+        ? [{ ...terminalRun(), status: 'running' }]
+        : [{ ...terminalRun(), id: 'new-run', task_id: 'new' }],
+    }));
+    mockedApi.getPicoTask.mockResolvedValue({
+      task: current,
+      artifacts: [old, { ...notes, inline: '任务详情' }, { ...notes, id: 'extra', title: '附录.md' }],
+    });
+    mockedApi.listPicoConversationArtifacts.mockResolvedValue({
+      artifacts: [latest, { ...notes, byte_size: 12 }, { ...old, id: 'v2' }, old],
+    });
+
+    const { result } = renderHook(() => usePicoTaskLedger(convId, false));
+    await waitFor(() => expect(result.current.run?.id).toBe(runId));
+    expect(result.current.artifacts).toMatchObject([
+      latest,
+      { ...notes, inline: '任务详情', byte_size: 12 },
+      { id: 'extra' },
+    ]);
+  });
+
   it('keeps the original upload when derived kb_text/edu_excerpt share its filename', async () => {
     const shared = [
       { id: 'kb', kind: 'kb_text', title: '教案.docx', user_label: '教案.docx', run_id: runId },
