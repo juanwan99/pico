@@ -152,13 +152,12 @@ class LiveEduLedgerClient(_DrillClient):
                 result.update(points=str(total), tokens_unknown=False); break
             if not self._poll(deadline) or time.monotonic() >= deadline:
                 if (not events and status in STOPPED
-                        and (bill.get('points') is None or _amount(bill['points']) <= 0)):
+                        and (bill.get('points') is None or bill.get('phase') == 'settled')):
                     result.update(points='0', tokens_unknown=False)
                 break
         self.billing[run_id] = result; return result
     def edu_ledger(self, run_id, *, status=''):
         deadline = min(time.monotonic() + self.grace_s, self.release_by)
-        self.raw_rows.setdefault(run_id, [])
         if not self.token: self._authenticate(deadline)
         fetch_wallet_snapshot(self.cfg, self.edu_token, http_get=lambda url, **kw:
                               self._request('GET', url, edu=True, deadline=deadline, **kw))
@@ -167,8 +166,8 @@ class LiveEduLedgerClient(_DrillClient):
         events = self.raw_events[run_id]
         if _unknown(events): return {'points': None, 'tokens_unknown': True}
         ids = [e['id'] for e in events]
-        if not ids:
-            zero = status in STOPPED or self.billing.get(run_id, {}).get('points') == '0'; return {'points': '0' if zero else None, 'tokens_unknown': not zero}
+        if not ids and status not in STOPPED and self.billing.get(run_id, {}).get('points') != '0':
+            return {'points': None, 'tokens_unknown': True}
         free_sandbox_ids = {e['id'] for e in events if _is_free_sandbox(e)}
         required = {
             e['id'] for e in events

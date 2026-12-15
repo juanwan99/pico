@@ -128,25 +128,20 @@ def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_le
     runs = []; errors = [] if errors is None else errors
     for rid in run_ids:
         row = {'case_id': case['id'], 'run_id': rid, 'status': run_statuses[rid]}
-        for side, fn in [('pico', pico_billing_fn), ('edu', edu_ledger_fn)]:
+        for side, fn, key, read_rows in (
+                ('pico', pico_billing_fn, 'pico_events', raw_events_fn),
+                ('edu', edu_ledger_fn, 'edu_rows', raw_rows_fn)):
+            row[key] = None
             try:
                 result = fn(rid, **({'status': row['status']} if side == 'pico' else {}))
                 row[f'{side}_points'] = _points(result)
-                if isinstance(result, dict):
-                    if side == 'pico' and 'pico_events' in result:
-                        row['pico_events'] = result['pico_events']
-                    if side == 'edu' and 'edu_rows' in result:
-                        row['edu_rows'] = result['edu_rows']
-            except Exception as exc:  # noqa: BLE001 — retain this row, mark unknown and preserve safe failure type
-                row[f'{side}_points'] = 'unknown'; errors.append(f'{rid}:{side}:{type(exc).__name__}')
-        pico_events = raw_events_fn(rid) if raw_events_fn is not None else None
-        edu_rows = raw_rows_fn(rid) if raw_rows_fn is not None else None
-        if pico_events is not None:
-            row['pico_events'] = pico_events
-        if edu_rows is not None:
-            row['edu_rows'] = edu_rows
-        row.setdefault('pico_events', None)
-        row.setdefault('edu_rows', None)
+                if isinstance(result, dict) and key in result:
+                    row[key] = result[key]
+                elif read_rows is not None and row[f'{side}_points'] != 'unknown':
+                    row[key] = read_rows(rid)
+            except Exception as exc:  # noqa: BLE001 — retain failure type without credentials
+                row[f'{side}_points'] = 'unknown'
+                errors.append(f'{rid}:{side}:{type(exc).__name__}')
         row['raw_reconciliation'] = raw_reconciliation(
             row.get('pico_events'), row.get('edu_rows'))
         runs.append(row)
@@ -168,7 +163,7 @@ def _is_free_sandbox_event(event):
 
 
 def raw_reconciliation(pico_events, edu_rows):
-    """Independent raw usage reconciliation: ID multiset + Decimal totals (#1662).
+    """Independent raw usage reconciliation: event IDs, individual amounts and Decimal totals (#1662).
 
     Missing rows, extra/duplicate rows, duplicate event IDs, unknown values and
     non-finite numbers all fail closed. Free sandbox events may have no Edu
@@ -238,6 +233,10 @@ def raw_reconciliation(pico_events, edu_rows):
         if amount is None:
             errors.append(f'invalid edu points {event_id}')
             continue
+        if event is not None:
+            expected = Decimal(0) if _is_free_sandbox_event(event) else _raw_amount(event['points'])
+            if amount != expected:
+                errors.append(f'amount mismatch {event_id}')
         edu_total += amount
     for event_id in sorted(required_ids):
         if event_id not in edu_seen:
@@ -258,50 +257,9 @@ def raw_reconciliation(pico_events, edu_rows):
     }
 
 
-_RAW_EVENT_KEYS = ('pico_events', 'raw_events', 'usage_events')
-_DEBIT_ROW_KEYS = ('edu_rows', 'raw_rows', 'debit_rows')
-
-
 def raw_billing_reconciliation(bill):
-    """Reconcile raw usage events against raw debit rows for one run (#1662).
-
-    Both sides are taken from raw evidence, never from exported point totals.
-    Missing evidence, invalid/unknown rows, duplicate rows or unequal totals all
-    fail closed. When the bill also carries derived points, they must agree with
-    the raw totals on both sides.
-    """
-    if not isinstance(bill, dict):
-        return {'ok': False, 'error': 'missing raw ledger rows', 'pico_total': None,
-                'edu_total': None, 'pico_event_ids': [], 'edu_row_ids': []}
-    pico_events = next((bill[k] for k in _RAW_EVENT_KEYS if k in bill), None)
-    edu_rows = next((bill[k] for k in _DEBIT_ROW_KEYS if k in bill), None)
-    raw = raw_reconciliation(pico_events, edu_rows)
-    errors = []
-    if raw.get('ok'):
-        pico_total = _raw_amount(raw.get('pico_total'))
-        edu_total = _raw_amount(raw.get('edu_total'))
-        if pico_total is None or edu_total is None:
-            errors.append('missing raw totals')
-        else:
-            for key, total in (('pico_points', pico_total), ('edu_points', edu_total)):
-                if key in bill:
-                    value = _points(bill[key])
-                    if value == 'unknown' or Decimal(value) != total:
-                        errors.append(f'{key} differs from raw total')
-            if 'points' in bill:
-                value = _points(bill['points'])
-                if (value == 'unknown' or Decimal(value) != pico_total
-                        or Decimal(value) != edu_total):
-                    errors.append('points differs from raw total')
-    if errors:
-        parts = [raw['error']] if raw.get('error') else []
-        parts.extend(dict.fromkeys(errors))
-        raw = {
-            **raw,
-            'ok': False,
-            'error': '; '.join(parts),
-        }
-    return raw
+    """The points view signals settlement only. Compare the two raw ledgers."""
+    return raw_reconciliation(bill.get('pico_events'), bill.get('edu_rows'))
 
 
 def _stopped_run_events(client, run_id):

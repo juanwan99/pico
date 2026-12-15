@@ -107,10 +107,11 @@ def test_stopped_empty(env, status):
     env.events = []; env.points = None; env.phase = 'pending'
     assert env.client.pico_billing('run', status=status) == { 'points': '0', 'tokens_unknown': False, 'pico_event_ids': []}
     assert env.client.edu_ledger('run')['points'] == '0'; assert env.client.edu_ledger('run', status=status)['points'] == '0'
-def test_empty_success_unknown_and_positive_stop(env):
+def test_empty_success_and_unsettled_stop_unknown(env):
     env.events = []; env.points = None
     assert env.client.pico_billing('run')['points'] is None; assert env.client.edu_ledger('run')['points'] is None
-    env.points = '1'; assert env.client.pico_billing('run', status='cancelled')['points'] is None
+    env.phase, env.points = 'pending', '1'
+    assert env.client.pico_billing('run', status='cancelled')['points'] is None
 @pytest.mark.parametrize('side', ['pico_billing', 'edu_ledger'])
 @pytest.mark.parametrize('failure', ['exit', 'json', 'missing'])
 def test_command_fail_closed(env, failure, capsys, side):
@@ -512,3 +513,19 @@ def test_run_events_uses_shared_deadline_and_validates_shape(env):
     env.client.release_by = 99.0
     with pytest.raises(TimeoutError):
         env.client.run_events('run')
+
+
+def test_settled_empty_stop_uses_both_probes(env):
+    env.events, env.rows, env.points = [], [], '1'
+    assert env.client.pico_billing('run', status='cancelled')['points'] == '0'
+    assert env.client.edu_ledger('run')['points'] == '0'
+    assert env.commands[-1]['pico_event_ids'] == []
+
+
+def test_empty_stop_ledger_failure_is_unknown(env):
+    env.events, env.points = [], None
+    env.client.pico_billing('run', status='cancelled')
+    env.fail = 'exit'
+    with pytest.raises(RuntimeError):
+        env.client.edu_ledger('run')
+    assert 'run' not in env.client.raw_rows

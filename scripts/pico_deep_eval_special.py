@@ -5,6 +5,7 @@ import math
 import re
 import subprocess
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
@@ -13,6 +14,7 @@ from time import monotonic
 from urllib.parse import urlparse
 
 import httpx
+import pico_deep_eval_edu as edu
 import pico_deep_eval_stack as stack
 
 spec = importlib.util.spec_from_file_location('deep_fault', stack.ROOT / 'scripts/pico-fault-upstream.py')
@@ -171,80 +173,79 @@ def session(case, client, e, out, stop, ops):
                     e['fault_mode'] = config['mode']
                     e['fault_injected_count'] = sum(json.loads(line)['action'] == f"inject_{config['mode']}" for line in log.read_text().splitlines())
 
+def _stop_kind(event):
+    kind, payload = _event_kind(event), event.get('payload', {})
+    if kind == 'run.stop_evidence':
+        return payload.get('kind')
+    if kind == 'run.cancel_requested':
+        return 'cancel'
+    if kind == 'run.status':
+        if payload.get('code') in {'wall.stop', 'spend.stop'}:
+            return payload['code'].split('.')[0]
+        if payload.get('status') in {'cancelled', 'canceled'}:
+            return 'cancel'
+    return None
+
+
+def requires_state_raw(case, record):
+    if not supported(case):
+        return False
+    return (case['id'] == 'CAP2' or record.get('run', {}).get('status') in edu.STOPPED
+            or any(_stop_kind(ev) or (_event_kind(ev) == 'run.status'
+                    and ev.get('payload', {}).get('status') in edu.STOPPED)
+                   for ev in record['events']))
+
+
 def finish(case, out, e, bills):
-    events = [ev for r in json.loads((out / 'observations.json').read_text()).values() for ev in r['events']]
-    run_spend_milli = 0
-    pause_kinds = set()
-    for i, ev in enumerate(events):
-        kind, p = ev.get('type', ev.get('kind')), ev.get('payload', {})
-        if kind == 'run.stop_evidence' and p.get('kind') in {'cancel', 'spend', 'wall'}:
-            pause_kinds.add(p['kind'])
-        if kind == 'run.cancel_requested':
-            pause_kinds.add('cancel')
-        if kind == 'run.status':
-            if p.get('code') == 'wall.stop':
-                pause_kinds.add('wall')
-            if p.get('code') == 'spend.stop':
-                pause_kinds.add('spend')
-            if p.get('status') in {'cancelled', 'canceled'}:
-                pause_kinds.add('cancel')
-        if case['id'] == 'CAP1' and kind == 'run.status' and p.get('code') == 'wall.stop':
-            e.update(status='paused', stop_reason='wall.stop', error_code='wall.stop')
-        if case['id'] == 'CAP2':
-            if kind == 'run.status' and p.get('code') == 'spend.stop':
+    records = json.loads((out / 'observations.json').read_text())
+    events = [ev for record in records.values() for ev in record['events']]
+    checks = []
+    total = Decimal(0)
+    for rid, record in records.items():
+        run_events = record['events']
+        kinds = {_stop_kind(ev) for ev in run_events} - {None}
+        checks.extend(stop_evidence_check(run_events, kind=kind) for kind in sorted(kinds))
+        for payload in _payloads(run_events, 'run.status'):
+            if case['id'] == 'CAP1' and payload.get('code') == 'wall.stop':
+                e.update(status='paused', stop_reason='wall.stop', error_code='wall.stop')
+            if case['id'] == 'CAP2' and payload.get('code') == 'spend.stop':
                 e.update(status='paused', stop_reason='spend_cap', error_code='spend.stop')
-            if kind == 'run.spend':
-                run_spend_milli = p['millipoints']
-    checks = {}
-    for check_kind in ('cancel', 'spend', 'wall'):
-        if check_kind in pause_kinds or (case['id'] == 'CAP2' and check_kind == 'spend'):
-            checks[check_kind] = stop_evidence_check(events, kind=check_kind)
-    spend_check = checks.get('spend')
-    if spend_check is not None:
-        e['model_calls_after_spend_stop'] = (
-            spend_check['after_count'] if spend_check['ok'] else None
-        )
-    wall_check = checks.get('wall')
-    if wall_check is not None:
-        e['model_calls_after_wall_stop'] = (
-            wall_check['after_count'] if wall_check['ok'] else None
-        )
-    required = {k: v for k, v in checks.items() if k in pause_kinds}
-    if required:
-        ok = all(check['ok'] for check in required.values())
-        after_count = (sum(check['after_count'] for check in required.values())
-                       if ok else None)
-        e['model_calls_after_stop'] = after_count
-        e['stop_evidence_ok'] = ok
-        if not ok:
-            e['stop_evidence_error'] = '; '.join(
-                check['error'] for check in required.values()
-                if not check['ok'] and check.get('error'))
-        e['stop_evidence_failed'] = bool(not ok or after_count != 0)
-    elif spend_check is not None:
-        e['stop_evidence_ok'] = spend_check['ok']
-        if not spend_check['ok']:
-            e['stop_evidence_error'] = spend_check['error']
-    raw_by_run = {}
-    from pico_deep_eval_edu import raw_billing_reconciliation
-    for rid, bill in bills.items():
-        if not isinstance(bill, dict):
+        if not requires_state_raw(case, record):
             continue
-        raw = raw_billing_reconciliation(bill)
+        bill = bills.get(rid, {})
+        raw = edu.raw_billing_reconciliation(bill)
         bill['raw_reconciliation'] = raw
-        raw_by_run[rid] = raw
-        if not raw.get('ok'):
+        # Archive reports read this field. Do not report the settlement view as usage.
+        bill['points'] = raw['pico_total'] if raw['ok'] else 'unknown'
+        if not raw['ok']:
             e['reconciliation_error'] = max(e.get('reconciliation_error', 0), 1)
+        else:
+            total += Decimal(raw['pico_total'])
+        if record.get('run') and edu.billing_violation(
+                record, raw['pico_total'], raw['edu_total']):
+            e['billing_overcharges'] = 1
+
+    for kind in ('spend', 'wall'):
+        matching = [check for check in checks if check['kind'] == kind]
+        if matching:
+            e[f'model_calls_after_{kind}_stop'] = (
+                sum(check['after_count'] for check in matching)
+                if all(check['ok'] for check in matching) else None)
+    if checks:
+        ok = all(check['ok'] for check in checks)
+        after_count = sum(check['after_count'] for check in checks) if ok else None
+        e.update(model_calls_after_stop=after_count, stop_evidence_ok=ok,
+                 stop_evidence_failed=not ok or after_count != 0)
+        if not ok:
+            e['stop_evidence_error'] = '; '.join(c['error'] for c in checks if not c['ok'])
     if case['id'] == 'CAP2':
-        ledger_total = Decimal(0)
-        for rid, bill in bills.items():
-            raw = raw_by_run.get(rid)
-            if isinstance(raw, dict) and raw.get('ok'):
-                ledger_total += Decimal(raw['pico_total']) * 1000
-            elif isinstance(bill, dict) and bill.get('points') is not None:
-                ledger_total += Decimal(str(bill['points'])) * 1000
-        ledger_milli = float(ledger_total)
-        e['billed_millipoints'] = max(run_spend_milli, ledger_milli)
+        if not checks:
+            e.update(stop_evidence_ok=False, model_calls_after_spend_stop=None,
+                     stop_evidence_error='missing spend stop evidence')
+        if not records:
+            e['reconciliation_error'] = 1
+        if not e.get('reconciliation_error'):
+            e['billed_millipoints'] = float(total * 1000)
     if case['id'] == 'CAP3':
         e['auto_continue_count'] = sum(ev.get('type', ev.get('kind')) == 'run.resume' and
             ev.get('payload', {}).get('reason') != 'api.restart' for ev in events)
@@ -304,143 +305,73 @@ def _resume_time(events, start, end):
     return None
 
 
-def _request_key(request):
-    return json.dumps(request, sort_keys=True, ensure_ascii=False, default=str)
-
-
-def _new_requests(previous, requests):
-    """Requests added in this snapshot (multiset difference from prior snapshots)."""
-    seen = dict(previous)
-    current = {}
-    out = []
-    for request in requests:
-        key = _request_key(request)
-        count = current.get(key, 0)
-        current[key] = count + 1
-        seen[key] = max(seen.get(key, 0), count + 1)
-        if count < previous.get(key, 0):
-            continue
-        out.append(request)
-    return out, seen
-
-
 def stop_evidence_check(events, *, kind=None):
-    """Independent stop boundary + upstream request ledger check (#1662).
-
-    User cancel uses the server's run.cancel_requested.at as the boundary,
-    never the moment the runtime noticed the flag; spend/wall pauses use the
-    runtime stop_evidence.at recorded before abort. Every relay attempt in
-    stop_evidence.requests counts, including 429/504 failures and requests
-    cancelled before the first chunk. Every pause segment is checked against
-    its own boundary and recovery boundary, so an earlier violation cannot be
-    hidden by a later clean segment.
-    """
+    """Check one run's stop windows using actual dispatch times (#1662)."""
     events = events if isinstance(events, list) else []
-    evidence = [(i, ev) for i, ev in enumerate(events)
-                if isinstance(ev, dict) and _event_kind(ev) == 'run.stop_evidence'
-                and isinstance(ev.get('payload'), dict)]
     if kind is None:
-        cancels = [ev for _, ev in evidence if ev['payload'].get('kind') == 'cancel']
-        if cancels or any(_event_kind(ev) == 'run.cancel_requested' for ev in events):
-            kind = 'cancel'
-        else:
-            kinds = [ev['payload'].get('kind') for _, ev in evidence]
-            kind = next((k for k in ('spend', 'wall') if k in kinds), None)
-    if kind not in {'cancel', 'spend', 'wall'}:
-        return {'ok': False, 'kind': kind, 'stop_at': None, 'after_count': None,
-                'requests_total': None, 'error': 'missing stop evidence'}
-    matching = [(i, ev) for i, ev in evidence if ev['payload'].get('kind') == kind]
-    if not matching:
-        return {'ok': False, 'kind': kind, 'stop_at': None, 'after_count': None,
-                'requests_total': None, 'error': f'missing {kind} stop evidence'}
+        kinds = {_stop_kind(ev) for ev in events}
+        kind = next((k for k in ('cancel', 'spend', 'wall') if k in kinds), None)
 
+    def missing(error):
+        return {'ok': False, 'kind': kind, 'stop_at': None, 'after_count': None,
+                'requests_total': None, 'error': error}
+
+    # Runtime writes the snapshot before the corresponding wall/spend status.
+    # A resume or another exit ends the interval in which it can be matched.
+    snapshots = []
+    pending = None
     cancel_stamps = []
-    for i, ev in enumerate(events):
-        if (isinstance(ev, dict) and _event_kind(ev) == 'run.cancel_requested'
-                and isinstance(ev.get('payload'), dict)
-                and _finite(ev['payload'].get('at'))):
-            cancel_stamps.append((i, float(ev['payload']['at'])))
-    if kind == 'cancel' and not cancel_stamps:
-        return {'ok': False, 'kind': kind, 'stop_at': None, 'after_count': None,
-                'requests_total': None, 'error': 'missing cancel_requested server time'}
+    requests = Counter()
+    for index, ev in enumerate(events):
+        event_type, payload = _event_kind(ev), ev.get('payload', {})
+        if event_type == 'run.cancel_requested' and _finite(payload.get('at')):
+            cancel_stamps.append(payload['at'])
+        if event_type == 'run.stop_evidence':
+            ledger = payload.get('requests')
+            if not isinstance(ledger, list):
+                return missing('missing request ledger')
+            snapshot = Counter()
+            for request in ledger:
+                if not isinstance(request, dict) or not _finite(request.get('at')):
+                    return missing('invalid request ledger row')
+                # Outcome and completion fields can change between snapshots.
+                snapshot[request['at'], request.get('mono')] += 1
+            requests |= snapshot
+            pending = payload.get('kind')
+            snapshots.append((index, payload, snapshot))
+        elif event_type == 'run.status' and _stop_kind(ev) in {'wall', 'spend'}:
+            if _stop_kind(ev) == kind and pending != kind:
+                return missing(f'missing {kind} stop evidence')
+            pending = None
+        elif event_type in _RESUME_KINDS:
+            pending = None
 
+    if kind not in {'cancel', 'spend', 'wall'}:
+        return missing('missing stop evidence')
+    if kind == 'cancel' and not cancel_stamps:
+        return missing('missing cancel_requested server time')
     segments = []
-    previous_index = -1
-    for position, (index, ev) in enumerate(matching):
-        payload = ev['payload']
-        if kind == 'cancel':
-            if len(matching) == 1:
-                stop_at = min(stamp for _, stamp in cancel_stamps)
-            else:
-                in_segment = [stamp for i, stamp in cancel_stamps if previous_index < i <= index]
-                if not in_segment:
-                    in_segment = [stamp for _, stamp in cancel_stamps[:position + 1]]
-                if not in_segment:
-                    return {'ok': False, 'kind': kind, 'stop_at': None, 'after_count': None,
-                            'requests_total': None, 'error': 'missing cancel_requested server time'}
-                stop_at = min(in_segment)
-        else:
-            stop_at = payload.get('at')
-            if not _finite(stop_at):
-                return {'ok': False, 'kind': kind, 'stop_at': None, 'after_count': None,
-                        'requests_total': None, 'error': 'invalid stop time'}
-            stop_at = float(stop_at)
+    for pos, (index, payload, snapshot) in enumerate(snapshots):
+        if payload.get('kind') != kind:
+            continue
+        stop_at = min(cancel_stamps) if kind == 'cancel' else payload.get('at')
+        if not _finite(stop_at):
+            return missing('invalid stop time')
         resume_at = payload.get('resumed_at', payload.get('resume_at'))
         if not _finite(resume_at):
-            next_index = matching[position + 1][0] if position + 1 < len(matching) else len(events)
-            resume_at = _resume_time(events, index + 1, next_index)
-        else:
-            resume_at = float(resume_at)
-        requests = payload.get('requests')
-        if not isinstance(requests, list):
-            return {'ok': False, 'kind': kind, 'stop_at': stop_at, 'after_count': None,
-                    'requests_total': None, 'error': 'missing request ledger'}
-        for request in requests:
-            if not isinstance(request, dict) or not _finite(request.get('at')):
-                return {'ok': False, 'kind': kind, 'stop_at': stop_at, 'after_count': None,
-                        'requests_total': None, 'error': 'invalid request ledger row'}
-        segments.append({'index': index, 'stop_at': stop_at, 'resume_at': resume_at,
-                         'requests': requests, 'after_count': 0})
-        previous_index = index
+            end = snapshots[pos + 1][0] if pos + 1 < len(snapshots) else len(events)
+            resume_at = _resume_time(events, index + 1, end)
+        # A later snapshot of any kind can reveal a dispatch before resume.
+        ledger = requests if resume_at is not None else snapshot
+        after = sum(n for (at, _), n in ledger.items()
+                    if stop_at < at and (resume_at is None or at < resume_at))
+        segments.append({'stop_at': stop_at, 'resume_at': resume_at, 'after_count': after})
+    if not segments:
+        return missing(f'missing {kind} stop evidence')
+    return {'ok': True, 'kind': kind, 'stop_at': segments[0]['stop_at'],
+            'after_count': sum(segment['after_count'] for segment in segments),
+            'requests_total': requests.total(), 'segments': segments, 'error': None}
 
-    seen = {}
-    assigned = []
-    for position, segment in enumerate(segments):
-        fresh, seen = _new_requests(seen, segment['requests'])
-        assigned.append((position, fresh))
-    all_requests = {}
-    for segment in segments:
-        for request in segment['requests']:
-            all_requests.setdefault(_request_key(request), request)
-    for position, requests in assigned:
-        segment = segments[position]
-        for request in requests:
-            at = float(request['at'])
-            after = at > segment['stop_at']
-            if after and (segment['resume_at'] is None or at < segment['resume_at']):
-                segment['after_count'] += 1
-            elif at <= segment['stop_at']:
-                # A later cumulative snapshot may expose a request that started
-                # during an earlier paused segment (before its recovery boundary).
-                for earlier in segments[:position]:
-                    if (earlier['stop_at'] < at
-                        and earlier['resume_at'] is not None
-                        and at < earlier['resume_at']):
-                        earlier['after_count'] += 1
-                        break
-    # Requests present in an earlier snapshot but only caught by explicit
-    # recovery windows are already counted in that earlier segment above.
-    stop_at = segments[0]['stop_at']
-    return {
-        'ok': True,
-        'kind': kind,
-        'stop_at': stop_at,
-        'after_count': sum(segment['after_count'] for segment in segments),
-        'requests_total': len(all_requests),
-        'segments': [{'stop_at': segment['stop_at'], 'resume_at': segment['resume_at'],
-                      'after_count': segment['after_count']} for segment in segments],
-        'error': None,
-    }
 
 @contextmanager
 def restarting(case, client, conv, e, out, stop, ops, deadline):

@@ -43,6 +43,10 @@ B1-3c已接XL_TTL/FB_CONC，以及CAP1–CAP4、DF1–DF3的RECOVER/EXHAUST、DR
 
 B1-3a状态题独占隔离栈，临时覆写仅限`ruler-<stack>-api`；每题finally无条件恢复原容器配置并复核`/health`为200，恢复失败立即停队。故障桩仅绑回环且每run独立state/log与reset_token，题毕mode=off并精确统计本轮注入；失败/暂停同样从工作区取中间产物，真实事件和账单判上限与失败零扣费；cancelled / paused 按已用实扣，按停核查见 #1662，按expected_outcome合并终态。
 
+#1662 状态题按 run 核账。失败、取消、暂停及 CAP2 从隔离栈只读探针取原始用量，与 `run_plan` 收到的 `edu_ledger_client` 提供的同一 run 的 Edu 实扣行逐笔比对。普通成功轮无需原始核账。当前命令行仅在计划含 E 组时创建演练校账本客户端，单跑隔离栈没有独立扣账证据，需核账的轮次会判红。采证异常记录出错侧和异常类型，不能当空账。CAP2 只用全部核验通过的原始用量合计判断积分上限，`run.spend` 及导出积分均不参与计算。
+
+每次 `wall.stop`、`spend.stop` 出口各须有对应的 `run.stop_evidence`。同一 run 合并不同停止类型的请求快照，按请求发起时间逐段核对。停止后、恢复前新发的请求一律判红，恢复时刻及之后的正常请求不算在这一段内。
+
 B1-3b已接CAP4与DR1–DR3：运行中查询outputs并预存真实progress.docx/xlsx，再优雅重启隔离API/runner/sandbox并复核目标健康；健康失败立即停队。
 CAP4按真实api.restart续跑事件触发三次重启，实际次数不足照实判红；DR支持成功或明确干净失败，重启断流后轮询终态、保留中间产物并核对失败零扣费，监控线程finally停止并join。
 XL_TTL首轮快照后自然静置2400s，不发保活、不销毁或重启；第二轮清理前独立核旧会话404、正常入口重建及浏览回执，抓JSON/PNG，最终快照后覆盖模型同名采证。
@@ -55,11 +59,11 @@ B1-4：每批结束自动写`summary.json`、`runs.csv`、`report.md`，保留�
 B2a接入E1–E8协调器：`--cases E1 --edu-base <edu> --pico-ui-base <pico> --edu-login drill.<教师>`；仅E组无需`--stack`，固定演练校ID并拒绝非`drill.*`账号；dry-run/report-only无需身份参数。
 浏览器采用stdin/stdout逐行JSON：先接收spec，登录后发`session/conversation_id`、逐run发`run/run_id/status`，E5停止后发`stopped/run_id`，每步等待`{continue:true}`才续做，最后发`{type:result,evidence:回执}`；注入runner接受`checkpoint`回调及`stop`事件。口令仅走环境，令牌/个人账不入提示词或meta/evidence，隐藏truth不上传。
 每run的`billing.json`含`case_id/runs`，账本客户端提供`pico_billing(run_id,status=...)`、`edu_ledger(run_id)`、`run_events(run_id)`及`lifecycle(conversation_id,cfg)`（复用现有stack执行守卫兼容客户端）；内存/截止/异常均取消服务端并核实释放、回收浏览器进程组；E5检查点须核零残留才放行，finally逐run采账，失败侧记unknown及脱敏异常类型；浏览器脚本由B2b提供，缺依赖绝不伪绿。
-每run内部证据`billing.json`保留Pico原始`usage_events`（`pico_events`）、Edu逐行`edu_rows`（带`pico_event_id`）及`raw_reconciliation`（ID多重集合+Decimal总数逐行核对，缺行/重复行/重复ID/unknown/非有限数/总额不等都判红）；对外`reconciliation.csv`列不变，逐行证据只进内部`billing.json`。
+每run内部证据`billing.json`保留Pico原始`usage_events`（`pico_events`）、Edu逐行`edu_rows`（带`pico_event_id`）及`raw_reconciliation`（按事件 ID 逐笔核对 Decimal 金额，再核总额，缺行/重复行/重复ID/unknown/非有限数/总额不等都判红）；对外`reconciliation.csv`列不变，逐行证据只进内部`billing.json`。
 E5在服务端写下`run.cancel_requested`后，以事件里的服务端Unix时间`at`为停止边界（不用运行时察觉取消的时刻）；runtime在取消/暂停出口发`run.stop_evidence`，记录`kind`（cancel/spend/wall）、`at`（取消轮用运行时出口时间，暂停轮用触发上限的Unix时间）和上游逐次请求账`requests`（每次实际发往上游的请求，含429/504失败与首分片前取消，记录Unix `at`与单调`mono`）。E5判停后模型调用数为`requests[*].at > 服务端取消时间`的数量，必须为0；缺证据/字段非法也判红。成功轮事件序列不变，不新增`run.stop_evidence`也不补`run.timing`。
 E8在自身结算、下载后汇总同批全部E题与停止轮，Decimal逐行核账并覆盖模型同名`reconciliation.csv`；unknown不当0、缺题/差额/failed 扣费、原始逐行对账失败均判红；cancelled / paused 按已用实扣，截图PNG与HAR必须独立存在且非空。
 
-B2b-1：E组实跑须提供 `--edu-ledger-cmd '<只读账本适配器>'` 与 `--pico-probe-cmd '<探针适配器>'`，也可设 `PICO_DEEP_EVAL_EDU_LEDGER_CMD` / `PICO_DEEP_EVAL_PICO_PROBE_CMD`；缺失在派发前拒绝，dry-run/report-only和非E组无需配置。口令只从身份配置的环境变量读取；浏览器入口见 B2b-3。
+B2b-1：E组实跑须提供 `--edu-ledger-cmd '<只读账本适配器>'` 与 `--pico-probe-cmd '<探针适配器>'`，也可设 `PICO_DEEP_EVAL_EDU_LEDGER_CMD` / `PICO_DEEP_EVAL_PICO_PROBE_CMD`；缺失在派发前拒绝，dry-run/report-only无需配置。口令只从身份配置的环境变量读取；浏览器入口见 B2b-3。
 两个命令均由 `shlex.split` 拆成参数列表、无shell执行、最多30秒超时（生命周期探针及HTTP认证/401重试共用绝对释放截止，逐次裁剪超时，截止后拒绝调用及迟到回执）；stdin/stdout均为单个JSON对象，失败退出、非法JSON、缺必需字段直接报错，stderr不进入证据。
 - Pico探针：`{"action":"usage_events","run_id":"<id>"}` → `{"events":[{"id":"<event-id>","kind":"llm","points":"0.123","tokens_unknown":false,"estimated":false}]}`；kind为非空字符串，缺失按llm计；search/api/image按次或按张计费，points已知且estimated=false时不因tokens_unknown=true判未知，其余类型仍严格判未知；金额可为null，未知不当0。原始事件来自已有usage_events真源，绝不请求教师代理未注册的usage/events。
 - Pico探针：`{"action":"residuals","conversation_id":"<id>","run_id":"<id>"}` → `{"residual_containers_after_stop":0,"residual_locks_after_stop":0,"workspace_idle":true}`；终态等待与残留轮询共用15秒宽限截止，三项清空立即放行，期满返最后采样，协调器同时核两项计数为0和workspace_idle=true才放行，否则判失败；迟到回执报错。

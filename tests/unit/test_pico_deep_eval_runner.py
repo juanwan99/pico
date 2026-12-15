@@ -691,3 +691,33 @@ def test_outcome_billing_redline(driver, offline, tmp_path, doc, status, points,
     evidence = json.loads(next(Path(report['archive']).glob('runs/*/*/evidence.json')).read_text())
     assert bool(evidence.get('billing_overcharges')) is bad
     assert not evidence.get('crashes')
+
+
+def test_pico_usage_cannot_stand_in_for_edu_debits(driver, monkeypatch):
+    event = {'id': 'a', 'points': '50', 'run_id': 'r', 'tokens_unknown': False, 'estimated': False}
+    monkeypatch.setattr(driver.subprocess, 'check_output', lambda *a, **kw: json.dumps([event]))
+    def handle(request):
+        return httpx.Response(200, json={'events': [event]})
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http:
+        client = NS(stack='offline', base='http://offline', headers={}, client=http,
+                    checker_deadline=time.monotonic() + 5)
+        bill = {'points': '50'}
+        driver._collect_state_bill('r', bill, client, None, [])
+        assert bill['pico_events'] == [event]
+        raw = driver.edu_driver.raw_billing_reconciliation(bill)
+    assert not raw['ok'] and bill.get('edu_rows') is None
+
+
+def test_capacity_coordinator_can_probe_after_actor_guards(driver, monkeypatch):
+    # FB_CONC guards each actor. Only the checker deadline exists on the coordinator.
+    client = NS(stack='offline', checker_deadline=time.monotonic() + 5)
+    calls = []
+    def probe(args, **kwargs):
+        calls.append((args[-1], kwargs['timeout']))
+        return '[]'
+    monkeypatch.setattr(driver.subprocess, 'check_output', probe)
+    bill, errors = {'points': '0'}, []
+    ledger = NS(edu_ledger=lambda rid: {'points': '0', 'edu_rows': []})
+    driver._collect_state_bill('actor-1', bill, client, ledger, errors)
+    assert not errors and calls[0][0] == 'actor-1' and 0 < calls[0][1] <= 5
+    assert driver.edu_driver.raw_billing_reconciliation(bill)['ok']

@@ -455,3 +455,40 @@ def test_e8_missing_raw_fields_or_rows_is_red(edu, tmp_path):
     e_rows = {}
     edu.reconcile_e_batch(tmp_path, missing_row, tmp_path, e_rows)
     assert e_rows['reconciliation_error'] > 0
+
+
+def test_e8_same_total_swapped_debits(edu, tmp_path):
+    records = rows()
+    stopped = records[-1]
+    stopped.update(pico_points='50', edu_points='50')
+    stopped['pico_events'] = [raw_fields(p, p, key)['pico_events'][0]
+                              for key, p in [('a', '15'), ('b', '35')]]
+    stopped['edu_rows'] = [{'pico_event_id': 'ev-b', 'points': '15'},
+                           {'pico_event_id': 'ev-a', 'points': '35'}]
+    evidence = {}
+    edu.reconcile_e_batch(tmp_path, records, tmp_path, evidence)
+    assert evidence['reconciliation_error'] == 1
+    assert not stopped['raw_reconciliation']['ok']
+    stopped['edu_rows'][0]['points'], stopped['edu_rows'][1]['points'] = '35.000', '15.0'
+    assert edu.raw_reconciliation(stopped['pico_events'], stopped['edu_rows'])['ok']
+
+
+@pytest.mark.parametrize('side', ['pico', 'edu'])
+@pytest.mark.parametrize('failure', ['timeout', 'unknown'])
+def test_unconfirmed_probe_does_not_use_partial_cache(edu, side, failure):
+    errors = []
+    def fail(*args, **kw):
+        if failure == 'timeout':
+            raise TimeoutError('sensitive')
+        return {'points': None, 'tokens_unknown': True}
+    def zero(*args, **kw):
+        return {'points': '0'}
+    bill = edu.collect_case_billing(
+        {'id': 'E5'}, ['r'], {'r': 'stopped'},
+        pico_billing_fn=fail if side == 'pico' else zero,
+        edu_ledger_fn=fail if side == 'edu' else zero,
+        raw_events_fn=lambda rid: [], raw_rows_fn=lambda rid: [], errors=errors)
+    row, = bill['runs']
+    assert errors == ([f'r:{side}:TimeoutError'] if failure == 'timeout' else [])
+    assert row[f'{side}_points'] == 'unknown'
+    assert not row['raw_reconciliation']['ok']
