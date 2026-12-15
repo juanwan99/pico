@@ -217,7 +217,17 @@ class RunState:
     retries: list[RetryNotice] = field(default_factory=list)
     # Every relay attempt, including failures and cancellations before the first chunk (#1662).
     llm_requests: list[LlmRequest] = field(default_factory=list)
+    # Logical proxy calls span slot waits, relay opens and retry backoff. None closes admission.
+    proxy_tasks: set[asyncio.Task] | None = field(default_factory=set)
     _llm_inflight: dict[Callable[[], None], float] = field(default_factory=dict)
+
+    async def stop_proxy(self) -> None:
+        tasks, self.proxy_tasks = self.proxy_tasks, None
+        if tasks:
+            for task in tasks:
+                if not task.cancelling():
+                    task.cancel()
+            await asyncio.wait(tasks)
 
     @property
     def llm_started_at(self) -> float | None:

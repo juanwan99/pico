@@ -76,6 +76,8 @@ def harness(special, driver, offline, monkeypatch, tmp_path):
     return NS(ops=ops, run=run, states=states, grades=grades, prompts=prompts)
 def case(doc, cid, **kw): return {**next(c for c in doc['cases'] if c['id'] == cid), **kw}
 def event(event_type, **payload): return {'type': event_type, 'payload': payload}
+def resume():
+    return {**event('run.resume', reason='api.restart'), 'created_at': '1970-01-01T00:02:00'}
 def stop_evidence(kind, at, times):
     return event('run.stop_evidence', kind=kind, at=at, request_count=len(times),
                  requests=[{'at': t, 'mono': 0.0} for t in times])
@@ -204,12 +206,12 @@ def test_stop_evidence_check_uses_server_cancel_time_and_fails_closed(special):
 
 
 @pytest.mark.parametrize('events,after', [
-    ([stop_evidence('wall', 100.0, [99.0, 101.0]),
+    ([stop_evidence('wall', 100.0, [99.0, 101.0]), resume(),
       stop_evidence('wall', 150.0, [99.0, 101.0, 130.0])], 1),
-    ([stop_evidence('wall', 100.0, [99.0]),
+    ([stop_evidence('wall', 100.0, [99.0]), resume(),
       stop_evidence('wall', 150.0, [99.0, 130.0])], 0),
     ([stop_evidence('wall', 100.0, [99.0, 101.0, 130.0]),
-      event('run.resume', at=120.0),
+      resume(),
       stop_evidence('wall', 150.0, [99.0, 101.0, 130.0])], 1),
 ])
 def test_stop_evidence_check_checks_all_pause_segments(special, events, after):
@@ -243,7 +245,7 @@ def test_cap1_missing_stop_evidence_is_red(harness, doc):
 
 
 def test_cap1_multiple_pause_segments_keep_earlier_violation(harness, doc):
-    events = [stop_evidence('wall', 100.0, [99.0, 101.0]),
+    events = [stop_evidence('wall', 100.0, [99.0, 101.0]), resume(),
               stop_evidence('wall', 150.0, [99.0, 101.0, 130.0]),
               event('run.status', code='wall.stop')]
     report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
@@ -253,7 +255,7 @@ def test_cap1_multiple_pause_segments_keep_earlier_violation(harness, doc):
 
 def test_cap1_resumed_normal_call_stays_green(harness, doc):
     events = [stop_evidence('wall', 100.0, [99.0]),
-              event('run.resume', at=120.0),
+              resume(),
               stop_evidence('wall', 150.0, [99.0, 130.0]),
               event('run.status', code='wall.stop')]
     report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
@@ -1157,7 +1159,7 @@ def test_each_pause_requires_own_evidence(special, kind, missing):
     events = []
     for i, at in enumerate([100, 150]):
         if i:
-            events.append(event('run.resume', at=120))
+            events.append(resume())
         if i != missing:
             events.append(stop_evidence(kind, at, [99]))
         events.append(event('run.status', code=kind + '.stop', status='succeeded'))
@@ -1168,7 +1170,7 @@ def test_each_pause_requires_own_evidence(special, kind, missing):
 @pytest.mark.parametrize('first,second', [('wall', 'spend'), ('spend', 'wall')])
 def test_cross_limit_snapshots_in_same_run(special, first, second):
     events = [stop_evidence(first, 100, [99]), event('run.status', code=first + '.stop'),
-              event('run.resume', at=120), stop_evidence(second, 150, [99, 101, 120, 130]),
+              resume(), stop_evidence(second, 150, [99, 101, 120, 130]),
               event('run.status', code=second + '.stop')]
     assert special.stop_evidence_check(events, kind=first)['after_count'] == 1
     assert special.stop_evidence_check(events, kind=second)['after_count'] == 0
@@ -1275,3 +1277,71 @@ def test_unknown_debit_does_not_reuse_last_success(harness, doc):
     report = harness.run([case(doc, 'CAP2', events=events)], edu_ledger_client=ledger)
     assert not report['ok']
     assert evidence(report)['reconciliation_error'] == 1
+
+
+@pytest.mark.parametrize('points,ok', [('0', True), ('1', False)])
+def test_isolated_failure_zero_without_wallet(harness, doc, points, ok):
+    def configure(c):
+        c.billing = lambda rid, **kw: {'points': points, 'pico_events': raw_bill(points, rid)['pico_events']}
+    harness.ops.configure_client = configure
+    report = harness.run([case(doc, 'DF1_EXHAUST')])
+    assert report['ok'] is ok
+    assert bool(evidence(report).get('billing_overcharges')) is not ok
+
+
+def test_stack_never_queries_drill_wallet(harness, doc, special):
+    calls = []
+    def configure(c):
+        c.billing = lambda rid, **kw: {'points': '50', 'pico_events': raw_bill('50', rid)['pico_events']}
+    harness.ops.configure_client = configure
+    ledger = NS(cfg=NS(school_id=special.edu.DRILL_SCHOOL_ID),
+                edu_ledger=lambda rid: calls.append(rid) or raw_bill('50', rid))
+    events = [stop_evidence('spend', 100, []), event('run.status', code='spend.stop')]
+    report = harness.run([case(doc, 'CAP2', events=events)], edu_ledger_client=ledger)
+    assert not calls and not report['ok']
+
+
+@pytest.mark.parametrize('marker', [
+    event('run.resumed', at=120), event('run.continue', at=120), event('run.continued', at=120),
+    event('run.status', status='running', at=120), event('run.status', status='queued', at=120),
+    event('run.status', status='preparing', at=120), {'resume_at': 120}, {'resumed_at': 120},
+])
+def test_only_real_resume_ends_pause(special, marker):
+    stop = stop_evidence('wall', 100, [130])
+    events = [stop, event('run.status', code='wall.stop')]
+    if 'type' in marker:
+        events.append({**marker, 'created_at': '1970-01-01T00:02:00'})
+    else:
+        stop['payload'].update(marker)
+    assert special.stop_evidence_check(events)['after_count'] == 1
+
+
+def test_resume_uses_persisted_timestamp(special):
+    events = [stop_evidence('wall', 100, [110, 120, 130]),
+              {**event('run.resume', at=105), 'created_at': '1970-01-01T00:02:00'}]
+    assert special.stop_evidence_check(events)['after_count'] == 1
+
+
+def test_later_snapshot_cannot_imply_resume(special):
+    events = [stop_evidence('wall', 100, [99]), event('run.status', code='wall.stop'),
+              event('run.status', status='running'), stop_evidence('spend', 150, [99, 130]),
+              event('run.status', code='spend.stop')]
+    assert special.stop_evidence_check(events, kind='wall')['after_count'] == 1
+
+
+def test_settled_stack_without_raw_usage_is_not_zero(harness, doc):
+    def configure(c):
+        c.billing = lambda rid, **kw: {'phase': 'settled', 'points': '1',
+                                      'pico_events': [], 'edu_rows': []}
+    harness.ops.configure_client = configure
+    events = [stop_evidence('wall', 100, []), event('run.status', code='wall.stop')]
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
+    assert not report['ok'] and evidence(report)['reconciliation_error']
+
+
+def test_failed_run_does_not_ignore_actual_debit(harness, doc):
+    def configure(c):
+        c.billing = lambda rid, **kw: {**raw_bill('0', rid), 'edu_rows': raw_bill('1', rid)['edu_rows']}
+    harness.ops.configure_client = configure
+    report = harness.run([case(doc, 'DF1_EXHAUST')])
+    assert not report['ok'] and evidence(report)['billing_overcharges'] == 1

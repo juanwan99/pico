@@ -213,6 +213,18 @@ def finish(case, out, e, bills):
         if not requires_state_raw(case, record):
             continue
         bill = bills.get(rid, {})
+        if (record.get('run', {}).get('status') == 'failed' and not kinds
+                and 'edu_rows' not in bill and 'edu_points' not in bill):
+            # Isolated failure exports must be zero even when the stack has no wallet.
+            events_for_run = bill.get('pico_events')
+            if isinstance(events_for_run, list):
+                amount, errors, *_ = edu.pico_usage(events_for_run)
+                bill['points'] = 'unknown' if errors else str(amount)
+            else:
+                bill['points'] = 'unknown'
+            if bill['points'] == 'unknown' or Decimal(bill['points']) != 0:
+                e['billing_overcharges'] = 1
+            continue
         raw = edu.raw_billing_reconciliation(bill)
         bill['raw_reconciliation'] = raw
         # Archive reports read this field. Do not report the settlement view as usage.
@@ -267,41 +279,13 @@ def _event_kind(event):
     return event.get('type', event.get('kind'))
 
 
-def _event_time(event):
-    payload = event.get('payload') if isinstance(event.get('payload'), dict) else {}
-    for key in ('at', 'resumed_at', 'resume_at', 'time'):
-        value = payload.get(key)
-        if _finite(value):
-            return float(value)
-    created = event.get('created_at')
-    if _finite(created):
-        return float(created)
-    if isinstance(created, str) and created.strip():
-        try:
-            parsed = datetime.fromisoformat(created)
-        except ValueError:
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        return parsed.timestamp()
-    return None
-
-
-_RESUME_KINDS = frozenset({'run.resume', 'run.resumed', 'run.continue', 'run.continued'})
-
-
 def _resume_time(events, start, end):
     for event in events[start:end]:
-        if not isinstance(event, dict):
-            continue
-        kind, payload = _event_kind(event), event.get('payload')
-        payload = payload if isinstance(payload, dict) else {}
-        if kind in _RESUME_KINDS or (
-                kind == 'run.status' and payload.get('status') in {'running', 'queued', 'preparing'}
-                and payload.get('code') not in {'wall.stop', 'spend.stop'}):
-            value = _event_time(event)
-            if _finite(value):
-                return value
+        if _event_kind(event) == 'run.resume':
+            parsed = datetime.fromisoformat(event['created_at'])
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=UTC)
+            return parsed.timestamp()
     return None
 
 
@@ -338,12 +322,12 @@ def stop_evidence_check(events, *, kind=None):
                 snapshot[request['at'], request.get('mono')] += 1
             requests |= snapshot
             pending = payload.get('kind')
-            snapshots.append((index, payload, snapshot))
+            snapshots.append((index, payload))
         elif event_type == 'run.status' and _stop_kind(ev) in {'wall', 'spend'}:
             if _stop_kind(ev) == kind and pending != kind:
                 return missing(f'missing {kind} stop evidence')
             pending = None
-        elif event_type in _RESUME_KINDS:
+        elif event_type == 'run.resume':
             pending = None
 
     if kind not in {'cancel', 'spend', 'wall'}:
@@ -351,19 +335,15 @@ def stop_evidence_check(events, *, kind=None):
     if kind == 'cancel' and not cancel_stamps:
         return missing('missing cancel_requested server time')
     segments = []
-    for pos, (index, payload, snapshot) in enumerate(snapshots):
+    for pos, (index, payload) in enumerate(snapshots):
         if payload.get('kind') != kind:
             continue
         stop_at = min(cancel_stamps) if kind == 'cancel' else payload.get('at')
         if not _finite(stop_at):
             return missing('invalid stop time')
-        resume_at = payload.get('resumed_at', payload.get('resume_at'))
-        if not _finite(resume_at):
-            end = snapshots[pos + 1][0] if pos + 1 < len(snapshots) else len(events)
-            resume_at = _resume_time(events, index + 1, end)
-        # A later snapshot of any kind can reveal a dispatch before resume.
-        ledger = requests if resume_at is not None else snapshot
-        after = sum(n for (at, _), n in ledger.items()
+        end = snapshots[pos + 1][0] if pos + 1 < len(snapshots) else len(events)
+        resume_at = _resume_time(events, index + 1, end)
+        after = sum(n for (at, _), n in requests.items()
                     if stop_at < at and (resume_at is None or at < resume_at))
         segments.append({'stop_at': stop_at, 'resume_at': resume_at, 'after_count': after})
     if not segments:

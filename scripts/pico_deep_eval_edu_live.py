@@ -152,7 +152,8 @@ class LiveEduLedgerClient(_DrillClient):
                 result.update(points=str(total), tokens_unknown=False); break
             if not self._poll(deadline) or time.monotonic() >= deadline:
                 if (not events and status in STOPPED
-                        and (bill.get('points') is None or bill.get('phase') == 'settled')):
+                        and (status == 'failed' or (
+                            bill.get('phase') == 'pending' and bill.get('points') is None))):
                     result.update(points='0', tokens_unknown=False)
                 break
         self.billing[run_id] = result; return result
@@ -166,7 +167,7 @@ class LiveEduLedgerClient(_DrillClient):
         events = self.raw_events[run_id]
         if _unknown(events): return {'points': None, 'tokens_unknown': True}
         ids = [e['id'] for e in events]
-        if not ids and status not in STOPPED and self.billing.get(run_id, {}).get('points') != '0':
+        if not ids and self.billing.get(run_id, {}).get('points') != '0':
             return {'points': None, 'tokens_unknown': True}
         free_sandbox_ids = {e['id'] for e in events if _is_free_sandbox(e)}
         required = {
@@ -179,9 +180,10 @@ class LiveEduLedgerClient(_DrillClient):
             if not isinstance(rows, list) or any(not isinstance(r, dict)
                     or not isinstance(r.get('pico_event_id'), str) or 'points' not in r for r in rows):
                 raise ValueError('ledger missing row fields')
-            self.raw_rows[run_id] = [
+            current_rows = [
                 {'pico_event_id': r['pico_event_id'], 'points': r['points']} for r in rows
             ]
+            self.raw_rows[run_id] = current_rows
             row_ids = [r['pico_event_id'] for r in rows]
             unique_row_ids = set(row_ids)
             points_valid = True
@@ -200,7 +202,9 @@ class LiveEduLedgerClient(_DrillClient):
                     Decimal(0),
                 )
                 return {'points': str(total), 'tokens_unknown': False}
-            if not self._poll(deadline) or time.monotonic() >= deadline: return {'points': None, 'tokens_unknown': True}
+            if not self._poll(deadline) or time.monotonic() >= deadline:
+                # Preserve this response even when the debits never reconciled.
+                return {'points': None, 'tokens_unknown': True, 'edu_rows': current_rows}
     def run_events(self, run_id):
         deadline = min(time.monotonic() + self.grace_s, self.release_by)
         body = self._json(f'/v1/runs/{run_id}/events', deadline=deadline)

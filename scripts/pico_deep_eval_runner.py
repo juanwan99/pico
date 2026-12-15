@@ -137,16 +137,16 @@ def _collect_state_bill(rid, bill, client, edu_ledger_client, errors):
             errors.append(f'{rid}:pico:{type(exc).__name__}')
     if 'edu_rows' in bill:
         return
-    if edu_ledger_client is None:
-        bill['edu_points'] = 'unknown'
+    cfg = getattr(edu_ledger_client, 'cfg', None)
+    if edu_ledger_client is None or (cfg is not None and cfg.school_id != 'deep-eval'):
         return
     try:
         result = edu_ledger_client.edu_ledger(rid)
+        if 'edu_rows' in result:
+            bill['edu_rows'] = result['edu_rows']
         if result.get('tokens_unknown'):
             bill['edu_points'] = 'unknown'
-        elif 'edu_rows' in result:
-            bill['edu_rows'] = result['edu_rows']
-        else:
+        elif 'edu_rows' not in result:
             bill['edu_rows'] = edu_ledger_client.raw_rows[rid]
     except Exception as exc:  # noqa: BLE001 — never use a partial cache after a probe failure
         bill['edu_points'] = 'unknown'

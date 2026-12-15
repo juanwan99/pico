@@ -492,3 +492,17 @@ def test_unconfirmed_probe_does_not_use_partial_cache(edu, side, failure):
     assert errors == ([f'r:{side}:TimeoutError'] if failure == 'timeout' else [])
     assert row[f'{side}_points'] == 'unknown'
     assert not row['raw_reconciliation']['ok']
+
+
+@pytest.mark.parametrize('missing', ['stopped', 'run-5', 'current', 'none'])
+def test_e8_run_coverage_from_execution_evidence(edu, tmp_path, missing):
+    path = tmp_path / 'runs/E5/r1-test'
+    path.mkdir(parents=True)
+    (path / 'evidence.json').write_text(json.dumps(
+        {'run_ids': ['run-5'], 'stopped_run_id': 'stopped'}))
+    records = rows()
+    (path / 'billing.json').write_text(json.dumps({'case_id': 'E5', 'runs': [
+        r for r in records if r['case_id'] == 'E5' and r['run_id'] != missing]}))
+    evidence = {'run_ids': ['run-8', 'extra'] if missing == 'current' else ['run-8']}
+    edu.reconcile_e_batch(tmp_path, [r for r in records if r['case_id'] != 'E5'], tmp_path, evidence)
+    assert evidence['reconciliation_error'] == int(missing != 'none')

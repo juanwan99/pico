@@ -162,16 +162,8 @@ def _is_free_sandbox_event(event):
     return event.get('kind') == 'sandbox' and event.get('points') is None
 
 
-def raw_reconciliation(pico_events, edu_rows):
-    """Independent raw usage reconciliation: event IDs, individual amounts and Decimal totals (#1662).
-
-    Missing rows, extra/duplicate rows, duplicate event IDs, unknown values and
-    non-finite numbers all fail closed. Free sandbox events may have no Edu
-    debit row (0-point contract); every other raw event must appear once.
-    """
-    if not isinstance(pico_events, list) or not isinstance(edu_rows, list):
-        return {'ok': False, 'error': 'missing raw ledger rows', 'pico_total': None,
-                'edu_total': None, 'pico_event_ids': [], 'edu_row_ids': []}
+def pico_usage(pico_events):
+    """Validate raw usage independently of wallet availability."""
     errors = []
     events_by_id = {}
     required_ids = set()
@@ -208,6 +200,20 @@ def raw_reconciliation(pico_events, edu_rows):
         pico_total += amount
         if amount > 0:
             required_ids.add(event_id)
+    return pico_total, errors, events_by_id, required_ids, pico_ids
+
+
+def raw_reconciliation(pico_events, edu_rows):
+    """Independent raw usage reconciliation: event IDs, individual amounts and Decimal totals (#1662).
+
+    Missing rows, extra/duplicate rows, duplicate event IDs, unknown values and
+    non-finite numbers all fail closed. Free sandbox events may have no Edu
+    debit row (0-point contract); every other raw event must appear once.
+    """
+    if not isinstance(pico_events, list) or not isinstance(edu_rows, list):
+        return {'ok': False, 'error': 'missing raw ledger rows', 'pico_total': None,
+                'edu_total': None, 'pico_event_ids': [], 'edu_row_ids': []}
+    pico_total, errors, events_by_id, required_ids, pico_ids = pico_usage(pico_events)
     edu_ids = []
     edu_seen = set()
     edu_total = Decimal(0)
@@ -259,7 +265,10 @@ def raw_reconciliation(pico_events, edu_rows):
 
 def raw_billing_reconciliation(bill):
     """The points view signals settlement only. Compare the two raw ledgers."""
-    return raw_reconciliation(bill.get('pico_events'), bill.get('edu_rows'))
+    events = bill.get('pico_events')
+    if bill.get('phase') == 'settled' and events == []:
+        return raw_reconciliation(None, bill.get('edu_rows'))
+    return raw_reconciliation(events, bill.get('edu_rows'))
 
 
 def _stopped_run_events(client, run_id):
@@ -276,9 +285,21 @@ def _stopped_run_events(client, run_id):
 
 
 def reconcile_e_batch(batch_dir, current_runs, out_artifacts_dir, e):
-    runs = [r for path in sorted(Path(batch_dir).glob('runs/E*/r*-*/billing.json'))
-            for r in json.loads(path.read_text())['runs']] + list(current_runs)
-    errors = len({f'E{i}' for i in range(1, 9)} - {r['case_id'] for r in runs})
+    def missing_runs(case_id, evidence, rows):
+        expected = set(evidence.get('run_ids', []))
+        if evidence.get('stopped_run_id'):
+            expected.add(evidence['stopped_run_id'])
+        return len(expected - {r['run_id'] for r in rows if r['case_id'] == case_id})
+
+    runs = list(current_runs)
+    errors = missing_runs('E8', e, runs)
+    for folder in sorted(Path(batch_dir).glob('runs/E*/r*-*')):
+        billing, evidence = folder / 'billing.json', folder / 'evidence.json'
+        rows = json.loads(billing.read_text())['runs'] if billing.exists() else []
+        if evidence.exists():
+            errors += missing_runs(folder.parent.name, json.loads(evidence.read_text()), rows)
+        runs.extend(rows)
+    errors += len({f'E{i}' for i in range(1, 9)} - {r['case_id'] for r in runs})
     Path(out_artifacts_dir).mkdir(parents=True, exist_ok=True)
     with (Path(out_artifacts_dir) / 'reconciliation.csv').open('w', encoding='utf-8', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=['case_id', 'run_id', 'status', 'pico_points', 'edu_points', 'match'])

@@ -380,6 +380,8 @@ def test_paid_sandbox_must_be_billed_and_in_ledger(env, rows, expected):
     assert env.client.pico_billing('run') == {
         'points': '0.3', 'tokens_unknown': False, 'pico_event_ids': ['llm-1', 'sb-paid'],
     }
+    if expected['tokens_unknown']:
+        expected = {**expected, 'edu_rows': rows}
     assert env.client.edu_ledger('run') == expected
 
 
@@ -432,7 +434,9 @@ def test_free_sandbox_still_rejects_missing_paid_null_or_foreign_rows(env, rows)
     env.points = '0.2'
     env.rows = rows
     assert env.client.pico_billing('run')['points'] == '0.2'
-    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
+    assert env.client.edu_ledger('run') == {
+        'points': None, 'tokens_unknown': True, 'edu_rows': env.rows,
+    }
 
 
 @pytest.mark.parametrize('kind', ['llm', 'search', 'api', 'image', 'rerank'])
@@ -496,14 +500,18 @@ def test_duplicate_raw_event_id_and_ledger_row_fail_closed(env):
         {'pico_event_id': 'event-a', 'points': '0.1'},
         {'pico_event_id': 'event-b', 'points': '0.2'},
     ]
-    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
+    assert env.client.edu_ledger('run') == {
+        'points': None, 'tokens_unknown': True, 'edu_rows': env.rows,
+    }
     assert len(env.client.raw_rows['run']) == 3
 
 
 def test_nonfinite_ledger_points_fail_closed(env):
     env.events = [{'id': 'event-a', 'points': '0.1', 'tokens_unknown': False, 'estimated': False}]
     env.rows = [{'pico_event_id': 'event-a', 'points': 'NaN'}]
-    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
+    assert env.client.edu_ledger('run') == {
+        'points': None, 'tokens_unknown': True, 'edu_rows': env.rows,
+    }
 
 
 def test_run_events_uses_shared_deadline_and_validates_shape(env):
@@ -515,17 +523,40 @@ def test_run_events_uses_shared_deadline_and_validates_shape(env):
         env.client.run_events('run')
 
 
-def test_settled_empty_stop_uses_both_probes(env):
-    env.events, env.rows, env.points = [], [], '1'
+def test_empty_stop_uses_both_probes(env):
+    env.events, env.rows, env.points, env.phase = [], [], None, 'pending'
     assert env.client.pico_billing('run', status='cancelled')['points'] == '0'
     assert env.client.edu_ledger('run')['points'] == '0'
     assert env.commands[-1]['pico_event_ids'] == []
 
 
 def test_empty_stop_ledger_failure_is_unknown(env):
-    env.events, env.points = [], None
+    env.events, env.points, env.phase = [], None, 'pending'
     env.client.pico_billing('run', status='cancelled')
     env.fail = 'exit'
     with pytest.raises(RuntimeError):
         env.client.edu_ledger('run')
     assert 'run' not in env.client.raw_rows
+
+
+@pytest.mark.parametrize('status', ['stopped', 'cancelled', 'paused', 'failed'])
+@pytest.mark.parametrize('points', ['0', '1'])
+def test_settled_requires_usage_except_failed(env, status, points):
+    env.events, env.points = [], points
+    bill = env.client.pico_billing('run', status=status)
+    assert bill['tokens_unknown'] is (status != 'failed')
+    assert env.client.edu_ledger('run')['tokens_unknown'] is (status != 'failed')
+
+
+@pytest.mark.parametrize('duplicate', [False, True])
+def test_current_irregular_debits_are_archived(env, duplicate):
+    first = {'pico_event_id': 'event-a', 'points': '0.1'}
+    env.rows = [first, first, {'pico_event_id': 'event-b', 'points': '0.2'}] if duplicate else [first]
+    client = env.client
+    row = edu.collect_case_billing(
+        {'id': 'E5'}, ['run'], {'run': 'cancelled'}, pico_billing_fn=client.pico_billing,
+        edu_ledger_fn=client.edu_ledger, raw_events_fn=client.raw_events.get,
+        raw_rows_fn=client.raw_rows.get)['runs'][0]
+    assert row['edu_points'] == 'unknown' and row['edu_rows'] == env.rows
+    assert not row['raw_reconciliation']['ok']
+    assert ('duplicate' if duplicate else 'missing edu row') in row['raw_reconciliation']['error']

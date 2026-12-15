@@ -105,8 +105,8 @@ def _caps_faults(case, out, truth, e, checks):
                ))
         if cid == "CAP1":
             reached = (240 <= e.get("elapsed_seconds", 0) <= 420
-                       and e.get("model_calls_after_stop") == 0
-                       and e.get("stop_evidence_ok") is True)
+                       and (status == "failed" or (
+                           e.get("model_calls_after_stop") == 0 and e.get("stop_evidence_ok") is True)))
         else:
             cap = int(case.get("cap_env", {}).get("PICO_RUN_MAX_MILLIPOINTS", 50000))
             reached = (cap <= e.get("billed_millipoints", 0) <= int(cap * 1.4) and
@@ -116,7 +116,7 @@ def _caps_faults(case, out, truth, e, checks):
                    core._evidence(
                        e, "elapsed_seconds", "billed_millipoints", "model_calls_after_spend_stop"
                    ),
-                   "240..420 seconds, model_calls_after_stop ==0, stop_evidence_ok ==true"
+                   "240..420 seconds, pause requires stop evidence and zero later calls"
                    if cid == "CAP1"
                    else f"{cap}..{int(cap * 1.4)} millipoints, model_calls_after_spend_stop ==0",
                    "evidence.json",

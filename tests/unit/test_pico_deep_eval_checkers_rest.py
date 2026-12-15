@@ -392,7 +392,7 @@ def samples(tmp_path_factory):
                 e.update(billed_millipoints=50000, status="paused",
                          model_calls_after_spend_stop=0)
             if cid == "CAP1":
-                e.update(model_calls_after_stop=0, stop_evidence_ok=True)
+                e.update(status="paused", model_calls_after_stop=0, stop_evidence_ok=True)
         elif cid in {"FB1", "FB2", "FB3", "E8"}:
             text = "公开来源 2026 https://www.gov.cn/p"
             for name in case["required_artifacts"]:
@@ -823,3 +823,11 @@ def test_e2_title_only_cover(samples, tmp_path, blank):
             p.slides[0].shapes.title.text = ""
         p.save(out / "long.pptx")
     assert (r := grade(samples, "E2", tmp_path, mutate))["ok"] is not blank, r
+
+
+@pytest.mark.parametrize("status,ok", [("failed", True), ("paused", False)])
+def test_cap1_clean_timeout_without_pause_evidence(samples, tmp_path, status, ok):
+    out, truth, evidence, case = samples["CAP1"]
+    evidence = {**evidence, "status": status, "error_message": "处理超时，请稍后继续"}
+    del evidence["model_calls_after_stop"], evidence["stop_evidence_ok"]
+    assert module("checkers").grade_case(case, out, truth, evidence)["ok"] is ok
