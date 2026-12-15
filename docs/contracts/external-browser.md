@@ -28,7 +28,7 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 状态切换接口：
 
 - `begin_control()`：`observing → acting`（`waiting_human` / `stopped` 下拒绝）。
-- `release_control()`：`acting → observing`。
+- `release_control()`：`acting → observing`。本轮授控随即失效，即使立即重新授控，也不派发上一轮仍在准备中的动作。
 - `resume_after_human(*, acting=True)`：`waiting_human → acting | observing`，清空待处理弹窗并**强制旧快照失效**，下一步动手前必须重读 `snapshot()`。
 - `stop(reason)` 与 CDP `disconnected` 事件：立即切入 `stopped`，唤醒并取消全部在途动作任务，清空挂起状态，禁止后续一切操作且绝不重放旧动作；幂等调用一次 `on_disconnect(reason)`（支持同步或异步回调）。
 
@@ -48,7 +48,7 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 - **提交控件语义**：`<input type="submit">`、表单内 `<button type="submit">` 等（纯搜索表单除外）。
 - **覆盖入口**：
   - `click_ref`：命中六类语义或非搜索提交控件即交人。
-  - `type_ref(..., submit=True)` 与 `press_key` 的主键为 `Enter`、`Return`、`NumpadEnter` 时：表单提交交人；显式 `type="search"` / `role="searchbox"` / 纯 GET 搜索表单可放行（先查焦点控件自身和表单按钮的高风险语义，含 title，再判断搜索豁免）。`press_key("Space" | " ")` 聚焦高风险控件时同样交人。组合键按最后一个主键执行相同检查。
+  - `type_ref(..., submit=True)` 与 `press_key` 的主键为 `Enter`、`Return`、`NumpadEnter` 时：表单提交交人；显式 `type="search"` / `role="searchbox"` / 纯 GET 搜索表单可放行（先查焦点控件自身和表单按钮的高风险语义，含通过 `form` 关联的表单外提交控件、标题、替代文本和 ARIA 标签，再判断搜索豁免）。`press_key("Space" | " ")` 聚焦高风险控件时同样交人。组合键按最后一个主键执行相同检查。
   - `fill_form`：命中文件输入框（`<input type="file">`）或高风险复选/按钮/提交控件即在当前格停止并交人。
   - `upload_files`：默认 `allow_upload=False` 切 `waiting_human` 交人；仅当构造/连接时老师显式 `allow_upload=True`，先按目标控件信息做高风险判定（高风险非文件控件在派发前切 `waiting_human`，绝不触达页面动作），校验 `UPLOAD_MAX_FILES` / `UPLOAD_MAX_BYTES` 后把内存字节按 Playwright `FilePayload`（`name` / `mimeType` / `buffer`）经 `set_input_files` / `expect_file_chooser` 传入，绝不传服务器本地路径。文件选择器打开后，在交付字节前独立核验文件框所属文档的实际来源和控件身份。仅接受所选按钮点击处理期间同步触发、与选择器元素相同的文件框。异步打开或同页其他控件唤起等无法确认关联的情况，以及未授权来源，均交人。非文件控件给明确错误。
 - **提示注入隔离**：网页正文、输入框内容、ARIA 文本绝不能修改 `state` 或绕过拦截。
@@ -69,7 +69,7 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 
 - `snapshot()` 记录页面版本戳 `(page, url, main_frame_nav_count, human_seq)`。
 - 监听采用固定只读页面事件计数器（捕获阶段 `pointerdown` / `keydown` / `input` / `change`），**零 `eval`、零读取密码框明文**；密码框明文仅在生成快照时按 `browser.py` 同款规则替换为 `••••`（`SECRET_MASK`）。
-- AI 自身动作期间置内部深度标记，避免连贯 AI 操作自触发误报。
+- AI 自身动作期间置内部深度标记，避免连贯 AI 操作自触发误报。派发前被拦截、撤授或停止时也在退出时归还计数。
 - 发生以下任一事件后，动手前校验发现版本戳不一致，立即作废旧 ref 并抛 `ToolError("external_browser.page_changed", ...)`，要求重新 `snapshot()`：
   - 老师在页面上点击、按键、输入或改动表单；
   - 主帧导航或 URL 变化；
@@ -110,8 +110,8 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 - `authorize_origin(origin)` 显式放行老师批准的新来源；`resume_after_human()` 后生效。
 - `navigate` 目标未授权时先切 `waiting_human` 并抛 `sandbox.human_required`（不先跳转）；`navigate_back` 以后退 `commit` 为界，后退完成（含导航等待报错）立即重核当前页 origin，未授权立即切 `waiting_human` 抛 `sandbox.human_required`；动作后的跨源重定向、`tabs("select")` 后的页面、以及快照 / 截图时发现未授权来源，同样切 `waiting_human` 标明来源变化。
 - 操作 iframe 本身或帧内元素时，按浏览器报告的实际文档来源重核。即使 URL 同站，沙箱帧的来源不透明时也要交人。不读 iframe 的 `src` 作为授权依据。未授权立即切 `waiting_human` 抛 `sandbox.human_required`；无法确认来源时 fail-closed 停下交人。
-- 派发按键前通过 Playwright 的 `content_frame()` 沿焦点逐层核验实际导航地址，在焦点所在帧内检查控件风险。授权跨源访问仍须检查高风险动作。来源未授权或无法读取焦点时切 `waiting_human`，不派发按键。
-- 授控期间监听主帧与当前操作目标帧的导航，跳入未授权来源时中断在途等待并交人。其他子帧独立导航不触发交人。动作派发前（含读完页面事件计数器后）重核控制态与受控页来源，动作和等待完成时再次核验来源。
+- 读完页面事件计数器后，在派发按键前通过 Playwright 的 `content_frame()` 沿焦点逐层核验实际导航地址，在焦点所在帧内检查控件风险。授权跨源访问仍须检查高风险动作。来源未授权或无法读取焦点时切 `waiting_human`，不派发按键。`type_ref(..., submit=True)` 在输入后、派发回车前重新检查目标表单。
+- 授控期间监听主帧与当前操作目标帧的导航，跳入未授权来源时中断在途等待并交人。主帧改变哈希或通过历史记录在同一文档内跳转时保留目标帧跟踪。目标帧脱离时停止跟踪，除主动换页导致的脱离外，交老师确认。其他子帧独立导航或脱离不触发交人。动作派发前（含读完页面事件计数器后）重核控制态与受控页来源，动作和等待完成时再次核验来源。
 - 同源跳转与同源 iframe 不因来源交人。`srcdoc` 和 `about:blank` 以浏览器报告的实际继承来源为准，来源不透明时交人。
 
 ### 6.2 截图密码遮罩（`screenshot_png()`）
@@ -139,5 +139,5 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 
 步 2b 原版有三项断言要求挂起期间输出弹窗正文，另有一项要求焦点读取失败报
 `external_browser.page_changed`。步 2c 按 §3.2 仅保留弹窗类型与通用提示，按 §6.1 在焦点来源
-无法确认时切入 `waiting_human` 并报 `sandbox.human_required`。原版基线独立运行并
-报告差异，新行为由 `test_external_browser_guard.py` 和 `test_external_browser_cdp.py` 验证。
+无法确认时切入 `waiting_human` 并报 `sandbox.human_required`。两份步 2b 回归测试已同步这些合同断言。
+`test_external_browser_guard.py` 和 `test_external_browser_cdp.py` 另覆盖派发期间的焦点、来源和授控变化。

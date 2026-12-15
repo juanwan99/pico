@@ -35,15 +35,18 @@ _EL_JS = (
     "n.querySelectorAll(s)],t=lo(e.type)||g(e,'type'),r=g(e,'role'),f=e.form||e.closest?.('form'),"
     "label=n=>(n.ariaLabelledByElements||[]).map(l=>g(l,'aria-label')||l.textContent).join(' '),"
     "h=e.closest?.('button,a,[role=button],[role=link]')||e,ht=lo(h.tagName),ha=g(h,'type'),"
-    "hp=lo(h.type)||ha,ins=f?q(f,'input,textarea,select').filter(n=>!/^(hidden|submit|button|image"
-    "|reset)$/.test(lo(n.type))):[],v=ht==='input'&&/^(submit|button|image)$/.test(hp)?h.value||''"
+    "hp=lo(h.type)||ha,fields=f?[...f.elements]:[],ins=fields.filter(n=>n.matches('input,"
+    "textarea,select')&&!/^(hidden|submit|button|image"
+    "|reset)$/.test(lo(n.type))),v=ht==='input'&&/^(submit|button|image)$/.test(hp)?h.value||''"
     ":'',lb=e.labels?[...e.labels].map(l=>l.innerText).join(' '):'';return{tag:e.tagName||'',"
     "type:t,role:r,in_form:!!f,is_submit:ha==='submit'||(ht==='input'&&(hp==='submit'||hp==='image'"
     "&&!!h.form))||(ht==='button'&&!!h.form&&hp==='submit'),is_search_box:t==='search'||r==="
     "'searchbox',is_search_form:!!f&&(g(f,'role')==='search'||(g(f,'method')||'get')!=='post'&&ins."
-    "length>0&&ins.every(n=>lo(n.type)==='search'||g(n,'role')==='searchbox')),form_text:f?q(f,"
-    "'button,input[type=submit],input[type=button],input[type=image],[role=button]').map"
-    "(s=>[label(s),s.innerText,s.value,s.title,g(s,'aria-label'),...q(s,'img[alt]').map(i=>i.alt)]"
+    "length>0&&ins.every(n=>lo(n.type)==='search'||g(n,'role')==='searchbox')),form_text:f?["
+    "...fields.filter(n=>n.matches('button,input[type=submit],input[type=button]')),"
+    "...q(f.getRootNode(),'input[type=image]').filter(n=>n.form===f),...q(f,'[role=button]')]"
+    ".map(s=>[label(s),s.innerText,s.value,s.title,s.alt,g(s,'aria-label'),"
+    "...q(s,'img[alt]').map(i=>i.alt)]"
     ".join(' ')).join(' '):'',"
     "label:label(h),text:[h.innerText,v,g(h,'aria-label'),g(e,'aria-label'),g(h,'title'),"
     "g(e,'title'),g(e,'name'),lb].filter(Boolean).join(' ').slice(0,200),"
@@ -60,7 +63,8 @@ _FOCUS_JS = """() => {
   while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement;
   return e;
 }"""
-_ACTIVE_JS = f"() => {{const e=({_FOCUS_JS})();return e?({_EL_JS})(e):null;}}"
+_ACTIVE_JS = (f"() => {{const e=({_FOCUS_JS})();"
+              f"return e&&(self===top||document.hasFocus())?({_EL_JS})(e):null;}}")
 
 def _eb(code: str, msg: str) -> ToolError:
     return ToolError(f"external_browser.{code}", msg)
@@ -103,7 +107,7 @@ class ExternalBrowserPage:
         self.stop_reason = self.pending_dialog = self._stamp = self._page = None
         self._disconnected, self._needs_reread, self._waiting_reason = False, False, ""
         self._dialogs, self._typed, self.refs, self.page_token = [], [], _b.RefBook(), 0
-        self._target, self._pws = None, []
+        self._target, self._pws, self._navigating = None, [], False
         self._ctxs, self._watched, self._nav = set(), set(), {}
         self._inflight, self._bg, self._interrupt = set(), set(), asyncio.Event()
         self._open_pages()
@@ -123,6 +127,7 @@ class ExternalBrowserPage:
             self._nav[p] = 0
             p.on("dialog", self._on_dialog)
             p.on("close", lambda _=p: self._on_close(p))
+            p.on("framedetached", self._detached)
             p.on("framenavigated", lambda frame: self._navigated(p, frame))
         if not self._page or self._page.is_closed():
             self._page, self.page_token = p, self.page_token + 1
@@ -134,18 +139,22 @@ class ExternalBrowserPage:
                 c.on("page", self._watch)  # Never auto-close teacher tabs > 8 (B16).
         return [self._watch(p) for c in self._ctxs
                 for p in (getattr(c, "pages", None) or ()) if not p.is_closed()]
+    def _detached(self, frame: Any) -> None:
+        if frame is self._target and self.state == "acting":
+            self._target = None
+            if not self._navigating:
+                self._wait_human("目标子框架已脱离，无法确认来源")
     def _navigated(self, page: Any, frame: Any) -> Awaitable[None] | None:
         if frame is page.main_frame:
             self._nav[page] += 1
         if page is not self._page or self.state != "acting":
             return
         origin = _g.origin_of(frame.url)
-        if frame is page.main_frame:
-            self._target = None
-        elif frame is not self._target:
-            return
-        elif not origin or self._origins.is_allowed(origin):
-            return self._check_navigation(frame)
+        if frame is not page.main_frame:
+            if frame is not self._target:
+                return
+            if not origin or self._origins.is_allowed(origin):
+                return self._check_navigation(frame)
         if not self._origins.is_allowed(origin):
             self._wait_human(f"页面来源变化：{origin or '未知'}")
     async def _check_navigation(self, frame: Any) -> None:
@@ -184,18 +193,21 @@ class ExternalBrowserPage:
             raise _eb("no_page", "当前浏览器没有可操作的网页标签")
         return self._page
     def _wait_human(self, step: str) -> ToolError:
+        self._guard()
         self._interrupt.set()
         self._target = None
         self.state, self._waiting_reason, self._stamp, self._needs_reread = (
             "waiting_human", step, None, True)
         return ToolError(HUMAN_REQUIRED_CODE, f"这一步（{step}）需老师亲自处理，完成后再继续。")
     def _check_origin(self, url: str, *, source: str = "页面来源变化") -> str:
+        self._guard()
         if not self._origins.is_allowed(origin := _g.origin_of(url)):
             old = self._origins.current or "未知"
             raise self._wait_human(f"{source}：{old} → {origin or '未知'}")
         self._origins.current = origin
         return origin
     def _check_frame(self, url: str) -> None:
+        self._guard()
         if not self._origins.is_allowed(origin := _g.origin_of(url)):
             raise self._wait_human(f"元素来源未授权或无法确认：{origin or '未知'}")
     async def _child_frame(self, lookup: Awaitable[Any], owner: bool = False) -> Any:
@@ -221,7 +233,10 @@ class ExternalBrowserPage:
                 self._check_frame(info["frame_url"])
             if role := info.get("action"):
                 risky = frame.get_by_role(role, name=_RISK_RE)
-                info["risk"] = await frame.locator(":focus").last.and_(risky).count()
+                hit = await frame.locator(":focus").last.and_(risky).count()
+                if info != await frame.evaluate(_ACTIVE_JS):
+                    raise self._wait_human("核验期间焦点控件已变化")
+                info["risk"] = hit
             if info["tag"] != "IFRAME":
                 return info
             frame = await self._child_frame(frame.evaluate_handle(_FOCUS_JS))
@@ -235,10 +250,13 @@ class ExternalBrowserPage:
         self.state = "acting"
     def release_control(self) -> None:
         if self.state == "acting":
+            self._interrupt.set()
             self.state, self._target = "observing", None
+            self._interrupt = asyncio.Event()
     def resume_after_human(self, *, acting: bool = True) -> None:
         self._guard()
         self.pending_dialog, self._waiting_reason, self._stamp = None, "", None
+        self._interrupt = asyncio.Event()
         self._needs_reread, self.state = True, ("acting" if acting else "observing")
     def stop(self, reason: str = "stopped", *, disconnected: bool = False) -> None:
         if self.state == "stopped":
@@ -269,48 +287,77 @@ class ExternalBrowserPage:
             logger.debug("external best-effort call failed", exc_info=True)
             return default
     async def _verify_stamp(self, page: Any, req: bool) -> None:
-        self._target = None
+        epoch = self._interrupt
         stale = self._needs_reread or (req and self._stamp is None)
         if not stale and self._stamp is not None:
             seq = await self._try(page.evaluate(_WATCH_JS, 0), 1.5, _EVAL_ERR)
             cur = (page, str(page.url or ""), self._nav.get(page, 0), seq)
             stale = not isinstance(seq, int) or cur != self._stamp
-        self._check_origin(page.url)
+        self._dispatch_gate(epoch, page)
         if stale:
             self._stamp = None
             raise _eb("page_changed", "页面已变化或尚未读取，请先重读 snapshot()")
-    async def _check_action(self) -> None:
-        if self._target and self.state == "acting":
-            await self._check_navigation(self._target)
+    def _dispatch_gate(self, epoch: asyncio.Event, page: Any, key: str = "", info=None) -> None:
         if self.state == "waiting_human":
             raise ToolError(HUMAN_REQUIRED_CODE, f"{self._waiting_reason}，请老师处理")
-        self._check_origin(self._guard(True).url)
-    async def _run(self, coro: Any, page: Any = None, err: str = "", sec: Any = None) -> Any:
+        current = self._guard(True)
+        if epoch is not self._interrupt:
+            raise _eb("control_required", "本次授控已结束，请重新操作")
+        if page and page is not current:
+            raise _eb("page_changed", "页面已变化，请先重读 snapshot()")
+        self._check_origin(current.url)
+        if info and "frame_url" in info:
+            self._check_frame(info["frame_url"])
+        main = key.rsplit("+", 1)[-1].lower()
+        if main in {"enter", "return", "numpadenter", "space", " "}:
+            risk = high_risk_control if main in {"space", " "} else high_risk_submit
+            if step := risk(info):
+                raise self._wait_human(step)
+    async def _run(self, coro: Any, page: Any = None, err: str = "", sec: Any = None,
+                   *, key: str = "", submit: Any = None) -> Any:
+        epoch, started, op = self._interrupt, False, None
+        async def dispatch():
+            nonlocal started
+            if self._target:
+                await self._check_navigation(self._target)
+            info = None
+            if key:
+                try:
+                    info = (await submit.evaluate(_EL_JS, timeout=2_000) if submit else
+                            await asyncio.wait_for(self._active_info(page.main_frame), 2.0))
+                except ToolError:
+                    raise
+                except Exception as exc:
+                    self._dispatch_gate(epoch, page)
+                    raise self._wait_human("无法确认焦点控件来源") from exc
+            self._dispatch_gate(epoch, page, key, info)
+            started = True
+            return await coro
         try:
-            if page and self.state == "acting":
+            if page:
                 await self._try(page.evaluate(_WATCH_JS, 1), 1.0, 0)
-            await self._check_action()
-        except BaseException:
-            coro.close()
-            raise
-        self._interrupt.clear()
-        op, wake = asyncio.create_task(coro), asyncio.create_task(self._interrupt.wait())
-        self._inflight.add(op)
-        try:
+            self._dispatch_gate(epoch, page)
+            op, wake = asyncio.create_task(dispatch()), asyncio.create_task(epoch.wait())
+            self._inflight.add(op)
             _, pending = await asyncio.wait((op, wake), return_when=asyncio.FIRST_COMPLETED)
             for t in pending:
                 t.cancel()
             await self._try(asyncio.gather(*pending, return_exceptions=True), 1.0)
         finally:
-            self._inflight.discard(op)
-            wake.cancel()
-            op.cancel()
-            if page and self.state == "acting" and not self.pending_dialog and not page.is_closed():
+            if op:
+                self._inflight.discard(op)
+                wake.cancel()
+                op.cancel()
+            if not started:
+                coro.close()
+            if page and not page.is_closed():
                 await self._try(page.evaluate(_WATCH_JS, -1), 1.0, 0)
         try:
             if op.done() and not op.cancelled():
                 op.exception()  # Consume a simultaneous failure even if handoff takes priority.
-            await self._check_action()
+            if self._target and self.state == "acting":
+                await self._check_navigation(self._target)
+            self._dispatch_gate(epoch, page)
             return op.result()
         except ToolError:
             raise
@@ -319,6 +366,7 @@ class ExternalBrowserPage:
             raise _eb("action_failed", f"{err}：{d}" if err else d) from None
     async def _prepare_ref(self, ref: str) -> tuple[Any, Any, dict[str, Any]]:
         page, token = self._guard(True), (ref or "").strip()
+        epoch = self._interrupt
         await self._verify_stamp(page, True)
         if not _b.REF_RE.fullmatch(token):
             raise ToolError("tool.invalid_arguments", "ref 必须是快照里的编号，例如 e8")
@@ -332,6 +380,7 @@ class ExternalBrowserPage:
             raw["risk"] = await loc.and_(page.get_by_role(role, name=_RISK_RE)).count()
         if raw.get("tag") == "IFRAME" or token.startswith("f"):
             await self._child_frame(loc.element_handle(timeout=5_000), raw.get("tag") != "IFRAME")
+        self._dispatch_gate(epoch, page)
         return page, loc, raw
     async def _sel(self, loc: Any, val: Any) -> None:
         vals = [str(v) for v in (val if isinstance(val, list) else [val])]
@@ -403,16 +452,25 @@ class ExternalBrowserPage:
         return [{"index": i, "url": str(p.url or ""), "current": p is self._page,
                  "title": (await self._ptitle(p))[:120]} for i, p in enumerate(self._open_pages())]
 
+    async def _navigate(self, page: Any, navigation: Awaitable[Any], err: str) -> Any:
+        # Only a real frame detach retires the target. History entries can share a document.
+        self._navigating = True
+        try:
+            return await self._run(navigation, page, err)
+        finally:
+            self._navigating = False
+
     async def navigate(self, url: str) -> None:
         self._guard()
         target, page = validate_external_url(url), self._guard(True)
         self._check_origin(target, source="导航到未授权来源")
-        await self._run(page.goto(target, **_NAV), page, "打开页面失败")
+        await self._navigate(page, page.goto(target, **_NAV), "打开页面失败")
         self._stamp = None
         self._last_url = validate_external_url(str(page.url or ""))
     async def navigate_back(self) -> None:
         page, before = self._guard(True), str(self._page.url or "")
-        res = await self._run(page.go_back(wait_until="commit", timeout=30_000), page, "返回失败")
+        back = page.go_back(wait_until="commit", timeout=30_000)
+        res = await self._navigate(page, back, "返回失败")
         if res is None and str(page.url or "") == before:
             raise _eb("action_failed", "这个标签页没有上一页")
         self._stamp = None
@@ -436,7 +494,8 @@ class ExternalBrowserPage:
         fn, ms = (t.press_sequentially, 5_000 + 50 * len(text)) if slowly else (t.fill, 5_000)
         await self._run(fn(text, timeout=ms), page, "无法输入文字", [text])
         if submit:
-            await self._run(t.press("Enter", timeout=5_000), page, "无法输入文字", [text])
+            await self._run(t.press("Enter", timeout=5_000), page, "无法输入文字", [text],
+                            key="Enter", submit=t)
     async def fill_form(self, fields: list[dict[str, Any]]) -> None:
         self._guard(True)
         if not fields or len(fields) > _b.FILL_FORM_MAX:
@@ -472,19 +531,7 @@ class ExternalBrowserPage:
         if not token or len(token) > 32:
             raise ToolError("tool.invalid_arguments", "key 必须是按键名，例如 Enter / Tab")
         await self._verify_stamp(page, False)
-        try:
-            el = await asyncio.wait_for(self._active_info(page.main_frame), 2.0)
-        except ToolError:
-            raise
-        except Exception as exc:
-            self._guard()
-            raise self._wait_human("无法确认焦点控件来源") from exc
-        main = token.rsplit("+", 1)[-1].lower()
-        if main in {"enter", "return", "numpadenter", "space", " "}:
-            risk = high_risk_control if main in {"space", " "} else high_risk_submit
-            if step := risk(el):
-                raise self._wait_human(step)
-        await self._run(page.keyboard.press(token), page, "按键失败")
+        await self._run(page.keyboard.press(token), page, "按键失败", key=token)
     async def wait_for(self, *, text: str = "", text_gone: str = "", seconds: float = 0.0) -> None:
         page, sec = self._guard(True), max(0.0, min(float(seconds or 0.0), _b.WAIT_MAX_S))
         ms = int((sec or _b.WAIT_MAX_S) * 1000)

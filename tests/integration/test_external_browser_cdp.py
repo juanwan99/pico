@@ -1424,3 +1424,92 @@ async def test_cdp_target_click_navigates_before_return(controlled_browser):
             await ext.click_ref(_ref_for(await ext.snapshot(), "link", "继续"))
         assert err.value.code == HUMAN_REQUIRED_CODE and other in err.value.message
         assert ext.state == "waiting_human"
+
+
+@pytest.mark.parametrize("target", ["frame", "delete"])
+async def test_cdp_gate_focus_moves_during_watch(controlled_browser, monkeypatch, target):
+    ext = controlled_browser
+    page = ext._page
+    with _fake_site() as other:
+        await page.set_content(f"""
+            <input><button title="删除" onclick="window.hit=true"></button>
+            <iframe src="{other}/frame"></iframe>""")
+        await page.locator("input").focus()
+        await ext.snapshot()
+        child = page.frames[1]
+        evaluate = page.evaluate
+
+        async def move(script, arg=None):
+            if "__picoExtWatch" in script and arg == 1:
+                await (child if target == "frame" else page).locator("button").focus()
+            return await evaluate(script, arg)
+
+        monkeypatch.setattr(page, "evaluate", move)
+        with pytest.raises(ToolError) as err:
+            await ext.press_key("Enter")
+        assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+        assert not await page.evaluate("window.hit")
+        assert not await child.evaluate("window._clicked")
+        assert await page.evaluate("window.__picoExtWatch.internal") == 0
+
+
+async def test_cdp_gate_target_survives_push_state(controlled_browser):
+    ext = controlled_browser
+    with _fake_site() as other:
+        await ext._page.set_content('<iframe src="/frame"></iframe>')
+        frame = ext._page.frames[1]
+        await ext.click_ref(_ref_for(await ext.snapshot(), "button", "帧按钮"))
+        await ext._page.evaluate("history.pushState({}, '', '/next')")
+        assert ext.state == "acting"
+        await frame.goto(other)
+        assert ext.state == "waiting_human"
+
+
+@pytest.mark.parametrize("button", [
+    '<button form="q" title="删除"></button>',
+    '<input type="submit" form="q" aria-label="发送">',
+    '<input type="image" form="q" alt="删除">',
+])
+async def test_cdp_gate_external_submit(controlled_browser, button):
+    ext = controlled_browser
+    page = ext._page
+    await page.set_content(f"""
+        <form role="search" id="q" onsubmit="event.preventDefault(); window.hit=true">
+          <input type="search" aria-label="查找">
+        </form>{button}""")
+    await page.get_by_role("searchbox").focus()
+    ref = _ref_for(await ext.snapshot(), "searchbox", "查找")
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Enter")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not await page.evaluate("window.hit")
+    ext.resume_after_human()
+    await ext.snapshot()
+    with pytest.raises(ToolError) as typed:
+        await ext.type_ref(ref, "语文", submit=True)
+    assert typed.value.code == HUMAN_REQUIRED_CODE and not await page.evaluate("window.hit")
+
+
+async def test_cdp_gate_search_submit_changes_during_fill(controlled_browser):
+    ext = controlled_browser
+    await ext._page.set_content("""
+        <form id="q" role="search" onsubmit="event.preventDefault(); window.hit=true">
+          <input type="search" aria-label="查找"
+                 oninput="document.querySelector('button').title='删除'">
+        </form>
+        <button form="q" title="查找"></button>""")
+    ref = _ref_for(await ext.snapshot(), "searchbox", "查找")
+    with pytest.raises(ToolError) as err:
+        await ext.type_ref(ref, "语文", submit=True)
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not await ext._page.evaluate("window.hit")
+
+
+async def test_cdp_gate_detached_target(controlled_browser):
+    ext = controlled_browser
+    await ext._page.set_content('<iframe src="/frame"></iframe><iframe></iframe>')
+    await ext.click_ref(_ref_for(await ext.snapshot(), "button", "帧按钮"))
+    await ext._page.locator("iframe").last.evaluate("e => e.remove()")
+    assert ext.state == "acting"
+    await ext._page.locator("iframe").first.evaluate("e => e.remove()")
+    assert ext.state == "waiting_human"

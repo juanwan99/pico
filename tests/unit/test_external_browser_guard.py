@@ -688,3 +688,146 @@ async def test_origin_changes_while_ending_internal_action(monkeypatch):
         await ext.click_ref("e2")
     assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
     assert page.actions == [("click", "e2")]
+
+
+@pytest.mark.parametrize("change", ["frame", "delete", "submit"])
+async def test_gate_focus_moves_during_watch(monkeypatch, change):
+    ext, _, _, page = base._make_ext()
+    ext.begin_control()
+    await ext.snapshot()
+    page.active_info = page.elements["e1"]
+    evaluate = page.evaluate
+
+    async def move(script, arg=None):
+        if "__picoExtWatch" in script and arg == 1:
+            if change == "frame":
+                page.active_info = {"tag": "INPUT", "frame_url": "https://other.test"}
+            elif change == "delete":
+                page.active_info = {"tag": "BUTTON", "title": "删除"}
+            else:
+                page.active_info = {"tag": "INPUT", "in_form": True}
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", move)
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Tab" if change == "frame" else "Enter")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not page.actions and page.internal_depth == 0
+
+
+@pytest.mark.parametrize("url", ["http://intranet.test/form#step", "http://intranet.test/new"])
+@pytest.mark.parametrize("via", ["history", "navigate", "back"])
+async def test_gate_target_survives_history_change(monkeypatch, url, via):
+    ext, _, _, page = base._make_ext()
+    child = base.FakePage()
+    page.elements["f1e2"] = page.elements["e2"]
+
+    class Handle:
+        async def owner_frame(self):
+            return child.main_frame
+
+        async def dispose(self):
+            return None
+
+    async def handle(self, **kwargs):
+        return Handle()
+
+    async def origin(script):
+        assert script == "self.origin"
+        return guard.origin_of(child.url)
+
+    monkeypatch.setattr(base.FakeLocator, "element_handle", handle, raising=False)
+    monkeypatch.setattr(child.main_frame, "evaluate", origin)
+    ext.begin_control()
+    await ext.snapshot()
+    page.frames.append(child.main_frame)
+    await ext.click_ref("f1e2")
+    if via == "history":
+        await page.goto(url)
+    elif via == "navigate":
+        await ext.navigate(url)
+    else:
+        await ext.navigate_back()
+    assert ext.state == "acting"
+    child.url = "https://other.test/"
+    page.emit("framenavigated", child.main_frame)
+    assert ext.state == "waiting_human"
+
+
+@pytest.mark.parametrize("when", ["stamp", "focus"])
+async def test_gate_stopped_wins_over_handoff(monkeypatch, when):
+    ext, _, _, page = base._make_ext()
+    ext.begin_control()
+    await ext.snapshot()
+    evaluate = page.evaluate
+
+    async def stop(script, arg=None):
+        if when == "stamp" and "__picoExtWatch" in script and arg == 0:
+            await page.goto("https://other.test/form")
+            ext.stop()
+        if when == "focus" and "document.activeElement" in script:
+            ext.stop()
+            return {"tag": "BUTTON", "text": "删除"}
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", stop)
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Enter")
+    assert ext.state == "stopped" and err.value.code == "external_browser.stopped"
+    with pytest.raises(ToolError, match="已停止"):
+        ext.resume_after_human()
+    assert not page.actions and page.internal_depth == 0
+
+
+@pytest.mark.parametrize("when", ["release", "renew", "stamp", "during"])
+async def test_gate_revoke_balances_watch_and_invalidates_inflight(monkeypatch, when):
+    ext, _, _, page = base._make_ext()
+    ext.begin_control()
+    await ext.snapshot()
+    evaluate = page.evaluate
+
+    async def release(script, arg=None):
+        seq = await evaluate(script, arg)
+        if when != "during" and "__picoExtWatch" in script and arg == (0 if when == "stamp" else 1):
+            ext.release_control()
+            if when != "release":
+                ext.begin_control()
+        return seq
+
+    async def release_in_click():
+        ext.release_control()
+
+    if when == "during":
+        page.click_hooks["e2"] = release_in_click
+    monkeypatch.setattr(page, "evaluate", release)
+    with pytest.raises(ToolError) as err:
+        await ext.click_ref("e2")
+    assert err.value.code == "external_browser.control_required"
+    assert page.internal_depth == 0
+    assert page.actions == ([("click", "e2")] if when == "during" else [])
+    monkeypatch.setattr(page, "evaluate", evaluate)
+    await page.locator("aria-ref=e1").fill("老师改动")
+    ext.begin_control()
+    with pytest.raises(ToolError) as stale:
+        await ext.click_ref("e2")
+    assert stale.value.code == "external_browser.page_changed"
+
+
+async def test_gate_focus_changes_while_matching_accessible_name(monkeypatch):
+    ext, _, _, page = base._make_ext()
+    ext.begin_control()
+    await ext.snapshot()
+    page.active_info = dict(page.elements["e2"], action="button")
+
+    async def count():
+        page.active_info = {"tag": "IFRAME", "frame_url": "https://other.test"}
+        return 0
+
+    focused = SimpleNamespace(and_=lambda _: SimpleNamespace(count=count))
+    monkeypatch.setattr(page.main_frame, "get_by_role", lambda *a, **kw: focused, raising=False)
+    monkeypatch.setattr(page.main_frame, "locator", lambda _: SimpleNamespace(last=focused),
+                        raising=False)
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Enter")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not page.actions and page.internal_depth == 0
