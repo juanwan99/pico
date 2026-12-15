@@ -46,7 +46,8 @@ _EL_JS = (
     "...fields.filter(n=>n.matches('button,input[type=submit],input[type=button]')),"
     "...q(f.getRootNode(),'input[type=image]').filter(n=>n.form===f),...q(f,'[role=button]')]"
     ".map(s=>[label(s),s.innerText,s.value,s.title,s.alt,g(s,'aria-label'),"
-    "...q(s,'img[alt]').map(i=>i.alt)]"
+    "...[...s.labels||[]].flatMap(l=>[l.textContent,g(l,'aria-label'),"
+    "...q(l,'img[alt]').map(i=>i.alt)]),...q(s,'img[alt]').map(i=>i.alt)]"
     ".join(' ')).join(' '):'',"
     "label:label(h),text:[h.innerText,v,g(h,'aria-label'),g(e,'aria-label'),g(h,'title'),"
     "g(e,'title'),g(e,'name'),lb].filter(Boolean).join(' ').slice(0,200),"
@@ -158,11 +159,12 @@ class ExternalBrowserPage:
         if not self._origins.is_allowed(origin):
             self._wait_human(f"页面来源变化：{origin or '未知'}")
     async def _check_navigation(self, frame: Any) -> None:
+        epoch = self._interrupt
         try:
             origin = await asyncio.wait_for(frame.evaluate("self.origin"), 1.5)
         except (_pw.Error, TimeoutError):
             origin = ""
-        if (frame is self._target and self.state == "acting"
+        if (epoch is self._interrupt and frame is self._target and self.state == "acting"
                 and not self._origins.is_allowed(origin)):
             self._wait_human(f"子框架来源变化：{origin or '未知'}")
     def _on_close(self, p: Any) -> None:
@@ -201,16 +203,15 @@ class ExternalBrowserPage:
         return ToolError(HUMAN_REQUIRED_CODE, f"这一步（{step}）需老师亲自处理，完成后再继续。")
     def _check_origin(self, url: str, *, source: str = "页面来源变化") -> str:
         self._guard()
-        if not self._origins.is_allowed(origin := _g.origin_of(url)):
-            old = self._origins.current or "未知"
-            raise self._wait_human(f"{source}：{old} → {origin or '未知'}")
+        origin = _g.origin_of(url)
+        if not origin:
+            raise self._wait_human("无法确认页面来源")
+        if not self._origins.is_allowed(origin):
+            raise self._wait_human(f"{source}：{self._origins.current or '未知'} → {origin}")
         self._origins.current = origin
         return origin
-    def _check_frame(self, url: str) -> None:
-        self._guard()
-        if not self._origins.is_allowed(origin := _g.origin_of(url)):
-            raise self._wait_human(f"元素来源未授权或无法确认：{origin or '未知'}")
     async def _child_frame(self, lookup: Awaitable[Any], owner: bool = False) -> Any:
+        epoch, page = self._interrupt, self._page
         try:
             handle = await lookup
             try:
@@ -219,22 +220,24 @@ class ExternalBrowserPage:
                 await handle.dispose()
             url = await frame.evaluate("self.origin")
         except Exception as exc:
-            self._guard()
+            self._dispatch_gate(epoch, page)
             raise self._wait_human("无法确认子框架来源") from exc
-        self._check_frame(url)
+        self._dispatch_gate(epoch, page, {"frame_url": url})
         self._target = frame
         return frame
     async def _active_info(self, frame: Any) -> dict[str, Any]:
+        epoch, page = self._interrupt, self._page
         while True:
             info = await frame.evaluate(_ACTIVE_JS)
+            self._dispatch_gate(epoch, page, info)
             if not info:
                 raise self._wait_human("无法确认焦点控件来源")
-            if "frame_url" in info:
-                self._check_frame(info["frame_url"])
             if role := info.get("action"):
                 risky = frame.get_by_role(role, name=_RISK_RE)
                 hit = await frame.locator(":focus").last.and_(risky).count()
-                if info != await frame.evaluate(_ACTIVE_JS):
+                latest = await frame.evaluate(_ACTIVE_JS)
+                self._dispatch_gate(epoch, page, latest)
+                if info != latest:
                     raise self._wait_human("核验期间焦点控件已变化")
                 info["risk"] = hit
             if info["tag"] != "IFRAME":
@@ -286,18 +289,18 @@ class ExternalBrowserPage:
         except Exception:
             logger.debug("external best-effort call failed", exc_info=True)
             return default
-    async def _verify_stamp(self, page: Any, req: bool) -> None:
-        epoch = self._interrupt
+    async def _verify_stamp(self, page: Any, req: bool, *, start=False) -> None:
+        epoch, stamp = self._interrupt, self._stamp
         stale = self._needs_reread or (req and self._stamp is None)
-        if not stale and self._stamp is not None:
-            seq = await self._try(page.evaluate(_WATCH_JS, 0), 1.5, _EVAL_ERR)
+        if start or (not stale and stamp is not None):
+            seq = await self._try(page.evaluate(_WATCH_JS, int(start)), 1.5, _EVAL_ERR)
             cur = (page, str(page.url or ""), self._nav.get(page, 0), seq)
-            stale = not isinstance(seq, int) or cur != self._stamp
+            stale = not isinstance(seq, int) or (stamp is not None and cur != stamp)
         self._dispatch_gate(epoch, page)
         if stale:
             self._stamp = None
             raise _eb("page_changed", "页面已变化或尚未读取，请先重读 snapshot()")
-    def _dispatch_gate(self, epoch: asyncio.Event, page: Any, key: str = "", info=None) -> None:
+    def _dispatch_gate(self, epoch, page, info=None, *, opening=None):
         if self.state == "waiting_human":
             raise ToolError(HUMAN_REQUIRED_CODE, f"{self._waiting_reason}，请老师处理")
         current = self._guard(True)
@@ -305,82 +308,88 @@ class ExternalBrowserPage:
             raise _eb("control_required", "本次授控已结束，请重新操作")
         if page and page is not current:
             raise _eb("page_changed", "页面已变化，请先重读 snapshot()")
-        self._check_origin(current.url)
-        if info and "frame_url" in info:
-            self._check_frame(info["frame_url"])
-        main = key.rsplit("+", 1)[-1].lower()
-        if main in {"enter", "return", "numpadenter", "space", " "}:
-            risk = high_risk_control if main in {"space", " "} else high_risk_submit
-            if step := risk(info):
-                raise self._wait_human(step)
+        self._check_origin(opening if opening and current.url == "about:blank" else current.url)
+        if info and "frame_url" in info and not self._origins.is_allowed(
+                origin := _g.origin_of(info["frame_url"])):
+            raise self._wait_human(f"元素来源未授权或无法确认：{origin or '未知'}")
+    async def _control(self, loc, epoch, page, *, activate=True):
+        try:
+            raw = await loc.evaluate(_EL_JS, timeout=5_000)
+            if activate and (role := raw.get("action")):
+                raw["risk"] = await loc.and_(page.get_by_role(role, name=_RISK_RE)).count()
+        except Exception as exc:
+            self._dispatch_gate(epoch, page)
+            raise _eb("ref_stale", "编号找不到，请重读 snapshot()") from exc
+        self._dispatch_gate(epoch, page, raw)
+        if activate and (step := high_risk_control(raw)):
+            raise self._wait_human(step)
+        return raw
     async def _run(self, coro: Any, page: Any = None, err: str = "", sec: Any = None,
-                   *, key: str = "", submit: Any = None) -> Any:
-        epoch, started, op = self._interrupt, False, None
+                   *, key="", control=None, opening=None) -> Any:
+        epoch, started = self._interrupt, False
         async def dispatch():
             nonlocal started
-            if self._target:
+            if page and opening is None:
+                await self._verify_stamp(page, False, start=True)
+            if self._target and epoch is self._interrupt:
                 await self._check_navigation(self._target)
-            info = None
+            self._dispatch_gate(epoch, page, opening=opening)
             if key:
                 try:
-                    info = (await submit.evaluate(_EL_JS, timeout=2_000) if submit else
+                    info = (await control.evaluate(_EL_JS, timeout=2_000) if control else
                             await asyncio.wait_for(self._active_info(page.main_frame), 2.0))
                 except ToolError:
                     raise
                 except Exception as exc:
                     self._dispatch_gate(epoch, page)
                     raise self._wait_human("无法确认焦点控件来源") from exc
-            self._dispatch_gate(epoch, page, key, info)
-            started = True
+                self._dispatch_gate(epoch, page, info)
+                main = key.rsplit("+", 1)[-1].lower()
+                if main in {"enter", "return", "numpadenter", "space", " "}:
+                    risk = high_risk_control if main in {"space", " "} else high_risk_submit
+                    if step := risk(info):
+                        raise self._wait_human(step)
+            elif control:
+                await self._control(control, epoch, page)
+            started, self._navigating = True, opening is not None
             return await coro
+        op, wake = asyncio.create_task(dispatch()), asyncio.create_task(epoch.wait())
+        self._inflight.add(op)
         try:
-            if page:
-                await self._try(page.evaluate(_WATCH_JS, 1), 1.0, 0)
-            self._dispatch_gate(epoch, page)
-            op, wake = asyncio.create_task(dispatch()), asyncio.create_task(epoch.wait())
-            self._inflight.add(op)
             _, pending = await asyncio.wait((op, wake), return_when=asyncio.FIRST_COMPLETED)
             for t in pending:
                 t.cancel()
             await self._try(asyncio.gather(*pending, return_exceptions=True), 1.0)
         finally:
-            if op:
-                self._inflight.discard(op)
-                wake.cancel()
-                op.cancel()
+            self._inflight.discard(op)
+            wake.cancel()
+            op.cancel()
             if not started:
                 coro.close()
-            if page and not page.is_closed():
+            self._navigating = False
+            if page and opening is None and not page.is_closed():
                 await self._try(page.evaluate(_WATCH_JS, -1), 1.0, 0)
         try:
-            if op.done() and not op.cancelled():
-                op.exception()  # Consume a simultaneous failure even if handoff takes priority.
-            if self._target and self.state == "acting":
+            op.done() and not op.cancelled() and op.exception()
+            if self._target and self.state == "acting" and epoch is self._interrupt:
                 await self._check_navigation(self._target)
             self._dispatch_gate(epoch, page)
             return op.result()
         except ToolError:
             raise
         except Exception as exc:  # noqa: BLE001 - never chain a raw Playwright call log
-            d = _b._mask_action_values(str(exc), [*self._pws, *self._typed, *(sec or ())])
+            values = [*self._pws, *self._typed, *(sec or ())]
+            d = _b._mask_action_values(str(exc), values + [" ".join(v.split()) for v in values])
             raise _eb("action_failed", f"{err}：{d}" if err else d) from None
     async def _prepare_ref(self, ref: str) -> tuple[Any, Any, dict[str, Any]]:
         page, token = self._guard(True), (ref or "").strip()
-        epoch = self._interrupt
         await self._verify_stamp(page, True)
         if not _b.REF_RE.fullmatch(token):
             raise ToolError("tool.invalid_arguments", "ref 必须是快照里的编号，例如 e8")
-        try:
-            raw = await (loc := page.locator(f"aria-ref={token}")).evaluate(_EL_JS, timeout=5_000)
-        except Exception as exc:
-            raise _eb("ref_stale", "编号找不到，请重读 snapshot()") from exc
-        if "frame_url" in raw:
-            self._check_frame(raw["frame_url"])
-        if role := raw.get("action"):
-            raw["risk"] = await loc.and_(page.get_by_role(role, name=_RISK_RE)).count()
+        loc = page.locator(f"aria-ref={token}")
+        raw = await self._control(loc, self._interrupt, page, activate=False)
         if raw.get("tag") == "IFRAME" or token.startswith("f"):
             await self._child_frame(loc.element_handle(timeout=5_000), raw.get("tag") != "IFRAME")
-        self._dispatch_gate(epoch, page)
         return page, loc, raw
     async def _sel(self, loc: Any, val: Any) -> None:
         vals = [str(v) for v in (val if isinstance(val, list) else [val])]
@@ -409,7 +418,8 @@ class ExternalBrowserPage:
         async def passwords() -> list[str]:
             values = [v for f in page.frames
                       for v in await asyncio.wait_for(f.evaluate(_g.PASSWORD_VALUES_JS), 1.5)]
-            self._pws = list(dict.fromkeys([*self._pws, *values]))
+            normalized = (" ".join(v.split()) for v in (*self._pws, *values))
+            self._pws = list(dict.fromkeys([*self._pws, *values, *normalized]))
             return values
         try:
             before = await passwords()
@@ -452,25 +462,17 @@ class ExternalBrowserPage:
         return [{"index": i, "url": str(p.url or ""), "current": p is self._page,
                  "title": (await self._ptitle(p))[:120]} for i, p in enumerate(self._open_pages())]
 
-    async def _navigate(self, page: Any, navigation: Awaitable[Any], err: str) -> Any:
-        # Only a real frame detach retires the target. History entries can share a document.
-        self._navigating = True
-        try:
-            return await self._run(navigation, page, err)
-        finally:
-            self._navigating = False
-
     async def navigate(self, url: str) -> None:
         self._guard()
         target, page = validate_external_url(url), self._guard(True)
         self._check_origin(target, source="导航到未授权来源")
-        await self._navigate(page, page.goto(target, **_NAV), "打开页面失败")
+        await self._run(page.goto(target, **_NAV), page, "打开页面失败", opening=target)
         self._stamp = None
         self._last_url = validate_external_url(str(page.url or ""))
     async def navigate_back(self) -> None:
         page, before = self._guard(True), str(self._page.url or "")
         back = page.go_back(wait_until="commit", timeout=30_000)
-        res = await self._navigate(page, back, "返回失败")
+        res = await self._run(back, page, "返回失败", opening="")
         if res is None and str(page.url or "") == before:
             raise _eb("action_failed", "这个标签页没有上一页")
         self._stamp = None
@@ -478,7 +480,8 @@ class ExternalBrowserPage:
         page, loc, info = await self._prepare_ref(ref)
         if step := high_risk_control(info):
             raise self._wait_human(step)
-        await self._run((loc.dblclick if double else loc.click)(timeout=5_000), page, "点不到元素")
+        click = loc.dblclick if double else loc.click
+        await self._run(click(timeout=5_000), page, "点不到元素", control=loc)
     async def hover_ref(self, ref: str) -> None:
         page, loc, _ = await self._prepare_ref(ref)
         await self._run(loc.hover(timeout=5_000), page, "移不到元素上")
@@ -491,11 +494,23 @@ class ExternalBrowserPage:
             raise self._wait_human(step)
         t = loc.locator(_b.EDIT_HOST_XPATH) if info.get("inside_editable") else loc
         (self._pws if info.get("type") == "password" else self._typed).append(text)
-        fn, ms = (t.press_sequentially, 5_000 + 50 * len(text)) if slowly else (t.fill, 5_000)
-        await self._run(fn(text, timeout=ms), page, "无法输入文字", [text])
+        epoch = self._interrupt
+        async def type_chars():
+            await t.focus(timeout=5_000)
+            for char in text:
+                try:
+                    focused = f"e=>document.hasFocus()&&e===({_FOCUS_JS})()&&self.origin"
+                    origin = await t.evaluate(focused, timeout=5_000)
+                except _pw.Error:
+                    self._dispatch_gate(epoch, page)
+                    raise self._wait_human("无法确认输入控件来源") from None
+                self._dispatch_gate(epoch, page, {"frame_url": origin})
+                await page.keyboard.type(char)
+        op = type_chars() if slowly else t.fill(text, timeout=5_000)
+        await self._run(op, page, "无法输入文字", [text])
         if submit:
             await self._run(t.press("Enter", timeout=5_000), page, "无法输入文字", [text],
-                            key="Enter", submit=t)
+                            key="Enter", control=t)
     async def fill_form(self, fields: list[dict[str, Any]]) -> None:
         self._guard(True)
         if not fields or len(fields) > _b.FILL_FORM_MAX:
@@ -520,7 +535,7 @@ class ExternalBrowserPage:
                     txt = "" if val is None else str(val)
                     (self._pws if kind == "password" else self._typed).append(txt)
                     coro, sec = loc.fill(txt, timeout=5_000), [txt]
-                await self._run(coro, page, "填写失败", sec)
+                await self._run(coro, page, "填写失败", sec, control=loc if chk else None)
                 done.append(ref)
             except ToolError as exc:
                 msg = f"第 {idx + 1} 格（{ref}）停止，前 {len(done)} 格已完成：{exc.message}"
@@ -549,30 +564,39 @@ class ExternalBrowserPage:
         page, loc, info = await self._prepare_ref(ref)
         if step := high_risk_control(info):
             raise self._wait_human(step)
-        tag, kind, role = (str(info.get(k) or "").lower() for k in ("tag", "type", "role"))
-        if tag == "input" and kind == "file":
-            await self._run(loc.set_input_files(payload, timeout=5_000), page, "传不上文件")
+        tag = str(info.get("tag") or "").upper()
+        kind = str(info.get("type") or "").lower()
+        role = str(info.get("role") or "").lower()
+        is_input = tag == "INPUT" and kind == "file"
+        if is_input:
+            op = loc.set_input_files(payload, timeout=5_000)
+            await self._run(op, page, "传不上文件", control=loc)
             return
-        if tag not in {"button", "a"} and role not in {"button", "link"}:
+        if tag not in {"BUTTON", "A"} and role not in {"button", "link"}:
             raise _eb("action_failed", "传不上：这个元素不是文件框，也不是选文件按钮")
+        epoch = self._interrupt
         async def _pick() -> _pw.FileChooser:
             binding = await loc.evaluate_handle(_g.CHOOSER_JS, timeout=5_000)
             try:
                 async with page.expect_file_chooser(timeout=5_000) as fc:
+                    await self._control(loc, epoch, page)
                     await loc.click(timeout=5_000)
                 chooser = await fc.value
                 try:
                     field = chooser.element
-                    self._check_frame(await field.evaluate("self.origin"))
+                    origin = await field.evaluate("self.origin")
+                    self._dispatch_gate(epoch, page, {"frame_url": origin})
                     if not await binding.evaluate("(b, e) => b.file === e", field):
+                        self._dispatch_gate(epoch, page)
                         raise self._wait_human("无法确认文件框与所选按钮的关联")
                 except (_pw.Error, RuntimeError):
+                    self._dispatch_gate(epoch, page)
                     raise self._wait_human("无法确认文件框来源或关联") from None
                 return chooser
             finally:
                 await binding.evaluate("b => b.abort()")
                 await binding.dispose()
-        chooser = await self._run(_pick(), page, "选文件失败，请确认这是选文件按钮")
+        chooser = await self._run(_pick(), page, "选文件失败", control=loc)
         await self._run(chooser.set_files(payload, timeout=5_000), page, "传不上文件")
     async def screenshot_png(self) -> bytes:
         self._guard()

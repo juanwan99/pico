@@ -1513,3 +1513,68 @@ async def test_cdp_gate_detached_target(controlled_browser):
     assert ext.state == "acting"
     await ext._page.locator("iframe").first.evaluate("e => e.remove()")
     assert ext.state == "waiting_human"
+
+
+async def test_cdp_review_label_for_submit(controlled_browser):
+    ext = controlled_browser
+    page = ext._page
+    await page.set_content("""
+        <form id="q" role="search" onsubmit="event.preventDefault(); window.hit=true">
+          <input type="search" aria-label="查找">
+        </form>
+        <label for="erase">删除</label><button id="erase" form="q"></button>""")
+    await page.get_by_role("searchbox").focus()
+    assert await page.get_by_role("button", name="删除").count() == 1
+    await ext.snapshot()
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Enter")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not await page.evaluate("window.hit")
+
+
+async def test_cdp_review_slow_typing_frame_switch(controlled_browser):
+    ext = controlled_browser
+    with _fake_site() as other:
+        await ext._page.set_content(f"""
+            <input aria-label="名称" oninput="document.querySelector('iframe').focus()">
+            <iframe src="{other}/form"></iframe>""")
+        frame = ext._page.frames[1]
+        await frame.evaluate("document.addEventListener('keydown', () => window.hit=true)")
+        ref = _ref_for(await ext.snapshot(), "textbox", "名称")
+        with pytest.raises(ToolError) as err:
+            await ext.type_ref(ref, "abc", slowly=True, submit=False)
+        assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+        assert await ext._page.locator("input").input_value() == "a"
+        assert not await frame.evaluate("window.hit")
+
+
+async def test_cdp_review_password_spaces(controlled_browser):
+    ext = controlled_browser
+    await ext._page.set_content('<input type="password" value="  spaced   password  ">')
+    snap = await ext.snapshot()
+    assert "spaced" not in snap and SECRET_MASK in snap
+
+
+@pytest.mark.parametrize("action", ["click", "upload"])
+async def test_cdp_review_changed_accessible_name(controlled_browser, monkeypatch, action):
+    ext = controlled_browser
+    page = ext._page
+    await page.set_content('<button onclick="window.hit=true"><img alt="继续"></button>')
+    assert await page.get_by_role("button", name="继续").count() == 1
+    ref = re.search(r"button .*?\[ref=(e\d+)\]", await ext.snapshot())[1]
+    evaluate = page.evaluate
+
+    async def change(script, arg=None):
+        if "__picoExtWatch" in script and arg == 1:
+            await evaluate("document.querySelector('img').alt='删除'")
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", change)
+    with pytest.raises(ToolError) as err:
+        if action == "click":
+            await ext.click_ref(ref)
+        else:
+            await ext.upload_files(ref, [("a.txt", "text/plain", b"a")])
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert await page.get_by_role("button", name="删除").count() == 1
+    assert not await evaluate("window.hit")

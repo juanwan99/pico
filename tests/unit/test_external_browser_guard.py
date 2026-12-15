@@ -507,7 +507,8 @@ async def test_password_fill_traceback_masks_call_log(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_unreadable_chooser_origin_hands_off_before_set_files(monkeypatch):
+@pytest.mark.parametrize("origin", [None, "https://other.test"])
+async def test_unreadable_chooser_origin_hands_off_before_set_files(monkeypatch, origin):
     ext, _, _, page = base._make_ext()
     ext.allow_upload = True
     ext.begin_control()
@@ -516,7 +517,13 @@ async def test_unreadable_chooser_origin_hands_off_before_set_files(monkeypatch)
     class Chooser:
         @property
         def element(self):
-            raise RuntimeError("frame detached")
+            if origin is None:
+                raise RuntimeError("frame detached")
+            return self
+
+        async def evaluate(self, script):
+            assert script == "self.origin"
+            return origin
 
         async def set_files(self, *args, **kwargs):
             page.actions.append(("set_files",))
@@ -528,7 +535,9 @@ async def test_unreadable_chooser_origin_hands_off_before_set_files(monkeypatch)
         yield SimpleNamespace(value=future)
 
     class Binding:
-        async def evaluate(self, script):
+        async def evaluate(self, script, *args):
+            if args:
+                raise RuntimeError("element belongs to a different document")
             assert "abort" in script
 
         async def dispose(self):
@@ -542,6 +551,8 @@ async def test_unreadable_chooser_origin_hands_off_before_set_files(monkeypatch)
     with pytest.raises(ToolError) as err:
         await ext.upload_files("e2", [("a.txt", "text/plain", b"a")])
     assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    if origin:
+        assert origin in err.value.message
     assert page.actions == [("click", "e2"), ("dispose",)]
 
 
@@ -831,3 +842,178 @@ async def test_gate_focus_changes_while_matching_accessible_name(monkeypatch):
         await ext.press_key("Enter")
     assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
     assert not page.actions and page.internal_depth == 0
+
+
+@pytest.mark.parametrize("action", ["click", "double", "upload", "check"])
+async def test_review_control_changes_before_dispatch(monkeypatch, action):
+    ext, _, _, page = base._make_ext()
+    ext.allow_upload = True
+    ext.begin_control()
+    if action == "check":
+        page.elements["e2"] = {"tag": "INPUT", "type": "checkbox"}
+    await ext.snapshot()
+    evaluate = page.evaluate
+
+    async def change(script, arg=None):
+        if "__picoExtWatch" in script and arg == 1:
+            page.elements["e2"]["text"] = "删除"
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", change)
+    with pytest.raises(ToolError) as err:
+        if action == "upload":
+            await ext.upload_files("e2", [("a.txt", "text/plain", b"a")])
+        elif action == "check":
+            await ext.fill_form([{"ref": "e2", "value": True}])
+        else:
+            await ext.click_ref("e2", double=action == "double")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not page.actions and not page.internal_depth
+
+
+async def test_review_password_spaces_and_escapes():
+    ext, _, _, page = base._make_ext()
+    page.passwords = ['  A"B   &  C  ']
+    clean = 'A"B & C'
+    for rendered in (clean, html.escape(clean), clean.replace('"', r'\"')):
+        page.snapshot_text = f'- textbox "密码" [ref=e1]: {rendered}'
+        assert f'[ref=e1]: {SECRET_MASK}' in await ext.snapshot()
+        page.passwords = []
+
+
+@pytest.mark.parametrize("change", ["other", "same"])
+async def test_review_slow_typing_loses_focus(monkeypatch, change):
+    ext, _, _, page = base._make_ext()
+    ext.begin_control()
+    await ext.snapshot()
+    sent = []
+
+    async def focus(self, **kwargs):
+        page.active_info = page.elements[self.ref]
+
+    async def type_chars(text, **kwargs):
+        sent.extend(text)
+        page.active_info = dict(page.elements["e1"])
+        if change == "other":
+            page.active_info["frame_url"] = "https://other.test"
+
+    async def sequential(self, text, **kwargs):
+        await focus(self)
+        await type_chars(text)
+
+    async def focused(self, script, **kwargs):
+        assert "activeElement" in script
+        if page.active_info is page.elements[self.ref]:
+            return guard.origin_of(page.url)
+        return False
+
+    monkeypatch.setattr(base.FakeLocator, "focus", focus, raising=False)
+    monkeypatch.setattr(base.FakeLocator, "press_sequentially", sequential)
+    monkeypatch.setattr(page.keyboard, "type", type_chars, raising=False)
+    original = base.FakeLocator.evaluate
+
+    async def evaluate(self, script, **kwargs):
+        if "activeElement" in script:
+            return await focused(self, script)
+        return await original(self, script, **kwargs)
+
+    monkeypatch.setattr(base.FakeLocator, "evaluate", evaluate)
+    with pytest.raises(ToolError) as err:
+        await ext.type_ref("e1", "abc", submit=False, slowly=True)
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert sent == ["a"] and not page.internal_depth
+
+
+@pytest.mark.parametrize("action", ["key", "click"])
+async def test_review_human_edit_before_counter(monkeypatch, action):
+    ext, _, _, page = base._make_ext()
+    page.active_info = page.elements["e1"]
+    ext.begin_control()
+    await ext.snapshot()
+    evaluate = page.evaluate
+
+    async def edit(script, arg=None):
+        if "__picoExtWatch" in script and arg == 1:
+            await page.locator("aria-ref=e1").fill("老师的修改")
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", edit)
+    with pytest.raises(ToolError) as err:
+        await (ext.click_ref("e2") if action == "click" else ext.press_key("Tab"))
+    assert err.value.code == "external_browser.page_changed"
+    assert page.actions == [("fill", "e1", "老师的修改")] and not page.internal_depth
+
+
+@pytest.mark.parametrize("change", ["renew", "stop", "disconnect", "renew_error"])
+async def test_review_read_interrupted(monkeypatch, change):
+    ext, browser, _, page = base._make_ext()
+    ext.begin_control()
+    await ext.snapshot()
+
+    async def interrupted(self, script, **kwargs):
+        if change == "disconnect":
+            browser.emit_disconnected()
+        elif change == "stop":
+            ext.stop()
+        else:
+            ext.release_control()
+            ext.begin_control()
+            if change == "renew":
+                return {"tag": "BUTTON", "frame_url": "https://other.test"}
+        raise RuntimeError("execution context gone")
+
+    monkeypatch.setattr(base.FakeLocator, "evaluate", interrupted)
+    with pytest.raises(ToolError) as err:
+        await ext.click_ref("e2")
+    if change.startswith("renew"):
+        assert err.value.code == "external_browser.control_required" and ext.state == "acting"
+    else:
+        code = "disconnected" if change == "disconnect" else "stopped"
+        assert err.value.code == f"external_browser.{code}" and ext.state == "stopped"
+    assert not page.actions
+
+
+async def test_review_authorized_navigation_from_blank():
+    ext, _, _, page = base._make_ext([base.FakePage("about:blank")])
+    ext.begin_control()
+    with pytest.raises(ToolError) as err:
+        await ext.navigate("https://school.test/")
+    assert err.value.code == HUMAN_REQUIRED_CODE and page.url == "about:blank"
+    ext.authorize_origin("https://school.test")
+    ext.resume_after_human()
+    await ext.navigate("https://school.test/")
+    assert page.url == "https://school.test/" and ext.state == "acting"
+
+
+async def test_review_typed_password_normalized_after_form_removed():
+    ext, _, _, page = base._make_ext()
+    ext.begin_control()
+    await ext.snapshot()
+    page.elements["e1"]["type"] = "password"
+    await ext.type_ref("e1", "  one   two  ", submit=False)
+    page.snapshot_text = "- text: one two"
+    assert "one two" not in await ext.snapshot()
+
+
+async def test_review_slow_target_disappears(monkeypatch):
+    from playwright.async_api import Error
+
+    ext, _, _, page = base._make_ext()
+    ext.begin_control()
+    await ext.snapshot()
+    original = base.FakeLocator.evaluate
+
+    async def focus(self, **kwargs):
+        page.elements.pop(self.ref)
+
+    async def evaluate(self, script, **kwargs):
+        if self.ref not in page.elements:
+            raise Error("target removed")
+        return await original(self, script, **kwargs)
+
+    monkeypatch.setattr(base.FakeLocator, "focus", focus, raising=False)
+    monkeypatch.setattr(base.FakeLocator, "evaluate", evaluate)
+    with pytest.raises(ToolError) as err:
+        await ext.type_ref("e1", "abc", submit=False, slowly=True)
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not page.actions
