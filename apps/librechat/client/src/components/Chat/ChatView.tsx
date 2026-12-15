@@ -32,6 +32,7 @@ import store from '~/store';
 import { usePicoChatViewState } from '~/hooks/Pico/usePicoChatViewState';
 import { PicoRunStepsContext } from '~/hooks/Pico/PicoRunStepsContext';
 import { PointsMeterProvider } from '~/hooks/Pico/usePointsMeter';
+import { PicoArtifactLinkProvider } from '~/Providers/PicoArtifactLinkContext';
 
 function LoadingSpinner() {
   return (
@@ -191,7 +192,12 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                       isLandingPage ? 'pico-wb-landing-fill h-full min-h-0' : 'overflow-y-auto',
                     )}
                   >
-                    {content}
+                    <PicoArtifactLinkProvider
+                      artifacts={ledger.artifacts}
+                      onOpenResultPanel={() => setResultOpen(true)}
+                    >
+                      {content}
+                    </PicoArtifactLinkProvider>
                     {!isLandingPage &&
                     conversationId &&
                     conversationId !== Constants.SEARCH ? (

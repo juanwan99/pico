@@ -1,0 +1,189 @@
+import React from 'react';
+import { RecoilRoot } from 'recoil';
+import ReactMarkdown from 'react-markdown';
+import { fireEvent, render, screen } from '@testing-library/react';
+import type { PicoArtifact } from '~/data-provider/pico/api';
+import { ArtifactProvider, CodeBlockProvider } from '~/Providers';
+import {
+  PicoArtifactLinkProvider,
+  normalizeArtifactLinkName,
+} from '~/Providers/PicoArtifactLinkContext';
+import { getMarkdownComponents } from '../markdownConfig';
+
+jest.mock('~/components/Messages/Content/CodeBlock', () => ({
+  __esModule: true,
+  default: ({ lang }: { lang?: string }) => (
+    <pre data-testid="pico-code-block" data-lang={String(lang ?? '')} />
+  ),
+}));
+
+const artifact = (id: string, title: string, kind = 'docx'): PicoArtifact => ({
+  id,
+  kind,
+  title,
+  user_label: title,
+});
+
+function renderMarkdown(
+  content: string,
+  artifacts?: PicoArtifact[],
+  onOpenResultPanel?: () => void,
+) {
+  return render(
+    <RecoilRoot>
+      <ArtifactProvider>
+        <CodeBlockProvider>
+          <PicoArtifactLinkProvider
+            artifacts={artifacts}
+            onOpenResultPanel={onOpenResultPanel}
+          >
+            <ReactMarkdown
+              /** @ts-ignore */
+              components={getMarkdownComponents()}
+            >
+              {content}
+            </ReactMarkdown>
+          </PicoArtifactLinkProvider>
+        </CodeBlockProvider>
+      </ArtifactProvider>
+    </RecoilRoot>,
+  );
+}
+
+describe('Markdown file links (#1612)', () => {
+  beforeEach(() => {
+    sessionStorage.clear();
+  });
+
+  it('turns matching inline code and bold filenames into clickable artifact links', () => {
+    const onOpenResultPanel = jest.fn();
+    renderMarkdown(
+      '已改好 **单元教案.docx**，新做了 `课堂练习.docx`，也见 `outputs/单元教案.docx`。',
+      [
+        artifact('art-new', '单元教案.docx'),
+        artifact('art-old', '单元教案.docx'),
+        artifact('art-practice', '课堂练习.docx'),
+      ],
+      onOpenResultPanel,
+    );
+
+    const links = screen.getAllByTestId('pico-artifact-file-link');
+    expect(links).toHaveLength(3);
+    expect(links[0]).toHaveTextContent('单元教案.docx');
+    expect(links[1]).toHaveTextContent('课堂练习.docx');
+    expect(links[2]).toHaveTextContent('outputs/单元教案.docx');
+
+    fireEvent.click(links[0]);
+    expect(sessionStorage.getItem('pico.pendingPreviewArtifactId')).toBe('art-new');
+    expect(onOpenResultPanel).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(links[1]);
+    expect(sessionStorage.getItem('pico.pendingPreviewArtifactId')).toBe('art-practice');
+  });
+
+  it('leaves unknown names, ordinary code and multi-line code blocks unchanged', () => {
+    renderMarkdown(
+      [
+        '提到的 **旧版教案.docx** 不在本会话，另有 `print()`。',
+        '',
+        '```js',
+        'const x = 1;',
+        'console.log(x);',
+        '```',
+      ].join('\n'),
+      [artifact('art-1', '单元教案.docx')],
+    );
+
+    expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
+    expect(screen.getByText('旧版教案.docx').tagName).toBe('STRONG');
+    expect(screen.getByText('print()').tagName).toBe('CODE');
+    expect(screen.getByTestId('pico-code-block')).toBeInTheDocument();
+  });
+
+  it('stays plain when artifacts are empty or there is no context provider', () => {
+    renderMarkdown('**单元教案.docx** 和 `课堂练习.docx`', []);
+    expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
+    expect(screen.getByText('单元教案.docx').tagName).toBe('STRONG');
+    expect(screen.getByText('课堂练习.docx').tagName).toBe('CODE');
+
+    const { container } = render(
+      <RecoilRoot>
+        <ArtifactProvider>
+          <CodeBlockProvider>
+            <ReactMarkdown
+              /** @ts-ignore */
+              components={getMarkdownComponents()}
+            >
+              {'**单元教案.docx** 和 `课堂练习.docx`'}
+            </ReactMarkdown>
+          </CodeBlockProvider>
+        </ArtifactProvider>
+      </RecoilRoot>,
+    );
+    expect(container.querySelector('[data-testid="pico-artifact-file-link"]')).toBeNull();
+    expect(container.querySelector('strong')?.textContent).toBe('单元教案.docx');
+    expect(container.querySelector('code')?.textContent).toBe('课堂练习.docx');
+  });
+
+  it('does not link bookkeeping summaries or plan artifacts', () => {
+    renderMarkdown('**回复摘要** 和 `计划（7 步）.md`', [
+      artifact('summary', '回复摘要', 'doc'),
+      artifact('plan', '计划（7 步）.md', 'plan'),
+    ]);
+    expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
+  });
+
+  it('matches names case-insensitively and updates when the conversation files change', () => {
+    expect(normalizeArtifactLinkName(' outputs/单元教案.DOCX ')).toBe('单元教案.docx');
+    expect(normalizeArtifactLinkName('')).toBe('');
+
+    const onOpen = jest.fn();
+    const { rerender } = render(
+      <RecoilRoot>
+        <ArtifactProvider>
+          <CodeBlockProvider>
+            <PicoArtifactLinkProvider
+              artifacts={[artifact('art-a', '单元教案.docx')]}
+              onOpenResultPanel={onOpen}
+            >
+              <ReactMarkdown
+                /** @ts-ignore */
+                components={getMarkdownComponents()}
+              >
+                {'`单元教案.docx` `课堂练习.docx`'}
+              </ReactMarkdown>
+            </PicoArtifactLinkProvider>
+          </CodeBlockProvider>
+        </ArtifactProvider>
+      </RecoilRoot>,
+    );
+    expect(screen.getAllByTestId('pico-artifact-file-link')).toHaveLength(1);
+    fireEvent.click(screen.getByTestId('pico-artifact-file-link'));
+    expect(sessionStorage.getItem('pico.pendingPreviewArtifactId')).toBe('art-a');
+
+    rerender(
+      <RecoilRoot>
+        <ArtifactProvider>
+          <CodeBlockProvider>
+            <PicoArtifactLinkProvider
+              artifacts={[artifact('art-b', '课堂练习.docx')]}
+              onOpenResultPanel={onOpen}
+            >
+              <ReactMarkdown
+                /** @ts-ignore */
+                components={getMarkdownComponents()}
+              >
+                {'`单元教案.docx` `课堂练习.docx`'}
+              </ReactMarkdown>
+            </PicoArtifactLinkProvider>
+          </CodeBlockProvider>
+        </ArtifactProvider>
+      </RecoilRoot>,
+    );
+    const links = screen.getAllByTestId('pico-artifact-file-link');
+    expect(links).toHaveLength(1);
+    expect(links[0]).toHaveTextContent('课堂练习.docx');
+    fireEvent.click(links[0]);
+    expect(sessionStorage.getItem('pico.pendingPreviewArtifactId')).toBe('art-b');
+  });
+});

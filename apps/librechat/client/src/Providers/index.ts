@@ -16,6 +16,7 @@ export * from './AssistantsMapContext';
 export * from './AnnouncerContext';
 export * from './AgentsMapContext';
 export * from './ArtifactContext';
+export * from './PicoArtifactLinkContext';
 export * from './CodeBlockContext';
 export * from './ToolCallsMapContext';
 export * from './SetConvoContext';

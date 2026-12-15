@@ -15,7 +15,7 @@ import {
 } from '~/components/MCPUIResource';
 import { Citation, CompositeCitation, HighlightedText } from '~/components/Web/Citation';
 import { Artifact, artifactPlugin } from '~/components/Artifacts/Artifact';
-import { code, a, p, img, table } from './MarkdownComponents';
+import { code, strong, a, p, img, table } from './MarkdownComponents';
 import { langSubset, remarkApproxTilde } from '~/utils';
 import { unicodeCitation } from '~/components/Web';
 
@@ -66,6 +66,7 @@ export const getMarkdownComponents = (): { [nodeType: string]: ElementType } => 
   if (markdownComponentsCache === null) {
     markdownComponentsCache = {
       code,
+      strong,
       a,
       p,
       img,
