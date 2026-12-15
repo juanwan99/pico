@@ -164,37 +164,6 @@ const loadingLocales: Partial<Record<SupportedLocale, Promise<SupportedLocale>>>
 let languageRequestId = 0;
 let latestRequestedLocale: SupportedLocale = PICO_DEFAULT_LOCALE;
 
-function readCookie(name: string) {
-  if (typeof document === 'undefined') {
-    return undefined;
-  }
-
-  const prefix = `${name}=`;
-  return document.cookie
-    .split(';')
-    .map((cookie) => cookie.trim())
-    .find((cookie) => cookie.startsWith(prefix))
-    ?.slice(prefix.length);
-}
-
-function readStoredLanguage() {
-  if (typeof localStorage === 'undefined') {
-    return undefined;
-  }
-
-  const raw = localStorage.getItem('lang');
-  if (!raw) {
-    return undefined;
-  }
-
-  try {
-    const parsed = JSON.parse(raw);
-    return typeof parsed === 'string' ? parsed : raw;
-  } catch {
-    return raw;
-  }
-}
-
 function getNavigatorLanguage() {
   if (typeof navigator === 'undefined') {
     return PICO_DEFAULT_LOCALE;
@@ -225,7 +194,7 @@ export function normalizeLocale(locale?: string | null): SupportedLocale {
 }
 
 export function detectInitialLanguage() {
-  return normalizeLocale(resolvePicoInitialLocale(readCookie('lang') || readStoredLanguage()));
+  return normalizeLocale(resolvePicoInitialLocale());
 }
 
 export async function ensureLocale(locale?: string | null): Promise<SupportedLocale> {

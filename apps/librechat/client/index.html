@@ -7,7 +7,8 @@
       (function () {
         try {
           var cookie = document.cookie.match(/(?:^|;\s*)lang=([^;]*)/);
-          var lang = (cookie && cookie[1]) || localStorage.getItem('lang');
+          if (cookie && cookie[1] && cookie[1] !== 'en') return;
+          var lang = localStorage.getItem('lang');
           if (!lang || lang === '""' || lang === 'en' || lang === '"en"') {
             localStorage.setItem('lang', JSON.stringify('zh-Hans'));
             document.cookie = 'lang=zh-Hans;path=/;max-age=31536000;SameSite=Lax';

@@ -150,6 +150,35 @@ describe('Pico i18n overlay', () => {
     await expect(initializeI18n()).resolves.toBe('en');
   });
 
+  it.each([
+    ['en', 'fr-FR', 'fr-FR', 'fr'],
+    ['en', 'en-US', 'en-US', 'en'],
+    ['fr-FR', 'en', 'fr-FR', 'fr'],
+    ['en-US', 'fr-FR', 'en-US', 'en'],
+    ['zh-Hans', 'en', 'zh-Hans', 'zh-Hans'],
+  ])(
+    'resolves cookie %s and storage %s consistently on refresh',
+    async (cookie, stored, choice, locale) => {
+      document.cookie = `lang=${cookie}; path=/`;
+      localStorage.setItem('lang', JSON.stringify(stored));
+      runLocaleBootstrap();
+      await jest.isolateModulesAsync(async () => {
+        const { snapshot_UNSTABLE } = await import('recoil');
+        const { default: language } = await import('~/store/language');
+        expect(snapshot_UNSTABLE().getLoadable(language.lang).valueOrThrow()).toBe(choice);
+      });
+      await expect(initializeI18n()).resolves.toBe(locale);
+      expect(localStorage.getItem('lang')).toBe(JSON.stringify(stored));
+      expect(document.cookie).toContain(`lang=${cookie}`);
+    },
+  );
+
+  it('ignores a bare English cookie even before the bootstrap runs', () => {
+    document.cookie = 'lang=en; path=/';
+    localStorage.setItem('lang', JSON.stringify('fr-FR'));
+    expect(detectInitialLanguage()).toBe('fr');
+  });
+
   it.each([null, 'en', '"en"'])('boots in Chinese for stored %p', async (stored) => {
     if (stored !== null) {
       localStorage.setItem('lang', stored);
