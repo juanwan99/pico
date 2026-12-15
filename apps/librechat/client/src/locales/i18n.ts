@@ -1,13 +1,18 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
 
-import translationEn from './en/translation.json';
-import translationZhHans from './zh-Hans/translation.json';
+import {
+  PICO_DEFAULT_LOCALE,
+  persistPicoDefaultLocale,
+  picoTranslationEn,
+  picoTranslationZhHans,
+  resolvePicoInitialLocale,
+  syncPicoDocumentLanguage,
+} from './pico/picoI18n';
 
 export const defaultNS = 'translation';
 
-/** Pico product default locale */
-export const PICO_DEFAULT_LOCALE = 'zh-Hans' as const;
+export { PICO_DEFAULT_LOCALE };
 
 export const supportedLocales = [
   'ar',
@@ -57,8 +62,8 @@ export type SupportedLocale = (typeof supportedLocales)[number];
 export type TranslationResource = Record<string, string>;
 
 export const resources = {
-  en: { translation: translationEn },
-  'zh-Hans': { translation: translationZhHans },
+  en: { translation: picoTranslationEn },
+  'zh-Hans': { translation: picoTranslationZhHans },
 } as const;
 
 const localeLoaders: Record<
@@ -223,10 +228,11 @@ export function detectInitialLanguage() {
   const cookieLang = readCookie('lang');
   const storedLang = readStoredLanguage();
   const picked = cookieLang || storedLang;
-  if (!picked) {
+  const resolved = resolvePicoInitialLocale(picked);
+  if (resolved === PICO_DEFAULT_LOCALE) {
     return PICO_DEFAULT_LOCALE;
   }
-  const normalized = normalizeLocale(picked);
+  const normalized = normalizeLocale(resolved);
   // Product default: bare English leftover from sandbox → 简体中文
   if (normalized === 'en') {
     return PICO_DEFAULT_LOCALE;
@@ -293,12 +299,7 @@ export function __resetLocaleForTests(locale: Exclude<SupportedLocale, 'en' | 'z
 }
 
 export function syncDocumentLanguage(locale: SupportedLocale) {
-  if (typeof document === 'undefined') {
-    return;
-  }
-
-  document.documentElement.lang = locale === 'zh-Hans' ? 'zh-CN' : locale;
-  document.documentElement.dir = i18n.dir(locale);
+  syncPicoDocumentLanguage(locale, i18n.dir(locale));
 }
 
 export const i18nInitPromise = i18n.use(initReactI18next).init({
@@ -348,17 +349,7 @@ export async function changeLanguageSafely(locale?: string | null) {
 export async function initializeI18n() {
   const initialLanguage = detectInitialLanguage();
   await changeLanguageSafely(initialLanguage);
-  // Persist product default so next visit stays Chinese
-  if (typeof localStorage !== 'undefined' && initialLanguage === PICO_DEFAULT_LOCALE) {
-    try {
-      const raw = localStorage.getItem('lang');
-      if (!raw || raw === '"en"' || raw === 'en') {
-        localStorage.setItem('lang', JSON.stringify(PICO_DEFAULT_LOCALE));
-      }
-    } catch {
-      /* ignore */
-    }
-  }
+  persistPicoDefaultLocale(initialLanguage);
   return initialLanguage;
 }
 
