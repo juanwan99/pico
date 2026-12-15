@@ -23,42 +23,66 @@ export const picoTranslationZhHans = {
   ...picoZhHansBrand,
 };
 
-// A bare en in either source is unset. Explicit English is saved as en-US.
-function readPreferredLocale() {
-  const cookie = Cookies.get('lang');
-  if (cookie && cookie !== 'en') {
-    return cookie;
+// undefined is unset (including bare en); null is unreadable and must not be overwritten.
+function preferredLocale(value: string | undefined) {
+  return value && value !== 'en' ? value : undefined;
+}
+
+function readCookieLocale() {
+  try {
+    return preferredLocale(Cookies.get('lang'));
+  } catch (error) {
+    console.warn('[i18n] Failed to read the language cookie', error);
+    return null;
   }
-  if (typeof localStorage === 'undefined') {
-    return undefined;
+}
+
+function readStoredLocale() {
+  try {
+    if (typeof localStorage === 'undefined') {
+      return null;
+    }
+    // Recoil stores JSON-quoted language tags. Older values can be plain tags.
+    return preferredLocale(localStorage.getItem('lang')?.replace(/^"(.*)"$/, '$1'));
+  } catch (error) {
+    console.warn('[i18n] Failed to read the language from localStorage', error);
+    return null;
   }
-  // Recoil stores JSON-quoted language tags. Older values can be plain tags.
-  const stored = localStorage.getItem('lang')?.replace(/^"(.*)"$/, '$1');
-  return stored && stored !== 'en' ? stored : undefined;
 }
 
 export function resolvePicoInitialLocale(): string {
-  return readPreferredLocale()?.replace(/_/g, '-') ?? PICO_DEFAULT_LOCALE;
+  const locale = readCookieLocale() ?? readStoredLocale();
+  return locale?.replace(/_/g, '-') ?? PICO_DEFAULT_LOCALE;
+}
+
+export function storePicoLocale(locale: string): void {
+  try {
+    localStorage.setItem('lang', JSON.stringify(locale));
+  } catch (error) {
+    console.warn('[i18n] Failed to store the language in localStorage', error);
+  }
 }
 
 /** Persist the product default so the next visit stays Chinese. */
 export function persistPicoDefaultLocale(initialLanguage: string): void {
-  if (initialLanguage !== PICO_DEFAULT_LOCALE || readPreferredLocale()) {
+  if (initialLanguage !== PICO_DEFAULT_LOCALE) {
     return;
   }
-  try {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('lang', JSON.stringify(PICO_DEFAULT_LOCALE));
-    }
-  } catch (error) {
-    console.warn('[i18n] Failed to store the default language in localStorage', error);
+  const cookie = readCookieLocale();
+  const stored = readStoredLocale();
+  const choice = cookie ?? stored;
+  if (choice && choice !== PICO_DEFAULT_LOCALE) {
+    return;
   }
-  try {
-    if (typeof document !== 'undefined') {
+  if (stored === undefined) {
+    storePicoLocale(PICO_DEFAULT_LOCALE);
+  }
+  if (cookie === undefined && typeof document !== 'undefined') {
+    try {
       document.cookie = `lang=${PICO_DEFAULT_LOCALE};path=/;max-age=31536000;SameSite=Lax`;
+    } catch (error) {
+      console.warn('[i18n] Failed to set the default language cookie', error);
     }
-  } catch (error) {
-    console.warn('[i18n] Failed to set the default language cookie', error);
   }
 }
 

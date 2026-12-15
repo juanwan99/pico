@@ -2,6 +2,10 @@ import { createHash } from 'crypto';
 import { readFileSync } from 'fs';
 import { resolve } from 'path';
 import { runInNewContext } from 'vm';
+import { createElement } from 'react';
+import { RecoilRoot } from 'recoil';
+import { fireEvent, render } from '@testing-library/react';
+import { LangSetting } from '~/components/Nav/Settings/controls';
 import i18n, {
   changeLanguageSafely,
   detectInitialLanguage,
@@ -21,6 +25,14 @@ import zhBrand from '~/locales/pico/zh-Hans.brand.json';
 import zhBackfill from '~/locales/pico/zh-Hans.upstream-backfill.json';
 import upstreamEn from '~/locales/en/translation.json';
 import upstreamZh from '~/locales/zh-Hans/translation.json';
+
+jest.mock('@librechat/client', () => ({}));
+jest.mock('~/store', () => jest.requireActual('~/store/language'));
+jest.mock('~/components/Nav/SettingsTabs/ToggleSwitch', () => ({}));
+jest.mock('~/components/Nav/SettingsTabs/General/Selectors', () => ({
+  LangSelector: ({ langcode, onChange }) =>
+    require('react').createElement('button', { onClick: () => onChange('fr-FR') }, langcode),
+}));
 
 function runLocaleBootstrap() {
   const html = readFileSync(resolve(__dirname, '../../../index.html'), 'utf8');
@@ -163,7 +175,7 @@ describe('Pico i18n overlay', () => {
     ['en', 'en-US', 'en-US', 'en'],
     ['fr-FR', 'en', 'fr-FR', 'fr'],
     ['en-US', 'fr-FR', 'en-US', 'en'],
-    ['zh-Hans', 'en', 'zh-Hans', 'zh-Hans'],
+    ['zh-Hans', 'fr-FR', 'zh-Hans', 'zh-Hans'],
   ])(
     'resolves cookie %s and storage %s consistently on refresh',
     async (cookie, stored, choice, locale) => {
@@ -190,6 +202,73 @@ describe('Pico i18n overlay', () => {
     document.cookie = 'lang=en; path=/';
     localStorage.setItem('lang', JSON.stringify('fr-FR'));
     expect(detectInitialLanguage()).toBe('fr');
+  });
+
+  it('uses the stored choice when the cookie cannot be read', async () => {
+    const error = new DOMException('Cookies blocked', 'SecurityError');
+    const log = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    localStorage.setItem('lang', '"fr-FR"');
+    jest.spyOn(document, 'cookie', 'get').mockImplementation(() => {
+      throw error;
+    });
+    await jest.isolateModulesAsync(async () => {
+      const { snapshot_UNSTABLE } = await import('recoil');
+      const { default: language } = await import('~/store/language');
+      expect(snapshot_UNSTABLE().getLoadable(language.lang).valueOrThrow()).toBe('fr-FR');
+    });
+    await expect(initializeI18n()).resolves.toBe('fr');
+    expect(log).toHaveBeenCalledWith(expect.any(String), error);
+    localStorage.clear();
+    await expect(initializeI18n()).resolves.toBe('zh-Hans');
+    expect(localStorage.getItem('lang')).toBe('"zh-Hans"');
+  });
+
+  it('sets the default cookie when accessing localStorage throws', async () => {
+    const error = new DOMException('Storage blocked', 'SecurityError');
+    const log = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(window, 'localStorage', 'get').mockImplementation(() => {
+      throw error;
+    });
+    await expect(initializeI18n()).resolves.toBe('zh-Hans');
+    expect(document.cookie).toContain('lang=zh-Hans');
+    expect(log).toHaveBeenCalledWith(expect.any(String), error);
+  });
+
+  it('keeps the settings language and cookie when a Recoil write exceeds quota', () => {
+    const error = new DOMException('Storage full', 'QuotaExceededError');
+    const log = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw error;
+    });
+    const view = render(createElement(RecoilRoot, null, createElement(LangSetting)));
+    fireEvent.click(view.getByRole('button'));
+    expect(view.getByRole('button').textContent).toBe('fr-FR');
+    expect(document.cookie).toContain('lang=fr-FR');
+    expect(log).toHaveBeenCalledWith(expect.any(String), error);
+  });
+
+  it.each([
+    ['zh-Hans', '', 0, 1],
+    ['zh-Hans', 'en', 0, 1],
+    ['', 'zh-Hans', 1, 0],
+    ['en', 'zh-Hans', 1, 0],
+  ] as const)('fills only the missing default for cookie %s and storage %s', async (
+    cookie, stored, cookieWrites, storageWrites,
+  ) => {
+    if (cookie) {
+      document.cookie = `lang=${cookie}; path=/`;
+    }
+    if (stored) {
+      localStorage.setItem('lang', JSON.stringify(stored));
+    }
+    const setCookie = jest.spyOn(document, 'cookie', 'set');
+    const write = jest.spyOn(Storage.prototype, 'setItem');
+    await expect(initializeI18n()).resolves.toBe('zh-Hans');
+    expect(document.cookie).toContain('lang=zh-Hans');
+    expect(localStorage.getItem('lang')).toBe('"zh-Hans"');
+    await initializeI18n();
+    expect(setCookie).toHaveBeenCalledTimes(cookieWrites);
+    expect(write).toHaveBeenCalledTimes(storageWrites);
   });
 
   it.each([null, '', '""', 'en', '"en"'])('boots in Chinese for stored %p', async (stored) => {

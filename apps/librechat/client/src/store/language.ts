@@ -1,5 +1,5 @@
 import { atom } from 'recoil';
-import { PICO_DEFAULT_LOCALE, resolvePicoInitialLocale } from '~/locales/pico/picoI18n';
+import { PICO_DEFAULT_LOCALE, resolvePicoInitialLocale, storePicoLocale } from '~/locales/pico/picoI18n';
 
 export { PICO_DEFAULT_LOCALE };
 
@@ -9,7 +9,7 @@ const lang = atom<string>({
   default: resolvePicoInitialLocale(),
   effects: [
     ({ onSet }) => {
-      onSet((value) => localStorage.setItem('lang', JSON.stringify(value)));
+      onSet(storePicoLocale);
     },
   ],
 });
