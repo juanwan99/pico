@@ -1031,23 +1031,8 @@ async def stream_chat(
         except Exception as e:
             if provider.name == PERSONAL_PROVIDER_NAME:
                 # pico#1331: the teacher's own interface errored. Surface it
-                # verbatim (tagged, classified by user_errors.py) — never the
-                # Kimi/DeepSeek fallback below, never the busy/retry copy.
+                # verbatim (tagged, classified by user_errors.py).
                 raise RuntimeError(f"{PERSONAL_ENDPOINT_ERROR_TAG}{e}") from e
-            fallback = _deepseek_config()
-            can_fallback = (
-                not retry_same_model
-                and provider.name == "kimi"
-                and fallback is not None
-                and (_is_auth_error(e) or _is_model_missing_error(e))
-            )
-            if can_fallback:
-                try:
-                    async for piece in _iter_provider(fallback, fallback.model):
-                        yield piece
-                    return
-                except Exception as fallback_exc:  # noqa: BLE001 — surface as user RuntimeError
-                    e = fallback_exc
             msg = str(e)
             low = msg.lower()
             if is_proxy_first_byte_timeout(e):
@@ -1099,22 +1084,24 @@ async def stream_chat(
 
     # One budget (pico#1271): count the first try, retries, and model switches
     # together. Skip a channel marked down during this call.
-    plan = [models[0], models[1], models[0], *models[2:]] if len(models) > 1 else [models[0]] * 3
+    order = (
+        [models[0], models[1], models[0], *models[2:]]
+        if len(models) > 1 else [models[0]] * upstream.CALL_BUDGET
+    )
+    plan = [(cfg if mid == model_id else replace(cfg, model=mid), mid) for mid in order]
     dead: set[str] = set()
     switched: set[int] = set()
-    picked: dict[int, str] = {}
     retry: dict[int, bool] = {}
 
     def start(k: int):
-        while k < len(plan) and plan[k] in dead:
+        while k < len(plan) and plan[k][1] in dead:
             plan.pop(k)
         if k >= len(plan):
             return None
-        mid = plan[k]
-        picked[k] = mid
-        return _open(cfg if mid == model_id else replace(cfg, model=mid), mid)
+        return _open(k)
 
-    async def _open(provider: ProviderConfig, mid: str):
+    async def _open(k: int):
+        provider, mid = plan[k]
         pieces = _pump(provider, mid)
         try:
             first = await anext(pieces)
@@ -1125,6 +1112,21 @@ async def stream_chat(
                 await pieces.aclose()
             text = f"{exc} {exc.__cause__ or ''}"
             cause = exc.__cause__
+            # Only a failure before the first piece can change providers. Keep
+            # the remaining attempts on the backup, under the same race budget.
+            if (
+                not retry_same_model
+                and provider.name == "kimi"
+                and isinstance(cause, Exception)
+                and (_is_auth_error(cause) or _is_model_missing_error(cause))
+            ):
+                fallback = _deepseek_config()
+                if fallback is not None:
+                    for i in range(k + 1, len(plan)):
+                        plan[i] = (fallback, fallback.model)
+                    switched.add(id(exc))
+                    retry[id(exc)] = True
+                    raise
             status = getattr(cause, "status_code", None)
             if status is not None:
                 verdict = upstream.verdict(status)
@@ -1144,7 +1146,7 @@ async def stream_chat(
                 dead.add(mid)
             # The head model failing before output gets the next model whatever the
             # relay said (#1261); from a backup only a known relay / key fault does.
-            head = mid == models[0]
+            head = plan[k] == plan[0]
             retry[id(exc)] = isinstance(exc, RuntimeError) and (
                 is_failover_error(text, first=head)
                 or verdict in {"retry", "switch"}
@@ -1163,7 +1165,7 @@ async def stream_chat(
         # the next model goes at once; the same busy relay gets a pause
         pause=lambda exc, n: 0.0 if id(exc) in switched else upstream.backoff(exc, n),
     )
-    mid = picked[attempt]
+    _, mid = plan[attempt]
     try:
         if first is not None:
             yield first

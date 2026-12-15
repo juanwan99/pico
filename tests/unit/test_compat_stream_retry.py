@@ -41,7 +41,7 @@ async def client(tmp_path, monkeypatch):
     get_settings.cache_clear()
 
 
-async def _chat(client, *, direct=False, token=None):
+async def _chat(client, *, direct=False, token=None, model="pico-fast"):
     headers = {"X-Pico-Output": "json_only_no_files"} if direct else {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -49,14 +49,16 @@ async def _chat(client, *, direct=False, token=None):
         "/v1/chat/completions",
         headers=headers,
         json={
-            "model": "pico-fast",
+            "model": model,
             "messages": [{"role": "user", "content": "写一份教案"}],
             "stream": True,
         },
     )
 
 
-def _assert_stream(response, *, waits=(), text="正常回答", failed=False, progress=None):
+def _assert_stream(
+    response, *, waits=(), text="正常回答", failed=False, progress=None, model="pico-fast"
+):
     assert response.status_code == 200
     data = [line[6:] for line in response.text.splitlines() if line.startswith("data: ")]
     assert data[-1] == "[DONE]"
@@ -67,7 +69,7 @@ def _assert_stream(response, *, waits=(), text="正常回答", failed=False, pro
             "id": chunks[0]["id"],
             "object": "chat.completion.chunk",
             "created": chunks[0]["created"],
-            "model": "pico-fast",
+            "model": model,
             "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
             **extra,
         }
@@ -103,6 +105,12 @@ def _assert_stream(response, *, waits=(), text="正常回答", failed=False, pro
 )
 async def test_direct_stream_retry_order(client, monkeypatch, outcomes, waits):
     _env(monkeypatch)
+    calls = await _check_direct_stream(client, monkeypatch, "pico-fast", outcomes, waits)
+    if outcomes[0] == 403:
+        assert calls[0] != calls[1]
+
+
+async def _check_direct_stream(client, monkeypatch, lane, outcomes, waits):
     run_ids = []
 
     def answer(model, n):
@@ -111,39 +119,67 @@ async def test_direct_stream_retry_order(client, monkeypatch, outcomes, waits):
         if isinstance(outcome, str):
             return _Chunks(outcome)
         exc = _Status(outcome, f"request failed for {model}")
-        if outcome == 403:
+        if outcome in (401, 403, 404):
             exc.headers = {"Retry-After": "1"}  # switching skips the relay's pause
         elif n <= len(waits) and waits[n - 1]:
             exc.headers = {"Retry-After": str(waits[n - 1])}
         raise exc
 
     calls = _relay(monkeypatch, answer)
-    response = await _chat(client, direct=True)
+    response = await _chat(client, direct=True, model=lane)
     assert len(calls) == len(outcomes)
-    if outcomes[0] == 403:
-        assert calls[0] != calls[1]
     assert len(set(run_ids)) == 1
     assert upstream.retry_notices(run_ids[0]) == [
         upstream.RetryNotice(attempt, wait) for attempt, wait in enumerate(waits, 2)
     ]
     text = outcomes[-1] if isinstance(outcomes[-1], str) else ""
-    _assert_stream(response, waits=waits, text=text, failed=not text)
+    _assert_stream(response, waits=waits, text=text, failed=not text, model=lane)
+    return calls
 
 
-async def test_no_retry_after_first_text(client, monkeypatch):
+def _kimi_primary(monkeypatch):
     _env(monkeypatch)
+    monkeypatch.setenv("PICO_MODEL_PROVIDER", "kimi")
+    monkeypatch.setenv("KIMI_API_KEY", "sk-kimi-test")
+    monkeypatch.setenv("KIMI_MODEL", "kimi-k2.6")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
+
+
+@pytest.mark.parametrize("status", [401, 404])
+@pytest.mark.parametrize(
+    "backup, waits",
+    [
+        pytest.param(("正常回答",), (0.0,), id="success"),
+        pytest.param((400,), (0.0,), id="failure"),
+        pytest.param((503, "正常回答"), (0.0, 0.02), id="retry-backup"),
+    ],
+)
+async def test_direct_kimi_switch(client, monkeypatch, status, backup, waits):
+    _kimi_primary(monkeypatch)
+    calls = await _check_direct_stream(client, monkeypatch, "pico-agent", (status, *backup), waits)
+    assert calls == ["kimi-k2.6"] + ["deepseek-flash"] * len(backup)
+
+
+@pytest.mark.parametrize("status", [503, 401, 404])
+async def test_no_retry_after_first_text(client, monkeypatch, status):
+    if status == 503:
+        _env(monkeypatch)
+        model = "pico-fast"
+    else:
+        _kimi_primary(monkeypatch)
+        model = "pico-agent"
     run_ids = []
 
     async def text_then_fail():
         run_ids.append(upstream.CALLER.get().run_id)
         yield await anext(_Chunks("已有正文"))
-        raise _Status(503, "busy")
+        raise _Status(status, "request failed")
 
     calls = _relay(monkeypatch, lambda _model, _n: text_then_fail())
-    response = await _chat(client, direct=True)
+    response = await _chat(client, direct=True, model=model)
     assert len(calls) == 1
     assert upstream.retry_notices(run_ids[0]) == []
-    _assert_stream(response, text="已有正文", failed=True)
+    _assert_stream(response, text="已有正文", failed=True, model=model)
 
 
 async def test_concurrent_direct_runs_keep_their_own_retries(client, monkeypatch):
