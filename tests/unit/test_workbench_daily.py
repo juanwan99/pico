@@ -1,5 +1,6 @@
 """School workbench daily counts use ledger times and expose only aggregate integers."""
 
+import json
 from datetime import UTC, datetime, timedelta
 from unittest.mock import patch
 
@@ -19,7 +20,7 @@ END = START + timedelta(days=1)
 SETTINGS = Settings.model_construct()
 METRICS = (
     "tasks_created", "runs_started", "runs_succeeded", "runs_failed",
-    "runs_cancelled", "artifacts_created", "active_members",
+    "runs_paused", "runs_cancelled", "artifacts_created", "active_members",
 )
 
 
@@ -72,6 +73,13 @@ def _run(key, task, *, status="succeeded", created=START, started=START, ended=S
         id=key, task_id=task.id, status=status, created_at=created,
         started_at=started, ended_at=ended, prompt=f"private prompt {key}",
         error=f"private error {key}", token_usage_json='{"cost": 123.45}',
+    )
+
+
+def _status_event(key, run, seq=1, **payload):
+    return db.EventRow(
+        id=key, run_id=run.id, seq=seq, type="run.status",
+        payload_json=json.dumps(payload),
     )
 
 
@@ -223,6 +231,35 @@ async def test_statuses_and_terminal_created_at_fallback(client, daily_db, statu
     expected = _counts(runs_started=int(status != "queued"), active_members=int(status != "queued"))
     if status in {"succeeded", "failed", "cancelled"}:
         expected[f"runs_{status}"] = 1
+    _assert_payload(await _get(client), [{"date": DAY, **expected}], expected)
+
+
+@pytest.mark.parametrize("code", ["spend.stop", "wall.stop"])
+async def test_paused_stops_are_counted_as_runs_paused(client, daily_db, code):
+    task = _task("paused-task", at=START - timedelta(days=10))
+    run = _run("paused-run", task, status="succeeded")
+    await _seed(daily_db, task, run, _status_event("ev-paused", run, status="succeeded", code=code))
+    expected = _counts(runs_started=1, runs_paused=1, active_members=1)
+    _assert_payload(await _get(client), [{"date": DAY, **expected}], expected)
+
+
+async def test_latest_status_event_decides_paused_and_other_states_unchanged(client, daily_db):
+    task = _task("multi-state", at=START - timedelta(days=10))
+    reversed_run = _run("reversed", task)
+    failed = _run("failed", task, status="failed")
+    paused = _run("paused", task, status="succeeded")
+    await _seed(
+        daily_db, task, reversed_run, failed, paused,
+        # Older pause code, then a plain success: latest event wins -> succeeded.
+        _status_event("e-r1", reversed_run, seq=1, code="spend.stop"),
+        _status_event("e-r2", reversed_run, seq=2, code=None),
+        # A failed run's code never moves it into runs_paused.
+        _status_event("e-f1", failed, seq=1, code="spend.stop"),
+        _status_event("e-p1", paused, seq=1, code="wall.stop"),
+    )
+    expected = _counts(
+        runs_started=3, runs_succeeded=1, runs_paused=1, runs_failed=1, active_members=1,
+    )
     _assert_payload(await _get(client), [{"date": DAY, **expected}], expected)
 
 
