@@ -110,18 +110,19 @@ describe('Pico i18n overlay', () => {
     );
   });
 
-  it('falls back to zh-Hans for bare English and empty storage, keeping explicit locales', () => {
-    expect(resolvePicoInitialLocale(undefined)).toBe('zh-Hans');
-    expect(resolvePicoInitialLocale(null)).toBe('zh-Hans');
-    expect(resolvePicoInitialLocale('')).toBe('zh-Hans');
-    expect(resolvePicoInitialLocale('en')).toBe('zh-Hans');
-    expect(resolvePicoInitialLocale('en-US')).toBe('en-US');
-    expect(resolvePicoInitialLocale('en_GB')).toBe('en_GB');
-    expect(resolvePicoInitialLocale('fr')).toBe('fr');
-    expect(resolvePicoInitialLocale('zh-CN')).toBe('zh-CN');
+  it.each([
+    ['', 'zh-Hans'],
+    ['en', 'zh-Hans'],
+    ['en-US', 'en-US'],
+    ['fr', 'fr'],
+    ['zh-CN', 'zh-CN'],
+  ])('reads the language cookie %p directly', (cookie, expected) => {
+    document.cookie = `lang=${cookie}; path=/`;
+    expect(resolvePicoInitialLocale()).toBe(expected);
+  });
 
-    window.localStorage.clear();
-    document.cookie = 'lang=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/';
+  it('falls back to zh-Hans for bare English and empty storage, keeping explicit locales', () => {
+    expect(resolvePicoInitialLocale()).toBe('zh-Hans');
     expect(detectInitialLanguage()).toBe('zh-Hans');
 
     window.localStorage.setItem('lang', JSON.stringify('fr'));
@@ -150,7 +151,9 @@ describe('Pico i18n overlay', () => {
     await expect(initializeI18n()).resolves.toBe('en');
   });
 
-  it.each([
+  it.each<[string, string | null, string, string]>([
+    ['en_GB', null, 'en-GB', 'en'],
+    ['en', 'fr_Latn_FR', 'fr-Latn-FR', 'fr'],
     ['en', 'fr-FR', 'fr-FR', 'fr'],
     ['en', 'en-US', 'en-US', 'en'],
     ['fr-FR', 'en', 'fr-FR', 'fr'],
@@ -160,15 +163,20 @@ describe('Pico i18n overlay', () => {
     'resolves cookie %s and storage %s consistently on refresh',
     async (cookie, stored, choice, locale) => {
       document.cookie = `lang=${cookie}; path=/`;
-      localStorage.setItem('lang', JSON.stringify(stored));
+      if (stored !== null) {
+        localStorage.setItem('lang', JSON.stringify(stored));
+      }
       runLocaleBootstrap();
       await jest.isolateModulesAsync(async () => {
         const { snapshot_UNSTABLE } = await import('recoil');
         const { default: language } = await import('~/store/language');
-        expect(snapshot_UNSTABLE().getLoadable(language.lang).valueOrThrow()).toBe(choice);
+        const lang = snapshot_UNSTABLE().getLoadable(language.lang).valueOrThrow();
+        const createdAt = new Date(2026, 11, 15);
+        expect(createdAt.toLocaleDateString(lang)).toBe(createdAt.toLocaleDateString(choice));
+        expect(lang).toBe(choice);
       });
       await expect(initializeI18n()).resolves.toBe(locale);
-      expect(localStorage.getItem('lang')).toBe(JSON.stringify(stored));
+      expect(localStorage.getItem('lang')).toBe(stored === null ? null : JSON.stringify(stored));
       expect(document.cookie).toContain(`lang=${cookie}`);
     },
   );

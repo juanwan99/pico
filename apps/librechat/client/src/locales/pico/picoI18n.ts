@@ -24,7 +24,8 @@ export const picoTranslationZhHans = {
 };
 
 // A bare en in either source is unset. Explicit English is saved as en-US.
-function readPreferredLocale(cookie: string | null | undefined = Cookies.get('lang')) {
+function readPreferredLocale() {
+  const cookie = Cookies.get('lang');
   if (cookie && cookie !== 'en') {
     return cookie;
   }
@@ -36,8 +37,8 @@ function readPreferredLocale(cookie: string | null | undefined = Cookies.get('la
   return stored && stored !== 'en' ? stored : undefined;
 }
 
-export function resolvePicoInitialLocale(cookie?: string | null): string {
-  return readPreferredLocale(cookie) ?? PICO_DEFAULT_LOCALE;
+export function resolvePicoInitialLocale(): string {
+  return readPreferredLocale()?.replace(/_/g, '-') ?? PICO_DEFAULT_LOCALE;
 }
 
 /** Persist the product default so the next visit stays Chinese. */
