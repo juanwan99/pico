@@ -12,7 +12,6 @@ import {
   tMessageSchema,
   tConvoUpdateSchema,
   isAssistantsEndpoint,
-  dataService,
 } from 'librechat-data-provider';
 import type {
   TMessage,
@@ -35,7 +34,11 @@ import {
   removeConvoFromAllQueries,
   findConversationInInfinite,
 } from '~/utils';
-import { isUnnamedConvoTitle, titleFromFirstMessage } from '~/utils/picoConvoTitle';
+import {
+  hasRealConvoTitle,
+  persistConvoTitle,
+  resolveFirstTurnTitle,
+} from '~/utils/picoConvoTitle';
 import {
   startupConfigKey,
   queueTitleGeneration,
@@ -69,7 +72,7 @@ type TTitleEvent = {
   };
 };
 
-const hasRealTitle = (title?: string | null): title is string => !isUnnamedConvoTitle(title);
+const hasRealTitle = hasRealConvoTitle;
 
 /** Skill caches refreshed when a chat turn authors a skill via `create_file`/`edit_file`. */
 const SKILL_QUERY_KEYS = [
@@ -250,11 +253,9 @@ export const getConvoTitle = ({
   conversationId?: string | null;
   firstMessage?: string | null;
 }): string | null | undefined => {
-  if (parentId === Constants.NO_PARENT && isUnnamedConvoTitle(currentTitle)) {
-    const snippet = titleFromFirstMessage(firstMessage ?? '');
-    if (snippet) {
-      return snippet;
-    }
+  const firstTurnTitle = resolveFirstTurnTitle({ parentId, currentTitle, firstMessage });
+  if (firstTurnTitle) {
+    return firstTurnTitle;
   }
   if (
     parentId !== Constants.NO_PARENT &&
@@ -275,17 +276,6 @@ export const getConvoTitle = ({
   }
   return currentTitle;
 };
-
-function persistNamedTitle(conversationId: string | null | undefined, title: string | null | undefined) {
-  if (!conversationId || conversationId === Constants.NEW_CONVO || !hasRealTitle(title)) {
-    return;
-  }
-  void dataService
-    .updateConversation({ conversationId, title })
-    .catch(() => {
-      /* local snippet still shows */
-    });
-}
 
 export default function useEventHandlers({
   setMessages,
@@ -507,7 +497,7 @@ export default function useEventHandlers({
 
         if (requestMessage.parentMessageId === Constants.NO_PARENT) {
           upsertConvoInAllQueries(queryClient, update);
-          persistNamedTitle(update.conversationId, update.title);
+          persistConvoTitle(update.conversationId, update.title);
         } else {
           updateConvoInAllQueries(queryClient, update.conversationId!, (_c) => update, true);
         }
@@ -590,7 +580,7 @@ export default function useEventHandlers({
         if (!isTemporary) {
           if (parentMessageId === Constants.NO_PARENT) {
             upsertConvoInAllQueries(queryClient, update);
-            persistNamedTitle(update.conversationId, update.title);
+            persistConvoTitle(update.conversationId, update.title);
           } else {
             updateConvoInAllQueries(queryClient, update.conversationId!, (_c) => update, true);
           }
