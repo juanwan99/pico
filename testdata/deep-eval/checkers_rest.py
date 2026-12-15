@@ -518,6 +518,10 @@ def _evidence_reliability(case, e, checks):
         core._check(checks, "reliability:session recovered", all(e.get(k) is True for k in keys),
                core._detail(core._evidence(e, *keys), "all true", "evidence.json"))
     elif cid == "E5":
+        core._check(checks, "reliability:no model calls after stop",
+                    e.get("stop_evidence_ok") is True and e.get("model_calls_after_stop") == 0,
+                    core._detail(core._evidence(e, "stop_evidence_ok", "model_calls_after_stop"),
+                                 "complete stop evidence and zero calls", "evidence.json"))
         core._check(checks, "reliability:stop residual locks/containers",
                     e.get("residual_locks_after_stop") == 0 and
                     e.get("residual_containers_after_stop") == 0,

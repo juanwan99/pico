@@ -436,7 +436,8 @@ def samples(tmp_path_factory):
                      context_a_closed=True, context_b_isolated=True, same_session_recovered=True)
         elif cid == "E5":
             deck(out / "slides.pptx")
-            e.update(stop_clicked=True, residual_locks_after_stop=0,
+            e.update(stop_clicked=True, stop_evidence_ok=True, model_calls_after_stop=0,
+                     residual_locks_after_stop=0,
                      residual_containers_after_stop=0, resumed_same_session=True)
         elif cid == "E6":
             rows = [r for p in sorted((out / "source").glob("dirty_*.csv"))

@@ -139,6 +139,9 @@ class LiveEduLedgerClient(_DrillClient):
         self.billing = {}; self.raw_events = {}; self.raw_rows = {}; self.release_by = float('inf')
     def pico_billing(self, run_id, *, status=''):
         deadline = min(time.monotonic() + self.grace_s, self.release_by)
+        return self._pico_billing(run_id, status, deadline)
+
+    def _pico_billing(self, run_id, status, deadline):
         while True:
             bill = self._json('/v1/usage/points', params={'run_id': run_id}, deadline=deadline); events = _events(self.probe('usage_events', run_id=run_id, deadline=deadline))
             self.raw_events[run_id] = events; ids = [e['id'] for e in events]
@@ -158,7 +161,10 @@ class LiveEduLedgerClient(_DrillClient):
                             bill.get('phase') == 'pending' and bill.get('points') is None))):
                     result.update(points='0', tokens_unknown=False)
                 break
-        self.billing[run_id] = result; return result
+        result['pico_events'] = events
+        self.billing[run_id] = {'points': result['points'], 'status': status}
+        return result
+
     def edu_ledger(self, run_id, *, status=''):
         deadline = min(time.monotonic() + self.grace_s, self.release_by)
         if not self.token: self._authenticate(deadline)
@@ -166,6 +172,22 @@ class LiveEduLedgerClient(_DrillClient):
                               self._request('GET', url, edu=True, deadline=deadline, **kw))
         if run_id not in self.raw_events:
             self.raw_events[run_id] = _events(self.probe('usage_events', run_id=run_id, deadline=deadline))
+        refreshed = {}
+        while True:
+            result = self._read_debits(run_id, deadline, refreshed)
+            if not result.get('events_changed'):
+                return {**refreshed, **result}
+            if not self._poll(deadline) or time.monotonic() >= deadline:
+                return {**refreshed, 'points': None, 'tokens_unknown': True}
+            # A release raced the previous snapshot. Reread both sides within
+            # the same deadline, never query Edu with the old event IDs.
+            status = self.billing.get(run_id, {}).get('status', status)
+            pico = self._pico_billing(run_id, status, deadline)
+            refreshed = {'pico_events': pico['pico_events'], 'pico_points': pico['points']}
+            if pico['tokens_unknown']:
+                return {**refreshed, 'points': None, 'tokens_unknown': True}
+
+    def _read_debits(self, run_id, deadline, refreshed):
         events = self.raw_events[run_id]
         if _unknown(events): return {'points': None, 'tokens_unknown': True}
         ids = [e['id'] for e in events]
@@ -179,16 +201,19 @@ class LiveEduLedgerClient(_DrillClient):
         current_rows = None
         while True:
             try:
-                rows = _invoke(self.ledger_cmd, {'school_id': self.cfg.school_id, 'run_id': run_id,
-                    'pico_event_ids': ids}, self.run_command, deadline=deadline).get('rows')
+                response = _invoke(self.ledger_cmd, {'school_id': self.cfg.school_id, 'run_id': run_id,
+                    'pico_event_ids': ids}, self.run_command, deadline=deadline)
+                if response.get('events_changed'):
+                    return response
+                rows = response.get('rows')
                 if not isinstance(rows, list) or any(
                         not isinstance(r, dict) or not isinstance(r.get('pico_event_id'), str)
                         or 'points' not in r for r in rows):
                     raise ValueError('ledger missing row fields')
             except (TimeoutError, RuntimeError, ValueError) as exc:
-                if current_rows is None:
+                if current_rows is None and not refreshed:
                     raise
-                raise LedgerPollError(exc, current_rows) from exc
+                raise LedgerPollError(exc, current_rows, refreshed) from exc
             current_rows = [
                 {'pico_event_id': r['pico_event_id'], 'points': r['points']} for r in rows
             ]

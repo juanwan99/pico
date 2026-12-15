@@ -39,6 +39,11 @@ def harness(special, driver, offline, monkeypatch, tmp_path):
         def health(self): self.healths += 1
         def read_file(self, client, conv, name): return self.files[Path(name).name]
     ops = Ops(); ops.files = {}
+    post = driver._post_state_debits
+    def post_debits(c, rid):
+        if hasattr(c, 'stack'):
+            post(c, rid)
+    monkeypatch.setattr(driver, '_post_state_debits', post_debits)
     d = Document(); d.add_paragraph('匿名中间成果'); d.save(tmp_path / 'progress.docx')
     w = Workbook(); w.active.append(['匿名预算', 100]); w.active['B2'] = '=B1+1'; w.save(tmp_path / 'progress.xlsx')
     ops.files = {p.name: p.read_bytes() for p in tmp_path.glob('progress.*')}
@@ -1264,6 +1269,8 @@ def test_state_failed_settlement_does_not_read_old_debits(harness, doc, driver, 
         calls.append(action)
         raise TimeoutError('sensitive')
     monkeypatch.setattr(driver, '_stack_probe', probe)
+    monkeypatch.setattr(driver, '_post_state_debits',
+                        lambda client, rid: probe(client, rid, 'isolated_settle'))
     events = [stop_evidence('wall', 100, []), event('run.status', code='wall.stop')]
     report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
     assert not report['ok'] and calls == ['isolated_settle']
@@ -1377,8 +1384,12 @@ def test_isolated_pause_debits(harness, driver, doc, monkeypatch, isolated_db, s
     # committed debits, never the raw usage probe or the reconciliation result.
     def docker(args, **kwargs):
         assert args[:5] == ['docker', 'exec', 'ruler-offline-api', 'python', '-c']
+        if args[-2] == 'isolated_settle':
+            assert harness.ops.active
         if args[-2] == 'isolated_debits':
+            assert not harness.ops.active
             with closing(sqlite3.connect(isolated_db)) as db, db:
+                assert db.execute('SELECT * FROM accounts').fetchall() == [('teacher-a', -50000)]
                 if fault == 'missing':
                     db.execute("DELETE FROM debits WHERE pico_event_id='1-1'")
                 elif fault == 'duplicate':
@@ -1420,3 +1431,20 @@ def test_isolated_pause_debits(harness, driver, doc, monkeypatch, isolated_db, s
         assert Decimal(bill['points']) == 50
     if mixed:
         assert set(account.raw_rows) == {'run-2'}
+
+
+def test_no_test_debit_cannot_be_created_by_reconciliation(driver, monkeypatch):
+    calls, rows = [], []
+    raw = raw_bill('50', '1')
+
+    def probe(client, rid, action):
+        calls.append(action)
+        if action == 'isolated_settle':
+            rows.extend(raw['edu_rows'])
+        return {'events': raw['pico_events'], 'rows': rows}
+
+    monkeypatch.setattr(driver, '_stack_probe', probe)
+    bill = {'phase': 'settled', 'points': '50'}
+    driver._collect_state_bill('1', bill, NS(), {'run': {'status': 'paused'}}, [])
+    assert not driver.edu_driver.raw_billing_reconciliation(bill)['ok']
+    assert calls == ['isolated_debits', 'usage_events']

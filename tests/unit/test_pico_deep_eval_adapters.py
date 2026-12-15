@@ -502,7 +502,7 @@ async def test_isolated_debits_page_all_released_events_and_read_without_reposti
         return await adapter.pico_data({'action': action, 'run_id': rid}, 'deep-eval')
 
     for rid in ('run-a', 'run-b', 'run-empty'):
-        await probe('isolated_settle', rid)
+        await adapter.post_test_debits(rid)
     for rid, n in [('run-a', 205), ('run-b', 1), ('run-empty', 0)]:
         rows = (await probe('isolated_debits', rid))['rows']
         assert len(rows) == n
@@ -510,8 +510,10 @@ async def test_isolated_debits_page_all_released_events_and_read_without_reposti
         events = (await probe('usage_events', rid))['events']
         assert {r['pico_event_id']: r['points'] for r in rows} == {
             e['id']: e['points'] for e in events}
+    with pytest.raises(ValueError, match='school'):
+        await adapter.post_test_debits('run-other')
+    with pytest.raises(ValueError, match='school'):
+        await probe('isolated_debits', 'run-other')
     for action in ('isolated_settle', 'isolated_debits'):
-        with pytest.raises(ValueError, match='school'):
-            await probe(action, 'run-other')
         with pytest.raises(ValueError, match='unknown probe action'):
             adapter.probe({'action': action, 'run_id': 'run-a'})

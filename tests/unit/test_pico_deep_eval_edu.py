@@ -506,3 +506,26 @@ def test_e8_run_coverage_from_execution_evidence(edu, tmp_path, missing):
     evidence = {'run_ids': ['run-8', 'extra'] if missing == 'current' else ['run-8']}
     edu.reconcile_e_batch(tmp_path, [r for r in records if r['case_id'] != 'E5'], tmp_path, evidence)
     assert evidence['reconciliation_error'] == int(missing != 'none')
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_e5_stop_reliability_blocks_seven_of_eight(edu, cfg, samples, tmp_path, missing):
+    from test_pico_deep_eval_report import add
+
+    account = ledger()
+    events = account.run_events('stopped')
+    if missing:
+        events.pop()
+    else:
+        events[-1]['payload']['requests'].append({'at': 10.5, 'mono': 1.0, 'status': 429})
+    for i in range(1, 9):
+        if i != 5:
+            add(tmp_path, f'E{i}', 'E')
+    result = execute(edu, cfg, tmp_path / '20261204-220000-aaaaaa', [samples['E5'][3]],
+                     browser(samples, []), edu_ledger_client=account, mem_reader=lambda: 16384)
+    assert not result['ok']
+    summary = runner.report_mod.write_report(tmp_path)
+    group = summary['delivery_groups']['E']
+    assert group['pass_rate'] == 7 / 8
+    assert not group['ok'] and not summary['ok']
+    assert summary['reliability_incidents'][0]['case_id'] == 'E5'

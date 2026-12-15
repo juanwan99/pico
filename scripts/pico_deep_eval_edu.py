@@ -124,12 +124,13 @@ def billing_violation(record, pico_points, edu_points):
 
 
 class LedgerPollError(RuntimeError):
-    """A later probe failed after this poll had already read debit rows."""
+    """A later probe failed after this poll read debits or refreshed usage."""
 
-    def __init__(self, error, rows):
+    def __init__(self, error, rows, refreshed):
         self.error_type = type(error).__name__
         super().__init__(self.error_type)
         self.rows = rows
+        self.refreshed = refreshed
 
 
 def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_ledger_fn,
@@ -143,13 +144,15 @@ def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_le
             row[key] = None
             try:
                 result = fn(rid, **({'status': row['status']} if side == 'pico' else {}))
+                if side == 'edu' and isinstance(result, dict) and 'pico_events' in result:
+                    row.update(pico_events=result['pico_events'], pico_points=_points(result['pico_points']))
                 row[f'{side}_points'] = _points(result)
                 if isinstance(result, dict) and key in result:
                     row[key] = result[key]
                 elif read_rows is not None and row[f'{side}_points'] != 'unknown':
                     row[key] = read_rows(rid)
             except LedgerPollError as exc:
-                row.update(edu_points='unknown', edu_rows=exc.rows)
+                row.update(edu_points='unknown', edu_rows=exc.rows, **exc.refreshed)
                 errors.append(f'{rid}:edu:{exc.error_type}')
             except Exception as exc:  # noqa: BLE001 — retain failure type without credentials
                 row[f'{side}_points'] = 'unknown'
@@ -414,7 +417,7 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
                 if billing_violation({'run': row}, row['pico_points'], row['edu_points']):
                     e['billing_overcharges'] = 1
                 raw = row.get('raw_reconciliation')
-                if isinstance(raw, dict) and not raw.get('ok'):
+                if not raw['ok'] or 'unknown' in (row['pico_points'], row['edu_points']):
                     e['reconciliation_error'] = max(e.get('reconciliation_error', 0), 1)
             if case['id'] == 'E5' and e.get('stopped_run_id'):
                 from pico_deep_eval_special import stop_evidence_check
@@ -432,11 +435,8 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
             if not e['evidence_artifacts_present']: grade.setdefault('reliability_failures', []).append('executor evidence artifacts missing')
         except Exception as exc: e.update(crashes=1, error_message=e.get('error_message', '') + '; final evidence:' + type(exc).__name__)  # noqa: BLE001 — retained failure, no fake pass
         e['ended_at'] = clock().isoformat(); e['window_overlap'] = cli.is_window_overlap(clock(), meta)
-        stop_ok = (case['id'] != 'E5'
-                   or (e.get('stop_evidence_ok') is True and e.get('model_calls_after_stop') == 0))
         grade['ok'] = bool(grade['ok'] and e.get('evidence_artifacts_present') and not any(
-            e.get(k) for k in ('window_overlap', 'crashes', 'billing_overcharges', 'reconciliation_error'))
-            and stop_ok)
+            e.get(k) for k in ('window_overlap', 'crashes', 'billing_overcharges', 'reconciliation_error')))
         for name, value in [('evidence', e), ('billing', bills), ('grade', grade), ('observations', {})]:
             _json(out / f'{name}.json', value)
     return {'ok': grade['ok'], 'out': str(out)}
