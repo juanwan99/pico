@@ -540,8 +540,9 @@ async def test_cdp_dialog_stays_pending_without_accept_or_dismiss(
             assert elapsed < 2.5
             assert err.value.code == HUMAN_REQUIRED_CODE
             assert ext.state == "waiting_human"
-            assert ext.pending_dialog == kind
-            assert ext.take_dialogs() == [kind]
+            assert ext.pending_dialog.startswith(f"{kind}: ")
+            assert "浏览器" in ext.pending_dialog
+            assert ext.take_dialogs() == [ext.pending_dialog]
 
             # Prove JS dialog is genuinely STILL open (neither accepted nor dismissed):
             # evaluating JS on that tab must block because the modal dialog pauses execution.
@@ -1104,7 +1105,7 @@ async def test_cdp_sandboxed_srcdoc_cannot_claim_parent_origin(controlled_browse
 
 
 @pytest.mark.asyncio
-async def test_cdp_dialog_after_autofill_keeps_only_type(controlled_browser) -> None:
+async def test_cdp_dialog_after_autofill_keeps_safe_summary(controlled_browser) -> None:
     ext = controlled_browser
     fresh = "AfterSnapshot-1691!"
     await ext._page.set_content("""
@@ -1116,7 +1117,7 @@ async def test_cdp_dialog_after_autofill_keeps_only_type(controlled_browser) -> 
         await ext.click_ref(ref)
     assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
     assert fresh not in str(err.value) and fresh not in await ext.snapshot()
-    assert ext.pending_dialog == "confirm" and ext.take_dialogs() == ["confirm"]
+    assert ext.pending_dialog.startswith("confirm: ") and ext.take_dialogs() == [ext.pending_dialog]
 
 
 @pytest.mark.asyncio
@@ -1260,8 +1261,10 @@ async def test_cdp_chooser_origin_is_checked_before_sending_bytes(controlled_bro
         ext.authorize_origin(other)
         ext.resume_after_human()
         ref = _ref_for(await ext.snapshot(), "button", "选附件")
-        await choose()
-        assert await field.evaluate("e => e.files[0].text()") == "abc"
+        with pytest.raises(ToolError) as err:
+            await choose()
+        assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+        assert await field.evaluate("e => e.files.length") == 0
 
 
 @pytest.mark.asyncio
@@ -1342,3 +1345,82 @@ async def test_cdp_image_name_blocks_high_risk_button(controlled_browser, action
             await ext.click_ref(ref)
     assert not await ext._page.evaluate("window.hit")
     assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+
+
+@pytest.mark.parametrize("action", ["click", "key"])
+async def test_cdp_target_frame_redirect_after_action(controlled_browser, action):
+    ext = controlled_browser
+    with _fake_site() as other:
+        await ext._page.set_content('<iframe src="/frame"></iframe><iframe></iframe>')
+        frame, unrelated = ext._page.frames[1:]
+        await frame.locator("button").focus()
+        ref = _ref_for(await ext.snapshot(), "button", "帧按钮")
+        if action == "click":
+            await ext.click_ref(ref)
+        else:
+            await ext.press_key("Enter")
+        assert await frame.evaluate("window._clicked") == 1
+        await unrelated.goto(other)
+        assert ext.state == "acting"
+        wait = asyncio.create_task(ext.wait_for(text="完成", seconds=10))
+        await frame.goto(f"{guard.origin_of(ext.url)}/redirect?to={quote(other)}")
+        with pytest.raises(ToolError) as err:
+            await asyncio.wait_for(wait, timeout=2)
+        assert err.value.code == HUMAN_REQUIRED_CODE and other in err.value.message
+        assert ext.state == "waiting_human"
+
+
+@pytest.mark.parametrize("focus", ["button", "input"])
+async def test_cdp_search_form_title_risk_before_exemption(controlled_browser, focus):
+    ext = controlled_browser
+    await ext._page.set_content("""
+        <form role="search" onsubmit="event.preventDefault()">
+          <input type="search"><button title="删除" onclick="window.hit=true"></button>
+        </form>""")
+    await ext._page.locator(focus).focus()
+    await ext.snapshot()
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Enter")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not await ext._page.evaluate("window.hit")
+
+
+async def test_cdp_unrelated_file_input_in_same_document(controlled_browser):
+    ext = controlled_browser
+    await ext._page.set_content("""
+        <button onclick="window.picking=true">选附件</button><input type=file>""")
+    ref = _ref_for(await ext.snapshot(), "button", "选附件")
+    task = asyncio.create_task(ext.upload_files(ref, [("a.txt", "text/plain", b"abc")]))
+    await ext._page.wait_for_function("window.picking", timeout=3000)
+    field = ext._page.locator("input")
+    await field.click()
+    with pytest.raises(ToolError) as err:
+        await task
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert await field.evaluate("e => e.files.length") == 0
+
+
+async def test_cdp_target_frame_becomes_opaque(controlled_browser):
+    ext = controlled_browser
+    await ext._page.set_content('<iframe src="/frame"></iframe>')
+    frame = ext._page.frames[1]
+    await ext.click_ref(_ref_for(await ext.snapshot(), "button", "帧按钮"))
+    await ext._page.locator("iframe").evaluate("e => e.sandbox = 'allow-scripts'")
+    wait = asyncio.create_task(ext.wait_for(text="完成", seconds=10))
+    await frame.goto(f"{guard.origin_of(ext.url)}/page2")
+    assert await frame.evaluate("self.origin") == "null"
+    with pytest.raises(ToolError) as err:
+        await asyncio.wait_for(wait, timeout=2)
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+
+
+async def test_cdp_target_click_navigates_before_return(controlled_browser):
+    ext = controlled_browser
+    with _fake_site() as other:
+        await ext._page.set_content('<iframe src="/frame"></iframe>')
+        frame = ext._page.frames[1]
+        await frame.set_content(f'<a href="{other}/page2">继续</a>')
+        with pytest.raises(ToolError) as err:
+            await ext.click_ref(_ref_for(await ext.snapshot(), "link", "继续"))
+        assert err.value.code == HUMAN_REQUIRED_CODE and other in err.value.message
+        assert ext.state == "waiting_human"

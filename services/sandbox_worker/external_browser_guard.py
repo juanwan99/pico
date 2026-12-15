@@ -80,6 +80,18 @@ def upload_payload(files: list[tuple[str, str, bytes]]) -> list[dict[str, Any]]:
         raise ToolError("tool.invalid_arguments", "附件合计超过 25 MB")
     return payload
 
+# A page-wide chooser event alone does not identify the initiating button.
+CHOOSER_JS = """button => {
+  const binding = new AbortController();
+  let click;
+  window.addEventListener('click', event => {
+    const path = event.composedPath();
+    if (event.isTrusted && path.includes(button)) click = event;
+    else if (click?.eventPhase && path[0].matches?.('input[type=file]')) binding.file = path[0];
+  }, {capture: true, signal: binding.signal});
+  return binding;
+}"""
+
 _DEEP_JS = """function* deep(root, selector) {
   yield* root.querySelectorAll(selector);
   for (const el of root.querySelectorAll('*'))

@@ -357,7 +357,7 @@ async def test_page_dialog_outputs_mask_password_values_until_resume() -> None:
         await ext.click_ref("e2")
     for output in (str(err.value), ext.pending_dialog, *notes, pending, str(waiting_err.value)):
         assert output and secret not in output and fresh not in output
-    assert notes == ["confirm"]
+    assert notes == [ext.pending_dialog] and notes[0].startswith("confirm: ")
 
 
 @pytest.mark.asyncio
@@ -527,11 +527,22 @@ async def test_unreadable_chooser_origin_hands_off_before_set_files(monkeypatch)
         future.set_result(Chooser())
         yield SimpleNamespace(value=future)
 
+    class Binding:
+        async def evaluate(self, script):
+            assert "abort" in script
+
+        async def dispose(self):
+            page.actions.append(("dispose",))
+
+    async def bind(self, script, **kwargs):
+        return Binding()
+
+    monkeypatch.setattr(base.FakeLocator, "evaluate_handle", bind, raising=False)
     monkeypatch.setattr(page, "expect_file_chooser", expect, raising=False)
     with pytest.raises(ToolError) as err:
         await ext.upload_files("e2", [("a.txt", "text/plain", b"a")])
     assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
-    assert page.actions == [("click", "e2")]
+    assert page.actions == [("click", "e2"), ("dispose",)]
 
 
 @pytest.mark.asyncio
@@ -562,3 +573,118 @@ async def test_modified_activation_literal_keys_never_dispatch(key):
         await ext.press_key(key)
     assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
     assert not page.actions
+
+
+@pytest.mark.parametrize("when", ["observing", "watch", "release"])
+async def test_recheck_before_dispatch(monkeypatch, when):
+    ext, _, _, page = base._make_ext()
+    page.active_info = page.elements["e2"]
+    evaluate = page.evaluate
+
+    async def switch(script, arg=None):
+        if "__picoExtWatch" in script and arg == 1:
+            if when == "watch":
+                await page.goto("https://other.test/form")
+            elif when == "release":
+                ext.release_control()
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", switch)
+    if when == "observing":
+        await page.goto("https://other.test/form")
+    ext.begin_control()
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Enter")
+    assert not page.actions
+    if when == "release":
+        assert err.value.code == "external_browser.control_required"
+    else:
+        assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+
+
+@pytest.mark.parametrize("field", ["form_text", "label", "is_submit"])
+async def test_risk_reason_never_echoes_password(field):
+    ext, _, _, page = base._make_ext()
+    secret = "FormPass-1691!"
+    page.passwords = [secret]
+    info = page.elements["e2"]
+    if field == "is_submit":
+        info.update(is_submit=True, text=secret)
+    else:
+        info[field] = f"提交 {secret}"
+    page.active_info = info
+    ext.begin_control()
+    await ext.snapshot()
+    with pytest.raises(ToolError) as first:
+        await ext.press_key("Enter")
+    with pytest.raises(ToolError) as waiting:
+        await ext.click_ref("e2")
+    assert first.value.code == HUMAN_REQUIRED_CODE and not page.actions
+    assert waiting.value.code == "external_browser.waiting_human"
+    assert secret not in str(first.value) + str(waiting.value)
+
+
+@pytest.mark.parametrize("secret", ["1", "e", "e10"])
+async def test_password_mask_keeps_structured_refs(secret):
+    ext, _, _, page = base._make_ext()
+    page.passwords = [secret]
+    page.snapshot_text = f'- textbox "密码" [ref=e10]: {secret}'
+    assert f"[ref=e10]: {SECRET_MASK}" in await ext.snapshot()
+    page.passwords = []
+    page.snapshot_text = f'- button "继续" [ref=f1e10]\n- text: {secret}'
+    snap = await ext.snapshot()
+    assert "[ref=f1e10]" in snap and snap.endswith(f"{SECRET_MASK}\n</external_page>")
+
+
+@pytest.mark.parametrize("kind", ["confirm", "alert"])
+async def test_dialog_summary_gives_safe_instruction(kind):
+    ext, _, _, page = base._make_ext()
+    await ext.snapshot()
+    page.emit("dialog", base.FakeDialog(kind, "AutofillAfterSnapshot"))
+    note, = ext.take_dialogs()
+    assert note == ext.pending_dialog and kind in note
+    assert "浏览器" in note and "AutofillAfterSnapshot" not in note
+
+
+async def test_ref_like_password_in_text_is_still_secret():
+    ext, _, _, page = base._make_ext()
+    page.passwords = ["[ref=e12]"]
+    page.snapshot_text = '- textbox "密码" [ref=e10]: [ref=e12]\n- text: [ref=e12]'
+    snap = await ext.snapshot()
+    assert "[ref=e10]" in snap and "[ref=e12]" not in snap
+
+
+async def test_origin_changes_during_stamp_check(monkeypatch):
+    ext, _, _, page = base._make_ext()
+    await ext.snapshot()
+    ext.begin_control()
+    evaluate = page.evaluate
+
+    async def switch(script, arg=None):
+        if "__picoExtWatch" in script and arg == 0:
+            await page.goto("https://other.test/form")
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", switch)
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Enter")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not page.actions
+
+
+async def test_origin_changes_while_ending_internal_action(monkeypatch):
+    ext, _, _, page = base._make_ext()
+    await ext.snapshot()
+    ext.begin_control()
+    evaluate = page.evaluate
+
+    async def switch(script, arg=None):
+        if "__picoExtWatch" in script and arg == -1:
+            await page.goto("https://other.test/form")
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", switch)
+    with pytest.raises(ToolError) as err:
+        await ext.click_ref("e2")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert page.actions == [("click", "e2")]
