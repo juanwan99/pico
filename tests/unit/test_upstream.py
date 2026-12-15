@@ -966,3 +966,30 @@ async def test_llm_pass_races_unless_the_run_proxy_already_did(
     assert (await lp.llm_pass("run-box", "chat/completions", raced)).status_code == 503
     assert len(hits) == 4  # once: the run proxy in front holds the retry
     assert upstream.run_state("run-box").llm_started_at is None
+
+
+@pytest.mark.asyncio
+async def test_llm_request_ledger_keeps_wall_mono_and_outcomes() -> None:
+    upstream.reset()
+    try:
+        first = upstream.start_llm_request("run-ledger")
+        assert first is not None
+        upstream.finish_llm_request(first, "http", status=429)
+        second = upstream.start_llm_request("run-ledger")
+        assert second is not None
+        upstream.finish_llm_request(second, "ok", status=200, first_mono=1.5)
+        third = upstream.start_llm_request("run-ledger")
+        assert third is not None
+        upstream.finish_llm_request(third, "cancelled")
+        rows = upstream.llm_requests("run-ledger")
+        assert [(r["outcome"], r["status"]) for r in rows] == [
+            ("http", 429), ("ok", 200), ("cancelled", None),
+        ]
+        assert all(isinstance(r["at"], float) and isinstance(r["mono"], float) for r in rows)
+        assert rows[1]["first_mono"] == 1.5
+        assert all(r["done_mono"] is not None for r in rows)
+        assert upstream.llm_requests("other-run") == []
+        upstream.reset()
+        assert upstream.llm_requests("run-ledger") == []
+    finally:
+        upstream.reset()

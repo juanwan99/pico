@@ -76,6 +76,9 @@ def harness(special, driver, offline, monkeypatch, tmp_path):
     return NS(ops=ops, run=run, states=states, grades=grades, prompts=prompts)
 def case(doc, cid, **kw): return {**next(c for c in doc['cases'] if c['id'] == cid), **kw}
 def event(event_type, **payload): return {'type': event_type, 'payload': payload}
+def stop_evidence(kind, at, times):
+    return event('run.stop_evidence', kind=kind, at=at, request_count=len(times),
+                 requests=[{'at': t, 'mono': 0.0} for t in times])
 def evidence(report): return json.loads(next(Path(report['archive']).glob('runs/*/*/evidence.json')).read_text())
 @pytest.mark.parametrize('hit', [True, False])
 def test_cap1(harness, doc, hit):
@@ -98,7 +101,9 @@ def test_cap1(harness, doc, hit):
 def test_cap2(harness, doc, amount, points, stopped, after, ok):
     events = [event('agent.step', phase='model')]
     if amount is not None: events.append(event('run.spend', millipoints=amount))
-    if stopped: events.append(event('run.status', code='spend.stop'))
+    if stopped:
+        events.append(stop_evidence('spend', 100.0, [99.0] + [101.0 + i for i in range(after)]))
+        events.append(event('run.status', code='spend.stop'))
     events += [event('agent.step', phase='tool')]
     events += [event('agent.step', phase='model') for _ in range(after)]
     report = harness.run([case(doc, 'CAP2', events=events, points=points)])
@@ -109,7 +114,8 @@ def test_cap2(harness, doc, amount, points, stopped, after, ok):
     e = evidence(report)
     assert e['status'] == ('paused' if stopped else 'succeeded')
     assert e['billed_millipoints'] == max(amount or 0, int(Decimal(points) * 1000))
-    assert e['model_calls_after_spend_stop'] == after
+    assert e['model_calls_after_spend_stop'] == (after if stopped else None)
+    assert e['stop_evidence_ok'] is stopped
     if stopped:
         assert (e['stop_reason'], e['error_code']) == ('spend_cap', 'spend.stop')
     else:
@@ -143,20 +149,48 @@ def test_cap2_finish_amount_sources(special, tmp_path, spend, points, expected):
     assert e['billed_millipoints'] == expected
 
 @pytest.mark.parametrize('kind_key', ['type', 'kind'])
-@pytest.mark.parametrize('with_spend', [True, False])
-def test_cap2_finish_counts_from_first_marker(special, tmp_path, kind_key, with_spend):
-    model = {kind_key: 'agent.step', 'payload': {'phase': 'model'}}
-    stopped = {kind_key: 'run.status', 'payload': {'code': 'spend.stop'}}
-    spend = {kind_key: 'run.spend', 'payload': {'millipoints': 50015}}
-    first = [model, spend, model, stopped] if with_spend else [model, stopped, model]
-    second = [spend, stopped, model, event('agent.step', phase='tool'),
-              event('message.delta', text='done')]
-    if not with_spend: second.remove(spend)
-    (tmp_path / 'observations.json').write_text(json.dumps({
-        'one': {'events': first}, 'two': {'events': second}}))
+def test_cap2_finish_counts_from_request_ledger_not_delayed_events(special, tmp_path, kind_key):
+    def ev(kind, payload):
+        return {kind_key: kind, 'payload': payload}
+
+    # agent.step events were delayed by the failover gate and persisted after the
+    # stop marker; requests record dispatch time, including 429 and cancelled ones.
+    stopped = ev('run.stop_evidence', {
+        'kind': 'spend', 'at': 100.0, 'requests': [
+            {'at': 99.9, 'mono': 0.0, 'outcome': 'ok'},
+            {'at': 100.1, 'mono': 1.0, 'outcome': 'http', 'status': 429},
+            {'at': 100.2, 'mono': 1.2, 'outcome': 'cancelled'},
+        ]})
+    first = [ev('agent.step', {'phase': 'model'}), ev('run.spend', {'millipoints': 50015}),
+             stopped, ev('agent.step', {'phase': 'model'}), ev('run.status', {'code': 'spend.stop'})]
+    (tmp_path / 'observations.json').write_text(json.dumps({'one': {'events': first}}))
     e = {'status': 'succeeded'}
     special.finish({'id': 'CAP2'}, tmp_path, e, {'one': {'points': '50'}})
-    assert e['model_calls_after_spend_stop'] == 2
+    assert e['model_calls_after_spend_stop'] == 2 and e['stop_evidence_ok'] is True
+
+
+def test_stop_evidence_check_uses_server_cancel_time_and_fails_closed(special):
+    events = [
+        event('run.cancel_requested', at=100.0),
+        event('run.stop_evidence', kind='cancel', at=105.0, requests=[
+            {'at': 99.5, 'mono': 0.0}, {'at': 100.5, 'mono': 1.0, 'status': 504},
+            {'at': 104.9, 'mono': 5.0}]),
+    ]
+    check = special.stop_evidence_check(events)
+    assert check['ok'] is True and check['kind'] == 'cancel'
+    assert check['stop_at'] == 100.0 and check['after_count'] == 2
+    wall = [event('run.stop_evidence', kind='wall', at=50.0, requests=[
+        {'at': 49.0, 'mono': 0.0}, {'at': 51.0, 'mono': 1.0}])]
+    assert special.stop_evidence_check(wall, kind='wall')['after_count'] == 1
+    for broken in (
+        [],
+        [event('run.cancel_requested', at=100.0)],
+        [event('run.stop_evidence', kind='cancel', at=100.0, requests=[])],
+        [event('run.stop_evidence', kind='spend', at='bad', requests=[])],
+        [event('run.stop_evidence', kind='spend', at=1.0, requests=[{'at': 'bad'}])],
+        [event('run.stop_evidence', kind='spend', at=1.0, requests={})],
+    ):
+        assert special.stop_evidence_check(broken, kind='cancel' if 'cancel' in str(broken) else 'spend')['ok'] is False
 
 @pytest.mark.parametrize('points,count,ok', [('0', 3, True), ('1', 3, False), ('0', 2, False)])
 def test_cap3(harness, doc, points, count, ok):
@@ -289,7 +323,10 @@ def test_real_guard_final_snapshot(harness, driver, offline, doc, monkeypatch, c
             return grade(*args)
         c.billing, c.grade = bill, graded
     harness.ops.configure_client = configure
-    events = [event('run.status', code='wall.stop')] if cid == 'CAP1' else [event('run.spend', millipoints=50000), event('run.status', code='spend.stop')] if cid == 'CAP2' else [event('run.resume', reason='upstream')] * 3
+    events = [event('run.status', code='wall.stop')] if cid == 'CAP1' else (
+        [event('run.spend', millipoints=50000), stop_evidence('spend', 100.0, []),
+         event('run.status', code='spend.stop')]
+        if cid == 'CAP2' else [event('run.resume', reason='upstream')] * 3)
     report = harness.run([case(doc, cid, events=events, chat_elapsed=300, rounds=2)])
     assert report['ok'], evidence(report)['error_message']
     assert len(offline.clients) == len(harness.grades) == 2
