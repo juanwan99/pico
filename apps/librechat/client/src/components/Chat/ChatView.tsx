@@ -58,6 +58,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
 
   const {
     data: messagesTree = null,
+    refetch: refetchMessages,
     isLoading,
     isFetching,
   } = useGetMessagesByConvoId(
@@ -184,6 +185,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                         cancellableRunId={cancellableRunId}
                         latestMessageId={chatHelpers.latestMessageId}
                         messages={flatMessages}
+                        refetchMessages={refetchMessages}
                       />
                     </>
                   )}

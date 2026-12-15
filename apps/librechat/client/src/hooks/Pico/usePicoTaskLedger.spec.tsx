@@ -1306,6 +1306,27 @@ describe('continue across ledger updates (#1607)', () => {
     jest.useRealTimers();
   });
 
+  it('keeps live sources, steps and workspace events during terminal failure and retry', async () => {
+    const events = ['search.sources', 'agent.step', 'sandbox.session'].map((type, seq) => ({
+      id: type, run_id: run.id, seq, type, payload: {},
+    }));
+    mockedListRuns.mockResolvedValue({ runs: [{ ...run, status: 'running' }] });
+    mockedListEvents.mockResolvedValue({ events });
+    const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
+    await waitFor(() => expect(result.current.events).toEqual(events));
+    mockedListRuns.mockResolvedValue({ runs: [run] });
+    mockedListEvents.mockRejectedValue(new Error('502 unavailable'));
+    await act(async () => result.current.refresh());
+    expect(result.current.eventsStatus).toBe('error');
+    expect(result.current.statusLabel).toBeNull();
+    expect(result.current.events).toEqual(events);
+    await act(async () => result.current.retryEvents());
+    expect(result.current.events).toEqual(events);
+    mockedListRuns.mockResolvedValue({ runs: [{ ...run, id: 'other' }] });
+    await act(async () => result.current.refresh());
+    expect(result.current.events).toEqual([]);
+  });
+
   it('confirms terminal events afresh and ignores late live events from the same run', async () => {
     mockedListRuns.mockResolvedValue({ runs: [{ ...run, status: 'running' }] });
     mockedListEvents.mockResolvedValue({ events: [] });

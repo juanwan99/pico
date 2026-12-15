@@ -43,8 +43,8 @@ function TaskRunBar({
   onContinue?: () =>
     | void
     | boolean
-    | { ok: boolean; message?: string }
-    | Promise<void | boolean | { ok: boolean; message?: string }>;
+    | { ok: boolean; message: string }
+    | Promise<void | boolean | { ok: boolean; message: string }>;
   confirming?: boolean;
   confirmingLabel?: string;
 }) {
@@ -72,32 +72,17 @@ function TaskRunBar({
     setContinueFailed(null);
   }, [canContinue, completedLabel, statusLabel]);
 
-  const handleContinueOutcome = (
-    result: void | boolean | { ok: boolean; message?: string },
-  ) => {
-    if (result === false) {
-      setContinueFailed('没送出去，再点一次');
-    } else if (result && typeof result === 'object' && result.ok === false) {
-      setContinueFailed(result.message || '没送出去，再点一次');
-    }
-  };
-
-  const handleContinue = () => {
+  const handleContinue = async () => {
     if (!canContinue || continuing || rerunning || !onContinue) {
       return;
     }
     setContinueFailed(null);
-    try {
-      const result = onContinue();
-      if (result && typeof (result as Promise<unknown>).then === 'function') {
-        void (result as Promise<void | boolean | { ok: boolean; message?: string }>)
-          .then(handleContinueOutcome)
-          .catch(() => setContinueFailed('没送出去，再点一次'));
-        return;
-      }
-      handleContinueOutcome(result as void | boolean | { ok: boolean; message?: string });
-    } catch {
+    const outcome = onContinue();
+    const result = outcome instanceof Promise ? await outcome : outcome;
+    if (result === false) {
       setContinueFailed('没送出去，再点一次');
+    } else if (result && typeof result === 'object' && result.ok === false) {
+      setContinueFailed(result.message);
     }
   };
 
@@ -124,6 +109,20 @@ function TaskRunBar({
       {continueFailed}
     </span>
   ) : null;
+  const runAgain =
+    canRerun ? (
+      <button
+        type="button"
+        data-testid="task-rerun-button"
+        className="inline-flex shrink-0 items-center gap-1 rounded-full border border-black/[0.08] bg-white px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d] hover:bg-[#f3f3f3] disabled:cursor-not-allowed disabled:opacity-60 dark:bg-surface-secondary"
+        onClick={onRerun}
+        disabled={rerunning}
+        aria-busy={rerunning || undefined}
+      >
+        <PicoIcon name="refresh" size="sm" />
+        {rerunning ? '重新运行中' : '再跑一次'}
+      </button>
+    ) : null;
   const rerunSecondary =
     canRerun && canContinue ? (
       <button
@@ -256,10 +255,13 @@ function TaskRunBar({
           )}
         </div>
       ) : confirming && !canCancel ? (
-        <RunLoadingIndicator
-          label={confirmingLabel || '正在确认结果…'}
-          className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]"
-        />
+        <>
+          <RunLoadingIndicator
+            label={confirmingLabel || '正在确认结果…'}
+            className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]"
+          />
+          {runAgain}
+        </>
       ) : showSubmitting ? (
         <RunLoadingIndicator className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]" />
       ) : completedLabel ? (
@@ -268,19 +270,7 @@ function TaskRunBar({
             <PicoIcon name="check" size="sm" className="shrink-0" />
             <span className="truncate">{completedLabel}</span>
           </span>
-          {canRerun ? (
-            <button
-              type="button"
-              data-testid="task-rerun-button"
-              className="inline-flex shrink-0 items-center gap-1 rounded-full border border-black/[0.08] bg-white px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d] hover:bg-[#f3f3f3] disabled:cursor-not-allowed disabled:opacity-60 dark:bg-surface-secondary"
-              onClick={onRerun}
-              disabled={rerunning}
-              aria-busy={rerunning || undefined}
-            >
-              <PicoIcon name="refresh" size="sm" />
-              {rerunning ? '重新运行中' : '再跑一次'}
-            </button>
-          ) : null}
+          {runAgain}
         </div>
       ) : (
         <span

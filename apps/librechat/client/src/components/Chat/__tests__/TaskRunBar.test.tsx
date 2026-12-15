@@ -8,7 +8,7 @@ import type { ExtendedFile } from '~/common';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import type { PicoLedgerState } from '~/hooks/Pico/usePicoTaskLedger';
 import TaskRunBar from '../TaskRunBar';
-import { PicoChatTaskBar, runMatchesBranchTail } from '../PicoChatChrome';
+import { PicoChatTaskBar } from '../PicoChatChrome';
 
 const mockSubmitMessage = jest.fn();
 const mockFormValues = { text: '' };
@@ -44,7 +44,12 @@ jest.mock('~/Providers', () => ({
     files: mockFiles,
     latestMessageId: mockActiveReplyId,
     getMessages: () => [
-      { messageId: mockActiveReplyId, conversationId: mockConversationId, isCreatedByUser: false },
+      {
+        messageId: mockActiveReplyId,
+        conversationId: mockConversationId,
+        isCreatedByUser: false,
+        createdAt: '2026-12-14T11:01:00Z',
+      },
     ],
     conversation: { conversationId: mockConversationId },
   }),
@@ -270,7 +275,6 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     task: null,
     run: pausedRun,
     replyRun: overrides.run ?? pausedRun,
-    newerReplies: 0,
     events: [],
     artifacts: [],
     statusLabel: '先停在这里 · 到了单次时长上限',
@@ -307,6 +311,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     mockSubmitMessage.mockReturnValueOnce(undefined);
     render(
       <PicoChatTaskBar
+        refetchMessages={jest.fn()}
         isSubmitting={false}
         ledger={ledger()}
         waitingAsk={false}
@@ -340,6 +345,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     mockSubmitMessage.mockReturnValueOnce(undefined);
     render(
       <PicoChatTaskBar
+        refetchMessages={jest.fn()}
         isSubmitting={false}
         ledger={ledger()}
         waitingAsk={false}
@@ -367,8 +373,87 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     waitingAsk: false,
     canCancelTask: false,
     messages,
+    refetchMessages: jest.fn(),
     latestMessageId: branchTail.messageId,
   };
+
+  it('continues a mobile retryable failure with no imported assistant reply', async () => {
+    const task = {
+      id: pausedRun.task_id,
+      title: '手机任务',
+      source: 'mobile',
+      conversation_id: 'convo-1',
+    };
+    const run = { ...pausedRun, status: 'failed', started_at: '2026-12-14T11:00:00Z' };
+    const current = ledger({
+      task,
+      run,
+      statusLabel: '失败',
+      continueKind: 'retryable',
+      events: [
+        {
+          id: 'err',
+          run_id: run.id,
+          seq: 1,
+          type: 'run.status',
+          payload: { status: 'failed', retryable: true },
+        },
+      ],
+    });
+    render(<PicoChatTaskBar {...base} ledger={current} />);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('task-continue-button'));
+    });
+    expect(current.verifyContinueRun).toHaveBeenCalledWith(run.id);
+    expect(mockSubmitMessage).toHaveBeenCalledWith(expect.objectContaining({ text: '继续' }));
+  });
+
+  it('refreshes an undated SSE tail when another tab pauses a new run', async () => {
+    const refetchMessages = jest.fn();
+    const stale = [messages[0], { ...branchTail, createdAt: undefined }];
+    const props = { ...base, messages: stale, refetchMessages };
+    const { rerender } = render(<PicoChatTaskBar {...props} ledger={ledger()} />);
+    const other = ledger({
+      run: { ...pausedRun, id: 'other', started_at: '2026-12-14T11:00:00Z' },
+    });
+    refetchMessages.mockClear();
+    rerender(<PicoChatTaskBar {...props} ledger={other} />);
+    expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
+    expect(refetchMessages).toHaveBeenCalledTimes(1);
+    const newer = { ...branchTail, messageId: 'new', createdAt: '2026-12-14T11:01:00Z' };
+    const refreshed = { ...props, messages: [...messages, newer], ledger: other };
+    rerender(<PicoChatTaskBar {...refreshed} />);
+    expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
+    mockActiveReplyId = newer.messageId;
+    rerender(<PicoChatTaskBar {...refreshed} latestMessageId={newer.messageId} />);
+    await act(async () => {
+      fireEvent.click(screen.getByTestId('task-continue-button'));
+    });
+    expect(mockSubmitMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('never asks to resend an accepted continue when draft storage is full', async () => {
+    mockFormValues.text = '待发文字';
+    render(<PicoChatTaskBar {...base} ledger={ledger()} />);
+    const error = new DOMException('quota', 'QuotaExceededError');
+    const report = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const save = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw error;
+    });
+    try {
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('task-continue-button'));
+      });
+      expect(mockSubmitMessage).toHaveBeenCalledTimes(1);
+      expect(screen.queryByText('没送出去，再点一次')).not.toBeInTheDocument();
+      expect(mockFormValues.text).toBe('待发文字');
+      expect(report).toHaveBeenCalledWith(error);
+      expect(screen.getByRole('alert')).toHaveTextContent('已发送，草稿保存失败');
+    } finally {
+      save.mockRestore();
+      report.mockRestore();
+    }
+  });
 
   it.each(['pause', 'retryable'] as const)(
     'matches only the active SSE reply without createdAt (%s)',
@@ -383,7 +468,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
       };
       const history = [
         { ...messages[0], parentMessageId: String(Constants.NO_PARENT) },
-        branchTail,
+        { ...branchTail, createdAt: '2026-12-14T09:59:30Z' },
         reply,
       ];
       const current = ledger(
@@ -395,17 +480,21 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
               continueKind: kind,
             },
       );
-      const view = (sibling: number) => (
+      const refetchMessages = jest.fn();
+      const view = (sibling: number, saved = false) => (
         <PicoChatTaskBar
           {...base}
           ledger={current}
-          messages={history}
+          refetchMessages={refetchMessages}
+          messages={saved ? [history[0], history[1], { ...reply, createdAt: branchTail.createdAt }] : history}
           latestMessageId={selectActiveBranchTail(history, 'convo-1', () => sibling)?.messageId}
         />
       );
       const { rerender } = render(view(0));
+      expect(refetchMessages).toHaveBeenCalledTimes(1);
+      rerender(view(0, true));
       expect(screen.getByTestId('task-continue-button')).toBeEnabled();
-      rerender(view(1));
+      rerender(view(1, true));
       expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
     },
   );
@@ -436,7 +525,6 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     const current = ledger({
       run: { ...source, id: 'retry', status: 'failed', started_at: '2026-12-14T12:00:00Z' },
       replyRun: source,
-      newerReplies: 1,
       continueKind: 'retryable',
       statusLabel: '失败',
     });
@@ -545,6 +633,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     const verifyContinueRun = jest.fn().mockResolvedValue('stale');
     render(
       <PicoChatTaskBar
+        refetchMessages={jest.fn()}
         isSubmitting={false}
         ledger={ledger({ verifyContinueRun })}
         waitingAsk={false}
@@ -565,6 +654,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     const verifyContinueRun = jest.fn().mockResolvedValue('error');
     render(
       <PicoChatTaskBar
+        refetchMessages={jest.fn()}
         isSubmitting={false}
         ledger={ledger({ verifyContinueRun })}
         waitingAsk={false}
@@ -592,6 +682,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     ];
     render(
       <PicoChatTaskBar
+        refetchMessages={jest.fn()}
         isSubmitting={false}
         ledger={ledger()}
         waitingAsk={false}
@@ -603,10 +694,11 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
   });
 
-  it('hides completed and rerun while terminal events are still loading or failed', () => {
+  it('keeps rerun while terminal events are loading or failed without announcing success', () => {
     const loadingLedger = ledger({ statusLabel: null, continueKind: null, eventsStatus: 'loading' });
     const { rerender } = render(
       <PicoChatTaskBar
+        refetchMessages={jest.fn()}
         isSubmitting={false}
         ledger={loadingLedger}
         waitingAsk={false}
@@ -617,11 +709,13 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     );
     expect(screen.getByTestId('task-run-bar')).toHaveTextContent('正在确认结果…');
     expect(screen.queryByText('已完成')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('task-rerun-button')).not.toBeInTheDocument();
+    expect(screen.getByTestId('task-rerun-button')).toHaveTextContent('再跑一次');
 
+    const rerunFailedRun = jest.fn();
     const retryEvents = jest.fn();
     rerender(
       <PicoChatTaskBar
+        refetchMessages={jest.fn()}
         isSubmitting={false}
         ledger={ledger({
           statusLabel: null,
@@ -629,6 +723,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
           eventsStatus: 'error',
           eventsError: '任务结果读取失败，请重试',
           retryEvents,
+          rerunFailedRun,
         })}
         waitingAsk={false}
         canCancelTask={false}
@@ -641,6 +736,8 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     );
     expect(screen.queryByText('已完成')).not.toBeInTheDocument();
     expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '再跑一次' }));
+    expect(rerunFailedRun).toHaveBeenCalledWith(pausedRun.id);
     fireEvent.click(screen.getByTestId('task-events-retry'));
     expect(retryEvents).toHaveBeenCalledTimes(1);
   });
@@ -648,6 +745,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
   it('does not render continue while a task or stream is active', () => {
     const { rerender } = render(
       <PicoChatTaskBar
+        refetchMessages={jest.fn()}
         isSubmitting
         ledger={ledger()}
         waitingAsk={false}
@@ -660,6 +758,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
 
     rerender(
       <PicoChatTaskBar
+        refetchMessages={jest.fn()}
         isSubmitting={false}
         ledger={ledger({ continueKind: null, statusLabel: '已完成' })}
         waitingAsk={false}
@@ -670,24 +769,18 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     );
     expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
   });
-});
 
-describe('runMatchesBranchTail (#1607)', () => {
-  const run = {
-    id: 'run-pause',
-    task_id: 'task-1',
-    status: 'succeeded',
-    started_at: '2026-12-14T10:00:00',
-    ended_at: '2026-12-14T10:05:00',
-  };
-
-  it('requires a matching reply ID and rejects stale persisted replies', () => {
-    const reply = { messageId: 'a1', isCreatedByUser: false };
-    expect(runMatchesBranchTail(run, reply, 'a1')).toBe(true);
-    expect(runMatchesBranchTail(run, reply, 'other')).toBe(false);
-    expect(runMatchesBranchTail(run, { ...reply, isCreatedByUser: true }, 'a1')).toBe(false);
-    expect(runMatchesBranchTail(run, { ...reply, createdAt: '2026-12-14T09:30:00Z' }, 'a1')).toBe(
-      false,
+  it('requires a persisted assistant reply for a desktop run with a UTC start', () => {
+    const current = ledger({ run: { ...pausedRun, started_at: '2026-12-14T10:00:00' } });
+    const { rerender } = render(<PicoChatTaskBar {...base} ledger={current} />);
+    expect(screen.getByTestId('task-continue-button')).toBeEnabled();
+    rerender(
+      <PicoChatTaskBar
+        {...base}
+        ledger={current}
+        messages={[{ ...branchTail, isCreatedByUser: true }]}
+      />,
     );
+    expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
   });
 });

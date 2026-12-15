@@ -1,9 +1,8 @@
-import { useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
 import { useRecoilValue } from 'recoil';
 import { Constants, LocalStorageKeys, type TMessage } from 'librechat-data-provider';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import type { PicoLedgerState } from '~/hooks/Pico/usePicoTaskLedger';
-import type { PicoRun } from '~/data-provider/pico/api';
 import { useSubmitMessage } from '~/hooks';
 import { useChatContext, useChatFormContext } from '~/Providers';
 import store from '~/store';
@@ -17,8 +16,6 @@ import TaskRunBar from './TaskRunBar';
 
 type TaskRunBarProps = ComponentProps<typeof TaskRunBar>;
 
-const ACTIVE_RUN_STATUSES = new Set(['queued', 'running', 'preparing']);
-
 function parseRunTimestamp(raw?: string | null): number | null {
   const value = String(raw ?? '').trim();
   if (!value) {
@@ -29,37 +26,26 @@ function parseRunTimestamp(raw?: string | null): number | null {
   return Number.isNaN(parsed) ? null : parsed;
 }
 
-/**
- * SSE appends the reply without createdAt. Compare the selected branch's
- * tail ID with the reply in the flat history, including regenerated siblings.
- * A persisted timestamp can also rule out an out-of-date message cache.
- */
-export function runMatchesBranchTail(
-  run: PicoRun | null | undefined,
-  tail:
-    | { messageId?: string | null; isCreatedByUser?: boolean; createdAt?: string | null }
-    | null
-    | undefined,
-  replyId: string | undefined,
-): boolean {
-  if (
-    !run ||
-    !tail?.messageId ||
-    tail.messageId !== replyId ||
-    ACTIVE_RUN_STATUSES.has(run.status) ||
-    tail.isCreatedByUser !== false
-  ) {
-    return false;
+function replyForTask(messages: TMessage[] | null | undefined, ledger: PicoLedgerState) {
+  const { task, run, replyRun } = ledger;
+  // The mobile bridge skips failures without a body. Continue from the
+  // conversation tail where the bridge would have attached the next turn.
+  if (task && 'source' in task && task.source === 'mobile' && run?.status === 'failed') {
+    return messages?.at(-1);
   }
-  const runStarted = parseRunTimestamp(run.started_at);
-  const tailCreated = parseRunTimestamp(tail.createdAt);
-  return tailCreated == null || runStarted == null || tailCreated >= runStarted;
-}
-
-// Flat history is in reply order. A rerun doesn't append a message.
-function replyForTask(messages: TMessage[] | null | undefined, newerReplies: number) {
-  const replies = messages?.filter((message) => !message.isCreatedByUser);
-  return replies?.[replies.length - 1 - newerReplies];
+  // History is ordered by creation. Ledger-only retries have no new reply,
+  // so match the first persisted assistant message after the original start.
+  const started = parseRunTimestamp(replyRun?.started_at);
+  if (started == null) {
+    return;
+  }
+  return messages?.find((message) => {
+    if (message.isCreatedByUser !== false) {
+      return false;
+    }
+    const created = parseRunTimestamp(message.createdAt);
+    return created != null && created >= started;
+  });
 }
 
 function TaskRunBarWithContinue({
@@ -86,11 +72,11 @@ function TaskRunBarWithContinue({
 
   const handleContinue = async () => {
     if (continuingRef.current || continuing || props.rerunning) {
-      return false;
+      return;
     }
     const runId = ledger.run?.id;
     if (!runId) {
-      return false;
+      return;
     }
     continuingRef.current = true;
     setContinuing(true);
@@ -105,7 +91,7 @@ function TaskRunBarWithContinue({
       if (verdict === 'error') {
         return { ok: false, message: '暂时无法确认任务最新状态，请稍后重试' };
       }
-      const reply = replyForTask(getMessages(), ledger.newerReplies);
+      const reply = replyForTask(getMessages(), ledger);
       if (
         !reply ||
         reply.messageId !== latestMessageId ||
@@ -129,11 +115,15 @@ function TaskRunBarWithContinue({
       // useAutoSave switches both drafts to PENDING_CONVO during the
       // stream and migrates them back after SSE clears the old keys.
       if (composer.current.saveDrafts) {
-        // Transfer even one character: setDraft treats it as an empty edit.
         const pending = Constants.PENDING_CONVO;
-        localStorage.setItem(LocalStorageKeys.TEXT_DRAFT + pending, encodeBase64(draft));
         const fileIds = Array.from(composer.current.files.keys());
-        localStorage.setItem(LocalStorageKeys.FILES_DRAFT + pending, JSON.stringify(fileIds));
+        try {
+          localStorage.setItem(LocalStorageKeys.TEXT_DRAFT + pending, encodeBase64(draft));
+          localStorage.setItem(LocalStorageKeys.FILES_DRAFT + pending, JSON.stringify(fileIds));
+        } catch (error) {
+          console.error(error);
+          return { ok: false, message: '已发送，草稿保存失败' };
+        }
       }
     } finally {
       continuingRef.current = false;
@@ -151,6 +141,7 @@ export function PicoChatTaskBar({
   cancellableRunId,
   latestMessageId,
   messages,
+  refetchMessages,
 }: {
   isSubmitting: boolean;
   ledger: PicoLedgerState;
@@ -159,23 +150,24 @@ export function PicoChatTaskBar({
   cancellableRunId?: string;
   latestMessageId?: string | null;
   messages?: TMessage[] | null;
+  refetchMessages: () => void;
 }) {
-  const branchTail = latestMessageId
-    ? (messages ?? []).find((message) => message.messageId === latestMessageId) ?? null
-    : null;
-  const reply = ledger.continueKind ? replyForTask(messages, ledger.newerReplies) : null;
-  const branchMatches = runMatchesBranchTail(ledger.replyRun, branchTail, reply?.messageId);
+  const continueRunId = !canCancelTask && ledger.continueKind ? ledger.run?.id : null;
+  // A local SSE tail has no createdAt and can belong to a previous turn
+  // when another tab advanced the ledger. Reconcile through ChatView's query.
+  useEffect(() => {
+    if (continueRunId) {
+      void refetchMessages();
+    }
+  }, [continueRunId, refetchMessages]);
+
+  const reply = continueRunId ? replyForTask(messages, ledger) : null;
   const runStatus = ledger.run?.status || '';
   const confirming = runStatus === 'succeeded' && ledger.eventsStatus !== 'loaded';
   const showEventsError =
     (runStatus === 'succeeded' || runStatus === 'failed') &&
     ledger.eventsStatus === 'error';
-  const canContinue =
-    !canCancelTask &&
-    !confirming &&
-    ledger.eventsStatus !== 'error' &&
-    Boolean(ledger.continueKind) &&
-    branchMatches;
+  const canContinue = Boolean(reply?.messageId && reply.messageId === latestMessageId);
   const completedLabel =
     // Terminal ledger labels always surface (even if stream isSubmitting).
     ledger.statusLabel &&
@@ -193,9 +185,7 @@ export function PicoChatTaskBar({
     canCancel: canCancelTask,
     cancelling: ledger.cancelling,
     onCancel: () => void ledger.cancelRun(cancellableRunId),
-    canRerun:
-      ['failed', 'cancelled'].includes(runStatus) ||
-      (runStatus === 'succeeded' && ledger.eventsStatus === 'loaded'),
+    canRerun: ['failed', 'succeeded', 'cancelled'].includes(runStatus),
     rerunning: ledger.rerunning,
     onRerun: () => void ledger.rerunFailedRun(ledger.run?.id),
     confirming,
@@ -210,7 +200,7 @@ export function PicoChatTaskBar({
     <>
       {canContinue ? (
         <TaskRunBarWithContinue
-          key={`${branchTail?.conversationId}:${latestMessageId}:${ledger.run?.id}`}
+          key={`${reply?.conversationId}:${latestMessageId}:${ledger.run?.id}`}
           {...taskRunBarProps}
           ledger={ledger}
         />

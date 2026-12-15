@@ -35,7 +35,6 @@ export type PicoLedgerState = {
   run: PicoRun | null;
   /** A ledger-only retry still belongs to the original chat reply. */
   replyRun: PicoRun | null;
-  newerReplies: number;
   events: PicoRunEvent[];
   artifacts: PicoArtifact[];
   statusLabel: string | null;
@@ -678,7 +677,7 @@ export function usePicoTaskLedger(
 ): PicoLedgerState {
   const [task, setTask] = useState<PicoTask | null>(null);
   const [run, setRun] = useState<PicoRun | null>(null);
-  const [reply, setReply] = useState<{ run: PicoRun | null; newer: number } | null>(null);
+  const [replyRun, setReplyRun] = useState<PicoRun | null>(null);
   const [events, setEvents] = useState<PicoRunEvent[]>([]);
   const [eventsStatus, setEventsStatus] = useState<EventsLoadStatus>('idle');
   const [eventsError, setEventsError] = useState<string | null>(null);
@@ -708,17 +707,20 @@ export function usePicoTaskLedger(
   taskRef.current = task;
 
   const refresh = useCallback(() => setTick((n) => n + 1), []);
-  const resetEvents = useCallback((status: 'idle' | 'loading') => {
+  const beginEventPhase = useCallback((status: 'idle' | 'loading') => {
     eventsStateRef.current = { status };
-    setReply(null);
-    setEvents([]);
     setEventsStatus(status);
     setEventsError(null);
   }, []);
+  const resetEvents = useCallback((status: 'idle' | 'loading') => {
+    setReplyRun(null);
+    setEvents([]);
+    beginEventPhase(status);
+  }, [beginEventPhase]);
   const retryEvents = useCallback(() => {
-    resetEvents('loading');
+    beginEventPhase('loading');
     refresh();
-  }, [refresh, resetEvents]);
+  }, [refresh, beginEventPhase]);
   const verifyContinueRun = useCallback(
     async (runId?: string): Promise<ContinueVerifyResult> => {
       const current = runRef.current;
@@ -1042,8 +1044,7 @@ export function usePicoTaskLedger(
         setArtifacts(merged);
         const nextRun = mergePolledRun(runRef.current, preferred.run);
         // A live snapshot cannot confirm a terminal result, even for the same run.
-        const runChanged =
-          runRef.current?.id !== nextRun?.id || isActiveRun(runRef.current) !== isActiveRun(nextRun);
+        const previousRun = runRef.current;
         runRef.current = nextRun;
         setRun(nextRun);
         recoveryDeadlineRef.current = 0;
@@ -1054,8 +1055,10 @@ export function usePicoTaskLedger(
           }
           return;
         }
-        if (runChanged) {
+        if (previousRun?.id !== nextRun.id) {
           resetEvents('loading');
+        } else if (isActiveRun(previousRun) !== isActiveRun(nextRun)) {
+          beginEventPhase('loading');
         }
         // Tail polls may overlap. Only a request made for this exact run
         // and phase can publish events or report a failure.
@@ -1075,8 +1078,7 @@ export function usePicoTaskLedger(
             const source = preferred.runs.find((item) => item.id === sourceId);
             original = source ? preferred.runs[preferred.runs.length - 1] : null;
           }
-          const newer = tasks.slice(0, tasks.indexOf(preferred.task)).filter((t) => t.latest_run);
-          setReply({ run: original, newer: newer.length });
+          setReplyRun(original);
           setEvents(currentEvents);
           phase.status = 'loaded';
           setEventsStatus('loaded');
@@ -1112,7 +1114,7 @@ export function usePicoTaskLedger(
     return () => {
       cancelled = true;
     };
-  }, [conversationId, tick, isSubmitting, resetEvents]);
+  }, [conversationId, tick, isSubmitting, resetEvents, beginEventPhase]);
 
   // Live run: poll. Finished chat: short artifact tail. Not 30s of 2s traffic.
   useEffect(() => {
@@ -1152,8 +1154,7 @@ export function usePicoTaskLedger(
   return {
     task,
     run,
-    replyRun: reply?.run ?? null,
-    newerReplies: reply?.newer ?? 0,
+    replyRun,
     events,
     artifacts,
     statusLabel: computeRunStatusLabel(run, isSubmitting, artifacts, events, { eventsStatus }),
