@@ -2,12 +2,18 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
-import type { PicoArtifact, PicoRunEvent } from '~/data-provider/pico/api';
+import type { PicoArtifact, PicoRun, PicoRunEvent } from '~/data-provider/pico/api';
 
 let mockChatConvoId: string | undefined;
 let mockMessages: TMessage[] = [];
 let mockLedgerEvents: PicoRunEvent[] = [];
 let mockLedgerArtifacts: PicoArtifact[] = [];
+let mockRun: PicoRun | null = null;
+let mockSubmission: {
+  conversation: { conversationId: string };
+  clientRequestId?: string;
+  resumeStreamId?: string;
+} | null;
 let mockCompact = false;
 
 const mockPanelRender = jest.fn();
@@ -19,7 +25,8 @@ jest.mock('@librechat/client', () => ({
 jest.mock('~/utils', () => ({ cn: jest.requireActual('~/utils/cn').default }));
 
 jest.mock('recoil', () => ({
-  useRecoilValue: () => false,
+  useRecoilValue: (key: string) =>
+    key === 'submissionByIndex' ? mockSubmission : key === 'isSubmittingFamily' && !!mockSubmission,
 }));
 
 jest.mock('react-hook-form', () => ({
@@ -66,7 +73,7 @@ jest.mock('~/hooks/Pico/usePicoTaskLedger', () => ({
   processStepLines: () => [],
   usePicoTaskLedger: () => ({
     task: null,
-    run: null,
+    run: mockRun,
     events: mockLedgerEvents,
     artifacts: mockLedgerArtifacts,
     statusLabel: null,
@@ -176,6 +183,8 @@ describe('ChatView auto-open result panel (#1495)', () => {
     mockMessages = [];
     mockLedgerEvents = [];
     mockLedgerArtifacts = [];
+    mockRun = null;
+    mockSubmission = null;
     mockCompact = false;
     Object.defineProperty(window, 'matchMedia', {
       writable: true,
@@ -211,6 +220,53 @@ describe('ChatView auto-open result panel (#1495)', () => {
     expect(mockPanelRender).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId('result-panel-toggle'));
     expect(screen.getByTestId('result-panel-stub')).toHaveAttribute('data-convo', otherId);
+  });
+
+  it.each(['file', 'browser'])('opens the first %s of a follow-up while B still shows the previous run', (kind) => {
+    renderChat();
+    const conversation = { conversationId: otherId };
+    mockChatConvoId = otherId;
+    mockMessages = [{ ...userTurn, ...conversation, text: '你好' }];
+    mockRun = { id: 'old', task_id: 'task-1', status: 'running' };
+    const update = () => fireEvent.click(screen.getByText('会话 B'));
+    update();
+
+    // ask() creates a fresh request for both manual and queue-drained turns.
+    mockSubmission = { conversation, clientRequestId: 'follow-up' };
+    mockMessages = [...mockMessages, { ...mockMessages[0], messageId: 'u2', text: '继续整理' }];
+    update();
+    expect(screen.queryByTestId('result-panel-stub')).not.toBeInTheDocument();
+    // A fast response can end the stream before the next ledger poll.
+    if (kind === 'browser') {
+      mockSubmission = null;
+      update();
+      mockLedgerEvents = [sandboxEvent];
+    } else {
+      mockLedgerArtifacts = [
+        { id: 'file', run_id: sandboxEvent.run_id, kind: 'doc', title: '周报.docx' },
+      ];
+    }
+    mockRun = {
+      id: sandboxEvent.run_id,
+      task_id: 'task-2',
+      status: kind === 'browser' ? 'succeeded' : 'running',
+    };
+    update();
+    expect(screen.getByTestId('result-panel-stub')).toHaveAttribute('data-convo', otherId);
+  });
+
+  it('does not count a resumed stream as a new submission when the ledger reselects a finished run', () => {
+    renderChat();
+    mockChatConvoId = otherId;
+    mockMessages = [{ ...userTurn, conversationId: otherId, text: '你好' }];
+    mockRun = { id: 'old', task_id: 'task-1', status: 'running' };
+    fireEvent.click(screen.getByText('会话 B'));
+    mockSubmission = { conversation: { conversationId: otherId }, resumeStreamId: otherId };
+    fireEvent.click(screen.getByText('会话 B'));
+    mockRun = { id: sandboxEvent.run_id, task_id: 'task-2', status: 'succeeded' };
+    mockLedgerEvents = [sandboxEvent];
+    fireEvent.click(screen.getByText('会话 B'));
+    expect(screen.queryByTestId('result-panel-stub')).not.toBeInTheDocument();
   });
 
   it('does not render the old panel while B is loading with the previous ledger', () => {

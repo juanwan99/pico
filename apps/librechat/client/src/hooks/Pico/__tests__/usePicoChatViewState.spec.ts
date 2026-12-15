@@ -29,6 +29,7 @@ let mockChangeListener: ((event: MediaQueryListEvent) => void) | null = null;
 
 jest.mock('~/data-provider/pico/api', () => ({
   cancelPicoRun: jest.fn(),
+  rebindConversation: jest.fn(),
   listPicoTasks: jest.fn(),
   listPicoTaskRuns: jest.fn(),
   getPicoTask: jest.fn(),
@@ -250,6 +251,30 @@ describe('usePicoChatViewState', () => {
       expect(result.current.showResultPanel).toBe(true);
     });
 
+    it.each([true, false])(
+      'tracks deliveries after a failed attachment rebind (existing task: %s)',
+      async (existing) => {
+        sessionStorage.setItem('pico:pendingConvo', 'pending_draft');
+        api.rebindConversation.mockRejectedValue(new Error('502'));
+        api.listPicoTasks.mockResolvedValue({ tasks: existing ? [task] : [] });
+        api.listPicoTaskRuns.mockResolvedValue({ runs: [currentRun] });
+        api.getPicoTask.mockResolvedValue({ task, artifacts: [currentFile] });
+        api.listPicoRunEvents.mockResolvedValue({ events: [] });
+        const result = await switchToB();
+        sessionStorage.removeItem('pico:pendingConvo');
+        expect(api.rebindConversation).toHaveBeenCalledWith('pending_draft', otherId);
+        expect(result.current.ledger.error).toContain('附的文件');
+        expect(result.current.ledger.artifacts).toEqual(existing ? [currentFile] : []);
+        expect(result.current.showResultPanel).toBe(false);
+
+        api.listPicoTasks.mockResolvedValue({ tasks: [task] });
+        api.getPicoTask.mockResolvedValue({ task, artifacts: [{ ...currentFile, id: 'revision' }] });
+        await act(async () => result.current.ledger.refresh());
+        expect(result.current.ledger.error).toContain('附的文件');
+        expect(result.current.showResultPanel).toBe(true);
+      },
+    );
+
     it('baselines events when the first failed event request recovers', async () => {
       api.listPicoRunEvents.mockRejectedValue(new Error('502'));
       const result = await switchToB();
@@ -331,6 +356,33 @@ describe('usePicoChatViewState', () => {
     rerender(otherArgs('做份课表'));
     expect(result.current.showResultPanel).toBe(false);
   });
+
+  it.each(['browser', 'removed file', 'retained file'])(
+    'checks the pending %s after another plain turn on compact B',
+    (kind) => {
+      mockMatches = true;
+      const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+      const history = kind === 'removed file' ? [previousFile] : [];
+      const start = { ...session, id: 'start', seq: 1, type: 'run.status', payload: {} };
+      mockLedger = ledger({ run: currentRun, artifacts: history, events: [start] });
+      rerender(otherArgs());
+      mockLedger = ledger({
+        run: { ...currentRun, status: 'succeeded' },
+        events: kind === 'browser' ? [start, session] : [start],
+        artifacts: kind === 'browser' ? [] : [currentFile],
+      });
+      rerender(otherArgs());
+      expect(result.current.showResultPanel).toBe(false);
+
+      mockLedger = ledger({
+        run: { id: 'chat', task_id: 'plain', status: 'succeeded' },
+        artifacts: kind === 'retained file' ? [currentFile] : history,
+      });
+      rerender(otherArgs('谢谢'));
+      act(() => mockChangeListener?.({ matches: false } as MediaQueryListEvent));
+      expect(result.current.showResultPanel).toBe(kind === 'retained file');
+    },
+  );
 
   it('does not reopen a compact delivery already viewed manually', () => {
     mockMatches = true;
@@ -529,6 +581,16 @@ describe('usePicoChatViewState', () => {
 
     rerender({ value: args });
     expect(result.current.resultOpen).toBe(false);
+    expect(result.current.showResultPanel).toBe(false);
+  });
+
+  it('keeps the initial chat closed when only the submission changes', () => {
+    mockLedger = ledger({ run: currentRun, artifacts: [currentFile] });
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    expect(result.current.showResultPanel).toBe(true);
+    act(() => result.current.setResultOpen(false));
+    const followUp = { ...baseArgs({ isSubmitting: true }), clientRequestId: 'follow-up' };
+    rerender(followUp);
     expect(result.current.showResultPanel).toBe(false);
   });
 
