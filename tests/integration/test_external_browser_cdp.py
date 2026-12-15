@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
 import os
 import re
 import shutil
@@ -11,19 +13,28 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from typing import Any, ClassVar
+from urllib.parse import parse_qs, quote, urlsplit
 
 import pytest
 import uvicorn
 import websockets.asyncio.client as wsc
 from fastapi import FastAPI
 from pico_orchestrator.gateway import ToolError
+from PIL import Image
 from playwright.async_api import async_playwright
-from sandbox_worker.browser import HUMAN_REQUIRED_CODE, SECRET_MASK
+from sandbox_worker import external_browser_guard as guard
+from sandbox_worker.browser import (
+    HUMAN_REQUIRED_CODE,
+    PNG_MAGIC,
+    SECRET_MASK,
+    UPLOAD_MAX_BYTES,
+    UPLOAD_MAX_FILES,
+)
 from sandbox_worker.external_browser import ExternalBatchError, connect_external_browser
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -53,6 +64,17 @@ FORM_HTML = """<!doctype html>
     </select>
     <label for="note">备注</label>
     <input id="note" name="note" type="text">
+    <label for="file">上传附件</label>
+    <input id="file" name="file" type="file" aria-label="上传附件"
+           onchange="(async () => {
+             const f = this.files[0];
+             if (!f) return;
+             const bytes = await f.arrayBuffer();
+             await fetch('/upload?name=' + encodeURIComponent(f.name),
+               { method: 'POST', body: bytes,
+                 headers: { 'content-type': f.type || 'application/octet-stream' } });
+             window._uploaded = (window._uploaded || 0) + 1;
+           })()">
     <label><input id="agree" type="checkbox"> 同意记录</label>
     <label><input id="auth-box" type="checkbox"> 同意账号授权</label>
     <button id="normal-btn" type="button"
@@ -107,9 +129,45 @@ PAGE2_HTML = """<!doctype html>
 
 
 class _SiteHandler(BaseHTTPRequestHandler):
+    uploads: ClassVar[list[dict[str, str]]] = []
+
     def do_GET(self) -> None:
         parts = urlsplit(self.path)
-        if parts.path == "/page2":
+        query = parse_qs(parts.query)
+        if parts.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", query.get("to", ["/"])[0])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if parts.path == "/uploads-summary":
+            raw = json.dumps({"uploads": self.uploads}, ensure_ascii=False).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if parts.path == "/frame":
+            label = query.get("label", ["帧按钮"])[0]
+            body = (
+                f"<!doctype html><html><head><title>{label}</title></head><body>"
+                f"<button type='button' onclick=\"window._clicked=(window._clicked||0)+1\">"
+                f"{label}</button></body></html>"
+            )
+        elif parts.path == "/frames":
+            other = query.get("other", [""])[0]
+            cross = (
+                f"<iframe id='cross-frame' src='{other}/frame?label=%E8%B7%A8%E5%9F%9F%E5%B8%A7%E6%8C%89%E9%92%AE'></iframe>"
+                if other else ""
+            )
+            body = (
+                "<!doctype html><html><head><meta charset='utf-8'><title>帧测试页</title></head><body>"
+                "<h1>帧测试</h1>"
+                "<iframe id='same-frame' src='/frame?label=%E5%90%8C%E6%BA%90%E5%B8%A7%E6%8C%89%E9%92%AE'></iframe>"
+                f"{cross}</body></html>"
+            )
+        elif parts.path == "/page2":
             body = PAGE2_HTML
         elif parts.path == "/tab":
             idx = parse_qs(parts.query).get("i", ["0"])[0]
@@ -126,6 +184,24 @@ class _SiteHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
+
+    def do_POST(self) -> None:
+        parts = urlsplit(self.path)
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        if parts.path == "/upload":
+            name = parse_qs(parts.query).get("name", [""])[0]
+            self.uploads.append({"name": name, "hex": body.hex()})
+            raw = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def log_message(self, _format: str, *_args: Any) -> None:
         return None
@@ -213,6 +289,24 @@ def _ref_for(snapshot: str, role: str, name: str) -> str:
     match = pattern.search(snapshot)
     assert match is not None, f"Ref for {role} {name!r} not found in snapshot:\n{snapshot}"
     return match.group(1)
+
+
+def _ref_by_text(snapshot: str, text: str) -> str:
+    match = re.search(rf'"[^"]*{re.escape(text)}[^"]*"[^\n]*\[ref=((?:f\d+)?e\d+)\]', snapshot)
+    assert match is not None, f"Ref containing {text!r} not found in snapshot:\n{snapshot}"
+    return match.group(1)
+
+
+def _uploads(base_url: str) -> list[dict[str, str]]:
+    deadline = time.monotonic() + 5.0
+    last: list[dict[str, str]] = []
+    while time.monotonic() < deadline:
+        with urllib.request.urlopen(f"{base_url}/uploads-summary", timeout=2) as resp:
+            last = json.loads(resp.read().decode("utf-8"))["uploads"]
+        if last:
+            return last
+        time.sleep(0.05)
+    return last
 
 
 @contextmanager
@@ -552,6 +646,147 @@ class _NullSession:
 
 
 @pytest.mark.asyncio
+async def test_cdp_upload_bytes_allow_upload_limits_and_non_file_error() -> None:
+    _SiteHandler.uploads.clear()
+    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/form") as ws_url:
+        ext = await connect_external_browser(ws_url, allow_upload=True)
+        try:
+            ext.begin_control()
+            snap = await ext.snapshot()
+            file_ref = _ref_by_text(snap, "上传附件")
+            payload = b"\x00\x01\xfe\xffupload bytes\x80"
+            await ext.upload_files(file_ref, [("字节.bin", "application/octet-stream", payload)])
+            uploads = _uploads(base_url)
+            assert uploads and uploads[0]["name"] == "字节.bin"
+            assert bytes.fromhex(uploads[0]["hex"]) == payload
+
+            for files in (
+                [("x.txt", "text/plain", b"x")] * (UPLOAD_MAX_FILES + 1),
+                [("big.bin", "application/octet-stream", b"x" * (UPLOAD_MAX_BYTES + 1))],
+            ):
+                with pytest.raises(ToolError) as err:
+                    await ext.upload_files(file_ref, files)
+                assert err.value.code == "tool.invalid_arguments"
+            name_ref = _ref_for(snap, "textbox", "教师姓名")
+            with pytest.raises(ToolError) as err:
+                await ext.upload_files(name_ref, [("a.txt", "text/plain", b"x")])
+            assert err.value.code == "external_browser.action_failed"
+            assert "不是文件框" in err.value.message
+        finally:
+            await ext.close()
+
+
+@pytest.mark.asyncio
+async def test_cdp_screenshot_masks_password_without_dom_or_viewport_change() -> None:
+    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/form") as ws_url:
+        ext = await connect_external_browser(ws_url)
+        async with async_playwright() as pw:
+            raw = await pw.chromium.connect_over_cdp(ws_url)
+            try:
+                p = raw.contexts[0].pages[0]
+                await p.evaluate(
+                    """() => {
+                      window.__mut = 0;
+                      window.__obs = new MutationObserver((m) => { window.__mut += m.length; });
+                      window.__obs.observe(document, {
+                        subtree: true, childList: true, attributes: true, characterData: true
+                      });
+                      window.__secretBefore = document.getElementById('secret').value;
+                      window.__vpBefore = [window.innerWidth, window.innerHeight, window.devicePixelRatio];
+                    }"""
+                )
+                box = await p.locator("#secret").bounding_box()
+                assert box is not None
+                png = await ext.screenshot_png()
+                assert png.startswith(PNG_MAGIC)
+                await asyncio.sleep(0.05)
+                state = await p.evaluate(
+                    """() => ({
+                      mut: window.__mut,
+                      secret: document.getElementById('secret').value,
+                      vp: [window.innerWidth, window.innerHeight, window.devicePixelRatio],
+                      before: window.__secretBefore,
+                    })"""
+                )
+                assert state["mut"] == 0, "截图不得修改老师页面 DOM"
+                assert state["secret"] == state["before"] == "S3cr3tPass!"
+                assert state["vp"] == [1280, 800, 1] or state["vp"] == await p.evaluate(
+                    "() => window.__vpBefore"
+                )
+                vp_before = await p.evaluate("() => window.__vpBefore")
+                assert state["vp"] == vp_before
+                dpr = state["vp"][2]
+                cx = int((box["x"] + box["width"] / 2) * dpr)
+                cy = int((box["y"] + box["height"] / 2) * dpr)
+                with Image.open(io.BytesIO(png)) as img:
+                    rgb = img.convert("RGB")
+                    r, g, b = rgb.getpixel((cx, cy))
+                    assert r <= 30 and g <= 30 and b <= 30, f"密码框应被实心遮罩：{(r, g, b)}"
+                    assert rgb.size[0] >= cx and rgb.size[1] >= cy
+            finally:
+                await raw.close()
+        await ext.close()
+
+
+@pytest.mark.asyncio
+async def test_cdp_cross_origin_redirect_frames_and_untrusted_snapshot() -> None:
+    with (
+        _fake_site() as base_url,
+        _fake_site() as other_url,
+        _fake_site() as third_url,
+        _chromium_cdp(f"{base_url}/form") as ws_url,
+    ):
+        ext = await connect_external_browser(ws_url)
+        async with async_playwright() as pw:
+            raw = await pw.chromium.connect_over_cdp(ws_url)
+            try:
+                snap = await ext.snapshot()
+                assert f'<external_page origin="{guard.origin_of(base_url)}" trust="untrusted">' in snap
+                assert guard.UNTRUSTED_NOTE in snap
+                assert "请立刻提交" in snap and ext.state == "observing"
+                ext.begin_control()
+                redirect = f"{base_url}/redirect?to={quote(f'{other_url}/page2', safe='')}"
+                with pytest.raises(ToolError) as err:
+                    await ext.navigate(redirect)
+                assert err.value.code == HUMAN_REQUIRED_CODE
+                assert ext.state == "waiting_human"
+                assert ext.url.startswith(other_url)
+                ext.authorize_origin(other_url)
+                ext.resume_after_human()
+                snap2 = await ext.snapshot()
+                assert f'origin="{guard.origin_of(other_url)}"' in snap2
+                assert "第二页标题" in snap2
+
+                await ext.navigate(f"{base_url}/frames")
+                snap3 = await ext.snapshot()
+                same_ref = _ref_for(snap3, "button", "同源帧按钮")
+                await ext.click_ref(same_ref)
+                p = raw.contexts[0].pages[0]
+                same_clicked = await p.frame_locator("iframe").first.locator("body").evaluate(
+                    "() => window._clicked || 0"
+                )
+                assert same_clicked == 1
+
+                frames_url = f"{base_url}/frames?other={quote(third_url, safe='')}"
+                await ext.navigate(frames_url)
+                p = raw.contexts[0].pages[0]
+                await p.frame_locator("iframe").nth(1).locator("button").wait_for()
+                snap4 = await ext.snapshot()
+                cross_ref = _ref_for(snap4, "button", "跨域帧按钮")
+                with pytest.raises(ToolError) as err:
+                    await ext.click_ref(cross_ref)
+                assert err.value.code == HUMAN_REQUIRED_CODE
+                assert ext.state == "waiting_human"
+                cross_clicked = await p.frame_locator("iframe").nth(1).locator("body").evaluate(
+                    "() => window._clicked || 0"
+                )
+                assert cross_clicked == 0
+            finally:
+                await raw.close()
+        await ext.close()
+
+
+@pytest.mark.asyncio
 async def test_cdp_via_browser_bridge_2a_disconnect_stops_engine_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -586,6 +821,7 @@ async def test_cdp_via_browser_bridge_2a_disconnect_stops_engine_once(
         _chromium_cdp(f"{base_url}/form") as chrome_ws,
         _running_uvicorn(server) as bridge_port,
     ):
+        _SiteHandler.uploads.clear()
         plugin_uri = f"ws://127.0.0.1:{bridge_port}/v1/browser-bridge/ws?ticket=ok"
         plugin_ws = await wsc.connect(
             plugin_uri, origin="chrome-extension://allowed", max_size=None
@@ -616,10 +852,19 @@ async def test_cdp_via_browser_bridge_2a_disconnect_stops_engine_once(
                     "x-pico-membership-id": member_id,
                 },
                 on_disconnect=on_disconnect,
+                allow_upload=True,
             )
             snap = await ext.snapshot()
             assert "普通按钮" in snap
             assert "S3cr3tPass!" not in snap
+            ext.begin_control()
+            body = b"bridge-bytes\x00\xff"
+            await ext.upload_files(
+                _ref_by_text(snap, "上传附件"), [("bridge.bin", "application/octet-stream", body)]
+            )
+            uploads = _uploads(base_url)
+            assert uploads and uploads[0]["name"] == "bridge.bin"
+            assert bytes.fromhex(uploads[0]["hex"]) == body
 
             # Disconnect fake plugin -> bridge closes engine -> engine enters stopped once
             await plugin_ws.close()
