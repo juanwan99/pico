@@ -167,6 +167,9 @@ jobs:
           npm run build:data-schemas
           npm run build:client-package
 
+      - name: Build client
+        run: npm run build:client
+
       # Owner 2026-08-23 A: Pico-named client tests that are currently green.
       # Full client jest (313 suites) = 29 failed / 90 failed: zh-Hans vs
       # upstream English UI tests + stale Pico copy. Not fixed in this card.
