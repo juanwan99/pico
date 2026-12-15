@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import html
 import io
 import math
 import sys
+import traceback
+from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -394,5 +399,166 @@ async def test_frame_ref_detached_during_origin_lookup_hands_off(monkeypatch) ->
     ext.begin_control()
     with pytest.raises(ToolError) as err:
         await ext.click_ref("e2")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not page.actions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("after", [[], ["autofill-value"]])
+async def test_password_change_during_snapshot_rejects_inconsistent_read(monkeypatch, after):
+    ext, _, _, page = base._make_ext()
+    page.passwords = ["before-value"]
+
+    async def switching(**kwargs):
+        page.passwords = after
+        return '- textbox "密码": before-value'
+
+    monkeypatch.setattr(page, "aria_snapshot", switching)
+    with pytest.raises(ToolError) as err:
+        await ext.snapshot()
+    assert err.value.code == "external_browser.snapshot_failed"
+
+
+@pytest.mark.asyncio
+async def test_cached_password_is_masked_after_form_disappears():
+    ext, _, _, page = base._make_ext()
+    page.passwords = ["earlier-value"]
+    await ext.snapshot()
+    page.passwords = []
+    page.snapshot_text = "- text: earlier-value"
+    snap = await ext.snapshot()
+    assert "earlier-value" not in snap and SECRET_MASK in snap
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["move", "new", "dpr", "origin", "authorized"])
+async def test_capture_changed_page_or_password_geometry_rejects_image(monkeypatch, change):
+    png = _white_png(80, 60)
+    box = {"x": 0, "y": 0, "w": 12, "h": 5}
+    page = _ShotPage(png, {"boxes": [] if change == "new" else [box], "dpr": 1})
+    ext = ExternalBrowserPage(base.FakeBrowser([base.FakeContext([page])]))
+    if change == "authorized":
+        ext.authorize_origin("https://other.test")
+
+    async def capture(page):
+        if change in {"origin", "authorized"}:
+            page.url = "https://other.test/page"
+        elif change == "dpr":
+            page.box_result["dpr"] = 2
+        else:
+            page.box_result["boxes"] = [{**box, "x": 42}]
+        return png
+
+    monkeypatch.setattr(guard, "capture_png", capture)
+    with pytest.raises(ToolError) as err:
+        await ext.screenshot_png()
+    if change == "origin":
+        assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    else:
+        assert err.value.code == guard.SCREENSHOT_FAILED
+
+
+@pytest.mark.asyncio
+async def test_origin_wait_rechecks_page_at_completion(monkeypatch):
+    ext, _, _, page = base._make_ext()
+    ext.begin_control()
+
+    async def changed(self, **kwargs):
+        page.url = "https://other.test/next"
+
+    monkeypatch.setattr(base.FakeLocator, "wait_for", changed)
+    with pytest.raises(ToolError) as err:
+        await ext.wait_for(text="完成")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+
+
+@pytest.mark.asyncio
+async def test_detached_focus_requires_teacher(monkeypatch):
+    ext, _, _, page = base._make_ext()
+    ext.begin_control()
+    await ext.snapshot()
+
+    async def detached(script):
+        raise RuntimeError("frame detached")
+
+    monkeypatch.setattr(page.main_frame, "evaluate", detached)
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Enter")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not page.actions
+
+
+@pytest.mark.asyncio
+async def test_password_fill_traceback_masks_call_log(monkeypatch):
+    ext, _, _, page = base._make_ext()
+    page.elements["e1"]["type"] = "password"
+    ext.begin_control()
+    await ext.snapshot()
+    password = "Synthetic&Fill1691"
+
+    async def failed(self, text, **kwargs):
+        raise RuntimeError(f"fill failed: {text} {html.escape(text)}")
+
+    monkeypatch.setattr(base.FakeLocator, "fill", failed)
+    with pytest.raises(ToolError) as err:
+        await ext.type_ref("e1", password, submit=False)
+    assert err.value.code == "external_browser.action_failed"
+    assert "Synthetic" not in "".join(traceback.format_exception(err.value))
+
+
+@pytest.mark.asyncio
+async def test_unreadable_chooser_origin_hands_off_before_set_files(monkeypatch):
+    ext, _, _, page = base._make_ext()
+    ext.allow_upload = True
+    ext.begin_control()
+    await ext.snapshot()
+
+    class Chooser:
+        @property
+        def element(self):
+            raise RuntimeError("frame detached")
+
+        async def set_files(self, *args, **kwargs):
+            page.actions.append(("set_files",))
+
+    @asynccontextmanager
+    async def expect(**kwargs):
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(Chooser())
+        yield SimpleNamespace(value=future)
+
+    monkeypatch.setattr(page, "expect_file_chooser", expect, raising=False)
+    with pytest.raises(ToolError) as err:
+        await ext.upload_files("e2", [("a.txt", "text/plain", b"a")])
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert page.actions == [("click", "e2")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("batch", [True, False])
+async def test_cached_password_typed_before_form_disappears(batch):
+    ext, _, _, page = base._make_ext()
+    page.elements["e1"]["type"] = "password"
+    ext.begin_control()
+    await ext.snapshot()
+    secret = "TypedSecret1691"
+    if batch:
+        await ext.fill_form([{"ref": "e1", "value": secret}])
+    else:
+        await ext.type_ref("e1", secret, submit=False)
+    page.snapshot_text = f"- text: {secret}"
+    snap = await ext.snapshot()
+    assert secret not in snap and SECRET_MASK in snap
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [" ", "Control+ ", "Shift+NumpadEnter"])
+async def test_modified_activation_literal_keys_never_dispatch(key):
+    ext, _, _, page = base._make_ext()
+    ext.begin_control()
+    await ext.snapshot()
+    page.active_info = {"tag": "BUTTON", "text": "发送"}
+    with pytest.raises(ToolError) as err:
+        await ext.press_key(key)
     assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
     assert not page.actions

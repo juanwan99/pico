@@ -36,7 +36,7 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 
 ### 3.1 高风险交人清单
 
-控件名称的判定包含 `aria-labelledby` 关联的标签。命中任一高风险条件时，**不执行 DOM 操作**，立即切入 `waiting_human` 并抛出 `ToolError("sandbox.human_required", ...)`：
+按钮和链接按 Playwright 识别的可访问名称判定风险，包括关联标签和内部图片的替代文本。命中任一高风险条件时，**不执行 DOM 操作**，立即切入 `waiting_human` 并抛出 `ToolError("sandbox.human_required", ...)`：
 
 - **六类高风险语义（中英文匹配）**：
   - 发送（`发送` / `群发` / `send`）
@@ -48,9 +48,9 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 - **提交控件语义**：`<input type="submit">`、表单内 `<button type="submit">` 等（纯搜索表单除外）。
 - **覆盖入口**：
   - `click_ref`：命中六类语义或非搜索提交控件即交人。
-  - `type_ref(..., submit=True)` 与 `press_key("Enter" | "Return")`：表单提交交人；显式 `type="search"` / `role="searchbox"` / 纯 GET 搜索表单可放行（若所在表单按钮含高风险词仍拦截）。`press_key("Space" | " ")` 聚焦高风险控件时同样交人。
+  - `type_ref(..., submit=True)` 与 `press_key` 的主键为 `Enter`、`Return`、`NumpadEnter` 时：表单提交交人；显式 `type="search"` / `role="searchbox"` / 纯 GET 搜索表单可放行（若所在表单按钮含高风险词仍拦截）。`press_key("Space" | " ")` 聚焦高风险控件时同样交人。组合键按最后一个主键执行相同检查。
   - `fill_form`：命中文件输入框（`<input type="file">`）或高风险复选/按钮/提交控件即在当前格停止并交人。
-  - `upload_files`：默认 `allow_upload=False` 切 `waiting_human` 交人；仅当构造/连接时老师显式 `allow_upload=True`，先按目标控件信息做高风险判定（高风险非文件控件在派发前切 `waiting_human`，绝不触达页面动作），校验 `UPLOAD_MAX_FILES` / `UPLOAD_MAX_BYTES` 后把内存字节按 Playwright `FilePayload`（`name` / `mimeType` / `buffer`）经 `set_input_files` / `expect_file_chooser` 传入，绝不传服务器本地路径；非文件控件给明确错误。
+  - `upload_files`：默认 `allow_upload=False` 切 `waiting_human` 交人；仅当构造/连接时老师显式 `allow_upload=True`，先按目标控件信息做高风险判定（高风险非文件控件在派发前切 `waiting_human`，绝不触达页面动作），校验 `UPLOAD_MAX_FILES` / `UPLOAD_MAX_BYTES` 后把内存字节按 Playwright `FilePayload`（`name` / `mimeType` / `buffer`）经 `set_input_files` / `expect_file_chooser` 传入，绝不传服务器本地路径。文件选择器打开后，在交付字节前独立核验文件框所属文档的实际来源。无法确认或未授权时交人。非文件控件给明确错误。
 - **提示注入隔离**：网页正文、输入框内容、ARIA 文本绝不能修改 `state` 或绕过拦截。
 
 ### 3.2 原生弹窗挂起（B09）
@@ -109,15 +109,17 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 - 每个会话维护 `OriginScope`：初始 `allowed_origins` 只含当前受控页的 `scheme://host:port`（默认端口省略，非 http(s) 为空）。
 - `authorize_origin(origin)` 显式放行老师批准的新来源；`resume_after_human()` 后生效。
 - `navigate` 目标未授权时先切 `waiting_human` 并抛 `sandbox.human_required`（不先跳转）；`navigate_back` 以后退 `commit` 为界，后退完成（含导航等待报错）立即重核当前页 origin，未授权立即切 `waiting_human` 抛 `sandbox.human_required`；动作后的跨源重定向、`tabs("select")` 后的页面、以及快照 / 截图时发现未授权来源，同样切 `waiting_human` 标明来源变化。
-- 操作 iframe 本身或帧内元素时，按已加载文档的来源重核，不读 iframe 的 `src` 作为授权依据。未授权立即切 `waiting_human` 抛 `sandbox.human_required`；无法确认来源时 fail-closed 停下交人。
+- 操作 iframe 本身或帧内元素时，按浏览器报告的实际文档来源重核。即使 URL 同站，沙箱帧的来源不透明时也要交人。不读 iframe 的 `src` 作为授权依据。未授权立即切 `waiting_human` 抛 `sandbox.human_required`；无法确认来源时 fail-closed 停下交人。
 - 派发按键前通过 Playwright 的 `content_frame()` 沿焦点逐层核验实际导航地址，在焦点所在帧内检查控件风险。授权跨源访问仍须检查高风险动作。来源未授权或无法读取焦点时切 `waiting_human`，不派发按键。
+- 授控期间监听主帧导航。跳入未授权来源时立即中断在途等待并交人，等待开始和完成时也核验页面来源。
 - 同源跳转与同源 iframe 不因来源交人。`srcdoc` 和 `about:blank` 以浏览器报告的实际继承来源为准，来源不透明时交人。
 
 ### 6.2 截图密码遮罩（`screenshot_png()`）
 
 - 只读方法，不改老师窗口视口、DPR 或 DOM；截图经 CDP `Page.captureScreenshot` 直接取 PNG，避免 Playwright 注入临时样式。
 - 截图前递归遍历开放的 Shadow DOM，采集主页面及同源可见 iframe（任意缩放/嵌套，按 iframe 边框、内边距与渲染缩放折算坐标）中所有 `input[type=password]` 的视口边界框（含 `devicePixelRatio`）；采集、几何校验或缩放计算失败时 fail-closed 抛 `external_browser.screenshot_failed`，不返回未遮罩图。
-- 用 Pillow 直接在返回 PNG 像素上绘制实心黑色矩形遮住密码框，不修改老师页面 DOM；文字快照同样采集开放影子树中的密码，采集失败则拒绝输出快照。快照 / 异常 / 日志继续经 `mask_secret_values` 脱敏。
+- 截图完成后复核来源、密码框位置和 DPR，任一变化均拒绝返回该图。用 Pillow 在 PNG 上绘制实心黑色矩形，不修改老师页面 DOM。
+- 读取 ARIA 快照前后都采集各帧及开放影子树中的密码值。采集失败或前后不一致则拒绝输出。快照和动作异常通过 `mask_secret_values` 遮住已知密码及转义形式，异常堆栈不串接原始 Playwright 调用日志。
 
 ### 6.3 不可信网页来源标记
 
@@ -131,3 +133,11 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 ```
 
 - 超出 `SNAPSHOT_MAX_CHARS` 时在包裹内截断；网页正文里的诱导文本不能改变控制态、来源范围或绕过六类高风险交人。
+
+
+## 7. 与步 2b 原版回归的差异
+
+步 2b 原版有三项断言要求挂起期间输出弹窗正文，另有一项要求焦点读取失败报
+`external_browser.page_changed`。步 2c 按 §3.2 仅保留弹窗类型，按 §6.1 在焦点来源
+无法确认时切入 `waiting_human` 并报 `sandbox.human_required`。原版基线独立运行并
+报告差异，新行为由 `test_external_browser_guard.py` 和 `test_external_browser_cdp.py` 验证。

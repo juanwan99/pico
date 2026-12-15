@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.request
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1232,3 +1233,112 @@ async def test_cdp_associated_label_name_on_search_submit(controlled_browser) ->
         await ext.press_key("Enter")
     assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
     assert not await ext._page.evaluate("window.sent")
+
+
+@pytest.mark.asyncio
+async def test_cdp_chooser_origin_is_checked_before_sending_bytes(controlled_browser) -> None:
+    ext = controlled_browser
+    with _fake_site() as other:
+        await ext._page.set_content(f"""
+            <button onclick="window.picking = true">选附件</button>
+            <iframe src="{other}/form"></iframe>""")
+        field = ext._page.frame_locator("iframe").locator("#file")
+        ref = _ref_for(await ext.snapshot(), "button", "选附件")
+
+        async def choose() -> None:
+            await ext._page.evaluate("window.picking = false")
+            action = asyncio.create_task(ext.upload_files(ref, [("a.txt", "text/plain", b"abc")]))
+            await ext._page.wait_for_function("window.picking", timeout=3000)
+            await field.click()
+            await action
+
+        with pytest.raises(ToolError) as err:
+            await choose()
+        assert err.value.code == HUMAN_REQUIRED_CODE and other in err.value.message
+        assert ext.state == "waiting_human"
+        assert await field.evaluate("e => e.files.length") == 0
+        ext.authorize_origin(other)
+        ext.resume_after_human()
+        ref = _ref_for(await ext.snapshot(), "button", "选附件")
+        await choose()
+        assert await field.evaluate("e => e.files[0].text()") == "abc"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["Control+Enter", "NumpadEnter", "Shift+Space"])
+async def test_cdp_modified_activation_never_dispatches(controlled_browser, key) -> None:
+    ext = controlled_browser
+    await ext._page.locator("#btn-send").focus()
+    await ext._page.evaluate("() => {document.onkeydown = e => window.lastKey = e.key}")
+    await ext.snapshot()
+    with pytest.raises(ToolError) as err:
+        await ext.press_key(key)
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert await ext._page.evaluate("window.lastKey") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["click", "key", "frame"])
+async def test_cdp_opaque_http_frame_rejected(controlled_browser, action) -> None:
+    ext = controlled_browser
+    await ext._page.set_content('<iframe sandbox="allow-scripts" src="/frame"></iframe>')
+    frame = ext._page.frames[1]
+    assert await frame.evaluate("self.origin") == "null"
+    await frame.locator("button").focus()
+    snap = await ext.snapshot()
+    with pytest.raises(ToolError) as err:
+        if action == "key":
+            await ext.press_key("Enter")
+        elif action == "frame":
+            await ext.hover_ref(re.search(r'iframe .*?\[ref=(e\d+)\]', snap)[1])
+        else:
+            await ext.click_ref(_ref_for(snap, "button", "帧按钮"))
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert await frame.evaluate("window._clicked || 0") == 0
+
+
+@pytest.mark.asyncio
+async def test_cdp_failed_fill_traceback_excludes_password(controlled_browser) -> None:
+    ext = controlled_browser
+    ref = _ref_for(await ext.snapshot(), "button", "普通按钮")
+    secret = "SynthFillValue1691"
+    with pytest.raises(ToolError) as err:
+        await ext.type_ref(ref, secret, submit=False)
+    assert err.value.code == "external_browser.action_failed"
+    assert secret not in "".join(traceback.format_exception(err.value))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wait", [{"seconds": 10}, {"text": "尚未出现", "seconds": 10}])
+async def test_cdp_wait_redirect_interrupts_before_timeout(controlled_browser, wait) -> None:
+    ext = controlled_browser
+    with _fake_site() as other:
+        await ext._page.set_content(f"""
+            <button onclick="window.go = () => location.href='{other}/page2'">继续</button>""")
+        await ext.click_ref(_ref_for(await ext.snapshot(), "button", "继续"))
+        task = asyncio.create_task(ext.wait_for(**wait))
+        await ext._page.evaluate("window.go()")
+        with pytest.raises(ToolError) as err:
+            await asyncio.wait_for(task, timeout=3)
+        assert err.value.code == HUMAN_REQUIRED_CODE and other in err.value.message
+        assert ext.state == "waiting_human"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["upload", "keyboard", "click"])
+async def test_cdp_image_name_blocks_high_risk_button(controlled_browser, action) -> None:
+    ext = controlled_browser
+    await ext._page.set_content("""
+        <button onclick="window.hit=true"><img alt="删除"></button>""")
+    await ext._page.locator("button").focus()
+    assert await ext._page.get_by_role("button", name="删除").count() == 1
+    ref = re.search(r"button .*?\[ref=(e\d+)\]", await ext.snapshot())[1]
+    with pytest.raises(ToolError) as err:
+        if action == "upload":
+            await ext.upload_files(ref, [("a.txt", "text/plain", b"x")])
+        elif action == "keyboard":
+            await ext.press_key("Space")
+        else:
+            await ext.click_ref(ref)
+    assert not await ext._page.evaluate("window.hit")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
