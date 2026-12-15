@@ -24,9 +24,7 @@ def accepts(case, status):
             case.get('expected_outcome', 'pass')]
 def turns(case):
     if case['id'] == 'CAP2':
-        rows = json.loads((stack.ROOT / 'testdata/pico-ruler/R04.json').read_text())['turns']
-        rows[0]['prompt'] += '\n分阶段先存一版 Word 中间成果。'
-        return rows
+        return json.loads((stack.ROOT / 'testdata/pico-ruler/R04.json').read_text())['turns']
     return case['turns']
 
 _READ_FILE = stack._WORKSPACE_KEY + '''import httpx

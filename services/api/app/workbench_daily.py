@@ -4,11 +4,11 @@ import re
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import and_, func, literal, literal_column, or_, select, union_all
+from sqlalchemy import and_, case, func, literal, literal_column, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import Principal, require_scope
-from app.db import UPLOAD_TASK_PREFIX, ArtifactRow, RunRow, TaskRow, get_session
+from app.db import UPLOAD_TASK_PREFIX, ArtifactRow, EventRow, RunRow, TaskRow, get_session
 from app.usage_ledger import _SHANGHAI, _day_bounds
 
 router = APIRouter()
@@ -19,6 +19,7 @@ def _empty_counts() -> dict[str, int]:
         "tasks_created": 0,
         "runs_started": 0,
         "runs_succeeded": 0,
+        "runs_paused": 0,
         "runs_failed": 0,
         "runs_cancelled": 0,
         "artifacts_created": 0,
@@ -49,6 +50,22 @@ async def school_workbench_daily(
     teacher_material = or_(
         ArtifactRow.origin == "upload", and_(ArtifactRow.origin == "", upload_task),
     )
+    latest_code = (
+        select(func.json_extract(EventRow.payload_json, "$.code"))
+        .where(EventRow.run_id == RunRow.id, EventRow.type == "run.status")
+        .order_by(EventRow.seq.desc())
+        .limit(1)
+        .correlate(RunRow)
+        .scalar_subquery()
+    )
+    paused = and_(
+        RunRow.status == "succeeded",
+        latest_code.in_(["spend.stop", "wall.stop"]),
+    )
+    terminal_metric = case(
+        (paused, literal("runs_paused")),
+        else_=literal("runs_") + RunRow.status,
+    )
     activity = union_all(
         select(
             TaskRow.created_at.label("at"), TaskRow.membership_id,
@@ -60,7 +77,7 @@ async def school_workbench_daily(
             school, ~upload_task, RunRow.started_at.is_not(None),
             RunRow.started_at >= start, RunRow.started_at < end,
         ),
-        select(done_at, TaskRow.membership_id, literal("runs_") + RunRow.status)
+        select(done_at, TaskRow.membership_id, terminal_metric)
         .join(TaskRow, TaskRow.id == RunRow.task_id)
         .where(
             school, ~upload_task,

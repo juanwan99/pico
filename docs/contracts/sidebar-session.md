@@ -79,18 +79,20 @@ side, such as `model_upstream`, `budget_limit`, `tool`, `input`, or
 `teacher_cancel`. Cancellation and client disconnects do not emit
 `pico_error`.
 
-When the shared pass-through retry layer retries a request, the intended stream
-status frame is:
+When the shared retry layer retries a request or switches to a backup model
+before the first token, the stream carries a status frame:
 
 ```json
 {"pico_retry":{"attempt":2,"wait_s":2.0}}
 ```
 
-`attempt` starts at 2, and `wait_s` is the delay before that attempt. The frame
-does not expose a model, URL, or other internal detail. The current pass-through
-helper owns retrying inside `ws_proxy_router._stream` and exposes no stream
-callback, so this version does not emit `pico_retry`; that wiring is tracked in
-#1672. Existing clients may ignore both top-level fields.
+`attempt` starts at 2, and `wait_s` is the delay before that attempt (an
+immediate backup switch reports `0.0`). The `pico_retry` payload has only
+`attempt` and `wait_s` — no model, URL, or other internal detail — and its
+chunk has an empty `delta` that does not change the answer text. Retries only
+happen before the first token; once text has started no `pico_retry` frame is
+sent. Each run's notices are isolated to its own stream. Existing clients may
+ignore both top-level fields.
 
 ## 4. Left-page table reads
 

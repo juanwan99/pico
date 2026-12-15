@@ -21,7 +21,7 @@ from pico_orchestrator.run_caps import caps_for_tier
 from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent
 from pico_orchestrator.true_pi.events import EventMapState, map_event
-from pico_orchestrator.true_pi.runtime import run_true_pi_agent
+from pico_orchestrator.true_pi.runtime import LIMIT_WARN_STEER, run_true_pi_agent
 from pico_orchestrator.true_pi.tool_server import ToolServer
 from pico_orchestrator.user_errors import spend_stop_teacher_text
 
@@ -162,6 +162,138 @@ async def test_no_cap_or_no_pricer_never_stops(monkeypatch: pytest.MonkeyPatch) 
         assert result.status == "succeeded"
         assert [p for k, p in events if k == "run.status"][-1]["code"] == "wall.stop"
         assert not any(k == "run.spend" for k, _ in events)
+
+
+class _LimitWarnTransport(FakeTransport):
+    """Emits the next turn only after the 80% steer went out (or on demand)."""
+
+    def __init__(self, turns: list[tuple[int, int]], *, finish_after: float | None = None):
+        super().__init__(scripted=[{"type": "agent_start"}, *_turn(*turns[0])], assistant_text="")
+        self.turns = turns
+        self.finish_after = finish_after
+        self.steer_seen = asyncio.Event()
+
+    async def send(self, cmd: dict[str, Any]) -> None:
+        await super().send(cmd)
+        if cmd.get("type") != "steer" or self.steer_seen.is_set():
+            return
+        self.steer_seen.set()
+        if len(self.turns) > 1:
+            for ev in _turn(*self.turns[1]):
+                await self._event_q.put(RpcEvent(ev))
+        if self.finish_after is not None:
+            await asyncio.sleep(self.finish_after)
+            await self._event_q.put(RpcEvent({"type": "agent_end", "messages": []}))
+
+
+@pytest.mark.asyncio
+async def test_spend_cap_80_percent_warns_once_then_hard_stops_at_100() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    tr = _LimitWarnTransport([(700, 100), (150, 50)])  # 800/1000 then 1000/1000
+    result = await run_true_pi_agent(
+        prompt="save progress",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(
+            min_artifacts=0,
+            max_seconds=10,
+            backend_model="gemini-3.8-flash",
+            max_millipoints=1_000,
+            millipoints_for_usage=_one_milli_per_token,
+        ),
+        transport=tr,
+        run_id="limit-warn-spend-stop",
+    )
+    steers = [c.get("message") for c in tr.sent if c.get("type") == "steer"]
+    assert steers == [LIMIT_WARN_STEER]
+    assert result.status == "succeeded"
+    _assert_stop(events, "spend.stop", 1_000)
+
+
+@pytest.mark.asyncio
+async def test_spend_cap_80_percent_does_not_repeat_while_run_continues() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    tr = _LimitWarnTransport([(700, 100), (30, 0)], finish_after=0.2)  # 800 then 830/1000
+    result = await run_true_pi_agent(
+        prompt="save progress",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(
+            min_artifacts=0,
+            max_seconds=10,
+            backend_model="gemini-3.8-flash",
+            max_millipoints=1_000,
+            millipoints_for_usage=_one_milli_per_token,
+        ),
+        transport=tr,
+        run_id="limit-warn-spend-once",
+    )
+    steers = [c.get("message") for c in tr.sent if c.get("type") == "steer"]
+    assert steers == [LIMIT_WARN_STEER]
+    assert result.status == "succeeded"
+    assert not any(k == "run.spend" for k, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_no_limit_warn_without_cap_or_below_80_percent() -> None:
+    for cap, turn, max_seconds in [
+        (0, (1000, 100), 10),  # no spend cap set (cap=0)
+        (1_000, (500, 100), 10),  # 600/1000 = 60%, below 80%
+    ]:
+        tr = FakeTransport(
+            scripted=[{"type": "agent_start"}, *_turn(*turn), {"type": "agent_end"}],
+            assistant_text="",
+        )
+        result = await run_true_pi_agent(
+            prompt="short task",
+            principal=Principal(),
+            emit=lambda *_: asyncio.sleep(0),
+            is_cancelled=_not_cancelled,
+            caps=RunCaps(
+                min_artifacts=0,
+                max_seconds=max_seconds,
+                backend_model="gemini-3.8-flash",
+                max_millipoints=cap,
+                millipoints_for_usage=_one_milli_per_token,
+            ),
+            transport=tr,
+            run_id=f"limit-warn-none-{cap}",
+        )
+        assert result.status == "succeeded"
+        assert not [c for c in tr.sent if c.get("type") == "steer"]
+
+
+@pytest.mark.asyncio
+async def test_wall_time_80_percent_warns_once_then_wall_stops() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    tr = FakeTransport(scripted=[{"type": "agent_start"}], assistant_text="")
+    result = await run_true_pi_agent(
+        prompt="long task",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=1, backend_model="gemini-3.8-flash"),
+        transport=tr,
+        run_id="limit-warn-wall",
+    )
+    steers = [c.get("message") for c in tr.sent if c.get("type") == "steer"]
+    assert steers == [LIMIT_WARN_STEER]
+    assert result.status == "succeeded"
+    _assert_stop(events, "wall.stop")
 
 
 def test_caps_for_tier_carries_spend_cap() -> None:

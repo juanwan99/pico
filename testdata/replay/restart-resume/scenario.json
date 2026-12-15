@@ -1,0 +1,1 @@
+{"actions": [{"do": "restart", "when": {"upstream_calls": 2, "event": "agent.step", "match": {"step": 2, "phase": "model"}}}], "expected_artifacts": ["notes.md"], "expected_upstream_calls": 3, "expected_usage_rows": 1}
