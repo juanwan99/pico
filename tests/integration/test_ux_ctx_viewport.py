@@ -51,7 +51,13 @@ def test_c1_c2_source_caps() -> None:
 
 
 def test_history_and_chrome_source_locks() -> None:
-    sidebar = (ROOT / "apps/librechat/client/src/components/UnifiedSidebar/Sidebar.tsx").read_text()
+    sidebar_wrapper = (
+        ROOT / "apps/librechat/client/src/components/UnifiedSidebar/Sidebar.tsx"
+    ).read_text()
+    assert "from './PicoSidebar'" in sidebar_wrapper
+    sidebar = (
+        ROOT / "apps/librechat/client/src/components/UnifiedSidebar/PicoSidebar.tsx"
+    ).read_text()
     convo = (
         ROOT / "apps/librechat/client/src/components/Conversations/ConvoOptions/ConvoOptions.tsx"
     ).read_text()
@@ -159,7 +165,13 @@ def test_nav_layout_type_and_school_docs() -> None:
     assert "sm:px-2" not in chat_form
     assert "pico-composer-chrome-row" in tokens
     assert "-webkit-appearance: none" in tokens
-    sidebar = (ROOT / "apps/librechat/client/src/components/UnifiedSidebar/Sidebar.tsx").read_text()
+    sidebar_wrapper = (
+        ROOT / "apps/librechat/client/src/components/UnifiedSidebar/Sidebar.tsx"
+    ).read_text()
+    assert "from './PicoSidebar'" in sidebar_wrapper
+    sidebar = (
+        ROOT / "apps/librechat/client/src/components/UnifiedSidebar/PicoSidebar.tsx"
+    ).read_text()
     assert "FilesDirectoryPanel" in sidebar
     assert "SchoolFilesDirectory" in sidebar
     assert "sidebar-files-directory" in sidebar

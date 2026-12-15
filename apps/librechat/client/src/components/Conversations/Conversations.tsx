@@ -1,6 +1,6 @@
 import { useMemo, memo, type FC, useCallback, useEffect, useRef } from 'react';
 import throttle from 'lodash/throttle';
-import { useRecoilValue } from 'recoil';
+import { atom, useRecoilValue } from 'recoil';
 import { ChevronDown } from 'lucide-react';
 import { QueryKeys } from 'librechat-data-provider';
 import { useQueryClient } from '@tanstack/react-query';
@@ -23,6 +23,7 @@ import store from '~/store';
 import { PicoConversationStatusProvider } from '~/hooks/Pico/PicoConversationStatusContext';
 import { usePicoConversationStatusMap } from '~/hooks/Pico/usePicoConversationStatusMap';
 
+const fallbackAnySubmitting = atom({ key: 'picoFallbackAnySubmitting', default: false });
 
 export type CellPosition = {
   columnIndex: number;
@@ -208,7 +209,7 @@ const Conversations: FC<ConversationsProps> = ({
     height: listHeight,
   } = useElementSize<HTMLDivElement>();
   // A stream in this window: load at its start and end, and poll fast in between.
-  const anySubmitting = useRecoilValue(store.anySubmittingSelector);
+  const anySubmitting = useRecoilValue(store.anySubmittingSelector ?? fallbackAnySubmitting);
   const { statusByConversationId } = usePicoConversationStatusMap(true, anySubmitting);
 
   const favoritesContentKeyRef = useRef('');
