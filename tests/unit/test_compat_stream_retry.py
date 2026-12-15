@@ -217,6 +217,7 @@ async def test_box_retry_precedes_progress_and_answer(client, monkeypatch):
         return RunResult(status="succeeded", final_text="正常回答")
 
     monkeypatch.setenv("PICO_RUNNER_URL", "http://runner")
+    monkeypatch.delenv("PICO_RUNNER_MEMBERSHIPS", raising=False)
     monkeypatch.setattr(runtime, "run_agent_runtime", retrying_turn)
     token = issue_test_token(school_id="school-a", membership_id="m-a", entry="sidebar.lesson-chat")
     response = await client.post(
