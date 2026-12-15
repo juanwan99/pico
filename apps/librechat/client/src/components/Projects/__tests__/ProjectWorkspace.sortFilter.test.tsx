@@ -109,7 +109,9 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
   });
 
   it('guards plan board with ui-allow: 顺序例外 comment in source', () => {
-    const src = fs.readFileSync(path.resolve(__dirname, '../ProjectWorkspace.tsx'), 'utf8');
+    const wrapper = fs.readFileSync(path.resolve(__dirname, '../ProjectWorkspace.tsx'), 'utf8');
+    expect(wrapper).toMatch(/export\s*\{\s*default\s*\}\s*from\s*'\.\/PicoProjectWorkspace'/);
+    const src = fs.readFileSync(path.resolve(__dirname, '../PicoProjectWorkspace.tsx'), 'utf8');
     expect(src).toMatch(/ui-allow:\s*顺序例外\s+agent-policy#365/);
   });
 
