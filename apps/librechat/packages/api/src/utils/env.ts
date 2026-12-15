@@ -3,6 +3,13 @@ import type { MCPOptions } from 'librechat-data-provider';
 import type { IUser } from '@librechat/data-schemas';
 import type { RequestBody } from '~/types';
 import { extractOpenIDTokenInfo, processOpenIDPlaceholders, isOpenIDTokenValid } from './oidc';
+import {
+  picoMembershipFields,
+  replacePicoMembershipPlaceholder,
+  type PicoMembershipFields,
+} from './picoMembership';
+
+export { picoMembershipFromUser } from './picoMembership';
 
 /**
  * List of allowed user fields that can be used in MCP environment variables.
@@ -31,33 +38,6 @@ const ALLOWED_USER_FIELDS = [
 
 type AllowedUserField = (typeof ALLOWED_USER_FIELDS)[number];
 type SafeUser = Pick<IUser, AllowedUserField>;
-
-const PICO_MEMBER_RE = /^[A-Za-z0-9_-]{1,128}$/;
-
-/** Chat completions and /api/pico must share one tenant key. */
-export function picoMembershipFromUser(
-  user?: Partial<IUser> | { id?: string; _id?: { toString?: () => string } | string },
-): string {
-  const record = user as {
-    eduId?: unknown;
-    eduSchoolId?: unknown;
-    id?: unknown;
-    _id?: { toString?: () => string } | string;
-  } | undefined;
-  const eduId = String(record?.eduId || '').trim();
-  const schoolId = String(record?.eduSchoolId || '').trim();
-  if (PICO_MEMBER_RE.test(eduId) && PICO_MEMBER_RE.test(schoolId)) {
-    return `${schoolId}:${eduId}`;
-  }
-  if (PICO_MEMBER_RE.test(eduId)) {
-    return eduId;
-  }
-  const rawId =
-    (typeof record?.id === 'string' && record.id) ||
-    (typeof record?._id === 'string' ? record._id : record?._id?.toString?.()) ||
-    '';
-  return String(rawId).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 128) || 'anonymous';
-}
 
 /**
  * Encodes a string value to be safe for HTTP headers.
@@ -103,11 +83,9 @@ export function encodeHeaderValue(value: string): string {
   return `b64:${base64}`;
 }
 
-type PicoSafeUser = Partial<SafeUser> & {
-  federatedTokens?: IUser['federatedTokens'];
-  eduId?: string;
-  eduSchoolId?: string;
-};
+type PicoSafeUser = Partial<SafeUser> &
+  Pick<Partial<IUser>, 'federatedTokens'> &
+  PicoMembershipFields;
 
 /**
  * Creates a safe user object containing only allowed fields.
@@ -148,14 +126,7 @@ export function createSafeUser(user: IUser | null | undefined): PicoSafeUser {
     safeUser.federatedTokens = user.federatedTokens;
   }
 
-  const eduId = String(user.eduId || '').trim();
-  const eduSchoolId = String(user.eduSchoolId || '').trim();
-  if (PICO_MEMBER_RE.test(eduId)) {
-    safeUser.eduId = eduId;
-  }
-  if (PICO_MEMBER_RE.test(eduSchoolId)) {
-    safeUser.eduSchoolId = eduSchoolId;
-  }
+  Object.assign(safeUser, picoMembershipFields(user));
 
   return safeUser;
 }
@@ -308,9 +279,7 @@ function processSingleValue({
   }
 
   value = processUserPlaceholders(value, user, isHeader);
-  if (user && value.includes('{{PICO_MEMBERSHIP_ID}}')) {
-    value = value.replace(/\{\{PICO_MEMBERSHIP_ID\}\}/g, picoMembershipFromUser(user));
-  }
+  value = replacePicoMembershipPlaceholder(value, user);
 
   const openidTokenInfo = extractOpenIDTokenInfo(user);
   if (openidTokenInfo && isOpenIDTokenValid(openidTokenInfo)) {
