@@ -464,18 +464,36 @@ async def test_runtime_without_writers_does_not_correct_named_outputs(monkeypatc
     assert not any(c.args[0] == "run.resume" for c in emit.call_args_list)
 
 
+@pytest.fixture
+def workspace_outputs(monkeypatch, tmp_path):
+    """Keep the real runner landing path. Only the runner filesystem is local."""
+    from pico_orchestrator.true_pi import runner
+
+    out = tmp_path / "outputs"
+    out.mkdir()
+
+    async def list_outputs(key):
+        return {f"outputs/{path.name}": {} for path in out.iterdir()}
+
+    async def fetch_output(key, path):
+        return (tmp_path / path).read_bytes()
+
+    monkeypatch.setattr(runner, "list_outputs", list_outputs)
+    monkeypatch.setattr(runner, "fetch_output", fetch_output)
+    return out
+
+
 @pytest.mark.parametrize("fixed", [False, True])
-async def test_review_lesson_box_with_empty_gateway_tools_checks_delivery(monkeypatch, named_gate, fixed):
+async def test_review_lesson_box_with_empty_gateway_tools_checks_delivery(
+    workspace_outputs, named_gate, fixed,
+):
     import asyncio
 
     from app.artifact_store import LedgerArtifactStore
     from app.db import EventRow, RunRow, TaskRow, append_event
     from app.delivery_gate import apply_delivery_gate, mark_turn_writers
-    from pico_orchestrator.true_pi import runner
     from sqlalchemy import select
 
-    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
-    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
     async with named_gate.begin() as session:
         session.add(TaskRow(id="lesson", school_id="school-a", membership_id="member-a"))
         session.add(RunRow(id="lesson", task_id="lesson"))
@@ -490,8 +508,7 @@ async def test_review_lesson_box_with_empty_gateway_tools_checks_delivery(monkey
             if fixed and command["type"] == "prompt" and any(
                 c["type"] == "prompt" for c in self.sent
             ):
-                await store.write(_Principal(), title="brief.html", kind="html",
-                                  content="<html><body>brief</body></html>")
+                (workspace_outputs / "brief.html").write_text("<html><body>brief</body></html>")
             await super().send(command)
 
     report = _report([{"name": "brief.html", "ext": ".html"}] if fixed else [])
@@ -504,8 +521,9 @@ async def test_review_lesson_box_with_empty_gateway_tools_checks_delivery(monkey
 
     async def emit(kind, payload):
         events.append((kind, payload))
-        async with named_gate.begin() as session:
-            await append_event(session, "lesson", kind, payload, commit=False)
+        if kind == "run.model":
+            async with named_gate.begin() as session:
+                await append_event(session, "lesson", kind, payload, commit=False)
 
     # Non-stream execution runs in another task; its ContextVar changes do not reach finalization.
     mark_turn_writers(False)
@@ -514,7 +532,8 @@ async def test_review_lesson_box_with_empty_gateway_tools_checks_delivery(monkey
         transport=transport, artifact_store=store, run_id="lesson",
         caps=RunCaps(allowed_tools=[], sidebar_box=True, max_seconds=5),
     ))
-    assert result.status == ("succeeded" if fixed else "failed")
+    assert not [p for k, p in events if k == "run.stop_evidence"]
+    assert result.status == ("succeeded" if fixed else "failed"), result.error
     assert len([p for k, p in events if k == "run.resume" and p["reason"] == "self_check"]) == 1
     async with named_gate.begin() as session:
         run = await session.get(RunRow, "lesson")
@@ -525,6 +544,8 @@ async def test_review_lesson_box_with_empty_gateway_tools_checks_delivery(monkey
         ))).one().payload
         assert summary["writers_visible"] is True and summary["min_required"] == 1
         assert summary["ok"] is fixed
+        assert summary["artifact_count"] == int(fixed)
+        assert summary["titles"] == (["brief.html"] if fixed else [])
 
 
 @pytest.mark.parametrize("delivered", [False, True])
@@ -747,6 +768,43 @@ async def test_runtime_copy_claims_preserve_success_or_one_failed_correction(mon
         assert "这一轮有 2 个新文件，回答说 3 份" in result.error
 
 
+@pytest.mark.parametrize("answer,overstated", [
+    ("已生成 3 份：`a.txt`、`b.txt`、`c.txt`。", True),
+    ("已生成 3 份：a.txt、b.txt、c.txt。", True),
+    ("已生成 3 份。", True),
+    ("已生成 3 份不同的文档。", True),
+    ("已生成 2 份。", False),
+    ("已生成一份汇总。", False),
+    ("本次未附上 3 份原始公报。", False),
+])
+async def test_sidebar_copy_count_uses_current_run_deliveries(named_gate, answer, overstated):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import RunRow, TaskRow
+    from pico_orchestrator.tools_builtin import build_default_gateway
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="run", task_id="task"))
+    store = LedgerArtifactStore(named_gate, run_id="run")
+    gateway = build_default_gateway(store)
+    for title, body in (("a.txt", "初版"), ("b.txt", "正文"), ("a.txt", "修订版")):
+        await gateway.invoke(_Principal(), "workspace_write_file", {"title": title, "content": body})
+    assert set(await store.list_run_titles(_Principal(), run_id="run")) == {"a.txt", "b.txt"}
+    peer = FakeTransport(scripted=_turn(answer), scripted_after_prompt=[_turn(answer)])
+    emit = AsyncMock()
+    result = await run_true_pi_agent(
+        prompt="整理文档", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=store, run_id="run", transport=peer, caps=RunCaps(edu_sidebar=True),
+    )
+    checks = [c.args[1] for c in emit.call_args_list if c.args[0] == "run.resume"]
+    assert len(checks) == int(overstated)
+    if overstated:
+        assert "这一轮有 2 个新文件，回答说 3 份。" in checks[0]["facts"]
+        assert result.status == "failed" and result.code == "delivery.self_check"
+    else:
+        assert result.status == "succeeded"
+
+
 async def test_runtime_uses_real_workspace_and_prior_ledger_inputs(monkeypatch, named_gate):
     from app.artifact_store import LedgerArtifactStore
     from app.db import ArtifactRow, RunRow, TaskRow
@@ -809,7 +867,9 @@ async def test_named_ledger_lookup_failure_propagates(monkeypatch):
 
 @pytest.mark.parametrize("workspace", [True, False])
 @pytest.mark.parametrize("names", [("data.xlsx", "summary.docx"), ("brief.html",)])
-async def test_real_files_land_in_ledger_and_pass_api_summary(monkeypatch, tmp_path, names, workspace):
+async def test_real_files_land_in_ledger_and_pass_api_summary(
+    named_gate, workspace_outputs, names, workspace,
+):
     import asyncio
     import base64
     import subprocess
@@ -817,92 +877,87 @@ async def test_real_files_land_in_ledger_and_pass_api_summary(monkeypatch, tmp_p
 
     import docx
     import openpyxl
-    from app import db
     from app.artifact_store import LedgerArtifactStore
-    from app.db import Base, EventRow, RunRow, TaskRow, append_event
-    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
-    from pico_orchestrator.true_pi import runner
+    from app.db import EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate
     from pico_orchestrator.true_pi.self_check import _BOX_SCRIPT
     from sqlalchemy import select
-    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-    out = tmp_path / "outputs"
-    out.mkdir()
-    ask = "开始之前请确认：用哪个模板？"
-    corrected = _turn("已生成 " + "、".join(names))
-    corrected.insert(2, {"type": "tool_execution_start", "toolName": "write"})
+    # Prepare the real files and their box report outside the timed Pi turn.
+    # Only the correction prompt makes these bytes available for landing.
+    staged = workspace_outputs.parent / "fixture" / "outputs"
+    staged.mkdir(parents=True)
+    for name in names:
+        if name.endswith(".docx"):
+            document = docx.Document()
+            document.add_paragraph("采用合理默认格式，完整说明统计结果。" * 30)
+            document.save(staged / name)
+        elif name.endswith(".xlsx"):
+            book = openpyxl.Workbook()
+            book.active.append(["人数", 10])
+            book.save(staged / name)
+        else:
+            (staged / name).write_text("<html><body>完整简报</body></html>")
+    reports = []
+    if workspace:
+        report = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-", base64.b64encode(b"{}").decode(), str(staged.parent)],
+            input=_BOX_SCRIPT, text=True, capture_output=True, check=True,
+        )
+        reports = [json.dumps(_report()), json.dumps(_report()), "", report.stdout]
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="run", task_id="task", status="running"))
+    store = LedgerArtifactStore(named_gate, run_id="run")
 
     class FilePi(FakeTransport):
         async def send(self, command):
             if command["type"] == "prompt" and any(c["type"] == "prompt" for c in self.sent):
                 for name in names:
-                    if name.endswith(".docx"):
-                        document = docx.Document()
-                        document.add_paragraph("采用合理默认格式，完整说明统计结果。" * 30)
-                        document.save(out / name)
-                    elif name.endswith(".xlsx"):
-                        book = openpyxl.Workbook()
-                        book.active.append(["人数", 10])
-                        book.save(out / name)
+                    if workspace:
+                        (staged / name).rename(workspace_outputs / name)
                     else:
-                        (out / name).write_text("<html><body>完整简报</body></html>")
-                    if not workspace:
-                        await store.write(_Principal(), title=name, content=(out / name).read_bytes(),
+                        await store.write(_Principal(), title=name, content=(staged / name).read_bytes(),
                                           kind=name.rsplit(".", 1)[1])
-            if command["type"] == "bash" and "python3 -" in command["command"]:
-                report = await asyncio.to_thread(
-                    subprocess.run,
-                    [sys.executable, "-", base64.b64encode(b"{}").decode(), str(tmp_path)],
-                    input=_BOX_SCRIPT, text=True, capture_output=True, check=True,
-                )
-                self.bash_outputs.insert(0, report.stdout)
             await super().send(command)
 
-    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-    factory = async_sessionmaker(engine, expire_on_commit=False)
-    monkeypatch.setattr(db, "session_factory", lambda: factory)
-    try:
-        async with engine.begin() as conn:
-            await conn.run_sync(Base.metadata.create_all)
-        async with factory.begin() as session:
-            session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
-            session.add(RunRow(id="run", task_id="task", status="running"))
-        store = LedgerArtifactStore(factory, run_id="run")
+    events = []
 
-        async def land(**kwargs):
-            return [("workspace_output", await store.write(
-                _Principal(), title=name, content=(out / name).read_bytes(),
-                kind=name.rsplit(".", 1)[1],
-            )) for name in names]
-
-        async def emit(kind, payload):
-            async with factory.begin() as session:
+    async def emit(kind, payload):
+        events.append((kind, payload))
+        if kind == "run.model":
+            async with named_gate.begin() as session:
                 await append_event(session, "run", kind, payload, commit=False)
 
-        monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
-        monkeypatch.setattr(runner, "land_outputs", land)
-        transport = FilePi(scripted=_turn(ask), scripted_after_prompt=[corrected], assistant_text="")
-        if workspace:
-            transport.runner = SimpleNamespace(key="real-file-workspace")
-        prompt = "交 " + "、".join(names)
-        result = await run_true_pi_agent(
-            prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
-            transport=transport, artifact_store=store, run_id="run", caps=RunCaps(max_seconds=5),
-        )
-        assert result.status == "succeeded", result.error
-        assert set(await store.list_run_titles(_Principal(), run_id="run")) == set(names)
-        async with factory.begin() as session:
-            run = await session.get(RunRow, "run")
-            run.status = result.status
-            mark_turn_writers(True)
-            await apply_delivery_gate(session, run, final_text=result.final_text, user_prompt=prompt)
-            summary = (await session.execute(select(EventRow).where(
-                EventRow.run_id == "run", EventRow.type == "delivery.summary"
-            ))).scalar_one().payload
-            assert run.status == "succeeded" and summary["ok"]
-            assert summary["min_required"] == len(names) == summary["artifact_count"]
-    finally:
-        await engine.dispose()
+    ask = "开始之前请确认：用哪个模板？"
+    answer = "已生成 " + "、".join(names)
+    corrected = _turn(answer)
+    corrected.insert(2, {"type": "tool_execution_start", "toolName": "write"})
+    transport = FilePi(scripted=_turn(ask), scripted_after_prompt=[corrected],
+                       assistant_text="", bash_outputs=reports)
+    if workspace:
+        transport.runner = SimpleNamespace(key="real-file-workspace")
+    prompt = "交 " + "、".join(names)
+    result = await run_true_pi_agent(
+        prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        transport=transport, artifact_store=store, run_id="run", caps=RunCaps(max_seconds=5),
+    )
+    assert [p["reason"] for k, p in events if k == "run.resume"] == ["self_check"]
+    assert result.status == "succeeded", result.error
+    assert result.final_text == answer
+    assert set(await store.list_run_titles(_Principal(), run_id="run")) == set(names)
+    async with named_gate.begin() as session:
+        run = await session.get(RunRow, "run")
+        run.status = result.status
+        await apply_delivery_gate(session, run, final_text=result.final_text, user_prompt=prompt)
+        summary = (await session.execute(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary"
+        ))).scalar_one().payload
+        assert run.status == "succeeded" and summary["ok"]
+        assert summary["min_required"] == len(names) == summary["artifact_count"]
+        assert set(summary["titles"]) == set(names)
 
 
 async def test_review_no_box_missing_output_gets_one_correction():

@@ -152,15 +152,15 @@ def test_counts_against_the_files() -> None:
     assert self_check_facts("5 份家长通知已生成，在一个文档里。", one, had_files_before=False) == []
 
 
-def test_copy_count_combines_outputs_and_named_ledger_files_by_title() -> None:
+def test_copy_count_combines_all_outputs_and_ledger_files_by_title() -> None:
     report = _report([{"name": name, "ext": ".png"} for name in ("a.png", "b.png")])
     facts = self_check_facts(
-        "已交付 4 份文件，见 `a.png`、`c.png`。",
+        "已交付 5 份文件，见 `a.png`、`c.png`。",
         report,
         had_files_before=False,
         artifact_titles={"a.png", "c.png", "unmentioned.png"},
     )
-    assert facts == ["这一轮有 3 个新文件，回答说 4 份。"]
+    assert facts == ["这一轮有 4 个新文件，回答说 5 份。"]
 
 
 def test_prompt_is_facts_only_and_failure_fits_user_errors() -> None:
@@ -495,6 +495,13 @@ async def test_box_tool_ran_still_checks_a_data_answer(monkeypatch) -> None:
     "参考了 3 份统计公报，生成 data.xlsx 和 summary.docx",
     "来源 3 份，已生成 `data.xlsx` 和 `summary.docx`。",
     "读取了 3 份文件，附上 2 份文件。",
+    "本次未附上 3 份原始公报。",
+    "没有附上三份原始材料。",
+    "目前无法附上 3 份原始材料。",
+    "本次不再附上 3 份原始材料。",
+    "已生成三份原始材料的摘要。",
+    "已生成 2 份不同的教案。",
+    "已生成一份汇总。",
     "3 份统计公报的汇总已生成，另附说明",
     "已生成 3 份统计公报的汇总，见 data.xlsx 和 summary.docx",
     "附上三份公报的汇总，详见 data.xlsx 和 summary.docx。",
@@ -516,6 +523,9 @@ def test_source_copies_are_not_a_delivery_count(text):
 @pytest.mark.parametrize("text", [
     "已生成 3 份文档：a.docx、b.docx、c.docx",
     "本次共生成 3 份文档：a.docx、b.docx",
+    "已生成 3 份不同的教案。",
+    "3 份不同的教案已生成。",
+    "已生成 3 份独立的文件，未附上 2 份材料。",
     "交了 3 份文件。", "附上三份表格。", "3 份文档已生成。",
     "3 份文档均已生成完毕",
     "3 份文档均已生成完成。",

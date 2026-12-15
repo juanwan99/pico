@@ -21,6 +21,7 @@ from collections.abc import Collection, Mapping
 from typing import Any
 
 from pico_orchestrator.delivery_policy import (
+    count_user_artifacts,
     looks_like_clarification,
     looks_like_delivery_claim,
     looks_like_redelivery_claim,
@@ -138,13 +139,16 @@ _COMPLETED_DELIVERY = r"已(?:经)?(?:(?!" + _DELIVER + r")[^，。；：\n,;:�
 # A purpose / recipient complement follows the delivered object. Its 的 does
 # not make the preceding quantity a source modifier (e.g. 文档供您明天的教研使用).
 _COPY_NOUN_PHRASE = r"(?:(?!供|给|用于|用作)[^，。；：\n,;:！？!?])*"
+# Only a combined result makes the quantity a source modifier. An adjective
+# before 的 can describe the delivered copies themselves.
+_COPY_QUANTITY = _NUM + r"\s*份(?!" + _COPY_NOUN_PHRASE + r"的\s*(?:汇总|汇编|合并|摘要|总结))"
 _DELIVERY_WITH_COUNT = r"(?:(?:本次\s*)?共(?:计)?\s*" + _DELIVER + r"(?:了)?|" + _DELIVER + r"了)"
 _COPIES = re.compile(
     r"(?:" + _COMPLETED_DELIVERY + r"(?:了)?|" + _DELIVERY_WITH_COUNT
-    + r"|附上|交了)\s*"
-    + _NUM + r"\s*份(?!" + _COPY_NOUN_PHRASE + r"的)|"
-    + r"(?:^|[，。；：\n,;:！？!?])\s*(?:(?:本次\s*)?共(?:计)?\s*)?" + _NUM
-    + r"\s*份[^的，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY
+    + r"|(?<![未没不])(?<!没有|无法|[未不][能再])(?:附上|交了))\s*"
+    + _COPY_QUANTITY + r"|"
+    + r"(?:^|[，。；：\n,;:！？!?])\s*(?:(?:本次\s*)?共(?:计)?\s*)?" + _COPY_QUANTITY
+    + r"[^，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY
     + r"(?:完毕|完成|好)?了?(?=\s*(?:[，。；：\n,;:！？!?]|$))"
 )
 _MD_ITALIC = re.compile(r"(?<!\w)\*([^*\n]+?)\*(?!\w)|(?<!\w)_([^_\n]+?)_(?!\w)")
@@ -157,6 +161,11 @@ def _strip_md_emphasis(text: str) -> str:
 
 def _num(raw: str) -> int:
     return int(raw) if raw.isdigit() else _CN_NUM.get(raw, 0)
+
+
+def claimed_copy_counts(answer: str) -> set[int]:
+    matches = _COPIES.finditer(_strip_md_emphasis(answer))
+    return {_num(m.group(1) or m.group(2)) for m in matches} - {0}
 
 
 def answer_claims_files(answer: str) -> bool:
@@ -172,7 +181,7 @@ def answer_claims_files(answer: str) -> bool:
         looks_like_delivery_claim(text)
         or looks_like_redelivery_claim(text)
         or _NAMED_FILE.search(text)
-        or _COPIES.search(_strip_md_emphasis(text))
+        or claimed_copy_counts(text)
     )
 
 
@@ -249,12 +258,12 @@ def self_check_facts(
             facts.append(f"{pdfs[0].get('name')} 有 {have} 页，回答说 {said.pop()} 页。")
     # Only copies claimed as delivered; counts of source materials say nothing about delivery.
     # One combined file remains a choice, not a miss.
-    said = {_num(m.group(1) or m.group(2)) for m in _COPIES.finditer(_strip_md_emphasis(text))} - {0}
-    delivered_titles = {str(f.get("name") or "") for f in files}
-    delivered_titles.update(named.keys() & artifact_titles)
-    count = len(delivered_titles)
-    if len(said) == 1 and 2 <= count < next(iter(said)):
-        facts.append(f"这一轮有 {count} 个新文件，回答说 {next(iter(said))} 份。")
+    said = claimed_copy_counts(text)
+    if len(said) == 1:
+        count = count_user_artifacts([{"title": title} for title in delivered])
+        claimed = said.pop()
+        if 2 <= count < claimed:
+            facts.append(f"这一轮有 {count} 个新文件，回答说 {claimed} 份。")
     return facts
 
 
