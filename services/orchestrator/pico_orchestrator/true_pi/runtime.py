@@ -754,17 +754,32 @@ async def _run_true_pi_once(
         nonlocal limit_warned
         if client is None:
             return
+        # Split steer at the transport boundary. After send, a lost reply
+        # cannot rule out delivery, so only an explicit rejection permits retry.
+        req_id = f"s-{uuid.uuid4().hex[:8]}"
         try:
-            await client.steer(LIMIT_WARN_STEER)
-        except Exception as exc:  # noqa: BLE001 — a missed reminder never fails a run
-            logger.warning("true_pi limit warn steer failed: %s", type(exc).__name__)
+            await client.transport.send(
+                {"id": req_id, "type": "steer", "message": LIMIT_WARN_STEER}
+            )
+        except Exception as exc:  # noqa: BLE001 — transport errors must not fail the run
+            logger.warning("true_pi limit warn send failed run_id=%s: %s", rid, type(exc).__name__)
             return
-        # Only Pi's acknowledgement counts across attempts. Ledger contention must
-        # not delay the drive loop's abort at the spend or wall limit.
+        try:
+            reply = await client.transport.wait_response("steer", req_id=req_id, timeout=10.0)
+        except (TruePiClientError, OSError) as exc:
+            logger.warning("true_pi limit warn ack lost run_id=%s: %s", rid, type(exc).__name__)
+        else:
+            if reply.get("success") is False:
+                logger.warning("true_pi limit warn rejected run_id=%s", rid)
+                return
+
         limit_warned = True
         if failover_gate is not None:
             failover_gate.limit_warned = True
-        await emit("run.limit_warn", tag)
+        try:
+            await emit("run.limit_warn", tag)
+        except Exception:
+            logger.exception("true_pi run.limit_warn write failed run_id=%s", rid)
 
     watcher = asyncio.create_task(_watcher())
     try:

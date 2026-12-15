@@ -19,7 +19,7 @@ from app.settings import millipoints_for_usage, tool_millipoints_for_run
 from app.usage_ledger import record_usage_event, run_tool_millipoints
 from pico_orchestrator.run_caps import caps_for_tier
 from pico_orchestrator.run_types import RunCaps
-from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent
+from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent, TruePiClientError
 from pico_orchestrator.true_pi.events import EventMapState, map_event
 from pico_orchestrator.true_pi.runtime import LIMIT_WARN_STEER, run_true_pi_agent
 from pico_orchestrator.true_pi.tool_server import ToolServer
@@ -299,7 +299,14 @@ async def test_wall_time_80_percent_warns_once_then_wall_stops() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("code", ["wall.stop", "spend.stop"])
-async def test_limit_warning_ledger_wait_does_not_delay_abort(code: str) -> None:
+@pytest.mark.parametrize("locked", [False, True])
+async def test_limit_warning_ledger_wait_does_not_delay_abort(
+    code: str, locked: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
     events: list[tuple[str, dict[str, Any]]] = []
     writing, release, aborted = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -313,6 +320,8 @@ async def test_limit_warning_ledger_wait_does_not_delay_abort(code: str) -> None
         if k == "run.limit_warn":
             writing.set()
             await release.wait()  # The ledger writer is locked past the hard stop.
+            if locked:
+                raise OperationalError(None, None, sqlite3.OperationalError("database is locked"))
         events.append((k, p))
 
     spend = code == "spend.stop"
@@ -337,7 +346,9 @@ async def test_limit_warning_ledger_wait_does_not_delay_abort(code: str) -> None
     assert result.status == "succeeded"
     _assert_stop(events, code)
     assert [c["message"] for c in tr.sent if c["type"] == "steer"] == [LIMIT_WARN_STEER]
-    assert [k for k, _ in events].count("run.limit_warn") == 1
+    assert [k for k, _ in events].count("run.limit_warn") == (0 if locked else 1)
+    if locked:
+        assert "run.limit_warn" in caplog.text and "database is locked" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -803,12 +814,20 @@ async def _run_box(tmp_path: Path, run_id: str, *, emit: Any = None, is_cancelle
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure,spend_cap", [
-    ("after_steer", 0), ("on_prompt", 0), ("after_steer", 1_000), ("disconnect", 1_000),
-    ("late_ack", 1_000),
+@pytest.mark.parametrize("failure,spend_cap,warn_on", [
+    ("after_steer", 0, ["primary"]),
+    ("on_prompt", 0, ["backup"]),
+    ("after_steer", 1_000, ["primary"]),
+    ("disconnect", 1_000, ["backup"]),
+    ("late_ack", 1_000, ["primary"]),
+    ("lost_ack", 1_000, ["primary"]),
+    ("lost_ack", 0, ["primary"]),
+    ("rejected", 1_000, ["primary", "backup"]),
+    ("ledger_locked", 1_000, ["primary"]),
 ])
 async def test_limit_warning_once_across_pre_output_503_failover(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, spend_cap: int,
+    warn_on: list[str],
 ) -> None:
     from pico_orchestrator import brain_ha
 
@@ -817,6 +836,8 @@ async def test_limit_warning_once_across_pre_output_503_failover(
     closing = asyncio.Event()
 
     async def emit(k: str, p: dict[str, Any]) -> None:
+        if k == "run.limit_warn" and failure == "ledger_locked":
+            raise RuntimeError("database is locked")
         events.append((k, p))
 
     async def prior_tools(_principal: Any, _rid: str) -> int:
@@ -839,10 +860,16 @@ async def test_limit_warning_once_across_pre_output_503_failover(
                     raise ConnectionError("disconnected before sending steer")
 
         async def wait_response(self, command_type: str, **kw: Any) -> dict[str, Any]:
-            if self.model == "primary" and failure == "late_ack" and command_type == "steer":
-                # Pi accepted the steer. Its ack arrives as the first connection drains.
-                await closing.wait()
-            return await super().wait_response(command_type, **kw)
+            reply = await super().wait_response(command_type, **kw)
+            if self.model == "primary" and command_type == "steer":
+                if failure == "rejected":
+                    reply["success"] = False
+                if failure == "late_ack":
+                    await closing.wait()
+                if failure == "lost_ack":
+                    # Pi accepted the steer, but the connection dropped before its ack.
+                    raise TruePiClientError("process ended before response steer")
+            return reply
 
         async def close(self, *, kill: bool = True) -> None:
             closing.set()
@@ -862,11 +889,10 @@ async def test_limit_warning_once_across_pre_output_503_failover(
     assert result.status == "succeeded"
     _assert_stop(events, "wall.stop")
     assert any(c["type"] == "abort" for c in attempts[-1].sent)
-    warn_on = "primary" if failure in {"after_steer", "late_ack"} else "backup"
     assert [
         (tr.model, c["message"]) for tr in attempts for c in tr.sent if c["type"] == "steer"
-    ] == [(warn_on, LIMIT_WARN_STEER)]
-    assert [k for k, _ in events].count("run.limit_warn") == 1
+    ] == [(model, LIMIT_WARN_STEER) for model in warn_on]
+    assert [k for k, _ in events].count("run.limit_warn") == (0 if failure == "ledger_locked" else 1)
 
 
 @pytest.mark.asyncio
@@ -931,9 +957,9 @@ async def test_accepted_steers_survive_pre_output_503(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("resume_id", ["first", "other"])
+@pytest.mark.parametrize("resume_id,lost_ack", [("first", False), ("first", True), ("other", False)])
 async def test_limit_warning_survives_workspace_restart(
-    ledger_db: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, resume_id: str,
+    ledger_db: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, resume_id: str, lost_ack: bool,
 ) -> None:
     import time
 
@@ -956,6 +982,8 @@ async def test_limit_warning_survives_workspace_restart(
     class Attempt(_BoxBase):
         async def wait_response(self, command_type: str, **kw: Any) -> dict[str, Any]:
             reply = await super().wait_response(command_type, **kw)
+            if command_type == "steer" and lost_ack and len(steers) == 1:
+                raise TruePiClientError("timeout waiting for response steer")
             if command_type == "prompt" and warned.is_set():
                 # Resume starts at 80%. The next model turn takes it over the hard cap.
                 for ev in _turn(60_000, 10_000):
