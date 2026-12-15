@@ -40,7 +40,6 @@ export function usePicoChatViewState({
   const [compactResult, setCompactResult] = useState(
     () => typeof window !== 'undefined' && window.matchMedia('(max-width: 1024px)').matches,
   );
-  const [resultOpen, setResultOpen] = useState(false);
   const flatMessages = useMemo(
     () => chatHelpers.getMessages?.() ?? null,
     [chatHelpers, messagesTree, isSubmitting],
@@ -63,6 +62,23 @@ export function usePicoChatViewState({
     conversationId,
     chatHelpers.conversation?.conversationId,
   );
+  // The empty landing page can still have the previous conversation in Recoil.
+  const resultId = isLandingPage ? Constants.NEW_CONVO : ledgerConversationId;
+  const [resultOpen, setResultOpen] = useState(false);
+  const [resultScope, setResultScope] = useState({ id: resultId, autoOpenArtifacts: true });
+  if (resultScope.id !== resultId) {
+    // Saving the first turn on /c/new keeps the same panel. On navigation,
+    // reset before rendering children, even if the ledger still belongs to A.
+    const savingDraft =
+      resultScope.id === Constants.NEW_CONVO && conversationId === Constants.NEW_CONVO;
+    setResultScope({ id: resultId, autoOpenArtifacts: savingDraft });
+    if (!savingDraft) {
+      setResultOpen(false);
+    }
+  } else if (isSubmitting && !resultScope.autoOpenArtifacts) {
+    setResultScope({ id: resultId, autoOpenArtifacts: true });
+  }
+
   const ledger = usePicoTaskLedger(ledgerConversationId, isSubmitting);
   const runActive = ['queued', 'running', 'preparing'].includes(ledger.run?.status || '');
   const cancellableRunId = runActive ? ledger.run?.id : undefined;
@@ -90,28 +106,44 @@ export function usePicoChatViewState({
     return () => media.removeEventListener('change', syncResultLayout);
   }, []);
 
-  // Open the right rail when the teacher asked to open a site/browser, or
-  // when the ledger already has something to show. Idle chat stays closed.
+  // Existing files can arrive several polls after navigation. Only auto-open
+  // for files on initial entry or once the teacher starts a turn here.
+  const hasMessages = Boolean(messagesTree?.length);
   useEffect(() => {
+    if (!hasMessages) {
+      return;
+    }
     if (openPaneIntent) {
       setResultOpen(true);
       return;
     }
     if (
       compactResult ||
-      isLandingPage ||
       !ledgerConversationId ||
-      ledgerConversationId === Constants.NEW_CONVO
+      ledgerConversationId === Constants.NEW_CONVO ||
+      (ledger.task?.conversation_id && ledger.task.conversation_id !== ledgerConversationId)
     ) {
       return;
     }
     const realArtifacts = (ledger.artifacts ?? []).filter(
       (item) => !(item.kind === 'doc' && (item.title || '').trim() === '回复摘要'),
     );
-    if (realArtifacts.length > 0 || collectPicoSandboxSession(ledger.events)) {
+    if (
+      (resultScope.autoOpenArtifacts && realArtifacts.length > 0) ||
+      collectPicoSandboxSession(ledger.events)
+    ) {
       setResultOpen(true);
     }
-  }, [compactResult, isLandingPage, ledgerConversationId, ledger.artifacts, ledger.events, openPaneIntent]);
+  }, [
+    compactResult,
+    hasMessages,
+    ledgerConversationId,
+    ledger.task?.conversation_id,
+    ledger.artifacts,
+    ledger.events,
+    openPaneIntent,
+    resultScope.autoOpenArtifacts,
+  ]);
 
   return {
     isLandingPage,

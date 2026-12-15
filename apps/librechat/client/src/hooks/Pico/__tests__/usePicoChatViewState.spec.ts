@@ -106,6 +106,79 @@ beforeEach(() => {
 });
 
 describe('usePicoChatViewState', () => {
+  const otherId = '11111111-2222-4333-8444-555555555555';
+  function otherArgs(text: string | null = '看看课表') {
+    return baseArgs({
+      conversationId: otherId,
+      conversation: { conversationId: otherId, title: '课表' },
+      messagesTree: text ? [{ ...userText(text), conversationId: otherId }] : null,
+    });
+  }
+
+  it.each([false, true])('does not expand for existing artifacts in B (delayed: %s)', (delayed) => {
+    mockLedger = ledger({
+      artifacts: [{ id: 'art-1', kind: 'doc', title: '周报.docx' } as PicoArtifact],
+    });
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    expect(result.current.showResultPanel).toBe(true);
+
+    if (delayed) {
+      // The route changes before the ledger effect clears A's artifacts.
+      rerender(otherArgs(null));
+      expect(result.current.showResultPanel).toBe(false);
+      mockLedger = ledger({ loading: true });
+      rerender(otherArgs());
+      expect(result.current.resultOpen).toBe(false);
+    }
+
+    mockLedger = ledger({
+      artifacts: [{ id: 'art-2', kind: 'doc', title: '课表.xlsx' } as PicoArtifact],
+    });
+    rerender(otherArgs());
+    expect(result.current.resultOpen).toBe(false);
+    expect(result.current.showResultPanel).toBe(false);
+  });
+
+  it.each(['打开浏览器', '打开文档'])('honors explicit intent in the next chat: %s', (text) => {
+    mockMatches = true;
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    rerender(otherArgs(text));
+    expect(result.current.showResultPanel).toBe(true);
+  });
+
+  it('keeps a manual expansion through message and ledger updates in the same chat', () => {
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    act(() => result.current.setResultOpen(true));
+    mockLedger = ledger({ loading: true });
+    rerender(baseArgs({ isSubmitting: true, messagesTree: [userText('接着说')] }));
+    expect(result.current.showResultPanel).toBe(true);
+    mockLedger = ledger();
+    rerender(baseArgs());
+    expect(result.current.showResultPanel).toBe(true);
+  });
+
+  it('keeps a manual expansion when the first turn gets its saved id before the URL', () => {
+    const { result, rerender } = renderHook(usePicoChatViewState, {
+      initialProps: baseArgs({ conversationId: Constants.NEW_CONVO, conversation: null }),
+    });
+    act(() => result.current.setResultOpen(true));
+    rerender(baseArgs({ conversationId: Constants.NEW_CONVO }));
+    expect(result.current.showResultPanel).toBe(true);
+    rerender(baseArgs());
+    expect(result.current.showResultPanel).toBe(true);
+  });
+
+  it('still auto-opens on a new delivery after submitting in B', () => {
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    rerender(otherArgs());
+    rerender({ ...otherArgs('做份课表'), isSubmitting: true });
+    mockLedger = ledger({
+      artifacts: [{ id: 'art-2', kind: 'doc', title: '课表.xlsx' } as PicoArtifact],
+    });
+    rerender(otherArgs('做份课表'));
+    expect(result.current.showResultPanel).toBe(true);
+  });
+
   it('tracks the compact breakpoint and closes the rail when shrinking without open-pane intent', () => {
     mockLedger = ledger({
       artifacts: [{ id: 'art-1', kind: 'doc', title: '周报.docx' } as PicoArtifact],
