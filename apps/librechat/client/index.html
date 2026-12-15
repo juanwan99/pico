@@ -3,23 +3,6 @@
   <head>
     <meta charset="utf-8" />
     <script>
-      /* Pico: product default locale = 简体中文 */
-      (function () {
-        try {
-          var cookie = document.cookie.match(/(?:^|;\s*)lang=([^;]*)/);
-          if (cookie && cookie[1] && cookie[1] !== 'en') return;
-          var lang = localStorage.getItem('lang');
-          if (!lang || lang === '""' || lang === 'en' || lang === '"en"') {
-            localStorage.setItem('lang', JSON.stringify('zh-Hans'));
-            document.cookie = 'lang=zh-Hans;path=/;max-age=31536000;SameSite=Lax';
-          }
-        } catch (error) {
-          console.error('[i18n] Failed to set the default language at startup', error);
-        }
-      })();
-    </script>
-
-    <script>
       /* Pico: drop a leftover LibreChat workbox once. Do not wipe HTTP/Cache
          storage on every visit — that forced a cold 10MB reload. */
       (function () {

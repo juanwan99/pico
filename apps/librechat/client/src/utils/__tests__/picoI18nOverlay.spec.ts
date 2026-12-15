@@ -25,8 +25,12 @@ import upstreamZh from '~/locales/zh-Hans/translation.json';
 function runLocaleBootstrap() {
   const html = readFileSync(resolve(__dirname, '../../../index.html'), 'utf8');
   const page = new DOMParser().parseFromString(html, 'text/html');
-  const script = Array.from(page.scripts).find((s) => s.text.includes("getItem('lang')"));
-  runInNewContext(script!.text, { localStorage, document, console });
+  expect(page.documentElement.lang).toBe('zh-CN');
+  for (const script of Array.from(page.scripts)) {
+    if (/['"]lang[='"]/.test(script.text)) {
+      runInNewContext(script.text, { localStorage, document, console });
+    }
+  }
 }
 
 const canonicalDigest = (table: object) => {
@@ -46,6 +50,7 @@ const PRE_MIGRATION_EN_ACTIVE_DIGEST =
 
 describe('Pico i18n overlay', () => {
   afterEach(() => {
+    jest.restoreAllMocks();
     window.localStorage.clear();
     document.cookie = 'lang=; max-age=0; path=/';
   });
@@ -187,41 +192,58 @@ describe('Pico i18n overlay', () => {
     expect(detectInitialLanguage()).toBe('fr');
   });
 
-  it.each([null, 'en', '"en"'])('boots in Chinese for stored %p', async (stored) => {
+  it.each([null, '', '""', 'en', '"en"'])('boots in Chinese for stored %p', async (stored) => {
     if (stored !== null) {
       localStorage.setItem('lang', stored);
     }
+    const write = jest.spyOn(Storage.prototype, 'setItem');
+    const cookie = jest.spyOn(document, 'cookie', 'set');
     runLocaleBootstrap();
+    expect(write).not.toHaveBeenCalled();
+    expect(cookie).not.toHaveBeenCalled();
     await expect(initializeI18n()).resolves.toBe('zh-Hans');
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(cookie).toHaveBeenCalledTimes(1);
     expect(localStorage.getItem('lang')).toBe('"zh-Hans"');
+    expect(document.cookie).toContain('lang=zh-Hans');
   });
 
-  it('reports quota failures at boot and initialization while keeping Chinese in memory', async () => {
+  it('attempts storage once and still sets the cookie when quota is exhausted', async () => {
     const error = new DOMException('Storage full', 'QuotaExceededError');
-    const log = jest.spyOn(console, 'error').mockImplementation(() => undefined);
-    jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    const log = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const write = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw error;
     });
     runLocaleBootstrap();
     await expect(initializeI18n()).resolves.toBe('zh-Hans');
     expect(i18n.language).toBe('zh-Hans');
+    expect(write).toHaveBeenCalledTimes(1);
     expect(localStorage.getItem('lang')).toBeNull();
-    expect(log).toHaveBeenNthCalledWith(1, expect.any(String), error);
-    expect(log).toHaveBeenNthCalledWith(2, expect.any(String), error);
+    expect(document.cookie).toContain('lang=zh-Hans');
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(expect.any(String), error);
+  });
+
+  it('keeps the stored and in-memory default when the cookie write fails', async () => {
+    const error = new DOMException('Cookies blocked', 'SecurityError');
+    const log = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const cookie = jest.spyOn(document, 'cookie', 'set').mockImplementation(() => {
+      throw error;
+    });
+    runLocaleBootstrap();
+    await expect(initializeI18n()).resolves.toBe('zh-Hans');
+    expect(i18n.language).toBe('zh-Hans');
+    expect(localStorage.getItem('lang')).toBe('"zh-Hans"');
+    expect(cookie).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(expect.any(String), error);
   });
 
   it('persists only the product default without clobbering explicit choices', () => {
-    window.localStorage.clear();
-    persistPicoDefaultLocale('zh-Hans');
-    expect(window.localStorage.getItem('lang')).toBe('"zh-Hans"');
-
-    window.localStorage.setItem('lang', '"en"');
-    persistPicoDefaultLocale('zh-Hans');
-    expect(window.localStorage.getItem('lang')).toBe('"zh-Hans"');
-
     window.localStorage.setItem('lang', '"fr"');
     persistPicoDefaultLocale('zh-Hans');
     expect(window.localStorage.getItem('lang')).toBe('"fr"');
+    expect(document.cookie).toBe('');
 
     persistPicoDefaultLocale('fr');
     expect(window.localStorage.getItem('lang')).toBe('"fr"');

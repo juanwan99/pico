@@ -43,15 +43,22 @@ export function resolvePicoInitialLocale(): string {
 
 /** Persist the product default so the next visit stays Chinese. */
 export function persistPicoDefaultLocale(initialLanguage: string): void {
-  if (typeof localStorage === 'undefined' || initialLanguage !== PICO_DEFAULT_LOCALE) {
+  if (initialLanguage !== PICO_DEFAULT_LOCALE || readPreferredLocale()) {
     return;
   }
   try {
-    if (!readPreferredLocale()) {
+    if (typeof localStorage !== 'undefined') {
       localStorage.setItem('lang', JSON.stringify(PICO_DEFAULT_LOCALE));
     }
   } catch (error) {
-    console.error('[i18n] Failed to persist the default language', error);
+    console.warn('[i18n] Failed to store the default language in localStorage', error);
+  }
+  try {
+    if (typeof document !== 'undefined') {
+      document.cookie = `lang=${PICO_DEFAULT_LOCALE};path=/;max-age=31536000;SameSite=Lax`;
+    }
+  } catch (error) {
+    console.warn('[i18n] Failed to set the default language cookie', error);
   }
 }
 
