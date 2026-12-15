@@ -6,8 +6,10 @@ events (racing ones last, ``"seq": "unordered"``), the text the client's stream 
 the usage rows and points (``src`` says which). Optional ``workspace.expected/``: files the
 run must have delivered, compared with what the store reads back (not the model's claim).
 Optional ``scenario.json`` supplies ``max_context`` (test-only model policy override),
-``prompts`` (successive real API turns), ``status`` and the injected ``compaction_failure``.
-``known_red`` declares exact red-line values pending a decision (``pending`` issue).
+``prompts`` (successive real API turns), ``status``/``expected_status``, injected
+``compaction_failure``, ``actions`` (data-driven cancel / restart steps keyed by
+``upstream_calls``), and expected delivery/script checks. ``known_red`` declares exact
+red-line values pending a decision (``pending`` issue).
 
     pytest -q tests/replay            # compare
     pytest -q tests/replay --update   # rewrite events.expected.jsonl from this run
@@ -97,8 +99,8 @@ async def _evidence(stack, out: dict, crashes: list[str], left: list[str]) -> di
         data = await stack.content(artifact_id)
         if data is None or hashlib.sha256(data).hexdigest() != meta.get("content_sha256"):
             unreadable.append(artifact_id)
-    silent = status != "succeeded" and not (run.get("error") or out["task"]["latest_run"].get(
-        "user_message"))
+    silent = status not in {"succeeded", "cancelled"} and not (
+        run.get("error") or out["task"]["latest_run"].get("user_message"))
     return {
         "status": status,
         "crashes": len(crashes),
@@ -193,6 +195,20 @@ async def test_replay(name, stack_for, offline, update, caplog):
             turns.append(await stack.run(CONVERSATION, prompt))
     assert all(t["run"]["status"] == "succeeded" for t in turns[:-1])
     out = {**turns[-1], "events": [e for t in turns for e in t["events"]]}
+    expected_status = config.get("expected_status", config.get("status", "succeeded"))
+    assert out["run"]["status"] == expected_status, (
+        f"终态不对：期望 {expected_status}，实为 {out['run']['status']}；错误={out['run'].get('error')!r}"
+    )
+    if "expected_artifacts" in config:
+        titles = sorted(a["title"] for a in out["artifacts"])
+        assert titles == sorted(config["expected_artifacts"]), f"交付清单不对：{titles}"
+    if "expected_upstream_calls" in config:
+        calls = stack.upstream_calls()
+        assert calls == int(config["expected_upstream_calls"]), f"上游调用数不对：{calls}"
+    if "expected_usage_rows" in config:
+        assert len(out["usage"]) == int(config["expected_usage_rows"]), (
+            f"账单行数不对：{len(out['usage'])}"
+        )
     if name == "tool-timeout":
         out["events"] = _stable_timeout_events(out["events"])
     left = await _leftover_processes()
@@ -229,8 +245,8 @@ async def test_replay(name, stack_for, offline, update, caplog):
                  if key != "pending"}
     assert {key: evidence[key] for key in known_red} == known_red, config.get("known_red")
     verdict = checkers.check_reliability(
-        {"expected_outcome": "pass" if config.get("status", "succeeded") == "succeeded"
-         else "fail"}, {key: value for key, value in evidence.items() if key not in known_red})
+        {"expected_outcome": "pass" if expected_status == "succeeded" else "fail"},
+        {key: value for key, value in evidence.items() if key not in known_red})
     if not verdict["reliability_ok"]:
         failures.append(f"红线：{verdict['reliability_failures']}；错误={out['run'].get('error')!r}"
                         f"；崩溃={crashes}；残留进程={left}")
