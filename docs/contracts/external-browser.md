@@ -12,7 +12,7 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 
 `ExternalBrowserPage`（入口 `connect_external_browser`）是通过 Playwright `connect_over_cdp` 接入老师本地外部 Chromium 的薄适配层：
 
-- 实现 `BrowserHands` 全部方法及 `title` / `url` / `close`，复用 `browser.py` 的 `RefBook`、`mask_secret_values`、`mask_typed_box_values`、`is_checked_value`、`SNAPSHOT_MAX_CHARS`、`FILL_FORM_MAX`、`WAIT_MAX_S`、`REF_RE`、`CHECK_ROLES`、`EDIT_HOST_XPATH`、`DIALOG_NOTE_MAX`、`HUMAN_REQUIRED_CODE`、`SECRET_MASK`、`HANDOFF_RE`。
+- 实现 `BrowserHands` 全部方法及 `title` / `url` / `close`，复用 `browser.py` 的 `RefBook`、`mask_secret_values`、`mask_typed_box_values`、`is_checked_value`、`SNAPSHOT_MAX_CHARS`、`FILL_FORM_MAX`、`WAIT_MAX_S`、`REF_RE`、`CHECK_ROLES`、`EDIT_HOST_XPATH`、`HUMAN_REQUIRED_CODE`、`SECRET_MASK`、`HANDOFF_RE`。
 - 不改写老师浏览器设置、不保存登录态、不关闭老师标签页。
 - 空浏览器（无 context 或无打开标签）可读且不崩溃；执行动手操作时返回 `external_browser.no_page`。
 
@@ -36,7 +36,7 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 
 ### 3.1 高风险交人清单
 
-命中任一高风险条件时，**不执行 DOM 操作**，立即切入 `waiting_human` 并抛出 `ToolError("sandbox.human_required", ...)`：
+控件名称的判定包含 `aria-labelledby` 关联的标签。命中任一高风险条件时，**不执行 DOM 操作**，立即切入 `waiting_human` 并抛出 `ToolError("sandbox.human_required", ...)`：
 
 - **六类高风险语义（中英文匹配）**：
   - 发送（`发送` / `群发` / `send`）
@@ -56,8 +56,8 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 ### 3.2 原生弹窗挂起（B09）
 
 - 监听 `page.on("dialog")` 后**绝不调用** `dialog.accept()` 或 `dialog.dismiss()`。
-- 记录弹窗类型与截断文本（上限 `DIALOG_NOTE_MAX`）至 `pending_dialog` 与 `take_dialogs()` 队列，切入 `waiting_human`，通过中断事件立即唤醒并取消阻塞中的点击/按键任务，抛出 `ToolError("sandbox.human_required", ...)` 留给老师自行处理。
-- 弹窗文本在记录与截断前统一经 `mask_secret_values` 脱敏；`pending_dialog`、`take_dialogs()`、挂起期间快照提示与异常/错误文本均不包含密码框值或 AI 输入过的敏感值。
+- 只记录弹窗类型至 `pending_dialog` 与 `take_dialogs()` 队列，切入 `waiting_human`，通过中断事件立即唤醒并取消阻塞中的点击/按键任务，抛出 `ToolError("sandbox.human_required", ...)` 留给老师自行处理。
+- 弹窗会阻塞页面读取，无法确认正文是否回显快照后老师输入或浏览器自动填充的密码。适配层不取弹窗正文，挂起快照和异常只显示类型与通用提示。
 
 ### 3.3 禁用工具（B18）
 
@@ -109,15 +109,15 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 - 每个会话维护 `OriginScope`：初始 `allowed_origins` 只含当前受控页的 `scheme://host:port`（默认端口省略，非 http(s) 为空）。
 - `authorize_origin(origin)` 显式放行老师批准的新来源；`resume_after_human()` 后生效。
 - `navigate` 目标未授权时先切 `waiting_human` 并抛 `sandbox.human_required`（不先跳转）；`navigate_back` 以后退 `commit` 为界，后退完成（含导航等待报错）立即重核当前页 origin，未授权立即切 `waiting_human` 抛 `sandbox.human_required`；动作后的跨源重定向、`tabs("select")` 后的页面、以及快照 / 截图时发现未授权来源，同样切 `waiting_human` 标明来源变化。
-- 元素位于跨源 iframe 时，动手前按该 frame 的 URL 重核 origin：未授权立即切 `waiting_human` 抛 `sandbox.human_required`；无法确认来源时 fail-closed 停下交人。
-- 键盘与焦点路径在按键派发前同样读取当前焦点元素（含跨源 iframe 元素自身的 URL）重核 frame origin；未授权或无法确认时先切 `waiting_human`，不派发按键。
-- 同源跳转与同源 iframe 不触发交人。
+- 操作 iframe 本身或帧内元素时，按已加载文档的来源重核，不读 iframe 的 `src` 作为授权依据。未授权立即切 `waiting_human` 抛 `sandbox.human_required`；无法确认来源时 fail-closed 停下交人。
+- 派发按键前通过 Playwright 的 `content_frame()` 沿焦点逐层核验实际导航地址，在焦点所在帧内检查控件风险。授权跨源访问仍须检查高风险动作。来源未授权或无法读取焦点时切 `waiting_human`，不派发按键。
+- 同源跳转与同源 iframe 不因来源交人。`srcdoc` 和 `about:blank` 以浏览器报告的实际继承来源为准，来源不透明时交人。
 
 ### 6.2 截图密码遮罩（`screenshot_png()`）
 
 - 只读方法，不改老师窗口视口、DPR 或 DOM；截图经 CDP `Page.captureScreenshot` 直接取 PNG，避免 Playwright 注入临时样式。
-- 截图前采集主页面及同源可见 iframe（任意缩放/嵌套，按 iframe 边框、内边距与渲染缩放折算坐标）中所有 `input[type=password]` 的视口边界框（含 `devicePixelRatio`）；采集、几何校验或缩放计算失败时 fail-closed 抛 `external_browser.screenshot_failed`，不返回未遮罩图。
-- 用 Pillow 直接在返回 PNG 像素上绘制实心黑色矩形遮住密码框，不修改老师页面 DOM；快照 / 异常 / 日志继续经 `mask_secret_values` 脱敏。
+- 截图前递归遍历开放的 Shadow DOM，采集主页面及同源可见 iframe（任意缩放/嵌套，按 iframe 边框、内边距与渲染缩放折算坐标）中所有 `input[type=password]` 的视口边界框（含 `devicePixelRatio`）；采集、几何校验或缩放计算失败时 fail-closed 抛 `external_browser.screenshot_failed`，不返回未遮罩图。
+- 用 Pillow 直接在返回 PNG 像素上绘制实心黑色矩形遮住密码框，不修改老师页面 DOM；文字快照同样采集开放影子树中的密码，采集失败则拒绝输出快照。快照 / 异常 / 日志继续经 `mask_secret_values` 脱敏。
 
 ### 6.3 不可信网页来源标记
 

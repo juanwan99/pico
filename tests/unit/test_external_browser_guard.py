@@ -334,7 +334,9 @@ async def test_page_dialog_outputs_mask_password_values_until_resume() -> None:
     snap = await ext.snapshot()
     assert secret not in snap and SECRET_MASK in snap
     ext.begin_control()
-    dialog = base.FakeDialog("confirm", f"确认提交密码 {secret} 吗？")
+    fresh = "NewlyFilled-1691!"
+    page.passwords = [fresh]
+    dialog = base.FakeDialog("confirm", f"确认提交密码 {secret} 和 {fresh} 吗？")
 
     async def trigger() -> None:
         page.emit("dialog", dialog)
@@ -344,10 +346,53 @@ async def test_page_dialog_outputs_mask_password_values_until_resume() -> None:
         await ext.click_ref("e2")
     assert err.value.code == HUMAN_REQUIRED_CODE
     assert ext.state == "waiting_human"
-    assert secret not in str(err.value)
-    assert secret not in (ext.pending_dialog or "")
-    assert all(secret not in note for note in ext.take_dialogs())
-    assert secret not in await ext.snapshot()
+    notes = ext.take_dialogs()
+    pending = await ext.snapshot()
     with pytest.raises(ToolError) as waiting_err:
         await ext.click_ref("e2")
-    assert secret not in str(waiting_err.value)
+    for output in (str(err.value), ext.pending_dialog, *notes, pending, str(waiting_err.value)):
+        assert output and secret not in output and fresh not in output
+    assert notes == ["confirm"]
+
+
+@pytest.mark.asyncio
+async def test_missing_focus_hands_off_without_dispatch() -> None:
+    ext, _, _, page = base._make_ext()
+    await ext.snapshot()
+    ext.begin_control()
+    page.active_info = None
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Tab")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not page.actions
+
+
+@pytest.mark.asyncio
+async def test_unreadable_password_tree_never_returns_raw_snapshot(monkeypatch) -> None:
+    ext, _, _, page = base._make_ext()
+    page.snapshot_text = '- textbox "密码" [ref=e1]: ComponentPass1691'
+
+    async def detached(_script: str) -> None:
+        raise RuntimeError("frame detached")
+
+    monkeypatch.setattr(page.main_frame, "evaluate", detached)
+    with pytest.raises(ToolError) as err:
+        await ext.snapshot()
+    assert err.value.code == "external_browser.snapshot_failed"
+
+
+@pytest.mark.asyncio
+async def test_frame_ref_detached_during_origin_lookup_hands_off(monkeypatch) -> None:
+    ext, _, _, page = base._make_ext()
+    page.elements["e2"] = {"tag": "IFRAME"}
+
+    async def detached(self, **_kwargs):
+        raise RuntimeError("frame detached")
+
+    monkeypatch.setattr(base.FakeLocator, "element_handle", detached, raising=False)
+    await ext.snapshot()
+    ext.begin_control()
+    with pytest.raises(ToolError) as err:
+        await ext.click_ref("e2")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not page.actions

@@ -24,7 +24,6 @@ _RISK_RE = re.compile(
     r"发送|群发|提交|递交|上报|发布|发表|删除|清空|注销|作废|授权|允许访问|绑定账号|"
     r"\b(?:send|submit|publish|delete|remove|destroy|authorize|grant|approve|consent)\b",
     re.IGNORECASE)
-_PW_JS = "()=>[...document.querySelectorAll('input[type=password]')].map(e=>e.value).filter(v=>v)"
 _WATCH_JS = (
     "(d)=>{const g=window;if(!g.__picoExtWatch){const s={seq:0,internal:0};const b=()=>{if(!s."
     "internal)s.seq+=1;};for(const e of['pointerdown','keydown','input','change'])document."
@@ -33,6 +32,7 @@ _WATCH_JS = (
 _EL_JS = (
     "(e)=>{const lo=v=>String(v||'').toLowerCase(),g=(n,k)=>lo(n.getAttribute?.(k)),q=(n,s)=>[..."
     "n.querySelectorAll(s)],t=lo(e.type)||g(e,'type'),r=g(e,'role'),f=e.form||e.closest?.('form'),"
+    "label=n=>(n.ariaLabelledByElements||[]).map(l=>g(l,'aria-label')||l.textContent).join(' '),"
     "h=e.closest?.('button,a,[role=button],[role=link]')||e,ht=lo(h.tagName),ha=g(h,'type'),"
     "hp=lo(h.type)||ha,ins=f?q(f,'input,textarea,select').filter(n=>!/^(hidden|submit|button|image"
     "|reset)$/.test(lo(n.type))):[],v=ht==='input'&&/^(submit|button|image)$/.test(hp)?h.value||''"
@@ -42,15 +42,17 @@ _EL_JS = (
     "'searchbox',is_search_form:!!f&&(g(f,'role')==='search'||(g(f,'method')||'get')!=='post'&&ins."
     "length>0&&ins.every(n=>lo(n.type)==='search'||g(n,'role')==='searchbox')),form_text:f?q(f,"
     "'button,input[type=submit],input[type=button],input[type=image],[role=button]').map"
-    "(s=>`${s.innerText||''} ${s.value||''} ${g(s,'aria-label')}`).join(' ').slice(0,200):'',text:"
-    "[h.innerText,v,g(h,'aria-label'),g(e,'aria-label'),g(h,'title'),g(e,'title'),g(e,'name'),lb]"
-    ".filter(Boolean).join(' ').slice(0,200),inside_editable:!!e.isContentEditable&&!e.hasAttribute"
-    "('contenteditable'),frame_url:(()=>{try{return String(e.tagName==='IFRAME'?e.contentWindow."
-    "location.href:e.ownerDocument.location.href||'')}catch(_){return String(e.src||'')}})()};}")
-_ACTIVE_JS = (
-    "()=>{let e=document.activeElement;try{while(e&&e.tagName==='IFRAME'&&e.contentDocument&&e."
-    f"contentDocument.activeElement)e=e.contentDocument.activeElement;}}catch(_){{}}"
-    f"return e?({_EL_JS})(e):null;}}")
+    "(s=>`${label(s)} ${s.innerText||''} ${s.value||''} ${g(s,'aria-label')}`).join(' '):'',"
+    "label:label(h),text:[h.innerText,v,g(h,'aria-label'),g(e,'aria-label'),g(h,'title'),"
+    "g(e,'title'),g(e,'name'),lb].filter(Boolean).join(' ').slice(0,200),"
+    "inside_editable:!!e.isContentEditable&&!e.hasAttribute('contenteditable'),"
+    "frame_url:location.protocol==='about:'?self.origin:location.href};}")
+_FOCUS_JS = """() => {
+  let e = document.activeElement;
+  while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement;
+  return e;
+}"""
+_ACTIVE_JS = f"() => {{const e=({_FOCUS_JS})();return e?({_EL_JS})(e):null;}}"
 
 def _eb(code: str, msg: str) -> ToolError:
     return ToolError(f"external_browser.{code}", msg)
@@ -75,7 +77,9 @@ def high_risk_control(info: dict[str, Any]) -> str | None:
     t = " ".join(str(info.get(k) or "") for k in _INFO_KEYS).strip()
     if hit := _risk_hit(t, "高风险操作"):
         return hit
-    return (t[:40] or "提交表单") if info.get("is_submit") and not info.get("is_search_form") else None
+    if info.get("is_submit") and not info.get("is_search_form"):
+        return t[:40] or "提交表单"
+    return None
 def high_risk_submit(info: dict[str, Any] | None) -> str | None:
     if not info:
         return None
@@ -135,9 +139,8 @@ class ExternalBrowserPage:
             self._stamp, self._needs_reread, self.page_token = None, True, self.page_token + 1
     def _on_dialog(self, d: Any) -> None:
         # Leave modal dialog pending for the teacher: never accept() or dismiss() (B09).
-        k, m = str(getattr(d, "type", "") or "dialog"), str(getattr(d, "message", "") or "").strip()
-        m = self._redact(m)
-        self.pending_dialog = note = f"{k}: {m[:_b.DIALOG_NOTE_MAX]}" if m else k
+        # The modal blocks inspection of passwords entered since the last snapshot.
+        self.pending_dialog = note = d.type
         self._dialogs.append(note)
         if self.state != "stopped":
             self._wait_human(f"页面弹窗（{note}）")
@@ -168,13 +171,34 @@ class ExternalBrowserPage:
             raise self._wait_human(f"{source}：{self._origins.current or '未知'} → {origin}")
         self._origins.current = origin
         return origin
-    def _check_frame(self, info: dict[str, Any]) -> None:
-        if (url := info.get("frame_url")) is None:
-            return
-        origin = _g.origin_of(url) if isinstance(url, str) else None
-        if not origin or not self._origins.is_allowed(origin):
+    def _check_frame(self, url: str) -> None:
+        if not self._origins.is_allowed(origin := _g.origin_of(url)):
             raise self._wait_human(
                 f"元素位于未授权来源：{origin}" if origin else "无法确认元素所在来源")
+    async def _child_frame(self, lookup: Awaitable[Any]) -> Any:
+        try:
+            handle = await lookup
+            try:
+                frame = await handle.content_frame()
+            finally:
+                await handle.dispose()
+            url = frame.url if frame else ""
+            if url.startswith("about:"):
+                url = await frame.evaluate("self.origin")
+        except Exception as exc:
+            self._guard()
+            raise self._wait_human("无法确认子框架来源") from exc
+        self._check_frame(url)
+        return frame
+    async def _active_info(self, frame: Any) -> dict[str, Any]:
+        while True:
+            info = await frame.evaluate(_ACTIVE_JS)
+            if not info:
+                raise self._wait_human("无法确认焦点控件来源")
+            self._check_frame(info.get("frame_url"))
+            if info["tag"] != "IFRAME":
+                return info
+            frame = await self._child_frame(frame.evaluate_handle(_FOCUS_JS))
     def _redact(self, text: str, extra: Any = ()) -> str:
         v = [x for x in (*self._pws, *self._typed, *map(str, extra or ())) if x]
         return _b.mask_secret_values(str(text), sorted(set(v), key=len, reverse=True))
@@ -245,7 +269,7 @@ class ExternalBrowserPage:
             if self.state == "stopped" or self.pending_dialog:
                 op.done() and not op.cancelled() and op.exception()
                 self._guard()
-                raise ToolError(HUMAN_REQUIRED_CODE, f"页面弹窗（{self.pending_dialog}），留给老师处理。")
+                raise ToolError(HUMAN_REQUIRED_CODE, f"弹窗（{self.pending_dialog}），请老师处理")
             result = op.result()
             if page and not page.is_closed() and self.state == "acting":
                 self._check_origin(str(page.url or ""), source="动作后页面跳转到未授权来源")
@@ -270,13 +294,12 @@ class ExternalBrowserPage:
             raise ToolError("tool.invalid_arguments", "ref 必须是快照里的编号，例如 e8")
         try:
             raw = await (loc := page.locator(f"aria-ref={token}")).evaluate(_EL_JS, timeout=5_000)
-            info = dict(raw) if isinstance(raw, dict) else {}
-            self._check_frame(info)
-            return page, loc, info
         except Exception as exc:
-            if isinstance(exc, ToolError):
-                raise
             raise _eb("ref_stale", "编号找不到，请重读 snapshot()") from exc
+        self._check_frame(raw.get("frame_url"))
+        if raw.get("tag") == "IFRAME":
+            await self._child_frame(loc.element_handle(timeout=5_000))
+        return page, loc, raw
     async def _sel(self, loc: Any, val: Any) -> None:
         vals = [str(v) for v in (val if isinstance(val, list) else [val])]
         try:
@@ -290,7 +313,7 @@ class ExternalBrowserPage:
 
     def take_dialogs(self) -> list[str]:
         out, self._dialogs = self._dialogs, []
-        return [self._redact(note) for note in out]
+        return out
     async def title(self) -> str:
         self._guard()
         return await self._ptitle(self._page, 2.0)
@@ -303,11 +326,11 @@ class ExternalBrowserPage:
         origin = self._check_origin(str(page.url or ""), source="读取页面来源变化")
         try:
             text = str(await page.aria_snapshot(mode="ai", timeout=10_000) or "")
+            pws = [v for f in page.frames
+                   for v in await asyncio.wait_for(f.evaluate(_g.PASSWORD_VALUES_JS), 1.5)]
         except Exception as exc:
             self._guard()
             raise _eb("snapshot_failed", "未能生成外部页面快照") from exc
-        pws = [str(v) for f in (getattr(page, "frames", None) or ())
-               for v in (await self._try(f.evaluate(_PW_JS), 1.5, []) or []) if v]
         self._pws = list(dict.fromkeys([*self._pws, *pws]))
         text = _b.mask_typed_box_values(_b.mask_secret_values(text, pws), self._typed)
         text = _g.wrap_untrusted(origin, text, _b.SNAPSHOT_MAX_CHARS)
@@ -326,7 +349,8 @@ class ExternalBrowserPage:
             self._guard(True)
             pages = self._open_pages()
             if not 0 <= (idx := int(index)) < len(pages):
-                raise ToolError("tool.invalid_arguments", f"没有第 {index} 个标签页（共 {len(pages)} 个）")
+                msg = f"没有第 {index} 个标签页（共 {len(pages)} 个）"
+                raise ToolError("tool.invalid_arguments", msg)
             if (target := pages[idx]) is not self._page:
                 self._check_origin(str(target.url or ""), source="切换标签来源变化")
                 self._page, self._stamp, self._needs_reread = target, None, True
@@ -404,15 +428,16 @@ class ExternalBrowserPage:
         if not token or len(token) > 32:
             raise ToolError("tool.invalid_arguments", "key 必须是按键名，例如 Enter / Tab")
         await self._verify_stamp(page, False)
-        el = await self._try(page.evaluate(_ACTIVE_JS), 2.0, _EVAL_ERR)
-        if el is _EVAL_ERR:
-            raise _eb("page_changed", "无法确认当前焦点控件，请先重读 snapshot()")
-        if isinstance(el, dict):
-            self._check_frame(el)
+        try:
+            el = await asyncio.wait_for(self._active_info(page.main_frame), 2.0)
+        except ToolError:
+            raise
+        except Exception as exc:
+            self._guard()
+            raise self._wait_human("无法确认焦点控件来源") from exc
         if (low := token.lower()) in {"enter", "return", " ", "space"}:
-            step = (high_risk_submit(el) if low in {"enter", "return"}
-                    else high_risk_control(el) if isinstance(el, dict) else None)
-            if step:
+            risk = high_risk_submit if low in {"enter", "return"} else high_risk_control
+            if step := risk(el):
                 raise self._wait_human(step)
         await self._run(page.keyboard.press(token), page, "按键失败")
     async def wait_for(self, *, text: str = "", text_gone: str = "", seconds: float = 0.0) -> None:
@@ -422,7 +447,8 @@ class ExternalBrowserPage:
             await self._run(asyncio.sleep(sec), err="等待超时")
         for s, st in ((text, "visible"), (text_gone, "hidden")):
             if s:
-                await self._run(page.get_by_text(s).first.wait_for(state=st, timeout=ms), err="超时")
+                wait = page.get_by_text(s).first.wait_for(state=st, timeout=ms)
+                await self._run(wait, err="超时")
     async def upload_files(self, ref: str, files: list[tuple[str, str, bytes]]) -> None:
         self._guard(True)
         if not self.allow_upload:
@@ -431,31 +457,24 @@ class ExternalBrowserPage:
         page, loc, info = await self._prepare_ref(ref)
         if step := high_risk_control(info):
             raise self._wait_human(step)
-        tag = str(info.get("tag") or "").upper()
-        kind = str(info.get("type") or "").lower()
-        role = str(info.get("role") or "").lower()
-        is_input = tag == "INPUT" and kind == "file"
-        if is_input:
+        tag, kind, role = (str(info.get(k) or "").lower() for k in ("tag", "type", "role"))
+        if tag == "input" and kind == "file":
             await self._run(loc.set_input_files(payload, timeout=5_000), page, "传不上文件")
             return
-        if tag not in {"BUTTON", "A"} and role not in {"button", "link"}:
+        if tag not in {"button", "a"} and role not in {"button", "link"}:
             raise _eb("action_failed", "传不上：这个元素不是文件框，也不是选文件按钮")
-        chooser: Any = None
-        async def _pick() -> None:
-            nonlocal chooser
+        async def _pick() -> _pw.FileChooser:
             async with page.expect_file_chooser(timeout=5_000) as fc:
                 await loc.click(timeout=5_000)
-            chooser = await fc.value
+            return await fc.value
         try:
-            await self._run(_pick(), page, "传不上文件")
+            chooser = await self._run(_pick(), page, "传不上文件")
         except ToolError as exc:
             if exc.code == "external_browser.action_failed":
                 raise _eb(
                     "action_failed", "传不上：这个元素不是文件框，点了也没弹出选文件"
                 ) from exc
             raise
-        if chooser is None:
-            raise _eb("action_failed", "传不上：这个元素不是文件框，点了也没弹出选文件")
         await self._run(chooser.set_files(payload, timeout=5_000), page, "传不上文件")
     async def screenshot_png(self) -> bytes:
         self._guard()

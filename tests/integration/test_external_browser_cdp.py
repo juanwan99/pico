@@ -519,12 +519,12 @@ async def test_cdp_high_risk_handoff_search_allowed_and_prompt_injection_ignored
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("button_label,expected_msg", [
-    ("弹出确认框", "确认要继续操作吗？"),
-    ("弹出提示框", "请老师查看提示"),
+@pytest.mark.parametrize("button_label,kind", [
+    ("弹出确认框", "confirm"),
+    ("弹出提示框", "alert"),
 ])
 async def test_cdp_dialog_stays_pending_without_accept_or_dismiss(
-    button_label: str, expected_msg: str
+    button_label: str, kind: str
 ) -> None:
     with _fake_site() as base_url, _chromium_cdp(f"{base_url}/form") as ws_url:
         ext = await connect_external_browser(ws_url)
@@ -539,8 +539,8 @@ async def test_cdp_dialog_stays_pending_without_accept_or_dismiss(
             assert elapsed < 2.5
             assert err.value.code == HUMAN_REQUIRED_CODE
             assert ext.state == "waiting_human"
-            assert ext.pending_dialog and expected_msg in ext.pending_dialog
-            assert any(expected_msg in d for d in ext.take_dialogs())
+            assert ext.pending_dialog == kind
+            assert ext.take_dialogs() == [kind]
 
             # Prove JS dialog is genuinely STILL open (neither accepted nor dismissed):
             # evaluating JS on that tab must block because the modal dialog pauses execution.
@@ -1021,3 +1021,214 @@ async def test_cdp_via_browser_bridge_2a_disconnect_stops_engine_once(
             if ext is not None:
                 await ext.close()
     assert reasons == ["disconnected"]
+
+
+@pytest.fixture
+async def controlled_browser():
+    with _fake_site() as site, _chromium_cdp(f"{site}/form") as ws:
+        ext = await connect_external_browser(ws, allow_upload=True)
+        try:
+            ext.begin_control()
+            yield ext
+        finally:
+            await ext.close()
+
+
+@pytest.mark.asyncio
+async def test_cdp_redirected_frame_uses_final_origin_before_key(controlled_browser) -> None:
+    ext = controlled_browser
+    page = ext._page
+    with _fake_site() as other:
+        target = f"{other}/frame"
+        await page.set_content(f'<iframe src="/redirect?to={quote(target)}"></iframe>')
+        frame = page.frame(url=target)
+        assert frame is not None
+        await frame.locator("button").focus()
+        await ext.snapshot()
+        with pytest.raises(ToolError) as err:
+            await ext.press_key("Enter")
+        assert err.value.code == HUMAN_REQUIRED_CODE and other in err.value.message
+        assert ext.state == "waiting_human"
+        assert await frame.evaluate("window._clicked || 0") == 0
+        ext.authorize_origin(other)
+        ext.resume_after_human()
+        await ext.snapshot()
+        await ext.press_key("Enter")
+        assert await frame.evaluate("window._clicked") == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["Enter", "Space"])
+async def test_cdp_authorized_frame_still_checks_focused_button(controlled_browser, key) -> None:
+    ext = controlled_browser
+    with _fake_site() as other:
+        ext.authorize_origin(other)
+        await ext._page.set_content(f'<iframe src="{other}/form"></iframe>')
+        frame = ext._page.frame(url=f"{other}/form")
+        assert frame is not None
+        await frame.locator("#btn-send").focus()
+        await ext.snapshot()
+        with pytest.raises(ToolError) as err:
+            await ext.press_key(key)
+        assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+        assert await frame.evaluate("window._riskHits || 0") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("src", ["srcdoc=''", "src='about:blank'"])
+async def test_cdp_inherited_editor_origin_allows_keys_and_refs(controlled_browser, src) -> None:
+    ext = controlled_browser
+    await ext._page.set_content(f"<iframe {src}></iframe>")
+    frame = ext._page.frames[1]
+    await frame.set_content('<input aria-label="编辑区">')
+    await frame.locator("input").focus()
+    snap = await ext.snapshot()
+    await ext.press_key("a")
+    assert await frame.locator("input").input_value() == "a"
+    await ext.click_ref(_ref_for(snap, "textbox", "编辑区"))
+    assert ext.state == "acting"
+
+
+@pytest.mark.asyncio
+async def test_cdp_sandboxed_srcdoc_cannot_claim_parent_origin(controlled_browser) -> None:
+    ext = controlled_browser
+    await ext._page.set_content("""<iframe sandbox="allow-scripts" srcdoc="<input>"></iframe>""")
+    field = ext._page.frame_locator("iframe").locator("input")
+    await field.focus()
+    await ext.snapshot()
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("a")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert await field.input_value() == ""
+
+
+@pytest.mark.asyncio
+async def test_cdp_dialog_after_autofill_keeps_only_type(controlled_browser) -> None:
+    ext = controlled_browser
+    fresh = "AfterSnapshot-1691!"
+    await ext._page.set_content("""
+        <input type=password id=pw>
+        <button onclick="confirm(pw.value)">检查</button>""")
+    ref = _ref_for(await ext.snapshot(), "button", "检查")
+    await ext._page.locator("#pw").evaluate("(e, value) => e.value = value", fresh)
+    with pytest.raises(ToolError) as err:
+        await ext.click_ref(ref)
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert fresh not in str(err.value) and fresh not in await ext.snapshot()
+    assert ext.pending_dialog == "confirm" and ext.take_dialogs() == ["confirm"]
+
+
+@pytest.mark.asyncio
+async def test_cdp_labelledby_upload_and_key_never_click_icon(controlled_browser) -> None:
+    ext = controlled_browser
+    await ext._page.set_content("""
+        <span id="op">删除</span><span id="what">文件</span>
+        <button aria-labelledby="op what" onclick="window.hits++"><svg></svg></button>
+        <script>window.hits = 0</script>""")
+    await ext._page.locator("button").focus()
+    ref = _ref_for(await ext.snapshot(), "button", "删除 文件")
+    with pytest.raises(ToolError) as err:
+        await ext.upload_files(ref, [("a.txt", "text/plain", b"x")])
+    assert await ext._page.evaluate("window.hits") == 0
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    ext.resume_after_human()
+    await ext.snapshot()
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Space")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert await ext._page.evaluate("window.hits") == 0
+
+
+@pytest.mark.asyncio
+async def test_cdp_shadow_password_and_scaled_frame_are_masked(controlled_browser) -> None:
+    ext = controlled_browser
+    page = ext._page
+    await page.set_content("""
+      <div id="host"></div><script>
+        const outer = host.attachShadow({mode:'open'});
+        outer.innerHTML = '<div></div>';
+        const root = outer.firstChild.attachShadow({mode:'open'});
+        root.innerHTML = `<input id="password" type="password" value="ShadowPass1691">
+            <input id="normal">
+            <iframe src="/frame-password" style="display:block;transform:scale(.5);
+                transform-origin:top left"></iframe>`;
+      </script>""")
+    fields = [page.locator("#password"), page.frame_locator("iframe").locator("#frame-secret")]
+    boxes = [await field.bounding_box() for field in fields]
+    normal = await page.locator("#normal").bounding_box()
+    dpr = await page.evaluate("devicePixelRatio")
+    with Image.open(io.BytesIO(await ext.screenshot_png())) as img:
+        rgb = img.convert("RGB")
+        for box in boxes:
+            x, y, w, h = (box[k] * dpr for k in ("x", "y", "width", "height"))
+            region = rgb.crop((int(x) + 2, int(y) + 2, int(x + w) - 2, int(y + h) - 2))
+            assert region.getextrema() == ((0, 0),) * 3
+        point = (int((normal["x"] + 5) * dpr), int((normal["y"] + 5) * dpr))
+        assert rgb.getpixel(point) != (0, 0, 0)
+    assert "ShadowPass1691" not in await ext.snapshot()
+
+
+@pytest.mark.asyncio
+async def test_cdp_redirected_iframe_ref_checks_loaded_document(controlled_browser) -> None:
+    ext = controlled_browser
+    with _fake_site() as other:
+        await ext._page.set_content(f'<iframe src="/redirect?to={quote(other)}/frame"></iframe>')
+        match = re.search(r'iframe .*?\[ref=(e\d+)\]', await ext.snapshot())
+        assert match is not None
+        with pytest.raises(ToolError) as err:
+            await ext.hover_ref(match[1])
+        assert err.value.code == HUMAN_REQUIRED_CODE and other in err.value.message
+        assert ext.state == "waiting_human"
+
+
+@pytest.mark.asyncio
+async def test_cdp_shadow_password_snapshot_and_focused_action(controlled_browser) -> None:
+    ext = controlled_browser
+    await ext._page.set_content("""
+        <div id=host></div><script>
+          host.attachShadow({mode:"open"}).innerHTML = `
+            <input type=password value="ComponentPass1691">
+            <button onclick="window.sent=true">发送</button>`;
+        </script>""")
+    await ext._page.locator("button").focus()
+    snap = await ext.snapshot()
+    assert "ComponentPass1691" not in snap and SECRET_MASK in snap
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Space")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not await ext._page.evaluate("window.sent")
+
+
+@pytest.mark.asyncio
+async def test_cdp_labelledby_file_chooser_receives_bytes(controlled_browser) -> None:
+    ext = controlled_browser
+    _SiteHandler.uploads.clear()
+    await ext._page.evaluate("""() => {
+      document.body.insertAdjacentHTML('beforeend', `
+        <span id="choose">选择文件</span>
+        <button aria-labelledby="choose" onclick="document.getElementById('file').click()">
+          <svg></svg>
+        </button>`);
+    }""")
+    ref = _ref_for(await ext.snapshot(), "button", "选择文件")
+    body = bytes(range(256))
+    await ext.upload_files(ref, [("data.bin", "application/octet-stream", body)])
+    assert _uploads(guard.origin_of(ext.url)) == [{"name": "data.bin", "hex": body.hex()}]
+    assert ext.state == "acting"
+
+
+@pytest.mark.asyncio
+async def test_cdp_associated_label_name_on_search_submit(controlled_browser) -> None:
+    ext = controlled_browser
+    await ext._page.set_content("""
+        <span id="action" aria-label="发送"></span>
+        <form role="search" onsubmit="event.preventDefault(); window.sent=true">
+          <input type="search"><button aria-labelledby="action"></button>
+        </form>""")
+    await ext._page.locator("input").focus()
+    snap = await ext.snapshot()
+    assert _ref_for(snap, "button", "发送")
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Enter")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not await ext._page.evaluate("window.sent")

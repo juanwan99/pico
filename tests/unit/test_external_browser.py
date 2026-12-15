@@ -41,7 +41,7 @@ class FakeLocator:
         info = self.page.elements.get(self.ref)
         if info is None:
             raise RuntimeError(f"missing ref {self.ref}")
-        return dict(info)
+        return {"frame_url": self.page.url, **info}
 
     async def click(self, **_kwargs: Any) -> None:
         self.page.actions.append(("click", self.ref))
@@ -191,7 +191,7 @@ class FakePage:
                 self.internal_depth = max(0, self.internal_depth + int(arg))
             return self.human_seq
         if "document.activeElement" in script:
-            return dict(self.active_info) if self.active_info is not None else None
+            return {"frame_url": self.url, **self.active_info} if self.active_info else None
         raise AssertionError(f"unexpected evaluate script: {script[:80]}")
 
 
@@ -521,8 +521,8 @@ async def test_dialog_stays_pending_and_interrupts_inflight_click() -> None:
     assert ext.state == "waiting_human"
     assert not dialog.accepted
     assert not dialog.dismissed
-    assert ext.pending_dialog and "确定要继续吗？" in ext.pending_dialog
-    assert ext.take_dialogs() == ["confirm: 确定要继续吗？"]
+    assert ext.pending_dialog == "confirm"
+    assert ext.take_dialogs() == ["confirm"]
     assert "弹窗" in await ext.snapshot()
 
 
@@ -700,5 +700,6 @@ async def test_fail_closed_when_watch_or_active_element_eval_fails() -> None:
     page.evaluate = broken_active  # type: ignore[method-assign]
     with pytest.raises(ToolError) as key_err:
         await ext.press_key("Enter")
-    assert key_err.value.code == "external_browser.page_changed"
+    assert key_err.value.code == HUMAN_REQUIRED_CODE
+    assert ext.state == "waiting_human"
     assert ("key", "Enter") not in page.actions

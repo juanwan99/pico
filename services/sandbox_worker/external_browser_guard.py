@@ -12,11 +12,7 @@ from urllib.parse import urlsplit
 from pico_orchestrator.gateway import ToolError
 from PIL import Image, ImageDraw
 
-from sandbox_worker.browser import (
-    PNG_MAGIC,
-    UPLOAD_MAX_BYTES,
-    UPLOAD_MAX_FILES,
-)
+from sandbox_worker.browser import PNG_MAGIC, UPLOAD_MAX_BYTES, UPLOAD_MAX_FILES
 
 SCREENSHOT_FAILED = "external_browser.screenshot_failed"
 UNTRUSTED_NOTE = (
@@ -25,17 +21,10 @@ UNTRUSTED_NOTE = (
 )
 
 
-def _eb(code: str, msg: str) -> ToolError:
-    return ToolError(code, msg)
-
-
 def origin_of(url: Any) -> str:
     """Canonical http(s) origin, default port omitted; empty for non-http(s)."""
-    raw = str(url or "").strip()
-    if not raw:
-        return ""
     try:
-        parts = urlsplit(raw)
+        parts = urlsplit(str(url or "").strip())
         port = parts.port
     except ValueError:  # swallow-ok: malformed URL is rejected as an invalid origin
         return ""
@@ -52,7 +41,7 @@ def origin_of(url: Any) -> str:
 def normalize_origin(value: Any) -> str:
     origin = origin_of(value)
     if not origin:
-        raise _eb("tool.invalid_arguments", "来源地址无效，只支持 http(s) 来源")
+        raise ToolError("tool.invalid_arguments", "来源地址无效，只支持 http(s) 来源")
     return origin
 
 
@@ -60,11 +49,8 @@ class OriginScope:
     """Allowed origins for one external-browser session."""
 
     def __init__(self, initial_url: str = "") -> None:
-        self.allowed: set[str] = set()
-        initial = origin_of(initial_url)
-        if initial:
-            self.allowed.add(initial)
-        self.current = initial
+        self.current = origin_of(initial_url)
+        self.allowed = {self.current} if self.current else set()
 
     def authorize(self, value: Any) -> str:
         origin = normalize_origin(value)
@@ -76,10 +62,7 @@ class OriginScope:
 
 
 def wrap_untrusted(origin: str, body: str, limit: int) -> str:
-    head = (
-        f'<external_page origin="{origin}" trust="untrusted">\n'
-        f"{UNTRUSTED_NOTE}\n"
-    )
+    head = f'<external_page origin="{origin}" trust="untrusted">\n{UNTRUSTED_NOTE}\n'
     tail = "\n</external_page>"
     suffix = "\n- text: …（快照过长已截断）"
     room = max(0, limit - len(head) - len(tail))
@@ -92,46 +75,50 @@ def wrap_untrusted(origin: str, body: str, limit: int) -> str:
 def upload_payload(files: list[tuple[str, str, bytes]]) -> list[dict[str, Any]]:
     """Validate and turn bytes into Playwright FilePayload (never a server path)."""
     if not isinstance(files, list) or not files or len(files) > UPLOAD_MAX_FILES:
-        raise _eb("tool.invalid_arguments", f"一次传 1–{UPLOAD_MAX_FILES} 个文件")
+        raise ToolError("tool.invalid_arguments", f"一次传 1–{UPLOAD_MAX_FILES} 个文件")
     payload: list[dict[str, Any]] = []
     total = 0
     for item in files:
         if not isinstance(item, (tuple, list)) or len(item) != 3:
-            raise _eb("tool.invalid_arguments", "附件参数应为 (name, mime, bytes)")
+            raise ToolError("tool.invalid_arguments", "附件参数应为 (name, mime, bytes)")
         name, mime, data = item
         if not isinstance(name, str) or not name.strip():
-            raise _eb("tool.invalid_arguments", "附件缺少文件名")
+            raise ToolError("tool.invalid_arguments", "附件缺少文件名")
         if not isinstance(data, (bytes, bytearray)):
-            raise _eb("tool.invalid_arguments", "附件内容必须是内存字节")
+            raise ToolError("tool.invalid_arguments", "附件内容必须是内存字节")
         raw = bytes(data)
         total += len(raw)
-        payload.append(
-            {
-                "name": name.strip(),
-                "mimeType": str(mime or "application/octet-stream"),
-                "buffer": raw,
-            }
-        )
+        mime_type = str(mime or "application/octet-stream")
+        payload.append({"name": name.strip(), "mimeType": mime_type, "buffer": raw})
     if total > UPLOAD_MAX_BYTES:
-        raise _eb("tool.invalid_arguments", "附件合计超过 25 MB")
+        raise ToolError("tool.invalid_arguments", "附件合计超过 25 MB")
     return payload
 
 
+_DEEP_JS = """function* deep(root, selector) {
+  for (const el of root.querySelectorAll('*')) {
+    if (el.matches(selector)) yield el;
+    if (el.shadowRoot) yield* deep(el.shadowRoot, selector);
+  }
+}"""
+PASSWORD_VALUES_JS = """() => {
+  """ + _DEEP_JS + """
+  return [...deep(document,'input[type=password]')].map(el => el.value).filter(Boolean);
+}"""
 PASSWORD_BOXES_JS = """() => {
+  """ + _DEEP_JS + """
   const out = []; const num = (s, k) => parseFloat(s[k]);
-  const walk = (win, ox, oy, sx, sy) => {
-    let doc; try { doc = win.document; } catch (_) { return; } if (!doc || !doc.body) return;
-    for (const el of doc.querySelectorAll('input[type="password"]')) {
-      const st = win.getComputedStyle(el), r = el.getBoundingClientRect();
-      if (!r || r.width <= 0 || r.height <= 0) continue;
+  const walk = (doc, ox, oy, sx, sy) => {
+    for (const el of deep(doc,'input[type=password],iframe')) {
+      const st = doc.defaultView.getComputedStyle(el), r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
       if (st.display==='none'||st.visibility==='hidden'||Number(st.opacity)===0) continue;
-      out.push({x:ox+r.left*sx,y:oy+r.top*sy,w:r.width*sx,h:r.height*sy});
-    }
-    for (const f of doc.querySelectorAll('iframe')) {
-      const st = win.getComputedStyle(f), r = f.getBoundingClientRect();
-      if (!r || r.width <= 0 || r.height <= 0) continue;
-      if (st.display==='none'||st.visibility==='hidden'||Number(st.opacity)===0) continue; let sub;
-      try { sub = f.contentWindow; if (!sub || !sub.document) continue; } catch (_) { continue; }
+      if (el.tagName === 'INPUT') {
+        out.push({x:ox+r.left*sx,y:oy+r.top*sy,w:r.width*sx,h:r.height*sy});
+        continue;
+      }
+      const sub = el.contentDocument;
+      if (!sub) continue; // Cross-origin documents are outside screenshot scope.
       const bl = num(st, 'borderLeftWidth') + num(st, 'paddingLeft');
       const bt = num(st, 'borderTopWidth') + num(st, 'paddingTop');
       const z = st.boxSizing === 'border-box' ? 0 : 1;
@@ -142,7 +129,7 @@ PASSWORD_BOXES_JS = """() => {
       walk(sub,ox+(r.left+bl*kx)*sx,oy+(r.top+bt*ky)*sy,sx*kx,sy*ky);
     }
   };
-  walk(window, 0, 0, 1, 1); return { boxes: out, dpr: Number(window.devicePixelRatio) || 1 };
+  walk(document, 0, 0, 1, 1); return { boxes: out, dpr: window.devicePixelRatio };
 }"""
 
 
@@ -154,26 +141,19 @@ async def collect_password_boxes(page: Any) -> tuple[list[dict[str, float]], flo
     try:
         raw = await page.evaluate(PASSWORD_BOXES_JS)
     except Exception as exc:
-        raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图") from exc
-    if not isinstance(raw, dict):
-        raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-    dpr = raw.get("dpr")
-    boxes = raw.get("boxes")
-    if not _finite_num(dpr) or float(dpr) <= 0 or not isinstance(boxes, list):
-        raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-    clean: list[dict[str, float]] = []
-    for box in boxes:
-        if not isinstance(box, dict):
-            raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-        vals = [box.get(k) for k in ("x", "y", "w", "h")]
-        if not all(_finite_num(v) for v in vals):
-            raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-        x, y, w, h = (float(v) for v in vals)
-        if w < 0 or h < 0:
-            raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-        if w > 0 and h > 0:
-            clean.append({"x": x, "y": y, "w": w, "h": h})
-    return clean, float(dpr)
+        raise ToolError(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图") from exc
+    if isinstance(raw, dict):
+        dpr, boxes = raw.get("dpr"), raw.get("boxes")
+        if _finite_num(dpr) and dpr > 0 and isinstance(boxes, list):
+            return [box for box in boxes if _visible_box(box)], float(dpr)
+    raise ToolError(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
+
+
+def _visible_box(box: Any) -> bool:
+    if (isinstance(box, dict) and all(_finite_num(box.get(k)) for k in ("x", "y", "w", "h"))
+            and box["w"] >= 0 and box["h"] >= 0):
+        return box["w"] > 0 and box["h"] > 0
+    raise ToolError(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
 
 
 async def capture_png(page: Any) -> bytes:
@@ -181,63 +161,48 @@ async def capture_png(page: Any) -> bytes:
     try:
         session = await page.context.new_cdp_session(page)
     except Exception as exc:
-        raise _eb(SCREENSHOT_FAILED, "未能建立截图通道") from exc
+        raise ToolError(SCREENSHOT_FAILED, "未能建立截图通道") from exc
     try:
-        result = await session.send(
-            "Page.captureScreenshot", {"format": "png", "fromSurface": True}
-        )
+        res = await session.send("Page.captureScreenshot", {"format": "png", "fromSurface": True})
     except Exception as exc:
-        raise _eb(SCREENSHOT_FAILED, "未能截取外部页面") from exc
+        raise ToolError(SCREENSHOT_FAILED, "未能截取外部页面") from exc
     finally:
         with suppress(Exception):  # swallow-ok: detach failures only affect cleanup
             await session.detach()
-    data = result.get("data") if isinstance(result, dict) else ""
+    data = res.get("data") if isinstance(res, dict) else ""
     if not isinstance(data, str) or not data:
-        raise _eb(SCREENSHOT_FAILED, "截图结果为空")
+        raise ToolError(SCREENSHOT_FAILED, "截图结果为空")
     try:
         png = base64.b64decode(data, validate=True)
     except ValueError as exc:
-        raise _eb(SCREENSHOT_FAILED, "截图结果编码无效") from exc
+        raise ToolError(SCREENSHOT_FAILED, "截图结果编码无效") from exc
     if not png.startswith(PNG_MAGIC):
-        raise _eb(SCREENSHOT_FAILED, "截图不是合法 PNG")
+        raise ToolError(SCREENSHOT_FAILED, "截图不是合法 PNG")
     return png
 
 
 def mask_password_boxes(png: bytes, boxes: list[dict[str, Any]], dpr: float) -> bytes:
     """Draw opaque rectangles over password fields directly on returned PNG bytes."""
     if not isinstance(png, (bytes, bytearray)) or not bytes(png).startswith(PNG_MAGIC):
-        raise _eb(SCREENSHOT_FAILED, "截图不是合法 PNG")
+        raise ToolError(SCREENSHOT_FAILED, "截图不是合法 PNG")
     if not _finite_num(dpr) or float(dpr) <= 0:
-        raise _eb(SCREENSHOT_FAILED, "无法确认截图缩放比例")
+        raise ToolError(SCREENSHOT_FAILED, "无法确认截图缩放比例")
     try:
         with Image.open(io.BytesIO(bytes(png))) as opened:
-            opened.load()
-            mode = "RGBA" if "A" in opened.mode else "RGB"
-            image = opened if opened.mode in {"RGB", "RGBA"} else opened.convert(mode)
+            image = opened.convert("RGBA" if "A" in opened.mode else "RGB")
             draw = ImageDraw.Draw(image)
-            fill: Any = (0, 0, 0, 255) if image.mode == "RGBA" else (0, 0, 0)
-            width, height = image.size
-            if width <= 0 or height <= 0:
-                raise _eb(SCREENSHOT_FAILED, "截图尺寸无效")
             for box in boxes:
-                if not isinstance(box, dict):
-                    raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-                vals = [box.get(k) for k in ("x", "y", "w", "h")]
-                if not all(_finite_num(v) for v in vals):
-                    raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-                x, y, w, h = (float(v) for v in vals)
-                if w <= 0 or h <= 0:
+                if not _visible_box(box):
                     continue
-                x0 = max(0, math.floor(x * float(dpr)))
-                y0 = max(0, math.floor(y * float(dpr)))
-                x1 = min(width - 1, math.ceil((x + w) * float(dpr)) - 1)
-                y1 = min(height - 1, math.ceil((y + h) * float(dpr)) - 1)
-                if x1 >= x0 and y1 >= y0:
-                    draw.rectangle((x0, y0, x1, y1), fill=fill)
+                x, y, w, h = (box[k] for k in ("x", "y", "w", "h"))
+                # Pillow clips the rectangle to the viewport and includes both endpoints.
+                bounds = (math.floor(x * dpr), math.floor(y * dpr),
+                          math.ceil((x + w) * dpr) - 1, math.ceil((y + h) * dpr) - 1)
+                draw.rectangle(bounds, fill="black")
             out = io.BytesIO()
             image.save(out, format="PNG")
             return out.getvalue()
     except ToolError:
         raise
     except Exception as exc:
-        raise _eb(SCREENSHOT_FAILED, "密码遮罩处理失败，已拒绝截图") from exc
+        raise ToolError(SCREENSHOT_FAILED, "密码遮罩处理失败，已拒绝截图") from exc
