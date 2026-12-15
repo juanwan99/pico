@@ -1,6 +1,7 @@
 """B1-3: isolated configuration, faults and restart evidence; no business-code changes."""
 import importlib.util
 import json
+import math
 import re
 import subprocess
 import threading
@@ -171,7 +172,7 @@ def session(case, client, e, out, stop, ops):
 
 def finish(case, out, e, bills):
     events = [ev for r in json.loads((out / 'observations.json').read_text()).values() for ev in r['events']]
-    run_spend_milli, spend_at, status_at = 0, None, None
+    run_spend_milli = 0
     for i, ev in enumerate(events):
         kind, p = ev.get('type', ev.get('kind')), ev.get('payload', {})
         if case['id'] == 'CAP1' and kind == 'run.status' and p.get('code') == 'wall.stop':
@@ -179,18 +180,16 @@ def finish(case, out, e, bills):
         if case['id'] == 'CAP2':
             if kind == 'run.status' and p.get('code') == 'spend.stop':
                 e.update(status='paused', stop_reason='spend_cap', error_code='spend.stop')
-                if status_at is None: status_at = i
             if kind == 'run.spend':
                 run_spend_milli = p['millipoints']
-                if spend_at is None: spend_at = i
     if case['id'] == 'CAP2':
         ledger_milli = float(sum(Decimal(b['points']) * 1000 for b in bills.values()))
         e['billed_millipoints'] = max(run_spend_milli, ledger_milli)
-        stop_at = spend_at if spend_at is not None else status_at
-        e['model_calls_after_spend_stop'] = sum(
-            ev.get('type', ev.get('kind')) == 'agent.step' and
-            ev.get('payload', {}).get('phase') == 'model'
-            for ev in events[stop_at + 1:]) if stop_at is not None else 0
+        check = stop_evidence_check(events, kind='spend')
+        e['model_calls_after_spend_stop'] = check['after_count'] if check['ok'] else None
+        e['stop_evidence_ok'] = check['ok']
+        if not check['ok']:
+            e['stop_evidence_error'] = check['error']
     if case['id'] == 'CAP3':
         e['auto_continue_count'] = sum(ev.get('type', ev.get('kind')) == 'run.resume' and
             ev.get('payload', {}).get('reason') != 'api.restart' for ev in events)
@@ -201,6 +200,73 @@ def finish(case, out, e, bills):
 def _resume_count(events):
     return sum(ev.get('type', ev.get('kind')) == 'run.resume' and
                ev.get('payload', {}).get('reason') == 'api.restart' for ev in events)
+
+
+def _finite(value):
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def _event_kind(event):
+    return event.get('type', event.get('kind'))
+
+
+def stop_evidence_check(events, *, kind=None):
+    """Independent stop boundary + upstream request ledger check (#1662).
+
+    User cancel uses the server's run.cancel_requested.at as the boundary,
+    never the moment the runtime noticed the flag; spend/wall pauses use the
+    runtime stop_evidence.at recorded before abort. Every relay attempt in
+    stop_evidence.requests counts, including 429/504 failures and requests
+    cancelled before the first chunk.
+    """
+    evidence = [ev for ev in events if _event_kind(ev) == 'run.stop_evidence'
+                and isinstance(ev.get('payload'), dict)]
+    if kind is None:
+        cancels = [ev for ev in evidence if ev['payload'].get('kind') == 'cancel']
+        if cancels or any(_event_kind(ev) == 'run.cancel_requested' for ev in events):
+            kind = 'cancel'
+        else:
+            kinds = [ev['payload'].get('kind') for ev in evidence]
+            kind = next((k for k in ('spend', 'wall') if k in kinds), None)
+    if kind not in {'cancel', 'spend', 'wall'}:
+        return {'ok': False, 'kind': kind, 'stop_at': None, 'after_count': None,
+                'requests_total': None, 'error': 'missing stop evidence'}
+    matching = [ev for ev in evidence if ev['payload'].get('kind') == kind]
+    if not matching:
+        return {'ok': False, 'kind': kind, 'stop_at': None, 'after_count': None,
+                'requests_total': None, 'error': f'missing {kind} stop evidence'}
+    selected = matching[-1]['payload']
+    if kind == 'cancel':
+        stamps = [ev['payload'].get('at') for ev in events
+                  if _event_kind(ev) == 'run.cancel_requested'
+                  and isinstance(ev.get('payload'), dict)
+                  and _finite(ev['payload'].get('at'))]
+        if not stamps:
+            return {'ok': False, 'kind': kind, 'stop_at': None, 'after_count': None,
+                    'requests_total': None, 'error': 'missing cancel_requested server time'}
+        stop_at = min(stamps)
+    else:
+        stop_at = selected.get('at')
+        if not _finite(stop_at):
+            return {'ok': False, 'kind': kind, 'stop_at': None, 'after_count': None,
+                    'requests_total': None, 'error': 'invalid stop time'}
+    requests = selected.get('requests')
+    if not isinstance(requests, list):
+        return {'ok': False, 'kind': kind, 'stop_at': stop_at, 'after_count': None,
+                'requests_total': None, 'error': 'missing request ledger'}
+    for request in requests:
+        if not isinstance(request, dict) or not _finite(request.get('at')):
+            return {'ok': False, 'kind': kind, 'stop_at': stop_at, 'after_count': None,
+                    'requests_total': None, 'error': 'invalid request ledger row'}
+    return {
+        'ok': True,
+        'kind': kind,
+        'stop_at': stop_at,
+        'after_count': sum(1 for request in requests if request['at'] > stop_at),
+        'requests_total': len(requests),
+        'error': None,
+    }
 
 @contextmanager
 def restarting(case, client, conv, e, out, stop, ops, deadline):

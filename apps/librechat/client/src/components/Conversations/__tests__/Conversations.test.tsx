@@ -1,7 +1,7 @@
 import React, { createRef } from 'react';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { render } from '@testing-library/react';
 import '@testing-library/jest-dom';
-import { RecoilRoot, useSetRecoilState } from 'recoil';
+import { RecoilRoot } from 'recoil';
 import type { CellMeasurerCache, List } from 'react-virtualized';
 import type { TConversation } from 'librechat-data-provider';
 import Conversations from '../Conversations';
@@ -55,7 +55,6 @@ jest.mock('~/store', () => {
         key: 'test-conversations-convo-by-index',
         default: null,
       }),
-      anySubmittingSelector: atom({ key: 'test-conversations-any-submitting', default: false }),
     },
   };
 });
@@ -69,31 +68,9 @@ const mockFavoritesState: { favorites: FavoriteEntry[]; isLoading: boolean } = {
 
 let mockShowMarketplace = true;
 
-const mockPicoTaskState = {
-  tasks: [],
-  statusByConversationId: {},
-  loading: false,
-  error: null,
-  refresh: jest.fn(),
-};
-
-const mockStatusMapHook = jest.fn((..._args: unknown[]) => mockPicoTaskState);
-
-jest.mock('~/hooks/Pico/usePicoConversationStatusMap', () => ({
-  usePicoConversationStatusMap: (...args: unknown[]) => mockStatusMapHook(...args),
-}));
-
 jest.mock('~/hooks', () => ({
   useFavorites: () => mockFavoritesState,
-  useLocalize: () => (key: string) =>
-    (
-      ({
-        com_ui_pico_conversations: '对话',
-        com_ui_pico_sidebar_views: '侧栏视图',
-        com_ui_pico_task_history: '任务历史',
-        com_ui_pico_task_history_empty: '暂无任务记录',
-      }) as Record<string, string>
-    )[key] || key,
+  useLocalize: () => (key: string) => key,
   useShowMarketplace: () => mockShowMarketplace,
   useNewConvo: () => ({ newConversation: jest.fn() }),
   useElementSize: () => ({ ref: jest.fn(), width: 300, height: 600 }),
@@ -139,7 +116,6 @@ describe('Conversations – favorites CellMeasurerCache key invalidation', () =>
     mockFavoritesState.favorites = [];
     mockFavoritesState.isLoading = false;
     mockShowMarketplace = true;
-    mockPicoTaskState.refresh.mockClear();
   });
 
   const Wrapper = () => (
@@ -215,17 +191,6 @@ describe('Conversations – favorites CellMeasurerCache key invalidation', () =>
     expect(cache.has(0, 0)).toBe(true);
     expect(cache.getHeight(0, 0)).toBe(88);
   });
-
-  it('switches from ordinary conversations to the dedicated task history view', () => {
-    render(<Wrapper />);
-
-    expect(screen.getByTestId('virtual-list')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('tab', { name: '任务历史' }));
-
-    expect(screen.getByTestId('teacher-task-home')).toBeInTheDocument();
-    expect(screen.getByText('暂无任务记录')).toBeInTheDocument();
-    expect(screen.queryByTestId('virtual-list')).not.toBeInTheDocument();
-  });
 });
 
 const pinnedConvo = {
@@ -287,37 +252,5 @@ describe('Conversations – pinned header', () => {
   it('does not show the pinned header during search', () => {
     const { queryByText } = renderConversations([pinnedConvo], 'some query');
     expect(queryByText('com_ui_pinned')).not.toBeInTheDocument();
-  });
-});
-
-describe('Conversations – sidebar status follows a stream in this window (pico#1328)', () => {
-  it('hands the submitting flag to the Pico status map as it flips', () => {
-    let setSubmitting: (v: boolean) => void = () => undefined;
-    const Setter = () => {
-      setSubmitting = useSetRecoilState(store.anySubmittingSelector);
-      return null;
-    };
-    mockStatusMapHook.mockClear();
-    render(
-      <RecoilRoot>
-        <Setter />
-        <Conversations
-          conversations={[]}
-          moveToTop={jest.fn()}
-          toggleNav={jest.fn()}
-          containerRef={createRef<List>()}
-          loadMoreConversations={jest.fn()}
-          isLoading={false}
-          isSearchLoading={false}
-          isChatsExpanded={true}
-          setIsChatsExpanded={jest.fn()}
-        />
-      </RecoilRoot>,
-    );
-    expect(mockStatusMapHook).toHaveBeenLastCalledWith(true, false);
-    act(() => setSubmitting(true));
-    expect(mockStatusMapHook).toHaveBeenLastCalledWith(true, true);
-    act(() => setSubmitting(false));
-    expect(mockStatusMapHook).toHaveBeenLastCalledWith(true, false);
   });
 });

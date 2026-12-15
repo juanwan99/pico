@@ -38,11 +38,10 @@ import {
   useDeleteProjectMutation,
 } from '~/data-provider';
 import ProjectCreateDialog from '~/components/Projects/ProjectCreateDialog';
-import PicoListBar, {
+import { PicoListControlsBar, PROJECT_SORTS, INLINE_CHAT_SORTS, projectChatFilters, projectQueryText, inlineChatQueryText } from './PicoProjectsListControls';
+import {
   PicoFilterEmpty,
   usePicoListControls,
-  type PicoListFilter,
-  type PicoListSort,
 } from '~/components/Workbench/PicoListBar';
 import { useLocalize, useLocalStorage, useNewConvo } from '~/hooks';
 import { clearMessagesCache, cn } from '~/utils';
@@ -51,36 +50,6 @@ import Convo from './Convo';
 import store from '~/store';
 
 const INLINE_CHAT_LIMIT = 8;
-
-const toTs = (v?: string | number | Date | null): number | null => {
-  if (v == null || v === '') {
-    return null;
-  }
-  const ms = v instanceof Date ? v.getTime() : typeof v === 'number' ? v : Date.parse(v);
-  return Number.isFinite(ms) ? ms : null;
-};
-
-const PROJECT_SORTS: PicoListSort<TChatProject>[] = [
-  { id: 'name', label: '名称', value: (p) => (p.name || '').trim() || null },
-  {
-    id: 'updatedAt',
-    label: '更新时间',
-    type: 'number',
-    value: (p) => toTs(p.lastConversationAt || p.updatedAt || p.createdAt),
-  },
-];
-const projectQueryText = (p: TChatProject) => `${p.name || ''} ${p.description || ''}`;
-
-const INLINE_CHAT_SORTS: PicoListSort<TConversation>[] = [
-  { id: 'title', label: '标题', value: (c) => (c.title || '').trim() || null },
-  {
-    id: 'updatedAt',
-    label: '更新时间',
-    type: 'number',
-    value: (c) => toTs((c.updatedAt ?? c.createdAt) as string | number | Date | null),
-  },
-];
-const inlineChatQueryText = (c: TConversation) => (c.title || '').trim();
 
 const iconButtonClassName =
   'flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-text-secondary outline-none transition-colors hover:bg-surface-active-alt hover:text-text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-black dark:focus-visible:ring-white';
@@ -250,10 +219,7 @@ const ProjectChatsInline = memo(function ProjectChatsInline({
       (data?.pages.flatMap((page) => page.conversations) ?? []).filter(Boolean) as TConversation[],
     [data?.pages],
   );
-  const chatFilters = useMemo<PicoListFilter<TConversation>[]>(
-    () => [{ label: '状态', value: (c) => (activeJobIds.has(c.conversationId ?? '') ? '进行中' : '空闲') }],
-    [activeJobIds],
-  );
+  const chatFilters = useMemo(() => projectChatFilters(activeJobIds), [activeJobIds]);
   const chatList = usePicoListControls(conversations, {
     sorts: INLINE_CHAT_SORTS,
     filters: chatFilters,
@@ -285,7 +251,7 @@ const ProjectChatsInline = memo(function ProjectChatsInline({
 
   return (
     <div data-testid={`project-chats-${projectId}`}>
-      <PicoListBar
+      <PicoListControlsBar
         sorts={INLINE_CHAT_SORTS}
         sort={chatList.sort}
         onToggleSort={chatList.toggleSort}
@@ -546,7 +512,7 @@ const ProjectsSection = ({ toggleNav, isAuthenticated }: ProjectsSectionProps) =
 
     return (
       <>
-        <PicoListBar
+        <PicoListControlsBar
           sorts={PROJECT_SORTS}
           sort={projectList.sort}
           onToggleSort={projectList.toggleSort}

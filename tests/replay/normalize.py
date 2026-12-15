@@ -64,12 +64,12 @@ class Normalizer:
     def _rewrite(self, obj: Any, key: str = "") -> Any:
         if key == "ms" or key.endswith("_ms"):
             return _zero(obj)
+        if key in {"at", "mono"} or key.endswith(("_at", "_mono")):
+            return 0 if obj is not None else obj
         if isinstance(obj, dict):
             return {k: self._rewrite(v, k) for k, v in obj.items()}
         if isinstance(obj, list):
             return [self._rewrite(v, key) for v in obj]
-        if key.endswith("_at") and obj is not None:
-            return 0
         if isinstance(obj, str):
             text = UUID.sub(lambda m: self.tokens[m.group(0)], obj)
             return text.replace(self.cwd, "{{cwd}}")

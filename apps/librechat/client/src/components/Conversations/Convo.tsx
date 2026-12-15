@@ -46,7 +46,7 @@ function Conversation({
   const [renaming, setRenaming] = useState(false);
   const [isPopoverActive, setIsPopoverActive] = useState(false);
   // Always mount so pin/archive/delete/folder stay one click away (not hover-only).
-  const [hasInteracted, setHasInteracted] = useState(true);
+  const [hasInteracted, setHasInteracted] = useState(false);
 
   const previousTitle = useRef(title);
   const containerRef = useRef<HTMLDivElement>(null);
