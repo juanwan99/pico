@@ -170,3 +170,49 @@ Scope paths checked against `19be8f60`: `client/src/components/UnifiedSidebar/`,
 - `client/src/components/Nav/SettingsTabs/MyModelEndpoint/*` — sealed Pico personal endpoint settings (`pico#1349`, retained in place; not an upstream file).
 - Deleted Pico-added dead files: `client/src/components/Conversations/TeacherTaskHome.tsx`, `client/src/components/Conversations/TeacherTaskHome.test.tsx` (0 production/test references).
 - Tests: `client/src/hooks/Pico/__tests__/useSyncPicoTaskConversations.spec.ts`, `client/src/components/Conversations/__tests__/Conversations.picoStatus.test.tsx`, `client/src/components/Conversations/__tests__/ProjectsSection.sortFilter.test.tsx`, `client/src/components/Conversations/ConvoLink.test.tsx`, `client/src/components/Conversations/__tests__/ConversationEndpointIcon.test.tsx`.
+
+---
+
+## Batch 1a-⑤b: Style, routes & entry shell (`#1688`, Refs `#1669`)
+
+Scope paths checked against `19be8f60`: `client/src/style.css`, `client/src/style/`, `client/src/main.jsx`, `client/src/routes/`, `client/src/components/Auth/`, `client/src/components/Endpoints/`, `client/src/components/Agents/Marketplace.tsx`, `client/src/components/Skills/buttons/SkillToggle.tsx`, `client/src/Providers/ChatContext.tsx`, `client/src/store/families.ts`, `client/vite.config.ts`, `client/index.html`.
+
+Batch coverage: 21/21 upstream files (4 style/build entry + 17 routing/Auth/Endpoints).
+
+### 1. Upstream files restored to `19be8f60` verbatim (`0/0` diff)
+
+| Upstream file (`apps/librechat/...`) | Reason restored | Upstream v0.8.9 notes |
+| --- | --- | --- |
+| `client/src/style.css` | Pico styles moved to `client/src/style/pico-workbench.css`; `pico-tokens.css` import moved to `client/src/main.jsx`; removed 2 empty Pico rule blocks and upstream whitespace drift. | Keep upstream verbatim on 1b upgrade; re-apply Pico overrides via `main.jsx` imports. |
+| `client/src/components/Auth/__tests__/Login.spec.tsx` | Pico `.pico-auth-*` / `green-500` theme assertions moved to `client/src/utils/__tests__/picoAuthTheme.spec.tsx`. | Keep upstream verbatim on 1b upgrade. |
+
+### 2. Upstream files retaining Pico call sites
+
+| Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
+| --- | --- | --- | --- |
+| `client/src/main.jsx` | Imports `./style/pico-tokens.css` before `./style.css` and `./style/pico-workbench.css` after `./style.css` (before `./mobile.css`); drops `katex` CSS imports, renders before i18n init completion, and lazy-imports RUM bootstrap. | `client/src/style/pico-tokens.css`, `client/src/style/pico-workbench.css` | `client/src/main.jsx` — keep Pico style import order and bootstrap. |
+| `client/vite.config.ts` | Adds `@vitejs/plugin-legacy` (Chrome 61 / Safari 12), disables auto service-worker registration (`injectRegister: false`), ignores `**/*-legacy*.js` in workbox globs; keeps upstream node-polyfill shim/mermaid/sandpack chunks. | — (in place) | `client/vite.config.ts` — preserve legacy build and SW teardown settings. |
+| `client/index.html` | Pico boot shell (`#pico-boot`), zh-CN default locale + light default theme scripts, stale workbox cleanup, Pico title/meta, boot failure fallback; RUM bootstrap moved to `main.jsx` (`bootstrap-entry` not in html). | — (in place) | `client/index.html` — keep Pico boot/theme shell; do not re-add `bootstrap-entry`. |
+| `client/src/routes/index.tsx` | Imports needed lazy loaders from `./picoRoutes` and spreads `...picoWorkbenchRoutes`; keeps upstream routes in place (`lazy: loadChatRoute`, `lazy: loadRoot`, no `<ChatRoute />` in routes). | `client/src/routes/picoRoutes.tsx` | `client/src/routes/index.tsx` — re-apply lazy route wiring and Pico workbench route spread. |
+| `client/src/routes/Search.tsx` | Renders inside `SearchStage`, adds idle hint copy, Pico shell gradient and Chinese search error toast. | — (in place) | `client/src/routes/Search.tsx` — keep `SearchStage` wrappers and copy. |
+| `client/src/routes/Root.tsx` | Wraps shell in `pico-app` / `pico-shell-bg` and mounts `PicoIconSprite`. | `client/src/components/ui/pico-icons` | `client/src/routes/Root.tsx` — keep `pico-app` shell wrapper and icon sprite. |
+| `client/src/routes/Dashboard.tsx` | Lazy-loads `./Layouts/Dashboard` instead of sync `element: <DashboardRoute />`. | — (in place) | `client/src/routes/Dashboard.tsx` — keep lazy dashboard route. |
+| `client/src/routes/Layouts/Startup.tsx` | Falls back to `document.title = 'Pico'` when no `appTitle`. | — (in place) | `client/src/routes/Layouts/Startup.tsx` — keep Pico title fallback. |
+| `client/src/Providers/ChatContext.tsx` | Adds non-throwing `useOptionalChatContext()` for Landing/tests outside provider. | — (in place) | `client/src/Providers/ChatContext.tsx` — keep optional context accessor. |
+| `client/src/store/families.ts` | `useClearConvoState(true)` keeps root conversation key registered so `anySubmittingSelector` stays accurate (`pico#1328`). | — (in place) | `client/src/store/families.ts` — preserve root-key retention on skipFirst. |
+| `client/src/components/Auth/AuthLayout.tsx` | Pico auth shell: `pico-app`, `PicoIconSprite`, `pico-auth-card` / `pico-card`, `pico-auth-link`, Pico title/logo fallback. | `client/src/components/ui/pico-icons` | `client/src/components/Auth/AuthLayout.tsx` — keep Pico auth card classes. |
+| `client/src/components/Auth/Footer.tsx` | Uses `pico-auth-link` for privacy/terms links. | — (in place) | `client/src/components/Auth/Footer.tsx` — keep Pico auth link styling. |
+| `client/src/components/Auth/Login.tsx` | Renders `getSsoLoginMessage` errors and clears `sso` query param; uses `pico-auth-link` for sign-up link. | `client/src/utils/getSsoLoginMessage.ts` | `client/src/components/Auth/Login.tsx` — keep SSO first-hop message handling and link class. |
+| `client/src/components/Auth/LoginForm.tsx` | Uses `pico-auth-input` / `pico-auth-label` / `pico-auth-link` Pico auth styling classes. | `client/src/style/pico-tokens.css` | `client/src/components/Auth/LoginForm.tsx` — keep Pico auth class hooks. |
+| `client/src/components/Auth/Registration.tsx` | Uses `pico-auth-input` / `pico-auth-label` / `pico-auth-link` Pico auth styling classes. | `client/src/style/pico-tokens.css` | `client/src/components/Auth/Registration.tsx` — keep Pico auth class hooks. |
+| `client/src/components/Endpoints/Icon.tsx` | `UserAvatar` prefers Pico pixel-animal avatars (`pixelAnimalIdAtom`) before resolved image/fallback. | `client/src/store/pixelAnimal.ts` | `client/src/components/Endpoints/Icon.tsx` — keep pixel-animal avatar override. |
+| `client/src/components/Endpoints/MessageEndpointIcon.tsx` | OpenAI / Azure / null endpoints render `WeiyujiMark` with `微与积` name and `#E8F4F8` background; drops upstream OpenAI color helper. | `client/src/components/Endpoints/WeiyujiMark.tsx` | `client/src/components/Endpoints/MessageEndpointIcon.tsx` — re-apply Weiyuji brand icon mapping. |
+| `client/src/components/Agents/Marketplace.tsx` | Document title suffix uses `| Pico`. | — (in place) | `client/src/components/Agents/Marketplace.tsx` — keep Pico title suffix. |
+| `client/src/components/Skills/buttons/SkillToggle.tsx` | Enabled/disabled track uses `var(--pico-accent)` / `var(--pico-line-2)`. | `client/src/style/pico-tokens.css` | `client/src/components/Skills/buttons/SkillToggle.tsx` — keep Pico token colors. |
+
+### 3. Pico-owned files in this area (not upstream)
+
+- `client/src/style/pico-workbench.css` — Pico workbench/dark chrome/result-panel/message typography overrides extracted from `style.css` (with the 2 empty rule blocks removed).
+- `client/src/routes/picoRoutes.tsx` — Pico workbench route table (`picoWorkbenchRoutes`, 9 routes) and lazy route loaders moved out of `routes/index.tsx`.
+- `client/src/utils/__tests__/picoAuthTheme.spec.tsx` — login screen Pico theme assertions (`.pico-auth-card`, `.pico-auth-input`, no `green-500` on login button).
+- `client/src/style/pico-tokens.css` — pre-existing Pico token/selector overlay; import moved from `style.css` to `main.jsx`.
