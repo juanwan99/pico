@@ -247,8 +247,9 @@ async def test_spend_cap_80_percent_does_not_repeat_while_run_continues() -> Non
 @pytest.mark.asyncio
 async def test_no_limit_warn_without_cap_or_below_80_percent() -> None:
     for cap, turn, max_seconds in [
-        (0, (1000, 100), 10),  # no spend cap set (cap=0)
-        (1_000, (500, 100), 10),  # 600/1000 = 60%, below 80%
+        (0, (1000, 100), 0),  # neither cap set
+        (0, (1000, 100), 10),  # only a wall cap
+        (1_000, (699, 100), 10),  # just below 80%
     ]:
         tr = FakeTransport(
             scripted=[{"type": "agent_start"}, *_turn(*turn), {"type": "agent_end"}],
@@ -294,6 +295,41 @@ async def test_wall_time_80_percent_warns_once_then_wall_stops() -> None:
     assert steers == [LIMIT_WARN_STEER]
     assert result.status == "succeeded"
     _assert_stop(events, "wall.stop")
+
+
+@pytest.mark.asyncio
+async def test_spend_then_wall_share_one_warning_and_teacher_steer_is_separate() -> None:
+    from pico_orchestrator.true_pi import steer as teacher_steer
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    tr = _LimitWarnTransport([(700, 100)])
+    principal = Principal()
+    conv, said = "cap-conv", "改成表格"
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    async def interrupt() -> None:
+        await asyncio.wait_for(tr.steer_seen.wait(), timeout=1)
+        key = teacher_steer.turn_key(principal.school_id, principal.membership_id, conv)
+        assert await teacher_steer.steer(key, said)
+        for text in (LIMIT_WARN_STEER, said):
+            msg = {"role": "user", "content": text}
+            await tr._event_q.put(RpcEvent({"type": "message_start", "message": msg}))
+
+    run = run_true_pi_agent(
+        prompt="long task", principal=principal, emit=emit, is_cancelled=_not_cancelled,
+        caps=RunCaps(
+            max_seconds=2, backend_model="gemini-3.8-flash", max_millipoints=1_000,
+            millipoints_for_usage=_one_milli_per_token,
+        ),
+        transport=tr, conversation_id=conv,
+    )
+    result, _ = await asyncio.gather(run, interrupt())
+    assert result.status == "succeeded"
+    _assert_stop(events, "wall.stop")
+    assert [c["message"] for c in tr.sent if c["type"] == "steer"] == [LIMIT_WARN_STEER, said]
+    assert [p["text"] for k, p in events if k == "run.steer"] == [said]
 
 
 def test_caps_for_tier_carries_spend_cap() -> None:
@@ -721,6 +757,54 @@ async def _run_box(tmp_path: Path, run_id: str, *, emit: Any = None, is_cancelle
         prompt=run_id, principal=Principal(), emit=emit or noop,
         is_cancelled=is_cancelled or _not_cancelled, caps=caps, session_dir=tmp_path, run_id=run_id,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("warn_on,spend_cap", [("primary", 0), ("backup", 0), ("primary", 1_000)])
+async def test_limit_warning_once_across_pre_output_503_failover(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, warn_on: str, spend_cap: int,
+) -> None:
+    from pico_orchestrator import brain_ha
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    attempts: list[_BoxBase] = []
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    async def prior_tools(_principal: Any, _rid: str) -> int:
+        return 800
+
+    class Attempt(_BoxBase):
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            attempts.append(self)
+
+        async def send(self, cmd: dict[str, Any]) -> None:
+            await super().send(cmd)
+            # Fail before any model output, either just after the warning or before it.
+            trigger = "steer" if warn_on == "primary" else "prompt"
+            if self.model == "primary" and cmd["type"] == trigger:
+                error = {"type": "agent_end", "errorMessage": "HTTP 503"}
+                await self._event_q.put(RpcEvent(error))
+
+    _patch_box(monkeypatch, _StubGateway(), Attempt)
+    monkeypatch.setattr(brain_ha, "brain_candidates", lambda *a, **kw: ["primary", "backup"])
+    result = await run_true_pi_agent(
+        prompt="long task", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+        caps=RunCaps(
+            max_seconds=2, backend_model="primary", max_millipoints=spend_cap,
+            tool_millipoints_for_run=prior_tools,
+        ),
+        session_dir=tmp_path,
+    )
+    assert [tr.model for tr in attempts] == ["primary", "backup"]
+    assert result.status == "succeeded"
+    _assert_stop(events, "wall.stop")
+    assert any(c["type"] == "abort" for c in attempts[-1].sent)
+    assert [
+        (tr.model, c["message"]) for tr in attempts for c in tr.sent if c["type"] == "steer"
+    ] == [(warn_on, LIMIT_WARN_STEER)]
 
 
 def test_caps_for_tier_and_settings_wire_tool_pricer() -> None:

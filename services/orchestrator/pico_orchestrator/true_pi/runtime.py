@@ -466,6 +466,8 @@ class _FailoverGate:
         self._note = note
         self._held: list[tuple[str, dict[str, Any]]] = []
         self.live = False
+        # The 80% steer belongs to the run, even when we discard a model's events.
+        self.limit_warned = False
         self.salvage: Callable[[], Awaitable[list[tuple[str, dict[str, Any]]] | None]] | None = None
 
     async def finish(self) -> None:
@@ -704,7 +706,7 @@ async def _run_true_pi_once(
     live_key = None
     live: teacher_steer.LiveTurn | None = None
     state = continuation.state if continuation is not None else EventMapState()
-    limit_warned = bool(getattr(state, "_limit_warned", False))
+    limit_warned = failover_gate is not None and failover_gate.limit_warned
     limit_warn_task: asyncio.Task[None] | None = None
     unanswered_asks: list[str] = []
     stop = asyncio.Event()
@@ -1611,7 +1613,8 @@ async def _run_true_pi_once(
                         )
                         if wall_near or spend_near:
                             limit_warned = True
-                            state._limit_warned = True  # type: ignore[attr-defined]
+                            if failover_gate is not None:
+                                failover_gate.limit_warned = True
                             limit_warn_task = asyncio.create_task(_steer_limit_warn())
                     # Hung tool (Pi bash has no default timeout): abort the turn,
                     # then the same-session resume below asks for another way.
