@@ -25,14 +25,8 @@ import {
 import PendingManualSkillsChips from './PendingManualSkillsChips';
 import useAskAnswerMode from '~/hooks/Input/useAskAnswerMode';
 import AskUserQuestionPopover from './AskUserQuestionPopover';
-import {
-  ComposerModeSwitch,
-  ComposerPlanToggle,
-  useComposerAttachInput,
-} from './ComposerPlusMenu';
-import { ComposerMaterialsChip } from '~/components/Chat/ComposerMaterials';
-import { useComposerMaterials } from '~/hooks/Pico/useComposerMaterials';
-import { PicoIcon } from '~/components/ui/pico-icons';
+import { PicoComposerToolbar } from './ComposerPlusMenu';
+import { usePicoComposer } from '~/hooks/Pico/usePicoComposer';
 import { cn, removeFocusRings } from '~/utils';
 import DuringRunSendButton from './DuringRunSendButton';
 import { mainTextareaId, BadgeItem } from '~/common';
@@ -51,14 +45,6 @@ import StopButton from './StopButton';
 import SendButton from './SendButton';
 import EditBadges from './EditBadges';
 import Mention from './Mention';
-import {
-  getPicoModelMode,
-  normalizePicoModelMode,
-  patchConversationModel,
-  patchConversationPlan,
-  setPicoModelMode,
-  setPicoPlanOn,
-} from '~/utils/picoModelPref';
 import store from '~/store';
 
 interface ChatFormProps {
@@ -95,7 +81,6 @@ const ChatForm = memo(function ChatForm({
   const textAreaRef = useRef<HTMLTextAreaElement>(null);
   useFocusChatEffect(textAreaRef);
   const localize = useLocalize();
-  const materials = useComposerMaterials();
 
   const [isCollapsed, setIsCollapsed] = useState(false);
   const [, setIsScrollable] = useState(false);
@@ -138,35 +123,6 @@ const ChatForm = memo(function ChatForm({
    * letting users queue quotes the assistant never receives.
    */
   const quotesEnabled = useMemo(() => !isAssistantsEndpoint(endpoint), [endpoint]);
-  const picoMode = normalizePicoModelMode(conversation?.model || getPicoModelMode());
-  // T-PLAN-WIRE T3: 先计划 is this composer only. Never seed from pico:planOn
-  // localStorage — that made a leftover toggle send pico_plan on every later "hi".
-  const picoPlanOn = Boolean(conversation?.pico_plan);
-  // 「我的接口」badge (ComposerMyEndpointBadge) 封存 · pico#1349: offline, code kept.
-  const applyPicoMode = useCallback(
-    (raw: string) => {
-      const id = normalizePicoModelMode(raw);
-      setPicoModelMode(id);
-      setConversation?.((prev) => patchConversationModel(prev, id) ?? prev);
-    },
-    [setConversation],
-  );
-  const applyPicoPlan = useCallback(
-    (on: boolean) => {
-      setPicoPlanOn(on);
-      setConversation?.((prev) => patchConversationPlan(prev, on) ?? prev);
-    },
-    [setConversation],
-  );
-
-  const prevConversationIdRef = useRef(conversationId);
-  useEffect(() => {
-    const prev = prevConversationIdRef.current;
-    prevConversationIdRef.current = conversationId;
-    if (conversationId === Constants.NEW_CONVO && prev !== Constants.NEW_CONVO) {
-      applyPicoPlan(false);
-    }
-  }, [conversationId, applyPicoPlan]);
 
   const isRTL = useMemo(
     () => (chatDirection != null ? chatDirection?.toLowerCase() === 'rtl' : false),
@@ -422,13 +378,14 @@ const ChatForm = memo(function ChatForm({
     onDuringRunModifier: steering.duringRunActive ? handleDuringRunModifier : undefined,
   });
 
-  const attach = useComposerAttachInput({
+  const picoComposer = usePicoComposer({
     conversation,
+    conversationId,
     files,
     setFiles,
     setFilesLoading,
-    disabled: disableInputs || isNotAppendable,
-    onPicked: undefined,
+    setConversation,
+    attachDisabled: disableInputs || isNotAppendable,
   });
 
   useQueryParams({ textAreaRef });
@@ -658,46 +615,22 @@ const ChatForm = memo(function ChatForm({
                     />
                   </div>
                 </div>
-                <div
-                  className={cn(
-                    'pico-wb-composer-row relative flex w-full items-center gap-1.5 px-2 pb-2 pt-1',
-                    isRTL ? 'flex-row-reverse' : 'flex-row',
+                <PicoComposerToolbar composer={picoComposer} isRTL={isRTL}>
+                  {isSubmitting && showStopButton && !answerMode.active ? (
+                    duringRunSlot
+                  ) : (
+                    <SendButton
+                      ref={submitButtonRef}
+                      control={methods.control}
+                      disabled={
+                        filesLoading ||
+                        disableInputs ||
+                        isNotAppendable ||
+                        (isSubmitting && !answerMode.active)
+                      }
+                    />
                   )}
-                  data-testid="composer-toolbar"
-                >
-                  <div className="relative z-50 shrink-0">
-                    {attach.input}
-                    <button
-                      type="button"
-                      data-testid="composer-plus"
-                      aria-label="上传附件"
-                      className="pico-hit inline-flex items-center justify-center rounded-lg text-[color:var(--pico-ink-2)] hover:bg-[color:var(--pico-surface-2)] hover:text-[color:var(--pico-ink)]"
-                      onClick={attach.openPicker}
-                    >
-                      <PicoIcon name="plus" />
-                    </button>
-                  </div>
-                  <div className="min-w-0 flex-1" />
-                  <ComposerMaterialsChip open={materials.open} onToggle={materials.toggle} />
-                  <ComposerModeSwitch value={picoMode} onChange={applyPicoMode} />
-                  <ComposerPlanToggle on={picoPlanOn} onChange={applyPicoPlan} />
-                  <div className="shrink-0">
-                    {isSubmitting && showStopButton && !answerMode.active ? (
-                      duringRunSlot
-                    ) : (
-                      <SendButton
-                        ref={submitButtonRef}
-                        control={methods.control}
-                        disabled={
-                          filesLoading ||
-                          disableInputs ||
-                          isNotAppendable ||
-                          (isSubmitting && !answerMode.active)
-                        }
-                      />
-                    )}
-                  </div>
-                </div>
+                </PicoComposerToolbar>
               </div>
               {TextToSpeech && automaticPlayback && <StreamAudio index={index} />}
             </div>
