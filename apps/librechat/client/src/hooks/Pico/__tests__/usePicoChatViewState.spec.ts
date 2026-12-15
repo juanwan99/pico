@@ -179,6 +179,105 @@ describe('usePicoChatViewState', () => {
     expect(result.current.showResultPanel).toBe(true);
   });
 
+  const previousFile = { id: 'old', run_id: 'previous', kind: 'doc', title: '课表.xlsx' };
+  const currentRun = { id: 'current', task_id: 'task-b', status: 'running' };
+  const currentFile = { ...previousFile, id: 'new', run_id: currentRun.id };
+  const session = {
+    id: 'browser',
+    run_id: currentRun.id,
+    seq: 2,
+    type: 'sandbox.session',
+    payload: { session_id: 'sbox_8330ecd3745e9087fafc0ef9' },
+  };
+
+  it.each([false, true])('ignores old files when B resumes (stream first: %s)', (streamFirst) => {
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    // The route can render before the ledger starts its first request.
+    rerender(otherArgs());
+    mockLedger = ledger({ loading: true });
+    rerender(otherArgs());
+    const resumed = { ...otherArgs(), isSubmitting: true };
+    if (streamFirst) {
+      rerender(resumed);
+    }
+    mockLedger = ledger({ run: currentRun, artifacts: [previousFile] });
+    rerender(streamFirst ? resumed : otherArgs());
+    rerender(resumed);
+    expect(result.current.canCancelTask).toBe(true);
+    expect(result.current.showResultPanel).toBe(false);
+
+    mockLedger = ledger({ run: currentRun, artifacts: [currentFile] });
+    rerender(resumed);
+    expect(result.current.showResultPanel).toBe(true);
+    act(() => result.current.setResultOpen(false));
+    mockLedger = ledger({ run: currentRun, artifacts: [{ ...currentFile }] });
+    rerender(resumed);
+    expect(result.current.showResultPanel).toBe(false);
+  });
+
+  it('does not reopen for a file already present in the resumed run or a repeat poll', () => {
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    mockLedger = ledger({ run: currentRun, artifacts: [currentFile] });
+    rerender(otherArgs());
+    rerender({ ...otherArgs(), isSubmitting: true });
+    mockLedger = ledger({ run: currentRun, artifacts: [{ ...currentFile }] });
+    rerender(otherArgs());
+    expect(result.current.showResultPanel).toBe(false);
+  });
+
+  it('ignores historical sandbox events even when they arrive after the completed run', () => {
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    const done = { ...currentRun, status: 'succeeded' };
+    mockLedger = ledger({ run: done, loading: true });
+    rerender(otherArgs());
+    mockLedger = ledger({ run: done, events: [session] });
+    rerender(otherArgs());
+    expect(result.current.showResultPanel).toBe(false);
+    rerender(otherArgs('打开浏览器'));
+    expect(result.current.showResultPanel).toBe(true);
+  });
+
+  it('opens only for a new sandbox event in an ongoing B run', () => {
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    mockLedger = ledger({ run: currentRun, events: [session] });
+    rerender(otherArgs());
+    expect(result.current.showResultPanel).toBe(false);
+    const step = { ...session, id: 'step', seq: 3, type: 'run.status', payload: {} };
+    mockLedger = ledger({ run: currentRun, events: [session, step] });
+    rerender(otherArgs());
+    expect(result.current.showResultPanel).toBe(false);
+    mockLedger = ledger({
+      run: currentRun,
+      events: [session, step, { ...session, id: 'another-browser', seq: 4 }],
+    });
+    rerender(otherArgs());
+    expect(result.current.showResultPanel).toBe(true);
+  });
+
+  it('opens for the retry delivery without a chat submission, not for previous files', () => {
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    mockLedger = ledger({
+      run: { ...currentRun, id: 'previous', status: 'succeeded' },
+      artifacts: [previousFile],
+    });
+    rerender(otherArgs());
+    mockLedger = ledger({ run: currentRun, artifacts: [previousFile] });
+    rerender(otherArgs());
+    expect(result.current.showResultPanel).toBe(false);
+    mockLedger = ledger({
+      run: currentRun,
+      artifacts: [{ ...previousFile, id: 'older', title: '周报.xlsx' }, previousFile],
+    });
+    rerender(otherArgs());
+    expect(result.current.showResultPanel).toBe(false);
+    mockLedger = ledger({
+      run: { ...currentRun, status: 'succeeded' },
+      artifacts: [currentFile, previousFile],
+    });
+    rerender(otherArgs());
+    expect(result.current.showResultPanel).toBe(true);
+  });
+
   it('tracks the compact breakpoint and closes the rail when shrinking without open-pane intent', () => {
     mockLedger = ledger({
       artifacts: [{ id: 'art-1', kind: 'doc', title: '周报.docx' } as PicoArtifact],

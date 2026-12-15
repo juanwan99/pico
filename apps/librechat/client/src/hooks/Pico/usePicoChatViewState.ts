@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
 import { processStepLines, usePicoTaskLedger } from '~/hooks/Pico/usePicoTaskLedger';
+import { artifactsForRun } from '~/utils/picoLatestArtifacts';
 import { isUnnamedConvoTitle } from '~/utils/picoConvoTitle';
 import { collectPicoSandboxSession } from '~/utils/picoSandboxSession';
 import { isAskUserWaiting } from '~/utils/picoAskPrompt';
@@ -10,6 +11,12 @@ import {
   latestUserOpenOfficeIntent,
   latestUserOpenWebsiteIntent,
 } from '~/utils/picoOpenInPane';
+
+type ResultHistory = {
+  runId?: string;
+  artifactIds: Set<string>;
+  lastSeq: number;
+};
 
 type PicoChatViewConversation = {
   conversationId?: string | null;
@@ -65,18 +72,17 @@ export function usePicoChatViewState({
   // The empty landing page can still have the previous conversation in Recoil.
   const resultId = isLandingPage ? Constants.NEW_CONVO : ledgerConversationId;
   const [resultOpen, setResultOpen] = useState(false);
-  const [resultScope, setResultScope] = useState({ id: resultId, autoOpenArtifacts: true });
+  const [resultScope, setResultScope] = useState({ id: resultId, switched: false });
+  const history = useRef<{ started: boolean; previous?: ResultHistory }>({ started: false });
   if (resultScope.id !== resultId) {
     // Saving the first turn on /c/new keeps the same panel. On navigation,
     // reset before rendering children, even if the ledger still belongs to A.
     const savingDraft =
       resultScope.id === Constants.NEW_CONVO && conversationId === Constants.NEW_CONVO;
-    setResultScope({ id: resultId, autoOpenArtifacts: savingDraft });
+    setResultScope({ id: resultId, switched: !savingDraft });
     if (!savingDraft) {
       setResultOpen(false);
     }
-  } else if (isSubmitting && !resultScope.autoOpenArtifacts) {
-    setResultScope({ id: resultId, autoOpenArtifacts: true });
   }
 
   const ledger = usePicoTaskLedger(ledgerConversationId, isSubmitting);
@@ -106,32 +112,65 @@ export function usePicoChatViewState({
     return () => media.removeEventListener('change', syncResultLayout);
   }, []);
 
-  // Existing files can arrive several polls after navigation. Only auto-open
-  // for files on initial entry or once the teacher starts a turn here.
+  useEffect(() => {
+    history.current = { started: false };
+  }, [resultScope]);
+
   const hasMessages = Boolean(messagesTree?.length);
+  const loadingResults = resultScope.switched && ledger.loading;
+  const runId = ledger.run?.id;
   useEffect(() => {
     if (!hasMessages) {
       return;
     }
     if (openPaneIntent) {
       setResultOpen(true);
-      return;
     }
     if (
-      compactResult ||
       !ledgerConversationId ||
       ledgerConversationId === Constants.NEW_CONVO ||
       (ledger.task?.conversation_id && ledger.task.conversation_id !== ledgerConversationId)
     ) {
       return;
     }
-    const realArtifacts = (ledger.artifacts ?? []).filter(
+
+    let { artifacts, events } = ledger;
+    if (resultScope.switched) {
+      // Run and files arrive before events. Only compare completed ledger reads:
+      // a resumed stream and a new submission both set isSubmitting.
+      if (loadingResults) {
+        // Discard the empty render before the first request, but keep a
+        // confirmed empty ledger so the first delivery counts as new.
+        if (!history.current.started) {
+          history.current = { started: true };
+        }
+        return;
+      }
+      const { previous } = history.current;
+      history.current.started ||= Boolean(runId || artifacts.length || events.length);
+      history.current.previous = {
+        runId,
+        artifactIds: new Set(artifacts.map((item) => item.id)),
+        lastSeq: events.length ? events[events.length - 1].seq : -1,
+      };
+      if (!previous) {
+        return;
+      }
+      artifacts = artifactsForRun(artifacts, runId).filter(
+        (item) => !previous.artifactIds.has(item.id),
+      );
+      events = events.filter(
+        (event) =>
+          event.run_id === runId && (runId !== previous.runId || event.seq > previous.lastSeq),
+      );
+    }
+    if (compactResult || openPaneIntent) {
+      return;
+    }
+    const hasFile = artifacts.some(
       (item) => !(item.kind === 'doc' && (item.title || '').trim() === '回复摘要'),
     );
-    if (
-      (resultScope.autoOpenArtifacts && realArtifacts.length > 0) ||
-      collectPicoSandboxSession(ledger.events)
-    ) {
+    if (hasFile || collectPicoSandboxSession(events)) {
       setResultOpen(true);
     }
   }, [
@@ -139,10 +178,12 @@ export function usePicoChatViewState({
     hasMessages,
     ledgerConversationId,
     ledger.task?.conversation_id,
+    runId,
+    loadingResults,
     ledger.artifacts,
     ledger.events,
     openPaneIntent,
-    resultScope.autoOpenArtifacts,
+    resultScope,
   ]);
 
   return {
