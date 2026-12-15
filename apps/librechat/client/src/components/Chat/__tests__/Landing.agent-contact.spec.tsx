@@ -32,11 +32,6 @@ jest.mock(
 
 jest.mock('~/Providers', () => ({
   useChatContext: () => ({ conversation: mockConversation }),
-  useOptionalChatContext: () => ({
-    conversation: mockConversation,
-    setConversation: jest.fn(),
-  }),
-  useOptionalChatFormContext: () => ({ setValue: jest.fn() }),
   useAgentsMapContext: () => mockAgentsMap,
   useAssistantsMapContext: () => mockAssistantMap,
 }));
@@ -46,14 +41,8 @@ jest.mock('~/data-provider', () => ({
   useGetEndpointsQuery: () => ({ data: {} }),
 }));
 
-jest.mock('~/components/Chat/Input/Files/FileFormChat', () => ({
-  __esModule: true,
-  default: () => null,
-}));
-
 jest.mock('~/hooks', () => ({
   useAuthContext: () => ({ user: undefined }),
-  useFileHandlingNoChatContext: () => ({ handleFileChange: jest.fn() }),
   useLocalize: () => (key: string) => {
     const translations: Record<string, string> = {
       com_agents_contact: 'Contact',
@@ -99,20 +88,6 @@ jest.mock('~/utils', () => ({
 }));
 
 jest.mock('~/components/Endpoints/ConvoIcon', () => () => <span data-testid="convo-icon" />);
-
-jest.mock('~/hooks/Pico/usePointsMeter', () => ({
-  usePointsMeter: () => ({ turnForMessage: () => null }),
-}));
-
-jest.mock('~/components/Chat/SchoolMaterialsBar', () => ({
-  __esModule: true,
-  default: () => null,
-}));
-
-jest.mock('~/components/Chat/ArchiveFolderBar', () => ({
-  __esModule: true,
-  default: () => null,
-}));
 
 describe('Landing agent contact', () => {
   beforeEach(() => {

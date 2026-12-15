@@ -96,7 +96,6 @@ jest.mock('../Presentation', () => ({
   default: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 jest.mock('../Header', () => ({ __esModule: true, default: () => <div data-testid="header-stub" /> }));
-jest.mock('../Footer', () => ({ __esModule: true, default: () => <div data-testid="footer-stub" /> }));
 jest.mock('../Landing', () => ({
   __esModule: true,
   default: ({ children }: { children: React.ReactNode }) => <div data-testid="landing-stub">{children}</div>,
@@ -109,7 +108,6 @@ jest.mock('../Input/ChatForm', () => ({
   __esModule: true,
   default: () => <div data-testid="chatform-stub" />,
 }));
-jest.mock('../Input/ConversationStarters', () => ({ __esModule: true, default: () => null }));
 jest.mock('../ComposerMaterials', () => ({ ComposerMaterialsPanel: () => null }));
 jest.mock('../ProjectLandingChip', () => ({ __esModule: true, default: () => null }));
 jest.mock('../MainDeliveryStrip', () => ({ __esModule: true, default: () => null }));

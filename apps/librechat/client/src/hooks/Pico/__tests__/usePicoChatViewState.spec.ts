@@ -1,0 +1,267 @@
+import { act, renderHook } from '@testing-library/react';
+import { Constants } from 'librechat-data-provider';
+import type { TMessage } from 'librechat-data-provider';
+import type { PicoArtifact, PicoRun, PicoRunEvent } from '~/data-provider/pico/api';
+import { usePicoChatViewState } from '../usePicoChatViewState';
+
+type LedgerMock = {
+  task: { id?: string; title?: string } | null;
+  run: PicoRun | null;
+  events: PicoRunEvent[];
+  artifacts: PicoArtifact[];
+  statusLabel: string | null;
+  processHint: string | null;
+  loading: boolean;
+  error: string | null;
+  refresh: jest.Mock;
+  cancelling: boolean;
+  cancelRun: jest.Mock;
+  rerunning: boolean;
+  rerunFailedRun: jest.Mock;
+};
+
+const CONVO_ID = '8d2dfc97-a368-4b85-aa54-104f098600c2';
+const mockUsePicoTaskLedger = jest.fn();
+let mockLedger: LedgerMock;
+let mockMatches = false;
+let mockChangeListener: ((event: MediaQueryListEvent) => void) | null = null;
+
+jest.mock('~/hooks/Pico/usePicoTaskLedger', () => ({
+  processStepLines: (events: PicoRunEvent[]) => events.map((event) => event.type),
+  usePicoTaskLedger: (conversationId: string | undefined, isSubmitting: boolean) =>
+    mockUsePicoTaskLedger(conversationId, isSubmitting),
+}));
+
+function ledger(overrides: Partial<LedgerMock> = {}): LedgerMock {
+  return {
+    task: null,
+    run: null,
+    events: [],
+    artifacts: [],
+    statusLabel: null,
+    processHint: null,
+    loading: false,
+    error: null,
+    refresh: jest.fn(),
+    cancelling: false,
+    cancelRun: jest.fn(),
+    rerunning: false,
+    rerunFailedRun: jest.fn(),
+    ...overrides,
+  };
+}
+
+function userText(text: string): TMessage {
+  return {
+    messageId: 'u1',
+    conversationId: CONVO_ID,
+    isCreatedByUser: true,
+    text,
+  } as unknown as TMessage;
+}
+
+function baseArgs({
+  conversationId = CONVO_ID,
+  isSubmitting = false,
+  messagesTree = [userText('看看这份周报')],
+  conversation = { conversationId: CONVO_ID, title: '周报' },
+}: {
+  conversationId?: string | null;
+  isSubmitting?: boolean;
+  messagesTree?: TMessage[] | null;
+  conversation?: { conversationId?: string | null; title?: string | null } | null;
+} = {}) {
+  return {
+    conversationId,
+    isSubmitting,
+    messagesTree,
+    chatHelpers: {
+      conversation,
+      getMessages: () => messagesTree,
+    },
+  };
+}
+
+beforeEach(() => {
+  mockMatches = false;
+  mockChangeListener = null;
+  mockLedger = ledger();
+  mockUsePicoTaskLedger.mockReset();
+  mockUsePicoTaskLedger.mockImplementation(() => mockLedger);
+  Object.defineProperty(window, 'matchMedia', {
+    writable: true,
+    value: jest.fn().mockImplementation((query: string) => ({
+      matches: mockMatches,
+      media: query,
+      onchange: null,
+      addEventListener: (_event: string, listener: (event: MediaQueryListEvent) => void) => {
+        mockChangeListener = listener;
+      },
+      removeEventListener: jest.fn(),
+      addListener: jest.fn(),
+      removeListener: jest.fn(),
+      dispatchEvent: jest.fn(),
+    })),
+  });
+});
+
+describe('usePicoChatViewState', () => {
+  it('tracks the compact breakpoint and closes the rail when shrinking without open-pane intent', () => {
+    mockLedger = ledger({
+      artifacts: [{ id: 'art-1', kind: 'doc', title: '周报.docx' } as PicoArtifact],
+    });
+    const { result } = renderHook(() => usePicoChatViewState(baseArgs()));
+
+    expect(result.current.compactResult).toBe(false);
+    expect(result.current.resultOpen).toBe(true);
+    expect(result.current.showResultPanel).toBe(true);
+
+    act(() => {
+      mockChangeListener?.({ matches: true } as MediaQueryListEvent);
+    });
+
+    expect(result.current.compactResult).toBe(true);
+    expect(result.current.resultOpen).toBe(false);
+    expect(result.current.showResultPanel).toBe(false);
+  });
+
+  it('does not auto-open on a compact initial viewport without open-pane intent', () => {
+    mockMatches = true;
+    mockLedger = ledger({
+      artifacts: [{ id: 'art-1', kind: 'doc', title: '周报.docx' } as PicoArtifact],
+    });
+    const { result } = renderHook(() => usePicoChatViewState(baseArgs()));
+
+    expect(result.current.compactResult).toBe(true);
+    expect(result.current.resultOpen).toBe(false);
+  });
+
+  it('keeps the rail on shrink and opens on compact when teacher asked to open a site/browser', () => {
+    mockLedger = ledger({
+      artifacts: [{ id: 'art-1', kind: 'doc', title: '周报.docx' } as PicoArtifact],
+    });
+    const { result } = renderHook(() =>
+      usePicoChatViewState(baseArgs({ messagesTree: [userText('打开浏览器')] })),
+    );
+
+    expect(result.current.resultOpen).toBe(true);
+    act(() => {
+      mockChangeListener?.({ matches: true } as MediaQueryListEvent);
+    });
+    expect(result.current.compactResult).toBe(true);
+    expect(result.current.resultOpen).toBe(true);
+
+    mockMatches = true;
+    mockLedger = ledger();
+    const compactIntent = renderHook(() =>
+      usePicoChatViewState(baseArgs({ messagesTree: [userText('打开浏览器')] })),
+    );
+    expect(compactIntent.result.current.compactResult).toBe(true);
+    expect(compactIntent.result.current.resultOpen).toBe(true);
+  });
+
+  it('auto-expands on real artifacts and closes manually without reopening', () => {
+    mockLedger = ledger({
+      artifacts: [{ id: 'art-1', kind: 'doc', title: '报告.docx' } as PicoArtifact],
+    });
+    const args = baseArgs();
+    const { result, rerender } = renderHook(
+      ({ value }) => usePicoChatViewState(value),
+      { initialProps: { value: args } },
+    );
+
+    expect(result.current.resultOpen).toBe(true);
+    expect(result.current.showResultPanel).toBe(true);
+
+    act(() => {
+      result.current.setResultOpen(false);
+    });
+    expect(result.current.resultOpen).toBe(false);
+    expect(result.current.showResultPanel).toBe(false);
+
+    rerender({ value: args });
+    expect(result.current.resultOpen).toBe(false);
+    expect(result.current.showResultPanel).toBe(false);
+  });
+
+  it('stays closed on empty /c/new and on bookkeeping-only 回复摘要 artifacts', () => {
+    mockLedger = ledger();
+    const landing = renderHook(() =>
+      usePicoChatViewState(
+        baseArgs({
+          conversationId: Constants.NEW_CONVO as unknown as string,
+          messagesTree: [],
+        }),
+      ),
+    );
+    expect(landing.result.current.isLandingPage).toBe(true);
+    expect(landing.result.current.resultOpen).toBe(false);
+    expect(landing.result.current.showResultPanel).toBe(false);
+    landing.unmount();
+
+    mockLedger = ledger({
+      artifacts: [{ id: 'art-1', kind: 'doc', title: '回复摘要' } as PicoArtifact],
+    });
+    const summary = renderHook(() => usePicoChatViewState(baseArgs()));
+    expect(summary.result.current.isLandingPage).toBe(false);
+    expect(summary.result.current.resultOpen).toBe(false);
+    expect(summary.result.current.showResultPanel).toBe(false);
+  });
+
+  it('auto-expands on a sandbox session event', () => {
+    mockLedger = ledger({
+      events: [
+        {
+          id: 'ev-1',
+          run_id: 'run-1',
+          seq: 1,
+          type: 'sandbox.session',
+          payload: {
+            session_id: 'sbox_8330ecd3745e9087fafc0ef9',
+            url: 'https://example.com/login',
+            title: '登录页',
+            view_path: '/v1/sandbox/sessions/sbox_8330ecd3745e9087fafc0ef9/view',
+            human_copy: '这是你的隔离浏览器，可以直接在画面里操作',
+          },
+          created_at: '2026-11-27T02:49:12Z',
+        } as PicoRunEvent,
+      ],
+    });
+    const { result } = renderHook(() => usePicoChatViewState(baseArgs()));
+    expect(result.current.resultOpen).toBe(true);
+    expect(result.current.showResultPanel).toBe(true);
+  });
+
+  it('derives the task title from a named conversation and clears unnamed titles', () => {
+    const { result, rerender } = renderHook(
+      ({ conversation }) => usePicoChatViewState(baseArgs({ conversation })),
+      { initialProps: { conversation: { conversationId: CONVO_ID, title: '周报' } } },
+    );
+    expect(result.current.taskTitle).toBe('周报');
+
+    rerender({ conversation: { conversationId: CONVO_ID, title: '新对话' } });
+    expect(result.current.taskTitle).toBeUndefined();
+
+    rerender({ conversation: { conversationId: CONVO_ID, title: 'New Chat' } });
+    expect(result.current.taskTitle).toBeUndefined();
+  });
+
+  it('sets canCancelTask for an active ledger run or a live stream only', () => {
+    mockLedger = ledger({ run: { id: 'run-1', status: 'running' } as unknown as PicoRun });
+    const active = renderHook(() => usePicoChatViewState(baseArgs({ isSubmitting: false })));
+    expect(active.result.current.canCancelTask).toBe(true);
+    expect(active.result.current.cancellableRunId).toBe('run-1');
+    active.unmount();
+
+    mockLedger = ledger();
+    const streaming = renderHook(() => usePicoChatViewState(baseArgs({ isSubmitting: true })));
+    expect(streaming.result.current.canCancelTask).toBe(true);
+    expect(streaming.result.current.cancellableRunId).toBeUndefined();
+    streaming.unmount();
+
+    mockLedger = ledger({ run: { id: 'run-2', status: 'succeeded' } as unknown as PicoRun });
+    const done = renderHook(() => usePicoChatViewState(baseArgs({ isSubmitting: false })));
+    expect(done.result.current.canCancelTask).toBe(false);
+    expect(done.result.current.cancellableRunId).toBeUndefined();
+  });
+});

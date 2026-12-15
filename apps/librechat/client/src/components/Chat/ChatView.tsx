@@ -1,8 +1,7 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useMemo } from 'react';
 import { useRecoilValue } from 'recoil';
 import { useForm } from 'react-hook-form';
 import { Spinner } from '@librechat/client';
-import { PicoIcon } from '~/components/ui/pico-icons';
 import { useParams } from 'react-router-dom';
 import { Constants, buildTree } from 'librechat-data-provider';
 import type { TChatProject, TMessage } from 'librechat-data-provider';
@@ -16,7 +15,6 @@ import {
   useLocalize,
 } from '~/hooks';
 import { ChatContext, AddedChatContext, ChatFormProvider, useFileMapContext } from '~/Providers';
-import ConversationStarters from './Input/ConversationStarters';
 import { useGetMessagesByConvoId } from '~/data-provider';
 import ProjectLandingChip from './ProjectLandingChip';
 import MessagesView from './Messages/MessagesView';
@@ -27,26 +25,13 @@ import { useComposerMaterials } from '~/hooks/Pico/useComposerMaterials';
 import Landing from './Landing';
 import MainDeliveryStrip from './MainDeliveryStrip';
 import PicoAskBar from './PicoAskBar';
-import PaneChatDock from './PaneChatDock';
-import PaneHandBack from './PaneHandBack';
-import ResultPanel from './ResultPanel';
-import TaskRunBar from './TaskRunBar';
-import ChangeConfirmBanner from './ChangeConfirmBanner';
+import { PicoChatResultRail, PicoChatTaskBar } from './PicoChatChrome';
 import Header from './Header';
-import Footer from './Footer';
 import { cn } from '~/utils';
-import { isUnnamedConvoTitle } from '~/utils/picoConvoTitle';
 import store from '~/store';
-import { processStepLines, usePicoTaskLedger } from '~/hooks/Pico/usePicoTaskLedger';
+import { usePicoChatViewState } from '~/hooks/Pico/usePicoChatViewState';
 import { PicoRunStepsContext } from '~/hooks/Pico/PicoRunStepsContext';
 import { PointsMeterProvider } from '~/hooks/Pico/usePointsMeter';
-import { collectPicoSandboxSession } from '~/utils/picoSandboxSession';
-import { isAskUserWaiting } from '~/utils/picoAskPrompt';
-import { resolveLedgerConversationId } from '~/utils/picoLedgerConvo';
-import {
-  latestUserOpenOfficeIntent,
-  latestUserOpenWebsiteIntent,
-} from '~/utils/picoOpenInPane';
 
 function LoadingSpinner() {
   return (
@@ -108,35 +93,30 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
   // Auto-send queued follow-up messages once a run finishes cleanly.
   useQueueDrain(index, conversationId, chatHelpers.ask);
 
+  const {
+    isLandingPage,
+    resultOpen,
+    setResultOpen,
+    showResultPanel,
+    flatMessages,
+    taskTitle,
+    ledger,
+    cancellableRunId,
+    runSteps,
+    canCancelTask,
+    waitingAsk,
+    runStatusLabel,
+  } = usePicoChatViewState({
+    conversationId,
+    isSubmitting,
+    messagesTree,
+    chatHelpers,
+  });
+
   let content: JSX.Element | null | undefined;
-  const isLandingPage =
-    (!messagesTree || messagesTree.length === 0) &&
-    (conversationId === Constants.NEW_CONVO || !conversationId);
   const isNavigating = (!messagesTree || messagesTree.length === 0) && conversationId != null;
   const isProjectLandingPage = isLandingPage && project != null;
-  const [compactResult, setCompactResult] = useState(
-    () => typeof window !== 'undefined' && window.matchMedia('(max-width: 1024px)').matches,
-  );
-  const [resultOpen, setResultOpen] = useState(false);
   const materials = useComposerMaterials();
-  const flatMessages = useMemo(
-    () => chatHelpers.getMessages?.() ?? null,
-    [chatHelpers, messagesTree, isSubmitting],
-  );
-  const websiteIntent = useMemo(
-    () => latestUserOpenWebsiteIntent(flatMessages),
-    [flatMessages],
-  );
-  const officeIntent = useMemo(
-    () => latestUserOpenOfficeIntent(flatMessages),
-    [flatMessages],
-  );
-  const openPaneIntent = Boolean(websiteIntent || officeIntent);
-  const openPaneIntentRef = useRef(openPaneIntent);
-  openPaneIntentRef.current = openPaneIntent;
-  const taskTitle = !isUnnamedConvoTitle(chatHelpers.conversation?.title)
-    ? chatHelpers.conversation?.title
-    : undefined;
   const assistantMessageIds = useMemo(() => {
     const ids: string[] = [];
     for (const msg of flatMessages ?? []) {
@@ -149,59 +129,6 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
   const latestAssistantMessageId = assistantMessageIds.length
     ? assistantMessageIds[assistantMessageIds.length - 1]
     : null;
-  const ledgerConversationId = resolveLedgerConversationId(
-    conversationId,
-    chatHelpers.conversation?.conversationId,
-  );
-  const ledger = usePicoTaskLedger(ledgerConversationId, isSubmitting);
-  const runActive = ['queued', 'running', 'preparing'].includes(ledger.run?.status || '');
-  const cancellableRunId = runActive ? ledger.run?.id : undefined;
-  const runSteps = useMemo(
-    () => ({ active: runActive, lines: processStepLines(ledger.events) }),
-    [runActive, ledger.events],
-  );
-  // Show task-bar「停止任务」whenever stream is live or ledger run is active.
-  // Distinct from input-bar「停止生成」(screen-only).
-  const canCancelTask = Boolean(cancellableRunId) || isSubmitting;
-  const waitingAsk = isAskUserWaiting(ledger.run, ledger.events);
-  const runStatusLabel = ledger.statusLabel ?? (isSubmitting ? '仍在处理…' : undefined);
-  const showResultPanel = resultOpen && !isLandingPage && conversationId !== Constants.SEARCH;
-
-  useEffect(() => {
-    const media = window.matchMedia('(max-width: 1024px)');
-    const syncResultLayout = (event: MediaQueryListEvent) => {
-      setCompactResult(event.matches);
-      // Keep the rail if the teacher just asked to open a site/browser.
-      if (event.matches && !openPaneIntentRef.current) {
-        setResultOpen(false);
-      }
-    };
-    media.addEventListener('change', syncResultLayout);
-    return () => media.removeEventListener('change', syncResultLayout);
-  }, []);
-
-  // Open the right rail when the teacher asked to open a site/browser, or
-  // when the ledger already has something to show. Idle chat stays closed.
-  useEffect(() => {
-    if (openPaneIntent) {
-      setResultOpen(true);
-      return;
-    }
-    if (
-      compactResult ||
-      isLandingPage ||
-      !ledgerConversationId ||
-      ledgerConversationId === Constants.NEW_CONVO
-    ) {
-      return;
-    }
-    const realArtifacts = (ledger.artifacts ?? []).filter(
-      (item) => !(item.kind === 'doc' && (item.title || '').trim() === '回复摘要'),
-    );
-    if (realArtifacts.length > 0 || collectPicoSandboxSession(ledger.events)) {
-      setResultOpen(true);
-    }
-  }, [compactResult, isLandingPage, ledgerConversationId, ledger.artifacts, ledger.events, openPaneIntent]);
 
   if (isLoading && conversationId !== Constants.NEW_CONVO) {
     content = <LoadingSpinner />;
@@ -249,41 +176,13 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                   {!isLandingPage && (
                     <>
                       <Header />
-                      <TaskRunBar
+                      <PicoChatTaskBar
                         isSubmitting={isSubmitting}
-                        model={ledger.run?.model}
-                        statusLabel={ledger.statusLabel}
-                        completedLabel={
-                          // Terminal ledger labels always surface (even if stream isSubmitting).
-                          ledger.statusLabel &&
-                          (ledger.statusLabel.startsWith('已完成') ||
-                            ledger.statusLabel.startsWith('失败') ||
-                            ledger.statusLabel.startsWith('已停止'))
-                            ? ledger.statusLabel
-                            : null
-                        }
-                        canCancel={canCancelTask}
-                        cancelling={ledger.cancelling}
-                        onCancel={() => void ledger.cancelRun(cancellableRunId)}
-                        canRerun={['failed', 'succeeded', 'cancelled'].includes(
-                          ledger.run?.status || '',
-                        )}
-                        rerunning={ledger.rerunning}
-                        onRerun={() => void ledger.rerunFailedRun(ledger.run?.id)}
-                        processHint={
-                          waitingAsk
-                            ? '在等你选'
-                            : ledger.processHint ||
-                              (isSubmitting ? '正在检索或作答' : null)
-                        }
+                        ledger={ledger}
                         waitingAsk={waitingAsk}
+                        canCancelTask={canCancelTask}
+                        cancellableRunId={cancellableRunId}
                       />
-                      {ledger.error ? (
-                        <div className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-[12px] text-amber-900 dark:border-amber-900/40 dark:bg-amber-950/40 dark:text-amber-100">
-                          账本：{ledger.error}
-                        </div>
-                      ) : null}
-                      <ChangeConfirmBanner taskId={ledger.task?.id} onChanged={ledger.refresh} />
                     </>
                   )}
                   <div
@@ -318,75 +217,22 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                     </div>
                   ) : null}
                 </div>
-                {showResultPanel ? (
-                  <ResultPanel
-                    messages={flatMessages}
-                    conversationId={conversationId}
-                    taskTitle={taskTitle || ledger.task?.title}
-                    runStatusLabel={runStatusLabel}
-                    processHint={
-                      waitingAsk
-                        ? '在等你选'
-                        : ledger.processHint ||
-                          (isSubmitting ? '正在检索或作答' : null)
-                    }
-                    picoArtifacts={ledger.artifacts}
-                    runEvents={ledger.events}
-                    run={ledger.run}
-                    canRerun={['failed', 'succeeded', 'cancelled'].includes(
-                      ledger.run?.status || '',
-                    )}
-                    rerunning={ledger.rerunning}
-                    onRerun={() => void ledger.rerunFailedRun(ledger.run?.id)}
-                    onClose={() => setResultOpen(false)}
-                    aiBusy={canCancelTask}
-                    onTakeOver={() => void ledger.cancelRun(cancellableRunId)}
-                    handBack={<PaneHandBack key={ledger.run?.id} />}
-                    expandedDock={
-                      <PaneChatDock
-                        messages={flatMessages}
-                        processHint={
-                          waitingAsk
-                            ? '在等你选'
-                            : ledger.processHint || (isSubmitting ? '正在检索或作答' : null)
-                        }
-                        canStop={canCancelTask}
-                        stopping={ledger.cancelling}
-                        onStop={() => void ledger.cancelRun(cancellableRunId)}
-                        askBar={<PicoAskBar run={ledger.run} events={ledger.events} />}
-                      />
-                    }
-                  />
-                ) : null}
-                {!resultOpen && !isLandingPage ? (
-                  <button
-                    type="button"
-                    // Sit below Header (52px) + TaskRunBar (~44px). top-14 covered「停止任务」.
-                    className="pico-type-aux pico-type-medium absolute right-3 top-[6.75rem] z-[200] inline-flex h-9 items-center gap-1.5 rounded-lg border border-black/[0.08] bg-white px-3 shadow-sm dark:bg-surface-secondary"
-                    onClick={() => setResultOpen(true)}
-                    data-testid="result-panel-toggle"
-                  >
-                    <PicoIcon name="panel" size="sm" />
-                    结果区
-                    {(ledger.artifacts ?? []).filter(
-                      (a) => !(a.kind === 'doc' && (a.title || '').trim() === '回复摘要'),
-                    ).length > 0 ? (
-                      <span
-                        className="ml-0.5 inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-[#3b6fd9] px-1.5 text-[10px] font-semibold text-white"
-                        data-testid="result-artifact-count"
-                        title="可下载文件"
-                      >
-                        {
-                          ledger.artifacts.filter(
-                            (a) => !(a.kind === 'doc' && (a.title || '').trim() === '回复摘要'),
-                          ).length
-                        }
-                      </span>
-                    ) : ledger.processHint ? (
-                      <span className="ml-0.5 h-2 w-2 rounded-full bg-[#3b6fd9]" aria-hidden />
-                    ) : null}
-                  </button>
-                ) : null}
+                <PicoChatResultRail
+                  showResultPanel={showResultPanel}
+                  resultOpen={resultOpen}
+                  isLandingPage={isLandingPage}
+                  flatMessages={flatMessages}
+                  conversationId={conversationId}
+                  taskTitle={taskTitle}
+                  runStatusLabel={runStatusLabel}
+                  ledger={ledger}
+                  isSubmitting={isSubmitting}
+                  waitingAsk={waitingAsk}
+                  canCancelTask={canCancelTask}
+                  cancellableRunId={cancellableRunId}
+                  onOpen={() => setResultOpen(true)}
+                  onClose={() => setResultOpen(false)}
+                />
               </div>
             </div>
           </Presentation>
