@@ -454,8 +454,8 @@ async def run_true_pi_agent(
 _LIVE_KINDS = frozenset({"tool.call", "message.stream", "thinking.delta", "message.delta"})
 # Failures whose copy says whether files were already saved; salvage decides that.
 _SALVAGE_CODES = frozenset({"true_pi.stream_closed", "runner.box_killed", "runner.restart"})
-# Shown at once: waiting in the runner's line is not a model attempt.
-_PASS_KINDS = frozenset({"run.queued"})
+# Run events survive a discarded attempt without marking the model as live.
+_PASS_KINDS = frozenset({"run.queued", "run.steer", "run.limit_warn"})
 
 
 class _FailoverGate:
@@ -468,6 +468,7 @@ class _FailoverGate:
         self.live = False
         # The 80% steer belongs to the run, even when we discard a model's events.
         self.limit_warned = False
+        self.turn: teacher_steer.LiveTurn | None = None
         self.salvage: Callable[[], Awaitable[list[tuple[str, dict[str, Any]]] | None]] | None = None
 
     async def finish(self) -> None:
@@ -759,6 +760,17 @@ async def _run_true_pi_once(
 
     watcher = asyncio.create_task(_watcher())
     try:
+        if caps.outputs_since > 0 and not limit_warned:
+            # A restart keeps the run's tool ledger but creates a new failover gate.
+            factory = _ledger_session_factory(artifact_store)
+            if factory is not None:
+                from app.db import EventRow
+                from sqlalchemy import select
+
+                async with factory() as session:
+                    limit_warned = await session.scalar(select(EventRow.id).where(
+                        EventRow.run_id == rid, EventRow.type == "run.limit_warn",
+                    ).limit(1)) is not None
         if transport is None:
             provider = resolve_provider()
             if provider is None:
@@ -1264,6 +1276,7 @@ async def _run_true_pi_once(
             if added:
                 payload["required_outputs"] = added
             await emit("run.steer", payload)
+        carried: list[str] = []
         if not shadow:
             # pico#1318: the teacher's next message steers this turn instead of stopping it.
             live_key = teacher_steer.turn_key(
@@ -1271,7 +1284,13 @@ async def _run_true_pi_once(
                 getattr(principal, "membership_id", ""),
                 conversation_id,
             )
+            if failover_gate is not None and failover_gate.turn is not None:
+                # Wait for the old client's last steer ack before taking its remaining input.
+                async with failover_gate.turn.lock:
+                    carried = failover_gate.turn.take_pending()
             live = teacher_steer.register(live_key, client)
+            if failover_gate is not None:
+                failover_gate.turn = live
         if queued:
             # Out of line: the strip stops saying 排队中. Time in line is not
             # the run's: wall cap and no-progress fuse start now.
@@ -1324,6 +1343,8 @@ async def _run_true_pi_once(
             for text in continuation.pending:
                 await _record_steer(text, late=True)
             full_prompt = "\n\n".join([full_prompt, *continuation.pending])
+        if carried:
+            full_prompt = "\n\n".join([full_prompt, *carried])
 
         # Spend cap (#1104 IN3, #1581): model usage so far + metered non-llm tool rows.
         spend_cap = max(0, int(getattr(caps, "max_millipoints", 0) or 0))
@@ -1463,7 +1484,11 @@ async def _run_true_pi_once(
                         msg = event.raw.get("message")
                         if isinstance(msg, dict) and msg.get("role") == "user":
                             said = _text_from_message(msg)
-                            if live.seen(said):
+                            if carried and said == full_prompt.strip():
+                                for text in carried:
+                                    await _record_steer(text, late=True)
+                                carried.clear()
+                            elif live.seen(said):
                                 await _record_steer(said)
                     if event.type == "tool_execution_start":
                         ran_tools.add(str(event.raw.get("toolName") or event.raw.get("tool") or ""))
@@ -1612,6 +1637,8 @@ async def _run_true_pi_once(
                             and spent_milli >= spend_cap * LIMIT_WARN_RATIO
                         )
                         if wall_near or spend_near:
+                            # Commit the one attempt before dispatch, even before first output.
+                            await emit("run.limit_warn", tag)
                             limit_warned = True
                             if failover_gate is not None:
                                 failover_gate.limit_warned = True

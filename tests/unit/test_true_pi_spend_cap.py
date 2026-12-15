@@ -807,6 +807,141 @@ async def test_limit_warning_once_across_pre_output_503_failover(
     ] == [(warn_on, LIMIT_WARN_STEER)]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consumed", [0, 1, 2])
+async def test_accepted_steers_survive_pre_output_503(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, consumed: int,
+) -> None:
+    from app.openai_compat import ChatSteerRequest, chat_steer
+    from app.settings import Settings
+    from pico_orchestrator import brain_ha
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    prompts: list[str] = []
+    recorded_before_backup: list[str] = []
+    changes = ["改成表格", "按年级排序"]
+    ready = asyncio.get_running_loop().create_future()
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    class Attempt(_BoxBase):
+        async def send(self, cmd: dict[str, Any]) -> None:
+            await super().send(cmd)
+            if cmd["type"] != "prompt":
+                return
+            prompts.append(cmd["message"])
+            if self.model == "primary":
+                ready.set_result(self)
+            else:
+                recorded_before_backup.extend(p["text"] for k, p in events if k == "run.steer")
+                msg = {"role": "user", "content": cmd["message"]}
+                await self._event_q.put(RpcEvent({"type": "message_start", "message": msg}))
+                for ev in [*_turn(10, 2), {"type": "agent_end"}]:
+                    await self._event_q.put(RpcEvent(ev))
+
+    async def interrupt() -> None:
+        primary = await ready
+        settings = Settings(_env_file=None, pico_env="test", pico_openai_proxy_key="pico-dev")
+        for text in changes:
+            response = await chat_steer(
+                ChatSteerRequest(text=text), authorization="Bearer pico-dev",
+                x_conversation_id="conv", x_pico_membership_id="member-a", settings=settings,
+            )
+            assert response.status_code == 202
+        for text in changes[:consumed]:
+            msg = {"role": "user", "content": text}
+            await primary._event_q.put(RpcEvent({"type": "message_start", "message": msg}))
+        await primary._event_q.put(RpcEvent({"type": "agent_end", "errorMessage": "HTTP 503"}))
+
+    _patch_box(monkeypatch, _StubGateway(), Attempt)
+    monkeypatch.setattr(brain_ha, "brain_candidates", lambda *a, **kw: ["primary", "backup"])
+    run = run_true_pi_agent(
+        prompt="整理名单", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+        caps=RunCaps(max_seconds=2, backend_model="primary"), conversation_id="conv",
+        session_dir=tmp_path,
+    )
+    result, _ = await asyncio.wait_for(asyncio.gather(run, interrupt()), timeout=5)
+    assert result.status == "succeeded"
+    assert prompts == ["整理名单", "\n\n".join(["整理名单", *changes[consumed:]])]
+    assert recorded_before_backup == changes[:consumed]
+    assert [p["text"] for k, p in events if k == "run.steer"] == changes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume_id", ["first", "other"])
+async def test_limit_warning_survives_workspace_restart(
+    ledger_db: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, resume_id: str,
+) -> None:
+    import time
+
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import RunRow, TaskRow, append_event
+    from app.run_resume import _resume_caps
+    from pico_orchestrator import brain_ha
+
+    async with ledger_db() as session:
+        session.add(TaskRow(id="t", school_id="school-a", membership_id="member-a", title="t"))
+        for rid in {"first", resume_id}:
+            session.add(RunRow(id=rid, task_id="t", status="running"))
+        await session.commit()
+    for rid in {"first", resume_id}:
+        await _add_search(rid, task_id="t")  # 14,500 / 18,125 = 80%
+    events: list[tuple[str, dict[str, Any]]] = []
+    steers: list[str] = []
+    warned = asyncio.Event()
+
+    class Attempt(_BoxBase):
+        async def wait_response(self, command_type: str, **kw: Any) -> dict[str, Any]:
+            reply = await super().wait_response(command_type, **kw)
+            if command_type == "prompt" and warned.is_set():
+                # Resume starts at 80%. The next model turn takes it over the hard cap.
+                for ev in _turn(60_000, 10_000):
+                    self._event_q.put_nowait(RpcEvent(ev))
+            return reply
+
+        async def send(self, cmd: dict[str, Any]) -> None:
+            await super().send(cmd)
+            if cmd["type"] == "steer":
+                steers.append(cmd["message"])
+                warned.set()
+
+    _patch_box(monkeypatch, _StubGateway(), Attempt)
+    monkeypatch.setattr(brain_ha, "brain_candidates", lambda primary, **kw: [primary])
+
+    async def drive(run_id: str, caps: RunCaps) -> Any:
+        async def emit(k: str, p: dict[str, Any]) -> None:
+            async with ledger_db() as session:
+                await append_event(session, run_id, k, p)
+            events.append((k, p))
+
+        return await run_true_pi_agent(
+            prompt="整理名单", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+            caps=caps, run_id=run_id, session_dir=tmp_path, conversation_id="conv",
+            artifact_store=LedgerArtifactStore(ledger_db, task_id="t", run_id=run_id),
+        )
+
+    spec = {
+        "started": time.time(),
+        "caps": {"max_seconds": 0, "backend_model": "gemini-3.8-flash", "max_millipoints": 18_125},
+    }
+    first = asyncio.create_task(drive("first", RunCaps(
+        **spec["caps"], tool_millipoints_for_run=tool_millipoints_for_run,
+    )))
+    try:
+        await asyncio.wait_for(warned.wait(), timeout=15)
+    finally:
+        first.cancel()  # API shutdown before any model output
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    result = await asyncio.wait_for(drive(resume_id, _resume_caps(spec)), timeout=15)
+    assert result.status == "succeeded"
+    _assert_stop(events, "spend.stop", 54_500)
+    expected = 1 if resume_id == "first" else 2
+    assert steers == [LIMIT_WARN_STEER] * expected
+    assert [k for k, _ in events].count("run.limit_warn") == expected
+
+
 def test_caps_for_tier_and_settings_wire_tool_pricer() -> None:
     from app.settings import Settings
 
