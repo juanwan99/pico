@@ -250,6 +250,16 @@ describe('Markdown file links (#1612)', () => {
     expect(screen.getByTestId('pico-artifact-file-link')).toHaveTextContent('outputs/Grade Stats.py');
   });
 
+  it('leaves combined filenames plain when only the last file exists', () => {
+    renderMarkdown('**旧教案.docx/新教案.docx** 和 `outputs/旧脚本.py/run.sh`，**新教案.docx**', [
+      artifact('new', '新教案.docx'),
+      artifact('script', 'run.sh', 'sh'),
+    ]);
+    expect(screen.getByText('旧教案.docx/新教案.docx').tagName).toBe('STRONG');
+    expect(screen.getByText('outputs/旧脚本.py/run.sh').tagName).toBe('CODE');
+    expect(screen.getByTestId('pico-artifact-file-link')).toHaveTextContent('新教案.docx');
+  });
+
   it('does not turn two scripts into a link to the last script', () => {
     renderMarkdown('**grade_stats.py/run.sh** 和 `outputs/GRADE_STATS.PY/run.sh`', [
       artifact('stats', 'grade_stats.py', 'py'),

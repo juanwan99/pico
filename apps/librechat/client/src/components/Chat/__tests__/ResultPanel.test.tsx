@@ -626,6 +626,40 @@ describe('ResultPanel T-RESULT-OPEN-IN-PANE', () => {
     expect(screen.getByTestId('sandbox-empty')).toBeInTheDocument();
   });
 
+  it.each([
+    ['switch', 'success'],
+    ['switch', 'failure'],
+    ['click', 'success'],
+    ['click', 'failure'],
+  ])('ignores a late sandbox document after a %s (%s)', async (action, outcome) => {
+    jest.mocked(getPicoSandboxSession).mockResolvedValue({
+      kind: 'files', files: [{ name: officeFile.title }],
+    });
+    let finish!: () => void;
+    jest.mocked(openPicoSandboxDocument).mockReturnValueOnce(new Promise((resolve, reject) => {
+      finish = () => outcome === 'success'
+        ? resolve({ artifact_id: officeFile.id, filename: officeFile.title })
+        : reject(new Error('503'));
+    }));
+    const { rerender } = render(previewPanel('a', [note], [browserEvent]));
+    fireEvent.click(await screen.findByTestId('sandbox-file-' + officeFile.title));
+    expect(openPicoSandboxDocument).toHaveBeenCalledWith({ filename: officeFile.title });
+    if (action === 'switch') {
+      rerender(previewPanel('b', [], []));
+    } else {
+      act(() => stashPendingPreviewId(note.id));
+      await screen.findByTestId('artifact-inline-preview');
+    }
+    await act(async () => finish());
+    expect(mockGetPicoArtifactContent).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    if (action === 'click') {
+      expect(screen.getByTestId('artifact-inline-preview')).toHaveTextContent(note.inline);
+    } else {
+      expect(screen.getByTestId('sandbox-empty')).toBeInTheDocument();
+    }
+  });
+
   it('discards pending file responses when the same turn starts another run', async () => {
     let finish!: (blob: Blob) => void;
     mockGetPicoArtifactContent.mockReturnValue(new Promise((resolve) => { finish = resolve; }));

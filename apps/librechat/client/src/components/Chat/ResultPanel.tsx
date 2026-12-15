@@ -1510,9 +1510,12 @@ export default function ResultPanel({
                     void openArtifact(match);
                     return;
                   }
+                  // The conversation/run layout effect and every new preview invalidate this lookup.
+                  const requestId = ++openRequestIdRef.current;
                   void (async () => {
                     try {
                       const meta = await openPicoSandboxDocument({ filename });
+                      if (requestId !== openRequestIdRef.current) return;
                       const aid = String(meta.artifact_id || '').trim();
                       if (!aid) {
                         setWebsiteError('没有可打开的文件。请先生成或上传，再点结果区打开。');
@@ -1528,7 +1531,9 @@ export default function ResultPanel({
                         contentEncoding: 'base64',
                       });
                     } catch {
-                      setWebsiteError('打开文档失败，请稍后重试');
+                      if (requestId === openRequestIdRef.current) {
+                        setWebsiteError('打开文档失败，请稍后重试');
+                      }
                     }
                   })();
                 }}

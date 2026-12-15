@@ -16,7 +16,12 @@ function findArtifact(text: string, byFilename: ReadonlyMap<string, PicoArtifact
   const segments = name.split(/[\\/]/);
   const filename = segments.pop()!;
   const invalidPath = segments.some(
-    (part, i) => (i > 0 && !part) || byFilename.has(part) || /[\s,，、;；：]/.test(part),
+    (part, i) =>
+      (i > 0 && !part) ||
+      byFilename.has(part) ||
+      /[\s,，、;；：]/.test(part) ||
+      // A preceding filename can be absent from this conversation.
+      /[^.]\.[a-z][a-z0-9]*$/.test(part),
   );
   if (invalidPath) {
     return null;

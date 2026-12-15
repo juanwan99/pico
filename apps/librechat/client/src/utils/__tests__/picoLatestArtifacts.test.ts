@@ -36,6 +36,14 @@ describe('artifactsForRun', () => {
   });
 });
 
+it('keeps the latest plan in the panel and delivery strip without linking it', () => {
+  const plan = { id: 'latest', run_id: 'run', title: '计划.md', kind: 'plan' };
+  const files = conversationFiles([plan, { ...plan, id: 'old' }]);
+  expect(files.artifacts).toEqual([plan]);
+  expect(primaryDeliverables(artifactsForRun(files.artifacts, 'run'))).toEqual([plan]);
+  expect(files.byFilename.size).toBe(0);
+});
+
 it('excludes internal plans before picking the latest original for the panel and links', () => {
   const upload = { id: 'upload', kind: 'md', title: '计划.md' };
   const files = conversationFiles([{ ...upload, id: 'plan', kind: 'plan' }, upload]);

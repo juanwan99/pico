@@ -191,7 +191,7 @@ describe('usePicoTaskLedger — terminal artifacts refresh (#461 PR-A2)', () => 
     await waitFor(() => expect(result.current.run?.id).toBe(runId));
     expect(result.current.byFilename.get('报告.md')?.id).toBe('recent-0');
     expect(result.current.byFilename.has('教案.docx')).toBe(false);
-    expect(result.current.error).toMatch(/历史.*重试/);
+    await waitFor(() => expect(result.current.error).toMatch(/历史.*重试/));
     failed = false;
     await act(async () => result.current.refresh());
     expect(result.current.byFilename.get('教案.docx')?.id).toBe('v2');
@@ -211,7 +211,7 @@ describe('usePicoTaskLedger — terminal artifacts refresh (#461 PR-A2)', () => 
       : { task: past, artifacts: [plan, original] });
     const { result } = renderHook(() => usePicoTaskLedger(convId, true));
     await waitFor(() => expect(result.current.run?.id).toBe(runId));
-    expect(result.current.artifacts).toEqual([original]);
+    await waitFor(() => expect(result.current.artifacts).toEqual([original]));
     expect(result.current.byFilename.get(original.title)).toEqual(original);
   });
 
@@ -283,6 +283,7 @@ describe('usePicoTaskLedger — terminal artifacts refresh (#461 PR-A2)', () => 
 
     const { result } = renderHook(() => usePicoTaskLedger(convId, false));
     await waitFor(() => expect(result.current.run?.id).toBe(runId));
+    await waitFor(() => expect(result.current.artifacts).toHaveLength(3));
     expect(result.current.artifacts).toMatchObject([
       latest,
       { ...notes, inline: '任务详情', byte_size: 12 },
@@ -331,6 +332,150 @@ describe('usePicoTaskLedger — terminal artifacts refresh (#461 PR-A2)', () => 
     expect(result.current.artifacts[0].id).toBe('v3');
   });
 
+  function longConversation(count: number) {
+    const past = Array.from({ length: count }, (_, i) => ({
+      ...terminalTask(), id: 'past-' + i, latest_run: { id: 'run-' + i, status: 'succeeded' },
+    }));
+    const recent = Array.from({ length: 80 }, (_, i) => ({
+      id: 'recent-' + i, title: '周报.md', kind: 'md', run_id: runId,
+    }));
+    mockedApi.listPicoTasks.mockResolvedValue({ tasks: [terminalTask(), ...past] });
+    mockedApi.listPicoTaskRuns.mockImplementation(async (id) => ({
+      runs: id === taskId ? [{ ...terminalRun(), status: 'running' }] : [],
+    }));
+    mockedApi.listPicoRunEvents.mockResolvedValue({
+      events: [{ id: 'step', run_id: runId, seq: 1, type: 'agent.step', payload: {} }],
+    });
+    mockedApi.listPicoConversationArtifacts.mockResolvedValue({ artifacts: recent });
+    return { past, recent };
+  }
+
+  it('bounds history requests across polls and finishes the whole first task page', async () => {
+    jest.useFakeTimers();
+    const { past, recent } = longConversation(49);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    let active = 0;
+    let peak = 0;
+    mockedApi.getPicoTask.mockImplementation(async (id) => {
+      if (id === taskId) return { task: terminalTask(), artifacts: recent };
+      peak = Math.max(peak, ++active);
+      await pending;
+      active--;
+      return { task: past.find((t) => t.id === id)!, artifacts: [{ id, title: id + '.md', kind: 'md' }] };
+    });
+    const { result } = renderHook(() => usePicoTaskLedger(convId, true));
+    await waitFor(() => expect(active).toBeGreaterThan(0));
+    await act(async () => { jest.advanceTimersByTime(2000); });
+    expect(peak).toBeLessThanOrEqual(4);
+    await act(async () => release());
+    await waitFor(() => expect(result.current.byFilename.size).toBe(50));
+    expect(mockedApi.getPicoTask.mock.calls.filter(([id]) => id !== taskId)).toHaveLength(49);
+    expect(peak).toBeLessThanOrEqual(4);
+  });
+
+  it('publishes live state before slow history and merges it into the newest poll only', async () => {
+    const { past, recent } = longConversation(1);
+    const early = { id: 'early', title: '教案.md', kind: 'md' };
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    mockedApi.getPicoTask.mockImplementation(async (id) => {
+      if (id === taskId) return { task: terminalTask(), artifacts: recent };
+      await pending;
+      return { task: past[0], artifacts: [early] };
+    });
+    const { result } = renderHook(() => usePicoTaskLedger(convId, true));
+    await waitFor(() => expect(mockedApi.getPicoTask).toHaveBeenCalledWith(past[0].id));
+    expect(result.current.run?.id).toBe(runId);
+    expect(result.current.events[0].id).toBe('step');
+    expect(result.current.byFilename.get('周报.md')?.id).toBe('recent-0');
+    const latest = { ...recent[0], id: 'final' };
+    mockedApi.listPicoConversationArtifacts.mockResolvedValue({ artifacts: [latest, ...recent.slice(1)] });
+    await act(async () => result.current.refresh());
+    expect(result.current.byFilename.get('周报.md')?.id).toBe('final');
+    await act(async () => release());
+    expect(result.current.byFilename.get('周报.md')?.id).toBe('final');
+    expect(result.current.byFilename.get(early.title)).toEqual(early);
+  });
+
+  it('drops files moved in another tab even when their historical run did not change', async () => {
+    const { past, recent } = longConversation(1);
+    const moved = { id: 'moved', run_id: 'run-0', title: '教案.md', kind: 'md', inline: '个人文件' };
+    let files = [moved];
+    mockedApi.getPicoTask.mockImplementation(async (id) => id === taskId
+      ? { task: terminalTask(), artifacts: recent }
+      : { task: past[0], artifacts: files });
+    const { result } = renderHook(() => usePicoTaskLedger(convId, true));
+    await waitFor(() => expect(result.current.byFilename.has(moved.title)).toBe(true));
+    files = [];
+    await act(async () => result.current.refresh());
+    expect(result.current.byFilename.has(moved.title)).toBe(false);
+    expect(result.current.artifacts.map((a) => a.id)).toEqual(['recent-0']);
+  });
+
+  it.each(['focus', 'poll'])('rechecks a moved file outside the next batch on %s', async (mode) => {
+    jest.useFakeTimers();
+    const { past, recent } = longConversation(6);
+    const moved = { id: 'moved', run_id: 'run-5', title: '教案.md', kind: 'md', inline: '个人文件' };
+    let files = [moved];
+    if (mode === 'poll') {
+      mockedApi.listPicoConversationArtifacts.mockResolvedValue({ artifacts: [moved, ...recent.slice(1)] });
+    }
+    mockedApi.getPicoTask.mockImplementation(async (id) => {
+      if (id === taskId) return { task: terminalTask(), artifacts: recent };
+      const task = past.find((t) => t.id === id)!;
+      return { task, artifacts: task === past[5] ? files : [] };
+    });
+    const { result } = renderHook(() => usePicoTaskLedger(convId, true));
+    await waitFor(() => expect(result.current.artifacts.some((item) => item.inline === moved.inline)).toBe(true));
+    files = [];
+    mockedApi.listPicoConversationArtifacts.mockResolvedValue({ artifacts: recent });
+    await act(async () => {
+      if (mode === 'focus') window.dispatchEvent(new Event('focus'));
+      else jest.advanceTimersByTime(2000);
+    });
+    expect(result.current.byFilename.has(moved.title)).toBe(false);
+  });
+
+  it('rechecks completed batches after a move while another batch is still loading', async () => {
+    const { past, recent } = longConversation(5);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const moved = { id: 'moved', title: '笔记.md', kind: 'md', inline: '原文' };
+    let files = [moved];
+    mockedApi.getPicoTask.mockImplementation(async (id) => {
+      if (id === taskId) return { task: terminalTask(), artifacts: recent };
+      const task = past.find((t) => t.id === id)!;
+      if (task === past[4]) await pending;
+      return { task, artifacts: task === past[0] ? files : [] };
+    });
+    const { result } = renderHook(() => usePicoTaskLedger(convId, true));
+    await waitFor(() => expect(mockedApi.getPicoTask).toHaveBeenCalledWith(past[4].id));
+    files = [];
+    await act(async () => { window.dispatchEvent(new Event('focus')); });
+    await act(async () => release());
+    expect(result.current.byFilename.has(moved.title)).toBe(false);
+    expect(result.current.byFilename.get('周报.md')?.id).toBe('recent-0');
+  });
+
+  it('discards history arriving after a conversation switch', async () => {
+    const { past, recent } = longConversation(1);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    mockedApi.getPicoTask.mockImplementation(async (id) => {
+      if (id === taskId) return { task: terminalTask(), artifacts: recent };
+      await pending;
+      return { task: past[0], artifacts: [{ id: 'a', title: 'A.md', kind: 'md' }] };
+    });
+    const { result, rerender } = renderHook((id) => usePicoTaskLedger(id, true), { initialProps: convId });
+    await waitFor(() => expect(mockedApi.getPicoTask).toHaveBeenCalledWith(past[0].id));
+    mockedApi.listPicoTasks.mockResolvedValue({ tasks: [] });
+    rerender('b');
+    await act(async () => release());
+    expect(result.current.byFilename.size).toBe(0);
+    expect(result.current.run).toBeNull();
+  });
+
   it('restores older originals outside the latest 80 records, including after reload', async () => {
     const current = terminalTask();
     const history = { ...current, id: 'past', latest_run: { id: 'past-run', status: 'succeeded' } };
@@ -355,7 +500,8 @@ describe('usePicoTaskLedger — terminal artifacts refresh (#461 PR-A2)', () => 
       expect(result.current.byFilename.get('教案.docx')?.id).toBe('early');
       unmount();
     }
-    expect(mockedApi.getPicoTask.mock.calls.filter(([id]) => id === history.id)).toHaveLength(2);
+    // Each mount and refresh must verify membership even with an unchanged latest_run.
+    expect(mockedApi.getPicoTask.mock.calls.filter(([id]) => id === history.id)).toHaveLength(4);
   });
 
   it('only rerenders stored links when a linkable filename or its version changes', async () => {
@@ -451,7 +597,7 @@ describe('usePicoTaskLedger — terminal artifacts refresh (#461 PR-A2)', () => 
     mockedApi.listPicoConversationArtifacts.mockResolvedValue({ artifacts: recent });
     const { result } = renderHook(() => usePicoTaskLedger(convId, true));
     await waitFor(() => expect(result.current.run?.id).toBe(runId));
-    expect(result.current.byFilename.get('表.xlsx')?.id).toBe('v2');
+    await waitFor(() => expect(result.current.byFilename.get('表.xlsx')?.id).toBe('v2'));
   });
 
   it('isolates simultaneous teachers and starts empty after signing in again', async () => {
