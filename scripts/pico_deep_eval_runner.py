@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -109,6 +110,182 @@ def _snapshot(client, conv, out, n, ops=None):
             else: old.unlink()
     shutil.copytree(turn, out / 'artifacts', dirs_exist_ok=True)
     return workspace['files']
+
+
+_RAW_EVENT_KEYS = ('pico_events', 'raw_events', 'usage_events')
+_DEBIT_ROW_KEYS = ('edu_rows', 'raw_rows', 'debit_rows')
+_RAW_USAGE_EVENTS_PROBE = """import asyncio, json, sys
+from pathlib import Path
+from types import SimpleNamespace
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+from app.db import RunRow, TaskRow, _sqlite_base_dir
+from app.settings import get_settings
+from app.usage_ledger import list_usage_events_for_run, usage_event_dict
+async def read():
+    url = make_url(get_settings().pico_database_url)
+    path = Path(url.database).expanduser()
+    if not path.is_absolute(): path = _sqlite_base_dir() / path
+    url = url.set(drivername='sqlite+aiosqlite', database=f'file:{path}',
+                  query={**url.query, 'mode': 'ro', 'uri': 'true'})
+    engine = create_async_engine(url)
+    try:
+        async with AsyncSession(engine) as session:
+            run = await session.get(RunRow, sys.argv[1])
+            task = await session.get(TaskRow, run.task_id) if run is not None else None
+            if task is None: raise ValueError('run missing')
+            principal = SimpleNamespace(school_id=task.school_id,
+                membership_id=task.membership_id, scopes=[])
+            rows = await list_usage_events_for_run(session, principal, run.id)
+            fields = ('id', 'kind', 'points', 'tokens_unknown', 'estimated')
+            return [{k: body[k] for k in fields}
+                    for body in (usage_event_dict(row, run.status) for row in rows)]
+    finally:
+        await engine.dispose()
+print(json.dumps(asyncio.run(read())))
+"""
+
+
+def _raw_holder_value(holder, rid, keys):
+    if holder is None:
+        return None
+    for key in keys:
+        if isinstance(holder, dict):
+            if key not in holder:
+                continue
+            value = holder[key]
+        else:
+            if not hasattr(holder, key):
+                continue
+            value = getattr(holder, key)
+        if callable(value):
+            try:
+                value = value(rid)
+            except TypeError:
+                continue
+        if isinstance(value, dict):
+            if rid in value:
+                return value[rid]
+            continue
+        if isinstance(value, list):
+            return value
+    return None
+
+
+def _requires_state_raw(case, record):
+    if not special.supported(case):
+        return False
+    status = (record.get('run') or {}).get('status')
+    if status in {'failed', 'cancelled', 'canceled', 'paused', 'stopped', 'aborted', 'interrupted'}:
+        return True
+    for event in record.get('events') or []:
+        if not isinstance(event, dict):
+            continue
+        kind = event.get('type', event.get('kind'))
+        payload = event.get('payload') if isinstance(event.get('payload'), dict) else {}
+        if kind in {'run.stop_evidence', 'run.cancel_requested'}:
+            return True
+        if kind == 'run.status' and (
+                payload.get('code') in {'wall.stop', 'spend.stop'}
+                or payload.get('status') in {'cancelled', 'canceled', 'paused', 'stopped'}):
+            return True
+    return False
+
+
+def _stack_raw_usage(client, rid):
+    stack_name = str(getattr(client, 'stack', '') or '')
+    if (not stack_name or len(stack_name) > 20
+            or not all(ch.islower() or ch.isdigit() or ch == '-' for ch in stack_name)):
+        return None, None
+    try:
+        timeout = stack._remaining(getattr(client, 'release_by', time.monotonic() + 30), 30)
+        raw = subprocess.check_output([
+            'docker', 'exec', '-e', 'PYTHONPATH=/app/services/api:/app/services/orchestrator',
+            f'ruler-{stack_name}-api', 'python', '-c', _RAW_USAGE_EVENTS_PROBE, rid,
+        ], text=True, timeout=timeout)
+        events = json.loads(raw)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        events = None
+    rows = None
+    http = getattr(client, 'client', None)
+    base, headers = getattr(client, 'base', None), getattr(client, 'headers', None)
+    if events is not None and http is not None and base and isinstance(headers, dict):
+        try:
+            rows = []
+            offset = 0
+            while True:
+                timeout = stack._remaining(
+                    getattr(client, 'release_by', time.monotonic() + 30), 5)
+                response = http.get(f'{base}/v1/usage/events', headers=headers,
+                                    params={'limit': 200, 'offset': offset}, timeout=timeout)
+                response.raise_for_status()
+                batch = response.json().get('events')
+                if not isinstance(batch, list):
+                    rows = None
+                    break
+                rows += [{'pico_event_id': event['id'], 'points': event.get('points')}
+                         for event in batch if event.get('run_id') == rid]
+                if len(batch) < 200:
+                    break
+                offset += len(batch)
+        except (AttributeError, KeyError, TypeError, ValueError, httpx.HTTPError, TimeoutError):
+            rows = None
+    return events, rows
+
+
+def _reconcile_state_bill(case, rid, record, bill, client, edu_ledger_client):
+    has_raw = isinstance(bill, dict) and any(
+        k in bill for k in _RAW_EVENT_KEYS + _DEBIT_ROW_KEYS)
+    required = _requires_state_raw(case, record)
+    if not required and not has_raw:
+        return None
+    if not isinstance(bill, dict):
+        bill = {'points': bill}
+    for keys, target in ((_RAW_EVENT_KEYS, 'pico_events'), (_DEBIT_ROW_KEYS, 'edu_rows')):
+        if any(k in bill for k in keys):
+            continue
+        for holder in (client, edu_ledger_client):
+            value = _raw_holder_value(holder, rid, keys)
+            if value is not None:
+                bill[target] = value
+                break
+    if ((not any(k in bill for k in _RAW_EVENT_KEYS)
+         or not any(k in bill for k in _DEBIT_ROW_KEYS))
+            and edu_ledger_client is not None):
+        status = (record.get('run') or {}).get('status', '')
+        for fn_name, keys, target in (
+                ('pico_billing', _RAW_EVENT_KEYS, 'pico_events'),
+                ('edu_ledger', _DEBIT_ROW_KEYS, 'edu_rows')):
+            if any(k in bill for k in keys):
+                continue
+            fn = getattr(edu_ledger_client, fn_name, None)
+            if not callable(fn):
+                continue
+            try:
+                result = fn(rid, **({'status': status} if fn_name == 'pico_billing' else {}))
+            except Exception:  # noqa: BLE001 — missing raw evidence fails closed
+                result = None
+            if isinstance(result, dict):
+                for key in keys:
+                    if key in result:
+                        bill[target] = result[key]
+                        break
+            if target in bill:
+                break
+            value = _raw_holder_value(edu_ledger_client, rid, keys)
+            if value is not None:
+                bill[target] = value
+    if (not any(k in bill for k in _RAW_EVENT_KEYS)
+            or not any(k in bill for k in _DEBIT_ROW_KEYS)) and getattr(client, 'stack', None):
+        events, rows = _stack_raw_usage(client, rid)
+        if events is not None and not any(k in bill for k in _RAW_EVENT_KEYS):
+            bill['pico_events'] = events
+        if rows is not None and not any(k in bill for k in _DEBIT_ROW_KEYS):
+            bill['edu_rows'] = rows
+    raw = edu_driver.raw_billing_reconciliation(bill)
+    bill['raw_reconciliation'] = raw
+    return raw
+
 
 def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
              mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, ops=None, wait_fn=None,
@@ -225,7 +402,18 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
                 (out / 'artifacts').mkdir(exist_ok=True); (out / 'artifacts' / name).write_bytes(data)
             for rid, record in records.items():
                 if case['id'] != 'FB_CONC': bills[rid] = client.billing(rid, status=record['run']['status'])
-                if edu_driver.billing_violation(record, bills[rid]['points'], bills[rid]['points']):
+                bill = bills.get(rid)
+                raw = _reconcile_state_bill(
+                    case, rid, record, bill, client, edu_ledger_client)
+                if raw is not None:
+                    if not raw.get('ok'):
+                        e['reconciliation_error'] = max(e.get('reconciliation_error', 0), 1)
+                    pico_side = raw['pico_total'] if raw.get('ok') else 'unknown'
+                    edu_side = raw['edu_total'] if raw.get('ok') else 'unknown'
+                    if edu_driver.billing_violation(record, pico_side, edu_side):
+                        e['billing_overcharges'] = 1
+                elif isinstance(bill, dict) and edu_driver.billing_violation(
+                        record, bill.get('points'), bill.get('points')):
                     e['billing_overcharges'] = 1
             if special.supported(case):
                 special.finish(case, out, e, bills)
@@ -236,7 +424,9 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
             e['ended_at'] = clock().isoformat(); e['window_overlap'] = cli.is_window_overlap(clock(), meta)
             grade['ok'] = bool(grade['ok'] and special.accepts(case, e['status']) and not e.get('crashes')
                                and not e.get('compaction_failed') and not e.get('window_overlap')
-                               and not e.get('billing_overcharges'))
+                               and not e.get('billing_overcharges')
+                               and not e.get('reconciliation_error')
+                               and not e.get('stop_evidence_failed'))
             for name, value in [('evidence', e), ('billing', bills), ('grade', grade)]: _json(out / f'{name}.json', value)
             client.monitor.client.close()
             release.cancel(); release.join()

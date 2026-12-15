@@ -139,15 +139,16 @@ def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_le
                         row['edu_rows'] = result['edu_rows']
             except Exception as exc:  # noqa: BLE001 — retain this row, mark unknown and preserve safe failure type
                 row[f'{side}_points'] = 'unknown'; errors.append(f'{rid}:{side}:{type(exc).__name__}')
-        if 'pico_events' in row and 'edu_rows' in row:
-            row['raw_reconciliation'] = raw_reconciliation(row['pico_events'], row['edu_rows'])
-        if raw_events_fn is not None and raw_rows_fn is not None:
-            pico_events = raw_events_fn(rid)
-            edu_rows = raw_rows_fn(rid)
-            if pico_events is not None or edu_rows is not None:
-                row['pico_events'] = pico_events
-                row['edu_rows'] = edu_rows
-                row['raw_reconciliation'] = raw_reconciliation(pico_events, edu_rows)
+        pico_events = raw_events_fn(rid) if raw_events_fn is not None else None
+        edu_rows = raw_rows_fn(rid) if raw_rows_fn is not None else None
+        if pico_events is not None:
+            row['pico_events'] = pico_events
+        if edu_rows is not None:
+            row['edu_rows'] = edu_rows
+        row.setdefault('pico_events', None)
+        row.setdefault('edu_rows', None)
+        row['raw_reconciliation'] = raw_reconciliation(
+            row.get('pico_events'), row.get('edu_rows'))
         runs.append(row)
     return {'case_id': case['id'], 'runs': runs}
 
@@ -257,6 +258,52 @@ def raw_reconciliation(pico_events, edu_rows):
     }
 
 
+_RAW_EVENT_KEYS = ('pico_events', 'raw_events', 'usage_events')
+_DEBIT_ROW_KEYS = ('edu_rows', 'raw_rows', 'debit_rows')
+
+
+def raw_billing_reconciliation(bill):
+    """Reconcile raw usage events against raw debit rows for one run (#1662).
+
+    Both sides are taken from raw evidence, never from exported point totals.
+    Missing evidence, invalid/unknown rows, duplicate rows or unequal totals all
+    fail closed. When the bill also carries derived points, they must agree with
+    the raw totals on both sides.
+    """
+    if not isinstance(bill, dict):
+        return {'ok': False, 'error': 'missing raw ledger rows', 'pico_total': None,
+                'edu_total': None, 'pico_event_ids': [], 'edu_row_ids': []}
+    pico_events = next((bill[k] for k in _RAW_EVENT_KEYS if k in bill), None)
+    edu_rows = next((bill[k] for k in _DEBIT_ROW_KEYS if k in bill), None)
+    raw = raw_reconciliation(pico_events, edu_rows)
+    errors = []
+    if raw.get('ok'):
+        pico_total = _raw_amount(raw.get('pico_total'))
+        edu_total = _raw_amount(raw.get('edu_total'))
+        if pico_total is None or edu_total is None:
+            errors.append('missing raw totals')
+        else:
+            for key, total in (('pico_points', pico_total), ('edu_points', edu_total)):
+                if key in bill:
+                    value = _points(bill[key])
+                    if value == 'unknown' or Decimal(value) != total:
+                        errors.append(f'{key} differs from raw total')
+            if 'points' in bill:
+                value = _points(bill['points'])
+                if (value == 'unknown' or Decimal(value) != pico_total
+                        or Decimal(value) != edu_total):
+                    errors.append('points differs from raw total')
+    if errors:
+        parts = [raw['error']] if raw.get('error') else []
+        parts.extend(dict.fromkeys(errors))
+        raw = {
+            **raw,
+            'ok': False,
+            'error': '; '.join(parts),
+        }
+    return raw
+
+
 def _stopped_run_events(client, run_id):
     getter = getattr(client, 'run_events', None)
     if not callable(getter):
@@ -283,13 +330,12 @@ def reconcile_e_batch(batch_dir, current_runs, out_artifacts_dir, e):
             known = 'unknown' not in (p, d)
             overcharge = billing_violation({'run': r}, p, d)
             if overcharge: e['billing_overcharges'] = 1
-            if 'pico_events' in r or 'edu_rows' in r:
-                raw = raw_reconciliation(r.get('pico_events'), r.get('edu_rows'))
-                r['raw_reconciliation'] = raw
-            else:
-                raw = r.get('raw_reconciliation')
-            raw_ok = True if raw is None else bool(
+            raw = raw_reconciliation(r.get('pico_events'), r.get('edu_rows'))
+            r['raw_reconciliation'] = raw
+            raw_ok = bool(
                 isinstance(raw, dict) and raw.get('ok')
+                and _raw_amount(raw.get('pico_total')) is not None
+                and _raw_amount(raw.get('edu_total')) is not None
                 and _raw_amount(raw.get('pico_total')) == _raw_amount(p)
                 and _raw_amount(raw.get('edu_total')) == _raw_amount(d))
             match = known and Decimal(p) == Decimal(d) and not overcharge and raw_ok

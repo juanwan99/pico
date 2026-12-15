@@ -100,7 +100,12 @@ def offline(driver, monkeypatch):
         def artifacts(self, conv): return [{'id': str(n), 'title': 'report.txt', 'kind': 'txt', 'created_at': str(n)} for n in range(1, self.n + 1)]
         def download(self, aid): return f'version{aid}'.encode()
         def workspace(self, conv): return {'idle': True, 'files': [{'path': 'outputs/nested/report.txt', 'delivery_sha256': hashlib.sha256(self.download(str(self.n))).hexdigest()}]}
-        def billing(self, rid, *, status): self.bills.append((rid, status)); return {'run_id': rid, 'points': '0'}
+        def billing(self, rid, *, status):
+            self.bills.append((rid, status))
+            event = {'id': f'ev-{rid}', 'kind': 'llm', 'points': '0',
+                     'tokens_unknown': False, 'estimated': False}
+            return {'run_id': rid, 'points': '0', 'pico_events': [event],
+                    'edu_rows': [{'pico_event_id': event['id'], 'points': '0'}]}
         def grade(self, case, out, truth, evidence, deadline): assert truth == {'hidden': 1} if case.get('generator') else truth is None; return {'ok': evidence['status'] == 'succeeded'}
     @contextmanager
     def guard(client, conv, evidence, deadline, stop): guards.append((deadline, stop)); yield (lambda cancel: None)

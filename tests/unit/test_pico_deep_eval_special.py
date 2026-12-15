@@ -64,7 +64,7 @@ def harness(special, driver, offline, monkeypatch, tmp_path):
                 ops.log.write_text('\n'.join(json.dumps(r) for r in rows) + '\n')
             if case.get('stream_error'): raise httpx.ReadError('stream interrupted')
             return ('请稍后续做', case.get('chat_elapsed', .01))
-        c.chat = chat; c.billing = lambda rid, **kw: {'points': case.get('points', '0')}
+        c.chat = chat; c.billing = lambda rid, **kw: raw_bill(case.get('points', '0'), rid)
         def grade(case, out, truth, evidence, deadline):
             result = checks.grade_case(case, out, truth, evidence); grades.append(result); return {'ok': True} if case.get('merge_only') else result
         c.grade = grade
@@ -79,10 +79,18 @@ def event(event_type, **payload): return {'type': event_type, 'payload': payload
 def stop_evidence(kind, at, times):
     return event('run.stop_evidence', kind=kind, at=at, request_count=len(times),
                  requests=[{'at': t, 'mono': 0.0} for t in times])
+def raw_bill(points, rid):
+    value = points if isinstance(points, str) else str(points)
+    event_id = f'ev-{rid}'
+    return {'points': value,
+            'pico_events': [{'id': event_id, 'kind': 'llm', 'points': value,
+                             'tokens_unknown': False, 'estimated': False}],
+            'edu_rows': [{'pico_event_id': event_id, 'points': value}]}
 def evidence(report): return json.loads(next(Path(report['archive']).glob('runs/*/*/evidence.json')).read_text())
 @pytest.mark.parametrize('hit', [True, False])
 def test_cap1(harness, doc, hit):
-    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=[event('run.status', code='wall.stop')] if hit else [])])
+    events = [stop_evidence('wall', 100.0, [99.0]), event('run.status', code='wall.stop')] if hit else []
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
     assert report['ok'] is hit; e = evidence(report)
     assert dict(v.split('=', 1) for v in harness.ops.calls[0]) == {'KEEP': 'original', **case(doc, 'CAP1')['cap_env']}
     assert harness.ops.env == ['KEEP=original'] and harness.ops.healths == 2
@@ -191,6 +199,97 @@ def test_stop_evidence_check_uses_server_cancel_time_and_fails_closed(special):
         [event('run.stop_evidence', kind='spend', at=1.0, requests={})],
     ):
         assert special.stop_evidence_check(broken, kind='cancel' if 'cancel' in str(broken) else 'spend')['ok'] is False
+
+
+@pytest.mark.parametrize('events,after', [
+    ([stop_evidence('wall', 100.0, [99.0, 101.0]),
+      stop_evidence('wall', 150.0, [99.0, 101.0, 130.0])], 1),
+    ([stop_evidence('wall', 100.0, [99.0]),
+      stop_evidence('wall', 150.0, [99.0, 130.0])], 0),
+    ([stop_evidence('wall', 100.0, [99.0, 101.0, 130.0]),
+      event('run.resume', at=120.0),
+      stop_evidence('wall', 150.0, [99.0, 101.0, 130.0])], 1),
+])
+def test_stop_evidence_check_checks_all_pause_segments(special, events, after):
+    check = special.stop_evidence_check(events, kind='wall')
+    assert check['ok'] is True and check['after_count'] == after
+
+
+@pytest.mark.parametrize('outcome', [
+    {'outcome': 'ok', 'status': 200},
+    {'outcome': 'http', 'status': 429},
+    {'outcome': 'http', 'status': 504},
+])
+def test_cap1_wall_stop_after_request_is_red(harness, doc, outcome):
+    events = [
+        event('run.stop_evidence', kind='wall', at=100.0, request_count=2, requests=[
+            {'at': 99.0, 'mono': 0.0}, {'at': 101.0, 'mono': 1.0, **outcome}]),
+        event('run.status', code='wall.stop'),
+    ]
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
+    e = evidence(report)
+    assert not report['ok']
+    assert e['model_calls_after_stop'] == 1 and e['stop_evidence_ok'] is True
+    assert e['stop_evidence_failed'] is True
+
+
+def test_cap1_missing_stop_evidence_is_red(harness, doc):
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300,
+                               events=[event('run.status', code='wall.stop')])])
+    e = evidence(report)
+    assert not report['ok'] and e['stop_evidence_ok'] is False
+
+
+def test_cap1_multiple_pause_segments_keep_earlier_violation(harness, doc):
+    events = [stop_evidence('wall', 100.0, [99.0, 101.0]),
+              stop_evidence('wall', 150.0, [99.0, 101.0, 130.0]),
+              event('run.status', code='wall.stop')]
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
+    e = evidence(report)
+    assert not report['ok'] and e['model_calls_after_stop'] == 1
+
+
+def test_cap1_resumed_normal_call_stays_green(harness, doc):
+    events = [stop_evidence('wall', 100.0, [99.0]),
+              event('run.resume', at=120.0),
+              stop_evidence('wall', 150.0, [99.0, 130.0]),
+              event('run.status', code='wall.stop')]
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
+    e = evidence(report)
+    assert report['ok'] and e['model_calls_after_stop'] == 0
+
+
+@pytest.mark.parametrize('edu_rows,points,ok', [
+    ([{'pico_event_id': 'e1', 'points': '15'},
+      {'pico_event_id': 'e2', 'points': '35'}], '50', True),
+    ([{'pico_event_id': 'e1', 'points': '15'}], '15', False),
+    ([{'pico_event_id': 'e1', 'points': '15'},
+      {'pico_event_id': 'e2', 'points': '35'},
+      {'pico_event_id': 'e1', 'points': '15'}], '50', False),
+    (None, '50', False),
+])
+def test_cap2_raw_reconciliation(harness, doc, edu_rows, points, ok):
+    pico_events = [
+        {'id': 'e1', 'kind': 'llm', 'points': '15',
+         'tokens_unknown': False, 'estimated': False},
+        {'id': 'e2', 'kind': 'llm', 'points': '35',
+         'tokens_unknown': False, 'estimated': False},
+    ]
+    def configure(client):
+        def billing(rid, **kw):
+            bill = {'points': points}
+            if edu_rows is not None:
+                bill.update(pico_events=pico_events, edu_rows=edu_rows)
+            return bill
+        client.billing = billing
+    harness.ops.configure_client = configure
+    events = [event('run.spend', millipoints=50000),
+              stop_evidence('spend', 100.0, [99.0]),
+              event('run.status', code='spend.stop')]
+    report = harness.run([case(doc, 'CAP2', events=events, points=points)])
+    e = evidence(report)
+    assert report['ok'] is ok
+    assert (e.get('reconciliation_error', 0) == 0) is ok
 
 @pytest.mark.parametrize('points,count,ok', [('0', 3, True), ('1', 3, False), ('0', 2, False)])
 def test_cap3(harness, doc, points, count, ok):
@@ -323,10 +422,11 @@ def test_real_guard_final_snapshot(harness, driver, offline, doc, monkeypatch, c
             return grade(*args)
         c.billing, c.grade = bill, graded
     harness.ops.configure_client = configure
-    events = [event('run.status', code='wall.stop')] if cid == 'CAP1' else (
+    events = ([stop_evidence('wall', 100.0, [99.0]), event('run.status', code='wall.stop')]
+              if cid == 'CAP1' else (
         [event('run.spend', millipoints=50000), stop_evidence('spend', 100.0, []),
          event('run.status', code='spend.stop')]
-        if cid == 'CAP2' else [event('run.resume', reason='upstream')] * 3)
+        if cid == 'CAP2' else [event('run.resume', reason='upstream')] * 3))
     report = harness.run([case(doc, cid, events=events, chat_elapsed=300, rounds=2)])
     assert report['ok'], evidence(report)['error_message']
     assert len(offline.clients) == len(harness.grades) == 2

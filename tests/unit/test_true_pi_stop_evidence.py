@@ -217,3 +217,29 @@ async def test_failed_exit_has_no_stop_evidence() -> None:
     )
     assert result.status == "failed"
     assert not any(k == "run.stop_evidence" for k, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_toolless_wall_timeout_failure_emits_no_stop_evidence() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(kind: str, payload: dict[str, Any]) -> None:
+        events.append((kind, payload))
+
+    result = await run_true_pi_agent(
+        prompt="转写",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=1, allowed_tools=()),
+        transport=FakeTransport(
+            scripted=[{"type": "agent_start"}, {"type": "turn_start"}],
+            assistant_text="",
+        ),
+        run_id="stop-toolless-timeout-1",
+    )
+    assert result.status == "failed" and result.code == "timeout"
+    kinds = [k for k, _ in events]
+    assert "run.stop_evidence" not in kinds
+    assert kinds[-2:] == ["run.error", "run.status"]
+    assert events[-1][1]["status"] == "failed"

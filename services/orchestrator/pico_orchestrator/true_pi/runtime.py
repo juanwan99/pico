@@ -1580,12 +1580,13 @@ async def _run_true_pi_once(
                         await emit("run.status", cancelled_status(**tag))
                         return _result("cancelled", state, principal=principal)
                     if timed_out.is_set() or wall_expired(loop.time(), deadline):
-                        stop_at = time.time()
+                        stop_at = time.time() if not toolless else None
                         await _abort_run(closing=True, code="wall.stop")
                         await salvage_outputs()
-                        await _emit_stop_evidence(
-                            emit, run_id=rid, kind="wall", at=stop_at, tag=tag
-                        )
+                        if stop_at is not None:
+                            await _emit_stop_evidence(
+                                emit, run_id=rid, kind="wall", at=stop_at, tag=tag
+                            )
                         return await _wall_stop(
                             emit,
                             toolless=toolless,
@@ -2071,12 +2072,13 @@ async def _run_true_pi_once(
             return _result("cancelled", state, principal=principal)
 
         if timed_out.is_set() or wall_expired(loop.time(), deadline):
-            stop_at = time.time()
+            stop_at = time.time() if not toolless else None
             await _abort_run(closing=True, code="wall.stop")
             await salvage_outputs()
-            await _emit_stop_evidence(
-                emit, run_id=rid, kind="wall", at=stop_at, tag=tag
-            )
+            if stop_at is not None:
+                await _emit_stop_evidence(
+                    emit, run_id=rid, kind="wall", at=stop_at, tag=tag
+                )
             return await _wall_stop(
                 emit,
                 toolless=toolless,
