@@ -35,6 +35,7 @@ import {
   type OfficeOpenIntent,
   type ResultPaneView,
 } from '~/utils/picoOpenInPane';
+import { detectArtifactTypeFromFile, isCodeOnlyArtifact } from '~/utils/artifacts';
 import { latestArtifactsByFilename } from '~/utils/picoLatestArtifacts';
 import { resolveLedgerConversationId } from '~/utils/picoLedgerConvo';
 import { GENERIC_RETRY, teacherSafe } from '~/utils/picoTeacherText';
@@ -403,14 +404,14 @@ export default function ResultPanel({
       }
       const box = collectPicoOfficeContentBox([event]);
       if (box) {
-        return { ...box, eventId: event.id };
+        return { ...box, seq: event.seq };
       }
     }
     return null;
   }, [runEvents, runId]);
   const sandboxSession = localSandbox || ledgerSandbox;
   const openedOfficeRef = useRef<string | null>(null);
-  const officeEventRef = useRef<string | null>(null);
+  const lastOfficeSeq = useRef(-1);
   const explicitPreviewRef = useRef(false);
   const openRequestIdRef = useRef(0);
   const ledgerConversationId = resolveLedgerConversationId(
@@ -430,7 +431,7 @@ export default function ResultPanel({
     openRequestIdRef.current += 1;
     explicitPreviewRef.current = false;
     openedOfficeRef.current = null;
-    officeEventRef.current = null;
+    lastOfficeSeq.current = -1;
     clearFilePreview();
     setArtifactAction(null);
     setArtifactError(null);
@@ -744,7 +745,7 @@ export default function ResultPanel({
     );
     // Intent is derived from the latest user turn; reopen when the file lands.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, ledgerSandbox, artifacts, run?.status, runId, officeBox?.eventId]);
+  }, [messages, ledgerSandbox, artifacts, run?.status, runId, officeBox?.seq]);
 
   const readArtifactBlob = async (artifact: ArtifactItem, download: boolean): Promise<Blob> => {
     // Binary artifacts always fetch bytes from the content API (bytes-safe).
@@ -848,7 +849,7 @@ export default function ResultPanel({
       setView('overview');
       return;
     }
-    if (kind === 'text' || (blob.size <= 512_000 && kind !== 'download')) {
+    if (kind === 'text' || isCodeOnlyArtifact(detectArtifactTypeFromFile({ filename: artifact.name }))) {
       const text = await readBlobText(blob, artifact.body);
       if (!isCurrent()) {
         return;
@@ -938,10 +939,10 @@ export default function ResultPanel({
   }, [artifacts]);
 
   useEffect(() => {
-    if (!officeBox || officeEventRef.current === officeBox.eventId) {
+    if (!officeBox || officeBox.seq <= lastOfficeSeq.current) {
       return;
     }
-    officeEventRef.current = officeBox.eventId;
+    lastOfficeSeq.current = officeBox.seq;
     if (hasExplicitPreview()) {
       return;
     }

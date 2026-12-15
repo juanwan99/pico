@@ -135,6 +135,133 @@ describe('usePicoTaskLedger — terminal artifacts refresh (#461 PR-A2)', () => 
     expect(mockedApi.getPicoTask.mock.calls.length).toBe(afterTail);
   }, 15_000);
 
+  it('never binds or reads an unsent draft when navigating back to a saved chat', async () => {
+    sessionStorage.setItem('pico:pendingConvo', 'pending_draft');
+    mockedApi.listPicoTasks.mockImplementation(async (id) => ({
+      tasks: id === 'pending_draft' ? [terminalTask()] : [],
+    }));
+    const { result, rerender } = renderHook((id) => usePicoTaskLedger(id, true), {
+      initialProps: 'new',
+    });
+    rerender(convId);
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(mockedApi.rebindConversation).not.toHaveBeenCalled();
+    expect(mockedApi.listPicoTasks).not.toHaveBeenCalledWith('pending_draft');
+    expect(result.current.byFilename.size).toBe(0);
+    expect(sessionStorage.getItem('pico:pendingConvo')).toBe('pending_draft');
+  });
+
+  it('waits for the saved first user message to identify the draft, then refreshes', async () => {
+    sessionStorage.setItem('pico:pendingConvo', 'pending_sent');
+    const { result } = renderHook(() => usePicoTaskLedger(convId, true));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(mockedApi.rebindConversation).not.toHaveBeenCalled();
+    const text = '【Pico-User:user】 【Pico-Convo:pending_sent】 请处理';
+    act(() => result.current.confirmFirstTurn('other', text));
+    act(() => result.current.confirmFirstTurn(convId, '【Pico-Convo:pending_other】'));
+    expect(mockedApi.rebindConversation).not.toHaveBeenCalled();
+    mockedApi.listPicoTasks.mockClear();
+    await act(async () => result.current.confirmFirstTurn(convId, text));
+    expect(mockedApi.rebindConversation).toHaveBeenCalledWith('pending_sent', convId);
+    expect(mockedApi.listPicoTasks).toHaveBeenCalledWith(convId);
+    expect(sessionStorage.getItem('pico:pendingConvo')).toBeNull();
+  });
+
+  it.each(['detail', 'events'])('keeps confirmed files when historical %s fails and retries', async (failure) => {
+    const current = terminalTask();
+    const past = { ...current, id: 'past' };
+    const recent = Array.from({ length: 80 }, (_, i) => ({
+      id: 'recent-' + i, title: '报告.md', kind: 'md',
+    }));
+    const old = { id: 'v1', title: '教案.docx', kind: 'docx', run_id: runId, created_at: '2026-12-01' };
+    const revised = { ...old, id: 'v2', run_id: 'past-run', created_at: '2026-12-02' };
+    let failed = true;
+    mockedApi.listPicoTasks.mockResolvedValue({ tasks: [current, past] });
+    mockedApi.listPicoConversationArtifacts.mockResolvedValue({ artifacts: recent });
+    mockedApi.getPicoTask.mockImplementation(async (id) => {
+      if (id === current.id) return { task: current, artifacts: [old] };
+      if (failed && failure === 'detail') throw new Error('503');
+      return { task: past, artifacts: [revised] };
+    });
+    mockedApi.listPicoRunEvents.mockImplementation(async (id) => {
+      if (failed && failure === 'events' && id === 'past-run') throw new Error('503');
+      return { events: [] };
+    });
+    const { result } = renderHook(() => usePicoTaskLedger(convId, true));
+    await waitFor(() => expect(result.current.run?.id).toBe(runId));
+    expect(result.current.byFilename.get('报告.md')?.id).toBe('recent-0');
+    expect(result.current.byFilename.has('教案.docx')).toBe(false);
+    expect(result.current.error).toMatch(/历史.*重试/);
+    failed = false;
+    await act(async () => result.current.refresh());
+    expect(result.current.byFilename.get('教案.docx')?.id).toBe('v2');
+    expect(result.current.error).toBeNull();
+  });
+
+  it('keeps an uploaded original outside the window when a plan has the same name', async () => {
+    const original = { id: 'upload', title: '计划.md', kind: 'md' };
+    const plan = { ...original, id: 'internal', kind: 'plan' };
+    const past = { ...terminalTask(), id: 'past' };
+    mockedApi.listPicoTasks.mockResolvedValue({ tasks: [terminalTask(), past] });
+    mockedApi.listPicoConversationArtifacts.mockResolvedValue({
+      artifacts: Array.from({ length: 80 }, (_, i) => ({ ...plan, id: String(i) })),
+    });
+    mockedApi.getPicoTask.mockImplementation(async (id) => id === taskId
+      ? { task: terminalTask(), artifacts: [plan] }
+      : { task: past, artifacts: [plan, original] });
+    const { result } = renderHook(() => usePicoTaskLedger(convId, true));
+    await waitFor(() => expect(result.current.run?.id).toBe(runId));
+    expect(result.current.artifacts).toEqual([original]);
+    expect(result.current.byFilename.get(original.title)).toEqual(original);
+  });
+
+  it.each(['retry', 'cancel', 'cancel-task'])('isolates late %s failures and busy state', async (action) => {
+    const retry = action === 'retry';
+    const request = retry ? mockedApi.retryPicoRun
+      : action === 'cancel' ? mockedApi.cancelPicoRun : mockedApi.cancelPicoTaskActiveRuns;
+    let rejectA!: (error: Error) => void;
+    request.mockReturnValueOnce(new Promise<never>((_, reject) => { rejectA = reject; }));
+    request.mockReturnValueOnce(new Promise<never>(() => {}));
+    mockedApi.listPicoTasks.mockImplementation(async (id) => ({
+      tasks: [{ ...terminalTask(), id: 'task-' + id, conversation_id: id }],
+    }));
+    mockedApi.listPicoTaskRuns.mockImplementation(async (id) => ({
+      runs: [{ ...terminalRun(), id, task_id: id, status: action === 'cancel' ? 'running' : 'failed' }],
+    }));
+    const { result, rerender } = renderHook((id) => usePicoTaskLedger(id, true), { initialProps: 'a' });
+    const start = () => act(() => {
+      void (retry ? result.current.rerunFailedRun() : result.current.cancelRun());
+    });
+    const busy = () => retry ? result.current.rerunning : result.current.cancelling;
+    await waitFor(() => expect(result.current.task?.id).toBe('task-a'));
+    start();
+    rerender('b');
+    await waitFor(() => expect(result.current.task?.id).toBe('task-b'));
+    const busyOnArrival = busy();
+    start();
+    await act(async () => rejectA(new Error('401')));
+    expect(result.current.error).toBeNull();
+    expect(busy()).toBe(true);
+    expect(busyOnArrival).toBe(false);
+  });
+
+  it('releases the rerun indicator when polling selects a different task in the same chat', async () => {
+    let fail!: (error: Error) => void;
+    mockedApi.retryPicoRun.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    const { result } = renderHook(() => usePicoTaskLedger(convId, true));
+    await waitFor(() => expect(result.current.task?.id).toBe(taskId));
+    act(() => { void result.current.rerunFailedRun(); });
+    expect(result.current.rerunning).toBe(true);
+    mockedApi.listPicoTasks.mockResolvedValue({ tasks: [{ ...terminalTask(), id: 'next' }] });
+    mockedApi.listPicoTaskRuns.mockResolvedValue({
+      runs: [{ ...terminalRun(), id: 'next-run', task_id: 'next' }],
+    });
+    await act(async () => result.current.refresh());
+    await act(async () => fail(new Error('401')));
+    expect(result.current.rerunning).toBe(false);
+    expect(result.current.error).toBeNull();
+  });
+
   it('keeps conversation version order while tracking an older active task', async () => {
     const old = { id: 'v1', title: '教案.docx', kind: 'docx', run_id: runId };
     const notes = { id: 'notes', title: '笔记.md', kind: 'markdown' };

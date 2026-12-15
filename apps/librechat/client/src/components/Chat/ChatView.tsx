@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo } from 'react';
+import { memo, useCallback, useEffect, useMemo } from 'react';
 import { useRecoilValue } from 'recoil';
 import { useForm } from 'react-hook-form';
 import { Spinner } from '@librechat/client';
@@ -113,6 +113,13 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
     messagesTree,
     chatHelpers,
   });
+  const firstTurn = flatMessages?.find((message) => message.isCreatedByUser);
+  const { confirmFirstTurn } = ledger;
+  useEffect(() => {
+    if (firstTurn?.conversationId) {
+      confirmFirstTurn(firstTurn.conversationId, firstTurn.text);
+    }
+  }, [confirmFirstTurn, firstTurn?.conversationId, firstTurn?.text]);
   const openResultPanel = useCallback(() => setResultOpen(true), [setResultOpen]);
 
   let content: JSX.Element | null | undefined;

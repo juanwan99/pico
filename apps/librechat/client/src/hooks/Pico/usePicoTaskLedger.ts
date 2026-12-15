@@ -17,10 +17,11 @@ import {
 import {
   conversationFiles,
   isBookkeepingArtifact,
-  isDerivedArtifact,
+  isOriginalArtifact,
   latestArtifactsByFilename,
   normalizeArtifactLinkName,
 } from '~/utils/picoLatestArtifacts';
+import { markPendingRebind, peekPendingConvoId } from '~/utils/picoPendingConvo';
 import { liveAskEvent } from '~/utils/picoAskPrompt';
 import { workbenchToolResultLine, workbenchToolStepLine } from '~/utils/picoWorkbenchProgress';
 import { teacherSafe } from '~/utils/picoTeacherText';
@@ -37,6 +38,7 @@ export type PicoLedgerState = {
   loading: boolean;
   error: string | null;
   refresh: () => void;
+  confirmFirstTurn: (savedId: string, text: string) => void;
   cancelling: boolean;
   cancelRun: (runId?: string) => Promise<void>;
   rerunning: boolean;
@@ -138,7 +140,7 @@ async function orderHistory(items: PicoArtifact[], history: TaskHistory) {
   const first = new Map<string, PicoArtifact>();
   const runs = new Set<string>();
   for (const item of items) {
-    if (isBookkeepingArtifact(item) || item.kind === 'plan') {
+    if (isBookkeepingArtifact(item)) {
       continue;
     }
     const name = normalizeArtifactLinkName(item.user_label || item.title);
@@ -167,21 +169,16 @@ async function orderHistory(items: PicoArtifact[], history: TaskHistory) {
 }
 
 async function mergeConversationArtifacts(
-  conversationId: string,
+  convo: PicoArtifact[],
   tasks: PicoTask[],
   current: PicoTask,
   history: TaskHistory,
 ): Promise<PicoArtifact[]> {
-  const [detail, listed] = await Promise.all([
-    getPicoTask(current.id),
-    listPicoConversationArtifacts(conversationId),
-  ]);
-  const convo = listed.artifacts || [];
   const sources = convo.length < CONVERSATION_ARTIFACT_LIMIT ? [current] : tasks;
   const batches = await Promise.all(
     sources.map(async (task) => {
       if (task.id === current.id) {
-        return detail.artifacts;
+        return (await getPicoTask(task.id)).artifacts;
       }
       const latest = task.latest_run;
       const cached = history.tasks.get(task.id);
@@ -198,7 +195,7 @@ async function mergeConversationArtifacts(
   // Enrich matching IDs in place without disturbing conversation version order.
   const convoById = new Map(convo.map((item) => [item.id, item]));
   const listedNames = new Set(
-    convo.filter((item) => !isDerivedArtifact(item)).map((item) =>
+    convo.filter(isOriginalArtifact).map((item) =>
       normalizeArtifactLinkName(item.user_label || item.title),
     ),
   );
@@ -215,7 +212,7 @@ async function mergeConversationArtifacts(
           run_id: item.run_id ?? match.run_id,
         });
       } else if (
-        !isDerivedArtifact(item) &&
+        isOriginalArtifact(item) &&
         !listedNames.has(normalizeArtifactLinkName(item.user_label || item.title))
       ) {
         missing.push(item);
@@ -580,22 +577,6 @@ export function computeRunStatusLabel(
   return run.status;
 }
 
-function readPendingId(): string | null {
-  try {
-    const p = sessionStorage.getItem('pico:pendingConvo');
-    if (p && p.startsWith('pending_')) {
-      return p;
-    }
-    const from = sessionStorage.getItem('pico:rebindFrom');
-    if (from && from.startsWith('pending_')) {
-      return from;
-    }
-  } catch {
-    /* ignore */
-  }
-  return null;
-}
-
 export function usePicoTaskLedger(
   conversationId: string | undefined | null,
   isSubmitting: boolean,
@@ -607,8 +588,8 @@ export function usePicoTaskLedger(
   const history = useMemo(createHistory, [conversationId]);
   const [{ artifacts, byFilename }, setFiles] = useState(EMPTY_FILES);
   const [loading, setLoading] = useState(false);
-  const [cancelRequestInFlight, setCancelRequestInFlight] = useState(false);
-  const [rerunRequestInFlight, setRerunRequestInFlight] = useState(false);
+  const [cancellingTaskId, setCancellingTaskId] = useState<string | null>(null);
+  const [rerunningTaskId, setRerunningTaskId] = useState<string | null>(null);
   const [cancelRequestedRunId, setCancelRequestedRunId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [cancelError, setCancelError] = useState<string | null>(null);
@@ -634,17 +615,18 @@ export function usePicoTaskLedger(
     const currentRun = runRef.current;
     const targetRunId = runId ?? (isActiveRun(currentRun) ? currentRun.id : undefined);
     const taskId = taskRef.current?.id;
+    const isCurrent = () => taskRef.current?.id === taskId;
     // Allow cancel by task when stream is live but run id not yet bound (V-D).
     if (!targetRunId) {
       if (!taskId) {
         setCancelError('停止运行失败：未找到正在运行的任务');
         return;
       }
-      setCancelRequestInFlight(true);
+      setCancellingTaskId(taskId);
       setCancelError(null);
       try {
         const batch = await cancelPicoTaskActiveRuns(taskId);
-        if (taskRef.current?.id !== taskId) return;
+        if (!isCurrent()) return;
         const resultRun = batch.runs[0] ?? null;
         if (resultRun) {
           runRef.current = resultRun;
@@ -652,6 +634,7 @@ export function usePicoTaskLedger(
         }
         setTick((n) => n + 1);
       } catch (e) {
+        if (!isCurrent()) return;
         const message = e instanceof Error ? e.message : String(e);
         setCancelError(
           message.includes('401')
@@ -659,7 +642,7 @@ export function usePicoTaskLedger(
             : '停止运行失败，请稍后重试',
         );
       } finally {
-        setCancelRequestInFlight(false);
+        setCancellingTaskId((owner) => owner === taskId ? null : owner);
       }
       return;
     }
@@ -675,7 +658,7 @@ export function usePicoTaskLedger(
     }
     cancelRequestRunIdRef.current = targetRunId;
     cancelErrorRunIdRef.current = null;
-    setCancelRequestInFlight(true);
+    setCancellingTaskId(taskId ?? null);
     setCancelRequestedRunId(targetRunId);
     setCancelError(null);
     try {
@@ -684,6 +667,7 @@ export function usePicoTaskLedger(
         const result = await cancelPicoRun(targetRunId);
         resultRun = result.run;
       } catch (firstError) {
+        if (!isCurrent()) return;
         const message = firstError instanceof Error ? firstError.message : String(firstError);
         if (taskId && (message.includes('409') || message.includes('404'))) {
           const batch = await cancelPicoTaskActiveRuns(taskId);
@@ -692,7 +676,7 @@ export function usePicoTaskLedger(
           throw firstError;
         }
       }
-      if (taskRef.current?.id !== taskId) return;
+      if (!isCurrent()) return;
       if (resultRun) {
         runRef.current = resultRun;
         setRun(resultRun);
@@ -707,6 +691,7 @@ export function usePicoTaskLedger(
       }
       setTick((n) => n + 1);
     } catch (e) {
+      if (!isCurrent()) return;
       const message = e instanceof Error ? e.message : String(e);
       cancelErrorRunIdRef.current = targetRunId;
       cancelRequestRunIdRef.current = null;
@@ -726,7 +711,7 @@ export function usePicoTaskLedger(
       setCancelRequestedRunId(null);
       setTick((n) => n + 1);
     } finally {
-      setCancelRequestInFlight(false);
+      setCancellingTaskId((owner) => owner === taskId ? null : owner);
     }
   }, []);
 
@@ -749,6 +734,8 @@ export function usePicoTaskLedger(
   const rerunFailedRun = useCallback(
     async (runId?: string) => {
       const current = runRef.current;
+      const taskId = taskRef.current?.id;
+      const isCurrent = () => taskRef.current?.id === taskId;
       // H8: terminal runs (failed/succeeded/cancelled) may be re-run
       const terminal =
         current &&
@@ -758,11 +745,11 @@ export function usePicoTaskLedger(
         setRerunError('重新运行失败：未找到可重跑的任务');
         return;
       }
-      setRerunRequestInFlight(true);
+      setRerunningTaskId(taskId ?? null);
       setRerunError(null);
       try {
         const result = await retryPicoRun(targetRunId);
-        if (result.run.task_id !== taskRef.current?.id) return;
+        if (!isCurrent() || result.run.task_id !== taskId) return;
         runRef.current = result.run;
         setRun(result.run);
         setEvents([]);
@@ -771,6 +758,7 @@ export function usePicoTaskLedger(
         cancelRequestRunIdRef.current = null;
         setTick((n) => n + 1);
       } catch (e) {
+        if (!isCurrent()) return;
         const message = e instanceof Error ? e.message : String(e);
         if (message.includes('401')) {
           setRerunError('重新运行失败：登录已失效，请刷新页面后重新登录');
@@ -784,40 +772,44 @@ export function usePicoTaskLedger(
           setRerunError('重新运行失败，请稍后重试');
         }
       } finally {
-        setRerunRequestInFlight(false);
+        setRerunningTaskId((owner) => owner === taskId ? null : owner);
       }
     },
     [],
   );
 
-  // Rebind pending_* → real id once. Do not POST on every ledger tick.
-  useEffect(() => {
-    if (!conversationId || conversationId === 'new' || conversationId.startsWith('pending_')) {
+  // A route change alone cannot claim the paperclip draft. The first
+  // submitted message carries its Pico-Convo marker through SSE hydration.
+  const [pendingId, setPendingId] = useState<string | null>(null);
+  const confirmFirstTurn = useCallback((savedId: string, text: string) => {
+    if (savedId !== conversationId || savedId === 'new' || savedId.startsWith('pending_')) return;
+    const from = text.match(/【Pico-Convo:(pending_[^】]+)】/)?.[1];
+    if (!from) return;
+    if (from === peekPendingConvoId()) {
+      markPendingRebind(savedId);
+    } else if (
+      sessionStorage.getItem('pico:rebindFrom') !== from ||
+      sessionStorage.getItem('pico:rebindTo') !== savedId
+    ) {
       return;
     }
+    setPendingId(from);
+  }, [conversationId]);
+
+  useEffect(() => {
+    if (!conversationId || !pendingId) return;
     let cancelled = false;
     (async () => {
       try {
-        let from = sessionStorage.getItem('pico:rebindFrom');
-        const to = sessionStorage.getItem('pico:rebindTo') || conversationId;
-        if (!from) {
-          const pending = readPendingId();
-          if (pending && pending !== conversationId) {
-            from = pending;
-          }
+        await rebindConversation(pendingId, conversationId);
+        if (cancelled) return;
+        if (sessionStorage.getItem('pico:rebindFrom') === pendingId) {
+          sessionStorage.removeItem('pico:rebindFrom');
+          sessionStorage.removeItem('pico:rebindTo');
         }
-        if (from && from.startsWith('pending_') && to && to !== from) {
-          await rebindConversation(from, to);
-          if (!cancelled) {
-            sessionStorage.removeItem('pico:rebindFrom');
-            sessionStorage.removeItem('pico:rebindTo');
-            sessionStorage.removeItem('pico:pendingConvo');
-            setRebindError(null);
-            setTick((n) => n + 1);
-          }
-        }
+        setRebindError(null);
+        setPendingId(null);
       } catch {
-        /* sessionStorage keys stay; the next conversation change or refresh() retries */
         if (!cancelled) {
           setRebindError('刚才附的文件没接上这个会话。请重新用回形针传一次，或刷新页面。');
         }
@@ -826,12 +818,15 @@ export function usePicoTaskLedger(
     return () => {
       cancelled = true;
     };
-  }, [conversationId]);
+  }, [conversationId, pendingId]);
 
   // Reset during render: the new route's children must never commit the previous
   // conversation's run, events or file links, even for the first effect pass.
   if (ledgerConversationId !== conversationId) {
     setLedgerConversationId(conversationId);
+    setPendingId(null);
+    setCancellingTaskId(null);
+    setRerunningTaskId(null);
     setTask(null);
     setRun(null);
     setEvents([]);
@@ -870,11 +865,8 @@ export function usePicoTaskLedger(
       try {
         // Query real id first; if empty (first msg race), also try pending_*
         let tasks = (await listPicoTasks(conversationId)).tasks || [];
-        if (!tasks.length) {
-          const pending = readPendingId();
-          if (pending && pending !== conversationId) {
-            tasks = (await listPicoTasks(pending)).tasks || [];
-          }
+        if (!tasks.length && pendingId && !cancelled) {
+          tasks = (await listPicoTasks(pendingId)).tasks || [];
         }
         if (cancelled) {
           return;
@@ -920,15 +912,23 @@ export function usePicoTaskLedger(
         }
 
         try {
-          const merged = await mergeConversationArtifacts(
-            conversationId,
-            tasks,
-            preferred.task,
-            history,
-          );
-          if (!cancelled) {
-            setFiles((previous) => conversationFiles(merged, previous.byFilename));
-            setLoadError(null);
+          const { artifacts: listed = [] } = await listPicoConversationArtifacts(conversationId);
+          if (cancelled) return;
+          try {
+            const merged = await mergeConversationArtifacts(listed, tasks, preferred.task, history);
+            if (!cancelled) {
+              setFiles((previous) => conversationFiles(merged, previous.byFilename));
+              setLoadError(null);
+            }
+          } catch {
+            // The listed window is authoritative. An incomplete history cannot
+            // establish which revision won outside it, so retain confirmed versions.
+            if (!cancelled) {
+              setFiles((previous) =>
+                conversationFiles([...listed, ...previous.artifacts], previous.byFilename),
+              );
+              setLoadError('历史文件刷新失败，请刷新页面重试');
+            }
           }
         } catch {
           // Leave the last successful snapshot intact, and keep tracking the live run.
@@ -984,7 +984,7 @@ export function usePicoTaskLedger(
     return () => {
       cancelled = true;
     };
-  }, [conversationId, tick, isSubmitting, history]);
+  }, [conversationId, pendingId, tick, isSubmitting, history]);
 
   // Live run: poll. Finished chat: short artifact tail. Not 30s of 2s traffic.
   useEffect(() => {
@@ -1032,12 +1032,13 @@ export function usePicoTaskLedger(
     loading,
     error: rerunError ?? cancelError ?? rebindError ?? loadError,
     refresh,
+    confirmFirstTurn,
     cancelling:
-      cancelRequestInFlight ||
+      cancellingTaskId === task?.id ||
       Boolean(run?.cancel_requested && isActiveRun(run)) ||
       Boolean(cancelRequestedRunId && cancelRequestedRunId === run?.id && isActiveRun(run)),
     cancelRun,
-    rerunning: rerunRequestInFlight,
+    rerunning: rerunningTaskId === task?.id,
     rerunFailedRun,
   };
 }

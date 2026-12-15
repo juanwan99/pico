@@ -1,5 +1,6 @@
 import {
   artifactsForRun,
+  conversationFiles,
   isBookkeepingArtifact,
   isDerivedArtifact,
   latestArtifactsByFilename,
@@ -33,6 +34,13 @@ describe('artifactsForRun', () => {
     const out = artifactsForRun([{ id: 'old', run_id: 'run-old' }], 'run-new');
     expect(out).toEqual([]);
   });
+});
+
+it('excludes internal plans before picking the latest original for the panel and links', () => {
+  const upload = { id: 'upload', kind: 'md', title: '计划.md' };
+  const files = conversationFiles([{ ...upload, id: 'plan', kind: 'plan' }, upload]);
+  expect(files.artifacts).toEqual([upload]);
+  expect(files.byFilename.get(upload.title)).toBe(upload);
 });
 
 describe('latestArtifactsByFilename', () => {

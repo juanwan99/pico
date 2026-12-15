@@ -6,11 +6,12 @@ import { peekPendingPreviewId } from '~/utils/picoOpenInPane';
 import type { PicoRunEvent } from '~/data-provider/pico/api';
 
 let mockRouteConvoId: string | undefined = Constants.NEW_CONVO;
-let mockChatConvoId: string | undefined;
+let mockChatConvoId: TMessage['conversationId'] | undefined;
 let mockMessages: TMessage[] = [];
 let mockLedgerEvents: PicoRunEvent[] = [];
 let mockLedgerFiles = conversationFiles([]);
 let mockCompact = false;
+const mockConfirmFirstTurn = jest.fn();
 const mockArtifactLinkCallbacks: Array<((id: string) => void) | undefined> = [];
 
 jest.mock('react-router-dom', () => ({
@@ -73,6 +74,7 @@ jest.mock('~/hooks/Pico/usePicoTaskLedger', () => ({
     loading: false,
     error: null,
     refresh: jest.fn(),
+    confirmFirstTurn: mockConfirmFirstTurn,
     cancelling: false,
     cancelRun: jest.fn(),
     rerunning: false,
@@ -175,6 +177,14 @@ describe('ChatView auto-open result panel (#1495)', () => {
         removeEventListener: jest.fn(),
       })),
     });
+  });
+
+  it('uses the first saved user message to confirm the draft on /c/new', () => {
+    mockChatConvoId = userTurn.conversationId;
+    const text = '【Pico-Convo:pending_sent】 请处理';
+    mockMessages = [{ ...userTurn, text }, { ...userTurn, messageId: 'u2' }];
+    render(<ChatView />);
+    expect(mockConfirmFirstTurn).toHaveBeenCalledWith(mockChatConvoId, text);
   });
 
   it('opens the right panel during /c/new once ledger has a real conversationId and sandbox.session', () => {

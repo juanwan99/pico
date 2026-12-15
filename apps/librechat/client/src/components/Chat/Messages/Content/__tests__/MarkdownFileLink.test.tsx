@@ -1,7 +1,10 @@
 import React from 'react';
 import { RecoilRoot } from 'recoil';
+import { MemoryRouter } from 'react-router-dom';
+import ResultPanel from '~/components/Chat/ResultPanel';
+import * as api from '~/data-provider/pico/api';
 import ReactMarkdown from 'react-markdown';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import type { PicoArtifact } from '~/data-provider/pico/api';
 import { ArtifactProvider, CodeBlockProvider } from '~/Providers';
 import { PicoArtifactLinkProvider } from '~/Providers/PicoArtifactLinkContext';
@@ -201,24 +204,56 @@ describe('Markdown file links (#1612)', () => {
     expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
   });
 
+  it.each([
+    ['grade_stats.py', 'py', 'print(42)'],
+    ['run.sh', 'sh', 'echo hello'],
+  ])('opens %s as text from the reply in the result panel', async (name, kind, source) => {
+    const files = [artifact('script', name, kind)];
+    const blob = new Blob([source], { type: 'application/octet-stream' });
+    const readText = jest.fn().mockResolvedValue(source);
+    const getContent = jest.spyOn(api, 'getPicoArtifactContent').mockResolvedValue(
+      Object.assign(blob, { text: readText }),
+    );
+    jest.spyOn(api, 'listPicoMemory').mockResolvedValue({ files: [] });
+    const download = jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    try {
+      renderMarkdown('`outputs/' + name + '`', files, () => {
+        render(
+          <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+            <ResultPanel conversationId="a" picoArtifacts={files} />
+          </MemoryRouter>,
+        );
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('pico-artifact-file-link'));
+      });
+      expect(getContent).toHaveBeenCalledWith('script', false);
+      expect(readText).toHaveBeenCalledTimes(1);
+      expect(download).not.toHaveBeenCalled();
+      expect(screen.getByTestId('artifact-inline-preview')).toHaveTextContent(source);
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
+
   it('leaves commands and descriptions plain even when they end in a known path', () => {
     renderMarkdown(
       '`python outputs/grade_stats.py` 和 **请查看 outputs/grade_stats.py** 和 **脚本：outputs/grade_stats.py**',
-      [artifact('stats', 'grade_stats.py', 'text')],
+      [artifact('stats', 'grade_stats.py', 'py')],
     );
     expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
     expect(screen.getByText('python outputs/grade_stats.py').tagName).toBe('CODE');
   });
 
   it('still matches a single file with spaces in its name under a directory', () => {
-    renderMarkdown('`outputs/Grade Stats.py`', [artifact('stats', 'Grade Stats.py', 'text')]);
+    renderMarkdown('`outputs/Grade Stats.py`', [artifact('stats', 'Grade Stats.py', 'py')]);
     expect(screen.getByTestId('pico-artifact-file-link')).toHaveTextContent('outputs/Grade Stats.py');
   });
 
   it('does not turn two scripts into a link to the last script', () => {
     renderMarkdown('**grade_stats.py/run.sh** 和 `outputs/GRADE_STATS.PY/run.sh`', [
-      artifact('stats', 'grade_stats.py', 'text'),
-      artifact('shell', 'run.sh', 'text'),
+      artifact('stats', 'grade_stats.py', 'py'),
+      artifact('shell', 'run.sh', 'sh'),
     ]);
     expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
   });

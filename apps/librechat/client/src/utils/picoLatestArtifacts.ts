@@ -77,13 +77,17 @@ export function normalizeArtifactLinkName(value: string): string {
   return base.trim().toLowerCase();
 }
 
+export function isOriginalArtifact(item: PicoArtifact): boolean {
+  return item.kind !== 'plan' && !isDerivedArtifact(item);
+}
+
 export function conversationFiles(
   items: PicoArtifact[],
   previous?: ReadonlyMap<string, PicoArtifact>,
 ) {
-  const artifacts = latestArtifactsByFilename(items.filter((item) => !isDerivedArtifact(item)));
+  const artifacts = latestArtifactsByFilename(items.filter(isOriginalArtifact));
   const links = artifacts.filter(
-    (item) => item.id && item.kind !== 'plan' && displayName(item) && !isBookkeepingArtifact(item),
+    (item) => item.id && displayName(item) && !isBookkeepingArtifact(item),
   );
   const key = (item: PicoArtifact) => normalizeArtifactLinkName(displayName(item));
   // The same file version has an immutable ID. Polling may only enrich its metadata.

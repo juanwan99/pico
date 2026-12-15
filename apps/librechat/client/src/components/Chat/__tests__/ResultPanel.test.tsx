@@ -576,6 +576,26 @@ describe('ResultPanel T-RESULT-OPEN-IN-PANE', () => {
     },
   };
 
+  it('ignores out-of-order Office polls but allows a later open in the same run', async () => {
+    const newer = { id: 'sheet', title: '课表.xlsx', kind: 'xlsx' };
+    const files = [officeFile, newer];
+    const second = {
+      ...openDoc, id: 'second', seq: 2,
+      payload: {
+        tool: 'sandbox_document_open',
+        result: { artifact_id: newer.id, filename: newer.title, view: 'content-box' },
+      },
+    };
+    mockGetPicoArtifactContent.mockResolvedValue(new Blob(['<article>内容</article>'], { type: 'text/html' }));
+    const { rerender } = render(previewPanel('a', files, [openDoc, second]));
+    expect(await screen.findByTestId('artifact-office-iframe')).toHaveAttribute('title', newer.title);
+    rerender(previewPanel('a', files, [openDoc]));
+    expect(mockGetPicoArtifactContent).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('artifact-office-iframe')).toHaveAttribute('title', newer.title);
+    rerender(previewPanel('a', files, [{ ...openDoc, id: 'third', seq: 3 }]));
+    expect(await screen.findByTestId('artifact-office-iframe')).toHaveAttribute('title', officeFile.title);
+  });
+
   it('does not replay the previous conversation’s Office event or display its late response', async () => {
     const task = { id: 'task-1', title: '教案', conversation_id: 'a' };
     jest.mocked(api.listPicoTasks).mockImplementation(async (id) => ({
