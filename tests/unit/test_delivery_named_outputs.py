@@ -773,6 +773,13 @@ async def test_runtime_copy_claims_preserve_success_or_one_failed_correction(mon
     ("已生成 3 份：a.txt、b.txt、c.txt。", True),
     ("已生成 3 份。", True),
     ("已生成 3 份不同的文档。", True),
+    ("已生成以下 3 份文件：a.txt、b.txt、c.txt", True),
+    ("已生成，共 3 份", True),
+    ("已生成 3 份教案，另附上 1 份使用说明", True),
+    ("本次未单独附上 3 份原始公报", False),
+    ("已生成 3 份不同的汇总表", True),
+    ("已生成 3 份统计公报的对比表", False),
+    ("附上 3 份教案，是否需要我再做一版？", True),
     ("已生成 2 份。", False),
     ("已生成一份汇总。", False),
     ("本次未附上 3 份原始公报。", False),
@@ -803,6 +810,41 @@ async def test_sidebar_copy_count_uses_current_run_deliveries(named_gate, answer
         assert result.status == "failed" and result.code == "delivery.self_check"
     else:
         assert result.status == "succeeded"
+
+
+@pytest.mark.parametrize("member,chat,answer,failed", [
+    ("member-a", "chat", "上轮已生成 2 份文件，请在结果区下载", False),
+    ("member-a", "chat", "上轮已生成 2 份文件，见「a.txt」和「b.txt」", False),
+    ("member-a", "chat", "上轮已生成 2 份文件，见「a.txt」和「c.txt」", True),
+    ("member-a", "chat", "本轮已重新生成 2 份文件，请在结果区下载", True),
+    ("other", "chat", "已生成 2 份文件，请在结果区下载", True),
+    ("member-a", "other", "已生成 2 份文件，请在结果区下载", True),
+])
+async def test_sidebar_prior_delivery(named_gate, member, chat, answer, failed):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import ArtifactRow, RunRow, TaskRow
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="old", school_id="school-a", membership_id=member,
+                            conversation_id=chat))
+        session.add(RunRow(id="prior", task_id="old"))
+        for title in ("a.txt", "b.txt"):
+            session.add(ArtifactRow(task_id="old", run_id="prior", title=title,
+                                    kind="txt", inline="body", byte_size=4))
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a",
+                            conversation_id="chat"))
+        session.add(RunRow(id="run", task_id="task"))
+    emit = AsyncMock()
+    result = await run_true_pi_agent(
+        prompt="进度怎么样了？", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=LedgerArtifactStore(named_gate, run_id="run"), run_id="run",
+        transport=FakeTransport(scripted=_turn(answer), scripted_after_prompt=[_turn(answer)]),
+        caps=RunCaps(edu_sidebar=True),
+    )
+    assert result.status == ("failed" if failed else "succeeded")
+    assert sum(c.args[0] == "run.resume" for c in emit.call_args_list) == int(failed)
+    if failed:
+        assert result.code == "delivery.self_check"
 
 
 async def test_runtime_uses_real_workspace_and_prior_ledger_inputs(monkeypatch, named_gate):

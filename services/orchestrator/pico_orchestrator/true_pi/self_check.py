@@ -133,19 +133,26 @@ _NUM = r"(\d{1,3}|[一两二三四五六七八九十])"
 _SLIDES = re.compile(_NUM + r"\s*(?:张\s*(?:幻灯片|PPT|课件)?|页\s*(?:幻灯片|PPT|课件))", re.IGNORECASE)
 _PDF_PAGES = re.compile(_NUM + r"\s*页\s*(?:的\s*)?PDF", re.IGNORECASE)
 _DELIVER = r"(?:生成|交付|导出|创建|附上)"
+_DELIVERY_VERB = r"(?:" + _DELIVER + r"|交了)"
+_NEGATED_DELIVERY = re.compile(
+    r"(未|没|无法|不(?!同))(?:(?!" + _DELIVERY_VERB + r")[^已，。；：\n,;:！？!?])*"
+    + _DELIVERY_VERB
+)
 # Modifiers may precede the first delivery verb; they cannot swallow its object
 # and bind the source quantity to a later verb in the same clause.
 _COMPLETED_DELIVERY = r"已(?:经)?(?:(?!" + _DELIVER + r")[^，。；：\n,;:！？!?])*" + _DELIVER
 # A purpose / recipient complement follows the delivered object. Its 的 does
 # not make the preceding quantity a source modifier (e.g. 文档供您明天的教研使用).
 _COPY_NOUN_PHRASE = r"(?:(?!供|给|用于|用作)[^，。；：\n,;:！？!?])*"
-# Only a combined result makes the quantity a source modifier. An adjective
-# before 的 can describe the delivered copies themselves.
-_COPY_QUANTITY = _NUM + r"\s*份(?!" + _COPY_NOUN_PHRASE + r"的\s*(?:汇总|汇编|合并|摘要|总结))"
+# Skip adjectives about the copies themselves before checking for a source
+# modifier ("三份不同的表" vs "三份材料的对比表").
+_COPY_QUANTITY = (
+    _NUM + r"\s*份\s*(?:(?:不同|独立)的)?(?!" + _COPY_NOUN_PHRASE + r"的)"
+)
 _DELIVERY_WITH_COUNT = r"(?:(?:本次\s*)?共(?:计)?\s*" + _DELIVER + r"(?:了)?|" + _DELIVER + r"了)"
 _COPIES = re.compile(
     r"(?:" + _COMPLETED_DELIVERY + r"(?:了)?|" + _DELIVERY_WITH_COUNT
-    + r"|(?<![未没不])(?<!没有|无法|[未不][能再])(?:附上|交了))\s*"
+    + r"|附上|交了)\s*(?:(?:以下|如下)\s*)?(?:(?:[，,]\s*)?(?:共计?|合计|总计)\s*)?"
     + _COPY_QUANTITY + r"|"
     + r"(?:^|[，。；：\n,;:！？!?])\s*(?:(?:本次\s*)?共(?:计)?\s*)?" + _COPY_QUANTITY
     + r"[^，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY
@@ -164,7 +171,8 @@ def _num(raw: str) -> int:
 
 
 def claimed_copy_counts(answer: str) -> set[int]:
-    matches = _COPIES.finditer(_strip_md_emphasis(answer))
+    text = _NEGATED_DELIVERY.sub(r"\1", _strip_md_emphasis(answer))
+    matches = _COPIES.finditer(text)
     return {_num(m.group(1) or m.group(2)) for m in matches} - {0}
 
 
@@ -175,13 +183,14 @@ def answer_claims_files(answer: str) -> bool:
     claim or a named file; an answer with neither needs no box check (edu-core#5227).
     """
     text = (answer or "").strip()
+    if claimed_copy_counts(text):
+        return True
     if not text or looks_like_clarification(text):
         return False
     return bool(
         looks_like_delivery_claim(text)
         or looks_like_redelivery_claim(text)
         or _NAMED_FILE.search(text)
-        or claimed_copy_counts(text)
     )
 
 
@@ -217,6 +226,14 @@ def self_check_facts(
             f"老师点名要交的 {'、'.join(missing)} 这一轮没有"
             "（缺的细节按合理默认补上，并在回答里说明假设）。"
         )
+    # A follow-up question does not cancel an explicit delivery claim.
+    # Compare each quantity independently. One combined file remains a choice.
+    copies = claimed_copy_counts(text)
+    if copies:
+        count = count_user_artifacts([{"title": title} for title in delivered])
+        for claimed in sorted(copies):
+            if 2 <= count < claimed:
+                facts.append(f"这一轮有 {count} 个新文件，回答说 {claimed} 份。")
     if not text or looks_like_clarification(text):
         return facts
     named: dict[str, bool] = {}
@@ -256,14 +273,6 @@ def self_check_facts(
         have = int(pdfs[0].get("pages") or 0)
         if len(said) == 1 and have not in said:
             facts.append(f"{pdfs[0].get('name')} 有 {have} 页，回答说 {said.pop()} 页。")
-    # Only copies claimed as delivered; counts of source materials say nothing about delivery.
-    # One combined file remains a choice, not a miss.
-    said = claimed_copy_counts(text)
-    if len(said) == 1:
-        count = count_user_artifacts([{"title": title} for title in delivered])
-        claimed = said.pop()
-        if 2 <= count < claimed:
-            facts.append(f"这一轮有 {count} 个新文件，回答说 {claimed} 份。")
     return facts
 
 

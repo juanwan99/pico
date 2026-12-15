@@ -608,3 +608,26 @@ def test_review_r3_bare_verb_without_completion_or_gong_is_not_copy_claim(text, 
         assert answer_claims_files(text) is True
     else:
         assert facts == []
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("已导出如下三份文件。", [3]),
+    ("已为您生成，共计三份。", [3]),
+    ("已生成 3 份教案，另附上 4 份说明。", [3, 4]),
+    ("已生成 2 份教案，另附上 1 份说明。", []),
+    ("未单独附上 4 份原件，另附上 3 份简报。", [3]),
+    ("本次没有另外附上三份原始公报。", []),
+    ("未改动原件并已生成 3 份副本。", [3]),
+    ("3 份独立的汇总表均已生成。", [3]),
+    ("3 份统计公报的对比表已生成。", []),
+    ("已生成 3 份不同的材料的对比表。", []),
+    ("附上 3 份教案，是否需要我再做一版？", [3]),
+    ("请确认是否需要生成 3 份教案？", []),
+])
+def test_review_copy_claims(text, expected):
+    facts = self_check_facts(
+        text, _report(), had_files_before=False, artifact_titles={"a.txt", "b.txt"},
+    )
+    assert facts == [f"这一轮有 2 个新文件，回答说 {n} 份。" for n in expected]
+    if expected:
+        assert answer_claims_files(text)
