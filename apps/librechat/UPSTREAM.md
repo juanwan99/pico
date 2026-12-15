@@ -320,7 +320,7 @@ Batch coverage: 31/31 upstream files (11 `api/` + 16 `packages/` + 4 root/E2E). 
 | `packages/client/src/components/DataTable/DataTableComponents.tsx` | Exports `TableDataRow` alongside `MemoizedTableRow` (`+2/-2`). | — (in place) | `packages/client/src/components/DataTable/DataTableComponents.tsx` — keep the exported non-memo row. |
 | `packages/client/src/components/DropdownPopup.tsx` | Adds `data-testid={item.id}` on menu items (`+1/-0`). | — (in place) | `packages/client/src/components/DropdownPopup.tsx` — keep the test-id hook. |
 | `packages/client/src/components/index.ts` | Exports `DataTable as DataTableV2` and `TableColumn` (`+1/-0`). | — (in place) | `packages/client/src/components/index.ts` — keep the `DataTableV2` export. |
-| `.env.example` | Defaults `MONGO_URI` port to `27117` (`+1/-1`) to match the Pico compose service port. | — (in place) | `.env.example` — keep the Pico compose default port. |
+| `.env.example` | Local preview defaults to `MONGO_URI` port `27117` (`+1/-1`). Compose uses `27017`. | — (in place) | `.env.example` — preserve the local preview default. |
 | `package.json` | Adds Pico runtime dependencies (`@opentelemetry/sdk-node`, `@react-spring/web`, `react-window`, `winston-daily-rotate-file`) (`+6/-0`). | — (in place) | `package.json` — preserve the runtime dependencies (lockfiles untouched in 1a). |
 | `client/package.json` | Adds `@vitejs/plugin-legacy` and pins `vite` to `~8.1.6` (`+2/-1`). | — (in place) | `client/package.json` — preserve the legacy build dependencies (lockfiles untouched in 1a). |
 
