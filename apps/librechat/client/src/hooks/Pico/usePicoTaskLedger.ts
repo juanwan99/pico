@@ -13,6 +13,7 @@ import {
   type PicoRun,
   type PicoRunEvent,
   type PicoTask,
+  type PicoTaskLatestRun,
 } from '~/data-provider/pico/api';
 import { latestArtifactsByFilename } from '~/utils/picoLatestArtifacts';
 import { liveAskEvent } from '~/utils/picoAskPrompt';
@@ -32,6 +33,9 @@ const PAUSE_REASON_BY_CODE: Record<string, string> = {
 export type PicoLedgerState = {
   task: PicoTask | null;
   run: PicoRun | null;
+  /** A ledger-only retry still belongs to the original chat reply. */
+  replyRun: PicoRun | null;
+  newerReplies: number;
   events: PicoRunEvent[];
   artifacts: PicoArtifact[];
   statusLabel: string | null;
@@ -75,7 +79,7 @@ export function ledgerPollMode(opts: {
   return 'tail';
 }
 
-function isActiveRun(run: PicoRun | null | undefined): run is PicoRun {
+function isActiveRun(run: PicoRun | null | undefined): boolean {
   return Boolean(run && ACTIVE_RUN_STATUSES.has(run.status));
 }
 
@@ -149,20 +153,34 @@ export function pickPreferredRun(runs: PicoRun[]): PicoRun | null {
   return runs.find((r) => isActiveRun(r)) ?? runs[0] ?? null;
 }
 
-/**
- * Among the newest conversation tasks, prefer one whose ledger still has an
- * active Run so reload keeps following progress instead of freezing on a
- * newer terminal task that would only get the short tail poll.
- */
+// Tasks are ordered by creation, but retrying an old task creates a new run.
+function latestByRun<T>(items: T[], getRun: (item: T) => PicoTaskLatestRun | null | undefined) {
+  let latest: T | undefined;
+  let latestTime = 0;
+  for (const item of items) {
+    const run = getRun(item);
+    if (!run) {
+      continue;
+    }
+    if (ACTIVE_RUN_STATUSES.has(run.status)) {
+      return item;
+    }
+    const time = Date.parse(run.ended_at || run.started_at || '') || 0;
+    if (!latest || time > latestTime) {
+      latest = item;
+      latestTime = time;
+    }
+  }
+  return latest;
+}
+
 export function pickPreferredTaskRuns(
   entries: Array<{ task: PicoTask; runs: PicoRun[] }>,
 ): { task: PicoTask; run: PicoRun | null; runs: PicoRun[] } | null {
   if (!entries.length) {
     return null;
   }
-  const withActive = entries.find((entry) => entry.runs.some((r) => isActiveRun(r)));
-  const withRun = entries.find((entry) => entry.runs.length > 0);
-  const chosen = withActive ?? withRun ?? entries[0];
+  const chosen = latestByRun(entries, (entry) => pickPreferredRun(entry.runs)) ?? entries[0];
   return {
     task: chosen.task,
     runs: chosen.runs,
@@ -199,10 +217,7 @@ export async function verifyLatestRunForContinue(
   if (!tasks.length) {
     return 'stale';
   }
-  if (tasks.some((task) => ACTIVE_RUN_STATUSES.has(task.latest_run?.status || ''))) {
-    return 'stale';
-  }
-  const newestWithRun = tasks.find((task) => task.latest_run);
+  const newestWithRun = latestByRun(tasks, (task) => task.latest_run);
   if (!newestWithRun || !newestWithRun.latest_run) {
     return 'stale';
   }
@@ -280,8 +295,11 @@ export function recoveryTaskCandidates(
   const tracked = trackedTaskId
     ? tasks.find((candidate) => candidate.id === trackedTaskId)
     : undefined;
-  if (tracked && !candidates.some((candidate) => candidate.id === tracked.id)) {
-    candidates.push(tracked);
+  const latest = latestByRun(tasks, (task) => task.latest_run);
+  for (const task of [tracked, latest]) {
+    if (task && !candidates.includes(task)) {
+      candidates.push(task);
+    }
   }
   return candidates;
 }
@@ -660,6 +678,7 @@ export function usePicoTaskLedger(
 ): PicoLedgerState {
   const [task, setTask] = useState<PicoTask | null>(null);
   const [run, setRun] = useState<PicoRun | null>(null);
+  const [reply, setReply] = useState<{ run: PicoRun | null; newer: number } | null>(null);
   const [events, setEvents] = useState<PicoRunEvent[]>([]);
   const [eventsStatus, setEventsStatus] = useState<EventsLoadStatus>('idle');
   const [eventsError, setEventsError] = useState<string | null>(null);
@@ -684,23 +703,22 @@ export function usePicoTaskLedger(
   const cancelRequestRunIdRef = useRef<string | null>(null);
   const cancelErrorRunIdRef = useRef<string | null>(null);
   const quietRef = useRef({ key: '', at: 0 });
-  const eventsStateRef = useRef<{ runId: string | null; status: EventsLoadStatus }>({
-    runId: null,
-    status: 'idle',
-  });
+  const eventsStateRef = useRef<{ status: EventsLoadStatus }>({ status: 'idle' });
   runRef.current = run;
   taskRef.current = task;
 
   const refresh = useCallback(() => setTick((n) => n + 1), []);
-  const retryEvents = useCallback(() => {
-    eventsStateRef.current = {
-      runId: runRef.current?.id ?? eventsStateRef.current.runId,
-      status: 'loading',
-    };
-    setEventsStatus('loading');
+  const resetEvents = useCallback((status: 'idle' | 'loading') => {
+    eventsStateRef.current = { status };
+    setReply(null);
+    setEvents([]);
+    setEventsStatus(status);
     setEventsError(null);
-    setTick((n) => n + 1);
   }, []);
+  const retryEvents = useCallback(() => {
+    resetEvents('loading');
+    refresh();
+  }, [refresh, resetEvents]);
   const verifyContinueRun = useCallback(
     async (runId?: string): Promise<ContinueVerifyResult> => {
       const current = runRef.current;
@@ -708,6 +726,9 @@ export function usePicoTaskLedger(
         return 'stale';
       }
       const result = await verifyLatestRunForContinue(conversationId, current);
+      if (runRef.current?.id !== current.id || runRef.current.status !== current.status) {
+        return 'stale';
+      }
       if (result === 'stale') {
         setTick((n) => n + 1);
       }
@@ -717,7 +738,7 @@ export function usePicoTaskLedger(
   );
   const cancelRun = useCallback(async (runId?: string) => {
     const currentRun = runRef.current;
-    const targetRunId = runId ?? (isActiveRun(currentRun) ? currentRun.id : undefined);
+    const targetRunId = runId ?? (isActiveRun(currentRun) ? currentRun?.id : undefined);
     const taskId = taskRef.current?.id;
     // Allow cancel by task when stream is live but run id not yet bound (V-D).
     if (!targetRunId) {
@@ -847,10 +868,7 @@ export function usePicoTaskLedger(
         const result = await retryPicoRun(targetRunId);
         runRef.current = result.run;
         setRun(result.run);
-        setEvents([]);
-        eventsStateRef.current = { runId: result.run.id, status: 'loading' };
-        setEventsStatus('loading');
-        setEventsError(null);
+        resetEvents('loading');
         setCancelError(null);
         setCancelRequestedRunId(null);
         cancelRequestRunIdRef.current = null;
@@ -872,7 +890,7 @@ export function usePicoTaskLedger(
         setRerunRequestInFlight(false);
       }
     },
-    [],
+    [resetEvents],
   );
 
   // Rebind pending_* → real id once. Do not POST on every ledger tick.
@@ -916,10 +934,7 @@ export function usePicoTaskLedger(
   useEffect(() => {
     setTask(null);
     setRun(null);
-    setEvents([]);
-    eventsStateRef.current = { runId: null, status: 'idle' };
-    setEventsStatus('idle');
-    setEventsError(null);
+    resetEvents('idle');
     setArtifacts([]);
     setCancelError(null);
     setRerunError(null);
@@ -941,20 +956,22 @@ export function usePicoTaskLedger(
       setRecovering(false);
     }, RECOVERY_WINDOW_MS);
     return () => window.clearTimeout(timeout);
-  }, [conversationId]);
+  }, [conversationId, resetEvents]);
 
   useEffect(() => {
     if (!conversationId || conversationId === 'new') {
       setTask(null);
       setRun(null);
-      setEvents([]);
-      eventsStateRef.current = { runId: null, status: 'idle' };
-      setEventsStatus('idle');
-      setEventsError(null);
+      resetEvents('idle');
       setArtifacts([]);
       return;
     }
     let cancelled = false;
+    const reportEventsError = (error: unknown) => {
+      eventsStateRef.current.status = 'error';
+      setEventsStatus('error');
+      setEventsError(eventsLoadErrorMessage(error));
+    };
     const load = async () => {
       setLoading(true);
       setLoadError(null);
@@ -976,10 +993,7 @@ export function usePicoTaskLedger(
           if (!isActiveRun(runRef.current)) {
             setTask(null);
             setRun(null);
-            setEvents([]);
-            eventsStateRef.current = { runId: null, status: 'idle' };
-            setEventsStatus('idle');
-            setEventsError(null);
+            resetEvents('idle');
             setArtifacts([]);
           }
           return;
@@ -1005,10 +1019,7 @@ export function usePicoTaskLedger(
           if (!isActiveRun(runRef.current)) {
             setTask(null);
             setRun(null);
-            setEvents([]);
-            eventsStateRef.current = { runId: null, status: 'idle' };
-            setEventsStatus('idle');
-            setEventsError(null);
+            resetEvents('idle');
             setArtifacts([]);
           }
           return;
@@ -1030,50 +1041,57 @@ export function usePicoTaskLedger(
         }
         setArtifacts(merged);
         const nextRun = mergePolledRun(runRef.current, preferred.run);
-        const runChanged = (runRef.current?.id ?? null) !== (nextRun?.id ?? null);
+        // A live snapshot cannot confirm a terminal result, even for the same run.
+        const runChanged =
+          runRef.current?.id !== nextRun?.id || isActiveRun(runRef.current) !== isActiveRun(nextRun);
         runRef.current = nextRun;
         setRun(nextRun);
         recoveryDeadlineRef.current = 0;
         setRecovering(false);
         if (!nextRun) {
           if (!cancelled) {
-            setEvents([]);
-            eventsStateRef.current = { runId: null, status: 'idle' };
-            setEventsStatus('idle');
-            setEventsError(null);
+            resetEvents('idle');
           }
           return;
         }
         if (runChanged) {
-          setEvents([]);
-          eventsStateRef.current = { runId: nextRun.id, status: 'loading' };
-          setEventsStatus('loading');
-          setEventsError(null);
+          resetEvents('loading');
         }
+        // Tail polls may overlap. Only a request made for this exact run
+        // and phase can publish events or report a failure.
+        const phase = eventsStateRef.current;
         try {
           const eventsRes = await listPicoRunEvents(nextRun.id);
-          // Apply even if this effect was superseded: a 500ms terminal poll
-          // must not drop search.sources that already landed for this run.
-          if (runRef.current?.id === nextRun.id) {
-            setEvents((eventsRes.events || []).filter((event) => event.run_id === nextRun.id));
-            eventsStateRef.current = { runId: nextRun.id, status: 'loaded' };
-            setEventsStatus('loaded');
-            setEventsError(null);
+          if (phase !== eventsStateRef.current) {
+            return;
           }
+          const currentEvents = eventsRes.events.filter((event) => event.run_id === nextRun.id);
+          const sourceId = currentEvents.find((event) => event.type === 'run.retry_created')
+            ?.payload.source_run_id;
+          // Each chat turn creates a task. Further runs on that task are
+          // ledger retries, so even a chain of retries has just one reply.
+          let original: PicoRun | null = nextRun;
+          if (sourceId) {
+            const source = preferred.runs.find((item) => item.id === sourceId);
+            original = source ? preferred.runs[preferred.runs.length - 1] : null;
+          }
+          const newer = tasks.slice(0, tasks.indexOf(preferred.task)).filter((t) => t.latest_run);
+          setReply({ run: original, newer: newer.length });
+          setEvents(currentEvents);
+          phase.status = 'loaded';
+          setEventsStatus('loaded');
+          setEventsError(null);
         } catch (error) {
-          if (runRef.current?.id === nextRun.id) {
-            const prev = eventsStateRef.current;
-            // An already-confirmed list stays readable if a later tail poll
-            // blips; before that, surface the failure instead of swallowing it.
-            if (prev.runId !== nextRun.id || prev.status !== 'loaded') {
-              eventsStateRef.current = { runId: nextRun.id, status: 'error' };
-              setEventsStatus('error');
-              setEventsError(eventsLoadErrorMessage(error));
-            }
+          if (phase === eventsStateRef.current && phase.status !== 'loaded') {
+            reportEventsError(error);
           }
         }
       } catch (e) {
         if (!cancelled) {
+          if (eventsStateRef.current.status === 'loading' && !isActiveRun(runRef.current)) {
+            reportEventsError(e);
+            return;
+          }
           const msg = e instanceof Error ? e.message : String(e);
           // user-facing short Chinese for common fetch failures
           if (msg.includes('401')) {
@@ -1094,7 +1112,7 @@ export function usePicoTaskLedger(
     return () => {
       cancelled = true;
     };
-  }, [conversationId, tick, isSubmitting]);
+  }, [conversationId, tick, isSubmitting, resetEvents]);
 
   // Live run: poll. Finished chat: short artifact tail. Not 30s of 2s traffic.
   useEffect(() => {
@@ -1134,6 +1152,8 @@ export function usePicoTaskLedger(
   return {
     task,
     run,
+    replyRun: reply?.run ?? null,
+    newerReplies: reply?.newer ?? 0,
     events,
     artifacts,
     statusLabel: computeRunStatusLabel(run, isSubmitting, artifacts, events, { eventsStatus }),

@@ -1,11 +1,13 @@
-import { useRef, useState, type ComponentProps } from 'react';
-import { Constants, type TMessage } from 'librechat-data-provider';
+import { useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
+import { useRecoilValue } from 'recoil';
+import { Constants, LocalStorageKeys, type TMessage } from 'librechat-data-provider';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import type { PicoLedgerState } from '~/hooks/Pico/usePicoTaskLedger';
 import type { PicoRun } from '~/data-provider/pico/api';
 import { useSubmitMessage } from '~/hooks';
-import { useOptionalChatFormContext } from '~/Providers';
-import { setDraft } from '~/utils/drafts';
+import { useChatContext, useChatFormContext } from '~/Providers';
+import store from '~/store';
+import { encodeBase64 } from '~/utils/drafts';
 import ChangeConfirmBanner from './ChangeConfirmBanner';
 import PaneChatDock from './PaneChatDock';
 import PaneHandBack from './PaneHandBack';
@@ -28,9 +30,9 @@ function parseRunTimestamp(raw?: string | null): number | null {
 }
 
 /**
- * Continue appends under the current branch tail (useLatestMessage), so only
- * allow it when that tail was created by the displayed run and not an older
- * sibling branch regenerated earlier.
+ * SSE appends the reply without createdAt. Compare the selected branch's
+ * tail ID with the reply in the flat history, including regenerated siblings.
+ * A persisted timestamp can also rule out an out-of-date message cache.
  */
 export function runMatchesBranchTail(
   run: PicoRun | null | undefined,
@@ -38,16 +40,26 @@ export function runMatchesBranchTail(
     | { messageId?: string | null; isCreatedByUser?: boolean; createdAt?: string | null }
     | null
     | undefined,
+  replyId: string | undefined,
 ): boolean {
-  if (!run || !tail || ACTIVE_RUN_STATUSES.has(run.status) || tail.isCreatedByUser === true) {
+  if (
+    !run ||
+    !tail?.messageId ||
+    tail.messageId !== replyId ||
+    ACTIVE_RUN_STATUSES.has(run.status) ||
+    tail.isCreatedByUser !== false
+  ) {
     return false;
   }
   const runStarted = parseRunTimestamp(run.started_at);
   const tailCreated = parseRunTimestamp(tail.createdAt);
-  if (runStarted == null || tailCreated == null) {
-    return false;
-  }
-  return tailCreated >= runStarted;
+  return tailCreated == null || runStarted == null || tailCreated >= runStarted;
+}
+
+// Flat history is in reply order. A rerun doesn't append a message.
+function replyForTask(messages: TMessage[] | null | undefined, newerReplies: number) {
+  const replies = messages?.filter((message) => !message.isCreatedByUser);
+  return replies?.[replies.length - 1 - newerReplies];
 }
 
 function TaskRunBarWithContinue({
@@ -55,9 +67,23 @@ function TaskRunBarWithContinue({
   ...props
 }: TaskRunBarProps & { ledger: PicoLedgerState }) {
   const { submitMessage } = useSubmitMessage();
-  const form = useOptionalChatFormContext();
+  const form = useChatFormContext();
+  const { conversation, files, getMessages, latestMessageId } = useChatContext();
+  const saveDrafts = useRecoilValue(store.saveDrafts);
   const [continuing, setContinuing] = useState(false);
   const continuingRef = useRef(false);
+  const composer = useRef({ files, saveDrafts });
+  composer.current = { files, saveDrafts };
+
+  // The component is keyed by reply and run. Navigation, changing the
+  // sending conversation or starting a rerun invalidates the pending click.
+  useLayoutEffect(
+    () => () => {
+      continuingRef.current = false;
+    },
+    [conversation?.conversationId, latestMessageId, props.rerunning],
+  );
+
   const handleContinue = async () => {
     if (continuingRef.current || continuing || props.rerunning) {
       return false;
@@ -70,13 +96,24 @@ function TaskRunBarWithContinue({
     setContinuing(true);
     try {
       const verdict = await ledger.verifyContinueRun(runId);
+      if (!continuingRef.current) {
+        return;
+      }
       if (verdict === 'stale') {
         return { ok: false, message: '任务状态有变化，已刷新，请核对后再继续' };
       }
       if (verdict === 'error') {
         return { ok: false, message: '暂时无法确认任务最新状态，请稍后重试' };
       }
-      const draft = form?.getValues('text') ?? '';
+      const reply = replyForTask(getMessages(), ledger.newerReplies);
+      if (
+        !reply ||
+        reply.messageId !== latestMessageId ||
+        reply.conversationId !== conversation?.conversationId
+      ) {
+        return;
+      }
+      const draft = form.getValues('text');
       const submitted = submitMessage({
         text: '继续',
         overrideFiles: [],
@@ -87,29 +124,23 @@ function TaskRunBarWithContinue({
         return false;
       }
       if (draft) {
-        try {
-          setDraft({ id: String(Constants.PENDING_CONVO), value: draft });
-        } catch {
-          /* localStorage unavailable: still restore the visible form text */
-        }
-        form?.setValue('text', draft, { shouldDirty: true });
+        form.setValue('text', draft, { shouldDirty: true });
       }
-      return undefined;
-    } catch {
-      return false;
+      // useAutoSave switches both drafts to PENDING_CONVO during the
+      // stream and migrates them back after SSE clears the old keys.
+      if (composer.current.saveDrafts) {
+        // Transfer even one character: setDraft treats it as an empty edit.
+        const pending = Constants.PENDING_CONVO;
+        localStorage.setItem(LocalStorageKeys.TEXT_DRAFT + pending, encodeBase64(draft));
+        const fileIds = Array.from(composer.current.files.keys());
+        localStorage.setItem(LocalStorageKeys.FILES_DRAFT + pending, JSON.stringify(fileIds));
+      }
     } finally {
       continuingRef.current = false;
       setContinuing(false);
     }
   };
-  return (
-    <TaskRunBar
-      {...props}
-      canContinue
-      continuing={continuing}
-      onContinue={handleContinue}
-    />
-  );
+  return <TaskRunBar {...props} canContinue continuing={continuing} onContinue={handleContinue} />;
 }
 
 export function PicoChatTaskBar({
@@ -132,7 +163,8 @@ export function PicoChatTaskBar({
   const branchTail = latestMessageId
     ? (messages ?? []).find((message) => message.messageId === latestMessageId) ?? null
     : null;
-  const branchMatches = runMatchesBranchTail(ledger.run, branchTail);
+  const reply = ledger.continueKind ? replyForTask(messages, ledger.newerReplies) : null;
+  const branchMatches = runMatchesBranchTail(ledger.replyRun, branchTail, reply?.messageId);
   const runStatus = ledger.run?.status || '';
   const confirming = runStatus === 'succeeded' && ledger.eventsStatus !== 'loaded';
   const showEventsError =
@@ -177,7 +209,11 @@ export function PicoChatTaskBar({
   return (
     <>
       {canContinue ? (
-        <TaskRunBarWithContinue {...taskRunBarProps} ledger={ledger} />
+        <TaskRunBarWithContinue
+          key={`${branchTail?.conversationId}:${latestMessageId}:${ledger.run?.id}`}
+          {...taskRunBarProps}
+          ledger={ledger}
+        />
       ) : (
         <TaskRunBar {...taskRunBarProps} />
       )}

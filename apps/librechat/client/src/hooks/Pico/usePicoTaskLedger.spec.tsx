@@ -516,7 +516,7 @@ describe('usePicoTaskLedger', () => {
         });
       }
       await waitFor(() => expect(result.current.run?.id).toBe('run-delayed'));
-      expect(result.current.statusLabel).toBe('等待回复');
+      expect(result.current.statusLabel).toBe('云端运行中（关闭页面不中断）');
     } finally {
       unmount();
       jest.useRealTimers();
@@ -551,7 +551,7 @@ describe('usePicoTaskLedger', () => {
 
     try {
       await waitFor(() => expect(result.current.run?.status).toBe('running'));
-      expect(result.current.statusLabel).toBe('等待回复');
+      expect(result.current.statusLabel).toBe('云端运行中（关闭页面不中断）');
 
       await act(async () => {
         jest.advanceTimersByTime(2000);
@@ -798,7 +798,7 @@ describe('usePicoTaskLedger', () => {
 
     expect(mockedRetryRun).toHaveBeenCalledWith('run-failed');
     expect(result.current.run).toMatchObject({ id: 'run-retry', status: 'queued' });
-    expect(result.current.statusLabel).toBe('等待回复');
+    expect(result.current.statusLabel).toBe('云端运行中（关闭页面不中断）');
     unmount();
   });
 
@@ -1270,9 +1270,148 @@ describe('review round 1 fixes (#1607)', () => {
         latest_run: { id: 'run-paused', status: 'succeeded', cancel_requested: false },
       },
     ];
-    await expect(result.current.verifyContinueRun('run-paused')).resolves.toBe('stale');
+    await act(async () => {
+      await expect(result.current.verifyContinueRun('run-paused')).resolves.toBe('stale');
+    });
     await waitFor(() => expect(result.current.run?.id).toBe('run-new'));
     unmount();
   });
+});
 
+describe('continue across ledger updates (#1607)', () => {
+  const task = { id: 'task', title: '任务' };
+  const run = {
+    id: 'run',
+    task_id: task.id,
+    status: 'succeeded',
+    started_at: '2026-12-14T10:00:00',
+  };
+  const pause = {
+    id: 'end',
+    run_id: run.id,
+    seq: 2,
+    type: 'run.status',
+    payload: { status: 'succeeded', code: 'wall.stop' },
+  };
+
+  beforeEach(() => {
+    jest.useFakeTimers();
+    mockedListTasks.mockResolvedValue({ tasks: [{ ...task, latest_run: run }] });
+    mockedListRuns.mockResolvedValue({ runs: [run] });
+    mockedGetTask.mockResolvedValue({ task, artifacts: [] });
+    mockedListConvoArts.mockResolvedValue({ artifacts: [] });
+    mockedListEvents.mockResolvedValue({ events: [pause] });
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  it('confirms terminal events afresh and ignores late live events from the same run', async () => {
+    mockedListRuns.mockResolvedValue({ runs: [{ ...run, status: 'running' }] });
+    mockedListEvents.mockResolvedValue({ events: [] });
+    const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
+    await waitFor(() => expect(result.current.eventsStatus).toBe('loaded'));
+
+    let finishLive!: (value: { events: never[] }) => void;
+    mockedListEvents.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finishLive = resolve;
+      }),
+    );
+    await act(async () => result.current.refresh());
+
+    mockedListRuns.mockResolvedValue({ runs: [run] });
+    let failTerminal!: (error: Error) => void;
+    const terminal = new Promise<never>((_, reject) => {
+      failTerminal = reject;
+    });
+    mockedListEvents.mockReturnValue(terminal);
+    await act(async () => result.current.refresh());
+    expect(result.current.run?.status).toBe('succeeded');
+    expect(result.current.statusLabel).toBeNull();
+    expect(result.current.eventsStatus).toBe('loading');
+
+    await act(async () => failTerminal(new Error('502 unavailable')));
+    expect(result.current.eventsStatus).toBe('error');
+    expect(result.current.statusLabel).toBeNull();
+    mockedListEvents.mockResolvedValue({ events: [pause] });
+    await act(async () => result.current.retryEvents());
+    expect(result.current.continueKind).toBe('pause');
+    await act(async () => finishLive({ events: [] }));
+    expect(result.current.statusLabel).toBe('先停在这里 · 到了单次时长上限');
+  });
+
+  it.each([mockedListTasks, mockedListRuns, mockedGetTask])(
+    'allows another event retry after an outer request fails (#%#)',
+    async (request) => {
+      mockedListEvents.mockRejectedValue(new Error('events'));
+      const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
+      await waitFor(() => expect(result.current.eventsStatus).toBe('error'));
+      await act(async () => {
+        jest.advanceTimersByTime(2000);
+      });
+      request.mockRejectedValueOnce(new Error('502 unavailable'));
+      await act(async () => result.current.retryEvents());
+      expect(result.current.eventsStatus).toBe('error');
+      expect(result.current.eventsError).toContain('暂时不可用');
+      mockedListEvents.mockResolvedValue({ events: [pause] });
+      await act(async () => result.current.retryEvents());
+      expect(result.current.continueKind).toBe('pause');
+    },
+  );
+
+  it('selects and verifies the latest completed retry even beyond the five newest tasks', async () => {
+    const retry = { ...run, id: 'retry', task_id: 'old', started_at: '2026-12-14T11:00:00' };
+    const tasks = [
+      { ...task, latest_run: run },
+      ...Array.from({ length: 5 }, (_, i) => ({
+        id: 'upload' + i,
+        title: '附件',
+        latest_run: null,
+      })),
+      { id: 'old', title: '旧任务', latest_run: retry },
+    ];
+    mockedListTasks.mockResolvedValue({ tasks });
+    mockedListRuns.mockImplementation(async (id) => ({
+      runs: id === 'old' ? [retry] : id === task.id ? [run] : [],
+    }));
+    const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
+    await waitFor(() => expect(result.current.eventsStatus).toBe('loaded'));
+    expect(result.current.run?.id).toBe(retry.id);
+    expect(recoveryTaskCandidates(tasks, task.id, false)).toContain(tasks.at(-1));
+    await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('stale');
+    await expect(verifyLatestRunForContinue('conversation', retry)).resolves.toBe('ok');
+  });
+
+  it('rejects a stale pause when the newer terminal run belongs to an older task', async () => {
+    const retry = { ...run, id: 'retry', task_id: 'old', ended_at: '2026-12-14T11:00:00' };
+    mockedListTasks.mockResolvedValue({
+      tasks: [
+        { ...task, latest_run: run },
+        { id: 'old', title: '旧任务', latest_run: retry },
+      ],
+    });
+    await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('stale');
+  });
+
+  it('binds a retry to the original reply without reading its pause code from that reply', async () => {
+    const retry = { ...run, id: 'retry', started_at: '2026-12-14T11:00:00' };
+    mockedListRuns.mockResolvedValue({ runs: [retry, run] });
+    mockedListEvents.mockResolvedValue({
+      events: [
+        {
+          id: 'retry-created',
+          run_id: retry.id,
+          seq: 1,
+          type: 'run.retry_created',
+          payload: { source_run_id: run.id },
+        },
+        { ...pause, run_id: retry.id },
+      ],
+    });
+    const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
+    await waitFor(() => expect(result.current.continueKind).toBe('pause'));
+    expect(result.current.replyRun?.id).toBe(run.id);
+    expect(result.current.run?.id).toBe(retry.id);
+  });
 });

@@ -1,4 +1,11 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { TextDecoder, TextEncoder } from 'util';
+import { useState } from 'react';
+import { Constants, LocalStorageKeys } from 'librechat-data-provider';
+import { useAutoSave } from '~/hooks/Input/useAutoSave';
+import { clearAllDrafts, getDraft } from '~/utils/drafts';
+import { selectActiveBranchTail } from '~/utils/messages';
+import type { ExtendedFile } from '~/common';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import type { PicoLedgerState } from '~/hooks/Pico/usePicoTaskLedger';
 import TaskRunBar from '../TaskRunBar';
 import { PicoChatTaskBar, runMatchesBranchTail } from '../PicoChatChrome';
@@ -9,14 +16,19 @@ const mockGetValues = jest.fn((name: 'text') => mockFormValues[name]);
 const mockSetValue = jest.fn((name: 'text', value: string) => {
   mockFormValues[name] = value;
 });
-const mockSetDraft = jest.fn();
+let mockSaveDrafts = true;
+let mockFiles = new Map<string, ExtendedFile>();
+let mockConversationId = 'convo-1';
+let mockActiveReplyId = 'msg-tail';
+const mockFile = { file_id: 'upload', filename: '草稿.docx', bytes: 1024, size: 1024, progress: 1 };
+
+jest.mock('recoil', () => ({ useRecoilValue: () => mockSaveDrafts }));
+jest.mock('~/store', () => ({ saveDrafts: 'saveDrafts' }));
+jest.mock('~/data-provider', () => ({ useGetFiles: () => ({ data: [mockFile] }) }));
 
 jest.mock('~/utils', () => ({
+  ...jest.requireActual('~/utils/drafts'),
   cn: (...classes: Array<string | false | null | undefined>) => classes.filter(Boolean).join(' '),
-}));
-
-jest.mock('~/utils/drafts', () => ({
-  setDraft: (...args: unknown[]) => mockSetDraft(...args),
 }));
 
 jest.mock('~/components/ui/pico-icons', () => ({
@@ -28,7 +40,15 @@ jest.mock('~/hooks', () => ({
 }));
 
 jest.mock('~/Providers', () => ({
-  useOptionalChatFormContext: () => ({
+  useChatContext: () => ({
+    files: mockFiles,
+    latestMessageId: mockActiveReplyId,
+    getMessages: () => [
+      { messageId: mockActiveReplyId, conversationId: mockConversationId, isCreatedByUser: false },
+    ],
+    conversation: { conversationId: mockConversationId },
+  }),
+  useChatFormContext: () => ({
     getValues: mockGetValues,
     setValue: mockSetValue,
   }),
@@ -240,14 +260,17 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     },
     branchTail,
   ];
+  const pausedRun = {
+    id: 'run-pause',
+    task_id: 'task-1',
+    status: 'succeeded',
+    started_at: runStartedAt,
+  };
   const ledger = (overrides: Partial<PicoLedgerState> = {}): PicoLedgerState => ({
     task: null,
-    run: {
-      id: 'run-pause',
-      task_id: 'task-1',
-      status: 'succeeded',
-      started_at: runStartedAt,
-    },
+    run: pausedRun,
+    replyRun: overrides.run ?? pausedRun,
+    newerReplies: 0,
     events: [],
     artifacts: [],
     statusLabel: '先停在这里 · 到了单次时长上限',
@@ -271,7 +294,12 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     mockSubmitMessage.mockReset();
     mockGetValues.mockClear();
     mockSetValue.mockClear();
-    mockSetDraft.mockClear();
+    Object.assign(global, { TextEncoder, TextDecoder });
+    localStorage.clear();
+    mockConversationId = 'convo-1';
+    mockActiveReplyId = 'msg-tail';
+    mockFiles = new Map();
+    mockSaveDrafts = true;
     mockFormValues.text = '';
   });
 
@@ -331,11 +359,187 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     expect(mockSetValue).toHaveBeenCalledWith('text', '还没发出去的草稿', {
       shouldDirty: true,
     });
-    expect(mockSetDraft).toHaveBeenCalledWith({
-      id: expect.any(String),
-      value: '还没发出去的草稿',
-    });
+    expect(getDraft(String(Constants.PENDING_CONVO))).toBe('还没发出去的草稿');
   });
+
+  const base = {
+    isSubmitting: false,
+    waitingAsk: false,
+    canCancelTask: false,
+    messages,
+    latestMessageId: branchTail.messageId,
+  };
+
+  it.each(['pause', 'retryable'] as const)(
+    'matches only the active SSE reply without createdAt (%s)',
+    (kind) => {
+      const reply = {
+        messageId: 'regenerated',
+        parentMessageId: 'msg-user',
+        conversationId: 'convo-1',
+        isCreatedByUser: false,
+        sender: 'Pico',
+        text: '部分回复',
+      };
+      const history = [
+        { ...messages[0], parentMessageId: String(Constants.NO_PARENT) },
+        branchTail,
+        reply,
+      ];
+      const current = ledger(
+        kind === 'pause'
+          ? {}
+          : {
+              run: { ...pausedRun, status: 'failed' },
+              statusLabel: '失败',
+              continueKind: kind,
+            },
+      );
+      const view = (sibling: number) => (
+        <PicoChatTaskBar
+          {...base}
+          ledger={current}
+          messages={history}
+          latestMessageId={selectActiveBranchTail(history, 'convo-1', () => sibling)?.messageId}
+        />
+      );
+      const { rerender } = render(view(0));
+      expect(screen.getByTestId('task-continue-button')).toBeEnabled();
+      rerender(view(1));
+      expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
+    },
+  );
+
+  it('continues a ledger-only retry on its original branch', () => {
+    const source = pausedRun;
+    const retry = { ...source, id: 'retry', started_at: '2026-12-14T12:00:00Z' };
+    const current = ledger({
+      run: retry,
+      replyRun: source,
+      events: [
+        {
+          id: 'created',
+          seq: 1,
+          type: 'run.retry_created',
+          run_id: retry.id,
+          payload: { source_run_id: source.id },
+        },
+      ],
+    });
+    render(<PicoChatTaskBar {...base} ledger={current} />);
+    expect(screen.getByTestId('task-continue-button')).toBeEnabled();
+  });
+
+  it('does not transfer a retried pause to a newer sibling branch', () => {
+    const source = pausedRun;
+    const newer = { ...branchTail, messageId: 'other', createdAt: '2026-12-14T11:00:00Z' };
+    const current = ledger({
+      run: { ...source, id: 'retry', status: 'failed', started_at: '2026-12-14T12:00:00Z' },
+      replyRun: source,
+      newerReplies: 1,
+      continueKind: 'retryable',
+      statusLabel: '失败',
+    });
+    const props = { ...base, ledger: current, messages: [...messages, newer] };
+    const { rerender } = render(<PicoChatTaskBar {...props} />);
+    expect(screen.getByTestId('task-continue-button')).toBeEnabled();
+    rerender(<PicoChatTaskBar {...props} latestMessageId={newer.messageId} />);
+    expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
+  });
+
+  it.each(['conversation', 'branch', 'cache', 'run', 'unmount'])(
+    'abandons a pending verification on %s change',
+    async (change) => {
+      let finish!: (value: 'ok') => void;
+      const checking = new Promise<'ok'>((resolve) => {
+        finish = resolve;
+      });
+      const current = ledger({ verifyContinueRun: () => checking });
+      const { rerender, unmount } = render(<PicoChatTaskBar {...base} ledger={current} />);
+      fireEvent.click(screen.getByTestId('task-continue-button'));
+      if (change === 'unmount') {
+        unmount();
+      } else if (change === 'cache') {
+        mockActiveReplyId = 'changed-before-render';
+      } else {
+        if (change === 'conversation') mockConversationId = 'convo-2';
+        const tail = change === 'branch' ? { ...branchTail, messageId: 'other' } : branchTail;
+        const next = change === 'run' ? ledger({ run: { ...current.run!, id: 'other' } }) : current;
+        rerender(
+          <PicoChatTaskBar
+            {...base}
+            ledger={next}
+            latestMessageId={tail.messageId}
+            messages={[messages[0], tail]}
+          />,
+        );
+      }
+      await act(async () => finish('ok'));
+      expect(mockSubmitMessage).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [true, '下一条问题'],
+    [true, '问'],
+    [false, '下一条问题'],
+  ] as const)(
+    'preserves staged text and files through useAutoSave (enabled=%s, text=%s)',
+    async (enabled, text) => {
+      mockSaveDrafts = enabled;
+      function Composer() {
+        const [sending, setSending] = useState(false);
+        const [files, setFiles] = useState(new Map<string, ExtendedFile>());
+        mockFiles = files;
+        useAutoSave({ files, setFiles, isSubmitting: sending, conversationId: mockConversationId });
+        mockSubmitMessage.mockImplementation(() => {
+          mockFormValues.text = '';
+          setSending(true);
+        });
+        return (
+          <>
+            <button onClick={() => setFiles(new Map([[mockFile.file_id, mockFile]]))}>附件</button>
+            <PicoChatTaskBar
+              {...base}
+              ledger={ledger()}
+              isSubmitting={sending}
+              canCancelTask={sending}
+            />
+            <button
+              onClick={() => {
+                clearAllDrafts(mockConversationId);
+                setSending(false);
+              }}
+            >
+              结束
+            </button>
+          </>
+        );
+      }
+      render(<Composer />);
+      fireEvent.click(screen.getByText('附件'));
+      mockFormValues.text = text;
+      await act(async () => {
+        fireEvent.click(screen.getByTestId('task-continue-button'));
+      });
+      expect(screen.getByTestId('task-stop-button')).toBeInTheDocument();
+      expect(mockFormValues.text).toBe(text);
+      if (!enabled) expect(localStorage.length).toBe(0);
+      expect(mockFiles.has(mockFile.file_id)).toBe(true);
+      fireEvent.click(screen.getByText('结束'));
+      expect(mockFormValues.text).toBe(text);
+      expect(mockFiles.has(mockFile.file_id)).toBe(true);
+      expect(getDraft(String(Constants.PENDING_CONVO))).toBe('');
+      if (enabled) {
+        expect(getDraft(mockConversationId)).toBe(text);
+        expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + mockConversationId)).toBe(
+          '["upload"]',
+        );
+      } else {
+        expect(localStorage.length).toBe(0);
+      }
+    },
+  );
 
   it('re-verifies the latest run and does not send when the pause is stale', async () => {
     const verifyContinueRun = jest.fn().mockResolvedValue('stale');
@@ -477,28 +681,13 @@ describe('runMatchesBranchTail (#1607)', () => {
     ended_at: '2026-12-14T10:05:00',
   };
 
-  it('accepts only an assistant branch tail created at or after the run started', () => {
-    expect(
-      runMatchesBranchTail(run, {
-        messageId: 'a1',
-        isCreatedByUser: false,
-        createdAt: '2026-12-14T10:06:00Z',
-      }),
-    ).toBe(true);
-    expect(
-      runMatchesBranchTail(run, {
-        messageId: 'a-old',
-        isCreatedByUser: false,
-        createdAt: '2026-12-14T09:30:00Z',
-      }),
-    ).toBe(false);
-    expect(
-      runMatchesBranchTail(run, {
-        messageId: 'u1',
-        isCreatedByUser: true,
-        createdAt: '2026-12-14T10:06:00Z',
-      }),
-    ).toBe(false);
-    expect(runMatchesBranchTail(run, { messageId: 'no-time' })).toBe(false);
+  it('requires a matching reply ID and rejects stale persisted replies', () => {
+    const reply = { messageId: 'a1', isCreatedByUser: false };
+    expect(runMatchesBranchTail(run, reply, 'a1')).toBe(true);
+    expect(runMatchesBranchTail(run, reply, 'other')).toBe(false);
+    expect(runMatchesBranchTail(run, { ...reply, isCreatedByUser: true }, 'a1')).toBe(false);
+    expect(runMatchesBranchTail(run, { ...reply, createdAt: '2026-12-14T09:30:00Z' }, 'a1')).toBe(
+      false,
+    );
   });
 });
