@@ -94,6 +94,7 @@ def _assert_stream(response, *, waits=(), text="正常回答", failed=False, pro
         pytest.param(("正常回答",), (), id="first-success"),
         pytest.param((403, "正常回答"), (0.0,), id="switch-success"),
         pytest.param((403, 400), (0.0,), id="switch-failure"),
+        pytest.param((403, 403), (0.0,), id="no-more-candidates"),
         pytest.param((503, "正常回答"), (0.02,), id="short-wait"),
         pytest.param((503, 503, "正常回答"), (0.02, 0.03), id="two-retries"),
         pytest.param((503, 503, 503), (0.0, 0.0), id="exhausted"),
