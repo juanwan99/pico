@@ -751,12 +751,20 @@ async def _run_true_pi_once(
                 pass
 
     async def _steer_limit_warn() -> None:
+        nonlocal limit_warned
         if client is None:
             return
         try:
             await client.steer(LIMIT_WARN_STEER)
         except Exception as exc:  # noqa: BLE001 — a missed reminder never fails a run
             logger.warning("true_pi limit warn steer failed: %s", type(exc).__name__)
+            return
+        # Only Pi's acknowledgement counts across attempts. Ledger contention must
+        # not delay the drive loop's abort at the spend or wall limit.
+        limit_warned = True
+        if failover_gate is not None:
+            failover_gate.limit_warned = True
+        await emit("run.limit_warn", tag)
 
     watcher = asyncio.create_task(_watcher())
     try:
@@ -1454,7 +1462,7 @@ async def _run_true_pi_once(
 
         async def _drive(prompt_text: str, images: list[dict[str, Any]]) -> RunResult | None:
             """One prompt on the live Pi session. Returns a RunResult only on an early stop."""
-            nonlocal spend_tripped, limit_warned, limit_warn_task, spend_stop_at
+            nonlocal spend_tripped, limit_warn_task, spend_stop_at
             if spend_tripped or await _spend_exceeded():
                 spend_tripped = True
                 spend_stop_at = spend_stop_at if spend_stop_at is not None else time.time()
@@ -1626,7 +1634,11 @@ async def _run_true_pi_once(
                         spend_tripped = True
                         spend_stop_at = spend_stop_at if spend_stop_at is not None else time.time()
                         break
-                    if not limit_warned and not toolless and not state.settled:
+                    # One attempt per client, even while waiting for the steer ack.
+                    if (
+                        not limit_warned and limit_warn_task is None
+                        and not toolless and not state.settled
+                    ):
                         wall_near = (
                             deadline is not None
                             and loop.time() >= started + (deadline - started) * LIMIT_WARN_RATIO
@@ -1637,11 +1649,6 @@ async def _run_true_pi_once(
                             and spent_milli >= spend_cap * LIMIT_WARN_RATIO
                         )
                         if wall_near or spend_near:
-                            # Commit the one attempt before dispatch, even before first output.
-                            await emit("run.limit_warn", tag)
-                            limit_warned = True
-                            if failover_gate is not None:
-                                failover_gate.limit_warned = True
                             limit_warn_task = asyncio.create_task(_steer_limit_warn())
                     # Hung tool (Pi bash has no default timeout): abort the turn,
                     # then the same-session resume below asks for another way.
@@ -2357,10 +2364,6 @@ async def _run_true_pi_once(
         watcher.cancel()
         with suppress(asyncio.CancelledError):
             await watcher
-        if limit_warn_task is not None and not limit_warn_task.done():
-            limit_warn_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await limit_warn_task
         if client is not None and close_later:
             _close_in_background(client)
         elif client is not None:
@@ -2370,6 +2373,10 @@ async def _run_true_pi_once(
         if tool_server is not None:
             with suppress(Exception):
                 await tool_server.stop()
+        if limit_warn_task is not None:
+            # An ack can arrive while the client closes. Resolve it and finish
+            # recording before a backup or restart can decide to send again.
+            await limit_warn_task
 
 
 _CLOSING: set[asyncio.Task[None]] = set()

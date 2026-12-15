@@ -298,6 +298,49 @@ async def test_wall_time_80_percent_warns_once_then_wall_stops() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["wall.stop", "spend.stop"])
+async def test_limit_warning_ledger_wait_does_not_delay_abort(code: str) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    writing, release, aborted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Attempt(FakeTransport):
+        async def send(self, cmd: dict[str, Any]) -> None:
+            await super().send(cmd)
+            if cmd["type"] == "abort":
+                aborted.set()
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        if k == "run.limit_warn":
+            writing.set()
+            await release.wait()  # The ledger writer is locked past the hard stop.
+        events.append((k, p))
+
+    spend = code == "spend.stop"
+    tr = Attempt(scripted=[{"type": "agent_start"}, *(_turn(700, 100) if spend else [])])
+    run = asyncio.create_task(run_true_pi_agent(
+        prompt="long task", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+        caps=RunCaps(
+            max_seconds=2, backend_model="primary", max_millipoints=1_000 if spend else 0,
+            millipoints_for_usage=_one_milli_per_token,
+        ),
+        transport=tr,
+    ))
+    try:
+        await asyncio.wait_for(writing.wait(), timeout=5)
+        if spend:
+            for ev in _turn(150, 50):
+                await tr._event_q.put(RpcEvent(ev))
+        await asyncio.wait_for(aborted.wait(), timeout=1.5)
+    finally:
+        release.set()
+        result = await run
+    assert result.status == "succeeded"
+    _assert_stop(events, code)
+    assert [c["message"] for c in tr.sent if c["type"] == "steer"] == [LIMIT_WARN_STEER]
+    assert [k for k, _ in events].count("run.limit_warn") == 1
+
+
+@pytest.mark.asyncio
 async def test_spend_then_wall_share_one_warning_and_teacher_steer_is_separate() -> None:
     from pico_orchestrator.true_pi import steer as teacher_steer
 
@@ -760,14 +803,18 @@ async def _run_box(tmp_path: Path, run_id: str, *, emit: Any = None, is_cancelle
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("warn_on,spend_cap", [("primary", 0), ("backup", 0), ("primary", 1_000)])
+@pytest.mark.parametrize("failure,spend_cap", [
+    ("after_steer", 0), ("on_prompt", 0), ("after_steer", 1_000), ("disconnect", 1_000),
+    ("late_ack", 1_000),
+])
 async def test_limit_warning_once_across_pre_output_503_failover(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, warn_on: str, spend_cap: int,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, spend_cap: int,
 ) -> None:
     from pico_orchestrator import brain_ha
 
     events: list[tuple[str, dict[str, Any]]] = []
     attempts: list[_BoxBase] = []
+    closing = asyncio.Event()
 
     async def emit(k: str, p: dict[str, Any]) -> None:
         events.append((k, p))
@@ -781,12 +828,25 @@ async def test_limit_warning_once_across_pre_output_503_failover(
             attempts.append(self)
 
         async def send(self, cmd: dict[str, Any]) -> None:
-            await super().send(cmd)
-            # Fail before any model output, either just after the warning or before it.
-            trigger = "steer" if warn_on == "primary" else "prompt"
-            if self.model == "primary" and cmd["type"] == trigger:
+            trigger = "prompt" if failure == "on_prompt" else "steer"
+            fail = self.model == "primary" and cmd["type"] == trigger
+            if not (fail and failure == "disconnect"):
+                await super().send(cmd)
+            if fail:
                 error = {"type": "agent_end", "errorMessage": "HTTP 503"}
                 await self._event_q.put(RpcEvent(error))
+                if failure == "disconnect":
+                    raise ConnectionError("disconnected before sending steer")
+
+        async def wait_response(self, command_type: str, **kw: Any) -> dict[str, Any]:
+            if self.model == "primary" and failure == "late_ack" and command_type == "steer":
+                # Pi accepted the steer. Its ack arrives as the first connection drains.
+                await closing.wait()
+            return await super().wait_response(command_type, **kw)
+
+        async def close(self, *, kill: bool = True) -> None:
+            closing.set()
+            await super().close(kill=kill)
 
     _patch_box(monkeypatch, _StubGateway(), Attempt)
     monkeypatch.setattr(brain_ha, "brain_candidates", lambda *a, **kw: ["primary", "backup"])
@@ -802,9 +862,11 @@ async def test_limit_warning_once_across_pre_output_503_failover(
     assert result.status == "succeeded"
     _assert_stop(events, "wall.stop")
     assert any(c["type"] == "abort" for c in attempts[-1].sent)
+    warn_on = "primary" if failure in {"after_steer", "late_ack"} else "backup"
     assert [
         (tr.model, c["message"]) for tr in attempts for c in tr.sent if c["type"] == "steer"
     ] == [(warn_on, LIMIT_WARN_STEER)]
+    assert [k for k, _ in events].count("run.limit_warn") == 1
 
 
 @pytest.mark.asyncio
