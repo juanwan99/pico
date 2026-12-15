@@ -128,6 +128,10 @@ SAME_STEP_STEER = (
     "你刚才连着两次用同样的参数调了 {tool}，结果一样。"
     "别再原样重复：换个做法，或者直接交付并说明卡在哪。"
 )
+# pico#1623: at 80% of the run's single spend/wall cap, steer once to keep
+# intermediate work on disk before the hard stop.
+LIMIT_WARN_RATIO = 0.8
+LIMIT_WARN_STEER = "快到本次上限了，先把已经做好的部分存成文件，再接着做。"
 # pico#1602: Pi's overflow recovery failed, or a compaction left an empty summary.
 COMPACTION_FAIL_CODE = "context.compaction_failed"
 # pico#1604: the last reply was cut at the single-reply output limit and Pi did not retry it.
@@ -197,11 +201,15 @@ class SameStep:
         if event_type == "agent_start" or (
             event_type == "message_start" and isinstance(msg, dict) and msg.get("role") == "user"
         ):
-            if event_type == "message_start" and self.own_steer and _text_from_message(msg) == self.own_steer:
+            said = _text_from_message(msg) if event_type == "message_start" else ""
+            if event_type == "message_start" and self.own_steer and said == self.own_steer:
                 self.own_steer = ""
                 if self.awaiting_echo:
                     self.awaiting_echo = False
                     self.since_echo = 0
+                return False
+            if event_type == "message_start" and said == LIMIT_WARN_STEER:
+                # Our own 80% cap reminder echo is not new teacher input.
                 return False
             self.own_steer = ""
             self.awaiting_echo = False
@@ -695,6 +703,8 @@ async def _run_true_pi_once(
     live_key = None
     live: teacher_steer.LiveTurn | None = None
     state = continuation.state if continuation is not None else EventMapState()
+    limit_warned = bool(getattr(state, "_limit_warned", False))
+    limit_warn_task: asyncio.Task[None] | None = None
     unanswered_asks: list[str] = []
     stop = asyncio.Event()
     timed_out = asyncio.Event()
@@ -735,6 +745,14 @@ async def _run_true_pi_once(
                 await asyncio.wait_for(stop.wait(), timeout=_CANCEL_POLL)
             except TimeoutError:
                 pass
+
+    async def _steer_limit_warn() -> None:
+        if client is None:
+            return
+        try:
+            await client.steer(LIMIT_WARN_STEER)
+        except Exception as exc:  # noqa: BLE001 — a missed reminder never fails a run
+            logger.warning("true_pi limit warn steer failed: %s", type(exc).__name__)
 
     watcher = asyncio.create_task(_watcher())
     try:
@@ -1403,7 +1421,7 @@ async def _run_true_pi_once(
 
         async def _drive(prompt_text: str, images: list[dict[str, Any]]) -> RunResult | None:
             """One prompt on the live Pi session. Returns a RunResult only on an early stop."""
-            nonlocal spend_tripped
+            nonlocal spend_tripped, limit_warned, limit_warn_task
             if spend_tripped or await _spend_exceeded():
                 spend_tripped = True
                 return await _finish_spend_stop()
@@ -1562,6 +1580,20 @@ async def _run_true_pi_once(
                     if spend_tripped or await _spend_exceeded():
                         spend_tripped = True
                         break
+                    if not limit_warned and not toolless and not state.settled:
+                        wall_near = (
+                            deadline is not None
+                            and loop.time() >= started + (deadline - started) * LIMIT_WARN_RATIO
+                        )
+                        spend_near = (
+                            spend_cap > 0
+                            and (pricer is not None or tool_pricer is not None)
+                            and spent_milli >= spend_cap * LIMIT_WARN_RATIO
+                        )
+                        if wall_near or spend_near:
+                            limit_warned = True
+                            state._limit_warned = True  # type: ignore[attr-defined]
+                            limit_warn_task = asyncio.create_task(_steer_limit_warn())
                     # Hung tool (Pi bash has no default timeout): abort the turn,
                     # then the same-session resume below asks for another way.
                     if hang_limit > 0 and hung_at is None:
@@ -2269,6 +2301,10 @@ async def _run_true_pi_once(
         watcher.cancel()
         with suppress(asyncio.CancelledError):
             await watcher
+        if limit_warn_task is not None and not limit_warn_task.done():
+            limit_warn_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await limit_warn_task
         if client is not None and close_later:
             _close_in_background(client)
         elif client is not None:
