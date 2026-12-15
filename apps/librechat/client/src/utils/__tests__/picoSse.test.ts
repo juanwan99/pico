@@ -1,4 +1,4 @@
-import { splitSseEvents } from '../picoSse';
+import { picoStreamStartFailureText, splitSseEvents } from '../picoSse';
 
 describe('splitSseEvents (#1215 live pane)', () => {
   it('returns whole events and keeps the unfinished tail', () => {
@@ -15,5 +15,22 @@ describe('splitSseEvents (#1215 live pane)', () => {
   it('skips torn JSON and non-data lines', () => {
     const { events } = splitSseEvents(': comment\n\ndata: {bad\n\ndata: {"poll":true}\n\n');
     expect(events).toEqual([{ poll: true }]);
+  });
+});
+
+describe('picoStreamStartFailureText (#985)', () => {
+  it('surfaces the server error text for failed stream starts', () => {
+    expect(picoStreamStartFailureText({ message: 'failed to start' })).toBe('failed to start');
+    expect(
+      picoStreamStartFailureText('event: error\ndata: {"text":"No model spec selected"}\n\n'),
+    ).toBe('No model spec selected');
+  });
+
+  it('falls back to human copy instead of raw JSON when there is no error text', () => {
+    const fallback = '这次回复没能开始。请再发一次；若持续，请刷新页面。';
+    expect(picoStreamStartFailureText()).toBe(fallback);
+    expect(picoStreamStartFailureText('')).toBe(fallback);
+    expect(picoStreamStartFailureText({ foo: 'bar' })).toBe(fallback);
+    expect(picoStreamStartFailureText('event: error\ndata: {}\n\n')).toBe(fallback);
   });
 });

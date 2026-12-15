@@ -216,3 +216,124 @@ Batch coverage: 21/21 upstream files (4 style/build entry + 17 routing/Auth/Endp
 - `client/src/routes/picoRoutes.tsx` — Pico workbench route table (`picoWorkbenchRoutes`, 9 routes) and lazy route loaders moved out of `routes/index.tsx`.
 - `client/src/utils/__tests__/picoAuthTheme.spec.tsx` — login screen Pico theme assertions (`.pico-auth-card`, `.pico-auth-input`, no `green-500` on login button).
 - `client/src/style/pico-tokens.css` — pre-existing Pico token/selector overlay; import moved from `style.css` to `main.jsx`.
+
+---
+
+## Batch 1a-②: Messages & streams (`#1686`, Refs `#1669`)
+
+Scope paths checked against `19be8f60`:
+`client/src/hooks/Messages/`, `client/src/hooks/SSE/`, `client/src/components/Chat/Messages/`, `client/src/components/Messages/`, `client/src/components/Chat/PaneChatDock.tsx`, `client/src/hooks/Endpoint/Icons.tsx`, `client/src/hooks/Endpoint/UnknownIcon.tsx`.
+
+Batch coverage: 24/24 unique upstream files, missing 0 (6 upstream tests restored to `0/0`; 4 primary source files collapsed; 14 thin call sites retained in place). Note: the `#1686` summary says 23 upstream files, but its table enumerates 10 + 14 thin call sites = 24 distinct files (`git diff --numstat 19be8f60 6994de56` at card snapshot = `+579/-307`); all 24 are covered below.
+
+### 1. Upstream files retaining Pico call sites
+
+| Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
+| --- | --- | --- | --- |
+| `client/src/hooks/Messages/useSubmitMessage.ts` | Keeps only the overlong-input alert guard and hook wiring: calls `picoSubmitTooLongMessage`, `preparePicoSubmitText`; forwards `conversation` and `user` dependencies. | `client/src/utils/picoSubmitPrompt.ts` | `client/src/hooks/Messages/useSubmitMessage.ts` — keep the thin Pico guard/prepare calls. |
+| `client/src/components/Messages/Content/Error.tsx` | Keeps upstream typed provider error catalog; default and unknown-JSON branches call `humanizeChatErrorText` / `humanizeUnknownJsonError`. | `client/src/utils/picoChatError.ts` | Removed in v0.8.9 — carry the humanized error text helpers into the replacement renderer. |
+| `client/src/hooks/SSE/useEventHandlers.ts` | Imports `hasRealConvoTitle`, `resolveFirstTurnTitle`, `persistConvoTitle`; `getConvoTitle` delegates first-turn snippet naming, root title events persist through the helper. | `client/src/utils/picoConvoTitle.ts` | Removed in v0.8.9 — carry title naming/persistence into the replacement event handling. |
+| `client/src/hooks/SSE/useResumableSSE.ts` | Keeps thin calls to `backfillOptimisticConvoTitle` / `withOptimisticConvoTitle` and delegates stream-start failure copy to `picoStreamStartFailureText`. | `client/src/utils/picoConvoTitle.ts`, `client/src/utils/picoSse.ts` | Removed in v0.8.9 — carry stream-start failure copy and optimistic title backfill into the replacement SSE hook. |
+
+### 2. Thin Pico call sites left in place (re-apply by table in 1b)
+
+| Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
+| --- | --- | --- | --- |
+| `client/src/components/Chat/Messages/HoverButtons.tsx` | Keeps copy + user-edit buttons on normal messages and the error-message retry branch (`error === true` → `regenerateEnabled` regenerate button); removes voice, fork, feedback, normal-message regenerate and continue controls (`+4/-113`). | — (in place) | Moved/removed in v0.8.9 — re-apply slim button set and keep the error-message regenerate retry branch. |
+| `client/src/components/Chat/Messages/Content/ContentParts.tsx` | Renders `PicoThinkingChain` (`collectThinkText`), skips `THINK` parts in the product column, and shows the chain for the latest turn (`+20/-4`). | `client/src/components/Chat/Messages/PicoThinkingChain.tsx`, `client/src/utils/picoThinking.ts` | Moved/removed in v0.8.9 — re-apply thinking-chain slot and THINK filtering. |
+| `client/src/components/Chat/Messages/Content/MessageContent.tsx` | Filters user-visible text through `stripPicoControlMarkers` (`isCreatedByUser` only) before rendering Markdown/MarkdownLite/plain text, so Pico ledger/workspace control markers never show in user bubbles. | `client/src/utils/picoControlMarkers.ts` | Moved/removed in v0.8.9 — re-apply user-message control-marker filtering in the replacement renderer. |
+| `client/src/components/Chat/Messages/Content/markdownConfig.ts` | Imports `katex/dist/katex.min.css` and `copy-tex.js` (`+2/-0`). | — (in place) | Moved/removed in v0.8.9 — re-apply KaTeX imports where markdown config lives. |
+| `client/src/components/Chat/Messages/MessageIcon.tsx` | AI messages render `WeiyujiMark` (微与积), user messages render upstream `Icon` (`+15/-19`). | `client/src/components/Endpoints/WeiyujiMark.tsx` | Moved/removed in v0.8.9 — re-apply 微与积 AI avatar override. |
+| `client/src/components/Chat/Messages/Message.tsx` | Renders `<TurnPointsFooter>` under `MessageRender`. | `client/src/components/Chat/TurnPointsFooter.tsx` | Moved/removed in v0.8.9 — re-apply turnover points footer slot. |
+| `client/src/components/Chat/Messages/MessageParts.tsx` | Renders `<TurnPointsFooter>` and drops `overflow-hidden` on the avatar wrapper (`+3/-1`). | `client/src/components/Chat/TurnPointsFooter.tsx` | Moved/removed in v0.8.9 — re-apply footer and avatar wrapper class. |
+| `client/src/components/Chat/Messages/ui/MessageRender.tsx` | Drops `fontSizeAtom`, moves timestamp/label to `sr-only` header, uses `pico-type-body` content class (`+4/-7`). | `client/src/style/pico-workbench.css` | Moved/removed in v0.8.9 — re-apply header dedupe and Pico body typography class. |
+| `client/src/components/Chat/Messages/SearchMessage.tsx` | Assistant label passes through `picoAssistantLabel` (`+2/-1`). | `client/src/utils/picoFace.ts` | Moved/removed in v0.8.9 — re-apply Pico assistant label. |
+| `client/src/components/Messages/MessageContent.tsx` | Renders `<TurnPointsFooter>` under `ContentRender` (`+5/-0`). | `client/src/components/Chat/TurnPointsFooter.tsx` | Moved/removed in v0.8.9 — re-apply turnover points footer slot. |
+| `client/src/components/Messages/ContentRender.tsx` | Drops `overflow-hidden` on the avatar wrapper (`+1/-1`). | — (in place) | Moved/removed in v0.8.9 — re-apply avatar wrapper class. |
+| `client/src/hooks/Messages/useMessageActions.tsx` | Agent/assistant/sender labels pass through `picoAssistantLabel` (`+4/-3`). | `client/src/utils/picoFace.ts` | Moved/removed in v0.8.9 — re-apply Pico assistant label mapping. |
+| `client/src/hooks/Endpoint/Icons.tsx` | OpenAI / Azure endpoint icons map to `WeiyujiIcon` (`WeiyujiMark`) (`+7/-4`). | `client/src/components/Endpoints/WeiyujiMark.tsx` | Moved/removed in v0.8.9 — re-apply Weiyuji brand icon mapping. |
+| `client/src/hooks/Endpoint/UnknownIcon.tsx` | OpenAI asset maps to `assets/weiyuji-mark.svg` (`+1/-1`). | `client/src/components/Endpoints/WeiyujiMark.tsx` | Moved/removed in v0.8.9 — re-apply Weiyuji asset path. |
+
+### 3. Upstream files restored to `19be8f60` verbatim (`0/0` diff)
+
+| Upstream file (`apps/librechat/...`) | Reason restored | Upstream v0.8.9 notes |
+| --- | --- | --- |
+| `client/src/hooks/Messages/__tests__/useSubmitMessage.spec.ts` | 6 Pico project-context / Pico-User / stale-project cases + overlong check moved to `client/src/utils/__tests__/picoSubmitPrompt.spec.ts`; restored suite green. | Keep upstream verbatim on 1b upgrade. |
+| `client/src/components/Messages/Content/__tests__/Error.spec.tsx` | `#1627` Pico interrupted-reply cases split into `client/src/utils/__tests__/picoChatError.spec.ts` (pure copy) and `client/src/components/Messages/Content/__tests__/Error.pico.spec.tsx` (component render); restored suite green. | Keep upstream verbatim on 1b upgrade. |
+| `client/src/hooks/SSE/__tests__/useEventHandlers.spec.ts` | 2 `getConvoTitle` cases moved to `client/src/utils/__tests__/picoConvoTitle.test.ts`; restored suite green. | Keep upstream verbatim on 1b upgrade. |
+| `client/src/hooks/SSE/__tests__/useResumableSSE.spec.ts` | Failed stream-start copy assertion moved to `client/src/utils/__tests__/picoSse.test.ts`. Conflict case: upstream asserts `text: JSON.stringify({ message: 'failed to start' })`, while Pico intentionally paints `'failed to start'` (no raw JSON); restored upstream suite is 38/39 with that one conflict assertion failing. | Keep upstream verbatim on 1b upgrade; preserve Pico humanized copy in Pico tests. |
+| `client/src/components/Chat/Messages/__tests__/MessageIcon.render.test.tsx` | 4 Pico 微与积 / avatar cases moved to `client/src/utils/__tests__/picoMessageIcon.spec.tsx`. Conflict cases: all 9 upstream render-cycle cases fail because Pico AI messages render `WeiyujiMark` (and the upstream `~/utils` mock lacks `cn`). | Keep upstream verbatim on 1b upgrade; preserve Pico avatar cases in Pico tests. |
+| `client/src/components/Chat/Messages/Content/__tests__/ContentParts.test.tsx` | 2 thinking-chain / THINK-column cases moved to `client/src/utils/__tests__/picoContentParts.spec.tsx`; restored suite green. | Keep upstream verbatim on 1b upgrade. |
+
+### 4. Pico-owned files in this area (not upstream)
+
+- `client/src/utils/picoSubmitPrompt.ts` — Project context prefix/bindings, secret-like binding filter, overlong input message (100000 chars), pending-convo binding, and Pico-User/workspace/expert prefix concatenation (keeps workspace prefix logic in lockstep with `WorkspaceSelector` without importing the component into the prompt hook path).
+- `client/src/utils/picoChatError.ts` — `humanizeChatErrorText` and `humanizeUnknownJsonError` (including `#1627` interrupted stream copy and unknown JSON field humanizing).
+- `client/src/utils/picoConvoTitle.ts` — existing title helpers extended with `hasRealConvoTitle`, `resolveFirstTurnTitle`, `persistConvoTitle`, `backfillOptimisticConvoTitle`, `withOptimisticConvoTitle`.
+- `client/src/utils/picoSse.ts` — existing `splitSseEvents` extended with stream-start error parsing/fallback (`STREAM_START_FAILURE_TEXT`, `picoStreamStartFailureText`).
+- `client/src/components/Chat/PaneChatDock.tsx` — existing Pico-owned dock now imports `humanizeChatErrorText` from `~/utils/picoChatError` instead of the v0.8.9-removed upstream `Messages/Content/Error` path.
+- Tests: `client/src/utils/__tests__/picoSubmitPrompt.spec.ts`, `client/src/utils/__tests__/picoChatError.spec.ts`, `client/src/components/Messages/Content/__tests__/Error.pico.spec.tsx`, `client/src/utils/__tests__/picoMessageIcon.spec.tsx`, `client/src/utils/__tests__/picoContentParts.spec.tsx`, plus migrated cases in `client/src/utils/__tests__/picoConvoTitle.test.ts` and `client/src/utils/__tests__/picoSse.test.ts`.
+
+---
+
+## Batch 1a-⑤a: Server API, shared packages & root config/E2E (`#1687`, Refs `#1669`)
+
+Scope paths checked against `19be8f60`:
+`api/`, `packages/`, `e2e/specs/mock/conversation-management.spec.ts`, `.env.example`, `package.json`, `client/package.json`.
+
+Batch coverage: 31/31 upstream files (11 `api/` + 16 `packages/` + 4 root/E2E). Runtime behavior unchanged.
+
+### 1. Upstream files restored to `19be8f60` verbatim (`0/0` diff)
+
+| Upstream file (`apps/librechat/...`) | Reason restored | Upstream v0.8.9 notes |
+| --- | --- | --- |
+| `api/server/services/AuthService.spec.js` | Two `sameSite` cookie tests moved to `api/server/services/AuthService.picoSso.spec.js`. | Keep upstream verbatim on 1b upgrade; re-apply Pico SSO cookie assertions in the Pico spec. |
+| `packages/api/src/utils/env.spec.ts` | Three Pico membership/`PICO_MEMBERSHIP_ID` tests moved to `packages/api/src/utils/picoMembership.spec.ts`. | Keep upstream verbatim on 1b upgrade. |
+| `packages/api/src/endpoints/openai/llm.spec.ts` | Two `pico_plan` tests moved to `packages/api/src/endpoints/openai/llm.picoPlan.spec.ts`. | Keep upstream verbatim on 1b upgrade. |
+| `packages/api/src/utils/files.spec.ts` | Chinese Pico ledger upload-error test moved to `packages/api/src/utils/picoUploadErrors.spec.ts`. | Keep upstream verbatim on 1b upgrade. |
+| `e2e/specs/mock/conversation-management.spec.ts` | H1-H3 conversation-menu Pico test moved to `e2e/specs/mock/pico-conversation-menu.spec.ts`. | Keep upstream verbatim on 1b upgrade. |
+
+### 2. Upstream files retaining Pico call sites / minimal mock
+
+| Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
+| --- | --- | --- | --- |
+| `api/server/controllers/agents/client.js` | Imports `runPicoSteerStream` and wraps `run.processStream(...)` in it (`+8/-5`); `forwardSteersToPico` moved out. | `api/server/services/picoSteer.js` | `api/server/controllers/agents/client.js` — keep the one-line import and stream wrapper. |
+| `api/server/services/Files/process.js` | Imports `ingestComposerUpload` from `./picoOfficeIngest` and calls it at both composer upload entry points (`+3/-0`); helper moved out. | `api/server/services/Files/picoOfficeIngest.js` | `api/server/services/Files/process.js` — keep both call sites. |
+| `api/server/services/Files/process.spec.js` | Retains only the 4-line `jest.mock('./picoOfficeIngest', () => ({ ingestComposerUpload: jest.fn().mockResolvedValue(null) }))` block; Pico test moved to `process.picoIngest.spec.js`. Mock is required because upstream upload tests use fake file paths that would otherwise reach `picoOfficeIngest` and fail. | `api/server/services/Files/process.picoIngest.spec.js` | Keep the minimal mock if upstream specs still exercise fake upload paths. |
+| `api/server/services/AuthService.js` | `setAuthTokens` accepts optional `{ sameSite: 'lax' \| 'strict' }` and uses it for `refreshToken` / `token_provider` cookies (`+8/-3`). Source-locked by `tests/unit/test_edu_sso_firsthop.py` (`options.sameSite === 'lax' ? 'lax' : 'strict'`). | — (in place) | `api/server/services/AuthService.js` — keep the SameSite option and default `strict`. |
+| `api/server/controllers/agents/steer.js` | On `202`, calls `forwardPicoSteers(req.body.conversationId)` after sending the queued response. | `api/server/services/picoSteer.js` | `api/server/controllers/agents/steer.js` — keep the 202 forward hook. |
+| `api/server/index.js` | Seeds the Pico demo user, mounts `picoChatSizeLimit` on `/api/agents/chat` and `/api/ask`, mounts `/api/pico` and `/p` public root. | `api/server/services/picoSeedDemoUser.js`, `api/server/middleware/picoChatSizeLimit.js`, `api/server/routes/pico.js` | `api/server/index.js` — preserve Pico startup seed, size-limit mount and routes. |
+| `api/server/routes/auth.js` | Adds public `GET /edu-sso` route via `eduSsoController`. | `api/server/routes/eduSso.js` | `api/server/routes/auth.js` — keep the public SSO first-hop route. |
+| `api/server/routes/index.js` | Re-exports `pico` routes module. | `api/server/routes/pico.js` | `api/server/routes/index.js` — keep the `pico` export. |
+| `api/server/routes/agents/chat.js` | Retains the route-level `picoChatSizeLimit` mount after `const router = express.Router()` (`+2/-0`). `api/server/index.js` mounts the same middleware before routers, but `api/server/experimental.js` also mounts the chat routes without that server-level mount; keeping the route-level mount preserves the 413 limit on both entry points. | — (in place) | `api/server/routes/agents/chat.js` — keep the route-level size-limit mount for `experimental.js` parity. |
+| `api/server/utils/fallback.js` | Expands static-asset extension list to document/archive/media suffixes so stale attachment URLs 404 instead of returning SPA `index.html`. | — (in place) | `api/server/utils/fallback.js` — preserve the extended 404 extension list. |
+| `packages/api/src/utils/env.ts` | Imports `picoMembershipFields` / `replacePicoMembershipPlaceholder` and re-exports `picoMembershipFromUser` for compatibility; `createSafeUser` keeps validated `eduId`/`eduSchoolId`, `processSingleValue` resolves `{{PICO_MEMBERSHIP_ID}}` (`+18/-4`). | `packages/api/src/utils/picoMembership.ts` | `packages/api/src/utils/env.ts` — keep the re-export and safe-user/placeholder hooks. |
+| `packages/api/src/endpoints/openai/llm.ts` | Strips `pico_plan` from constructor options and forwards it only through `modelKwargs` when `true` (`+11/-1`). | — (in place) | `packages/api/src/endpoints/openai/llm.ts` — keep `pico_plan` as extra-body model kwarg. |
+| `packages/api/src/utils/files.ts` | Adds Chinese Pico ledger error phrases to `USER_FACING_UPLOAD_ERRORS` (`+4/-0`). | `api/server/services/Files/picoOfficeIngest.js` (message producer) | `packages/api/src/utils/files.ts` — keep Pico ledger error phrases user-facing. |
+| `packages/data-provider/src/createPayload.ts` | Imports `picoSkillMarker` from `./picoSkillMarker` and prepends the marker to string payload text (`+5/-0`); 19-line helper moved out. | `packages/data-provider/src/picoSkillMarker.ts` | `packages/data-provider/src/createPayload.ts` — keep the marker import and prepend call. |
+| `packages/data-provider/src/config.ts` | Adds `'pico'` to `visionModels` (`+1/-0`). | — (in place) | `packages/data-provider/src/config.ts` — keep `pico` recognized as vision model. |
+| `packages/data-provider/src/schemas.ts` | Adds `pico_plan` to `tConversationSchema`, `tQueryParamsSchema` and `openAIBaseSchema` (`+5/-0`). | — (in place) | `packages/data-provider/src/schemas.ts` — keep `pico_plan` optional turn-scoped flag. |
+| `packages/data-schemas/src/schema/user.ts` | Adds `eduId` / `eduSchoolId` fields and partial unique index on `eduId` (`+11/-0`). | — (in place) | `packages/data-schemas/src/schema/user.ts` — keep Pico SSO tenant keys/index. |
+| `packages/data-schemas/src/types/user.ts` | Adds `eduId?: string` / `eduSchoolId?: string` to `IUser` (`+2/-0`). | — (in place) | `packages/data-schemas/src/types/user.ts` — keep the interface fields. |
+| `packages/client/src/components/DataTable/DataTable.tsx` | Adds optional `manualSorting` / `emptyState`, client-side sorted row model and `TableDataRow` choice (`+15/-9`). | — (in place) | `packages/client/src/components/DataTable/DataTable.tsx` — preserve manualSorting/emptyState behavior. |
+| `packages/client/src/components/DataTable/DataTable.types.ts` | Adds optional `manualSorting` / `emptyState` props (`+2/-0`). | — (in place) | `packages/client/src/components/DataTable/DataTable.types.ts` — keep the optional props. |
+| `packages/client/src/components/DataTable/DataTableComponents.tsx` | Exports `TableDataRow` alongside `MemoizedTableRow` (`+2/-2`). | — (in place) | `packages/client/src/components/DataTable/DataTableComponents.tsx` — keep the exported non-memo row. |
+| `packages/client/src/components/DropdownPopup.tsx` | Adds `data-testid={item.id}` on menu items (`+1/-0`). | — (in place) | `packages/client/src/components/DropdownPopup.tsx` — keep the test-id hook. |
+| `packages/client/src/components/index.ts` | Exports `DataTable as DataTableV2` and `TableColumn` (`+1/-0`). | — (in place) | `packages/client/src/components/index.ts` — keep the `DataTableV2` export. |
+| `.env.example` | Local preview defaults to `MONGO_URI` port `27117` (`+1/-1`). Compose uses `27017`. | — (in place) | `.env.example` — preserve the local preview default. |
+| `package.json` | Adds Pico runtime dependencies (`@opentelemetry/sdk-node`, `@react-spring/web`, `react-window`, `winston-daily-rotate-file`) (`+6/-0`). | — (in place) | `package.json` — preserve the runtime dependencies (lockfiles untouched in 1a). |
+| `client/package.json` | Adds `@vitejs/plugin-legacy` and pins `vite` to `~8.1.6` (`+2/-1`). | — (in place) | `client/package.json` — preserve the legacy build dependencies (lockfiles untouched in 1a). |
+
+### 3. Pico-owned files in this area (not upstream)
+
+- `api/server/services/picoSteer.js` — owns `forwardSteersToPico` and `runPicoSteerStream` (steer forwarder + stream register/unregister) alongside the existing steer helpers.
+- `api/server/services/Files/picoOfficeIngest.js` — owns `ingestComposerUpload` alongside ledger ingest; upstream `process.js` only calls the exported helper.
+- `packages/api/src/utils/picoMembership.ts` — `picoMembershipFromUser`, `picoMembershipFields` and `replacePicoMembershipPlaceholder`; `env.ts` re-exports `picoMembershipFromUser` for compatibility.
+- `packages/data-provider/src/picoSkillMarker.ts` — `picoSkillMarker` manual-skill marker builder moved out of `createPayload.ts`.
+- Tests: `api/server/services/AuthService.picoSso.spec.js`, `api/server/services/Files/process.picoIngest.spec.js`, `packages/api/src/utils/picoMembership.spec.ts`, `packages/api/src/endpoints/openai/llm.picoPlan.spec.ts`, `packages/api/src/utils/picoUploadErrors.spec.ts`, `packages/data-provider/specs/picoSkillMarker.spec.ts`, `e2e/specs/mock/pico-conversation-menu.spec.ts`.
+
+### 4. Audit notes
+
+- **`picoChatSizeLimit` entrypoints**: `api/server/index.js` mounts `picoChatSizeLimit` before routers, but `api/server/experimental.js` also mounts the chat routes without that server-level mount. The route-level mount in `api/server/routes/agents/chat.js` is kept (`+2/-0`) so both entry points enforce the 413 limit.
+- **`process.spec.js` minimal mock**: upstream tests pass fake upload paths; without mocking `picoOfficeIngest.ingestComposerUpload`, those paths would reach ledger ingest and fail. The 4-line mock is kept in the upstream spec; the Pico test lives in `process.picoIngest.spec.js`.
+- **`AuthService.js` source lock**: `tests/unit/test_edu_sso_firsthop.py` pins the literal `options.sameSite === 'lax' ? 'lax' : 'strict'`; the implementation stays upstream-adjacent in place.
