@@ -45,8 +45,8 @@ _EL_JS = (
     "(s=>`${s.innerText||''} ${s.value||''} ${g(s,'aria-label')}`).join(' ').slice(0,200):'',text:"
     "[h.innerText,v,g(h,'aria-label'),g(e,'aria-label'),g(h,'title'),g(e,'title'),g(e,'name'),lb]"
     ".filter(Boolean).join(' ').slice(0,200),inside_editable:!!e.isContentEditable&&!e.hasAttribute"
-    "('contenteditable'),frame_url:(()=>{try{return String(e.ownerDocument.location.href||'')}"
-    "catch(_){return ''}})()};}")
+    "('contenteditable'),frame_url:(()=>{try{return String(e.tagName==='IFRAME'?e.contentWindow."
+    "location.href:e.ownerDocument.location.href||'')}catch(_){return String(e.src||'')}})()};}")
 _ACTIVE_JS = (
     "()=>{let e=document.activeElement;try{while(e&&e.tagName==='IFRAME'&&e.contentDocument&&e."
     f"contentDocument.activeElement)e=e.contentDocument.activeElement;}}catch(_){{}}"
@@ -95,6 +95,7 @@ class ExternalBrowserPage:
         self.stop_reason = self.pending_dialog = self._stamp = self._page = None
         self._disconnected, self._needs_reread, self._waiting_reason = False, False, ""
         self._dialogs, self._typed, self.refs, self.page_token = [], [], _b.RefBook(), 0
+        self._pws: list[str] = []
         self._ctxs, self._watched, self._nav = set(), set(), {}
         self._inflight, self._bg, self._interrupt = set(), set(), asyncio.Event()
         self._open_pages()
@@ -135,6 +136,7 @@ class ExternalBrowserPage:
     def _on_dialog(self, d: Any) -> None:
         # Leave modal dialog pending for the teacher: never accept() or dismiss() (B09).
         k, m = str(getattr(d, "type", "") or "dialog"), str(getattr(d, "message", "") or "").strip()
+        m = self._redact(m)
         self.pending_dialog = note = f"{k}: {m[:_b.DIALOG_NOTE_MAX]}" if m else k
         self._dialogs.append(note)
         if self.state != "stopped":
@@ -166,6 +168,16 @@ class ExternalBrowserPage:
             raise self._wait_human(f"{source}：{self._origins.current or '未知'} → {origin}")
         self._origins.current = origin
         return origin
+    def _check_frame(self, info: dict[str, Any]) -> None:
+        if (url := info.get("frame_url")) is None:
+            return
+        origin = _g.origin_of(url) if isinstance(url, str) else None
+        if not origin or not self._origins.is_allowed(origin):
+            raise self._wait_human(
+                f"元素位于未授权来源：{origin}" if origin else "无法确认元素所在来源")
+    def _redact(self, text: str, extra: Any = ()) -> str:
+        v = [x for x in (*self._pws, *self._typed, *map(str, extra or ())) if x]
+        return _b.mask_secret_values(str(text), sorted(set(v), key=len, reverse=True))
     def authorize_origin(self, origin: str) -> str:
         self._guard()
         return self._origins.authorize(origin)
@@ -241,7 +253,9 @@ class ExternalBrowserPage:
         except ToolError:
             raise
         except Exception as exc:
-            d = _b.mask_secret_values(str(exc), list(sec)) if sec else str(exc)
+            if page and not page.is_closed() and self.state == "acting":
+                self._check_origin(str(page.url or ""), source="动作后页面跳转到未授权来源")
+            d = self._redact(str(exc), sec)
             raise _eb("action_failed", f"{err}：{d}" if err else d) from exc
         finally:
             self._inflight.discard(op)
@@ -257,13 +271,7 @@ class ExternalBrowserPage:
         try:
             raw = await (loc := page.locator(f"aria-ref={token}")).evaluate(_EL_JS, timeout=5_000)
             info = dict(raw) if isinstance(raw, dict) else {}
-            frame_url = info.get("frame_url")
-            if frame_url is not None:
-                frame_origin = _g.origin_of(frame_url)
-                if not isinstance(frame_url, str) or not frame_origin:
-                    raise self._wait_human("无法确认元素所在来源")
-                if not self._origins.is_allowed(frame_origin):
-                    raise self._wait_human(f"元素位于未授权来源：{frame_origin}")
+            self._check_frame(info)
             return page, loc, info
         except Exception as exc:
             if isinstance(exc, ToolError):
@@ -282,7 +290,7 @@ class ExternalBrowserPage:
 
     def take_dialogs(self) -> list[str]:
         out, self._dialogs = self._dialogs, []
-        return out
+        return [self._redact(note) for note in out]
     async def title(self) -> str:
         self._guard()
         return await self._ptitle(self._page, 2.0)
@@ -300,6 +308,7 @@ class ExternalBrowserPage:
             raise _eb("snapshot_failed", "未能生成外部页面快照") from exc
         pws = [str(v) for f in (getattr(page, "frames", None) or ())
                for v in (await self._try(f.evaluate(_PW_JS), 1.5, []) or []) if v]
+        self._pws = list(dict.fromkeys([*self._pws, *pws]))
         text = _b.mask_typed_box_values(_b.mask_secret_values(text, pws), self._typed)
         text = _g.wrap_untrusted(origin, text, _b.SNAPSHOT_MAX_CHARS)
         seq = int(await self._try(page.evaluate(_WATCH_JS, None), 1.5, 0) or 0)
@@ -335,7 +344,8 @@ class ExternalBrowserPage:
         self._last_url = validate_external_url(str(page.url or ""))
     async def navigate_back(self) -> None:
         page, before = self._guard(True), str(self._page.url or "")
-        res = await self._run(page.go_back(**_NAV), page, "返回失败")
+        res = await self._run(page.go_back(wait_until="commit", timeout=30_000),
+                              page, "返回失败")
         if res is None and str(page.url or "") == before:
             raise _eb("action_failed", "这个标签页没有上一页")
         self._stamp = None
@@ -394,11 +404,15 @@ class ExternalBrowserPage:
         if not token or len(token) > 32:
             raise ToolError("tool.invalid_arguments", "key 必须是按键名，例如 Enter / Tab")
         await self._verify_stamp(page, False)
+        el = await self._try(page.evaluate(_ACTIVE_JS), 2.0, _EVAL_ERR)
+        if el is _EVAL_ERR:
+            raise _eb("page_changed", "无法确认当前焦点控件，请先重读 snapshot()")
+        if isinstance(el, dict):
+            self._check_frame(el)
         if (low := token.lower()) in {"enter", "return", " ", "space"}:
-            if (el := await self._try(page.evaluate(_ACTIVE_JS), 2.0, _EVAL_ERR)) is _EVAL_ERR:
-                raise _eb("page_changed", "无法确认当前焦点控件，请先重读 snapshot()")
-            if step := (high_risk_submit(el) if low in {"enter", "return"}
-                        else high_risk_control(el) if isinstance(el, dict) else None):
+            step = (high_risk_submit(el) if low in {"enter", "return"}
+                    else high_risk_control(el) if isinstance(el, dict) else None)
+            if step:
                 raise self._wait_human(step)
         await self._run(page.keyboard.press(token), page, "按键失败")
     async def wait_for(self, *, text: str = "", text_gone: str = "", seconds: float = 0.0) -> None:
@@ -415,6 +429,8 @@ class ExternalBrowserPage:
             raise self._wait_human("上传本地文件")
         payload = _g.upload_payload(files)
         page, loc, info = await self._prepare_ref(ref)
+        if step := high_risk_control(info):
+            raise self._wait_human(step)
         tag = str(info.get("tag") or "").upper()
         kind = str(info.get("type") or "").lower()
         role = str(info.get("role") or "").lower()
@@ -447,7 +463,7 @@ class ExternalBrowserPage:
         if not page or page.is_closed():
             raise _eb("no_page", "当前浏览器没有可操作的网页标签")
         if self.pending_dialog:
-            raise ToolError(HUMAN_REQUIRED_CODE, f"页面弹窗（{self.pending_dialog}），留给老师处理。")
+            raise ToolError(HUMAN_REQUIRED_CODE, f"页面弹窗（{self.pending_dialog}），交给老师。")
         self._check_origin(str(page.url or ""), source="截图来源变化")
         boxes, dpr = await _g.collect_password_boxes(page)
         png = await _g.capture_png(page)

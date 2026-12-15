@@ -12,7 +12,12 @@ import pytest
 from pico_orchestrator.gateway import ToolError
 from PIL import Image
 from sandbox_worker import external_browser_guard as guard
-from sandbox_worker.browser import HUMAN_REQUIRED_CODE, UPLOAD_MAX_BYTES, UPLOAD_MAX_FILES
+from sandbox_worker.browser import (
+    HUMAN_REQUIRED_CODE,
+    SECRET_MASK,
+    UPLOAD_MAX_BYTES,
+    UPLOAD_MAX_FILES,
+)
 from sandbox_worker.external_browser import ExternalBrowserPage
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -258,3 +263,91 @@ async def test_page_screenshot_masks_passwords_and_fails_closed_before_capture(
     with pytest.raises(ToolError) as err:
         await ext2.screenshot_png()
     assert err.value.code == guard.SCREENSHOT_FAILED
+
+
+@pytest.mark.asyncio
+async def test_page_upload_high_risk_non_file_control_hands_off_before_action() -> None:
+    page = base.FakePage("http://intranet.test/form")
+    page.elements["e9"] = {"tag": "BUTTON", "type": "button", "text": "发送"}
+    ext = ExternalBrowserPage(base.FakeBrowser([base.FakeContext([page])]), allow_upload=True)
+    await ext.snapshot()
+    ext.begin_control()
+    with pytest.raises(ToolError) as err:
+        await ext.upload_files("e9", [("a.txt", "text/plain", b"abc")])
+    assert err.value.code == HUMAN_REQUIRED_CODE
+    assert ext.state == "waiting_human"
+    assert page.actions == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["Enter", "Tab"])
+async def test_page_keyboard_rechecks_focused_cross_origin_frame_origin(key: str) -> None:
+    ext, _browser, _ctx, page = base._make_ext()
+    page.active_info = {
+        "tag": "BUTTON",
+        "type": "button",
+        "text": "普通按钮",
+        "frame_url": "http://other.test/frame",
+    }
+    await ext.snapshot()
+    ext.begin_control()
+    with pytest.raises(ToolError) as err:
+        await ext.press_key(key)
+    assert err.value.code == HUMAN_REQUIRED_CODE
+    assert ext.state == "waiting_human"
+    assert not [a for a in page.actions if a[0] == "key"]
+    ext.authorize_origin("http://other.test")
+    ext.resume_after_human()
+    await ext.snapshot()
+    await ext.press_key(key)
+    assert ("key", key) in page.actions
+
+
+@pytest.mark.asyncio
+async def test_page_navigate_back_checks_origin_after_navigation_error() -> None:
+    ext, _browser, _ctx, page = base._make_ext()
+    await ext.snapshot()
+    ext.begin_control()
+
+    async def back_then_timeout(**_kwargs: Any) -> object:
+        page.url = "http://other.test/prev"
+        page.emit("framenavigated", page.main_frame)
+        raise RuntimeError("navigation wait timed out")
+
+    page.go_back = back_then_timeout  # type: ignore[method-assign]
+    with pytest.raises(ToolError) as err:
+        await ext.navigate_back()
+    assert err.value.code == HUMAN_REQUIRED_CODE
+    assert ext.state == "waiting_human"
+    assert page.url == "http://other.test/prev"
+
+
+@pytest.mark.asyncio
+async def test_page_dialog_outputs_mask_password_values_until_resume() -> None:
+    ext, _browser, _ctx, page = base._make_ext()
+    secret = "SynthPass-1691!"
+    page.passwords = [secret]
+    page.snapshot_text = (
+        f'- textbox "密码" [ref=e1]: {secret}\n'
+        '- button "普通按钮" [ref=e2]'
+    )
+    snap = await ext.snapshot()
+    assert secret not in snap and SECRET_MASK in snap
+    ext.begin_control()
+    dialog = base.FakeDialog("confirm", f"确认提交密码 {secret} 吗？")
+
+    async def trigger() -> None:
+        page.emit("dialog", dialog)
+
+    page.click_hooks["e2"] = trigger
+    with pytest.raises(ToolError) as err:
+        await ext.click_ref("e2")
+    assert err.value.code == HUMAN_REQUIRED_CODE
+    assert ext.state == "waiting_human"
+    assert secret not in str(err.value)
+    assert secret not in (ext.pending_dialog or "")
+    assert all(secret not in note for note in ext.take_dialogs())
+    assert secret not in await ext.snapshot()
+    with pytest.raises(ToolError) as waiting_err:
+        await ext.click_ref("e2")
+    assert secret not in str(waiting_err.value)

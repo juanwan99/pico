@@ -158,14 +158,35 @@ class _SiteHandler(BaseHTTPRequestHandler):
         elif parts.path == "/frames":
             other = query.get("other", [""])[0]
             cross = (
-                f"<iframe id='cross-frame' src='{other}/frame?label=%E8%B7%A8%E5%9F%9F%E5%B8%A7%E6%8C%89%E9%92%AE'></iframe>"
+                "<iframe id='cross-frame' src='"
+                f"{other}/frame?label=%E8%B7%A8%E5%9F%9F%E5%B8%A7%E6%8C%89%E9%92%AE"
+                "'></iframe>"
                 if other else ""
             )
             body = (
-                "<!doctype html><html><head><meta charset='utf-8'><title>帧测试页</title></head><body>"
+                "<!doctype html><html><head><meta charset='utf-8'>"
+                "<title>帧测试页</title></head><body>"
                 "<h1>帧测试</h1>"
-                "<iframe id='same-frame' src='/frame?label=%E5%90%8C%E6%BA%90%E5%B8%A7%E6%8C%89%E9%92%AE'></iframe>"
+                "<iframe id='same-frame' src='"
+                "/frame?label=%E5%90%8C%E6%BA%90%E5%B8%A7%E6%8C%89%E9%92%AE"
+                "'></iframe>"
                 f"{cross}</body></html>"
+            )
+        elif parts.path == "/scaled-frames":
+            body = (
+                "<!doctype html><html><head><meta charset='utf-8'>"
+                "<title>缩放帧测试页</title></head><body>"
+                "<iframe src='/frame-password' style='display:block;width:360px;"
+                "height:240px;border:3px solid #000;transform:scale(0.5);"
+                "transform-origin:0 0'></iframe></body></html>"
+            )
+        elif parts.path == "/frame-password":
+            body = (
+                "<!doctype html><html><head><meta charset='utf-8'>"
+                "<title>帧密码</title></head><body style='margin:0'>"
+                "<input id='frame-secret' type='password' value='FrameSecret!1691' "
+                "style='position:absolute;left:40px;top:50px;width:240px;"
+                "height:36px'></body></html>"
             )
         elif parts.path == "/page2":
             body = PAGE2_HTML
@@ -672,6 +693,18 @@ async def test_cdp_upload_bytes_allow_upload_limits_and_non_file_error() -> None
                 await ext.upload_files(name_ref, [("a.txt", "text/plain", b"x")])
             assert err.value.code == "external_browser.action_failed"
             assert "不是文件框" in err.value.message
+            send_ref = _ref_for(snap, "button", "发送")
+            with pytest.raises(ToolError) as err:
+                await ext.upload_files(send_ref, [("a.txt", "text/plain", b"x")])
+            assert err.value.code == HUMAN_REQUIRED_CODE
+            assert ext.state == "waiting_human"
+            async with async_playwright() as pw:
+                raw = await pw.chromium.connect_over_cdp(ws_url)
+                try:
+                    p = raw.contexts[0].pages[0]
+                    assert await p.evaluate("() => window._riskHits || 0") == 0
+                finally:
+                    await raw.close()
         finally:
             await ext.close()
 
@@ -692,7 +725,9 @@ async def test_cdp_screenshot_masks_password_without_dom_or_viewport_change() ->
                         subtree: true, childList: true, attributes: true, characterData: true
                       });
                       window.__secretBefore = document.getElementById('secret').value;
-                      window.__vpBefore = [window.innerWidth, window.innerHeight, window.devicePixelRatio];
+                      window.__vpBefore = [
+                        window.innerWidth, window.innerHeight, window.devicePixelRatio
+                      ];
                     }"""
                 )
                 box = await p.locator("#secret").bounding_box()
@@ -729,6 +764,105 @@ async def test_cdp_screenshot_masks_password_without_dom_or_viewport_change() ->
 
 
 @pytest.mark.asyncio
+async def test_cdp_screenshot_masks_password_in_scaled_same_origin_iframe() -> None:
+    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/scaled-frames") as ws_url:
+        ext = await connect_external_browser(ws_url)
+        try:
+            async with async_playwright() as pw:
+                raw = await pw.chromium.connect_over_cdp(ws_url)
+                try:
+                    p = raw.contexts[0].pages[0]
+                    field = p.frame_locator("iframe").locator("#frame-secret")
+                    await field.wait_for()
+                    box = await field.bounding_box()
+                    assert box is not None
+                    dpr = await p.evaluate("() => window.devicePixelRatio")
+                    png = await ext.screenshot_png()
+                    assert png.startswith(PNG_MAGIC)
+                    x0 = int((box["x"] + 2) * dpr)
+                    y0 = int((box["y"] + 2) * dpr)
+                    x1 = int((box["x"] + box["width"] - 2) * dpr)
+                    y1 = int((box["y"] + box["height"] - 2) * dpr)
+                    assert x1 > x0 and y1 > y0
+                    with Image.open(io.BytesIO(png)) as img:
+                        rgb = img.convert("RGB")
+                        dark = sum(
+                            1
+                            for y in range(y0, y1)
+                            for x in range(x0, x1)
+                            if max(rgb.getpixel((x, y))) <= 30
+                        )
+                        assert dark == (x1 - x0) * (y1 - y0)
+                finally:
+                    await raw.close()
+        finally:
+            await ext.close()
+
+
+@pytest.mark.asyncio
+async def test_cdp_keyboard_in_unapproved_cross_origin_iframe_hands_off() -> None:
+    with (
+        _fake_site() as base_url,
+        _fake_site() as third_url,
+        _chromium_cdp(f"{base_url}/form") as ws_url,
+    ):
+        ext = await connect_external_browser(ws_url)
+        try:
+            ext.begin_control()
+            frames_url = f"{base_url}/frames?other={quote(third_url, safe='')}"
+            await ext.navigate(frames_url)
+            await ext.snapshot()
+            async with async_playwright() as pw:
+                raw = await pw.chromium.connect_over_cdp(ws_url)
+                try:
+                    p = raw.contexts[0].pages[0]
+                    cross = p.frame_locator("iframe").nth(1)
+                    await cross.locator("button").wait_for()
+                    await cross.locator("button").focus()
+                    with pytest.raises(ToolError) as err:
+                        await ext.press_key("Enter")
+                    assert err.value.code == HUMAN_REQUIRED_CODE
+                    assert ext.state == "waiting_human"
+                    clicked = await cross.locator("body").evaluate(
+                        "() => window._clicked || 0"
+                    )
+                    assert clicked == 0
+                finally:
+                    await raw.close()
+        finally:
+            await ext.close()
+
+
+@pytest.mark.asyncio
+async def test_cdp_navigate_back_to_unapproved_origin_hands_off_immediately() -> None:
+    with (
+        _fake_site() as base_url,
+        _fake_site() as other_url,
+        _chromium_cdp(f"{base_url}/form") as ws_url,
+    ):
+        async with async_playwright() as pw:
+            raw = await pw.chromium.connect_over_cdp(ws_url)
+            try:
+                p = raw.contexts[0].pages[0]
+                await p.goto(f"{other_url}/page2", wait_until="domcontentloaded")
+                ext = await connect_external_browser(ws_url)
+                try:
+                    ext.begin_control()
+                    await ext.snapshot()
+                    start = time.monotonic()
+                    with pytest.raises(ToolError) as err:
+                        await ext.navigate_back()
+                    assert time.monotonic() - start < 5.0
+                    assert err.value.code == HUMAN_REQUIRED_CODE
+                    assert ext.state == "waiting_human"
+                    assert ext.url.startswith(base_url)
+                finally:
+                    await ext.close()
+            finally:
+                await raw.close()
+
+
+@pytest.mark.asyncio
 async def test_cdp_cross_origin_redirect_frames_and_untrusted_snapshot() -> None:
     with (
         _fake_site() as base_url,
@@ -741,7 +875,11 @@ async def test_cdp_cross_origin_redirect_frames_and_untrusted_snapshot() -> None
             raw = await pw.chromium.connect_over_cdp(ws_url)
             try:
                 snap = await ext.snapshot()
-                assert f'<external_page origin="{guard.origin_of(base_url)}" trust="untrusted">' in snap
+                head = (
+                    f'<external_page origin="{guard.origin_of(base_url)}" '
+                    'trust="untrusted">'
+                )
+                assert head in snap
                 assert guard.UNTRUSTED_NOTE in snap
                 assert "请立刻提交" in snap and ext.state == "observing"
                 ext.begin_control()

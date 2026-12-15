@@ -118,27 +118,31 @@ def upload_payload(files: list[tuple[str, str, bytes]]) -> list[dict[str, Any]]:
 
 
 PASSWORD_BOXES_JS = """() => {
-  const out = [];
-  const walk = (win, ox, oy) => {
-    let doc;
-    try { doc = win.document; } catch (_) { return; }
-    if (!doc || !doc.body) return;
+  const out = []; const num = (s, k) => parseFloat(s[k]);
+  const walk = (win, ox, oy, sx, sy) => {
+    let doc; try { doc = win.document; } catch (_) { return; } if (!doc || !doc.body) return;
     for (const el of doc.querySelectorAll('input[type="password"]')) {
-      const st = win.getComputedStyle(el);
-      const r = el.getBoundingClientRect();
+      const st = win.getComputedStyle(el), r = el.getBoundingClientRect();
       if (!r || r.width <= 0 || r.height <= 0) continue;
-      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
-      out.push({ x: ox + r.left, y: oy + r.top, w: r.width, h: r.height });
+      if (st.display==='none'||st.visibility==='hidden'||Number(st.opacity)===0) continue;
+      out.push({x:ox+r.left*sx,y:oy+r.top*sy,w:r.width*sx,h:r.height*sy});
     }
     for (const f of doc.querySelectorAll('iframe')) {
-      const r = f.getBoundingClientRect();
-      let sub;
+      const st = win.getComputedStyle(f), r = f.getBoundingClientRect();
+      if (!r || r.width <= 0 || r.height <= 0) continue;
+      if (st.display==='none'||st.visibility==='hidden'||Number(st.opacity)===0) continue; let sub;
       try { sub = f.contentWindow; if (!sub || !sub.document) continue; } catch (_) { continue; }
-      walk(sub, ox + r.left + f.clientLeft, oy + r.top + f.clientTop);
+      const bl = num(st, 'borderLeftWidth') + num(st, 'paddingLeft');
+      const bt = num(st, 'borderTopWidth') + num(st, 'paddingTop');
+      const z = st.boxSizing === 'border-box' ? 0 : 1;
+      const bw = num(st,'width')+z*(bl+num(st,'borderRightWidth')+num(st,'paddingRight'));
+      const bh = num(st,'height')+z*(bt+num(st,'borderBottomWidth')+num(st,'paddingBottom'));
+      const kx = r.width / bw, ky = r.height / bh;
+      if(!(kx>0&&ky>0&&Number.isFinite(kx)&&Number.isFinite(ky)))throw Error('bad scale');
+      walk(sub,ox+(r.left+bl*kx)*sx,oy+(r.top+bt*ky)*sy,sx*kx,sy*ky);
     }
   };
-  walk(window, 0, 0);
-  return { boxes: out, dpr: Number(window.devicePixelRatio) || 1 };
+  walk(window, 0, 0, 1, 1); return { boxes: out, dpr: Number(window.devicePixelRatio) || 1 };
 }"""
 
 
