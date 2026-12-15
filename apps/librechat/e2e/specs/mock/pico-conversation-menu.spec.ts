@@ -10,8 +10,6 @@ import {
   sendMessage,
 } from './helpers';
 
-const firstConversation = (page: Page) => page.getByTestId('convo-item').first();
-
 function uniqueLabel(prefix: string) {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
@@ -35,10 +33,10 @@ test.describe('pico conversation menu', () => {
   test('H1-H3 pin archive delete stay reachable from the conversation menu', async ({
     page,
   }) => {
-    const label = uniqueLabel('sidebar-organize');
+    const label = uniqueLabel('menu');
     await openMockChat(page);
     await sendAndExpectReply(page, label);
-    const conversation = firstConversation(page);
+    const conversation = page.getByTestId('convo-item').filter({ hasText: label });
     await expect(conversation.getByTestId('convo-menu-trigger')).toBeVisible();
     await conversation.getByTestId('convo-menu-trigger').click();
     await expect(page.getByTestId('convo-menu-pin')).toBeVisible();
@@ -49,6 +47,6 @@ test.describe('pico conversation menu', () => {
     await expect(conversation).toBeVisible();
     await conversation.getByTestId('convo-menu-trigger').click();
     await page.getByTestId('convo-menu-archive').click();
-    await expect(page.getByTestId('convo-item').filter({ hasText: label })).toHaveCount(0);
+    await expect(conversation).toHaveCount(0);
   });
 });
