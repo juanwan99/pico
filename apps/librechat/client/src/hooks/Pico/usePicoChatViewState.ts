@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
+import type { PicoArtifact, PicoRunEvent } from '~/data-provider/pico/api';
 import { processStepLines, usePicoTaskLedger } from '~/hooks/Pico/usePicoTaskLedger';
 import { artifactsForRun } from '~/utils/picoLatestArtifacts';
 import { isUnnamedConvoTitle } from '~/utils/picoConvoTitle';
@@ -13,9 +14,11 @@ import {
 } from '~/utils/picoOpenInPane';
 
 type ResultHistory = {
-  runId?: string;
-  artifactIds: Set<string>;
-  lastSeq: number;
+  started: boolean;
+  previous?: { runId?: string; active: boolean; artifacts: PicoArtifact[] };
+  loadingEvents?: PicoRunEvent[];
+  lastSeq: Map<string, number>;
+  pending: boolean;
 };
 
 type PicoChatViewConversation = {
@@ -73,7 +76,7 @@ export function usePicoChatViewState({
   const resultId = isLandingPage ? Constants.NEW_CONVO : ledgerConversationId;
   const [resultOpen, setResultOpen] = useState(false);
   const [resultScope, setResultScope] = useState({ id: resultId, switched: false });
-  const history = useRef<{ started: boolean; previous?: ResultHistory }>({ started: false });
+  const history = useRef<ResultHistory>({ started: false, lastSeq: new Map(), pending: false });
   if (resultScope.id !== resultId) {
     // Saving the first turn on /c/new keeps the same panel. On navigation,
     // reset before rendering children, even if the ledger still belongs to A.
@@ -113,11 +116,14 @@ export function usePicoChatViewState({
   }, []);
 
   useEffect(() => {
-    history.current = { started: false };
+    history.current = { started: false, lastSeq: new Map(), pending: false };
   }, [resultScope]);
 
   const hasMessages = Boolean(messagesTree?.length);
   const loadingResults = resultScope.switched && ledger.loading;
+  const failedRead = resultScope.switched && Boolean(ledger.error);
+  const activeResultRun = resultScope.switched && runActive;
+  const compactOpen = resultScope.switched && compactResult && !openPaneIntent && resultOpen;
   const runId = ledger.run?.id;
   useEffect(() => {
     if (!hasMessages) {
@@ -134,43 +140,69 @@ export function usePicoChatViewState({
       return;
     }
 
+    const seen = history.current;
     let { artifacts, events } = ledger;
     if (resultScope.switched) {
-      // Run and files arrive before events. Only compare completed ledger reads:
-      // a resumed stream and a new submission both set isSubmitting.
+      if (compactOpen || openPaneIntent) {
+        seen.pending = false;
+      }
       if (loadingResults) {
-        // Discard the empty render before the first request, but keep a
-        // confirmed empty ledger so the first delivery counts as new.
-        if (!history.current.started) {
-          history.current = { started: true };
+        // The route renders once before the ledger starts its first request.
+        if (!seen.started) {
+          seen.previous = undefined;
+          seen.started = true;
         }
+        seen.loadingEvents = events;
         return;
       }
-      const { previous } = history.current;
-      history.current.started ||= Boolean(runId || artifacts.length || events.length);
-      history.current.previous = {
-        runId,
-        artifactIds: new Set(artifacts.map((item) => item.id)),
-        lastSeq: events.length ? events[events.length - 1].seq : -1,
-      };
-      if (!previous) {
+      const { previous } = seen;
+      // After the first read, ledger.error may be a persistent action error
+      // (stop/retry). A failed poll leaves the last successful data intact.
+      if (!previous && failedRead) {
         return;
       }
-      artifacts = artifactsForRun(artifacts, runId).filter(
-        (item) => !previous.artifactIds.has(item.id),
-      );
+      seen.started ||= Boolean(runId || artifacts.length || events.length);
+      // The ledger replaces artifacts on a successful poll. A local stop
+      // updates the run status alone, before the next task selection.
+      if (previous?.artifacts !== artifacts) {
+        seen.previous = { runId, active: activeResultRun, artifacts };
+      }
+
+      // pickPreferredTaskRuns follows active work first. Only a change from
+      // an idle ledger proves that the next run wasn't already in progress.
+      const newRun = previous && !previous.active && previous.runId !== runId;
+      if (previous && (previous.runId === runId || newRun)) {
+        const ids = new Set(previous.artifacts.map((item) => item.id));
+        artifacts = artifactsForRun(artifacts, runId).filter((item) => !ids.has(item.id));
+      } else {
+        artifacts = [];
+      }
+
+      // A failed event request keeps the old array. Only a fresh response
+      // can establish an empty event history for an existing run.
+      const emptyResponse = !events.length && seen.loadingEvents && seen.loadingEvents !== events;
+      const last = events[events.length - 1];
+      const lastSeq = runId ? seen.lastSeq.get(runId) : undefined;
+      if (runId && last?.run_id === runId) {
+        seen.lastSeq.set(runId, last.seq);
+      } else if (runId && (emptyResponse || newRun)) {
+        seen.lastSeq.set(runId, 0);
+      }
       events = events.filter(
-        (event) =>
-          event.run_id === runId && (runId !== previous.runId || event.seq > previous.lastSeq),
+        (event) => event.run_id === runId && (lastSeq != null ? event.seq > lastSeq : newRun),
       );
-    }
-    if (compactResult || openPaneIntent) {
-      return;
     }
     const hasFile = artifacts.some(
       (item) => !(item.kind === 'doc' && (item.title || '').trim() === '回复摘要'),
     );
-    if (hasFile || collectPicoSandboxSession(events)) {
+    const delivered = hasFile || Boolean(collectPicoSandboxSession(events));
+    if (openPaneIntent || compactOpen) {
+      return;
+    }
+    if (compactResult) {
+      seen.pending ||= resultScope.switched && delivered;
+    } else if (delivered || seen.pending) {
+      seen.pending = false;
       setResultOpen(true);
     }
   }, [
@@ -179,7 +211,10 @@ export function usePicoChatViewState({
     ledgerConversationId,
     ledger.task?.conversation_id,
     runId,
+    activeResultRun,
+    compactOpen,
     loadingResults,
+    failedRead,
     ledger.artifacts,
     ledger.events,
     openPaneIntent,

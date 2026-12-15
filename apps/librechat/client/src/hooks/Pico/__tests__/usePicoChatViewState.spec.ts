@@ -2,6 +2,7 @@ import { act, renderHook } from '@testing-library/react';
 import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
 import type { PicoArtifact, PicoRun, PicoRunEvent } from '~/data-provider/pico/api';
+import * as picoApi from '~/data-provider/pico/api';
 import { usePicoChatViewState } from '../usePicoChatViewState';
 
 type LedgerMock = {
@@ -25,6 +26,15 @@ const mockUsePicoTaskLedger = jest.fn();
 let mockLedger: LedgerMock;
 let mockMatches = false;
 let mockChangeListener: ((event: MediaQueryListEvent) => void) | null = null;
+
+jest.mock('~/data-provider/pico/api', () => ({
+  cancelPicoRun: jest.fn(),
+  listPicoTasks: jest.fn(),
+  listPicoTaskRuns: jest.fn(),
+  getPicoTask: jest.fn(),
+  listPicoConversationArtifacts: jest.fn(),
+  listPicoRunEvents: jest.fn(),
+}));
 
 jest.mock('~/hooks/Pico/usePicoTaskLedger', () => ({
   processStepLines: (events: PicoRunEvent[]) => events.map((event) => event.type),
@@ -189,6 +199,172 @@ describe('usePicoChatViewState', () => {
     type: 'sandbox.session',
     payload: { session_id: 'sbox_8330ecd3745e9087fafc0ef9' },
   };
+
+  describe('switching with the real task ledger', () => {
+    const api = jest.mocked(picoApi);
+    const task = { id: currentRun.task_id, title: '课表', conversation_id: otherId };
+    const done = { ...currentRun, status: 'succeeded' };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      mockUsePicoTaskLedger.mockImplementation(
+        jest.requireActual('../usePicoTaskLedger').usePicoTaskLedger,
+      );
+      api.listPicoTasks.mockResolvedValue({ tasks: [task] });
+      api.listPicoTaskRuns.mockResolvedValue({ runs: [done] });
+      api.getPicoTask.mockResolvedValue({ task, artifacts: [] });
+      api.listPicoConversationArtifacts.mockResolvedValue({ artifacts: [] });
+      api.listPicoRunEvents.mockResolvedValue({ events: [session] });
+    });
+
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    async function switchToB() {
+      const { result, rerender } = renderHook(usePicoChatViewState, {
+        initialProps: baseArgs({
+          conversationId: Constants.NEW_CONVO,
+          conversation: null,
+          messagesTree: [],
+        }),
+      });
+      await act(async () => rerender(otherArgs()));
+      return result;
+    }
+
+    it('waits for a successful ledger read before counting new files', async () => {
+      api.listPicoTasks.mockRejectedValue(new Error('502'));
+      api.listPicoTaskRuns.mockResolvedValue({ runs: [currentRun] });
+      api.getPicoTask.mockResolvedValue({ task, artifacts: [currentFile] });
+      api.listPicoRunEvents.mockResolvedValue({ events: [] });
+      const result = await switchToB();
+      expect(result.current.ledger.error).toBeTruthy();
+      api.listPicoTasks.mockResolvedValue({ tasks: [task] });
+      await act(async () => result.current.ledger.refresh());
+      expect(result.current.ledger.artifacts).toEqual([currentFile]);
+      expect(result.current.showResultPanel).toBe(false);
+
+      api.getPicoTask.mockResolvedValue({ task, artifacts: [{ ...currentFile, id: 'revision' }] });
+      await act(async () => result.current.ledger.refresh());
+      expect(result.current.showResultPanel).toBe(true);
+    });
+
+    it('baselines events when the first failed event request recovers', async () => {
+      api.listPicoRunEvents.mockRejectedValue(new Error('502'));
+      const result = await switchToB();
+      expect(result.current.ledger.run).toEqual(done);
+      expect(result.current.ledger.events).toEqual([]);
+      expect(result.current.ledger.error).toBeNull();
+      api.listPicoRunEvents.mockResolvedValue({ events: [session] });
+      await act(async () => {
+        jest.advanceTimersByTime(500);
+      });
+      expect(result.current.ledger.events).toEqual([session]);
+      expect(result.current.showResultPanel).toBe(false);
+    });
+
+    it('counts a new browser session after a successful empty event response', async () => {
+      api.listPicoTaskRuns.mockResolvedValue({ runs: [currentRun] });
+      api.listPicoRunEvents.mockResolvedValue({ events: [] });
+      const result = await switchToB();
+      expect(result.current.showResultPanel).toBe(false);
+      api.listPicoRunEvents.mockResolvedValue({ events: [session] });
+      await act(async () => result.current.ledger.refresh());
+      expect(result.current.showResultPanel).toBe(true);
+    });
+
+    it.each(['succeeded', 'cancelled'])(
+      'ignores the completed task reselected when the older task is %s',
+      async (status) => {
+        const older = { ...task, id: 'older' };
+        const active = { ...currentRun, id: 'older-run', task_id: older.id };
+        api.listPicoTasks.mockResolvedValue({ tasks: [task, older] });
+        api.listPicoTaskRuns.mockImplementation(async (id) => ({
+          runs: [id === older.id ? active : done],
+        }));
+        api.listPicoRunEvents.mockImplementation(async (id) => ({
+          events: id === done.id ? [session] : [],
+        }));
+        const result = await switchToB();
+        expect(result.current.ledger.run).toEqual(active);
+        const ended = { ...active, status };
+        api.listPicoTaskRuns.mockImplementation(async (id) => ({
+          runs: [id === older.id ? ended : done],
+        }));
+        if (status === 'cancelled') {
+          api.cancelPicoRun.mockResolvedValue({ run: ended });
+          await act(async () => result.current.ledger.cancelRun(active.id));
+        } else {
+          await act(async () => result.current.ledger.refresh());
+        }
+        expect(result.current.ledger.run).toEqual(done);
+        expect(result.current.ledger.events).toEqual([session]);
+        expect(result.current.showResultPanel).toBe(false);
+      },
+    );
+  });
+
+  it.each(['file', 'browser'])('opens a new %s delivered on compact B once wide', (kind) => {
+    mockMatches = true;
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    mockLedger = ledger({
+      run: { ...currentRun, id: 'previous', status: 'succeeded' },
+      artifacts: [previousFile],
+    });
+    rerender(otherArgs());
+    const submitted = { ...otherArgs('做份课表'), isSubmitting: true };
+    rerender(submitted);
+    mockLedger = ledger({
+      run: currentRun,
+      artifacts: kind === 'file' ? [currentFile] : [previousFile],
+      events: kind === 'browser' ? [session] : [],
+    });
+    rerender(submitted);
+    mockLedger = { ...mockLedger, run: { ...currentRun, status: 'succeeded' } };
+    rerender(otherArgs('做份课表'));
+    expect(result.current.showResultPanel).toBe(false);
+    act(() => mockChangeListener?.({ matches: false } as MediaQueryListEvent));
+    expect(result.current.showResultPanel).toBe(true);
+    act(() => result.current.setResultOpen(false));
+    mockLedger = { ...mockLedger, events: [...mockLedger.events] };
+    rerender(otherArgs('做份课表'));
+    expect(result.current.showResultPanel).toBe(false);
+  });
+
+  it('does not reopen a compact delivery already viewed manually', () => {
+    mockMatches = true;
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    mockLedger = ledger({ run: currentRun });
+    rerender(otherArgs());
+    mockLedger = ledger({ run: currentRun, artifacts: [currentFile] });
+    rerender(otherArgs());
+    act(() => result.current.setResultOpen(true));
+    expect(result.current.showResultPanel).toBe(true);
+    act(() => result.current.setResultOpen(false));
+    act(() => mockChangeListener?.({ matches: false } as MediaQueryListEvent));
+    expect(result.current.showResultPanel).toBe(false);
+  });
+
+  it('keeps an explicitly opened compact panel closed after manual dismissal', () => {
+    mockMatches = true;
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    rerender(otherArgs('打开浏览器'));
+    expect(result.current.showResultPanel).toBe(true);
+    act(() => result.current.setResultOpen(false));
+    expect(result.current.showResultPanel).toBe(false);
+  });
+
+  it('does not lose a delivery when the task bar still shows a failed retry', () => {
+    const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
+    mockLedger = ledger({ run: { ...currentRun, id: 'previous', status: 'failed' } });
+    rerender(otherArgs());
+    mockLedger = { ...mockLedger, error: '重新运行失败，请稍后重试' };
+    rerender(otherArgs());
+    mockLedger = { ...mockLedger, run: currentRun, artifacts: [currentFile] };
+    rerender({ ...otherArgs('做份课表'), isSubmitting: true });
+    expect(result.current.showResultPanel).toBe(true);
+  });
 
   it.each([false, true])('ignores old files when B resumes (stream first: %s)', (streamFirst) => {
     const { result, rerender } = renderHook(usePicoChatViewState, { initialProps: baseArgs() });
