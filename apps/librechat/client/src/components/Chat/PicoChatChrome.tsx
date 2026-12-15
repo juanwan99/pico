@@ -1,12 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
-import { useRecoilValue } from 'recoil';
-import { Constants, LocalStorageKeys, type TMessage } from 'librechat-data-provider';
+import { v5 as uuidv5 } from 'uuid';
+import type { TMessage } from 'librechat-data-provider';
 import { PicoIcon } from '~/components/ui/pico-icons';
-import type { PicoLedgerState } from '~/hooks/Pico/usePicoTaskLedger';
+import { pauseCodeForRun, type PicoLedgerState } from '~/hooks/Pico/usePicoTaskLedger';
 import { useSubmitMessage } from '~/hooks';
 import { useChatContext, useChatFormContext } from '~/Providers';
-import store from '~/store';
-import { encodeBase64 } from '~/utils/drafts';
 import ChangeConfirmBanner from './ChangeConfirmBanner';
 import PaneChatDock from './PaneChatDock';
 import PaneHandBack from './PaneHandBack';
@@ -28,10 +26,25 @@ function parseRunTimestamp(raw?: string | null): number | null {
 
 function replyForTask(messages: TMessage[] | null | undefined, ledger: PicoLedgerState) {
   const { task, run, replyRun } = ledger;
-  // The mobile bridge skips failures without a body. Continue from the
-  // conversation tail where the bridge would have attached the next turn.
-  if (task && 'source' in task && task.source === 'mobile' && run?.status === 'failed') {
-    return messages?.at(-1);
+  if (task && 'source' in task && task.source === 'mobile' && run) {
+    // picoTaskConversation imports one pair per task. A retry may be the
+    // first import, or the original pair may already be linked.
+    const imported = (id: string) => {
+      const messageId = uuidv5(`${id}:assistant`, uuidv5.URL);
+      return messages?.find((message) => message.messageId === messageId);
+    };
+    const reply = imported(run.id) ?? (replyRun && replyRun.id !== run.id && imported(replyRun.id));
+    if (reply) {
+      return reply;
+    }
+    const hasBody =
+      pauseCodeForRun(run, ledger.events) === 'output.truncated' &&
+      ledger.events.some(({ type, run_id, payload }) =>
+        run_id === run.id && type === 'message.final' && payload.kind !== 'error' &&
+        typeof payload.text === 'string' && payload.text.trim(),
+      );
+    // Only failures the bridge skips can continue from the preceding turn.
+    return run.status === 'failed' && !hasBody ? messages?.at(-1) : undefined;
   }
   // History is ordered by creation. Ledger-only retries have no new reply,
   // so match the first persisted assistant message after the original start.
@@ -50,16 +63,14 @@ function replyForTask(messages: TMessage[] | null | undefined, ledger: PicoLedge
 
 function TaskRunBarWithContinue({
   ledger,
+  setSendFailed,
   ...props
-}: TaskRunBarProps & { ledger: PicoLedgerState }) {
+}: TaskRunBarProps & { ledger: PicoLedgerState; setSendFailed: (failed: boolean) => void }) {
   const { submitMessage } = useSubmitMessage();
   const form = useChatFormContext();
-  const { conversation, files, getMessages, latestMessageId } = useChatContext();
-  const saveDrafts = useRecoilValue(store.saveDrafts);
+  const { conversation, getMessages, latestMessageId } = useChatContext();
   const [continuing, setContinuing] = useState(false);
   const continuingRef = useRef(false);
-  const composer = useRef({ files, saveDrafts });
-  composer.current = { files, saveDrafts };
 
   // The component is keyed by reply and run. Navigation, changing the
   // sending conversation or starting a rerun invalidates the pending click.
@@ -79,6 +90,7 @@ function TaskRunBarWithContinue({
       return;
     }
     continuingRef.current = true;
+    setSendFailed(false);
     setContinuing(true);
     try {
       const verdict = await ledger.verifyContinueRun(runId);
@@ -100,30 +112,24 @@ function TaskRunBarWithContinue({
         return;
       }
       const draft = form.getValues('text');
-      const submitted = submitMessage({
-        text: '继续',
-        overrideFiles: [],
-        overrideQuotes: [],
-        overrideManualSkills: [],
-      });
-      if (submitted === false) {
-        return false;
+      try {
+        const submitted = submitMessage({
+          text: '继续',
+          overrideFiles: [],
+          overrideQuotes: [],
+          overrideManualSkills: [],
+        });
+        if (submitted === false) {
+          setSendFailed(true);
+          return;
+        }
+      } catch (error) {
+        console.error(error);
+        setSendFailed(true);
+        return;
       }
       if (draft) {
         form.setValue('text', draft, { shouldDirty: true });
-      }
-      // useAutoSave switches both drafts to PENDING_CONVO during the
-      // stream and migrates them back after SSE clears the old keys.
-      if (composer.current.saveDrafts) {
-        const pending = Constants.PENDING_CONVO;
-        const fileIds = Array.from(composer.current.files.keys());
-        try {
-          localStorage.setItem(LocalStorageKeys.TEXT_DRAFT + pending, encodeBase64(draft));
-          localStorage.setItem(LocalStorageKeys.FILES_DRAFT + pending, JSON.stringify(fileIds));
-        } catch (error) {
-          console.error(error);
-          return { ok: false, message: '已发送，草稿保存失败' };
-        }
       }
     } finally {
       continuingRef.current = false;
@@ -150,18 +156,23 @@ export function PicoChatTaskBar({
   cancellableRunId?: string;
   latestMessageId?: string | null;
   messages?: TMessage[] | null;
-  refetchMessages: () => void;
+  refetchMessages: (options: { cancelRefetch: boolean }) => void;
 }) {
   const continueRunId = !canCancelTask && ledger.continueKind ? ledger.run?.id : null;
-  // A local SSE tail has no createdAt and can belong to a previous turn
-  // when another tab advanced the ledger. Reconcile through ChatView's query.
-  useEffect(() => {
-    if (continueRunId) {
-      void refetchMessages();
-    }
-  }, [continueRunId, refetchMessages]);
-
   const reply = continueRunId ? replyForTask(messages, ledger) : null;
+  const needsReply = Boolean(continueRunId && !reply);
+  // LibreChat can persist the reply after Pico commits its terminal event.
+  // Each successful tail poll or explicit retry publishes a fresh events array.
+  useEffect(() => {
+    if (needsReply) {
+      void refetchMessages({ cancelRefetch: false });
+    }
+  }, [needsReply, continueRunId, ledger.events, refetchMessages]);
+
+  const [sendFailed, setSendFailed] = useState(false);
+  useEffect(() => {
+    setSendFailed(false);
+  }, [ledger.run?.id, latestMessageId]);
   const runStatus = ledger.run?.status || '';
   const confirming = runStatus === 'succeeded' && ledger.eventsStatus !== 'loaded';
   const showEventsError =
@@ -203,9 +214,15 @@ export function PicoChatTaskBar({
           key={`${reply?.conversationId}:${latestMessageId}:${ledger.run?.id}`}
           {...taskRunBarProps}
           ledger={ledger}
+          setSendFailed={setSendFailed}
         />
       ) : (
         <TaskRunBar {...taskRunBarProps} />
+      )}
+      {sendFailed && (
+        <div role="alert" data-testid="task-continue-error" className="text-center text-xs text-red-700">
+          没送出去，再点一次
+        </div>
       )}
       {showEventsError ? (
         <div

@@ -3,6 +3,8 @@ jest.mock('recoil', () => ({
   useRecoilValue: jest.fn(),
 }));
 
+jest.mock('@librechat/client', () => ({ useToastContext: () => ({ showToast: jest.fn() }) }));
+
 jest.mock('~/store', () => ({
   saveDrafts: { key: 'saveDrafts', default: true },
 }));
@@ -16,14 +18,13 @@ jest.mock('~/data-provider', () => ({
 }));
 
 jest.mock('~/utils', () => ({
-  ...jest.requireActual('~/utils'),
+  ...jest.requireActual('~/utils/drafts'),
   getDraft: jest.fn(),
   setDraft: jest.fn(),
-  clearDraft: jest.fn(),
-  clearAllDrafts: jest.fn(),
 }));
 
 import React from 'react';
+import { TextDecoder, TextEncoder } from 'util';
 import { renderHook, act } from '@testing-library/react';
 import { useRecoilValue } from 'recoil';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
@@ -31,7 +32,7 @@ import { useChatFormContext } from '~/Providers';
 import { useGetFiles } from '~/data-provider';
 import { encodeBase64, getAskAnswerDraftId, getDraft, setDraft } from '~/utils';
 import store from '~/store';
-import { useAutoSave } from '~/hooks';
+import { useAutoSave } from './useAutoSave';
 
 const mockSetValue = jest.fn();
 const mockGetDraft = getDraft as jest.Mock;
@@ -141,11 +142,7 @@ describe('useAutoSave — ask-answer draft swap', () => {
     expect(mockSetValue).toHaveBeenLastCalledWith('text', '');
   });
 
-  it('wins over the PENDING_CONVO redirect without migrating the pending draft', () => {
-    // A question pause happens mid-run (isSubmitting), where drafts normally
-    // go to PENDING_CONVO. The ask key must take over AND be exempt from the
-    // PENDING → new-id migration, which would move-and-delete the very draft
-    // the swap-back is supposed to restore.
+  it('keeps a live chat draft separate from pending while answering a question', () => {
     localStorage.setItem(pendingTextKey, encodeBase64('pre-pause draft'));
     const textAreaRef = makeTextAreaRef('mid-run typing');
 
@@ -167,7 +164,7 @@ describe('useAutoSave — ask-answer draft swap', () => {
     });
 
     expect(mockSetDraft).toHaveBeenCalledWith({
-      id: Constants.PENDING_CONVO,
+      id: 'convo-1',
       value: 'mid-run typing',
     });
     expect(localStorage.getItem(pendingTextKey)).toBe(encodeBase64('pre-pause draft'));
@@ -176,7 +173,7 @@ describe('useAutoSave — ask-answer draft swap', () => {
 
   it('restores the stashed draft when the question resolves', () => {
     mockGetDraft.mockImplementation((id: string) =>
-      id === Constants.PENDING_CONVO ? 'pre-pause draft' : '',
+      id === 'convo-1' ? 'pre-pause draft' : '',
     );
 
     const { rerender } = renderHook(
@@ -229,7 +226,6 @@ describe('useAutoSave — debounced autosave', () => {
 
   it('flushes the live composer value, not the value captured when typing', () => {
     jest.useFakeTimers();
-    // A run is active, so the draft is keyed under PENDING_CONVO.
     const textAreaRef = makeTextAreaRef('queued follow up');
     renderHook(() =>
       useAutoSave({
@@ -246,15 +242,14 @@ describe('useAutoSave — debounced autosave', () => {
     });
 
     // A during-run steer/queue took the text and cleared the composer inside
-    // the 25ms debounce window. The in-flight write must not resurrect it:
-    // run end migrates a surviving pending draft back into the textarea.
+    // the 25ms debounce window. The in-flight write must not resurrect it.
     textAreaRef.current!.value = '';
     act(() => {
       jest.advanceTimersByTime(50);
     });
 
     expect(mockSetDraft).toHaveBeenLastCalledWith({
-      id: Constants.PENDING_CONVO,
+      id: 'convo-1',
       value: '',
     });
   });
@@ -277,5 +272,118 @@ describe('useAutoSave — debounced autosave', () => {
     });
 
     expect(mockSetDraft).toHaveBeenLastCalledWith({ id: 'convo-1', value: 'still typing' });
+  });
+});
+
+describe('useAutoSave — concurrent conversations (#1607)', () => {
+  const uploads = ['alpha', 'beta'].map((file_id) => ({ file_id, bytes: 1 }));
+  const drafts = jest.requireActual<typeof import('~/utils/drafts')>('~/utils/drafts');
+
+  beforeEach(() => {
+    Object.assign(global, { TextEncoder, TextDecoder });
+    mockGetDraft.mockImplementation(drafts.getDraft);
+    mockSetDraft.mockImplementation(drafts.setDraft);
+    (useGetFiles as jest.Mock).mockReturnValue({ data: uploads });
+  });
+  afterEach(() => localStorage.clear());
+
+  function openTab(id: string) {
+    const textAreaRef = makeTextAreaRef();
+    const textarea = textAreaRef.current!;
+    const form = {
+      setValue: (_: string, value: string) => { textarea.value = value; },
+      getValues: () => textarea.value,
+    };
+    const tab = renderHook(
+      ({ conversationId, isSubmitting }) => {
+        (useChatFormContext as jest.Mock).mockReturnValue(form);
+        const [files, setFiles] = React.useState(new Map());
+        useAutoSave({ conversationId, isSubmitting, textAreaRef, files, setFiles });
+        return { files, setFiles };
+      },
+      { initialProps: { conversationId: id, isSubmitting: false } },
+    );
+    return {
+      type: (text: string, file: typeof uploads[number]) => {
+        textarea.value = text;
+        act(() => tab.result.current.setFiles(new Map([[file.file_id, file]])));
+      },
+      show: (conversationId: string, isSubmitting: boolean) =>
+        tab.rerender({ conversationId, isSubmitting }),
+      current: () => [textarea.value, ...tab.result.current.files.keys()],
+    };
+  }
+
+  it('keeps two live tabs separate through simultaneous generation and SSE cleanup', () => {
+    const first = openTab('chat-a');
+    first.type('甲的下条消息', uploads[0]);
+    first.show('chat-a', true);
+    const second = openTab('chat-b');
+    second.type('乙的下条消息', uploads[1]);
+    second.show('chat-b', true);
+    drafts.clearAllDrafts('chat-b');
+    second.show('chat-b', false);
+    drafts.clearAllDrafts('chat-a');
+    first.show('chat-a', false);
+    expect(first.current()).toEqual(['甲的下条消息', 'alpha']);
+    expect(second.current()).toEqual(['乙的下条消息', 'beta']);
+    expect(drafts.getDraft('chat-a')).toBe('甲的下条消息');
+    expect(drafts.getDraft('chat-b')).toBe('乙的下条消息');
+  });
+
+  it('keeps live edits if another tab replaces pending before the first id arrives', () => {
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.show(Constants.NEW_CONVO, true);
+    tab.type('正在输入', uploads[0]);
+    drafts.setDraft({ id: Constants.PENDING_CONVO, value: '别页的文字' });
+    localStorage.setItem(LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO, '["beta"]');
+    tab.show('chat-a', false);
+    expect(tab.current()).toEqual(['正在输入', 'alpha']);
+    expect(drafts.getDraft('chat-a')).toBe('正在输入');
+  });
+
+  it('retires the matching pending draft when live edits move to the assigned id', () => {
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.show(Constants.NEW_CONVO, true);
+    tab.type('自己的草稿', uploads[0]);
+    drafts.setDraft({ id: Constants.PENDING_CONVO, value: '自己的草稿' });
+    tab.show('chat-a', false);
+    expect(tab.current()).toEqual(['自己的草稿', 'alpha']);
+    expect(drafts.getDraft(Constants.PENDING_CONVO)).toBe('');
+    expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO)).toBeNull();
+  });
+
+  it('moves pending once when both the live composer and assigned id are empty', () => {
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.show(Constants.NEW_CONVO, true);
+    drafts.setDraft({ id: Constants.PENDING_CONVO, value: '原稿' });
+    localStorage.setItem(LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO, '["alpha"]');
+    tab.show('chat-a', false);
+    expect(tab.current()).toEqual(['原稿', 'alpha']);
+    expect(drafts.getDraft(Constants.PENDING_CONVO)).toBe('');
+    expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO)).toBeNull();
+  });
+
+  it.each(['text', 'files'])('does not migrate shared pending over target %s', (staged) => {
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.show(Constants.NEW_CONVO, true);
+    drafts.setDraft({ id: Constants.PENDING_CONVO, value: '别页的文字' });
+    localStorage.setItem(LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO, '["alpha"]');
+    if (staged === 'text') drafts.setDraft({ id: 'chat-b', value: '乙原稿' });
+    else localStorage.setItem(LocalStorageKeys.FILES_DRAFT + 'chat-b', '["beta"]');
+    tab.show('chat-b', false);
+    expect(tab.current()).toEqual(staged === 'text' ? ['乙原稿'] : ['', 'beta']);
+  });
+
+  it.each(['甲正在输入', '问'])('keeps staged text (%s) and files across navigation', (text) => {
+    const tab = openTab('chat-a');
+    tab.show('chat-a', true);
+    tab.type(text, uploads[0]);
+    drafts.setDraft({ id: 'chat-b', value: '乙原稿' });
+    localStorage.setItem(LocalStorageKeys.FILES_DRAFT + 'chat-b', '["beta"]');
+    tab.show('chat-b', false);
+    expect(tab.current()).toEqual(['乙原稿', 'beta']);
+    tab.show('chat-a', false);
+    expect(tab.current()).toEqual([text, 'alpha']);
   });
 });

@@ -1,13 +1,24 @@
 import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import debounce from 'lodash/debounce';
+import { useToastContext } from '@librechat/client';
 import { SetterOrUpdater, useRecoilValue } from 'recoil';
 import { LocalStorageKeys, Constants } from 'librechat-data-provider';
 import type { TFile } from 'librechat-data-provider';
 import type { ExtendedFile } from '~/common';
-import { clearDraft, getDraft, isAskAnswerDraftId, setDraft } from '~/utils';
+import { clearAllDrafts, encodeBase64, getDraft, isAskAnswerDraftId, setDraft } from '~/utils';
 import { useChatFormContext } from '~/Providers';
 import { useGetFiles } from '~/data-provider';
 import store from '~/store';
+
+// LibreChat's setDraft discards one-character values. A single Chinese
+// character can be the entire unsent message.
+function saveDraftText(id: string, value: string) {
+  if (value.length === 1) {
+    localStorage.setItem(LocalStorageKeys.TEXT_DRAFT + id, encodeBase64(value));
+  } else {
+    setDraft({ id, value });
+  }
+}
 
 export const useAutoSave = ({
   isSubmitting,
@@ -31,9 +42,16 @@ export const useAutoSave = ({
   setFiles: SetterOrUpdater<Map<string, ExtendedFile>>;
 }) => {
   // setting for auto-save
-  const { setValue } = useChatFormContext();
+  const { getValues, setValue } = useChatFormContext();
+  const { showToast } = useToastContext();
+  // Opening a toast changes the provider callback. It must not trigger another save.
+  const toast = useRef(showToast);
+  toast.current = showToast;
   const saveDrafts = useRecoilValue<boolean>(store.saveDrafts);
-  const conversationId = draftId ?? (isSubmitting ? Constants.PENDING_CONVO : _conversationId);
+  // Keep a conversation's draft key throughout its stream. Only a first send lacks a real key.
+  const conversationId = draftId ?? (
+    isSubmitting && _conversationId === Constants.NEW_CONVO ? Constants.PENDING_CONVO : _conversationId
+  );
 
   const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
   const fileIds = useMemo(() => Array.from(files.keys()), [files]);
@@ -91,12 +109,7 @@ export const useAutoSave = ({
       if (!textAreaRef?.current) {
         return;
       }
-      // Save the draft of the current conversation before switching
-      if (textAreaRef.current.value === '' || textAreaRef.current.value.length === 1) {
-        clearDraft(id);
-      } else {
-        setDraft({ id, value: textAreaRef.current.value });
-      }
+      saveDraftText(id, textAreaRef.current.value);
     },
     [textAreaRef],
   );
@@ -113,8 +126,7 @@ export const useAutoSave = ({
      *  when the event fired. A during-run steer/queue consumes the text and
      *  clears the composer programmatically, so a write still in flight would
      *  otherwise land after the submit and restore the just-sent text. */
-    const saveLatest = () =>
-      setDraft({ id: conversationId, value: textAreaRef?.current?.value ?? '' });
+    const saveLatest = () => saveText(conversationId);
 
     /** Use shorter debounce for saving text (25ms) to capture rapid typing */
     const handleInputFast = debounce(saveLatest, 25);
@@ -151,9 +163,7 @@ export const useAutoSave = ({
       handleInputFast.cancel();
       handleInputSlow.cancel();
     };
-  }, [conversationId, saveDrafts, textAreaRef]);
-
-  const prevConversationIdRef = useRef<string | null>(null);
+  }, [conversationId, saveDrafts, saveText, textAreaRef]);
 
   useEffect(() => {
     // This useEffect is responsible for saving the current conversation's draft and
@@ -168,62 +178,58 @@ export const useAutoSave = ({
       return;
     }
 
-    // clear attachment files when switching conversation
-    setFiles(new Map());
-
     try {
-      // Check for transition from PENDING_CONVO to a valid conversationId.
-      // An ask-answer key is excluded: it is a temporary overlay, not the
-      // pending draft's destination — migrating would delete the very draft
-      // the answer-phase swap-back is supposed to restore.
       if (
-        prevConversationIdRef.current === Constants.PENDING_CONVO &&
-        conversationId !== Constants.PENDING_CONVO &&
+        currentConversationId === Constants.PENDING_CONVO &&
         !isAskAnswerDraftId(conversationId) &&
-        conversationId.length > 3
+        conversationId !== Constants.NEW_CONVO
       ) {
-        const pendingDraft = localStorage.getItem(
-          `${LocalStorageKeys.TEXT_DRAFT}${Constants.PENDING_CONVO}`,
-        );
-
-        // Clear the pending text draft, if it exists, and save the current draft to the new conversationId;
-        // otherwise, save the current text area value to the new conversationId
-        localStorage.removeItem(`${LocalStorageKeys.TEXT_DRAFT}${Constants.PENDING_CONVO}`);
-        if (pendingDraft) {
-          localStorage.setItem(`${LocalStorageKeys.TEXT_DRAFT}${conversationId}`, pendingDraft);
-        } else if (textAreaRef?.current?.value) {
-          setDraft({ id: conversationId, value: textAreaRef.current.value });
-        }
-        const pendingFileDraft = localStorage.getItem(
-          `${LocalStorageKeys.FILES_DRAFT}${Constants.PENDING_CONVO}`,
-        );
-
-        if (pendingFileDraft) {
-          localStorage.setItem(
-            `${LocalStorageKeys.FILES_DRAFT}${conversationId}`,
-            pendingFileDraft,
+        // Treat text and attachments as one draft. A newly assigned id can
+        // already have a draft of its own in another tab.
+        const textKey = LocalStorageKeys.TEXT_DRAFT + conversationId;
+        const filesKey = LocalStorageKeys.FILES_DRAFT + conversationId;
+        if (!getDraft(conversationId) && !localStorage.getItem(filesKey)) {
+          const text = localStorage.getItem(LocalStorageKeys.TEXT_DRAFT + currentConversationId);
+          const attachments = localStorage.getItem(
+            LocalStorageKeys.FILES_DRAFT + currentConversationId,
           );
-          localStorage.removeItem(`${LocalStorageKeys.FILES_DRAFT}${Constants.PENDING_CONVO}`);
-          const filesDraft = JSON.parse(pendingFileDraft || '[]') as string[];
-          if (filesDraft.length > 0) {
-            restoreFiles(conversationId);
+          // Keep the live composer. Only retire our own pending copy.
+          const liveText = textAreaRef?.current?.value ?? '';
+          if (liveText || fileIds.length) {
+            saveDraftText(conversationId, liveText);
+            if (
+              (text ?? '') === encodeBase64(liveText) &&
+              (attachments ?? '[]') === JSON.stringify(fileIds)
+            ) {
+              clearAllDrafts(currentConversationId);
+            }
+            setCurrentConversationId(conversationId);
+            return;
           }
+          if (text) {
+            localStorage.setItem(textKey, text);
+          }
+          if (attachments) {
+            localStorage.setItem(filesKey, attachments);
+          }
+          clearAllDrafts(currentConversationId);
         }
-      } else if (currentConversationId != null && currentConversationId) {
+      } else if (currentConversationId) {
         saveText(currentConversationId);
       }
 
+      setFiles(new Map());
       restoreText(conversationId);
       restoreFiles(conversationId);
     } catch (e) {
       console.error(e);
     }
 
-    prevConversationIdRef.current = conversationId;
     setCurrentConversationId(conversationId);
   }, [
     currentConversationId,
     conversationId,
+    fileIds,
     restoreFiles,
     textAreaRef,
     restoreText,
@@ -232,28 +238,31 @@ export const useAutoSave = ({
     setFiles,
   ]);
 
+  const previousSubmitting = useRef(isSubmitting);
   useEffect(() => {
-    // This useEffect is responsible for saving or removing the current conversation's file drafts
-    // in localStorage whenever the file attachments change.
-    // It ensures that the file drafts are kept up-to-date and can be restored
-    // when the conversation is revisited.
-
-    if (
-      !saveDrafts ||
-      conversationId == null ||
-      conversationId === '' ||
-      currentConversationId !== conversationId
-    ) {
+    const streamChanged = previousSubmitting.current !== isSubmitting;
+    previousSubmitting.current = isSubmitting;
+    if (!saveDrafts || !conversationId || currentConversationId !== conversationId) {
       return;
     }
 
-    if (fileIds.length === 0) {
-      localStorage.removeItem(`${LocalStorageKeys.FILES_DRAFT}${conversationId}`);
-    } else {
-      localStorage.setItem(
-        `${LocalStorageKeys.FILES_DRAFT}${conversationId}`,
-        JSON.stringify(fileIds),
-      );
+    try {
+      // submitMessage resets the form without an input event. SSE clears
+      // storage before ending. Keep the live composer through both changes.
+      if (streamChanged && !draftId) {
+        saveDraftText(conversationId, getValues('text'));
+      }
+      if (fileIds.length === 0) {
+        localStorage.removeItem(LocalStorageKeys.FILES_DRAFT + conversationId);
+      } else {
+        localStorage.setItem(LocalStorageKeys.FILES_DRAFT + conversationId, JSON.stringify(fileIds));
+      }
+    } catch (error) {
+      console.error(error);
+      toast.current({
+        message: streamChanged && isSubmitting ? '已发送，草稿保存失败' : '草稿保存失败',
+        status: 'error',
+      });
     }
-  }, [files, conversationId, saveDrafts, currentConversationId, fileIds]);
+  }, [conversationId, currentConversationId, draftId, fileIds, getValues, isSubmitting, saveDrafts]);
 };

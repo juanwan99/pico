@@ -1,5 +1,6 @@
 import { TextDecoder, TextEncoder } from 'util';
 import { useState } from 'react';
+import { v5 as uuidv5 } from 'uuid';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
 import { useAutoSave } from '~/hooks/Input/useAutoSave';
 import { clearAllDrafts, getDraft } from '~/utils/drafts';
@@ -11,6 +12,10 @@ import TaskRunBar from '../TaskRunBar';
 import { PicoChatTaskBar } from '../PicoChatChrome';
 
 const mockSubmitMessage = jest.fn();
+const mockShowToast = jest.fn();
+jest.mock('@librechat/client', () => ({
+  useToastContext: () => ({ showToast: (options: unknown) => mockShowToast(options) }),
+}));
 const mockFormValues = { text: '' };
 const mockGetValues = jest.fn((name: 'text') => mockFormValues[name]);
 const mockSetValue = jest.fn((name: 'text', value: string) => {
@@ -365,7 +370,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     expect(mockSetValue).toHaveBeenCalledWith('text', '还没发出去的草稿', {
       shouldDirty: true,
     });
-    expect(getDraft(String(Constants.PENDING_CONVO))).toBe('还没发出去的草稿');
+    expect(getDraft(String(Constants.PENDING_CONVO))).toBe('');
   });
 
   const base = {
@@ -377,13 +382,95 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     latestMessageId: branchTail.messageId,
   };
 
+  const mobileTask = {
+    id: pausedRun.task_id,
+    title: '手机任务',
+    source: 'mobile',
+    conversation_id: 'convo-1',
+  };
+  const mobileReply = {
+    ...branchTail,
+    messageId: uuidv5(`${pausedRun.id}:assistant`, uuidv5.URL),
+    parentMessageId: uuidv5(`${pausedRun.id}:user`, uuidv5.URL),
+  };
+
+  it('matches the latest mobile run even when both replies were imported after it ended', async () => {
+    const current = ledger({ task: mobileTask });
+    const first = { ...branchTail, messageId: uuidv5('older:assistant', uuidv5.URL) };
+    const imported = [first, mobileReply];
+    const props = { ...base, ledger: current, messages: imported };
+    const { rerender } = render(<PicoChatTaskBar {...props} latestMessageId={first.messageId} />);
+    expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
+    mockActiveReplyId = mobileReply.messageId;
+    rerender(<PicoChatTaskBar {...props} latestMessageId={mockActiveReplyId} />);
+    await act(async () => { fireEvent.click(screen.getByTestId('task-continue-button')); });
+    expect(mockSubmitMessage).toHaveBeenCalledTimes(1);
+  });
+
+  const truncatedMobile = (payload: Record<string, unknown>) =>
+    ledger({
+      task: mobileTask,
+      run: { ...pausedRun, status: 'failed' },
+      statusLabel: '先停在这里 · 回复写到一半',
+      events: [
+        { id: 'cut', run_id: pausedRun.id, seq: 1, type: 'run.status',
+          payload: { status: 'failed', code: 'output.truncated', retryable: false } },
+        { id: 'final', run_id: pausedRun.id, seq: 2, type: 'message.final', payload },
+      ],
+    });
+
+  it('waits for the imported mobile truncated body instead of continuing the previous turn', () => {
+    const current = truncatedMobile({ text: '半截正文' });
+    const { rerender } = render(<PicoChatTaskBar {...base} ledger={current} />);
+    expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
+    rerender(
+      <PicoChatTaskBar
+        {...base}
+        ledger={current}
+        messages={[...messages, mobileReply]}
+        latestMessageId={mobileReply.messageId}
+      />,
+    );
+    expect(screen.getByTestId('task-continue-button')).toBeEnabled();
+  });
+
+  it.each([{ text: '  ' }, { text: '错误提示', kind: 'error' }, {}])(
+    'allows the existing mobile tail when no body will be imported (%j)',
+    (payload) => {
+      const current = truncatedMobile(payload);
+      render(<PicoChatTaskBar {...base} ledger={current} />);
+      expect(screen.getByTestId('task-continue-button')).toBeEnabled();
+    },
+  );
+
+  it('rechecks a missing reply once per terminal event fetch and stops when persisted', () => {
+    const refetchMessages = jest.fn();
+    const current = ledger();
+    const missing = { ...base, messages: messages.slice(0, 1), refetchMessages };
+    const { rerender } = render(<PicoChatTaskBar {...missing} ledger={current} />);
+    expect(refetchMessages).toHaveBeenCalledTimes(1);
+    rerender(<PicoChatTaskBar {...missing} ledger={{ ...current, loading: true }} />);
+    expect(refetchMessages).toHaveBeenCalledTimes(1);
+    rerender(<PicoChatTaskBar {...missing} ledger={{ ...current, events: [] }} />);
+    expect(refetchMessages).toHaveBeenCalledTimes(2);
+    rerender(<PicoChatTaskBar {...base} refetchMessages={refetchMessages} ledger={ledger()} />);
+    expect(screen.getByTestId('task-continue-button')).toBeEnabled();
+    expect(refetchMessages).toHaveBeenCalledTimes(2);
+  });
+
+  it('restores continue after submitMessage throws', async () => {
+    const failure = new Error('send refused');
+    const report = jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockSubmitMessage.mockImplementationOnce(() => { throw failure; });
+    render(<PicoChatTaskBar {...base} ledger={ledger()} />);
+    await act(async () => { fireEvent.click(screen.getByTestId('task-continue-button')); });
+    expect(screen.getByRole('alert')).toHaveTextContent('没送出去，再点一次');
+    expect(screen.getByTestId('task-continue-button')).toBeEnabled();
+    expect(report).toHaveBeenCalledWith(failure);
+  });
+
   it('continues a mobile retryable failure with no imported assistant reply', async () => {
-    const task = {
-      id: pausedRun.task_id,
-      title: '手机任务',
-      source: 'mobile',
-      conversation_id: 'convo-1',
-    };
+    const task = mobileTask;
     const run = { ...pausedRun, status: 'failed', started_at: '2026-12-14T11:00:00Z' };
     const current = ledger({
       task,
@@ -432,9 +519,40 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     expect(mockSubmitMessage).toHaveBeenCalledTimes(1);
   });
 
+  function Composer() {
+    const [sending, setSending] = useState(false);
+    const [files, setFiles] = useState(new Map<string, ExtendedFile>());
+    mockFiles = files;
+    useAutoSave({ files, setFiles, isSubmitting: sending, conversationId: mockConversationId });
+    mockSubmitMessage.mockImplementation(() => {
+      mockFormValues.text = '';
+      setSending(true);
+    });
+    return (
+      <>
+        <button onClick={() => setFiles(new Map([[mockFile.file_id, mockFile]]))}>附件</button>
+        <PicoChatTaskBar
+          {...base}
+          ledger={ledger()}
+          isSubmitting={sending}
+          canCancelTask={sending}
+        />
+        <button
+          onClick={() => {
+            clearAllDrafts(mockConversationId);
+            setSending(false);
+          }}
+        >
+          结束
+        </button>
+      </>
+    );
+  }
+
   it('never asks to resend an accepted continue when draft storage is full', async () => {
+    const { rerender } = render(<Composer />);
+    fireEvent.click(screen.getByText('附件'));
     mockFormValues.text = '待发文字';
-    render(<PicoChatTaskBar {...base} ledger={ledger()} />);
     const error = new DOMException('quota', 'QuotaExceededError');
     const report = jest.spyOn(console, 'error').mockImplementation(() => {});
     const save = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
@@ -448,7 +566,14 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
       expect(screen.queryByText('没送出去，再点一次')).not.toBeInTheDocument();
       expect(mockFormValues.text).toBe('待发文字');
       expect(report).toHaveBeenCalledWith(error);
-      expect(screen.getByRole('alert')).toHaveTextContent('已发送，草稿保存失败');
+      expect(screen.getByTestId('task-stop-button')).toBeInTheDocument();
+      expect(mockShowToast).toHaveBeenCalledWith(
+        expect.objectContaining({ message: '已发送，草稿保存失败' }),
+      );
+      expect(mockFiles.has(mockFile.file_id)).toBe(true);
+      // The app toast provider rerenders when the toast opens.
+      rerender(<Composer />);
+      expect(mockShowToast).toHaveBeenCalledTimes(1);
     } finally {
       save.mockRestore();
       report.mockRestore();
@@ -575,35 +700,6 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     'preserves staged text and files through useAutoSave (enabled=%s, text=%s)',
     async (enabled, text) => {
       mockSaveDrafts = enabled;
-      function Composer() {
-        const [sending, setSending] = useState(false);
-        const [files, setFiles] = useState(new Map<string, ExtendedFile>());
-        mockFiles = files;
-        useAutoSave({ files, setFiles, isSubmitting: sending, conversationId: mockConversationId });
-        mockSubmitMessage.mockImplementation(() => {
-          mockFormValues.text = '';
-          setSending(true);
-        });
-        return (
-          <>
-            <button onClick={() => setFiles(new Map([[mockFile.file_id, mockFile]]))}>附件</button>
-            <PicoChatTaskBar
-              {...base}
-              ledger={ledger()}
-              isSubmitting={sending}
-              canCancelTask={sending}
-            />
-            <button
-              onClick={() => {
-                clearAllDrafts(mockConversationId);
-                setSending(false);
-              }}
-            >
-              结束
-            </button>
-          </>
-        );
-      }
       render(<Composer />);
       fireEvent.click(screen.getByText('附件'));
       mockFormValues.text = text;

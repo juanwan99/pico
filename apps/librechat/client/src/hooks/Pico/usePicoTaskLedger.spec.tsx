@@ -1306,6 +1306,29 @@ describe('continue across ledger updates (#1607)', () => {
     jest.useRealTimers();
   });
 
+  it('publishes only the mobile turn’s own final body and last status on each tail poll', async () => {
+    const mobile = { ...task, source: 'mobile' };
+    const cut = { ...run, status: 'failed' };
+    mockedListTasks.mockResolvedValue({ tasks: [{ ...mobile, latest_run: cut }] });
+    mockedListRuns.mockResolvedValue({ runs: [cut] });
+    const status = { ...pause, payload: { status: 'failed', code: 'output.truncated', retryable: false } };
+    const body = { id: 'body', run_id: cut.id, seq: 3, type: 'message.final', payload: { text: '正文' } };
+    mockedListEvents.mockResolvedValue({
+      events: [
+        { ...pause, seq: 1, payload: { status: 'running' } },
+        status,
+        { ...body, run_id: 'other' },
+      ],
+    });
+    const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
+    await waitFor(() => expect(result.current.continueKind).toBe('pause'));
+    expect(result.current.events.at(-1)).toEqual(status);
+    mockedListEvents.mockResolvedValue({ events: [status, body] });
+    await act(async () => { jest.advanceTimersByTime(500); });
+    expect(result.current.events).toEqual([status, body]);
+    expect(result.current.statusLabel).toBe('先停在这里 · 回复写到一半');
+  });
+
   it('keeps live sources, steps and workspace events during terminal failure and retry', async () => {
     const events = ['search.sources', 'agent.step', 'sandbox.session'].map((type, seq) => ({
       id: type, run_id: run.id, seq, type, payload: {},
