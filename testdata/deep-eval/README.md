@@ -43,7 +43,9 @@ B1-3c已接XL_TTL/FB_CONC，以及CAP1–CAP4、DF1–DF3的RECOVER/EXHAUST、DR
 
 B1-3a状态题独占隔离栈，临时覆写仅限`ruler-<stack>-api`；每题finally无条件恢复原容器配置并复核`/health`为200，恢复失败立即停队。故障桩仅绑回环且每run独立state/log与reset_token，题毕mode=off并精确统计本轮注入；失败/暂停同样从工作区取中间产物，真实事件和账单判上限与失败零扣费；cancelled / paused 按已用实扣，按停核查见 #1662，按expected_outcome合并终态。
 
-#1662 状态题按 run 核账。取消、暂停及 CAP2 从隔离栈只读探针取原始用量，逐笔核对同一租户、同一 run 的 Edu 实扣。隔离栈使用 `deep-eval` 并关闭 Edu 接入，混跑 E 组也不能用演练校钱包代查。缺少独立扣账行的暂停轮判红。无钱包的普通失败轮按原始用量核零分，已有实扣行也须核零分。普通成功轮无需原始核账。CAP2 只用核验通过的原始用量合计判断积分上限。
+#1662 状态题按 run 核账。单跑及混跑 E 组时，取消、暂停及 CAP2 都在 `ruler-<stack>-api` 内核对 `deep-eval` 测试租户的个人扣账。隔离栈保持 Edu 关闭，演练校钱包只供 E 组使用。普通失败轮按原始用量核零分，已有实扣行也须核零分。普通成功轮无需原始核账。CAP2 只用核验通过的原始用量合计判断积分上限。
+
+隔离模式在内部 `billing.json` 标记 `ledger_mode=isolated`。`scripts/pico_deep_eval_runner.py` 在结算后调用 `scripts/pico_deep_eval_adapters.py`，通过 `export_usage_events` 分页消费本轮已放行的个人正分事件，逐笔记入临时栈数据目录的 `deep-eval-debits.sqlite`，随栈销毁。再按学校、成员、run 只读回查扣账行（沿用 `edu_rows` 字段），与只读探针取得的完整原始用量按事件 ID、逐笔金额、总额核对。漏扣、重复扣、金额不符或缺证据均判红。此路径只验证隔离测试扣账，不能证明真实 Edu 钱包已扣款。
 
 每次 `wall.stop`、`spend.stop` 暂停出口各须有对应的 `run.stop_evidence`。墙钟取首次发现到期的时刻。停止出口关闭该 run 的代理派发并等待重试任务结束，再采集请求账。合并同一 run 各类快照，逐段检查停止后、`run.resume` 的 `created_at` 之前发起的请求。普通运行状态不能截断区间。CAP1 明确超时失败时沿用干净失败判据，无需暂停证据。
 

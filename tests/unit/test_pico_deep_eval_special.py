@@ -14,8 +14,11 @@ import pytest
 import test_pico_deep_eval_runner as base
 from docx import Document
 from openpyxl import Workbook
+from test_pico_deep_eval_adapters import pico_db as stack_db
+from test_pico_deep_eval_checkers_rest import samples as edu_samples
 
 at, doc, driver, offline = base.at, base.doc, base.driver, base.offline
+pico_db, samples = stack_db, edu_samples
 @pytest.fixture
 def special(): return importlib.import_module('pico_deep_eval_special')
 @pytest.fixture
@@ -1200,17 +1203,26 @@ def test_cap2_only_verified_usage_counts(harness, doc, raw, exported, ok):
 
 
 @pytest.mark.parametrize('cid,kind', [('CAP1', 'wall'), ('CAP2', 'spend')])
-@pytest.mark.parametrize('fault', ['none', 'no_edu', 'timeout', 'auth', 'probe'])
+@pytest.mark.parametrize('fault', ['none', 'no_journal', 'timeout', 'auth', 'probe'])
 def test_stack_after_guard_independent_ledger(harness, driver, offline, doc, monkeypatch,
                                                cid, kind, fault):
     real_stack = driver._module('guard_billing', 'scripts/pico_deep_eval_stack.py')
     monkeypatch.setattr(driver.stack, 'execution_guard', real_stack.execution_guard)
     raw = raw_bill('50', '1')
     calls = []
-    def probe(*args, **kw):
-        if fault == 'probe':
-            raise TimeoutError('sensitive')
-        return json.dumps(raw['pico_events'])
+    def probe(args, **kw):
+        action, rid = args[-2:]
+        assert rid == '1'
+        if action == 'usage_events':
+            if fault == 'probe': raise TimeoutError('sensitive')
+            return json.dumps({'events': raw['pico_events']})
+        if action == 'isolated_settle':
+            if fault == 'auth': raise PermissionError('sensitive')
+            return '{}'
+        assert action == 'isolated_debits'
+        if fault == 'timeout': raise TimeoutError('sensitive')
+        if fault == 'no_journal': raise FileNotFoundError('sensitive')
+        return json.dumps({'rows': raw['edu_rows']})
     monkeypatch.setattr(driver.subprocess, 'check_output', probe)
     def configure(c):
         def handle(request):
@@ -1227,16 +1239,8 @@ def test_stack_after_guard_independent_ledger(harness, driver, offline, doc, mon
         c.close_sandbox = lambda ids, deadline: {}
         c.billing = lambda rid, **kw: real_stack._StackPico.billing(c, rid, **kw)
     harness.ops.configure_client = configure
-    ledger = NS(raw_rows={})
-    def debit(rid):
-        ledger.raw_rows[rid] = raw['edu_rows']
-        if fault == 'timeout': raise TimeoutError('sensitive')
-        if fault == 'auth': raise PermissionError('sensitive')
-        return {'points': '50'}
-    ledger.edu_ledger = debit
     events = [stop_evidence(kind, 100, [99]), event('run.status', code=kind + '.stop')]
-    report = harness.run([case(doc, cid, chat_elapsed=300, events=events, rounds=2)],
-                         edu_ledger_client=None if fault == 'no_edu' else ledger)
+    report = harness.run([case(doc, cid, chat_elapsed=300, events=events, rounds=2)])
     assert calls == ['settlement'] * 2 and len(offline.clients) == 2
     assert report['ok'] is (fault == 'none')
     for out in Path(report['archive']).glob('runs/*/*'):
@@ -1245,38 +1249,25 @@ def test_stack_after_guard_independent_ledger(harness, driver, offline, doc, mon
         assert not e.get('crashes') and 'sensitive' not in str((bill, e))
         assert bill['raw_reconciliation']['ok'] is (fault == 'none')
         if fault in {'timeout', 'auth', 'probe'}:
-            side = 'pico' if fault == 'probe' else 'edu'
+            side = 'pico' if fault == 'probe' else 'isolated'
             error = 'PermissionError' if fault == 'auth' else 'TimeoutError'
             assert f'1:{side}:{error}' in e['billing_errors']
-            assert bill[side + '_points'] == 'unknown'
+            assert bill['pico_points' if side == 'pico' else 'edu_points'] == 'unknown'
 
 
-def test_state_failed_debit_ignores_partial_empty_cache(harness, doc):
+def test_state_failed_settlement_does_not_read_old_debits(harness, doc, driver, monkeypatch):
+    calls = []
     def configure(c):
         c.billing = lambda rid, **kw: {'points': '0', 'pico_events': []}
     harness.ops.configure_client = configure
-    ledger = NS(raw_rows={})
-    def debit(rid):
-        ledger.raw_rows[rid] = []
+    def probe(client, rid, action):
+        calls.append(action)
         raise TimeoutError('sensitive')
-    ledger.edu_ledger = debit
+    monkeypatch.setattr(driver, '_stack_probe', probe)
     events = [stop_evidence('wall', 100, []), event('run.status', code='wall.stop')]
-    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)], edu_ledger_client=ledger)
-    assert not report['ok']
-    assert evidence(report)['billing_errors'] == ['1:edu:TimeoutError']
-
-
-def test_unknown_debit_does_not_reuse_last_success(harness, doc):
-    raw = raw_bill('50', '1')
-    def configure(c):
-        c.billing = lambda rid, **kw: {'points': '50', 'pico_events': raw['pico_events']}
-    harness.ops.configure_client = configure
-    ledger = NS(raw_rows={'1': raw['edu_rows']},
-                edu_ledger=lambda rid: {'points': None, 'tokens_unknown': True})
-    events = [stop_evidence('spend', 100, []), event('run.status', code='spend.stop')]
-    report = harness.run([case(doc, 'CAP2', events=events)], edu_ledger_client=ledger)
-    assert not report['ok']
-    assert evidence(report)['reconciliation_error'] == 1
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
+    assert not report['ok'] and calls == ['isolated_settle']
+    assert evidence(report)['billing_errors'] == ['1:isolated:TimeoutError']
 
 
 @pytest.mark.parametrize('points,ok', [('0', True), ('1', False)])
@@ -1345,3 +1336,87 @@ def test_failed_run_does_not_ignore_actual_debit(harness, doc):
     harness.ops.configure_client = configure
     report = harness.run([case(doc, 'DF1_EXHAUST')])
     assert not report['ok'] and evidence(report)['billing_overcharges'] == 1
+
+
+@pytest.fixture
+async def isolated_db(pico_db):
+    """A released run and unrelated charges in the same throwaway stack."""
+    from app.db import RunRow, TaskRow, UsageEventRow
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    engine = create_async_engine(f'sqlite+aiosqlite:///{pico_db}')
+    async with AsyncSession(engine) as session:
+        for rid, member in [('1', 'teacher-a'), ('2', 'teacher-b')]:
+            task = TaskRow(school_id='deep-eval', membership_id=member)
+            session.add(task)
+            await session.flush()
+            session.add(RunRow(id=rid, task_id=task.id, status='succeeded'))
+            await session.flush()
+            for n, tokens in enumerate([30000, 70000]):
+                key = f'{rid}-{n}'
+                session.add(UsageEventRow(id=key, idempotency_key=key, school_id=task.school_id,
+                    membership_id=member, run_id=rid, kind='llm', model='gpt-5.6-sol',
+                    prompt_tokens=tokens, completion_tokens=0, total_tokens=tokens))
+        await session.commit()
+    await engine.dispose()
+    return pico_db.with_name('deep-eval-debits.sqlite')
+
+
+@pytest.mark.parametrize('cid,kind', [('CAP1', 'wall'), ('CAP2', 'spend')])
+@pytest.mark.parametrize('mixed,fault', [(False, ''), (True, ''), (False, 'missing'),
+                                         (True, 'duplicate'), (False, 'swap')])
+def test_isolated_pause_debits(harness, driver, doc, monkeypatch, isolated_db, samples,
+                               cid, kind, mixed, fault):
+    import io
+    import sqlite3
+    from contextlib import closing, redirect_stdout
+
+    import test_pico_deep_eval_edu as drill
+
+    # Only replace Docker transport. Run the actual container code and alter the
+    # committed debits, never the raw usage probe or the reconciliation result.
+    def docker(args, **kwargs):
+        assert args[:5] == ['docker', 'exec', 'ruler-offline-api', 'python', '-c']
+        if args[-2] == 'isolated_debits':
+            with closing(sqlite3.connect(isolated_db)) as db, db:
+                if fault == 'missing':
+                    db.execute("DELETE FROM debits WHERE pico_event_id='1-1'")
+                elif fault == 'duplicate':
+                    db.execute("INSERT INTO debits SELECT * FROM debits WHERE pico_event_id='1-0'")
+                elif fault == 'swap':
+                    db.execute("UPDATE debits SET points=CASE pico_event_id WHEN '1-0' "
+                               "THEN '35' ELSE '15' END")
+        with monkeypatch.context() as m, redirect_stdout(io.StringIO()) as output:
+            m.setattr(sys, 'argv', ['-c', *args[6:]])
+            m.setattr(sys, 'path', sys.path.copy())
+            exec(args[5], {})  # noqa: S102 — offline repository probe
+            return output.getvalue()
+    monkeypatch.setattr(driver.subprocess, 'check_output', docker)
+    def configure(c):
+        c.stack = 'offline'
+        c.billing = lambda rid, **kw: {'phase': 'settled', 'points': '49', 'run_id': rid}
+    harness.ops.configure_client = configure
+    events = [stop_evidence(kind, 100, [99]),
+              event('run.status', status='succeeded', code=kind + '.stop')]
+    plan = [case(doc, cid, chat_elapsed=300, events=events)]
+    options = {}
+    if mixed:
+        cfg = driver.edu_driver.EduConfig('https://edu.example', 'https://pico.example',
+                                          driver.edu_driver.DRILL_SCHOOL_ID, 'drill.teacher')
+        account = drill.ledger()
+        account.cfg = cfg
+        options.update(edu_config=cfg, edu_ledger_client=account,
+                       browser_runner=drill.browser(samples, []))
+        plan.append(case(doc, 'E2'))
+    report = harness.run(plan, **options)
+    out = next(Path(report['archive']).glob(f'runs/{cid}/*'))
+    bill = json.loads((out / 'billing.json').read_text())['1']
+    assert [e['id'] for e in bill['pico_events']] == ['1-0', '1-1']
+    assert report['ok'] is (not fault), bill
+    assert bill['ledger_mode'] == 'isolated'
+    assert bill['raw_reconciliation']['ok'] is (not fault)
+    assert len(bill['edu_rows']) == {'missing': 1, 'duplicate': 3}.get(fault, 2)
+    if not fault:
+        assert Decimal(bill['points']) == 50
+    if mixed:
+        assert set(account.raw_rows) == {'run-2'}

@@ -196,6 +196,11 @@ def requires_state_raw(case, record):
                    for ev in record['events']))
 
 
+def plain_failure(record):
+    return (record.get('run', {}).get('status') == 'failed'
+            and not any(_stop_kind(event) for event in record['events']))
+
+
 def finish(case, out, e, bills):
     records = json.loads((out / 'observations.json').read_text())
     events = [ev for record in records.values() for ev in record['events']]
@@ -213,7 +218,7 @@ def finish(case, out, e, bills):
         if not requires_state_raw(case, record):
             continue
         bill = bills.get(rid, {})
-        if (record.get('run', {}).get('status') == 'failed' and not kinds
+        if (plain_failure(record)
                 and 'edu_rows' not in bill and 'edu_points' not in bill):
             # Isolated failure exports must be zero even when the stack has no wallet.
             events_for_run = bill.get('pico_events')

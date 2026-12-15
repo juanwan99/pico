@@ -1,4 +1,4 @@
-"""Drill-only adapters for the existing E-group single-object command protocol."""
+"""Drill-only CLI adapters and the isolated ruler stack's test debit probe."""
 import argparse
 import inspect
 import json
@@ -52,11 +52,50 @@ async def pico_data(request, school):
     engine = create_async_engine(url)
     try:
         async with AsyncSession(engine) as session:
-            if request['action'] == 'usage_events':
+            action = request['action']
+            if action in {'usage_events', 'isolated_settle', 'isolated_debits'}:
                 run = await session.get(RunRow, request['run_id'])
                 task = await session.get(TaskRow, run.task_id) if run is not None else None
                 if task is None or task.school_id != school:
                     raise ValueError('run does not belong to drill school')
+                if action != 'usage_events':
+                    # Only the throwaway stack runs this consumer. The E CLI does
+                    # not expose either action. Pico's own database stays read-only.
+                    import sqlite3
+                    from contextlib import closing
+                    from decimal import Decimal
+
+                    from app.usage_ledger import export_usage_events
+
+                    if school != 'deep-eval':
+                        raise ValueError('isolated stack required')
+                    journal = path.with_name('deep-eval-debits.sqlite')
+                    scope = school, task.membership_id, run.id
+                    if action == 'isolated_debits':
+                        with closing(sqlite3.connect(f'{journal.as_uri()}?mode=ro', uri=True)) as db:
+                            rows = db.execute(
+                                'SELECT pico_event_id, points FROM debits '
+                                'WHERE school_id=? AND membership_id=? AND run_id=?', scope)
+                            return {'rows': [{'pico_event_id': key, 'points': amount}
+                                             for key, amount in rows]}
+
+                    # Consume the released member charges once, independently of
+                    # the usage probe. Keep duplicate postings visible to the checker.
+                    cursor = {'since': run.created_at.isoformat()}
+                    charges = []
+                    while cursor:
+                        page = await export_usage_events(session, school_id=school, **cursor)
+                        for event in page['events']:
+                            if (event['run_id'] == run.id and event['membership_id'] == task.membership_id
+                                    and event['extra']['bill_to'] == 'member'
+                                    and event['points'] is not None and Decimal(event['points']) > 0):
+                                charges.append((*scope, event['id'], event['points']))
+                        cursor = page['next']
+                    with closing(sqlite3.connect(journal)) as db, db:
+                        db.execute('CREATE TABLE IF NOT EXISTS debits (school_id TEXT, '
+                                   'membership_id TEXT, run_id TEXT, pico_event_id TEXT, points TEXT)')
+                        db.executemany('INSERT INTO debits VALUES (?, ?, ?, ?, ?)', charges)
+                    return {}
                 principal = SimpleNamespace(school_id=school, membership_id=task.membership_id,
                                             scopes=[])
                 rows = await list_usage_events_for_run(session, principal, run.id)

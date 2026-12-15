@@ -695,14 +695,14 @@ def test_outcome_billing_redline(driver, offline, tmp_path, doc, status, points,
 
 def test_pico_usage_cannot_stand_in_for_edu_debits(driver, monkeypatch):
     event = {'id': 'a', 'points': '50', 'run_id': 'r', 'tokens_unknown': False, 'estimated': False}
-    monkeypatch.setattr(driver.subprocess, 'check_output', lambda *a, **kw: json.dumps([event]))
+    monkeypatch.setattr(driver.subprocess, 'check_output', lambda *a, **kw: json.dumps({'events': [event]}))
     def handle(request):
         return httpx.Response(200, json={'events': [event]})
     with httpx.Client(transport=httpx.MockTransport(handle)) as http:
         client = NS(stack='offline', base='http://offline', headers={}, client=http,
                     checker_deadline=time.monotonic() + 5)
         bill = {'points': '50'}
-        driver._collect_state_bill('r', bill, client, None, [])
+        driver._collect_state_bill('r', bill, client, {'run': {'status': 'paused'}}, [])
         assert bill['pico_events'] == [event]
         raw = driver.edu_driver.raw_billing_reconciliation(bill)
     assert not raw['ok'] and bill.get('edu_rows') is None
@@ -714,10 +714,9 @@ def test_capacity_coordinator_can_probe_after_actor_guards(driver, monkeypatch):
     calls = []
     def probe(args, **kwargs):
         calls.append((args[-1], kwargs['timeout']))
-        return '[]'
+        return json.dumps({'events': [], 'rows': []})
     monkeypatch.setattr(driver.subprocess, 'check_output', probe)
     bill, errors = {'points': '0'}, []
-    ledger = NS(edu_ledger=lambda rid: {'points': '0', 'edu_rows': []})
-    driver._collect_state_bill('actor-1', bill, client, ledger, errors)
-    assert not errors and calls[0][0] == 'actor-1' and 0 < calls[0][1] <= 5
+    driver._collect_state_bill('actor-1', bill, client, {'run': {'status': 'cancelled'}}, errors)
+    assert not errors and all(rid == 'actor-1' and 0 < timeout <= 5 for rid, timeout in calls)
     assert driver.edu_driver.raw_billing_reconciliation(bill)['ok']

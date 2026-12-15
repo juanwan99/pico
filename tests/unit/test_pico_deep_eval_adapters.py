@@ -481,3 +481,37 @@ def test_failed_tool_probe_matches_export(failed_tool_probe):
     assert {e['id']: e for e in events} == {
         e['id']: {key: e[key] for key in EVENT} for e in exported
     }
+
+
+async def test_isolated_debits_page_all_released_events_and_read_without_reposting(
+        adapter, pico_db):
+    from app.db import TaskRow, UsageEventRow
+    from sqlalchemy import update
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    engine = create_async_engine(f'sqlite+aiosqlite:///{pico_db}')
+    async with AsyncSession(engine) as session:
+        await session.execute(update(TaskRow).where(TaskRow.school_id == DRILL_SCHOOL_ID)
+                              .values(school_id='deep-eval'))
+        await session.execute(update(UsageEventRow).where(UsageEventRow.school_id == DRILL_SCHOOL_ID)
+                              .values(school_id='deep-eval', model='web_search'))
+        await session.commit()
+    await engine.dispose()
+
+    async def probe(action, rid):
+        return await adapter.pico_data({'action': action, 'run_id': rid}, 'deep-eval')
+
+    for rid in ('run-a', 'run-b', 'run-empty'):
+        await probe('isolated_settle', rid)
+    for rid, n in [('run-a', 205), ('run-b', 1), ('run-empty', 0)]:
+        rows = (await probe('isolated_debits', rid))['rows']
+        assert len(rows) == n
+        assert (await probe('isolated_debits', rid))['rows'] == rows
+        events = (await probe('usage_events', rid))['events']
+        assert {r['pico_event_id']: r['points'] for r in rows} == {
+            e['id']: e['points'] for e in events}
+    for action in ('isolated_settle', 'isolated_debits'):
+        with pytest.raises(ValueError, match='school'):
+            await probe(action, 'run-other')
+        with pytest.raises(ValueError, match='unknown probe action'):
+            adapter.probe({'action': action, 'run_id': 'run-a'})
