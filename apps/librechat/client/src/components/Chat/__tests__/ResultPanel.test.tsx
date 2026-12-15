@@ -17,6 +17,8 @@ import {
   type PicoRun,
   type PicoRunEvent,
 } from '~/data-provider/pico/api';
+import { usePicoTaskLedger } from '~/hooks/Pico/usePicoTaskLedger';
+import * as api from '~/data-provider/pico/api';
 import { GENERIC_RETRY } from '~/utils/picoTeacherText';
 import { peekPendingPreviewId, stashPendingPreviewId } from '~/utils/picoOpenInPane';
 import ResultPanel, { formatRunTokenUsage } from '../ResultPanel';
@@ -24,6 +26,11 @@ import ResultPanel, { formatRunTokenUsage } from '../ResultPanel';
 jest.mock('~/data-provider/pico/api', () => ({
   PicoHttpError: jest.requireActual('~/data-provider/pico/api').PicoHttpError,
   getPicoArtifactContent: jest.fn(),
+  listPicoTasks: jest.fn(),
+  getPicoTask: jest.fn(),
+  listPicoTaskRuns: jest.fn(),
+  listPicoRunEvents: jest.fn(),
+  listPicoConversationArtifacts: jest.fn(),
   picoAuthedGet: jest.fn(),
   getPicoSandboxScreenshot: jest.fn(),
   getPicoSandboxSession: jest.fn(),
@@ -557,6 +564,91 @@ describe('ResultPanel T-RESULT-OPEN-IN-PANE', () => {
     </MemoryRouter>
   );
 
+  const officeFile = { id: 'doc', title: '教案.docx', kind: 'docx' };
+  const openDoc: PicoRunEvent = {
+    id: 'open-doc',
+    run_id: 'run-1',
+    seq: 1,
+    type: 'tool.result',
+    payload: {
+      tool: 'sandbox_document_open',
+      result: { artifact_id: officeFile.id, filename: officeFile.title, view: 'content-box' },
+    },
+  };
+
+  it('does not replay the previous conversation’s Office event or display its late response', async () => {
+    const task = { id: 'task-1', title: '教案', conversation_id: 'a' };
+    jest.mocked(api.listPicoTasks).mockImplementation(async (id) => ({
+      tasks: id === 'a' ? [task] : [],
+    }));
+    jest.mocked(api.getPicoTask).mockResolvedValue({ task, artifacts: [officeFile] });
+    jest.mocked(api.listPicoConversationArtifacts).mockResolvedValue({ artifacts: [officeFile] });
+    jest.mocked(api.listPicoTaskRuns).mockResolvedValue({ runs: [run()] });
+    jest.mocked(api.listPicoRunEvents).mockResolvedValue({ events: [openDoc] });
+    let finish!: (blob: Blob) => void;
+    mockGetPicoArtifactContent.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    function Chat({ id }: { id: string }) {
+      const ledger = usePicoTaskLedger(id, true);
+      return (
+        <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+          <ResultPanel conversationId={id} messages={[{ messageId: id, conversationId: id,
+            parentMessageId: null, text: "准备文件", isCreatedByUser: true }]} picoArtifacts={ledger.artifacts}
+            run={ledger.run} runEvents={ledger.events} />
+        </MemoryRouter>
+      );
+    }
+    const { rerender } = render(<Chat id="a" />);
+    await waitFor(() => expect(mockGetPicoArtifactContent).toHaveBeenCalledTimes(1));
+    rerender(<Chat id="b" />);
+    await act(async () => finish(Object.assign(new Blob(), { text: async () => '<article>A</article>' })));
+    expect(mockGetPicoArtifactContent).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('artifact-pane-preview')).not.toBeInTheDocument();
+    expect(screen.getByTestId('sandbox-empty')).toBeInTheDocument();
+  });
+
+  it('discards pending file responses when the same turn starts another run', async () => {
+    let finish!: (blob: Blob) => void;
+    mockGetPicoArtifactContent.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    const panel = (id: string) => (
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <ResultPanel conversationId="a" picoArtifacts={[note]} run={{ ...run(), id }}
+          runEvents={id === 'run-1' ? [openDoc] : []} />
+      </MemoryRouter>
+    );
+    const { rerender } = render(panel('run-1'));
+    rerender(panel('run-2'));
+    await act(async () => finish(Object.assign(new Blob(), { text: async () => '<article>A</article>' })));
+    expect(screen.queryByTestId('artifact-pane-preview')).not.toBeInTheDocument();
+  });
+
+  it.each(['close', 'failure', 'repeat'])(
+    'allows new Office events after an explicit preview ends (%s)',
+    async (mode) => {
+      const failed = mode === 'failure';
+      const files = [failed ? { ...note, inline: null } : note, officeFile];
+      if (failed) {
+        mockGetPicoArtifactContent.mockRejectedValueOnce(new Error('pico 404: gone'));
+      }
+      mockGetPicoArtifactContent.mockResolvedValue(
+        new Blob(['<article>自动打开</article>'], { type: 'text/html' }),
+      );
+      stashPendingPreviewId(note.id);
+      const prior = mode === 'repeat' ? [openDoc] : [];
+      const { rerender } = render(previewPanel('a', files, prior));
+      if (failed) {
+        await screen.findByRole('alert');
+      } else {
+        await screen.findByTestId('artifact-inline-preview');
+        fireEvent.click(screen.getByRole('button', { name: '关闭预览' }));
+      }
+      rerender(previewPanel('a', [...files], [...prior]));
+      expect(mockGetPicoArtifactContent).toHaveBeenCalledTimes(failed ? 1 : 0);
+      rerender(previewPanel('a', files, [...prior, { ...openDoc, id: 'again', seq: 2 }]));
+      expect(await screen.findByTestId('artifact-office-iframe')).toHaveAttribute('title', officeFile.title);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    },
+  );
+
   it('clears a displayed file on conversation switch', async () => {
     stashPendingPreviewId(note.id);
     const { rerender } = render(previewPanel('a', [note], []));
@@ -610,8 +702,18 @@ describe('ResultPanel T-RESULT-OPEN-IN-PANE', () => {
     expect(screen.queryByTestId('artifact-office-download')).not.toBeInTheDocument();
   });
 
+  it.each(['docx', 'pptx'])('does not suggest downloading an invalid %s package', async (ext) => {
+    const detail = `产物不是合法的 .${ext} OOXML 包（禁止改后缀文本冒充）。请使用 sandbox_office_lib 重新生成。`;
+    mockGetPicoArtifactContent.mockRejectedValueOnce(new Error('pico 415: ' + JSON.stringify({ detail })));
+    stashPendingPreviewId('doc');
+    renderPanel([{ id: 'doc', title: '教案.' + ext, kind: ext }]);
+    expect(await screen.findByRole('alert')).toHaveTextContent('打开产物失败');
+    expect(screen.queryByTestId('artifact-office-download')).not.toBeInTheDocument();
+  });
+
   it('keeps download guidance for unsupported Office previews', async () => {
-    mockGetPicoArtifactContent.mockRejectedValueOnce(new Error('pico 415: unsupported preview'));
+    const detail = '无法展开这份 Office 文件的内容框，请下载后用本地软件打开。';
+    mockGetPicoArtifactContent.mockRejectedValueOnce(new Error('pico 415: ' + JSON.stringify({ detail })));
     stashPendingPreviewId('doc');
     renderPanel([{ id: 'doc', title: '教案.docx', kind: 'docx' }]);
     expect(await screen.findByTestId('artifact-office-download')).toHaveTextContent('请下载');

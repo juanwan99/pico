@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   cancelPicoRun,
   cancelPicoTaskActiveRuns,
@@ -14,7 +14,13 @@ import {
   type PicoRunEvent,
   type PicoTask,
 } from '~/data-provider/pico/api';
-import { isDerivedArtifact, latestArtifactsByFilename } from '~/utils/picoLatestArtifacts';
+import {
+  conversationFiles,
+  isBookkeepingArtifact,
+  isDerivedArtifact,
+  latestArtifactsByFilename,
+  normalizeArtifactLinkName,
+} from '~/utils/picoLatestArtifacts';
 import { liveAskEvent } from '~/utils/picoAskPrompt';
 import { workbenchToolResultLine, workbenchToolStepLine } from '~/utils/picoWorkbenchProgress';
 import { teacherSafe } from '~/utils/picoTeacherText';
@@ -24,6 +30,7 @@ export type PicoLedgerState = {
   run: PicoRun | null;
   events: PicoRunEvent[];
   artifacts: PicoArtifact[];
+  byFilename: ReadonlyMap<string, PicoArtifact>;
   statusLabel: string | null;
   /** Live one-line process for the task bar while a run is active. */
   processHint: string | null;
@@ -111,32 +118,113 @@ export function pickPreferredTaskRuns(
   };
 }
 
+// /v1/artifacts?conversation_id returns at most 80 raw rows, including revisions.
+const CONVERSATION_ARTIFACT_LIMIT = 80;
+const EMPTY_FILES = conversationFiles([]);
+
+function createHistory() {
+  return {
+    tasks: new Map<string, { runId?: string; artifacts: PicoArtifact[] }>(),
+    selections: new Map<string, Map<string, string>>(),
+  };
+}
+
+type TaskHistory = ReturnType<typeof createHistory>;
+
+// The task endpoint orders versions within each task. Only names that compete
+// across tasks outside the conversation window need the selection timestamps
+// used by artifact_version_time (restoring a version preserves created_at).
+async function orderHistory(items: PicoArtifact[], history: TaskHistory) {
+  const first = new Map<string, PicoArtifact>();
+  const runs = new Set<string>();
+  for (const item of items) {
+    if (isBookkeepingArtifact(item) || item.kind === 'plan') {
+      continue;
+    }
+    const name = normalizeArtifactLinkName(item.user_label || item.title);
+    const other = first.get(name);
+    if (!other) {
+      first.set(name, item);
+    } else {
+      if (other.run_id) runs.add(other.run_id);
+      if (item.run_id) runs.add(item.run_id);
+    }
+  }
+  await Promise.all([...runs].map(async (id) => {
+    if (history.selections.has(id)) return;
+    const { events } = await listPicoRunEvents(id);
+    const times = new Map<string, string>();
+    for (const event of events) {
+      if (event.type === 'artifact.selected' && event.created_at) {
+        times.set(String(event.payload.artifact_id), event.created_at);
+      }
+    }
+    history.selections.set(id, times);
+  }));
+  const version = (item: PicoArtifact) =>
+    history.selections.get(item.run_id ?? '')?.get(item.id) ?? item.created_at ?? '';
+  return items.sort((a, b) => version(b).localeCompare(version(a)));
+}
+
 async function mergeConversationArtifacts(
   conversationId: string,
-  taskArtifacts: PicoArtifact[],
+  tasks: PicoTask[],
+  current: PicoTask,
+  history: TaskHistory,
 ): Promise<PicoArtifact[]> {
-  let convo: PicoArtifact[] = [];
-  try {
-    const listed = await listPicoConversationArtifacts(conversationId);
-    convo = listed.artifacts || [];
-  } catch {
-    /* keep this-task chips */
-  }
-  // 会话接口已按版本倒序排列。更新同一 ID 不改变 Map 顺序，任务独有的文件排在末尾。
-  const convoById = new Map(convo.map((item) => [item.id, item]));
-  for (const item of taskArtifacts) {
-    const match = convoById.get(item.id);
-    convoById.set(item.id, {
-      ...match,
-      ...item,
-      created_at: item.created_at ?? match?.created_at,
-      byte_size: item.byte_size ?? match?.byte_size,
-      run_id: item.run_id ?? match?.run_id,
-    });
-  }
-  return latestArtifactsByFilename(
-    [...convoById.values()].filter((artifact) => !isDerivedArtifact(artifact)),
+  const [detail, listed] = await Promise.all([
+    getPicoTask(current.id),
+    listPicoConversationArtifacts(conversationId),
+  ]);
+  const convo = listed.artifacts || [];
+  const sources = convo.length < CONVERSATION_ARTIFACT_LIMIT ? [current] : tasks;
+  const batches = await Promise.all(
+    sources.map(async (task) => {
+      if (task.id === current.id) {
+        return detail.artifacts;
+      }
+      const latest = task.latest_run;
+      const cached = history.tasks.get(task.id);
+      if (cached && cached.runId === latest?.id) {
+        return cached.artifacts;
+      }
+      const { artifacts } = await getPicoTask(task.id);
+      if (!latest || !ACTIVE_RUN_STATUSES.has(latest.status)) {
+        history.tasks.set(task.id, { runId: latest?.id, artifacts });
+      }
+      return artifacts;
+    }),
   );
+  // Enrich matching IDs in place without disturbing conversation version order.
+  const convoById = new Map(convo.map((item) => [item.id, item]));
+  const listedNames = new Set(
+    convo.filter((item) => !isDerivedArtifact(item)).map((item) =>
+      normalizeArtifactLinkName(item.user_label || item.title),
+    ),
+  );
+  const extras = batches.flatMap((batch) => {
+    const missing: PicoArtifact[] = [];
+    for (const item of batch) {
+      const match = convoById.get(item.id);
+      if (match) {
+        convoById.set(item.id, {
+          ...match,
+          ...item,
+          created_at: item.created_at ?? match.created_at,
+          byte_size: item.byte_size ?? match.byte_size,
+          run_id: item.run_id ?? match.run_id,
+        });
+      } else if (
+        !isDerivedArtifact(item) &&
+        !listedNames.has(normalizeArtifactLinkName(item.user_label || item.title))
+      ) {
+        missing.push(item);
+      }
+    }
+    return latestArtifactsByFilename(missing);
+  });
+  const tail = batches.length > 1 ? await orderHistory(extras, history) : extras;
+  return [...convoById.values(), ...tail];
 }
 
 export function recoveryTaskCandidates(
@@ -515,7 +603,9 @@ export function usePicoTaskLedger(
   const [task, setTask] = useState<PicoTask | null>(null);
   const [run, setRun] = useState<PicoRun | null>(null);
   const [events, setEvents] = useState<PicoRunEvent[]>([]);
-  const [artifacts, setArtifacts] = useState<PicoArtifact[]>([]);
+  const [ledgerConversationId, setLedgerConversationId] = useState(conversationId);
+  const history = useMemo(createHistory, [conversationId]);
+  const [{ artifacts, byFilename }, setFiles] = useState(EMPTY_FILES);
   const [loading, setLoading] = useState(false);
   const [cancelRequestInFlight, setCancelRequestInFlight] = useState(false);
   const [rerunRequestInFlight, setRerunRequestInFlight] = useState(false);
@@ -554,6 +644,7 @@ export function usePicoTaskLedger(
       setCancelError(null);
       try {
         const batch = await cancelPicoTaskActiveRuns(taskId);
+        if (taskRef.current?.id !== taskId) return;
         const resultRun = batch.runs[0] ?? null;
         if (resultRun) {
           runRef.current = resultRun;
@@ -601,6 +692,7 @@ export function usePicoTaskLedger(
           throw firstError;
         }
       }
+      if (taskRef.current?.id !== taskId) return;
       if (resultRun) {
         runRef.current = resultRun;
         setRun(resultRun);
@@ -670,6 +762,7 @@ export function usePicoTaskLedger(
       setRerunError(null);
       try {
         const result = await retryPicoRun(targetRunId);
+        if (result.run.task_id !== taskRef.current?.id) return;
         runRef.current = result.run;
         setRun(result.run);
         setEvents([]);
@@ -735,17 +828,22 @@ export function usePicoTaskLedger(
     };
   }, [conversationId]);
 
-  useEffect(() => {
+  // Reset during render: the new route's children must never commit the previous
+  // conversation's run, events or file links, even for the first effect pass.
+  if (ledgerConversationId !== conversationId) {
+    setLedgerConversationId(conversationId);
     setTask(null);
     setRun(null);
     setEvents([]);
-    setArtifacts([]);
+    setFiles(EMPTY_FILES);
+    setLoadError(null);
     setCancelError(null);
     setRerunError(null);
     setRebindError(null);
     setCancelRequestedRunId(null);
-    runRef.current = null;
-    taskRef.current = null;
+  }
+
+  useEffect(() => {
     cancelRequestRunIdRef.current = null;
     cancelErrorRunIdRef.current = null;
     if (!conversationId || conversationId === 'new') {
@@ -764,16 +862,11 @@ export function usePicoTaskLedger(
 
   useEffect(() => {
     if (!conversationId || conversationId === 'new') {
-      setTask(null);
-      setRun(null);
-      setEvents([]);
-      setArtifacts([]);
       return;
     }
     let cancelled = false;
     const load = async () => {
       setLoading(true);
-      setLoadError(null);
       try {
         // Query real id first; if empty (first msg race), also try pending_*
         let tasks = (await listPicoTasks(conversationId)).tasks || [];
@@ -793,7 +886,8 @@ export function usePicoTaskLedger(
             setTask(null);
             setRun(null);
             setEvents([]);
-            setArtifacts([]);
+            setFiles(EMPTY_FILES);
+            setLoadError(null);
           }
           return;
         }
@@ -819,35 +913,43 @@ export function usePicoTaskLedger(
             setTask(null);
             setRun(null);
             setEvents([]);
-            setArtifacts([]);
+            setFiles(EMPTY_FILES);
+            setLoadError(null);
           }
           return;
         }
 
-        const detail = await getPicoTask(preferred.task.id);
+        try {
+          const merged = await mergeConversationArtifacts(
+            conversationId,
+            tasks,
+            preferred.task,
+            history,
+          );
+          if (!cancelled) {
+            setFiles((previous) => conversationFiles(merged, previous.byFilename));
+            setLoadError(null);
+          }
+        } catch {
+          // Leave the last successful snapshot intact, and keep tracking the live run.
+          if (!cancelled) {
+            setLoadError('会话文件列表刷新失败，请刷新页面重试');
+          }
+        }
         if (cancelled) {
           return;
         }
-
         setTask(preferred.task);
         taskRef.current = preferred.task;
-        const merged = await mergeConversationArtifacts(
-          conversationId,
-          detail.artifacts || [],
-        );
-        if (cancelled) {
-          return;
-        }
-        setArtifacts(merged);
         const nextRun = mergePolledRun(runRef.current, preferred.run);
+        if (nextRun?.id !== runRef.current?.id) {
+          setEvents([]);
+        }
         runRef.current = nextRun;
         setRun(nextRun);
         recoveryDeadlineRef.current = 0;
         setRecovering(false);
         if (!nextRun) {
-          if (!cancelled) {
-            setEvents([]);
-          }
           return;
         }
         try {
@@ -882,7 +984,7 @@ export function usePicoTaskLedger(
     return () => {
       cancelled = true;
     };
-  }, [conversationId, tick, isSubmitting]);
+  }, [conversationId, tick, isSubmitting, history]);
 
   // Live run: poll. Finished chat: short artifact tail. Not 30s of 2s traffic.
   useEffect(() => {
@@ -924,6 +1026,7 @@ export function usePicoTaskLedger(
     run,
     events,
     artifacts,
+    byFilename,
     statusLabel: computeRunStatusLabel(run, isSubmitting, artifacts, events),
     processHint: composeProcessHint(run, events, Date.now() - quietRef.current.at),
     loading,

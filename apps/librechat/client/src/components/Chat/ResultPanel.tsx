@@ -395,23 +395,22 @@ export default function ResultPanel({
   const ledgerSandbox = runSandbox || lastRunSandbox;
   const runId = run?.id;
   const officeBox = useMemo(() => {
-    // 台账按运行整批拉取事件，切换运行时旧批次可能还在。
-    if (runId && runEvents?.[0]?.run_id !== runId) {
-      return null;
-    }
-    return collectPicoOfficeContentBox(runEvents);
-  }, [runEvents, runId]);
-  const latestUserMessageId = useMemo(() => {
-    const list = messages || [];
-    for (let index = list.length - 1; index >= 0; index -= 1) {
-      if (list[index]?.isCreatedByUser) {
-        return list[index].messageId ?? null;
+    // Two distinct opens can target the same file. Consume each ledger event once.
+    for (let i = (runEvents?.length ?? 0) - 1; i >= 0; i--) {
+      const event = runEvents![i];
+      if (event.run_id !== runId) {
+        continue;
+      }
+      const box = collectPicoOfficeContentBox([event]);
+      if (box) {
+        return { ...box, eventId: event.id };
       }
     }
     return null;
-  }, [messages]);
+  }, [runEvents, runId]);
   const sandboxSession = localSandbox || ledgerSandbox;
   const openedOfficeRef = useRef<string | null>(null);
+  const officeEventRef = useRef<string | null>(null);
   const explicitPreviewRef = useRef(false);
   const openRequestIdRef = useRef(0);
   const ledgerConversationId = resolveLedgerConversationId(
@@ -426,11 +425,16 @@ export default function ResultPanel({
   const artifactControlsRef = useRef<() => void>(() => undefined);
 
   useLayoutEffect(() => {
+    // A retry may reuse the same user message. Only this conversation and run
+    // own the request, the explicit selection and the consumed Office event.
     openRequestIdRef.current += 1;
+    explicitPreviewRef.current = false;
+    openedOfficeRef.current = null;
+    officeEventRef.current = null;
     clearFilePreview();
     setArtifactAction(null);
     setArtifactError(null);
-  }, [ledgerConversationId]);
+  }, [ledgerConversationId, runId]);
 
   useEffect(() => {
     const previous = previousConversation.current;
@@ -447,15 +451,6 @@ export default function ResultPanel({
     setWebsiteError(null);
     artifactControlsRef.current();
   }, [conversationId, ledgerConversationId]);
-
-  // 「再跑一次」沿用用户消息，点击优先级和自动打开去重只在本次运行内有效。
-  useEffect(() => {
-    openedOfficeRef.current = null;
-  }, [ledgerConversationId, runId]);
-
-  useEffect(() => {
-    explicitPreviewRef.current = false;
-  }, [ledgerConversationId, runId, latestUserMessageId]);
 
   useEffect(() => {
     if (runSandboxId && runSandboxId !== lastRunSandboxIdRef.current) {
@@ -699,6 +694,9 @@ export default function ResultPanel({
       return;
     }
     if (office) {
+      if (officeBox) {
+        return;
+      }
       const match = matchOfficeArtifact(office);
       if (match) {
         if (openedOfficeRef.current === match.id) {
@@ -746,7 +744,7 @@ export default function ResultPanel({
     );
     // Intent is derived from the latest user turn; reopen when the file lands.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, ledgerSandbox, artifacts, run?.status, runId]);
+  }, [messages, ledgerSandbox, artifacts, run?.status, runId, officeBox?.eventId]);
 
   const readArtifactBlob = async (artifact: ArtifactItem, download: boolean): Promise<Blob> => {
     // Binary artifacts always fetch bytes from the content API (bytes-safe).
@@ -830,7 +828,14 @@ export default function ResultPanel({
             return;
           }
         } catch (error) {
-          if (!(error instanceof Error && error.message.startsWith('pico 415:'))) {
+          // The content API also rejects invalid OOXML on download. Only preview
+          // rendering and legacy conversion failures leave a downloadable original.
+          const conversionFailed =
+            error instanceof Error &&
+            error.message.startsWith('pico 415:') &&
+            (error.message.includes('无法展开这份 Office 文件的内容框') ||
+              /\.(doc|xls|ppt)$/i.test(artifact.name));
+          if (!conversionFailed) {
             throw error;
           }
         }
@@ -838,6 +843,7 @@ export default function ResultPanel({
       if (!isCurrent()) {
         return;
       }
+      explicitPreviewRef.current = false;
       setPreviewOffice(OFFICE_NO_PREVIEW_COPY);
       setView('overview');
       return;
@@ -858,6 +864,7 @@ export default function ResultPanel({
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
+    explicitPreviewRef.current = false;
     setArtifactError('无法在线预览该类型产物，已改为下载');
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
   };
@@ -899,12 +906,13 @@ export default function ResultPanel({
       await applyBlobPreview(artifact, blob, requestId);
     } catch (openError) {
       if (openRequestIdRef.current === requestId) {
+        explicitPreviewRef.current = false;
         setArtifactError(artifactActionError('open', openError));
       }
     } finally {
-      setArtifactAction((current) =>
-        current?.id === artifact.id && current.type === 'open' ? null : current,
-      );
+      if (openRequestIdRef.current === requestId) {
+        setArtifactAction(null);
+      }
     }
   };
 
@@ -920,9 +928,6 @@ export default function ResultPanel({
       }
       takePendingPreviewId();
       explicitPreviewRef.current = true;
-      if (officeBox?.artifactId) {
-        openedOfficeRef.current = officeBox.artifactId;
-      }
       void openArtifact(match);
     };
     consume();
@@ -930,17 +935,14 @@ export default function ResultPanel({
     return () => window.removeEventListener(PICO_PENDING_PREVIEW_EVENT, consume);
     // Strip stashes an id then opens this panel; consume once the file list is ready.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [artifacts, officeBox?.artifactId]);
+  }, [artifacts]);
 
   useEffect(() => {
-    if (!officeBox?.artifactId) {
+    if (!officeBox || officeEventRef.current === officeBox.eventId) {
       return;
     }
-    if (openedOfficeRef.current === officeBox.artifactId) {
-      return;
-    }
+    officeEventRef.current = officeBox.eventId;
     if (hasExplicitPreview()) {
-      openedOfficeRef.current = officeBox.artifactId;
       return;
     }
     const match =
@@ -954,11 +956,10 @@ export default function ResultPanel({
         picoArtifact: true,
         contentEncoding: 'base64',
       } satisfies ArtifactItem);
-    openedOfficeRef.current = officeBox.artifactId;
     void openArtifact(match);
     // Agent open lands in the 沙箱 pane as a content box, not a screenshot session.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [officeBox?.artifactId, artifacts, latestUserMessageId, runId]);
+  }, [officeBox, artifacts, ledgerConversationId, runId]);
 
   const downloadArtifact = async (artifact: ArtifactItem) => {
     dismissOverlayMenus();
@@ -1146,7 +1147,10 @@ export default function ResultPanel({
                 <button
                   type="button"
                   className="text-[11px] text-[#6b6b6b] underline"
-                  onClick={clearFilePreview}
+                  onClick={() => {
+                    explicitPreviewRef.current = false;
+                    clearFilePreview();
+                  }}
                 >
                   关闭预览
                 </button>

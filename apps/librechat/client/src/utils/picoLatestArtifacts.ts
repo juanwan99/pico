@@ -1,3 +1,5 @@
+import type { PicoArtifact } from '~/data-provider/pico/api';
+
 /** Newest-first list: keep the first chip per filename. Observe loops must not stack identical names. */
 export function artifactsForRun<T extends { run_id?: string | null }>(
   items: T[] | null | undefined,
@@ -63,6 +65,39 @@ export function isDerivedArtifact(
   artifact: { kind?: string | null } | null | undefined,
 ): boolean {
   return Boolean(artifact?.kind && DERIVED_ARTIFACT_KINDS.has(artifact.kind));
+}
+
+/** 去首尾空格、不分大小写；带路径时只比最后一段。 */
+export function normalizeArtifactLinkName(value: string): string {
+  const trimmed = String(value ?? '').trim();
+  if (!trimmed) {
+    return '';
+  }
+  const base = trimmed.split(/[\\/]/).pop() ?? '';
+  return base.trim().toLowerCase();
+}
+
+export function conversationFiles(
+  items: PicoArtifact[],
+  previous?: ReadonlyMap<string, PicoArtifact>,
+) {
+  const artifacts = latestArtifactsByFilename(items.filter((item) => !isDerivedArtifact(item)));
+  const links = artifacts.filter(
+    (item) => item.id && item.kind !== 'plan' && displayName(item) && !isBookkeepingArtifact(item),
+  );
+  const key = (item: PicoArtifact) => normalizeArtifactLinkName(displayName(item));
+  // The same file version has an immutable ID. Polling may only enrich its metadata.
+  if (previous?.size === links.length && links.every((item) => previous.get(key(item))?.id === item.id)) {
+    return { artifacts, byFilename: previous };
+  }
+  const byFilename = new Map<string, PicoArtifact>();
+  for (const item of links) {
+    const name = key(item);
+    if (name && !byFilename.has(name)) {
+      byFilename.set(name, item);
+    }
+  }
+  return { artifacts, byFilename };
 }
 
 const OFFICE_EXT = /\.(pptx|docx|xlsx)$/i;

@@ -1,15 +1,17 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
-import type { PicoArtifact, PicoRunEvent } from '~/data-provider/pico/api';
+import { conversationFiles } from '~/utils/picoLatestArtifacts';
+import { peekPendingPreviewId } from '~/utils/picoOpenInPane';
+import type { PicoRunEvent } from '~/data-provider/pico/api';
 
 let mockRouteConvoId: string | undefined = Constants.NEW_CONVO;
 let mockChatConvoId: string | undefined;
 let mockMessages: TMessage[] = [];
 let mockLedgerEvents: PicoRunEvent[] = [];
-let mockLedgerArtifacts: PicoArtifact[] = [];
+let mockLedgerFiles = conversationFiles([]);
 let mockCompact = false;
-const mockArtifactLinkCallbacks: Array<(() => void) | undefined> = [];
+const mockArtifactLinkCallbacks: Array<((id: string) => void) | undefined> = [];
 
 jest.mock('react-router-dom', () => ({
   useParams: () => ({ conversationId: mockRouteConvoId }),
@@ -65,7 +67,7 @@ jest.mock('~/hooks/Pico/usePicoTaskLedger', () => ({
     task: null,
     run: null,
     events: mockLedgerEvents,
-    artifacts: mockLedgerArtifacts,
+    ...mockLedgerFiles,
     statusLabel: null,
     processHint: null,
     loading: false,
@@ -76,19 +78,6 @@ jest.mock('~/hooks/Pico/usePicoTaskLedger', () => ({
     rerunning: false,
     rerunFailedRun: jest.fn(),
   }),
-}));
-
-jest.mock('~/Providers/PicoArtifactLinkContext', () => ({
-  PicoArtifactLinkProvider: ({
-    children,
-    onOpenResultPanel,
-  }: {
-    children: React.ReactNode;
-    onOpenResultPanel?: () => void;
-  }) => {
-    mockArtifactLinkCallbacks.push(onOpenResultPanel);
-    return <>{children}</>;
-  },
 }));
 
 jest.mock('~/hooks/Pico/useComposerMaterials', () => ({
@@ -116,7 +105,15 @@ jest.mock('../Landing', () => ({
 }));
 jest.mock('../Messages/MessagesView', () => ({
   __esModule: true,
-  default: () => <div data-testid="messages-stub" />,
+  default: function Reply() {
+    const { usePicoArtifactLinkContext } = jest.requireActual('~/Providers/PicoArtifactLinkContext');
+    const context = usePicoArtifactLinkContext();
+    mockArtifactLinkCallbacks.push(context?.openArtifact);
+    const file = context?.findArtifact('课表.xlsx');
+    return file ? (
+      <button onClick={() => context?.openArtifact(file.id)}>课表.xlsx</button>
+    ) : <div data-testid="messages-stub" />;
+  },
 }));
 jest.mock('../Input/ChatForm', () => ({
   __esModule: true,
@@ -163,11 +160,12 @@ const userTurn = {
 
 describe('ChatView auto-open result panel (#1495)', () => {
   beforeEach(() => {
+    sessionStorage.clear();
     mockRouteConvoId = Constants.NEW_CONVO;
     mockChatConvoId = undefined;
     mockMessages = [];
     mockLedgerEvents = [];
-    mockLedgerArtifacts = [];
+    mockLedgerFiles = conversationFiles([]);
     mockCompact = false;
     Object.defineProperty(window, 'matchMedia', {
       writable: true,
@@ -239,12 +237,24 @@ describe('ChatView auto-open result panel (#1495)', () => {
     mockChatConvoId = '8d2dfc97-a368-4b85-aa54-104f098600c2';
     mockMessages = [userTurn];
     mockLedgerEvents = [];
-    mockLedgerArtifacts = [
-      { id: 'art-1', kind: 'doc', title: '回复摘要' } as PicoArtifact,
-    ];
+    mockLedgerFiles = conversationFiles([{ id: 'art-1', kind: 'doc', title: '回复摘要' }]);
 
     render(<ChatView />);
     expect(screen.queryByTestId('result-panel-stub')).not.toBeInTheDocument();
+  });
+
+  it('opens a closed compact result panel with the latest file ID from the reply', () => {
+    mockCompact = true;
+    mockRouteConvoId = userTurn.conversationId ?? undefined;
+    mockMessages = [userTurn];
+    mockLedgerFiles = conversationFiles(
+      ['v3', 'v2', 'v1'].map((id) => ({ id, title: '课表.xlsx', kind: 'xlsx' })),
+    );
+    render(<ChatView />);
+    expect(screen.queryByTestId('result-panel-stub')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '课表.xlsx' }));
+    expect(peekPendingPreviewId()).toBe('v3');
+    expect(screen.getByTestId('result-panel-stub')).toBeInTheDocument();
   });
 
   it('keeps the artifact link open callback stable across ChatView renders', () => {
@@ -252,7 +262,7 @@ describe('ChatView auto-open result panel (#1495)', () => {
     mockChatConvoId = '8d2dfc97-a368-4b85-aa54-104f098600c2';
     mockMessages = [userTurn];
     mockLedgerEvents = [];
-    mockLedgerArtifacts = [];
+    mockLedgerFiles = conversationFiles([]);
     mockArtifactLinkCallbacks.length = 0;
 
     const { rerender } = render(<ChatView index={0} />);

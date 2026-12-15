@@ -1,38 +1,6 @@
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import type { PicoArtifact } from '~/data-provider/pico/api';
-import {
-  isBookkeepingArtifact,
-  isDerivedArtifact,
-  latestArtifactsByFilename,
-} from '~/utils/picoLatestArtifacts';
 import { stashPendingPreviewId } from '~/utils/picoOpenInPane';
-
-function isLinkableArtifact(artifact: PicoArtifact): boolean {
-  if (!artifact?.id) {
-    return false;
-  }
-  if (isDerivedArtifact(artifact)) {
-    return false;
-  }
-  if (artifact.kind === 'plan') {
-    return false;
-  }
-  const title = (artifact.user_label || artifact.title || '').trim();
-  if (!title) {
-    return false;
-  }
-  return !isBookkeepingArtifact(artifact);
-}
-
-/** 去首尾空格、不分大小写；带路径时只比最后一段。 */
-export function normalizeArtifactLinkName(value: string): string {
-  const trimmed = String(value ?? '').trim();
-  if (!trimmed) {
-    return '';
-  }
-  const base = trimmed.split(/[\\/]/).pop() ?? '';
-  return base.trim().toLowerCase();
-}
 
 function findArtifact(text: string, byFilename: ReadonlyMap<string, PicoArtifact>) {
   const name = text.trim().toLowerCase();
@@ -57,7 +25,7 @@ function findArtifact(text: string, byFilename: ReadonlyMap<string, PicoArtifact
 }
 
 export type PicoArtifactLinkContextValue = {
-  byFilename: Map<string, PicoArtifact>;
+  byFilename: ReadonlyMap<string, PicoArtifact>;
   findArtifact: (text: string) => PicoArtifact | null;
   openArtifact: (artifactId: string) => void;
 };
@@ -69,28 +37,14 @@ export function usePicoArtifactLinkContext(): PicoArtifactLinkContextValue | nul
 }
 
 export function PicoArtifactLinkProvider({
-  artifacts,
+  byFilename,
   onOpenResultPanel,
   children,
 }: {
-  artifacts?: PicoArtifact[] | null;
+  byFilename: PicoArtifactLinkContextValue['byFilename'];
   onOpenResultPanel?: () => void;
   children: ReactNode;
 }) {
-  const byFilename = useMemo(() => {
-    const latest = latestArtifactsByFilename(
-      (artifacts ?? []).filter((artifact) => isLinkableArtifact(artifact)),
-    );
-    const map = new Map<string, PicoArtifact>();
-    for (const artifact of latest) {
-      const key = normalizeArtifactLinkName(artifact.user_label || artifact.title || '');
-      if (key && !map.has(key)) {
-        map.set(key, artifact);
-      }
-    }
-    return map;
-  }, [artifacts]);
-
   const value = useMemo<PicoArtifactLinkContextValue>(
     () => ({
       byFilename,

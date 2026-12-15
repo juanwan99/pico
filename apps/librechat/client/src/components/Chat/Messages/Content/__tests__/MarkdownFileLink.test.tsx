@@ -4,10 +4,8 @@ import ReactMarkdown from 'react-markdown';
 import { fireEvent, render, screen } from '@testing-library/react';
 import type { PicoArtifact } from '~/data-provider/pico/api';
 import { ArtifactProvider, CodeBlockProvider } from '~/Providers';
-import {
-  PicoArtifactLinkProvider,
-  normalizeArtifactLinkName,
-} from '~/Providers/PicoArtifactLinkContext';
+import { PicoArtifactLinkProvider } from '~/Providers/PicoArtifactLinkContext';
+import { conversationFiles, normalizeArtifactLinkName } from '~/utils/picoLatestArtifacts';
 import { getMarkdownComponents } from '../markdownConfig';
 import MarkdownLite from '../MarkdownLite';
 import Markdown from '../Markdown';
@@ -36,7 +34,7 @@ function renderMarkdown(
       <ArtifactProvider>
         <CodeBlockProvider>
           <PicoArtifactLinkProvider
-            artifacts={artifacts}
+            byFilename={conversationFiles(artifacts ?? []).byFilename}
             onOpenResultPanel={onOpenResultPanel}
           >
             <ReactMarkdown
@@ -177,7 +175,7 @@ describe('Markdown file links (#1612)', () => {
     );
     const reply = (items: PicoArtifact[]) => (
       <RecoilRoot>
-        <PicoArtifactLinkProvider artifacts={items}>
+        <PicoArtifactLinkProvider byFilename={conversationFiles(items).byFilename}>
           <Markdown content={'**/workspace/outputs/59、课表.xlsx**'} isLatestMessage={false} />
         </PicoArtifactLinkProvider>
       </RecoilRoot>
@@ -253,7 +251,7 @@ describe('Markdown file links (#1612)', () => {
   it('keeps teacher MarkdownLite code and bold plain inside the artifact provider', () => {
     const { container } = render(
       <RecoilRoot>
-        <PicoArtifactLinkProvider artifacts={[artifact('art-1', '单元教案.docx')]}>
+        <PicoArtifactLinkProvider byFilename={conversationFiles([artifact('art-1', '单元教案.docx')]).byFilename}>
           <MarkdownLite content={'`单元教案.docx` 和 **单元教案.docx**'} />
         </PicoArtifactLinkProvider>
       </RecoilRoot>,
@@ -273,7 +271,7 @@ describe('Markdown file links (#1612)', () => {
         <ArtifactProvider>
           <CodeBlockProvider>
             <PicoArtifactLinkProvider
-              artifacts={[artifact('art-a', '单元教案.docx')]}
+              byFilename={conversationFiles([artifact('art-a', '单元教案.docx')]).byFilename}
               onOpenResultPanel={onOpen}
             >
               <ReactMarkdown
@@ -296,7 +294,7 @@ describe('Markdown file links (#1612)', () => {
         <ArtifactProvider>
           <CodeBlockProvider>
             <PicoArtifactLinkProvider
-              artifacts={[artifact('art-b', '课堂练习.docx')]}
+              byFilename={conversationFiles([artifact('art-b', '课堂练习.docx')]).byFilename}
               onOpenResultPanel={onOpen}
             >
               <ReactMarkdown

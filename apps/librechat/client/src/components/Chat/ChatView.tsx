@@ -194,7 +194,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                     )}
                   >
                     <PicoArtifactLinkProvider
-                      artifacts={ledger.artifacts}
+                      byFilename={ledger.byFilename}
                       onOpenResultPanel={openResultPanel}
                     >
                       {content}
