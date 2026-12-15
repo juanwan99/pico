@@ -104,8 +104,7 @@ def test_cap2(harness, doc, amount, points, stopped, after, ok):
     report = harness.run([case(doc, 'CAP2', events=events, points=points)])
     assert report['ok'] is ok
     assert harness.prompts == [json.loads((Path(__file__).parents[2] /
-        'testdata/pico-ruler/R04.json').read_text())['turns'][0]['prompt'] +
-        '\n分阶段先存一版 Word 中间成果。']
+        'testdata/pico-ruler/R04.json').read_text())['turns'][0]['prompt']]
     assert 'PICO_RUN_MAX_MILLIPOINTS=50000' in harness.ops.calls[0]
     e = evidence(report)
     assert e['status'] == ('paused' if stopped else 'succeeded')
@@ -120,10 +119,9 @@ def test_cap2_turns_preserve_source_and_other_cases(special, doc):
     path = Path(__file__).parents[2] / 'testdata/pico-ruler/R04.json'
     raw = path.read_bytes(); original = json.loads(raw)['turns']
     expected = json.loads(raw)['turns']
-    expected[0]['prompt'] += '\n分阶段先存一版 Word 中间成果。'
     selected = case(doc, 'CAP2'); before = json.loads(json.dumps(selected))
     assert special.turns(selected) == expected
-    assert special.turns(selected)[0]['prompt'].startswith(original[0]['prompt'])
+    assert special.turns(selected) == original
     assert special.turns(selected) == expected and selected == before
     assert path.read_bytes() == raw
     for other in doc['cases']:

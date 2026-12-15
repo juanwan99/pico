@@ -22,6 +22,7 @@ sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi.client import FakeTransport
 from pico_orchestrator.true_pi.runtime import (
+    LIMIT_WARN_STEER,
     SAME_STEP_CODE,
     SAME_STEP_STEER,
     SameStep,
@@ -131,6 +132,32 @@ def test_anything_said_in_between_starts_the_count_over() -> None:
             for ev in _call(n, BAD[1], BAD[2]):
                 hits.append(watch.see(ev["type"], ev))
         assert not any(hits)
+
+
+def test_limit_warn_echo_keeps_same_step_count_while_teacher_steer_resets() -> None:
+    watch = SameStep()
+    for n in range(2):
+        for ev in _call(n, BAD[1], BAD[2]):
+            watch.see(ev["type"], ev)
+    echo = {
+        "type": "message_start",
+        "message": {"role": "user", "content": [{"type": "text", "text": LIMIT_WARN_STEER}]},
+    }
+    assert watch.see(echo["type"], echo) is False
+    assert len(watch.steps) == 2
+    start, end = _call(2, BAD[1], BAD[2])
+    watch.see(start["type"], start)
+    assert watch.see(end["type"], end) is True
+
+    teacher = SameStep()
+    for n in range(2):
+        for ev in _call(n, BAD[1], BAD[2]):
+            teacher.see(ev["type"], ev)
+    teacher.see(
+        "message_start",
+        {"type": "message_start", "message": {"role": "user", "content": "换个办法"}},
+    )
+    assert teacher.steps == []
 
 
 def test_same_command_through_another_tool_is_another_step() -> None:

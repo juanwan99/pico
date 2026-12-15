@@ -31,6 +31,7 @@ from pico_orchestrator.provider import personal_provider_scope
 from pico_orchestrator.run_types import RunResult
 from pico_orchestrator.sse_keepalive import (
     SSE_COMMENT_KEEPALIVE,
+    SSE_IDLE_POLL_SECONDS,
     SSE_KEEPALIVE_SECONDS,
     SSE_STREAM_HEADERS,
     iter_with_idle_ticks,
@@ -2683,6 +2684,50 @@ async def chat_completions(
                 body.update(extra)
             return _sse_chunk(body).encode()
 
+        seen_retries = 0
+
+        def retry_frames(run_id: str | None) -> list[bytes]:
+            nonlocal seen_retries
+            notices = upstream.retry_notices(run_id)
+            fresh = notices[seen_retries:]
+            seen_retries = len(notices)
+            return [
+                chunk(
+                    {},
+                    extra={
+                        "pico_retry": {
+                            "attempt": notice.attempt,
+                            "wait_s": notice.wait_s,
+                        }
+                    },
+                )
+                for notice in fresh
+            ]
+
+        async def with_retry_frames(
+            agen: AsyncIterator[Any], run_id: str | None
+        ) -> AsyncIterator[tuple[str, Any]]:
+            it = agen.__aiter__()
+            nxt = asyncio.create_task(it.__anext__())
+            try:
+                while True:
+                    for frame in retry_frames(run_id):
+                        yield "frame", frame
+                    done, _ = await asyncio.wait({nxt}, timeout=SSE_IDLE_POLL_SECONDS)
+                    if not done:
+                        continue
+                    try:
+                        item = nxt.result()
+                    except StopAsyncIteration:  # swallow-ok: async iterator ended normally
+                        return
+                    yield "piece", item
+                    nxt = asyncio.create_task(it.__anext__())
+            finally:
+                if not nxt.done():
+                    nxt.cancel()
+                    with suppress(BaseException):  # swallow-ok: closing reader ignores cancelled iteration
+                        await nxt
+
         yield chunk({"role": "assistant"})
 
         # Direct model (moonshot/deepseek/*) → real token stream (GPT-like handfeel)
@@ -2754,21 +2799,27 @@ async def chat_completions(
                         conversation_id=conversation_id, run_id=run_id, membership_id=principal.membership_id
                     ),
                 ):
-                    async for piece in iter_with_idle_ticks(
-                        stream_chat(
-                            prompt,
-                            max_tokens=effective_max_tokens,
-                            history=history,
-                            system=system,
-                            model=model,
-                            backend_model=trial_model,
-                            thinking=direct_thinking,
-                            effort=None if trial_model else body.reasoning_effort,
-                            usage_out=stream_usage,
-                            finish_out=stream_finish,
-                            images=turn_images,
-                        )
+                    async for kind, piece in with_retry_frames(
+                        iter_with_idle_ticks(
+                            stream_chat(
+                                prompt,
+                                max_tokens=effective_max_tokens,
+                                history=history,
+                                system=system,
+                                model=model,
+                                backend_model=trial_model,
+                                thinking=direct_thinking,
+                                effort=None if trial_model else body.reasoning_effort,
+                                usage_out=stream_usage,
+                                finish_out=stream_finish,
+                                images=turn_images,
+                            )
+                        ),
+                        run_id,
                     ):
+                        if kind == "frame":
+                            yield piece
+                            continue
                         if piece is None:
                             yield SSE_COMMENT_KEEPALIVE
                             continue
@@ -3262,6 +3313,9 @@ async def chat_completions(
         client_disconnected = False
         try:
             while True:
+                for frame in retry_frames(run_id):
+                    last_wire = time.monotonic()
+                    yield frame
                 try:
                     kind, payload = await asyncio.wait_for(q.get(), timeout=1.0)
                 except TimeoutError:
@@ -3276,6 +3330,9 @@ async def chat_completions(
                             last_wire = time.monotonic()
                             yield SSE_COMMENT_KEEPALIVE
                         continue
+                for frame in retry_frames(run_id):
+                    last_wire = time.monotonic()
+                    yield frame
                 if kind == "delta":
                     saw_text = True
                     # Drop buffered system chrome (「正在准备…」/heartbeat) —
