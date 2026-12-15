@@ -74,12 +74,8 @@ jest.mock('~/server/services/Files/Audio/STTService', () => ({
   STTService: { getInstance: jest.fn() },
 }));
 
-jest.mock('./picoOfficeIngest', () => ({
-  ingestComposerUpload: jest.fn().mockResolvedValue(null),
-}));
-
+const fs = require('fs');
 const { getStrategyFunctions } = require('~/server/services/Files/strategies');
-const { ingestComposerUpload } = require('./picoOfficeIngest');
 const { processAgentFileUpload } = require('./process');
 
 const mockRes = {
@@ -88,6 +84,9 @@ const mockRes = {
 };
 
 describe('processAgentFileUpload pico ingest', () => {
+  const originalFetch = global.fetch;
+  let readFileSpy;
+
   beforeEach(() => {
     jest.clearAllMocks();
     mockRes.status.mockReturnThis();
@@ -99,6 +98,18 @@ describe('processAgentFileUpload pico ingest', () => {
         filepath: '/uploads/upload.bin',
       }),
     });
+    readFileSpy = jest
+      .spyOn(fs.promises, 'readFile')
+      .mockResolvedValue(Buffer.from('年级：三年级二班。\n'));
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ id: 'art-1', status: 'ok' }),
+    });
+  });
+
+  afterEach(() => {
+    readFileSpy.mockRestore();
+    global.fetch = originalFetch;
   });
 
   test('copies composer attachments into the pico ledger (T-AGENT-PLAIN-V1 F2)', async () => {
@@ -111,6 +122,7 @@ describe('processAgentFileUpload pico ingest', () => {
         mimetype: 'text/markdown',
       },
       body: { model: 'gpt-4o' },
+      headers: {},
       config: { fileConfig: {}, fileStrategy: 'local', ocr: null },
     };
     await processAgentFileUpload({
@@ -118,6 +130,17 @@ describe('processAgentFileUpload pico ingest', () => {
       res: mockRes,
       metadata: { file_id: 'file-uuid-123', message_file: true },
     });
-    expect(ingestComposerUpload).toHaveBeenCalledWith(req, req.file, '%E7%8F%AD%E6%83%85.md');
+    expect(readFileSpy).toHaveBeenCalledTimes(1);
+    expect(readFileSpy).toHaveBeenCalledWith('/tmp/banqing.md');
+    expect(global.fetch).toHaveBeenCalledTimes(1);
+    const [url, init] = global.fetch.mock.calls[0];
+    expect(url).toMatch(/\/v1\/files$/);
+    expect(init.method).toBe('POST');
+    expect(init.headers['X-Pico-Membership-Id']).toBe('user-123');
+    const body = JSON.parse(init.body);
+    expect(body.filename).toBe('班情.md');
+    expect(Buffer.from(body.content_b64, 'base64').toString('utf8')).toBe(
+      '年级：三年级二班。\n',
+    );
   });
 });
