@@ -173,7 +173,22 @@ async function ingestOfficeToPico({ req, filename, filepath, buffer, filePath })
   return json;
 }
 
+/**
+ * Workbench composer POSTs here (not processFileUpload). Copy bytes while
+ * multer still has the temp file; T-AGENT-PLAIN-V1 F2.
+ */
+async function ingestComposerUpload(req, file, filename, extraPath) {
+  await ingestOfficeToPico({
+    req,
+    filename: filename ?? file?.originalname,
+    filepath: extraPath || file?.path,
+    filePath: file?.path,
+    buffer: file?.buffer,
+  });
+}
+
 module.exports = {
+  ingestComposerUpload,
   ingestOfficeToPico,
   picoBase,
   picoKey,
