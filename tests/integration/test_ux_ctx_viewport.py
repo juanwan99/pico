@@ -57,6 +57,9 @@ def test_history_and_chrome_source_locks() -> None:
     ).read_text()
     chat_view = (ROOT / "apps/librechat/client/src/components/Chat/ChatView.tsx").read_text()
     chat_form = (ROOT / "apps/librechat/client/src/components/Chat/Input/ChatForm.tsx").read_text()
+    composer_toolbar = (
+        ROOT / "apps/librechat/client/src/components/Chat/Input/ComposerPlusMenu.tsx"
+    ).read_text()
     result = (ROOT / "apps/librechat/client/src/components/Chat/ResultPanel.tsx").read_text()
     assert "ConversationsSection" in sidebar
     assert "TeacherTaskHome" not in sidebar
@@ -80,8 +83,10 @@ def test_history_and_chrome_source_locks() -> None:
     assert "MainDeliveryStrip" in chat_view
     assert "assistantMessageIds" in chat_view
     assert "getPicoConversationPoints" not in chat_view
-    assert "composer-plus" in chat_form
+    assert "PicoComposerToolbar" in chat_form
+    assert "composer-plus" in composer_toolbar
     assert "默认权限" not in chat_form
+    assert "默认权限" not in composer_toolbar
     assert "result-view-menu" not in result
     assert "sandbox-open-files" not in result
     assert "打开我的文件" not in result
