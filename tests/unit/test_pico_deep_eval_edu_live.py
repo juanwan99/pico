@@ -560,3 +560,44 @@ def test_current_irregular_debits_are_archived(env, duplicate):
     assert row['edu_points'] == 'unknown' and row['edu_rows'] == env.rows
     assert not row['raw_reconciliation']['ok']
     assert ('duplicate' if duplicate else 'missing edu row') in row['raw_reconciliation']['error']
+
+
+@pytest.mark.parametrize('last', ['missing', 'duplicate', 'empty', 'no_read'])
+@pytest.mark.parametrize('failure,reason', [
+    ('timeout', 'TimeoutError'), ('late', 'TimeoutError'),
+    ('exit', 'RuntimeError'), ('missing_fields', 'ValueError'),
+])
+def test_ledger_poll_failure_retains_only_this_attempt(env, last, failure, reason):
+    client = env.client
+    client.edu_ledger('run')  # A previous invocation has a complete matching ledger.
+    first = {'pico_event_id': 'event-a', 'points': '0.1'}
+    expected = {'missing': [first], 'duplicate': [first, first], 'empty': [], 'no_read': None}[last]
+    replies = [] if expected is None else [[{'pico_event_id': 'event-b', 'points': '0.2'}], expected]
+    original = client.run_command
+    client.poll_interval_s = 0.4
+
+    def command(args, **kw):
+        if args != client.ledger_cmd:
+            return original(args, **kw)
+        if replies:
+            env.rows = replies.pop(0)
+        elif failure == 'timeout':
+            raise subprocess.TimeoutExpired('synthetic-secret', kw['timeout'])
+        elif failure == 'late':
+            client.sleep(kw['timeout'])
+            env.rows = None  # A matching response arriving at the deadline must be rejected.
+        elif failure == 'missing_fields':
+            env.rows = [{}]
+        else:
+            env.fail = 'exit'
+        return original(args, **kw)
+
+    client.run_command = command
+    errors = []
+    row, = edu.collect_case_billing(
+        {'id': 'E5'}, ['run'], {'run': 'cancelled'}, pico_billing_fn=client.pico_billing,
+        edu_ledger_fn=client.edu_ledger, raw_events_fn=client.raw_events.get,
+        raw_rows_fn=client.raw_rows.get, errors=errors)['runs']
+    assert row['edu_rows'] == expected
+    assert row['edu_points'] == 'unknown' and not row['raw_reconciliation']['ok']
+    assert errors == [f'run:edu:{reason}']

@@ -123,6 +123,15 @@ def billing_violation(record, pico_points, edu_points):
     return 'unknown' in (p, d) or any(Decimal(v) != 0 for v in (p, d))
 
 
+class LedgerPollError(RuntimeError):
+    """A later probe failed after this poll had already read debit rows."""
+
+    def __init__(self, error, rows):
+        self.error_type = type(error).__name__
+        super().__init__(self.error_type)
+        self.rows = rows
+
+
 def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_ledger_fn,
                          raw_events_fn=None, raw_rows_fn=None, errors=None):
     runs = []; errors = [] if errors is None else errors
@@ -139,6 +148,9 @@ def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_le
                     row[key] = result[key]
                 elif read_rows is not None and row[f'{side}_points'] != 'unknown':
                     row[key] = read_rows(rid)
+            except LedgerPollError as exc:
+                row.update(edu_points='unknown', edu_rows=exc.rows)
+                errors.append(f'{rid}:edu:{exc.error_type}')
             except Exception as exc:  # noqa: BLE001 — retain failure type without credentials
                 row[f'{side}_points'] = 'unknown'
                 errors.append(f'{rid}:{side}:{type(exc).__name__}')

@@ -7,7 +7,7 @@ import time
 from decimal import Decimal
 
 import httpx
-from pico_deep_eval_edu import STOPPED, fetch_wallet_snapshot, validate_edu_config
+from pico_deep_eval_edu import STOPPED, LedgerPollError, fetch_wallet_snapshot, validate_edu_config
 from pico_deep_eval_stack import _remaining
 
 
@@ -22,6 +22,8 @@ def _invoke(args, payload, run, *, deadline=None):
         result = run(args, input=json.dumps(payload), capture_output=True, text=True, timeout=timeout, check=False)
         if result.returncode: raise RuntimeError('read-only adapter failed')
         body = json.loads(result.stdout)
+    except subprocess.TimeoutExpired:
+        raise TimeoutError('read-only adapter timed out') from None
     except (OSError, subprocess.SubprocessError, ValueError):
         raise RuntimeError('read-only adapter execution/JSON failure') from None
     if deadline is not None: _remaining(deadline, 30)
@@ -174,12 +176,19 @@ class LiveEduLedgerClient(_DrillClient):
             e['id'] for e in events
             if e['id'] not in free_sandbox_ids and _amount(e['points']) > 0
         }
+        current_rows = None
         while True:
-            rows = _invoke(self.ledger_cmd, {'school_id': self.cfg.school_id, 'run_id': run_id,
-                'pico_event_ids': ids}, self.run_command, deadline=deadline).get('rows')
-            if not isinstance(rows, list) or any(not isinstance(r, dict)
-                    or not isinstance(r.get('pico_event_id'), str) or 'points' not in r for r in rows):
-                raise ValueError('ledger missing row fields')
+            try:
+                rows = _invoke(self.ledger_cmd, {'school_id': self.cfg.school_id, 'run_id': run_id,
+                    'pico_event_ids': ids}, self.run_command, deadline=deadline).get('rows')
+                if not isinstance(rows, list) or any(
+                        not isinstance(r, dict) or not isinstance(r.get('pico_event_id'), str)
+                        or 'points' not in r for r in rows):
+                    raise ValueError('ledger missing row fields')
+            except (TimeoutError, RuntimeError, ValueError) as exc:
+                if current_rows is None:
+                    raise
+                raise LedgerPollError(exc, current_rows) from exc
             current_rows = [
                 {'pico_event_id': r['pico_event_id'], 'points': r['points']} for r in rows
             ]
