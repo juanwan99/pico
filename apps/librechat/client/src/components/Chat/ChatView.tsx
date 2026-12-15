@@ -182,6 +182,8 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                         waitingAsk={waitingAsk}
                         canCancelTask={canCancelTask}
                         cancellableRunId={cancellableRunId}
+                        latestMessageId={chatHelpers.latestMessageId}
+                        messages={flatMessages}
                       />
                     </>
                   )}

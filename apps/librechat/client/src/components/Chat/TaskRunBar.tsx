@@ -21,6 +21,8 @@ function TaskRunBar({
   canContinue,
   continuing,
   onContinue,
+  confirming,
+  confirmingLabel,
   processHint,
   waitingAsk,
 }: {
@@ -38,7 +40,13 @@ function TaskRunBar({
   onRerun?: () => void;
   canContinue?: boolean;
   continuing?: boolean;
-  onContinue?: () => void | boolean;
+  onContinue?: () =>
+    | void
+    | boolean
+    | { ok: boolean; message?: string }
+    | Promise<void | boolean | { ok: boolean; message?: string }>;
+  confirming?: boolean;
+  confirmingLabel?: string;
 }) {
   const failed = Boolean(statusLabel?.startsWith('失败') || completedLabel?.startsWith('失败'));
   const cancelled = Boolean(
@@ -58,19 +66,38 @@ function TaskRunBar({
   const showPaused = paused && !canCancel && !showFailed;
   const showSubmitting =
     Boolean(isSubmitting) && !canCancel && !showFailed && !showCancelled && !showPaused;
-  const [continueFailed, setContinueFailed] = useState(false);
+  const [continueFailed, setContinueFailed] = useState<string | null>(null);
 
   useEffect(() => {
-    setContinueFailed(false);
+    setContinueFailed(null);
   }, [canContinue, completedLabel, statusLabel]);
 
+  const handleContinueOutcome = (
+    result: void | boolean | { ok: boolean; message?: string },
+  ) => {
+    if (result === false) {
+      setContinueFailed('没送出去，再点一次');
+    } else if (result && typeof result === 'object' && result.ok === false) {
+      setContinueFailed(result.message || '没送出去，再点一次');
+    }
+  };
+
   const handleContinue = () => {
-    if (!canContinue || continuing || !onContinue) {
+    if (!canContinue || continuing || rerunning || !onContinue) {
       return;
     }
-    setContinueFailed(false);
-    if (onContinue() === false) {
-      setContinueFailed(true);
+    setContinueFailed(null);
+    try {
+      const result = onContinue();
+      if (result && typeof (result as Promise<unknown>).then === 'function') {
+        void (result as Promise<void | boolean | { ok: boolean; message?: string }>)
+          .then(handleContinueOutcome)
+          .catch(() => setContinueFailed('没送出去，再点一次'));
+        return;
+      }
+      handleContinueOutcome(result as void | boolean | { ok: boolean; message?: string });
+    } catch {
+      setContinueFailed('没送出去，再点一次');
     }
   };
 
@@ -81,8 +108,8 @@ function TaskRunBar({
         data-testid="task-continue-button"
         className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[color:var(--pico-accent)] px-2.5 py-1 text-[12px] font-medium text-[color:var(--pico-cta-fg)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
         onClick={handleContinue}
-        disabled={continuing}
-        aria-busy={continuing || undefined}
+        disabled={continuing || rerunning}
+        aria-busy={continuing || rerunning || undefined}
       >
         <PicoIcon name="arrow" size="sm" />
         继续生成
@@ -94,7 +121,7 @@ function TaskRunBar({
       data-testid="task-continue-error"
       className="shrink-0 text-[11px] font-medium text-[#9a3b3b]"
     >
-      没送出去，再点一次
+      {continueFailed}
     </span>
   ) : null;
   const rerunSecondary =
@@ -104,8 +131,8 @@ function TaskRunBar({
         data-testid="task-rerun-button"
         className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[12px] font-medium text-[#3b6fd9] hover:underline disabled:cursor-not-allowed disabled:opacity-60"
         onClick={onRerun}
-        disabled={rerunning}
-        aria-busy={rerunning || undefined}
+        disabled={rerunning || continuing}
+        aria-busy={rerunning || continuing || undefined}
       >
         <PicoIcon name="refresh" size="sm" />
         {rerunLabel}
@@ -130,6 +157,7 @@ function TaskRunBar({
         !showFailed &&
         !showCancelled &&
         !paused &&
+        !confirming &&
         !completedLabel?.startsWith('已完成') ? (
           <p className="truncate text-[11px] text-[#3b6fd9]" data-testid="task-process-hint">
             {processHint}
@@ -227,6 +255,11 @@ function TaskRunBar({
             </button>
           )}
         </div>
+      ) : confirming && !canCancel ? (
+        <RunLoadingIndicator
+          label={confirmingLabel || '正在确认结果…'}
+          className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]"
+        />
       ) : showSubmitting ? (
         <RunLoadingIndicator className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]" />
       ) : completedLabel ? (

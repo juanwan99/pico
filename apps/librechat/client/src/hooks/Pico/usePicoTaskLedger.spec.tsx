@@ -21,6 +21,7 @@ import {
   pickPreferredTaskRuns,
   recoveryTaskCandidates,
   usePicoTaskLedger,
+  verifyLatestRunForContinue,
 } from './usePicoTaskLedger';
 
 jest.mock('~/data-provider/pico/api', () => ({
@@ -852,10 +853,10 @@ describe('pause and continue kind (#1607)', () => {
     task_id: 'task-1',
     status: 'succeeded',
   });
-  const statusEvent = (payload: Record<string, unknown>) => [
+  const statusEvent = (payload: Record<string, unknown>, runId = 'run-pause') => [
     {
       id: 'ev-status',
-      run_id: 'run-pause',
+      run_id: runId,
       seq: 1,
       type: 'run.status',
       payload,
@@ -899,7 +900,7 @@ describe('pause and continue kind (#1607)', () => {
       code: 'output.truncated',
       retryable: false,
       user_message: '回复写到一半',
-    });
+    }, 'run-cut');
     expect(computeRunStatusLabel(run, false, [], events)).toBe('先停在这里 · 回复写到一半');
     expect(continueKindForRun(run, events)).toBe('pause');
   });
@@ -911,7 +912,7 @@ describe('pause and continue kind (#1607)', () => {
       code: 'true_pi.assistant_error',
       retryable: true,
       user_message: '模型服务暂时出错，请稍后重试',
-    });
+    }, 'run-fail');
     expect(continueKindForRun(run, events)).toBe('retryable');
     const label = computeRunStatusLabel(run, false, [], events);
     expect(label?.startsWith('失败：')).toBe(true);
@@ -923,29 +924,32 @@ describe('pause and continue kind (#1607)', () => {
     expect(
       continueKindForRun(
         failed,
-        statusEvent({ status: 'failed', retryable: false, user_message: '输入过长' }),
+        statusEvent({ status: 'failed', retryable: false, user_message: '输入过长' }, 'run-fail'),
       ),
     ).toBeNull();
-    expect(continueKindForRun(failed, statusEvent({ status: 'failed' }))).toBeNull();
+    expect(continueKindForRun(failed, statusEvent({ status: 'failed' }, 'run-fail'))).toBeNull();
     expect(continueKindForRun(failed, [])).toBeNull();
 
     const cancelled = { id: 'run-cancel', task_id: 'task-1', status: 'cancelled' };
     expect(
-      continueKindForRun(cancelled, statusEvent({ status: 'cancelled', retryable: true })),
+      continueKindForRun(
+        cancelled,
+        statusEvent({ status: 'cancelled', retryable: true }, 'run-cancel'),
+      ),
     ).toBeNull();
-    expect(computeRunStatusLabel(cancelled, false, [], statusEvent({ status: 'cancelled' }))).toBe(
-      '已停止',
-    );
+    expect(
+      computeRunStatusLabel(cancelled, false, [], statusEvent({ status: 'cancelled' }, 'run-cancel')),
+    ).toBe('已停止');
     expect(
       continueKindForRun(
         { id: 'run-stop', task_id: 'task-1', status: 'succeeded', cancel_requested: true },
-        statusEvent({ status: 'succeeded', code: 'wall.stop' }),
+        statusEvent({ status: 'succeeded', code: 'wall.stop' }, 'run-stop'),
       ),
     ).toBeNull();
     expect(
       continueKindForRun(
         { id: 'run-active', task_id: 'task-1', status: 'running' },
-        statusEvent({ status: 'succeeded', code: 'wall.stop' }),
+        statusEvent({ status: 'succeeded', code: 'wall.stop' }, 'run-active'),
       ),
     ).toBeNull();
     expect(
@@ -1002,4 +1006,273 @@ describe('ledger continueKind only reads the latest run (#1607)', () => {
     expect(result.current.statusLabel).toBe('已完成');
     unmount();
   });
+});
+
+describe('review round 1 fixes (#1607)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    sessionStorage.clear();
+    mockedListConvoArts.mockResolvedValue({ artifacts: [] });
+  });
+
+  it('only reads run.status events whose run_id is the displayed run', () => {
+    const run = { id: 'run-new', task_id: 'task-1', status: 'succeeded' };
+    const mixed = [
+      {
+        id: 'ev-old',
+        run_id: 'run-old',
+        seq: 1,
+        type: 'run.status',
+        payload: { status: 'succeeded', code: 'wall.stop' },
+      },
+      {
+        id: 'ev-new',
+        run_id: 'run-new',
+        seq: 2,
+        type: 'run.status',
+        payload: { status: 'succeeded' },
+      },
+    ];
+    expect(pauseCodeForRun(run, mixed)).toBeNull();
+    expect(continueKindForRun(run, mixed)).toBeNull();
+    expect(computeRunStatusLabel(run, false, [], mixed)).toBe('已完成');
+  });
+
+  it('drops old run events when the ledger switches runs even if the new events fetch fails', async () => {
+    mockedListTasks.mockResolvedValue({
+      tasks: [{ id: 'task-1', title: '任务' }],
+    });
+    mockedGetTask.mockResolvedValue({
+      task: { id: 'task-1', title: '任务' },
+      artifacts: [],
+    });
+    mockedListRuns.mockResolvedValue({
+      runs: [{ id: 'run-old', task_id: 'task-1', status: 'succeeded', started_at: '2026-12-14T10:00:00' }],
+    });
+    mockedListEvents.mockResolvedValue({
+      events: [
+        {
+          id: 'ev-old',
+          run_id: 'run-old',
+          seq: 1,
+          type: 'run.status',
+          payload: { status: 'succeeded', code: 'wall.stop' },
+        },
+      ],
+    });
+    const { result, unmount } = renderHook(() => usePicoTaskLedger('conversation-switch', false));
+    await waitFor(() => expect(result.current.continueKind).toBe('pause'));
+    expect(result.current.statusLabel).toBe('先停在这里 · 到了单次时长上限');
+
+    mockedListRuns.mockResolvedValue({
+      runs: [
+        { id: 'run-new', task_id: 'task-1', status: 'succeeded', started_at: '2026-12-14T11:00:00' },
+        { id: 'run-old', task_id: 'task-1', status: 'succeeded', started_at: '2026-12-14T10:00:00' },
+      ],
+    });
+    mockedListEvents.mockRejectedValue(new Error('events unavailable'));
+    act(() => result.current.refresh());
+    await waitFor(() => expect(result.current.run?.id).toBe('run-new'));
+    await waitFor(() => expect(result.current.eventsStatus).toBe('error'));
+    expect(result.current.events).toEqual([]);
+    expect(result.current.continueKind).toBeNull();
+    expect(result.current.statusLabel).toBeNull();
+    unmount();
+  });
+
+  it('picks the newest task that has a run when newer upload-only tasks have none', () => {
+    const preferred = pickPreferredTaskRuns([
+      { task: { id: 'task-upload', title: 'edu-read · 附件' }, runs: [] },
+      {
+        task: { id: 'task-paused', title: '暂停任务' },
+        runs: [{ id: 'run-pause', task_id: 'task-paused', status: 'succeeded' }],
+      },
+      {
+        task: { id: 'task-older', title: '更旧' },
+        runs: [{ id: 'run-older', task_id: 'task-older', status: 'succeeded' }],
+      },
+    ]);
+    expect(preferred?.task.id).toBe('task-paused');
+    expect(preferred?.run?.id).toBe('run-pause');
+  });
+
+  it('stays pending until terminal events load, then confirms pause vs normal success', async () => {
+    let resolveEvents!: (value: { events: never[] }) => void;
+    const eventsPromise = new Promise<{ events: never[] }>((resolve) => {
+      resolveEvents = resolve;
+    });
+    mockedListTasks.mockResolvedValue({ tasks: [{ id: 'task-slow', title: '历史任务' }] });
+    mockedGetTask.mockResolvedValue({
+      task: { id: 'task-slow', title: '历史任务' },
+      artifacts: [],
+    });
+    mockedListRuns.mockResolvedValue({
+      runs: [
+        {
+          id: 'run-slow',
+          task_id: 'task-slow',
+          status: 'succeeded',
+          started_at: '2026-12-14T10:00:00',
+        },
+      ],
+    });
+    mockedListEvents.mockReturnValue(eventsPromise as never);
+    const { result, unmount } = renderHook(() => usePicoTaskLedger('conversation-slow', false));
+    await waitFor(() => expect(result.current.run?.id).toBe('run-slow'));
+    expect(result.current.eventsStatus).toBe('loading');
+    expect(result.current.statusLabel).toBeNull();
+    expect(result.current.continueKind).toBeNull();
+
+    resolveEvents({ events: [] });
+    await waitFor(() => expect(result.current.eventsStatus).toBe('loaded'));
+    expect(result.current.events).toEqual([]);
+    expect(result.current.statusLabel).toBe('已完成');
+    unmount();
+  });
+
+  it('surfaces terminal event load failure with retry instead of swallowing it', async () => {
+    mockedListTasks.mockResolvedValue({ tasks: [{ id: 'task-fail-events', title: '历史任务' }] });
+    mockedGetTask.mockResolvedValue({
+      task: { id: 'task-fail-events', title: '历史任务' },
+      artifacts: [],
+    });
+    mockedListRuns.mockResolvedValue({
+      runs: [
+        {
+          id: 'run-fail-events',
+          task_id: 'task-fail-events',
+          status: 'succeeded',
+          started_at: '2026-12-14T10:00:00',
+        },
+      ],
+    });
+    mockedListEvents.mockRejectedValue(new Error('502 unavailable'));
+    const { result, unmount } = renderHook(() =>
+      usePicoTaskLedger('conversation-events-fail', false),
+    );
+    await waitFor(() => expect(result.current.eventsStatus).toBe('error'));
+    expect(result.current.eventsError).toBe('账本服务暂时不可用，请稍后重试');
+    expect(result.current.statusLabel).toBeNull();
+    expect(result.current.continueKind).toBeNull();
+
+    mockedListEvents.mockResolvedValue({ events: [] });
+    act(() => result.current.retryEvents());
+    await waitFor(() => expect(result.current.eventsStatus).toBe('loaded'));
+    expect(result.current.eventsError).toBeNull();
+    expect(result.current.statusLabel).toBe('已完成');
+    unmount();
+  });
+
+  it('confirms the latest conversation run is still the expected paused run and no run is active', async () => {
+    const expected = {
+      id: 'run-pause',
+      task_id: 'task-1',
+      status: 'succeeded',
+      started_at: '2026-12-14T10:00:00',
+    };
+    mockedListTasks.mockResolvedValue({
+      tasks: [
+        { id: 'task-upload', title: 'edu-read · 附件', latest_run: null },
+        {
+          id: 'task-1',
+          title: '暂停任务',
+          latest_run: { id: 'run-pause', status: 'succeeded', cancel_requested: false },
+        },
+      ],
+    });
+    mockedListRuns.mockResolvedValue({
+      runs: [{ id: 'run-pause', task_id: 'task-1', status: 'succeeded' }],
+    });
+    await expect(verifyLatestRunForContinue('conversation-1', expected)).resolves.toBe('ok');
+    expect(mockedListRuns).toHaveBeenCalledWith('task-1');
+
+    mockedListTasks.mockResolvedValue({
+      tasks: [
+        {
+          id: 'task-new',
+          title: '手机新任务',
+          latest_run: { id: 'run-new', status: 'running', cancel_requested: false },
+        },
+        {
+          id: 'task-1',
+          title: '暂停任务',
+          latest_run: { id: 'run-pause', status: 'succeeded', cancel_requested: false },
+        },
+      ],
+    });
+    await expect(verifyLatestRunForContinue('conversation-1', expected)).resolves.toBe('stale');
+
+    mockedListTasks.mockResolvedValue({
+      tasks: [
+        {
+          id: 'task-1',
+          title: '暂停任务',
+          latest_run: { id: 'run-pause', status: 'succeeded', cancel_requested: false },
+        },
+      ],
+    });
+    mockedListRuns.mockResolvedValue({
+      runs: [
+        { id: 'run-new', task_id: 'task-1', status: 'succeeded' },
+        { id: 'run-pause', task_id: 'task-1', status: 'succeeded' },
+      ],
+    });
+    await expect(verifyLatestRunForContinue('conversation-1', expected)).resolves.toBe('stale');
+
+    mockedListRuns.mockRejectedValue(new Error('runs unavailable'));
+    await expect(verifyLatestRunForContinue('conversation-1', expected)).resolves.toBe('error');
+    mockedListTasks.mockRejectedValue(new Error('tasks unavailable'));
+    await expect(verifyLatestRunForContinue('conversation-1', expected)).resolves.toBe('error');
+  });
+
+  it('refreshes the ledger when pre-send verification finds a stale run', async () => {
+    let tasks: Array<{
+      id: string;
+      title: string;
+      latest_run?: { id: string; status: string; cancel_requested?: boolean } | null;
+    }> = [
+      {
+        id: 'task-paused',
+        title: '暂停任务',
+      },
+    ];
+    mockedListTasks.mockImplementation(async () => ({ tasks }));
+    mockedGetTask.mockImplementation(async (taskId: string) => ({
+      task: { id: taskId, title: taskId },
+      artifacts: [],
+    }));
+    mockedListEvents.mockResolvedValue({ events: [] });
+    mockedListRuns.mockImplementation(async (taskId: string) => ({
+      runs:
+        taskId === 'task-paused'
+          ? [
+              {
+                id: 'run-paused',
+                task_id: 'task-paused',
+                status: 'succeeded',
+                started_at: '2026-12-14T10:00:00',
+              },
+            ]
+          : [{ id: 'run-new', task_id: 'task-new', status: 'running' }],
+    }));
+    const { result, unmount } = renderHook(() => usePicoTaskLedger('conversation-verify', false));
+    await waitFor(() => expect(result.current.run?.id).toBe('run-paused'));
+
+    tasks = [
+      {
+        id: 'task-new',
+        title: '手机新任务',
+        latest_run: { id: 'run-new', status: 'running', cancel_requested: false },
+      },
+      {
+        id: 'task-paused',
+        title: '暂停任务',
+        latest_run: { id: 'run-paused', status: 'succeeded', cancel_requested: false },
+      },
+    ];
+    await expect(result.current.verifyContinueRun('run-paused')).resolves.toBe('stale');
+    await waitFor(() => expect(result.current.run?.id).toBe('run-new'));
+    unmount();
+  });
+
 });
