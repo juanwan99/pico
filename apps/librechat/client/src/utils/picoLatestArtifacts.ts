@@ -38,6 +38,33 @@ export function latestArtifactsByFilename<
   return out;
 }
 
+const BOOKKEEPING_TITLES = new Set(['回复摘要', 'summary', 'run summary']);
+const DERIVED_ARTIFACT_KINDS = new Set(['kb_text', 'edu_excerpt']);
+
+/** Shared ledger bookkeeping predicate: summary docs never count as deliverables. */
+export function isBookkeepingArtifact(
+  artifact:
+    | { kind?: string | null; title?: string | null; user_label?: string | null }
+    | null
+    | undefined,
+): boolean {
+  if (!artifact) {
+    return false;
+  }
+  const title = (artifact.user_label || artifact.title || '').trim();
+  if (artifact.kind === 'doc' && title === '回复摘要') {
+    return true;
+  }
+  return BOOKKEEPING_TITLES.has(title) || BOOKKEEPING_TITLES.has(title.toLowerCase());
+}
+
+/** Extraction/summary sidecars of an uploaded file; the original artifact stays deliverable. */
+export function isDerivedArtifact(
+  artifact: { kind?: string | null } | null | undefined,
+): boolean {
+  return Boolean(artifact?.kind && DERIVED_ARTIFACT_KINDS.has(artifact.kind));
+}
+
 const OFFICE_EXT = /\.(pptx|docx|xlsx)$/i;
 const IMAGE_EXT = /\.(png|jpe?g|gif|webp)$/i;
 const OFFICE_KIND = /^(pptx|docx|xlsx)$/i;

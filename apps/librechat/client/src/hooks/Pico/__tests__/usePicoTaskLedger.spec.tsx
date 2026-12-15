@@ -4,7 +4,7 @@
  * (e.g. C2 5 files) appear without the old 4×1.5 s lag that left "1 file"
  * visible right after completion.
  */
-import { renderHook, act } from '@testing-library/react';
+import { renderHook, act, waitFor } from '@testing-library/react';
 import { ledgerPollMode, usePicoTaskLedger } from '~/hooks/Pico/usePicoTaskLedger';
 import * as picoApi from '~/data-provider/pico/api';
 
@@ -129,4 +129,19 @@ describe('usePicoTaskLedger — terminal artifacts refresh (#461 PR-A2)', () => 
     });
     expect(mockedApi.getPicoTask.mock.calls.length).toBe(afterTail);
   }, 15_000);
+
+  it('keeps the original upload when derived kb_text/edu_excerpt share its filename', async () => {
+    const shared = [
+      { id: 'kb', kind: 'kb_text', title: '教案.docx', user_label: '教案.docx', run_id: runId },
+      { id: 'excerpt', kind: 'edu_excerpt', title: '教案.docx', user_label: '教案.docx', run_id: runId },
+      { id: 'orig', kind: 'docx', title: '教案.docx', user_label: '教案.docx', run_id: runId },
+    ];
+    mockedApi.getPicoTask.mockResolvedValue({ task: terminalTask(), artifacts: shared });
+    mockedApi.listPicoConversationArtifacts.mockResolvedValue({ artifacts: shared });
+
+    const { result, unmount } = renderHook(() => usePicoTaskLedger(convId, false));
+    await waitFor(() => expect(result.current.artifacts).toHaveLength(1));
+    expect(result.current.artifacts[0]).toMatchObject({ id: 'orig', kind: 'docx' });
+    unmount();
+  });
 });

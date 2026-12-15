@@ -113,6 +113,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
     messagesTree,
     chatHelpers,
   });
+  const openResultPanel = useCallback(() => setResultOpen(true), [setResultOpen]);
 
   let content: JSX.Element | null | undefined;
   const isNavigating = (!messagesTree || messagesTree.length === 0) && conversationId != null;
@@ -194,7 +195,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                   >
                     <PicoArtifactLinkProvider
                       artifacts={ledger.artifacts}
-                      onOpenResultPanel={() => setResultOpen(true)}
+                      onOpenResultPanel={openResultPanel}
                     >
                       {content}
                     </PicoArtifactLinkProvider>
@@ -206,7 +207,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                         runId={ledger.run?.id}
                         runEvents={ledger.events}
                         messages={flatMessages}
-                        onOpenResultPanel={() => setResultOpen(true)}
+                        onOpenResultPanel={openResultPanel}
                       />
                     ) : null}
                   </div>
@@ -236,7 +237,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                   waitingAsk={waitingAsk}
                   canCancelTask={canCancelTask}
                   cancellableRunId={cancellableRunId}
-                  onOpen={() => setResultOpen(true)}
+                  onOpen={openResultPanel}
                   onClose={() => setResultOpen(false)}
                 />
               </div>

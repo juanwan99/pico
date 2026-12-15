@@ -14,7 +14,7 @@ import {
   type PicoRunEvent,
   type PicoTask,
 } from '~/data-provider/pico/api';
-import { latestArtifactsByFilename } from '~/utils/picoLatestArtifacts';
+import { isDerivedArtifact, latestArtifactsByFilename } from '~/utils/picoLatestArtifacts';
 import { liveAskEvent } from '~/utils/picoAskPrompt';
 import { workbenchToolResultLine, workbenchToolStepLine } from '~/utils/picoWorkbenchProgress';
 import { teacherSafe } from '~/utils/picoTeacherText';
@@ -136,7 +136,9 @@ async function mergeConversationArtifacts(
       run_id: item.run_id ?? match.run_id,
     };
   });
-  return latestArtifactsByFilename([...enriched, ...convo]);
+  return latestArtifactsByFilename(
+    [...enriched, ...convo].filter((artifact) => !isDerivedArtifact(artifact)),
+  );
 }
 
 export function recoveryTaskCandidates(

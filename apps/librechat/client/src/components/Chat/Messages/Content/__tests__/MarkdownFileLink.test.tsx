@@ -6,9 +6,11 @@ import type { PicoArtifact } from '~/data-provider/pico/api';
 import { ArtifactProvider, CodeBlockProvider } from '~/Providers';
 import {
   PicoArtifactLinkProvider,
+  artifactLinkLookupName,
   normalizeArtifactLinkName,
 } from '~/Providers/PicoArtifactLinkContext';
 import { getMarkdownComponents } from '../markdownConfig';
+import MarkdownLite from '../MarkdownLite';
 
 jest.mock('~/components/Messages/Content/CodeBlock', () => ({
   __esModule: true,
@@ -131,6 +133,70 @@ describe('Markdown file links (#1612)', () => {
       artifact('plan', '计划（7 步）.md', 'plan'),
     ]);
     expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
+  });
+
+  it('ignores derived kb_text/edu_excerpt records before choosing the latest original', () => {
+    const onOpenResultPanel = jest.fn();
+    renderMarkdown(
+      '**单元教案.docx** 和 `通知.pdf` 以及 `仅提取.txt`',
+      [
+        artifact('doc-excerpt', '单元教案.docx', 'edu_excerpt'),
+        artifact('doc-kb', '单元教案.docx', 'kb_text'),
+        artifact('doc-original', '单元教案.docx', 'docx'),
+        artifact('pdf-kb', '通知.pdf', 'kb_text'),
+        artifact('pdf-original', '通知.pdf', 'pdf'),
+        artifact('only-kb', '仅提取.txt', 'kb_text'),
+      ],
+      onOpenResultPanel,
+    );
+
+    const links = screen.getAllByTestId('pico-artifact-file-link');
+    expect(links).toHaveLength(2);
+    fireEvent.click(links[0]);
+    expect(sessionStorage.getItem('pico.pendingPreviewArtifactId')).toBe('doc-original');
+    fireEvent.click(links[1]);
+    expect(sessionStorage.getItem('pico.pendingPreviewArtifactId')).toBe('pdf-original');
+    expect(screen.getByText('仅提取.txt').tagName).toBe('CODE');
+  });
+
+  it('matches one filename or one path, but rejects combined/whitespace lists', () => {
+    expect(artifactLinkLookupName('outputs/单元教案.DOCX')).toBe('单元教案.docx');
+    expect(artifactLinkLookupName('教案.docx / 练习.docx')).toBe('');
+    expect(artifactLinkLookupName('教案.docx/练习.docx')).toBe('');
+    expect(artifactLinkLookupName('教案.docx、练习.docx')).toBe('');
+
+    renderMarkdown(
+      [
+        '**outputs/单元教案.docx**',
+        '',
+        '**教案.docx / 练习.docx** 和 **教案.docx 练习.docx** 以及 `教案.docx、练习.docx`',
+      ].join('\n'),
+      [
+        artifact('unit', '单元教案.docx'),
+        artifact('lesson', '教案.docx'),
+        artifact('practice', '练习.docx'),
+      ],
+    );
+    expect(screen.getAllByTestId('pico-artifact-file-link')).toHaveLength(1);
+    expect(screen.getByTestId('pico-artifact-file-link')).toHaveTextContent(
+      'outputs/单元教案.docx',
+    );
+    expect(screen.getByText('教案.docx / 练习.docx').tagName).toBe('STRONG');
+    expect(screen.getByText('教案.docx 练习.docx').tagName).toBe('STRONG');
+    expect(screen.getByText('教案.docx、练习.docx').tagName).toBe('CODE');
+  });
+
+  it('keeps teacher MarkdownLite code and bold plain inside the artifact provider', () => {
+    const { container } = render(
+      <RecoilRoot>
+        <PicoArtifactLinkProvider artifacts={[artifact('art-1', '单元教案.docx')]}>
+          <MarkdownLite content={'`单元教案.docx` 和 **单元教案.docx**'} />
+        </PicoArtifactLinkProvider>
+      </RecoilRoot>,
+    );
+    expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
+    expect(container.querySelector('code')?.textContent).toBe('单元教案.docx');
+    expect(container.querySelector('strong')?.textContent).toBe('单元教案.docx');
   });
 
   it('matches names case-insensitively and updates when the conversation files change', () => {

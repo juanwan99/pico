@@ -58,66 +58,70 @@ function ArtifactFileLink({ text, onOpen }: { text: string; onOpen: () => void }
   );
 }
 
-export const code: React.ElementType = memo(function MarkdownCode({
-  className,
-  children,
-}: TCodeProps) {
-  const canRunCode = useHasAccess({
-    permissionType: PermissionTypes.RUN_CODE,
-    permission: Permissions.USE,
-  });
-  const match = /language-(\w+)/.exec(className ?? '');
-  const lang = match && match[1];
-  const isMath = lang === 'math';
-  const isMermaid = lang === 'mermaid';
-  const isSingleLine = isSingleLineCode(children);
-  const artifactLink = usePicoArtifactLinkContext();
+const createMarkdownCode = (linkArtifacts: boolean) =>
+  memo(function MarkdownCode({ className, children }: TCodeProps) {
+    const canRunCode = useHasAccess({
+      permissionType: PermissionTypes.RUN_CODE,
+      permission: Permissions.USE,
+    });
+    const match = /language-(\w+)/.exec(className ?? '');
+    const lang = match && match[1];
+    const isMath = lang === 'math';
+    const isMermaid = lang === 'mermaid';
+    const isSingleLine = isSingleLineCode(children);
+    const artifactLink = usePicoArtifactLinkContext();
 
-  const { getNextIndex, resetCounter } = useCodeBlockContext();
-  const blockIndex = useRef(getNextIndex(isMath || isMermaid || isSingleLine)).current;
+    const { getNextIndex, resetCounter } = useCodeBlockContext();
+    const blockIndex = useRef(getNextIndex(isMath || isMermaid || isSingleLine)).current;
 
-  useEffect(() => {
-    resetCounter();
-  }, [children, resetCounter]);
+    useEffect(() => {
+      resetCounter();
+    }, [children, resetCounter]);
 
-  if (isMath) {
-    return <>{children}</>;
-  } else if (isMermaid) {
-    const content = typeof children === 'string' ? children : String(children);
-    return (
-      <MermaidErrorBoundary code={content}>
-        <Mermaid id={`mermaid-${blockIndex}`}>{content}</Mermaid>
-      </MermaidErrorBoundary>
-    );
-  } else if (isSingleLine) {
-    const text = singleText(children);
-    const artifact =
-      !lang && text?.trim() ? artifactLink?.findArtifact(text) : null;
-    if (artifact && text) {
+    if (isMath) {
+      return <>{children}</>;
+    } else if (isMermaid) {
+      const content = typeof children === 'string' ? children : String(children);
       return (
-        <ArtifactFileLink
-          text={text.trim()}
-          onOpen={() => artifactLink?.openArtifact(artifact.id)}
+        <MermaidErrorBoundary code={content}>
+          <Mermaid id={`mermaid-${blockIndex}`}>{content}</Mermaid>
+        </MermaidErrorBoundary>
+      );
+    } else if (isSingleLine) {
+      const text = singleText(children);
+      const artifact =
+        linkArtifacts && !lang && text?.trim() ? artifactLink?.findArtifact(text) : null;
+      if (artifact && text) {
+        return (
+          <ArtifactFileLink
+            text={text.trim()}
+            onOpen={() => artifactLink?.openArtifact(artifact.id)}
+          />
+        );
+      }
+      return (
+        <code onDoubleClick={handleDoubleClick} className={className}>
+          {children}
+        </code>
+      );
+    } else {
+      return (
+        <CodeBlock
+          lang={lang ?? 'text'}
+          codeChildren={children}
+          blockIndex={blockIndex}
+          allowExecution={canRunCode}
         />
       );
     }
-    return (
-      <code onDoubleClick={handleDoubleClick} className={className}>
-        {children}
-      </code>
-    );
-  } else {
-    return (
-      <CodeBlock
-        lang={lang ?? 'text'}
-        codeChildren={children}
-        blockIndex={blockIndex}
-        allowExecution={canRunCode}
-      />
-    );
-  }
-});
+  });
+
+export const code = createMarkdownCode(false);
 code.displayName = 'MarkdownCode';
+
+/** AI reply markdown only: inline code matching a conversation file becomes openable. */
+export const codeWithArtifactLinks = createMarkdownCode(true);
+codeWithArtifactLinks.displayName = 'MarkdownCodeWithArtifactLinks';
 
 type TStrongProps = {
   children: React.ReactNode;

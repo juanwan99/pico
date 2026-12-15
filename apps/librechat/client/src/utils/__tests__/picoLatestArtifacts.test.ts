@@ -1,5 +1,7 @@
 import {
   artifactsForRun,
+  isBookkeepingArtifact,
+  isDerivedArtifact,
   latestArtifactsByFilename,
   primaryDeliverables,
 } from '../picoLatestArtifacts';
@@ -41,6 +43,25 @@ describe('latestArtifactsByFilename', () => {
       { id: 'other', title: 'notes.docx', user_label: 'notes.docx' },
     ]);
     expect(out.map((item) => item.id)).toEqual(['new', 'other']);
+  });
+});
+
+describe('isBookkeepingArtifact', () => {
+  it('recognizes shared summary bookkeeping titles and ignores normal files', () => {
+    expect(isBookkeepingArtifact({ kind: 'doc', title: '回复摘要' })).toBe(true);
+    expect(isBookkeepingArtifact({ kind: 'md', title: 'summary' })).toBe(true);
+    expect(isBookkeepingArtifact({ kind: 'doc', title: 'Run Summary' })).toBe(true);
+    expect(isBookkeepingArtifact({ kind: 'docx', title: '回复摘要.docx' })).toBe(false);
+    expect(isBookkeepingArtifact(null)).toBe(false);
+  });
+});
+
+describe('isDerivedArtifact', () => {
+  it('flags kb_text/edu_excerpt sidecars but keeps originals', () => {
+    expect(isDerivedArtifact({ kind: 'kb_text' })).toBe(true);
+    expect(isDerivedArtifact({ kind: 'edu_excerpt' })).toBe(true);
+    expect(isDerivedArtifact({ kind: 'docx' })).toBe(false);
+    expect(isDerivedArtifact(null)).toBe(false);
   });
 });
 

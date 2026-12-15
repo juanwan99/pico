@@ -394,8 +394,21 @@ export default function ResultPanel({
   const lastRunSandboxIdRef = useRef<string>();
   const ledgerSandbox = runSandbox || lastRunSandbox;
   const officeBox = useMemo(() => collectPicoOfficeContentBox(runEvents), [runEvents]);
+  const latestUserMessageId = useMemo(() => {
+    const list = messages || [];
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      if (list[index]?.isCreatedByUser) {
+        return list[index].messageId ?? null;
+      }
+    }
+    return null;
+  }, [messages]);
+  const latestUserMessageIdRef = useRef<string | null>(latestUserMessageId);
+  latestUserMessageIdRef.current = latestUserMessageId;
   const sandboxSession = localSandbox || ledgerSandbox;
   const openedOfficeRef = useRef<string | null>(null);
+  const explicitPreviewRef = useRef<{ id: string; userId: string | null } | null>(null);
+  const openRequestIdRef = useRef(0);
   const ledgerConversationId = resolveLedgerConversationId(
     conversationId,
     messages?.[0]?.conversationId,
@@ -420,6 +433,8 @@ export default function ResultPanel({
     openedWebsiteRef.current = null;
     autoWebsiteAttemptRef.current = null;
     openedOfficeRef.current = null;
+    explicitPreviewRef.current = null;
+    openRequestIdRef.current += 1;
     setWebsiteError(null);
     artifactControlsRef.current();
   }, [conversationId, ledgerConversationId]);
@@ -487,6 +502,18 @@ export default function ResultPanel({
     }
     return messageArts;
   }, [picoArtifacts, messageArts]);
+
+  const explicitPreviewForCurrentTurn = (): string | null => {
+    const pending = peekPendingPreviewId();
+    if (pending && artifacts.some((item) => item.id === pending)) {
+      return pending;
+    }
+    const explicit = explicitPreviewRef.current;
+    if (explicit?.id && explicit.userId === latestUserMessageIdRef.current) {
+      return explicit.id;
+    }
+    return null;
+  };
 
   const artifactControls = usePicoListControls(artifacts, {
     sorts: ARTIFACT_SORTS,
@@ -654,6 +681,9 @@ export default function ResultPanel({
   useEffect(() => {
     const office = latestUserOpenOfficeIntent(messages);
     const site = latestUserOpenWebsiteIntent(messages);
+    if (explicitPreviewForCurrentTurn()) {
+      return;
+    }
     if (office) {
       const match = matchOfficeArtifact(office);
       if (match) {
@@ -731,12 +761,25 @@ export default function ResultPanel({
     }
   };
 
-  const applyBlobPreview = async (artifact: ArtifactItem, blob: Blob) => {
+  const applyBlobPreview = async (
+    artifact: ArtifactItem,
+    blob: Blob,
+    requestId?: number,
+  ) => {
+    const isCurrent = () =>
+      requestId === undefined || openRequestIdRef.current === requestId;
+    if (!isCurrent()) {
+      return;
+    }
     const kind = classifyArtifactPreview(artifact.name, artifact.kindLabel, blob.type);
     setPreviewTitle(artifact.name || '产物预览');
     setPreviewArtifactId(artifact.id);
     if (kind === 'html' || isHtmlArtifact(artifact) || /text\/html/i.test(blob.type || '')) {
-      setPreviewHtml(await readBlobText(blob, artifact.body));
+      const text = await readBlobText(blob, artifact.body);
+      if (!isCurrent()) {
+        return;
+      }
+      setPreviewHtml(text);
       setView('overview');
       return;
     }
@@ -763,6 +806,9 @@ export default function ResultPanel({
           const htmlBlob = await getPicoArtifactContent(artifact.id, false, { preview: true });
           const ctype = (htmlBlob.type || '').toLowerCase();
           const text = await readBlobText(htmlBlob);
+          if (!isCurrent()) {
+            return;
+          }
           const looksHtml =
             /text\/html/.test(ctype) ||
             text.includes('<html') ||
@@ -775,15 +821,25 @@ export default function ResultPanel({
             return;
           }
         } catch {
+          if (!isCurrent()) {
+            return;
+          }
           /* fall through to honest copy */
         }
+      }
+      if (!isCurrent()) {
+        return;
       }
       setPreviewOffice(OFFICE_NO_PREVIEW_COPY);
       setView('overview');
       return;
     }
     if (kind === 'text' || (blob.size <= 512_000 && kind !== 'download')) {
-      setPreviewText(await readBlobText(blob, artifact.body));
+      const text = await readBlobText(blob, artifact.body);
+      if (!isCurrent()) {
+        return;
+      }
+      setPreviewText(text);
       setView('overview');
       return;
     }
@@ -799,6 +855,7 @@ export default function ResultPanel({
   };
 
   const openArtifact = async (artifact: ArtifactItem) => {
+    const requestId = ++openRequestIdRef.current;
     dismissOverlayMenus();
     setArtifactAction({ id: artifact.id, type: 'open' });
     setArtifactError(null);
@@ -819,18 +876,23 @@ export default function ResultPanel({
         if (!response.ok) {
           throw new Error(`pico ${response.status}: artifact preview`);
         }
-        await applyBlobPreview(artifact, await response.blob());
+        if (openRequestIdRef.current !== requestId) {
+          return;
+        }
+        await applyBlobPreview(artifact, await response.blob(), requestId);
         return;
       }
       const kind = classifyArtifactPreview(artifact.name, artifact.kindLabel);
       if (artifact.picoArtifact && (kind === 'office' || isOfficeArtifact(artifact))) {
-        await applyBlobPreview(artifact, new Blob());
+        await applyBlobPreview(artifact, new Blob(), requestId);
         return;
       }
       const blob = await readArtifactBlob(artifact, false);
-      await applyBlobPreview(artifact, blob);
+      await applyBlobPreview(artifact, blob, requestId);
     } catch (openError) {
-      setArtifactError(artifactActionError('open', openError));
+      if (openRequestIdRef.current === requestId) {
+        setArtifactError(artifactActionError('open', openError));
+      }
     } finally {
       setArtifactAction((current) =>
         current?.id === artifact.id && current.type === 'open' ? null : current,
@@ -849,6 +911,10 @@ export default function ResultPanel({
         return;
       }
       takePendingPreviewId();
+      explicitPreviewRef.current = { id: pending, userId: latestUserMessageIdRef.current };
+      if (officeBox?.artifactId) {
+        openedOfficeRef.current = officeBox.artifactId;
+      }
       void openArtifact(match);
     };
     consume();
@@ -856,13 +922,17 @@ export default function ResultPanel({
     return () => window.removeEventListener(PICO_PENDING_PREVIEW_EVENT, consume);
     // Strip stashes an id then opens this panel; consume once the file list is ready.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [artifacts]);
+  }, [artifacts, officeBox?.artifactId]);
 
   useEffect(() => {
     if (!officeBox?.artifactId) {
       return;
     }
     if (openedOfficeRef.current === officeBox.artifactId) {
+      return;
+    }
+    if (explicitPreviewForCurrentTurn()) {
+      openedOfficeRef.current = officeBox.artifactId;
       return;
     }
     const match =
@@ -880,7 +950,7 @@ export default function ResultPanel({
     void openArtifact(match);
     // Agent open lands in the 沙箱 pane as a content box, not a screenshot session.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [officeBox?.artifactId, artifacts]);
+  }, [officeBox?.artifactId, artifacts, latestUserMessageId]);
 
   const downloadArtifact = async (artifact: ArtifactItem) => {
     dismissOverlayMenus();

@@ -18,6 +18,7 @@ import {
   type PicoRunEvent,
 } from '~/data-provider/pico/api';
 import { GENERIC_RETRY } from '~/utils/picoTeacherText';
+import { peekPendingPreviewId, stashPendingPreviewId } from '~/utils/picoOpenInPane';
 import ResultPanel, { formatRunTokenUsage } from '../ResultPanel';
 
 jest.mock('~/data-provider/pico/api', () => ({
@@ -463,6 +464,55 @@ describe('ResultPanel T-RESULT-OPEN-IN-PANE', () => {
     expect(mockGetPicoArtifactContent).toHaveBeenCalledWith('art-docx', false, {
       preview: true,
     });
+  });
+
+  it('explicit pending preview B wins over this run auto-preview event A', async () => {
+    sessionStorage.clear();
+    stashPendingPreviewId('art-b');
+    mockGetPicoArtifactContent.mockResolvedValue(
+      new Blob(
+        [
+          '<!doctype html><html><body><article class="page"><h1>自动 A</h1></article></body></html>',
+        ],
+        { type: 'text/html' },
+      ),
+    );
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <ResultPanel
+          picoArtifacts={[
+            { id: 'art-a', title: '报告A.docx', kind: 'docx' },
+            { id: 'art-b', title: '笔记B.md', kind: 'markdown', inline: 'B 文件正文' },
+          ]}
+          run={run()}
+          runStatusLabel="已完成"
+          runEvents={[
+            {
+              id: 'open-a',
+              run_id: 'run-1',
+              seq: 1,
+              type: 'tool.result',
+              payload: {
+                tool: 'sandbox_document_open',
+                ok: true,
+                result: {
+                  view: 'content-box',
+                  artifact_id: 'art-a',
+                  filename: '报告A.docx',
+                  kind: 'writer',
+                },
+              },
+            },
+          ]}
+        />
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId('artifact-inline-preview')).toHaveTextContent('B 文件正文');
+    expect(screen.getByTestId('artifact-pane-preview')).toHaveAttribute('data-kind', 'text');
+    expect(mockGetPicoArtifactContent).not.toHaveBeenCalledWith('art-a', false, {
+      preview: true,
+    });
+    expect(peekPendingPreviewId()).toBeNull();
   });
 
   it('T8: opening a PDF attachment previews in-pane and never mistakes it for HTML', async () => {

@@ -9,6 +9,7 @@ let mockMessages: TMessage[] = [];
 let mockLedgerEvents: PicoRunEvent[] = [];
 let mockLedgerArtifacts: PicoArtifact[] = [];
 let mockCompact = false;
+const mockArtifactLinkCallbacks: Array<(() => void) | undefined> = [];
 
 jest.mock('react-router-dom', () => ({
   useParams: () => ({ conversationId: mockRouteConvoId }),
@@ -75,6 +76,19 @@ jest.mock('~/hooks/Pico/usePicoTaskLedger', () => ({
     rerunning: false,
     rerunFailedRun: jest.fn(),
   }),
+}));
+
+jest.mock('~/Providers/PicoArtifactLinkContext', () => ({
+  PicoArtifactLinkProvider: ({
+    children,
+    onOpenResultPanel,
+  }: {
+    children: React.ReactNode;
+    onOpenResultPanel?: () => void;
+  }) => {
+    mockArtifactLinkCallbacks.push(onOpenResultPanel);
+    return <>{children}</>;
+  },
 }));
 
 jest.mock('~/hooks/Pico/useComposerMaterials', () => ({
@@ -231,5 +245,23 @@ describe('ChatView auto-open result panel (#1495)', () => {
 
     render(<ChatView />);
     expect(screen.queryByTestId('result-panel-stub')).not.toBeInTheDocument();
+  });
+
+  it('keeps the artifact link open callback stable across ChatView renders', () => {
+    mockRouteConvoId = '8d2dfc97-a368-4b85-aa54-104f098600c2';
+    mockChatConvoId = '8d2dfc97-a368-4b85-aa54-104f098600c2';
+    mockMessages = [userTurn];
+    mockLedgerEvents = [];
+    mockLedgerArtifacts = [];
+    mockArtifactLinkCallbacks.length = 0;
+
+    const { rerender } = render(<ChatView index={0} />);
+    expect(mockArtifactLinkCallbacks.length).toBeGreaterThan(0);
+    const first = mockArtifactLinkCallbacks.at(-1);
+
+    mockArtifactLinkCallbacks.length = 0;
+    rerender(<ChatView index={1} />);
+    expect(mockArtifactLinkCallbacks.length).toBeGreaterThan(0);
+    expect(mockArtifactLinkCallbacks.at(-1)).toBe(first);
   });
 });
