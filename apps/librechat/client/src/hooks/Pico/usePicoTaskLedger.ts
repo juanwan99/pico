@@ -19,12 +19,21 @@ import { liveAskEvent } from '~/utils/picoAskPrompt';
 import { workbenchToolResultLine, workbenchToolStepLine } from '~/utils/picoWorkbenchProgress';
 import { teacherSafe } from '~/utils/picoTeacherText';
 
+export type ContinueKind = 'pause' | 'retryable' | null;
+
+const PAUSE_REASON_BY_CODE: Record<string, string> = {
+  'wall.stop': '到了单次时长上限',
+  'spend.stop': '到了单次花费上限',
+  'output.truncated': '回复写到一半',
+};
+
 export type PicoLedgerState = {
   task: PicoTask | null;
   run: PicoRun | null;
   events: PicoRunEvent[];
   artifacts: PicoArtifact[];
   statusLabel: string | null;
+  continueKind: ContinueKind;
   /** Live one-line process for the task bar while a run is active. */
   processHint: string | null;
   loading: boolean;
@@ -62,6 +71,43 @@ export function ledgerPollMode(opts: {
 
 function isActiveRun(run: PicoRun | null | undefined): run is PicoRun {
   return Boolean(run && ACTIVE_RUN_STATUSES.has(run.status));
+}
+
+function lastRunStatusPayload(events: PicoRunEvent[]): Record<string, unknown> | null {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i];
+    if (event.type === 'run.status') {
+      return event.payload ?? {};
+    }
+  }
+  return null;
+}
+
+export function pauseCodeForRun(run: PicoRun | null, events: PicoRunEvent[]): string | null {
+  if (!run || ACTIVE_RUN_STATUSES.has(run.status)) {
+    return null;
+  }
+  if (run.status === 'cancelled' || (run.cancel_requested && run.status === 'succeeded')) {
+    return null;
+  }
+  const code = lastRunStatusPayload(events)?.code;
+  return typeof code === 'string' &&
+    Object.prototype.hasOwnProperty.call(PAUSE_REASON_BY_CODE, code)
+    ? code
+    : null;
+}
+
+export function continueKindForRun(
+  run: PicoRun | null,
+  events: PicoRunEvent[],
+): ContinueKind {
+  if (pauseCodeForRun(run, events)) {
+    return 'pause';
+  }
+  if (!run || ACTIVE_RUN_STATUSES.has(run.status) || run.status !== 'failed') {
+    return null;
+  }
+  return lastRunStatusPayload(events)?.retryable === true ? 'retryable' : null;
 }
 
 /** Do not let an older poll undo a locally acknowledged stop for the same Run. */
@@ -439,6 +485,12 @@ export function composeProcessHint(
  * Ledger terminal status always wins over client stream ``isSubmitting``.
  * Prevents「侧栏失败 / 主区永久正在准备」when the API restarted mid-run.
  */
+function downloadableArtifactCount(artifacts: PicoArtifact[]): number {
+  return artifacts.filter(
+    (a) => !(a.kind === 'doc' && (a.title || '').trim() === '回复摘要'),
+  ).length;
+}
+
 export function computeRunStatusLabel(
   run: PicoRun | null,
   isSubmitting: boolean,
@@ -452,6 +504,12 @@ export function computeRunStatusLabel(
   if (run?.status === 'cancelled' || (run?.cancel_requested && run?.status === 'succeeded')) {
     return '已停止';
   }
+  const pauseCode = pauseCodeForRun(run, events);
+  if (pauseCode) {
+    const base = `先停在这里 · ${PAUSE_REASON_BY_CODE[pauseCode]}`;
+    const artN = downloadableArtifactCount(artifacts);
+    return artN > 0 ? `${base} · ${artN} 个可下载文件` : base;
+  }
   if (run?.status === 'failed') {
     return friendlyFailureLabel(run, events);
   }
@@ -464,9 +522,7 @@ export function computeRunStatusLabel(
         base = `已完成 ${Math.max(1, Math.round(ms / 1000))}s`;
       }
     }
-    const artN = artifacts.filter(
-      (a) => !(a.kind === 'doc' && (a.title || '').trim() === '回复摘要'),
-    ).length;
+    const artN = downloadableArtifactCount(artifacts);
     if (artN > 0) {
       base = `${base} · ${artN} 个可下载文件`;
     }
@@ -925,6 +981,7 @@ export function usePicoTaskLedger(
     events,
     artifacts,
     statusLabel: computeRunStatusLabel(run, isSubmitting, artifacts, events),
+    continueKind: continueKindForRun(run, events),
     processHint: composeProcessHint(run, events, Date.now() - quietRef.current.at),
     loading,
     error: rerunError ?? cancelError ?? rebindError ?? loadError,

@@ -1,12 +1,40 @@
+import { useState, type ComponentProps } from 'react';
 import type { TMessage } from 'librechat-data-provider';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import type { PicoLedgerState } from '~/hooks/Pico/usePicoTaskLedger';
+import { useSubmitMessage } from '~/hooks';
 import ChangeConfirmBanner from './ChangeConfirmBanner';
 import PaneChatDock from './PaneChatDock';
 import PaneHandBack from './PaneHandBack';
 import PicoAskBar from './PicoAskBar';
 import ResultPanel from './ResultPanel';
 import TaskRunBar from './TaskRunBar';
+
+type TaskRunBarProps = ComponentProps<typeof TaskRunBar>;
+
+function TaskRunBarWithContinue(props: TaskRunBarProps) {
+  const { submitMessage } = useSubmitMessage();
+  const [continuing, setContinuing] = useState(false);
+  const handleContinue = () => {
+    if (continuing) {
+      return false;
+    }
+    setContinuing(true);
+    try {
+      return submitMessage({ text: '继续' });
+    } finally {
+      setContinuing(false);
+    }
+  };
+  return (
+    <TaskRunBar
+      {...props}
+      canContinue
+      continuing={continuing}
+      onContinue={handleContinue}
+    />
+  );
+}
 
 export function PicoChatTaskBar({
   isSubmitting,
@@ -21,37 +49,39 @@ export function PicoChatTaskBar({
   canCancelTask: boolean;
   cancellableRunId?: string;
 }) {
+  const canContinue = !canCancelTask && Boolean(ledger.continueKind);
+  const completedLabel =
+    // Terminal ledger labels always surface (even if stream isSubmitting).
+    ledger.statusLabel &&
+    (ledger.statusLabel.startsWith('已完成') ||
+      ledger.statusLabel.startsWith('先停在这里') ||
+      ledger.statusLabel.startsWith('失败') ||
+      ledger.statusLabel.startsWith('已停止'))
+      ? ledger.statusLabel
+      : null;
+  const taskRunBarProps: TaskRunBarProps = {
+    isSubmitting,
+    model: ledger.run?.model,
+    statusLabel: ledger.statusLabel,
+    completedLabel,
+    canCancel: canCancelTask,
+    cancelling: ledger.cancelling,
+    onCancel: () => void ledger.cancelRun(cancellableRunId),
+    canRerun: ['failed', 'succeeded', 'cancelled'].includes(ledger.run?.status || ''),
+    rerunning: ledger.rerunning,
+    onRerun: () => void ledger.rerunFailedRun(ledger.run?.id),
+    processHint: waitingAsk
+      ? '在等你选'
+      : ledger.processHint || (isSubmitting ? '正在检索或作答' : null),
+    waitingAsk,
+  };
   return (
     <>
-      <TaskRunBar
-        isSubmitting={isSubmitting}
-        model={ledger.run?.model}
-        statusLabel={ledger.statusLabel}
-        completedLabel={
-          // Terminal ledger labels always surface (even if stream isSubmitting).
-          ledger.statusLabel &&
-          (ledger.statusLabel.startsWith('已完成') ||
-            ledger.statusLabel.startsWith('失败') ||
-            ledger.statusLabel.startsWith('已停止'))
-            ? ledger.statusLabel
-            : null
-        }
-        canCancel={canCancelTask}
-        cancelling={ledger.cancelling}
-        onCancel={() => void ledger.cancelRun(cancellableRunId)}
-        canRerun={['failed', 'succeeded', 'cancelled'].includes(
-          ledger.run?.status || '',
-        )}
-        rerunning={ledger.rerunning}
-        onRerun={() => void ledger.rerunFailedRun(ledger.run?.id)}
-        processHint={
-          waitingAsk
-            ? '在等你选'
-            : ledger.processHint ||
-              (isSubmitting ? '正在检索或作答' : null)
-        }
-        waitingAsk={waitingAsk}
-      />
+      {canContinue ? (
+        <TaskRunBarWithContinue {...taskRunBarProps} />
+      ) : (
+        <TaskRunBar {...taskRunBarProps} />
+      )}
       {ledger.error ? (
         <div className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-[12px] text-amber-900 dark:border-amber-900/40 dark:bg-amber-950/40 dark:text-amber-100">
           账本：{ledger.error}

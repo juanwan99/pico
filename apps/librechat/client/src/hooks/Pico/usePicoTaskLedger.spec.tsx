@@ -11,10 +11,12 @@ import {
 import {
   composeProcessHint,
   computeRunStatusLabel,
+  continueKindForRun,
   friendlyFailureLabel,
   lastProcessStep,
   mapRawRunErrorToUserMessage,
   mergePolledRun,
+  pauseCodeForRun,
   pickPreferredRun,
   pickPreferredTaskRuns,
   recoveryTaskCandidates,
@@ -840,6 +842,164 @@ describe('usePicoTaskLedger', () => {
       '春天来了.pptx',
     ]);
     expect(mockedListConvoArts).toHaveBeenCalledWith('c-keep');
+    unmount();
+  });
+});
+
+describe('pause and continue kind (#1607)', () => {
+  const succeeded = () => ({
+    id: 'run-pause',
+    task_id: 'task-1',
+    status: 'succeeded',
+  });
+  const statusEvent = (payload: Record<string, unknown>) => [
+    {
+      id: 'ev-status',
+      run_id: 'run-pause',
+      seq: 1,
+      type: 'run.status',
+      payload,
+    },
+  ];
+
+  it('labels wall.stop and spend.stop as paused instead of completed', () => {
+    const wall = computeRunStatusLabel(
+      succeeded(),
+      false,
+      [{ id: 'a1', kind: 'docx', title: '教案.docx' }],
+      statusEvent({ status: 'succeeded', code: 'wall.stop' }),
+    );
+    expect(wall).toBe('先停在这里 · 到了单次时长上限 · 1 个可下载文件');
+    expect(pauseCodeForRun(succeeded(), statusEvent({ status: 'succeeded', code: 'wall.stop' }))).toBe(
+      'wall.stop',
+    );
+
+    const spend = computeRunStatusLabel(
+      succeeded(),
+      false,
+      [],
+      statusEvent({ status: 'succeeded', code: 'spend.stop' }),
+    );
+    expect(spend).toBe('先停在这里 · 到了单次花费上限');
+    expect(
+      continueKindForRun(succeeded(), statusEvent({ status: 'succeeded', code: 'spend.stop' })),
+    ).toBe('pause');
+    expect(
+      continueKindForRun(
+        succeeded(),
+        statusEvent({ status: 'succeeded', code: 'wall.stop', source: 'mobile-bridge' }),
+      ),
+    ).toBe('pause');
+  });
+
+  it('labels output.truncated as paused even though the run failed', () => {
+    const run = { id: 'run-cut', task_id: 'task-1', status: 'failed', error: 'truncated' };
+    const events = statusEvent({
+      status: 'failed',
+      code: 'output.truncated',
+      retryable: false,
+      user_message: '回复写到一半',
+    });
+    expect(computeRunStatusLabel(run, false, [], events)).toBe('先停在这里 · 回复写到一半');
+    expect(continueKindForRun(run, events)).toBe('pause');
+  });
+
+  it('classifies failed runs with retryable true as retryable only', () => {
+    const run = { id: 'run-fail', task_id: 'task-1', status: 'failed', error: 'upstream' };
+    const events = statusEvent({
+      status: 'failed',
+      code: 'true_pi.assistant_error',
+      retryable: true,
+      user_message: '模型服务暂时出错，请稍后重试',
+    });
+    expect(continueKindForRun(run, events)).toBe('retryable');
+    const label = computeRunStatusLabel(run, false, [], events);
+    expect(label?.startsWith('失败：')).toBe(true);
+    expect(label).not.toContain('先停在这里');
+  });
+
+  it('returns no continue for non-retryable, missing field, cancelled, active or normal completed runs', () => {
+    const failed = { id: 'run-fail', task_id: 'task-1', status: 'failed' };
+    expect(
+      continueKindForRun(
+        failed,
+        statusEvent({ status: 'failed', retryable: false, user_message: '输入过长' }),
+      ),
+    ).toBeNull();
+    expect(continueKindForRun(failed, statusEvent({ status: 'failed' }))).toBeNull();
+    expect(continueKindForRun(failed, [])).toBeNull();
+
+    const cancelled = { id: 'run-cancel', task_id: 'task-1', status: 'cancelled' };
+    expect(
+      continueKindForRun(cancelled, statusEvent({ status: 'cancelled', retryable: true })),
+    ).toBeNull();
+    expect(computeRunStatusLabel(cancelled, false, [], statusEvent({ status: 'cancelled' }))).toBe(
+      '已停止',
+    );
+    expect(
+      continueKindForRun(
+        { id: 'run-stop', task_id: 'task-1', status: 'succeeded', cancel_requested: true },
+        statusEvent({ status: 'succeeded', code: 'wall.stop' }),
+      ),
+    ).toBeNull();
+    expect(
+      continueKindForRun(
+        { id: 'run-active', task_id: 'task-1', status: 'running' },
+        statusEvent({ status: 'succeeded', code: 'wall.stop' }),
+      ),
+    ).toBeNull();
+    expect(
+      continueKindForRun(
+        succeeded(),
+        statusEvent({ status: 'succeeded', code: 'normal' }),
+      ),
+    ).toBeNull();
+    expect(
+      computeRunStatusLabel(succeeded(), false, [], statusEvent({ status: 'succeeded' })),
+    ).toBe('已完成');
+  });
+});
+
+describe('ledger continueKind only reads the latest run (#1607)', () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    sessionStorage.clear();
+    mockedListConvoArts.mockResolvedValue({ artifacts: [] });
+  });
+
+  it('ignores pause codes carried by an older run', async () => {
+    mockedListTasks.mockResolvedValue({
+      tasks: [{ id: 'task-latest', title: '最新任务' }],
+    });
+    mockedGetTask.mockResolvedValue({
+      task: { id: 'task-latest', title: '最新任务' },
+      artifacts: [],
+    });
+    mockedListRuns.mockResolvedValue({
+      runs: [
+        { id: 'run-new', task_id: 'task-latest', status: 'succeeded' },
+        { id: 'run-old', task_id: 'task-latest', status: 'succeeded' },
+      ],
+    });
+    mockedListEvents.mockImplementation(async (runId: string) => ({
+      events:
+        runId === 'run-old'
+          ? [
+              {
+                id: 'ev-old',
+                run_id: 'run-old',
+                seq: 1,
+                type: 'run.status',
+                payload: { status: 'succeeded', code: 'wall.stop' },
+              },
+            ]
+          : [],
+    }));
+
+    const { result, unmount } = renderHook(() => usePicoTaskLedger('conversation-latest', false));
+    await waitFor(() => expect(result.current.run?.id).toBe('run-new'));
+    expect(result.current.continueKind).toBeNull();
+    expect(result.current.statusLabel).toBe('已完成');
     unmount();
   });
 });

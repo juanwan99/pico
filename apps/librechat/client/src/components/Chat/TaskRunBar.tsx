@@ -1,7 +1,7 @@
 /**
  * Center column run status strip: 等待回复 / 已完成 + 档位/duration.
  */
-import { memo } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import { cn } from '~/utils';
 import { leaksToTeacher } from '~/utils/picoTeacherText';
@@ -18,6 +18,9 @@ function TaskRunBar({
   canRerun,
   rerunning,
   onRerun,
+  canContinue,
+  continuing,
+  onContinue,
   processHint,
   waitingAsk,
 }: {
@@ -33,6 +36,9 @@ function TaskRunBar({
   canRerun?: boolean;
   rerunning?: boolean;
   onRerun?: () => void;
+  canContinue?: boolean;
+  continuing?: boolean;
+  onContinue?: () => void | boolean;
 }) {
   const failed = Boolean(statusLabel?.startsWith('失败') || completedLabel?.startsWith('失败'));
   const cancelled = Boolean(
@@ -41,12 +47,70 @@ function TaskRunBar({
       statusLabel?.startsWith('已取消') ||
       completedLabel?.startsWith('已取消'),
   );
+  const paused = Boolean(
+    statusLabel?.startsWith('先停在这里') || completedLabel?.startsWith('先停在这里'),
+  );
   const rerunLabel = rerunning ? '重新运行中' : '重新运行';
   // Terminal (失败/已停止) must win over local isSubmitting so we never keep
   // a permanent「正在准备」strip after ledger already failed (e.g. API restart).
   const showFailed = failed && !canCancel;
   const showCancelled = cancelled && !canCancel && !showFailed;
-  const showSubmitting = Boolean(isSubmitting) && !canCancel && !showFailed && !showCancelled;
+  const showPaused = paused && !canCancel && !showFailed;
+  const showSubmitting =
+    Boolean(isSubmitting) && !canCancel && !showFailed && !showCancelled && !showPaused;
+  const [continueFailed, setContinueFailed] = useState(false);
+
+  useEffect(() => {
+    setContinueFailed(false);
+  }, [canContinue, completedLabel, statusLabel]);
+
+  const handleContinue = () => {
+    if (!canContinue || continuing || !onContinue) {
+      return;
+    }
+    setContinueFailed(false);
+    if (onContinue() === false) {
+      setContinueFailed(true);
+    }
+  };
+
+  const continueButton =
+    canContinue ? (
+      <button
+        type="button"
+        data-testid="task-continue-button"
+        className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[color:var(--pico-accent)] px-2.5 py-1 text-[12px] font-medium text-[color:var(--pico-cta-fg)] hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+        onClick={handleContinue}
+        disabled={continuing}
+        aria-busy={continuing || undefined}
+      >
+        <PicoIcon name="arrow" size="sm" />
+        继续生成
+      </button>
+    ) : null;
+  const continueError = continueFailed ? (
+    <span
+      role="alert"
+      data-testid="task-continue-error"
+      className="shrink-0 text-[11px] font-medium text-[#9a3b3b]"
+    >
+      没送出去，再点一次
+    </span>
+  ) : null;
+  const rerunSecondary =
+    canRerun && canContinue ? (
+      <button
+        type="button"
+        data-testid="task-rerun-button"
+        className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[12px] font-medium text-[#3b6fd9] hover:underline disabled:cursor-not-allowed disabled:opacity-60"
+        onClick={onRerun}
+        disabled={rerunning}
+        aria-busy={rerunning || undefined}
+      >
+        <PicoIcon name="refresh" size="sm" />
+        {rerunLabel}
+      </button>
+    ) : null;
 
   return (
     <div
@@ -65,6 +129,7 @@ function TaskRunBar({
         !waitingAsk &&
         !showFailed &&
         !showCancelled &&
+        !paused &&
         !completedLabel?.startsWith('已完成') ? (
           <p className="truncate text-[11px] text-[#3b6fd9]" data-testid="task-process-hint">
             {processHint}
@@ -117,7 +182,10 @@ function TaskRunBar({
             <PicoIcon name="help" size="sm" className="shrink-0" />
             <span className="truncate">{completedLabel || statusLabel || '失败'}</span>
           </span>
-          {canRerun && (
+          {continueButton}
+          {rerunSecondary}
+          {continueError}
+          {canRerun && !canContinue && (
             <button
               type="button"
               data-testid="task-rerun-button"
@@ -136,6 +204,29 @@ function TaskRunBar({
           <PicoIcon name="help" size="sm" className="shrink-0" />
           <span className="truncate">{completedLabel || statusLabel || '已停止'}</span>
         </span>
+      ) : showPaused ? (
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="inline-flex min-w-0 max-w-[320px] items-center gap-1.5 rounded-full bg-[color:var(--pico-amber-wash)] px-2.5 py-1 text-[12px] font-medium text-[color:var(--pico-amber)]">
+            <PicoIcon name="clock" size="sm" className="shrink-0" />
+            <span className="truncate">{completedLabel || statusLabel || '先停在这里'}</span>
+          </span>
+          {continueButton}
+          {rerunSecondary}
+          {continueError}
+          {canRerun && !canContinue && (
+            <button
+              type="button"
+              data-testid="task-rerun-button"
+              className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-1 text-[12px] font-medium text-[#3b6fd9] hover:underline disabled:cursor-not-allowed disabled:opacity-60"
+              onClick={onRerun}
+              disabled={rerunning}
+              aria-busy={rerunning || undefined}
+            >
+              <PicoIcon name="refresh" size="sm" />
+              {rerunLabel}
+            </button>
+          )}
+        </div>
       ) : showSubmitting ? (
         <RunLoadingIndicator className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]" />
       ) : completedLabel ? (
