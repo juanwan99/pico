@@ -958,6 +958,7 @@ async def stream_chat(
         and not transcribe_lane
     )
     retry_same_model = transcribe_lane or score_lane
+    fixed_model = verify_lane or retry_same_model
     effective_thinking = lane_thinking if (verify_lane and thinking is None) else thinking
     ocr_lane = (
         _bare_model(model).lower() in {OCR_LANE, OCR_VERIFY_LANE}
@@ -1056,27 +1057,28 @@ async def stream_chat(
                 raise RuntimeError(upstream.BUSY_TEXT) from e
             raise RuntimeError(f"模型调用失败：{msg}") from e
 
+    def _direct_candidates(primary: str) -> list[str]:
+        from pico_orchestrator.brain_ha import brain_candidates
+        from pico_orchestrator.vision import model_accepts_image
+
+        return [m for m in brain_candidates(primary) if not images or model_accepts_image(m)]
+
     # Same New API, next model when the primary's channel is down (#1248).
     # Grading scores (#1643), transcription (#1630), and verification (#1502) stay on their
     # configured model, ignoring brain_candidates / mark_down and long-session models.
     models = [model_id]
     if score_lane and finish_out is not None:
         finish_out["model"] = model_id
-    if verify_lane or retry_same_model:
+    if fixed_model:
         from pico_orchestrator.brain_ha import long_session_models
 
         if model_id in long_session_models():
             label = "公式二验" if verify_lane else "阅卷评分" if score_lane else "阅卷转写"
             raise RuntimeError(f"模型调用失败：{model_id} 只给多轮会话用，不能用于{label}")
     elif cfg.name == "deepseek" and uses_new_api_openai_overlay(cfg):
-        from pico_orchestrator.brain_ha import brain_candidates, long_session_models
-        from pico_orchestrator.vision import model_accepts_image
+        from pico_orchestrator.brain_ha import long_session_models
 
-        # One call, one answer: never on AIProxy, which only takes long
-        # multi-round sessions (owner 10-18, pico#1344).
-        models = [
-            m for m in brain_candidates(model_id) if not images or model_accepts_image(m)
-        ]
+        models = _direct_candidates(model_id)
         if not models and model_id in long_session_models():
             raise RuntimeError(f"模型调用失败：{model_id} 只给多轮会话用，这次没有别的模型可用")
         models = models or [model_id]
@@ -1115,13 +1117,14 @@ async def stream_chat(
             # Only a failure before the first piece can change providers. Keep
             # the remaining attempts on the backup, under the same race budget.
             if (
-                not retry_same_model
+                not fixed_model
                 and provider.name == "kimi"
                 and isinstance(cause, Exception)
                 and (_is_auth_error(cause) or _is_model_missing_error(cause))
             ):
                 fallback = _deepseek_config()
-                if fallback is not None:
+                if fallback is not None and (candidates := _direct_candidates(fallback.model)):
+                    fallback = replace(fallback, model=candidates[0])
                     for i in range(k + 1, len(plan)):
                         plan[i] = (fallback, fallback.model)
                     switched.add(id(exc))

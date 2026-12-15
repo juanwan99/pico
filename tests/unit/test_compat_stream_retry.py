@@ -7,7 +7,7 @@ import json
 
 import pytest
 from app import db as db_mod
-from app.auth import issue_test_token
+from app.auth import EXAM_GRADING_SCOPE, SCHOOL_RUN_SCOPE, issue_test_token
 from app.main import app
 from app.openai_compat import EDU_SIDEBAR_MARK
 from app.rate_limit import get_chat_admission
@@ -158,6 +158,45 @@ async def test_direct_kimi_switch(client, monkeypatch, status, backup, waits):
     _kimi_primary(monkeypatch)
     calls = await _check_direct_stream(client, monkeypatch, "pico-agent", (status, *backup), waits)
     assert calls == ["kimi-k2.6"] + ["deepseek-flash"] * len(backup)
+
+
+@pytest.mark.parametrize("status", [401, 404])
+@pytest.mark.parametrize(
+    "backup, waits",
+    [
+        pytest.param((503, "正常回答"), (0.0, 0.02), id="retry-eligible-backup"),
+        pytest.param((400,), (0.0,), id="eligible-backup-fails"),
+        pytest.param((), (), id="no-eligible-backup"),
+    ],
+)
+async def test_kimi_switch_skips_long_session_models(client, monkeypatch, status, backup, waits):
+    _kimi_primary(monkeypatch)
+    restricted = "deepseek-flash" if backup else "deepseek-flash,gemini-3.8-flash"
+    monkeypatch.setenv("PICO_LONG_SESSION_MODELS", restricted)
+    calls = await _check_direct_stream(client, monkeypatch, "pico-agent", (status, *backup), waits)
+    assert calls == ["kimi-k2.6"] + ["gemini-3.8-flash"] * len(backup)
+
+
+@pytest.mark.parametrize(
+    "outcomes, waits",
+    [
+        pytest.param((401,), (), id="unauthorized"),
+        pytest.param((404,), (), id="missing-model"),
+        pytest.param((503, 401), (0.02,), id="unauthorized-after-retry"),
+        pytest.param((503, "正常回答"), (0.02,), id="retry-same-model"),
+    ],
+)
+async def test_kimi_verify_stays_pinned(client, monkeypatch, tmp_path, outcomes, waits):
+    _kimi_primary(monkeypatch)
+    monkeypatch.setenv("PICO_GRADING_MODELS_PATH", str(tmp_path / "grading-models.json"))
+    monkeypatch.setenv("PICO_OCR_VERIFY_MODEL", "gemini-3.8-flash")
+    token = issue_test_token(
+        school_id="school-a", membership_id="m-a",
+        scopes=["ai:run", SCHOOL_RUN_SCOPE, EXAM_GRADING_SCOPE],
+    )
+    client.headers["Authorization"] = f"Bearer {token}"
+    calls = await _check_direct_stream(client, monkeypatch, "pico-ocr-verify", outcomes, waits)
+    assert calls == ["gemini-3.8-flash"] * len(outcomes)
 
 
 @pytest.mark.parametrize("status", [503, 401, 404])
