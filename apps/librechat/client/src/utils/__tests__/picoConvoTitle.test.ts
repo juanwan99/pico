@@ -69,7 +69,7 @@ describe('getConvoTitle', () => {
   it('names an unnamed first turn from the user message', () => {
     expect(
       getConvoTitle({
-        parentId: Constants.NO_PARENT,
+        parentId: String(Constants.NO_PARENT),
         queryClient: { getQueryData: jest.fn() } as never,
         currentTitle: 'New Chat',
         conversationId: 'c1',
@@ -81,7 +81,7 @@ describe('getConvoTitle', () => {
   it('keeps a title the teacher already set', () => {
     expect(
       getConvoTitle({
-        parentId: Constants.NO_PARENT,
+        parentId: String(Constants.NO_PARENT),
         queryClient: { getQueryData: jest.fn() } as never,
         currentTitle: '期末复习',
         conversationId: 'c1',

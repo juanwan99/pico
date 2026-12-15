@@ -1,6 +1,7 @@
 import { expertSystemLine } from './picoModelPref';
 import { picoPromptUserMarker, type PicoMembershipUser } from './picoMembership';
 import { ensurePendingConvoId, markPendingRebind } from './picoPendingConvo';
+import { workspaceContextPrefix } from './picoWorkspaceContext';
 
 export type PicoSubmitConversation = {
   conversationId?: string | null;
@@ -14,63 +15,6 @@ type ProjectBindings = {
 };
 
 const PICO_CHAT_MAX_PROMPT_CHARS = 100000;
-
-type PicoWorkspace = {
-  id: string;
-  name: string;
-  note?: string;
-};
-
-function picoSelectedWorkspace(): PicoWorkspace | null {
-  let list: PicoWorkspace[] = [];
-  try {
-    const parsed = JSON.parse(
-      localStorage.getItem('pico:workspaces') || '[]',
-    ) as PicoWorkspace[];
-    list = Array.isArray(parsed)
-      ? parsed.filter(
-          (workspace) =>
-            workspace &&
-            typeof workspace.id === 'string' &&
-            workspace.id.length > 0 &&
-            typeof workspace.name === 'string' &&
-            workspace.name.length > 0,
-        )
-      : [];
-  } catch {
-    list = [];
-  }
-  let id: string | null = null;
-  try {
-    id = localStorage.getItem('pico:workspaceId');
-  } catch {
-    id = null;
-  }
-  return list.find((workspace) => workspace.id === id) ?? list[0] ?? null;
-}
-
-/** Keep in lockstep with WorkspaceSelector's workspaceContextPrefix. */
-function picoWorkspaceContextPrefix(conversationId?: string | null): string {
-  const ws = picoSelectedWorkspace();
-  const bits: string[] = [];
-  if (conversationId && conversationId !== 'new') {
-    bits.push(`【Pico-Convo:${conversationId}】`);
-  }
-  if (ws) {
-    bits.push(`【工作空间：${ws.name}】${ws.note ? `（${ws.note}）` : ''}`);
-  }
-  try {
-    const perm = localStorage.getItem('pico:permissionMode') || 'default';
-    bits.push(perm === 'full' ? '【权限：完全访问】' : '【权限：默认沙箱】');
-    const model = localStorage.getItem('pico:modelMode');
-    if (model && model !== 'Auto') {
-      bits.push(`【模型偏好：${model}】`);
-    }
-  } catch {
-    /* ignore */
-  }
-  return bits.length ? `${bits.join(' ')}\n` : '';
-}
 
 /** Hard-reject overlong input before LibreChat agent work (Stage #265 F1). */
 export function picoSubmitTooLongMessage(rawText: string): string | null {
@@ -172,7 +116,7 @@ export function preparePicoSubmitText({
     markPendingRebind(convoId);
   }
   const picoUser = picoPromptUserMarker(user);
-  let wsPrefix = picoWorkspaceContextPrefix(convoId);
+  let wsPrefix = workspaceContextPrefix(convoId);
   const projPrefix = projectContextPrefix(conversation);
   if (picoUser && wsPrefix && !wsPrefix.includes('【Pico-User:')) {
     wsPrefix = `【Pico-User:${picoUser}】 ${wsPrefix}`;
