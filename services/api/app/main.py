@@ -9,6 +9,7 @@ import re
 import signal
 import sys
 import threading
+import time
 from contextlib import asynccontextmanager, contextmanager, suppress
 from pathlib import Path
 from urllib.parse import quote
@@ -2233,8 +2234,11 @@ async def cancel_run(
     cancelled_run_id = run_payload["id"]
     # The stream must see the committed stop before its parked Future wakes.
     cancel_ask(cancelled_run_id)
+    cancel_at = time.time()
     if result.request_recorded:
-        await append_event(session, cancelled_run_id, "run.cancel_requested", {})
+        await append_event(
+            session, cancelled_run_id, "run.cancel_requested", {"at": cancel_at}
+        )
     if result.status_changed:
         await append_event(
             session,
@@ -2269,11 +2273,12 @@ async def cancel_task_active_runs(
         cancelled_run_id = run_payload["id"]
         cancel_ask(cancelled_run_id)
         if result.request_recorded:
+            cancel_at = time.time()
             await append_event(
                 session,
                 cancelled_run_id,
                 "run.cancel_requested",
-                {"source": "task_cancel"},
+                {"source": "task_cancel", "at": cancel_at},
             )
         if result.status_changed:
             await append_event(

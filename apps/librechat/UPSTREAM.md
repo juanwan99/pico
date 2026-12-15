@@ -77,6 +77,26 @@ Scope paths checked against `19be8f60`:
 
 ---
 
+## Batch 1a-③b: Projects workspace (`#1684`, Refs `#1669`)
+
+Scope path checked against `19be8f60`: `client/src/components/Projects/`.
+
+### 1. Upstream files retaining Pico call sites
+
+| Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
+| --- | --- | --- | --- |
+| `client/src/components/Projects/ProjectWorkspace.tsx` | Replaced with 1-line forwarder `export { default } from './PicoProjectWorkspace';`. | `client/src/components/Projects/PicoProjectWorkspace.tsx` | `ProjectWorkspace.tsx` — re-apply Pico workspace component on 1b upgrade. |
+| `client/src/components/Projects/ProjectsView.tsx` | Inline second-confirm delete buttons and error alert extracted; keeps Pico top bar, sort/search controls, create dialog and card layout; calls `<PicoProjectDeleteAction>` and `<PicoProjectDeleteError>`. | `client/src/components/Projects/PicoProjectDeleteAction.tsx` | `ProjectsView.tsx` — keep Pico top bar/sort/search wiring and delete action extraction. |
+| `client/src/components/Projects/ProjectChatList.tsx` | Thin in-place enhancement retained: `preserveOrder`, `emptyNode`, pinned group protection and empty-state `loadMore` guard (`+38/-10`). | — (in place) | `ProjectChatList.tsx` — preserve the thin optional props during 1b. |
+
+### 2. Pico-owned files in this area (not upstream)
+
+- `client/src/components/Projects/PicoProjectWorkspace.tsx` — Pico 4-tab project workspace (动态/计划/任务/资产) and right configuration rail.
+- `client/src/components/Projects/PicoProjectDeleteAction.tsx` — project delete trigger / second-confirm buttons and delete error alert.
+- Tests: `client/src/components/Projects/__tests__/ProjectWorkspace.sortFilter.test.tsx`, `client/src/components/Projects/__tests__/PicoProjectDeleteAction.spec.tsx`.
+
+---
+
 ## Batch 1a-④: Left sidebar (`#1685`, Refs `#1669`)
 
 Scope paths checked against `19be8f60`: `client/src/components/UnifiedSidebar/`, `client/src/components/Conversations/`, `client/src/components/Nav/`.

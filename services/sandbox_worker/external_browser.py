@@ -13,6 +13,7 @@ from pico_orchestrator.gateway import ToolError
 from playwright import async_api as _pw
 
 from sandbox_worker import browser as _b
+from sandbox_worker import external_browser_guard as _g
 
 logger = logging.getLogger(__name__)
 ControlState = Literal["observing", "acting", "waiting_human", "stopped"]
@@ -44,7 +45,8 @@ _EL_JS = (
     "(s=>`${s.innerText||''} ${s.value||''} ${g(s,'aria-label')}`).join(' ').slice(0,200):'',text:"
     "[h.innerText,v,g(h,'aria-label'),g(e,'aria-label'),g(h,'title'),g(e,'title'),g(e,'name'),lb]"
     ".filter(Boolean).join(' ').slice(0,200),inside_editable:!!e.isContentEditable&&!e.hasAttribute"
-    "('contenteditable')};}")
+    "('contenteditable'),frame_url:(()=>{try{return String(e.ownerDocument.location.href||'')}"
+    "catch(_){return ''}})()};}")
 _ACTIVE_JS = (
     "()=>{let e=document.activeElement;try{while(e&&e.tagName==='IFRAME'&&e.contentDocument&&e."
     f"contentDocument.activeElement)e=e.contentDocument.activeElement;}}catch(_){{}}"
@@ -85,8 +87,10 @@ class ExternalBrowserPage:
     """BrowserHands-compatible thin adapter over a connected external Chromium."""
 
     def __init__(self, browser: Any, *, playwright: Any = None,
-                 on_disconnect: Callable[[str], Any] | None = None) -> None:
+                 on_disconnect: Callable[[str], Any] | None = None,
+                 allow_upload: bool = False) -> None:
         self._browser, self._pw, self._on_disconnect = browser, playwright, on_disconnect
+        self.allow_upload = bool(allow_upload)
         self.state: ControlState = "observing"
         self.stop_reason = self.pending_dialog = self._stamp = self._page = None
         self._disconnected, self._needs_reread, self._waiting_reason = False, False, ""
@@ -95,6 +99,7 @@ class ExternalBrowserPage:
         self._inflight, self._bg, self._interrupt = set(), set(), asyncio.Event()
         self._open_pages()
         self.page_token, self._last_url = 0, (str(self._page.url or "") if self._page else "")
+        self._origins = _g.OriginScope(self._last_url)
         browser.on("disconnected", lambda *_: self.stop("disconnected", disconnected=True))
 
     @property
@@ -153,6 +158,17 @@ class ExternalBrowserPage:
         self.state, self._waiting_reason, self._stamp, self._needs_reread = (
             "waiting_human", step, None, True)
         return ToolError(HUMAN_REQUIRED_CODE, f"这一步（{step}）需老师亲自处理，完成后再继续。")
+    def _check_origin(self, url: str, *, source: str = "页面来源变化") -> str:
+        origin = _g.origin_of(url)
+        if not origin:
+            raise self._wait_human("无法确认页面来源")
+        if not self._origins.is_allowed(origin):
+            raise self._wait_human(f"{source}：{self._origins.current or '未知'} → {origin}")
+        self._origins.current = origin
+        return origin
+    def authorize_origin(self, origin: str) -> str:
+        self._guard()
+        return self._origins.authorize(origin)
     def begin_control(self) -> None:
         self._guard()
         if self.state == "waiting_human":
@@ -218,7 +234,10 @@ class ExternalBrowserPage:
                 op.done() and not op.cancelled() and op.exception()
                 self._guard()
                 raise ToolError(HUMAN_REQUIRED_CODE, f"页面弹窗（{self.pending_dialog}），留给老师处理。")
-            return op.result()
+            result = op.result()
+            if page and not page.is_closed() and self.state == "acting":
+                self._check_origin(str(page.url or ""), source="动作后页面跳转到未授权来源")
+            return result
         except ToolError:
             raise
         except Exception as exc:
@@ -237,8 +256,18 @@ class ExternalBrowserPage:
             raise ToolError("tool.invalid_arguments", "ref 必须是快照里的编号，例如 e8")
         try:
             raw = await (loc := page.locator(f"aria-ref={token}")).evaluate(_EL_JS, timeout=5_000)
-            return page, loc, dict(raw) if isinstance(raw, dict) else {}
+            info = dict(raw) if isinstance(raw, dict) else {}
+            frame_url = info.get("frame_url")
+            if frame_url is not None:
+                frame_origin = _g.origin_of(frame_url)
+                if not isinstance(frame_url, str) or not frame_origin:
+                    raise self._wait_human("无法确认元素所在来源")
+                if not self._origins.is_allowed(frame_origin):
+                    raise self._wait_human(f"元素位于未授权来源：{frame_origin}")
+            return page, loc, info
         except Exception as exc:
+            if isinstance(exc, ToolError):
+                raise
             raise _eb("ref_stale", "编号找不到，请重读 snapshot()") from exc
     async def _sel(self, loc: Any, val: Any) -> None:
         vals = [str(v) for v in (val if isinstance(val, list) else [val])]
@@ -263,6 +292,7 @@ class ExternalBrowserPage:
             return ""
         if self.pending_dialog:
             return f"（页面有未处理的弹窗「{self.pending_dialog}」，等待老师处理后再读取。）"
+        origin = self._check_origin(str(page.url or ""), source="读取页面来源变化")
         try:
             text = str(await page.aria_snapshot(mode="ai", timeout=10_000) or "")
         except Exception as exc:
@@ -271,8 +301,7 @@ class ExternalBrowserPage:
         pws = [str(v) for f in (getattr(page, "frames", None) or ())
                for v in (await self._try(f.evaluate(_PW_JS), 1.5, []) or []) if v]
         text = _b.mask_typed_box_values(_b.mask_secret_values(text, pws), self._typed)
-        if len(text) > _b.SNAPSHOT_MAX_CHARS:
-            text = text[: _b.SNAPSHOT_MAX_CHARS] + "\n- text: …（快照过长已截断）"
+        text = _g.wrap_untrusted(origin, text, _b.SNAPSHOT_MAX_CHARS)
         seq = int(await self._try(page.evaluate(_WATCH_JS, None), 1.5, 0) or 0)
         self.refs.update(text, page=page)
         self._last_url, self._needs_reread = str(page.url or ""), False
@@ -290,15 +319,17 @@ class ExternalBrowserPage:
             if not 0 <= (idx := int(index)) < len(pages):
                 raise ToolError("tool.invalid_arguments", f"没有第 {index} 个标签页（共 {len(pages)} 个）")
             if (target := pages[idx]) is not self._page:
+                self._check_origin(str(target.url or ""), source="切换标签来源变化")
                 self._page, self._stamp, self._needs_reread = target, None, True
                 self.page_token += 1
-            await self._run(target.bring_to_front(), err="切标签失败")
+            await self._run(target.bring_to_front(), target, "切标签失败")
         return [{"index": i, "url": str(p.url or ""), "current": p is self._page,
                  "title": (await self._ptitle(p))[:120]} for i, p in enumerate(self._open_pages())]
 
     async def navigate(self, url: str) -> None:
         self._guard()
         target, page = validate_external_url(url), self._guard(True)
+        self._check_origin(target, source="导航到未授权来源")
         await self._run(page.goto(target, **_NAV), page, "打开页面失败")
         self._stamp = None
         self._last_url = validate_external_url(str(page.url or ""))
@@ -380,7 +411,47 @@ class ExternalBrowserPage:
                 await self._run(page.get_by_text(s).first.wait_for(state=st, timeout=ms), err="超时")
     async def upload_files(self, ref: str, files: list[tuple[str, str, bytes]]) -> None:
         self._guard(True)
-        raise self._wait_human("上传本地文件")
+        if not self.allow_upload:
+            raise self._wait_human("上传本地文件")
+        payload = _g.upload_payload(files)
+        page, loc, info = await self._prepare_ref(ref)
+        tag = str(info.get("tag") or "").upper()
+        kind = str(info.get("type") or "").lower()
+        role = str(info.get("role") or "").lower()
+        is_input = tag == "INPUT" and kind == "file"
+        if is_input:
+            await self._run(loc.set_input_files(payload, timeout=5_000), page, "传不上文件")
+            return
+        if tag not in {"BUTTON", "A"} and role not in {"button", "link"}:
+            raise _eb("action_failed", "传不上：这个元素不是文件框，也不是选文件按钮")
+        chooser: Any = None
+        async def _pick() -> None:
+            nonlocal chooser
+            async with page.expect_file_chooser(timeout=5_000) as fc:
+                await loc.click(timeout=5_000)
+            chooser = await fc.value
+        try:
+            await self._run(_pick(), page, "传不上文件")
+        except ToolError as exc:
+            if exc.code == "external_browser.action_failed":
+                raise _eb(
+                    "action_failed", "传不上：这个元素不是文件框，点了也没弹出选文件"
+                ) from exc
+            raise
+        if chooser is None:
+            raise _eb("action_failed", "传不上：这个元素不是文件框，点了也没弹出选文件")
+        await self._run(chooser.set_files(payload, timeout=5_000), page, "传不上文件")
+    async def screenshot_png(self) -> bytes:
+        self._guard()
+        page = self._page
+        if not page or page.is_closed():
+            raise _eb("no_page", "当前浏览器没有可操作的网页标签")
+        if self.pending_dialog:
+            raise ToolError(HUMAN_REQUIRED_CODE, f"页面弹窗（{self.pending_dialog}），留给老师处理。")
+        self._check_origin(str(page.url or ""), source="截图来源变化")
+        boxes, dpr = await _g.collect_password_boxes(page)
+        png = await _g.capture_png(page)
+        return await asyncio.to_thread(_g.mask_password_boxes, png, boxes, dpr)
     async def page_file(self, files: list[tuple[str, str, bytes]]) -> dict[str, Any]:
         self._guard()
         raise _eb("tool_disabled", "外部浏览器模式下禁用 page_file")
@@ -390,11 +461,14 @@ class ExternalBrowserPage:
 
 async def connect_external_browser(
     cdp_url: str, *, headers: dict[str, str] | None = None, timeout_ms: int = 15_000,
-    on_disconnect: Callable[[str], Any] | None = None) -> ExternalBrowserPage:
+    on_disconnect: Callable[[str], Any] | None = None,
+    allow_upload: bool = False) -> ExternalBrowserPage:
     pw = await _pw.async_playwright().start()
     try:
         browser = await pw.chromium.connect_over_cdp(cdp_url, headers=headers, timeout=timeout_ms)
     except Exception as exc:
         await pw.stop()
         raise _eb("connect_failed", f"连不上外部浏览器：{exc}") from exc
-    return ExternalBrowserPage(browser, playwright=pw, on_disconnect=on_disconnect)
+    return ExternalBrowserPage(
+        browser, playwright=pw, on_disconnect=on_disconnect, allow_upload=allow_upload
+    )
