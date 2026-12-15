@@ -957,8 +957,7 @@ async def stream_chat(
         and not verify_lane
         and not transcribe_lane
     )
-    retry_same_model = transcribe_lane or score_lane
-    fixed_model = verify_lane or retry_same_model
+    fixed_model = verify_lane or transcribe_lane or score_lane
     effective_thinking = lane_thinking if (verify_lane and thinking is None) else thinking
     ocr_lane = (
         _bare_model(model).lower() in {OCR_LANE, OCR_VERIFY_LANE}
@@ -1114,13 +1113,16 @@ async def stream_chat(
                 await pieces.aclose()
             text = f"{exc} {exc.__cause__ or ''}"
             cause = exc.__cause__
+            # Plain-text SDK errors need not include the HTTP status in their message.
+            status = upstream.status_of(exc)
+            auth_or_missing = status in (401, 404)
             # Only a failure before the first piece can change providers. Keep
             # the remaining attempts on the backup, under the same race budget.
             if (
                 not fixed_model
                 and provider.name == "kimi"
                 and isinstance(cause, Exception)
-                and (_is_auth_error(cause) or _is_model_missing_error(cause))
+                and (auth_or_missing or _is_auth_error(cause) or _is_model_missing_error(cause))
             ):
                 fallback = _deepseek_config()
                 if fallback is not None and (candidates := _direct_candidates(fallback.model)):
@@ -1130,15 +1132,18 @@ async def stream_chat(
                     switched.add(id(exc))
                     retry[id(exc)] = True
                     raise
-            status = getattr(cause, "status_code", None)
             if status is not None:
                 verdict = upstream.verdict(status)
             elif isinstance(cause, (TimeoutError, httpx.HTTPError, APIConnectionError)):
                 verdict = "retry"  # no answer at all
             else:
                 verdict = "stop"
-            # No channel / key suspended / model refused: this model cannot answer.
-            # Transcription/scoring retry that same model within the budget (#1630/#1643).
+            # Verification retries 401/404 on its pinned model, but a channel outage
+            # still stops verification. Transcription/scoring keep their own retry policy.
+            retry_verify = (
+                verify_lane and provider.name != PERSONAL_PROVIDER_NAME and auth_or_missing
+            )
+            retry_same_model = transcribe_lane or score_lane or retry_verify
             if not retry_same_model and (is_model_dead(text) or verdict == "switch"):
                 dead.add(mid)
                 # The marking token has its own channels: its gap says nothing about chat's.
@@ -1151,7 +1156,8 @@ async def stream_chat(
             # relay said (#1261); from a backup only a known relay / key fault does.
             head = plan[k] == plan[0]
             retry[id(exc)] = isinstance(exc, RuntimeError) and (
-                is_failover_error(text, first=head)
+                retry_verify
+                or is_failover_error(text, first=head)
                 or verdict in {"retry", "switch"}
                 or (head and len(set(models)) > 1)
             )

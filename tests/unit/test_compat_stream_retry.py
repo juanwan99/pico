@@ -12,7 +12,8 @@ from app.main import app
 from app.openai_compat import EDU_SIDEBAR_MARK
 from app.rate_limit import get_chat_admission
 from app.settings import get_settings
-from httpx import ASGITransport, AsyncClient
+from httpx import ASGITransport, AsyncClient, Request, Response
+from openai import APIStatusError
 from pico_orchestrator import runtime, upstream
 from pico_orchestrator.run_types import RunResult
 from test_upstream import _Chunks, _env, _relay, _Status
@@ -118,6 +119,13 @@ async def _check_direct_stream(client, monkeypatch, lane, outcomes, waits):
         outcome = outcomes[n - 1]
         if isinstance(outcome, str):
             return _Chunks(outcome)
+        if isinstance(outcome, tuple):
+            status, message = outcome
+            response = Response(
+                status, text=message, request=Request("POST", "/chat/completions"),
+                headers={"Retry-After": "0.02"},
+            )
+            raise APIStatusError(message, response=response, body=message)
         exc = _Status(outcome, f"request failed for {model}")
         if outcome in (401, 403, 404):
             exc.headers = {"Retry-After": "1"}  # switching skips the relay's pause
@@ -145,7 +153,15 @@ def _kimi_primary(monkeypatch):
     monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
 
 
-@pytest.mark.parametrize("status", [401, 404])
+@pytest.mark.parametrize(
+    "status",
+    [
+        401,
+        404,
+        pytest.param((401, "Access denied"), id="plain-401"),
+        pytest.param((404, "Not Found"), id="plain-404"),
+    ],
+)
 @pytest.mark.parametrize(
     "backup, waits",
     [
@@ -180,9 +196,11 @@ async def test_kimi_switch_skips_long_session_models(client, monkeypatch, status
 @pytest.mark.parametrize(
     "outcomes, waits",
     [
-        pytest.param((401,), (), id="unauthorized"),
-        pytest.param((404,), (), id="missing-model"),
-        pytest.param((503, 401), (0.02,), id="unauthorized-after-retry"),
+        pytest.param((401, "正常回答"), (1.0,), id="unauthorized"),
+        pytest.param((404, "正常回答"), (1.0,), id="missing-model"),
+        pytest.param(((404, "model_not_found"), "正常回答"), (0.02,), id="model-not-found"),
+        pytest.param(((404, "Not Found"), 404, 404), (0.02, 1.0), id="missing-exhausted"),
+        pytest.param((503, 401, 401), (0.02, 1.0), id="unauthorized-after-retry"),
         pytest.param((503, "正常回答"), (0.02,), id="retry-same-model"),
     ],
 )
