@@ -216,3 +216,67 @@ Batch coverage: 21/21 upstream files (4 style/build entry + 17 routing/Auth/Endp
 - `client/src/routes/picoRoutes.tsx` — Pico workbench route table (`picoWorkbenchRoutes`, 9 routes) and lazy route loaders moved out of `routes/index.tsx`.
 - `client/src/utils/__tests__/picoAuthTheme.spec.tsx` — login screen Pico theme assertions (`.pico-auth-card`, `.pico-auth-input`, no `green-500` on login button).
 - `client/src/style/pico-tokens.css` — pre-existing Pico token/selector overlay; import moved from `style.css` to `main.jsx`.
+
+---
+
+## Batch 1a-⑤a: Server API, shared packages & root config/E2E (`#1687`, Refs `#1669`)
+
+Scope paths checked against `19be8f60`:
+`api/`, `packages/`, `e2e/specs/mock/conversation-management.spec.ts`, `.env.example`, `package.json`, `client/package.json`.
+
+Batch coverage: 31/31 upstream files (11 `api/` + 16 `packages/` + 4 root/E2E). Runtime behavior unchanged.
+
+### 1. Upstream files restored to `19be8f60` verbatim (`0/0` diff)
+
+| Upstream file (`apps/librechat/...`) | Reason restored | Upstream v0.8.9 notes |
+| --- | --- | --- |
+| `api/server/services/AuthService.spec.js` | Two `sameSite` cookie tests moved to `api/server/services/AuthService.picoSso.spec.js`. | Keep upstream verbatim on 1b upgrade; re-apply Pico SSO cookie assertions in the Pico spec. |
+| `api/server/routes/agents/chat.js` | Removed the route-local `picoChatSizeLimit` mount: `api/server/index.js` already mounts the same middleware at `/api/agents/chat` (and `/api/ask`) before the routers. | Keep upstream verbatim on 1b upgrade; keep the server-level mount in `api/server/index.js`. |
+| `packages/api/src/utils/env.spec.ts` | Three Pico membership/`PICO_MEMBERSHIP_ID` tests moved to `packages/api/src/utils/picoMembership.spec.ts`. | Keep upstream verbatim on 1b upgrade. |
+| `packages/api/src/endpoints/openai/llm.spec.ts` | Two `pico_plan` tests moved to `packages/api/src/endpoints/openai/llm.picoPlan.spec.ts`. | Keep upstream verbatim on 1b upgrade. |
+| `packages/api/src/utils/files.spec.ts` | Chinese Pico ledger upload-error test moved to `packages/api/src/utils/picoUploadErrors.spec.ts`. | Keep upstream verbatim on 1b upgrade. |
+| `e2e/specs/mock/conversation-management.spec.ts` | H1-H3 conversation-menu Pico test moved to `e2e/specs/mock/pico-conversation-menu.spec.ts`. | Keep upstream verbatim on 1b upgrade. |
+
+### 2. Upstream files retaining Pico call sites / minimal mock
+
+| Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
+| --- | --- | --- | --- |
+| `api/server/controllers/agents/client.js` | Imports `runPicoSteerStream` and wraps `run.processStream(...)` in it (`+8/-5`); `forwardSteersToPico` moved out. | `api/server/services/picoSteer.js` | `api/server/controllers/agents/client.js` — keep the one-line import and stream wrapper. |
+| `api/server/services/Files/process.js` | Imports `ingestComposerUpload` from `./picoOfficeIngest` and calls it at both composer upload entry points (`+3/-0`); helper moved out. | `api/server/services/Files/picoOfficeIngest.js` | `api/server/services/Files/process.js` — keep both call sites. |
+| `api/server/services/Files/process.spec.js` | Retains only the 4-line `jest.mock('./picoOfficeIngest', () => ({ ingestComposerUpload: jest.fn().mockResolvedValue(null) }))` block; Pico test moved to `process.picoIngest.spec.js`. Mock is required because upstream upload tests use fake file paths that would otherwise reach `picoOfficeIngest` and fail. | `api/server/services/Files/process.picoIngest.spec.js` | Keep the minimal mock if upstream specs still exercise fake upload paths. |
+| `api/server/services/AuthService.js` | `setAuthTokens` accepts optional `{ sameSite: 'lax' \| 'strict' }` and uses it for `refreshToken` / `token_provider` cookies (`+8/-3`). Source-locked by `tests/unit/test_edu_sso_firsthop.py` (`options.sameSite === 'lax' ? 'lax' : 'strict'`). | — (in place) | `api/server/services/AuthService.js` — keep the SameSite option and default `strict`. |
+| `api/server/controllers/agents/steer.js` | On `202`, calls `forwardPicoSteers(req.body.conversationId)` after sending the queued response. | `api/server/services/picoSteer.js` | `api/server/controllers/agents/steer.js` — keep the 202 forward hook. |
+| `api/server/index.js` | Seeds the Pico demo user, mounts `picoChatSizeLimit` on `/api/agents/chat` and `/api/ask`, mounts `/api/pico` and `/p` public root. | `api/server/services/picoSeedDemoUser.js`, `api/server/middleware/picoChatSizeLimit.js`, `api/server/routes/pico.js` | `api/server/index.js` — preserve Pico startup seed, size-limit mount and routes. |
+| `api/server/routes/auth.js` | Adds public `GET /edu-sso` route via `eduSsoController`. | `api/server/routes/eduSso.js` | `api/server/routes/auth.js` — keep the public SSO first-hop route. |
+| `api/server/routes/index.js` | Re-exports `pico` routes module. | `api/server/routes/pico.js` | `api/server/routes/index.js` — keep the `pico` export. |
+| `api/server/utils/fallback.js` | Expands static-asset extension list to document/archive/media suffixes so stale attachment URLs 404 instead of returning SPA `index.html`. | — (in place) | `api/server/utils/fallback.js` — preserve the extended 404 extension list. |
+| `packages/api/src/utils/env.ts` | Imports `picoMembershipFields` / `replacePicoMembershipPlaceholder` and re-exports `picoMembershipFromUser` for compatibility; `createSafeUser` keeps validated `eduId`/`eduSchoolId`, `processSingleValue` resolves `{{PICO_MEMBERSHIP_ID}}` (`+18/-4`). | `packages/api/src/utils/picoMembership.ts` | `packages/api/src/utils/env.ts` — keep the re-export and safe-user/placeholder hooks. |
+| `packages/api/src/endpoints/openai/llm.ts` | Strips `pico_plan` from constructor options and forwards it only through `modelKwargs` when `true` (`+11/-1`). | — (in place) | `packages/api/src/endpoints/openai/llm.ts` — keep `pico_plan` as extra-body model kwarg. |
+| `packages/api/src/utils/files.ts` | Adds Chinese Pico ledger error phrases to `USER_FACING_UPLOAD_ERRORS` (`+4/-0`). | `api/server/services/Files/picoOfficeIngest.js` (message producer) | `packages/api/src/utils/files.ts` — keep Pico ledger error phrases user-facing. |
+| `packages/data-provider/src/createPayload.ts` | Imports `picoSkillMarker` from `./picoSkillMarker` and prepends the marker to string payload text (`+5/-0`); 19-line helper moved out. | `packages/data-provider/src/picoSkillMarker.ts` | `packages/data-provider/src/createPayload.ts` — keep the marker import and prepend call. |
+| `packages/data-provider/src/config.ts` | Adds `'pico'` to `visionModels` (`+1/-0`). | — (in place) | `packages/data-provider/src/config.ts` — keep `pico` recognized as vision model. |
+| `packages/data-provider/src/schemas.ts` | Adds `pico_plan` to `tConversationSchema`, `tQueryParamsSchema` and `openAIBaseSchema` (`+5/-0`). | — (in place) | `packages/data-provider/src/schemas.ts` — keep `pico_plan` optional turn-scoped flag. |
+| `packages/data-schemas/src/schema/user.ts` | Adds `eduId` / `eduSchoolId` fields and partial unique index on `eduId` (`+11/-0`). | — (in place) | `packages/data-schemas/src/schema/user.ts` — keep Pico SSO tenant keys/index. |
+| `packages/data-schemas/src/types/user.ts` | Adds `eduId?: string` / `eduSchoolId?: string` to `IUser` (`+2/-0`). | — (in place) | `packages/data-schemas/src/types/user.ts` — keep the interface fields. |
+| `packages/client/src/components/DataTable/DataTable.tsx` | Adds optional `manualSorting` / `emptyState`, client-side sorted row model and `TableDataRow` choice (`+15/-9`). | — (in place) | `packages/client/src/components/DataTable/DataTable.tsx` — preserve manualSorting/emptyState behavior. |
+| `packages/client/src/components/DataTable/DataTable.types.ts` | Adds optional `manualSorting` / `emptyState` props (`+2/-0`). | — (in place) | `packages/client/src/components/DataTable/DataTable.types.ts` — keep the optional props. |
+| `packages/client/src/components/DataTable/DataTableComponents.tsx` | Exports `TableDataRow` alongside `MemoizedTableRow` (`+2/-2`). | — (in place) | `packages/client/src/components/DataTable/DataTableComponents.tsx` — keep the exported non-memo row. |
+| `packages/client/src/components/DropdownPopup.tsx` | Adds `data-testid={item.id}` on menu items (`+1/-0`). | — (in place) | `packages/client/src/components/DropdownPopup.tsx` — keep the test-id hook. |
+| `packages/client/src/components/index.ts` | Exports `DataTable as DataTableV2` and `TableColumn` (`+1/-0`). | — (in place) | `packages/client/src/components/index.ts` — keep the `DataTableV2` export. |
+| `.env.example` | Defaults `MONGO_URI` port to `27117` (`+1/-1`) to match the Pico compose service port. | — (in place) | `.env.example` — keep the Pico compose default port. |
+| `package.json` | Adds Pico runtime dependencies (`@opentelemetry/sdk-node`, `@react-spring/web`, `react-window`, `winston-daily-rotate-file`) (`+6/-0`). | — (in place) | `package.json` — preserve the runtime dependencies (lockfiles untouched in 1a). |
+| `client/package.json` | Adds `@vitejs/plugin-legacy` and pins `vite` to `~8.1.6` (`+2/-1`). | — (in place) | `client/package.json` — preserve the legacy build dependencies (lockfiles untouched in 1a). |
+
+### 3. Pico-owned files in this area (not upstream)
+
+- `api/server/services/picoSteer.js` — owns `forwardSteersToPico` and `runPicoSteerStream` (steer forwarder + stream register/unregister) alongside the existing steer helpers.
+- `api/server/services/Files/picoOfficeIngest.js` — owns `ingestComposerUpload` alongside ledger ingest; upstream `process.js` only calls the exported helper.
+- `packages/api/src/utils/picoMembership.ts` — `picoMembershipFromUser`, `picoMembershipFields` and `replacePicoMembershipPlaceholder`; `env.ts` re-exports `picoMembershipFromUser` for compatibility.
+- `packages/data-provider/src/picoSkillMarker.ts` — `picoSkillMarker` manual-skill marker builder moved out of `createPayload.ts`.
+- Tests: `api/server/services/AuthService.picoSso.spec.js`, `api/server/services/Files/process.picoIngest.spec.js`, `packages/api/src/utils/picoMembership.spec.ts`, `packages/api/src/endpoints/openai/llm.picoPlan.spec.ts`, `packages/api/src/utils/picoUploadErrors.spec.ts`, `packages/data-provider/specs/picoSkillMarker.spec.ts`, `e2e/specs/mock/pico-conversation-menu.spec.ts`.
+
+### 4. Audit notes
+
+- **Duplicate `picoChatSizeLimit` mount**: `api/server/index.js` already mounts `picoChatSizeLimit` on `/api/agents/chat` and `/api/ask` before routers; `api/server/routes/agents/chat.js` mounted the same middleware again. The route-local copy was safely removed back to upstream (`0/0`) while the server-level mount remains.
+- **`process.spec.js` minimal mock**: upstream tests pass fake upload paths; without mocking `picoOfficeIngest.ingestComposerUpload`, those paths would reach ledger ingest and fail. The 4-line mock is kept in the upstream spec; the Pico test lives in `process.picoIngest.spec.js`.
+- **`AuthService.js` source lock**: `tests/unit/test_edu_sso_firsthop.py` pins the literal `options.sameSite === 'lax' ? 'lax' : 'strict'`; the implementation stays upstream-adjacent in place.

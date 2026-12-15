@@ -9,6 +9,7 @@
  * the stock run-end path sends it as the next message. Same process only.
  */
 const { logger } = require('@librechat/data-schemas');
+const { EModelEndpoint } = require('librechat-data-provider');
 const {
   picoBase,
   picoKey,
@@ -101,4 +102,46 @@ async function deliverQueuedSteers({ steering, streamId, jobCreatedAt, post, app
   }
 }
 
-module.exports = { registerPicoSteer, forwardPicoSteers, postPicoSteer, deliverQueuedSteers };
+/**
+ * pico#1318: hand queued steers straight to the running pico turn (Pi takes
+ * each after its running step); the steer part lands inline as with the
+ * stock drain. Serialized so two quick steers keep their order.
+ */
+function forwardSteersToPico(client, streamId, steering) {
+  const step = () =>
+    deliverQueuedSteers({
+      steering,
+      streamId,
+      jobCreatedAt: client.jobCreatedAt,
+      post: (text) =>
+        postPicoSteer({ req: client.options.req, conversationId: client.conversationId, text }),
+      apply: (item) => client.applySteerPart(streamId, item),
+    });
+  client.picoSteerChain = (client.picoSteerChain ?? Promise.resolve()).then(step, step);
+  return client.picoSteerChain;
+}
+
+/**
+ * Register the pico steer forwarder for the duration of a pico (OpenAI
+ * provider) processStream call; always unregister on return or throw.
+ */
+async function runPicoSteerStream(client, streamId, steering, run) {
+  const unregister =
+    streamId && client.options.agent?.provider === EModelEndpoint.openAI
+      ? registerPicoSteer(streamId, () => forwardSteersToPico(client, streamId, steering))
+      : () => {};
+  try {
+    return await run();
+  } finally {
+    unregister();
+  }
+}
+
+module.exports = {
+  registerPicoSteer,
+  forwardPicoSteers,
+  postPicoSteer,
+  deliverQueuedSteers,
+  forwardSteersToPico,
+  runPicoSteerStream,
+};
