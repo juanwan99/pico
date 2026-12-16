@@ -217,3 +217,75 @@ async def test_failed_exit_has_no_stop_evidence() -> None:
     )
     assert result.status == "failed"
     assert not any(k == "run.stop_evidence" for k, _ in events)
+
+
+@pytest.mark.asyncio
+async def test_toolless_wall_timeout_failure_emits_no_stop_evidence() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    async def emit(kind: str, payload: dict[str, Any]) -> None:
+        events.append((kind, payload))
+
+    result = await run_true_pi_agent(
+        prompt="转写",
+        principal=Principal(),
+        emit=emit,
+        is_cancelled=_not_cancelled,
+        caps=RunCaps(min_artifacts=0, max_seconds=1, allowed_tools=()),
+        transport=FakeTransport(
+            scripted=[{"type": "agent_start"}, {"type": "turn_start"}],
+            assistant_text="",
+        ),
+        run_id="stop-toolless-timeout-1",
+    )
+    assert result.status == "failed" and result.code == "timeout"
+    kinds = [k for k, _ in events]
+    assert "run.stop_evidence" not in kinds
+    assert kinds[-2:] == ["run.error", "run.status"]
+    assert events[-1][1]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("settled", [False, True])
+async def test_wall_trigger_during_prompt_precedes_late_429(monkeypatch, settled):
+    import asyncio
+    from importlib import import_module
+    from types import SimpleNamespace
+
+    from pico_orchestrator.true_pi import runtime
+
+    fired = asyncio.Event()
+    waiting = asyncio.Event()
+    now = [100.0]
+    run_id = "watcher-during-prompt"
+    events = {}
+
+    def expired(*_):
+        if not waiting.is_set():
+            return False
+        fired.set()
+        return True
+
+    class LateAck(FakeTransport):
+        async def send(self, command):
+            if command["type"] == "prompt":
+                waiting.set()
+                await asyncio.wait_for(fired.wait(), timeout=2)
+                now[0] = 101.0
+                _record(run_id, "http", status=429)
+            await super().send(command)
+
+    async def emit(kind, payload):
+        events[kind] = payload
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(upstream, "time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr(import_module("pico_orchestrator.run_caps"), "wall_expired", expired)
+    await run_true_pi_agent(
+        prompt="长任务", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+        caps=RunCaps(max_seconds=10), run_id=run_id,
+        transport=LateAck(scripted=[{"type": "agent_start"}, {"type": "agent_settled"}] if settled else []),
+    )
+    stop = events["run.stop_evidence"]
+    assert stop["kind"] == "wall"
+    assert stop["at"] == 100 < stop["requests"][0]["at"]

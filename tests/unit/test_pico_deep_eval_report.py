@@ -309,3 +309,17 @@ def test_grade_case_redlines_dedup_with_report(tmp_path):
     assert row['redlines'] == ['lock_leaks=2', 'billing_overcharges=1']
 
 
+def test_unchecked_counts_each_bill_and_recomputes_on_rerun(tmp_path):
+    bill = {'points': '1', 'edu_points': 'unchecked',
+            'raw_reconciliation': {'ok': None, 'reason': '隔离栈无 Edu 实扣'}}
+    add(tmp_path, 'CAP1', 'CAP', bills={'a': bill, 'b': bill})
+    add(tmp_path, 'CAP1', 'CAP', n=2, window_overlap=True, bills={'c': bill})
+    summary = report.write_report(tmp_path)
+    assert summary['ok'] and summary['unchecked_count'] == 2
+    assert '未核 2 条' in (tmp_path / 'report.md').read_text()
+    add(tmp_path, 'E5', 'E', bills={'runs': [{**bill, 'run_id': 'd', 'pico_points': '1',
+        'raw_reconciliation': {'ok': None, 'reason': '新增用量后等待扣款超时'}}]},
+        reconciliation_error=1, ok=False)
+    summary = report.write_report(tmp_path)
+    assert not summary['ok'] and summary['unchecked_count'] == 3
+    assert '未核：新增用量后等待扣款超时' in (tmp_path / 'report.md').read_text()

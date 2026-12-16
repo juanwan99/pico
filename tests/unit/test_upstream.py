@@ -388,12 +388,12 @@ async def test_pi_resumes_after_relay_outage_with_an_empty_spare_pool(
     # outage clock by whatever delay the run asks for between prompts.
     real_wait = asyncio.wait
 
-    async def wait(tasks, *, timeout=None):
+    async def wait(tasks, *, timeout=None, **kwargs):
         nonlocal elapsed
         if timeout is not None and timeout > runtime._QUEUE_CANCEL_POLL:
             elapsed += timeout
             return await real_wait(tasks, timeout=0)
-        return await real_wait(tasks, timeout=timeout)
+        return await real_wait(tasks, timeout=timeout, **kwargs)
 
     class InterruptedStream(httpx.AsyncByteStream):
         async def __aiter__(self):
@@ -993,3 +993,56 @@ async def test_llm_request_ledger_keeps_wall_mono_and_outcomes() -> None:
         assert upstream.llm_requests("run-ledger") == []
     finally:
         upstream.reset()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 504])
+@pytest.mark.parametrize("hop", ["pi_step", "pi_pass"])
+async def test_stop_snapshot_closes_proxy_dispatch(monkeypatch, status, hop):
+    from app import ws_proxy_router as proxy
+    from pico_orchestrator.true_pi.runtime import _emit_stop_evidence
+
+    run_id = "stop-retry"
+    first = asyncio.Event()
+    disconnect = asyncio.Event()
+    evidence = {}
+
+    async def handler(_req, n):
+        if n == 1:
+            first.set()
+            if hop == "pi_pass":
+                await disconnect.wait()
+        return httpx.Response(status, headers={"retry-after": "0.05"})
+
+    async def emit(_kind, payload):
+        evidence.update(payload)
+
+    async def receive():
+        await disconnect.wait()
+        return {"type": "http.disconnect"}
+
+    async def post():
+        outer = run_id if hop == "pi_step" else None
+        return await proxy._stream(
+            "POST", "http://relay/v1/responses", {}, b"{}",
+            request=SimpleNamespace(is_disconnected=lambda: asyncio.sleep(0, result=False),
+                                    receive=receive),
+            call=upstream.Call(hop, run_id=outer, budget=2 if outer else 1),
+            key="relay", run_id=outer, bill_run=run_id,
+        )
+
+    hits = _upstream(monkeypatch, handler)
+    pending = asyncio.create_task(post())
+    await asyncio.wait_for(first.wait(), timeout=2)
+    try:
+        await _emit_stop_evidence(emit, run_id=run_id, kind="spend", at=1.0, tag={})
+        assert upstream.run_state(run_id).llm_started_at is None
+        response = await asyncio.wait_for(pending, timeout=2)
+        assert response.status_code == 499
+        assert (await post()).status_code == 499
+        assert evidence["requests"] == upstream.llm_requests(run_id)
+        assert len(hits) == 1
+        assert (await _proxy_step("other-run"))[0] == status
+    finally:
+        disconnect.set()
+        await pending

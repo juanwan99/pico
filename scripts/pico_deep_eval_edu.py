@@ -119,8 +119,22 @@ def _points(value):
 def billing_violation(record, pico_points, edu_points):
     if record['run']['status'] != 'failed':
         return False
-    p, d = _points(pico_points), _points(edu_points)
-    return 'unknown' in (p, d) or any(Decimal(v) != 0 for v in (p, d))
+    values = [pico_points] if edu_points == 'unchecked' else [pico_points, edu_points]
+    return any(v == 'unknown' or Decimal(v) != 0 for v in map(_points, values))
+
+
+def unchecked(reason):
+    return {'edu_points': 'unchecked', 'raw_reconciliation': {'ok': None, 'reason': reason}}
+
+
+class LedgerPollError(RuntimeError):
+    """A later probe failed after this poll read debits or refreshed usage."""
+
+    def __init__(self, error, rows, refreshed):
+        self.error_type = type(error).__name__
+        super().__init__(self.error_type)
+        self.rows = rows
+        self.refreshed = refreshed
 
 
 def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_ledger_fn,
@@ -128,26 +142,34 @@ def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_le
     runs = []; errors = [] if errors is None else errors
     for rid in run_ids:
         row = {'case_id': case['id'], 'run_id': rid, 'status': run_statuses[rid]}
-        for side, fn in [('pico', pico_billing_fn), ('edu', edu_ledger_fn)]:
+        for side, fn, key, read_rows in (
+                ('pico', pico_billing_fn, 'pico_events', raw_events_fn),
+                ('edu', edu_ledger_fn, 'edu_rows', raw_rows_fn)):
+            row[key] = None
             try:
                 result = fn(rid, **({'status': row['status']} if side == 'pico' else {}))
+                if side == 'edu' and isinstance(result, dict):
+                    if 'pico_events' in result:
+                        row.update(pico_events=result['pico_events'],
+                                   pico_points=_points(result['pico_points']))
+                    if result.get('points') == 'unchecked':
+                        row.update(unchecked(result['reason']), edu_rows=result['edu_rows'])
+                        continue
                 row[f'{side}_points'] = _points(result)
-                if isinstance(result, dict):
-                    if side == 'pico' and 'pico_events' in result:
-                        row['pico_events'] = result['pico_events']
-                    if side == 'edu' and 'edu_rows' in result:
-                        row['edu_rows'] = result['edu_rows']
-            except Exception as exc:  # noqa: BLE001 — retain this row, mark unknown and preserve safe failure type
-                row[f'{side}_points'] = 'unknown'; errors.append(f'{rid}:{side}:{type(exc).__name__}')
-        if 'pico_events' in row and 'edu_rows' in row:
-            row['raw_reconciliation'] = raw_reconciliation(row['pico_events'], row['edu_rows'])
-        if raw_events_fn is not None and raw_rows_fn is not None:
-            pico_events = raw_events_fn(rid)
-            edu_rows = raw_rows_fn(rid)
-            if pico_events is not None or edu_rows is not None:
-                row['pico_events'] = pico_events
-                row['edu_rows'] = edu_rows
-                row['raw_reconciliation'] = raw_reconciliation(pico_events, edu_rows)
+                if isinstance(result, dict) and key in result:
+                    row[key] = result[key]
+                elif read_rows is not None and row[f'{side}_points'] != 'unknown':
+                    row[key] = read_rows(rid)
+            except LedgerPollError as exc:
+                row.update(edu_points='unknown', edu_rows=exc.rows, **exc.refreshed,
+                           raw_reconciliation={'ok': False, 'error': exc.error_type})
+                errors.append(f'{rid}:edu:{exc.error_type}')
+            except Exception as exc:  # noqa: BLE001 — retain failure type without credentials
+                row[f'{side}_points'] = 'unknown'
+                errors.append(f'{rid}:{side}:{type(exc).__name__}')
+        if 'raw_reconciliation' not in row:
+            row['raw_reconciliation'] = raw_reconciliation(
+                row.get('pico_events'), row.get('edu_rows'))
         runs.append(row)
     return {'case_id': case['id'], 'runs': runs}
 
@@ -166,16 +188,8 @@ def _is_free_sandbox_event(event):
     return event.get('kind') == 'sandbox' and event.get('points') is None
 
 
-def raw_reconciliation(pico_events, edu_rows):
-    """Independent raw usage reconciliation: ID multiset + Decimal totals (#1662).
-
-    Missing rows, extra/duplicate rows, duplicate event IDs, unknown values and
-    non-finite numbers all fail closed. Free sandbox events may have no Edu
-    debit row (0-point contract); every other raw event must appear once.
-    """
-    if not isinstance(pico_events, list) or not isinstance(edu_rows, list):
-        return {'ok': False, 'error': 'missing raw ledger rows', 'pico_total': None,
-                'edu_total': None, 'pico_event_ids': [], 'edu_row_ids': []}
+def pico_usage(pico_events):
+    """Validate raw usage independently of wallet availability."""
     errors = []
     events_by_id = {}
     required_ids = set()
@@ -212,6 +226,20 @@ def raw_reconciliation(pico_events, edu_rows):
         pico_total += amount
         if amount > 0:
             required_ids.add(event_id)
+    return pico_total, errors, events_by_id, required_ids, pico_ids
+
+
+def raw_reconciliation(pico_events, edu_rows):
+    """Independent raw usage reconciliation: event IDs, individual amounts and Decimal totals (#1662).
+
+    Missing rows, extra/duplicate rows, duplicate event IDs, unknown values and
+    non-finite numbers all fail closed. Free sandbox events may have no Edu
+    debit row (0-point contract); every other raw event must appear once.
+    """
+    if not isinstance(pico_events, list) or not isinstance(edu_rows, list):
+        return {'ok': False, 'error': 'missing raw ledger rows', 'pico_total': None,
+                'edu_total': None, 'pico_event_ids': [], 'edu_row_ids': []}
+    pico_total, errors, events_by_id, required_ids, pico_ids = pico_usage(pico_events)
     edu_ids = []
     edu_seen = set()
     edu_total = Decimal(0)
@@ -237,6 +265,10 @@ def raw_reconciliation(pico_events, edu_rows):
         if amount is None:
             errors.append(f'invalid edu points {event_id}')
             continue
+        if event is not None:
+            expected = Decimal(0) if _is_free_sandbox_event(event) else _raw_amount(event['points'])
+            if amount != expected:
+                errors.append(f'amount mismatch {event_id}')
         edu_total += amount
     for event_id in sorted(required_ids):
         if event_id not in edu_seen:
@@ -271,25 +303,41 @@ def _stopped_run_events(client, run_id):
 
 
 def reconcile_e_batch(batch_dir, current_runs, out_artifacts_dir, e):
-    runs = [r for path in sorted(Path(batch_dir).glob('runs/E*/r*-*/billing.json'))
-            for r in json.loads(path.read_text())['runs']] + list(current_runs)
-    errors = len({f'E{i}' for i in range(1, 9)} - {r['case_id'] for r in runs})
+    def missing_runs(case_id, evidence, rows):
+        expected = set(evidence.get('run_ids', []))
+        if evidence.get('stopped_run_id'):
+            expected.add(evidence['stopped_run_id'])
+        return len(expected - {r['run_id'] for r in rows if r['case_id'] == case_id})
+
+    runs = list(current_runs)
+    errors = missing_runs('E8', e, runs)
+    for folder in sorted(Path(batch_dir).glob('runs/E*/r*-*')):
+        billing, evidence = folder / 'billing.json', folder / 'evidence.json'
+        rows = json.loads(billing.read_text())['runs'] if billing.exists() else []
+        if evidence.exists():
+            errors += missing_runs(folder.parent.name, json.loads(evidence.read_text()), rows)
+        runs.extend(rows)
+    errors += len({f'E{i}' for i in range(1, 9)} - {r['case_id'] for r in runs})
     Path(out_artifacts_dir).mkdir(parents=True, exist_ok=True)
     with (Path(out_artifacts_dir) / 'reconciliation.csv').open('w', encoding='utf-8', newline='') as stream:
         writer = csv.DictWriter(stream, fieldnames=['case_id', 'run_id', 'status', 'pico_points', 'edu_points', 'match'])
         writer.writeheader()
         for r in sorted(runs, key=lambda r: (r['case_id'], r['run_id'])):
+            if r.get('edu_points') == 'unchecked':
+                errors += 1
+                writer.writerow({key: r[key] for key in writer.fieldnames if key != 'match'}
+                                | {'match': 'unchecked'})
+                continue
             p, d = [_points(None if r.get('tokens_unknown') else r.get(f'{side}_points')) for side in ('pico', 'edu')]
             known = 'unknown' not in (p, d)
             overcharge = billing_violation({'run': r}, p, d)
             if overcharge: e['billing_overcharges'] = 1
-            if 'pico_events' in r or 'edu_rows' in r:
-                raw = raw_reconciliation(r.get('pico_events'), r.get('edu_rows'))
-                r['raw_reconciliation'] = raw
-            else:
-                raw = r.get('raw_reconciliation')
-            raw_ok = True if raw is None else bool(
+            raw = raw_reconciliation(r.get('pico_events'), r.get('edu_rows'))
+            r['raw_reconciliation'] = raw
+            raw_ok = bool(
                 isinstance(raw, dict) and raw.get('ok')
+                and _raw_amount(raw.get('pico_total')) is not None
+                and _raw_amount(raw.get('edu_total')) is not None
                 and _raw_amount(raw.get('pico_total')) == _raw_amount(p)
                 and _raw_amount(raw.get('edu_total')) == _raw_amount(d))
             match = known and Decimal(p) == Decimal(d) and not overcharge and raw_ok
@@ -377,7 +425,7 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
                 if billing_violation({'run': row}, row['pico_points'], row['edu_points']):
                     e['billing_overcharges'] = 1
                 raw = row.get('raw_reconciliation')
-                if isinstance(raw, dict) and not raw.get('ok'):
+                if not raw['ok'] or 'unknown' in (row['pico_points'], row['edu_points']):
                     e['reconciliation_error'] = max(e.get('reconciliation_error', 0), 1)
             if case['id'] == 'E5' and e.get('stopped_run_id'):
                 from pico_deep_eval_special import stop_evidence_check
@@ -395,11 +443,8 @@ def execute_edu_case(case, round_no, batch, meta, clock, stop, seed, *, edu_conf
             if not e['evidence_artifacts_present']: grade.setdefault('reliability_failures', []).append('executor evidence artifacts missing')
         except Exception as exc: e.update(crashes=1, error_message=e.get('error_message', '') + '; final evidence:' + type(exc).__name__)  # noqa: BLE001 — retained failure, no fake pass
         e['ended_at'] = clock().isoformat(); e['window_overlap'] = cli.is_window_overlap(clock(), meta)
-        stop_ok = (case['id'] != 'E5'
-                   or (e.get('stop_evidence_ok') is True and e.get('model_calls_after_stop') == 0))
         grade['ok'] = bool(grade['ok'] and e.get('evidence_artifacts_present') and not any(
-            e.get(k) for k in ('window_overlap', 'crashes', 'billing_overcharges', 'reconciliation_error'))
-            and stop_ok)
+            e.get(k) for k in ('window_overlap', 'crashes', 'billing_overcharges', 'reconciliation_error')))
         for name, value in [('evidence', e), ('billing', bills), ('grade', grade), ('observations', {})]:
             _json(out / f'{name}.json', value)
     return {'ok': grade['ok'], 'out': str(out)}

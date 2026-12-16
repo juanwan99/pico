@@ -78,40 +78,52 @@ async def _wait_disconnect(request: Request) -> None:
 
 
 async def _await_or_disconnect(
-    request: Request,
+    request: Request | None,
     coro: Coroutine[Any, Any, Any],
     on_discard: Callable[[Any], Awaitable[None]],
+    run: upstream.RunState | None = None,
 ) -> tuple[bool, Any]:
     try:
-        disconnected = await request.is_disconnected()
+        disconnected = request is not None and await request.is_disconnected()
     except BaseException:
         coro.close()
         raise
-    if disconnected:
+    if disconnected or (run is not None and run.proxy_tasks is None):
         coro.close()
         return False, None
-    disc = asyncio.create_task(_wait_disconnect(request))
+    disc = asyncio.create_task(_wait_disconnect(request)) if request is not None else None
     work = asyncio.create_task(coro)
+    tasks = {work, disc} if disc is not None else {work}
+    pending = run.proxy_tasks if run is not None else None
+    if pending is not None:
+        pending.add(work)
     try:
-        done, _ = await asyncio.wait({work, disc}, return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
         if work in done and disc not in done:
-            disc.cancel()
-            await asyncio.gather(disc, return_exceptions=True)
+            if disc is not None:
+                disc.cancel()
+                await asyncio.gather(disc, return_exceptions=True)
+            if work.cancelled() and run is not None and run.proxy_tasks is None:
+                return False, None
             return True, work.result()
-        if not work.done():
+        if not work.done() and not work.cancelling():
             work.cancel()
-        await asyncio.gather(work, disc, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         if not work.cancelled() and work.exception() is None:
             await on_discard(work.result())
         return False, None
     except BaseException:
-        disc.cancel()
-        if not work.done():
+        if disc is not None:
+            disc.cancel()
+        if not work.done() and not work.cancelling():
             work.cancel()
-        await asyncio.gather(disc, work, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
         if work.done() and not work.cancelled() and work.exception() is None:
             await on_discard(work.result())
         raise
+    finally:
+        if pending is not None:
+            pending.discard(work)
 
 
 async def _close_upstream(
@@ -238,10 +250,9 @@ async def _stream(
         if run is not None:
             run.relay_failure = None
         race_coro = upstream.race(start, call, relaunch=relaunch)
-        if request is None:
-            ok, raced = True, await race_coro
-        else:
-            ok, raced = await _await_or_disconnect(request, race_coro, _close_opened)
+        # The llm-pass hop also belongs to bill_run when the outer proxy owns the retry.
+        owner = upstream.run_state(bill_run) if method == "POST" else None
+        ok, raced = await _await_or_disconnect(request, race_coro, _close_opened, owner)
     except _Status as exc:
         _done()
         logger.warning("ws-proxy upstream %s after %s attempts", exc.status, call.sent)

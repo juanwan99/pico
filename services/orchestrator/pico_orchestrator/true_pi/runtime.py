@@ -720,7 +720,7 @@ async def _run_true_pi_once(
     limit_warn_task: asyncio.Task[None] | None = None
     unanswered_asks: list[str] = []
     stop = asyncio.Event()
-    timed_out = asyncio.Event()
+    wall_stop_at: float | None = None
     loop = asyncio.get_running_loop()
     started = loop.time()
     timing = TurnTiming(started)
@@ -747,12 +747,17 @@ async def _run_true_pi_once(
     close_later = False
     salvage_failed_attempt: Callable[[], Awaitable[None]] | None = None
 
+    def _wall_stop_time() -> float | None:
+        nonlocal wall_stop_at
+        if wall_stop_at is None and wall_expired(loop.time(), deadline):
+            wall_stop_at = time.time()
+        return wall_stop_at
+
     async def _watcher() -> None:
         while not stop.is_set():
             if await is_cancelled():
                 return
-            if wall_expired(loop.time(), deadline):
-                timed_out.set()
+            if _wall_stop_time() is not None:
                 return
             try:
                 await asyncio.wait_for(stop.wait(), timeout=_CANCEL_POLL)
@@ -1330,9 +1335,9 @@ async def _run_true_pi_once(
             started = loop.time()
             deadline = wall_deadline(started, int(getattr(caps, "max_seconds", 0) or 0))
             last_progress_wall = fuse_from = started
-            if timed_out.is_set():
+            if wall_stop_at is not None:
                 # The watcher fired on the old deadline while in line.
-                timed_out.clear()
+                wall_stop_at = None
                 watcher = asyncio.create_task(_watcher())
         await emit(
             "run.model",
@@ -1453,6 +1458,16 @@ async def _run_true_pi_once(
                 else:
                     await _send_abort()
 
+        async def _finish_wall_stop(stop_at: float) -> RunResult:
+            await _abort_run(closing=True, code="wall.stop")
+            await salvage_outputs()
+            if not toolless:
+                await _emit_stop_evidence(emit, run_id=rid, kind="wall", at=stop_at, tag=tag)
+            return await _wall_stop(
+                emit, toolless=toolless, caps=caps, state=state,
+                unanswered_asks=unanswered_asks, principal=principal, tag=tag,
+            )
+
         async def _finish_spend_stop() -> RunResult:
             stop_at = spend_stop_at if spend_stop_at is not None else time.time()
             await _abort_run(closing=True, code="spend.stop")
@@ -1509,7 +1524,7 @@ async def _run_true_pi_once(
                     # Cancellation is already enforced by the main loop + _watcher.
                     if event.type == "message_update":
                         continue
-                    if stop.is_set() or timed_out.is_set() or await is_cancelled():
+                    if stop.is_set() or wall_stop_at is not None or await is_cancelled():
                         break
                     prev_tool_oks = state.tool_oks
                     if live is not None and event.type == "message_start":
@@ -1638,22 +1653,8 @@ async def _run_true_pi_once(
                         )
                         await emit("run.status", cancelled_status(**tag))
                         return _result("cancelled", state, principal=principal)
-                    if timed_out.is_set() or wall_expired(loop.time(), deadline):
-                        stop_at = time.time()
-                        await _abort_run(closing=True, code="wall.stop")
-                        await salvage_outputs()
-                        await _emit_stop_evidence(
-                            emit, run_id=rid, kind="wall", at=stop_at, tag=tag
-                        )
-                        return await _wall_stop(
-                            emit,
-                            toolless=toolless,
-                            caps=caps,
-                            state=state,
-                            unanswered_asks=unanswered_asks,
-                            principal=principal,
-                            tag=tag,
-                        )
+                    if (stop_at := _wall_stop_time()) is not None:
+                        return await _finish_wall_stop(stop_at)
                     if spend_tripped or await _spend_exceeded():
                         spend_tripped = True
                         spend_stop_at = spend_stop_at if spend_stop_at is not None else time.time()
@@ -1923,11 +1924,7 @@ async def _run_true_pi_once(
                 if wait_s is not None:
                     # The watcher finishes on cancellation or the run deadline.
                     await asyncio.wait({watcher}, timeout=wait_s)
-                    if (
-                        await is_cancelled()
-                        or timed_out.is_set()
-                        or wall_expired(loop.time(), deadline)
-                    ):
+                    if await is_cancelled() or _wall_stop_time() is not None:
                         break
                     resume_waited += wait_s
                     last_progress_wall = fuse_from = loop.time()
@@ -1952,7 +1949,7 @@ async def _run_true_pi_once(
             if (
                 can_enter_workspace and tool_server is not None and tool_server.workspace_requested
                 and state.settled and not state.provider_error
-                and not timed_out.is_set() and not wall_expired(loop.time(), deadline)
+                and _wall_stop_time() is None
                 and not await is_cancelled() and not await _spend_exceeded()
             ):
                 pending: list[str] = []
@@ -2003,8 +2000,7 @@ async def _run_true_pi_once(
                 and not state.provider_error
                 # pico#1604: a cut reply fails below; checking it would prompt one more round.
                 and state.last_stop != "length"
-                and not timed_out.is_set()
-                and not wall_expired(loop.time(), deadline)
+                and _wall_stop_time() is None
                 and not _hitl_ask_timed_out(transport)
                 and not await is_cancelled()
             )
@@ -2131,22 +2127,8 @@ async def _run_true_pi_once(
             await emit("run.status", cancelled_status(**tag))
             return _result("cancelled", state, principal=principal)
 
-        if timed_out.is_set() or wall_expired(loop.time(), deadline):
-            stop_at = time.time()
-            await _abort_run(closing=True, code="wall.stop")
-            await salvage_outputs()
-            await _emit_stop_evidence(
-                emit, run_id=rid, kind="wall", at=stop_at, tag=tag
-            )
-            return await _wall_stop(
-                emit,
-                toolless=toolless,
-                caps=caps,
-                state=state,
-                unanswered_asks=unanswered_asks,
-                principal=principal,
-                tag=tag,
-            )
+        if (stop_at := _wall_stop_time()) is not None:
+            return await _finish_wall_stop(stop_at)
 
         if not state.settled and not state.started:
             # Stream ended with no agent_start (e.g. process died).
@@ -2773,6 +2755,9 @@ async def _emit_stop_evidence(
     """Independent stop boundary and upstream request ledger for cancel/pause exits (#1662)."""
     from pico_orchestrator import upstream
 
+    run = upstream.run_state(run_id)
+    if run is not None:
+        await run.stop_proxy()
     requests = upstream.llm_requests(run_id)
     await emit(
         "run.stop_evidence",
