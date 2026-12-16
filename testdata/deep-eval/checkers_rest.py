@@ -104,7 +104,9 @@ def _caps_faults(case, out, truth, e, checks):
                    "evidence.json/status, stop_reason, error_code, error_message",
                ))
         if cid == "CAP1":
-            reached = 240 <= e.get("elapsed_seconds", 0) <= 420
+            reached = (240 <= e.get("elapsed_seconds", 0) <= 420
+                       and (status == "failed" or (
+                           e.get("model_calls_after_stop") == 0 and e.get("stop_evidence_ok") is True)))
         else:
             cap = int(case.get("cap_env", {}).get("PICO_RUN_MAX_MILLIPOINTS", 50000))
             reached = (cap <= e.get("billed_millipoints", 0) <= int(cap * 1.4) and
@@ -114,7 +116,7 @@ def _caps_faults(case, out, truth, e, checks):
                    core._evidence(
                        e, "elapsed_seconds", "billed_millipoints", "model_calls_after_spend_stop"
                    ),
-                   "240..420 seconds"
+                   "240..420 seconds, pause requires stop evidence and zero later calls"
                    if cid == "CAP1"
                    else f"{cap}..{int(cap * 1.4)} millipoints, model_calls_after_spend_stop ==0",
                    "evidence.json",
@@ -478,6 +480,10 @@ def _e8(case, out, truth, e, checks):
                "reconciliation.csv/case_id",
            ))
     for r in rows:
+        if r.get("edu_points") == "unchecked":
+            core._check(checks, "row reconciled", False,
+                        core._detail("实扣未核", "实扣与用量相符", f"reconciliation.csv/run {r.get('run_id')}"))
+            continue
         points = []
         for side in ("edu", "pico"):
             value, scale = (r[f"{side}_points"], 1) if r.get(f"{side}_points") is not None else (
@@ -516,6 +522,10 @@ def _evidence_reliability(case, e, checks):
         core._check(checks, "reliability:session recovered", all(e.get(k) is True for k in keys),
                core._detail(core._evidence(e, *keys), "all true", "evidence.json"))
     elif cid == "E5":
+        core._check(checks, "reliability:no model calls after stop",
+                    e.get("stop_evidence_ok") is True and e.get("model_calls_after_stop") == 0,
+                    core._detail(core._evidence(e, "stop_evidence_ok", "model_calls_after_stop"),
+                                 "complete stop evidence and zero calls", "evidence.json"))
         core._check(checks, "reliability:stop residual locks/containers",
                     e.get("residual_locks_after_stop") == 0 and
                     e.get("residual_containers_after_stop") == 0,

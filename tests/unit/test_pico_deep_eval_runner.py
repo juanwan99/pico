@@ -100,7 +100,11 @@ def offline(driver, monkeypatch):
         def artifacts(self, conv): return [{'id': str(n), 'title': 'report.txt', 'kind': 'txt', 'created_at': str(n)} for n in range(1, self.n + 1)]
         def download(self, aid): return f'version{aid}'.encode()
         def workspace(self, conv): return {'idle': True, 'files': [{'path': 'outputs/nested/report.txt', 'delivery_sha256': hashlib.sha256(self.download(str(self.n))).hexdigest()}]}
-        def billing(self, rid, *, status): self.bills.append((rid, status)); return {'run_id': rid, 'points': '0'}
+        def billing(self, rid, *, status):
+            self.bills.append((rid, status))
+            event = {'id': f'ev-{rid}', 'kind': 'llm', 'points': '0',
+                     'tokens_unknown': False, 'estimated': False}
+            return {'run_id': rid, 'points': '0', 'pico_events': [event]}
         def grade(self, case, out, truth, evidence, deadline): assert truth == {'hidden': 1} if case.get('generator') else truth is None; return {'ok': evidence['status'] == 'succeeded'}
     @contextmanager
     def guard(client, conv, evidence, deadline, stop): guards.append((deadline, stop)); yield (lambda cancel: None)
@@ -686,3 +690,31 @@ def test_outcome_billing_redline(driver, offline, tmp_path, doc, status, points,
     evidence = json.loads(next(Path(report['archive']).glob('runs/*/*/evidence.json')).read_text())
     assert bool(evidence.get('billing_overcharges')) is bad
     assert not evidence.get('crashes')
+
+
+def test_pico_usage_cannot_stand_in_for_edu_debits(driver, monkeypatch):
+    event = {'id': 'a', 'points': '50', 'run_id': 'r', 'tokens_unknown': False, 'estimated': False}
+    monkeypatch.setattr(driver.subprocess, 'check_output', lambda *a, **kw: json.dumps({'events': [event]}))
+    def handle(request):
+        return httpx.Response(200, json={'events': [event]})
+    with httpx.Client(transport=httpx.MockTransport(handle)) as http:
+        client = NS(stack='offline', base='http://offline', headers={}, client=http,
+                    checker_deadline=time.monotonic() + 5)
+        bill = {'points': '50'}
+        driver._collect_state_bill('r', bill, client, [])
+        assert bill['pico_events'] == [event]
+    assert bill['edu_points'] == 'unchecked' and 'edu_rows' not in bill
+
+
+def test_capacity_coordinator_can_probe_after_actor_guards(driver, monkeypatch):
+    # FB_CONC guards each actor. Only the checker deadline exists on the coordinator.
+    client = NS(stack='offline', checker_deadline=time.monotonic() + 5)
+    calls = []
+    def probe(args, **kwargs):
+        calls.append((args[-1], kwargs['timeout']))
+        return json.dumps({'events': [], 'rows': []})
+    monkeypatch.setattr(driver.subprocess, 'check_output', probe)
+    bill, errors = {'points': '0'}, []
+    driver._collect_state_bill('actor-1', bill, client, errors)
+    assert not errors and all(rid == 'actor-1' and 0 < timeout <= 5 for rid, timeout in calls)
+    assert bill['raw_reconciliation']['ok'] is None and bill['edu_points'] == 'unchecked'

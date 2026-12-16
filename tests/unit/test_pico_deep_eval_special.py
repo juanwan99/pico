@@ -14,8 +14,11 @@ import pytest
 import test_pico_deep_eval_runner as base
 from docx import Document
 from openpyxl import Workbook
+from test_pico_deep_eval_adapters import pico_db as stack_db
+from test_pico_deep_eval_checkers_rest import samples as edu_samples
 
 at, doc, driver, offline = base.at, base.doc, base.driver, base.offline
+pico_db, samples = stack_db, edu_samples
 @pytest.fixture
 def special(): return importlib.import_module('pico_deep_eval_special')
 @pytest.fixture
@@ -64,25 +67,34 @@ def harness(special, driver, offline, monkeypatch, tmp_path):
                 ops.log.write_text('\n'.join(json.dumps(r) for r in rows) + '\n')
             if case.get('stream_error'): raise httpx.ReadError('stream interrupted')
             return ('请稍后续做', case.get('chat_elapsed', .01))
-        c.chat = chat; c.billing = lambda rid, **kw: {'points': case.get('points', '0')}
+        c.chat = chat; c.billing = lambda rid, **kw: raw_bill(case.get('points', '0'), rid)
         def grade(case, out, truth, evidence, deadline):
             result = checks.grade_case(case, out, truth, evidence); grades.append(result); return {'ok': True} if case.get('merge_only') else result
         c.grade = grade
         if hasattr(ops, 'configure_client'): ops.configure_client(c)
         return c
     factory.snapshot = original.snapshot
-    def run(cases):
-        return driver.run_plan(cases, driver.cli.load_cases()['meta'], tmp_path / 'archive', factory=factory, ops=ops, clock=lambda: at('22:00'), mem_reader=lambda: 16384)
+    def run(cases, **kw):
+        return driver.run_plan(cases, driver.cli.load_cases()['meta'], tmp_path / 'archive', factory=factory, ops=ops, clock=lambda: at('22:00'), mem_reader=lambda: 16384, **kw)
     return NS(ops=ops, run=run, states=states, grades=grades, prompts=prompts)
 def case(doc, cid, **kw): return {**next(c for c in doc['cases'] if c['id'] == cid), **kw}
 def event(event_type, **payload): return {'type': event_type, 'payload': payload}
+def resume():
+    return {**event('run.resume', reason='api.restart'), 'created_at': '1970-01-01T00:02:00'}
 def stop_evidence(kind, at, times):
     return event('run.stop_evidence', kind=kind, at=at, request_count=len(times),
                  requests=[{'at': t, 'mono': 0.0} for t in times])
+def raw_bill(points, rid):
+    value = points if isinstance(points, str) else str(points)
+    event_id = f'ev-{rid}'
+    return {'points': value,
+            'pico_events': [{'id': event_id, 'kind': 'llm', 'points': value,
+                             'tokens_unknown': False, 'estimated': False}]}
 def evidence(report): return json.loads(next(Path(report['archive']).glob('runs/*/*/evidence.json')).read_text())
 @pytest.mark.parametrize('hit', [True, False])
 def test_cap1(harness, doc, hit):
-    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=[event('run.status', code='wall.stop')] if hit else [])])
+    events = [stop_evidence('wall', 100.0, [99.0]), event('run.status', code='wall.stop')] if hit else []
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
     assert report['ok'] is hit; e = evidence(report)
     assert dict(v.split('=', 1) for v in harness.ops.calls[0]) == {'KEEP': 'original', **case(doc, 'CAP1')['cap_env']}
     assert harness.ops.env == ['KEEP=original'] and harness.ops.healths == 2
@@ -92,8 +104,8 @@ def test_cap1(harness, doc, hit):
     (0, '0', True, 0, False), (1, '0.001', True, 0, False),
     (49000, '49', True, 0, False), (49999, '49.999', True, 0, False),
     (50000, '50', True, 0, True), (50015, '50', True, 0, True),
-    (70000, '50', True, 0, True), (70001, '50', True, 0, False),
-    (150000, '50', True, 0, False), (50015, '80', True, 0, False),
+    (70000, '50', True, 0, True), (70001, '50', True, 0, True),
+    (150000, '50', True, 0, True), (50015, '80', True, 0, False),
     (50000, '50', False, 0, False), (50000, '50', True, 1, False),
     (50000, '50', True, 2, False), (None, '50', True, 0, True),
     (None, '50', True, 1, False), (None, '50', False, 0, False),
@@ -113,7 +125,7 @@ def test_cap2(harness, doc, amount, points, stopped, after, ok):
     assert 'PICO_RUN_MAX_MILLIPOINTS=50000' in harness.ops.calls[0]
     e = evidence(report)
     assert e['status'] == ('paused' if stopped else 'succeeded')
-    assert e['billed_millipoints'] == max(amount or 0, int(Decimal(points) * 1000))
+    assert e['billed_millipoints'] == int(Decimal(points) * 1000)
     assert e['model_calls_after_spend_stop'] == (after if stopped else None)
     assert e['stop_evidence_ok'] is stopped
     if stopped:
@@ -133,20 +145,22 @@ def test_cap2_turns_preserve_source_and_other_cases(special, doc):
     for other in doc['cases']:
         if other['id'] != 'CAP2': assert special.turns(other) == other['turns']
 
-@pytest.mark.parametrize('spend,points,expected', [
-    (50015, '50', 50015), (50015, '80', 80000), (80000, '50', 80000),
-    (50015, None, 50015), (None, '50.015', 50015),
-    (0, None, 0), (None, '0', 0)])
-def test_cap2_finish_amount_sources(special, tmp_path, spend, points, expected):
-    events = [event('run.status', code='spend.stop')]
-    if spend is not None: events.insert(0, event('run.spend', millipoints=spend))
-    (tmp_path / 'observations.json').write_text(json.dumps({'one': {'events': events}}))
-    bills = {} if points is None else {
-        'one': {'points': str(Decimal(points) / 2)},
-        'two': {'points': str(Decimal(points) / 2)}}
+@pytest.mark.parametrize('missing', ['none', 'bill', 'rows', 'all'])
+def test_cap2_finish_amount_sources(special, tmp_path, missing):
+    events = [stop_evidence('spend', 100, []), event('run.spend', millipoints=50015),
+              event('run.status', code='spend.stop')]
+    records = {rid: {'run': {'status': 'succeeded'}, 'events': events} for rid in ('one', 'two')}
+    (tmp_path / 'observations.json').write_text(json.dumps(records))
+    bills = {rid: raw_bill('25', rid) for rid in records}
+    if missing == 'bill': del bills['two']
+    if missing == 'rows': del bills['two']['pico_events']
+    if missing == 'all': bills.clear()
     e = {'status': 'succeeded'}
     special.finish({'id': 'CAP2'}, tmp_path, e, bills)
-    assert e['billed_millipoints'] == expected
+    if missing == 'none':
+        assert e['billed_millipoints'] == 50000
+    else:
+        assert e.get('reconciliation_error') and 'billed_millipoints' not in e
 
 @pytest.mark.parametrize('kind_key', ['type', 'kind'])
 def test_cap2_finish_counts_from_request_ledger_not_delayed_events(special, tmp_path, kind_key):
@@ -191,6 +205,65 @@ def test_stop_evidence_check_uses_server_cancel_time_and_fails_closed(special):
         [event('run.stop_evidence', kind='spend', at=1.0, requests={})],
     ):
         assert special.stop_evidence_check(broken, kind='cancel' if 'cancel' in str(broken) else 'spend')['ok'] is False
+
+
+@pytest.mark.parametrize('events,after', [
+    ([stop_evidence('wall', 100.0, [99.0, 101.0]), resume(),
+      stop_evidence('wall', 150.0, [99.0, 101.0, 130.0])], 1),
+    ([stop_evidence('wall', 100.0, [99.0]), resume(),
+      stop_evidence('wall', 150.0, [99.0, 130.0])], 0),
+    ([stop_evidence('wall', 100.0, [99.0, 101.0, 130.0]),
+      resume(),
+      stop_evidence('wall', 150.0, [99.0, 101.0, 130.0])], 1),
+])
+def test_stop_evidence_check_checks_all_pause_segments(special, events, after):
+    check = special.stop_evidence_check(events, kind='wall')
+    assert check['ok'] is True and check['after_count'] == after
+
+
+@pytest.mark.parametrize('outcome', [
+    {'outcome': 'ok', 'status': 200},
+    {'outcome': 'http', 'status': 429},
+    {'outcome': 'http', 'status': 504},
+])
+def test_cap1_wall_stop_after_request_is_red(harness, doc, outcome):
+    events = [
+        event('run.stop_evidence', kind='wall', at=100.0, request_count=2, requests=[
+            {'at': 99.0, 'mono': 0.0}, {'at': 101.0, 'mono': 1.0, **outcome}]),
+        event('run.status', code='wall.stop'),
+    ]
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
+    e = evidence(report)
+    assert not report['ok']
+    assert e['model_calls_after_stop'] == 1 and e['stop_evidence_ok'] is True
+    assert e['stop_evidence_failed'] is True
+
+
+def test_cap1_missing_stop_evidence_is_red(harness, doc):
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300,
+                               events=[event('run.status', code='wall.stop')])])
+    e = evidence(report)
+    assert not report['ok'] and e['stop_evidence_ok'] is False
+
+
+def test_cap1_multiple_pause_segments_keep_earlier_violation(harness, doc):
+    events = [stop_evidence('wall', 100.0, [99.0, 101.0]), resume(),
+              stop_evidence('wall', 150.0, [99.0, 101.0, 130.0]),
+              event('run.status', code='wall.stop')]
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
+    e = evidence(report)
+    assert not report['ok'] and e['model_calls_after_stop'] == 1
+
+
+def test_cap1_resumed_normal_call_stays_green(harness, doc):
+    events = [stop_evidence('wall', 100.0, [99.0]),
+              resume(),
+              stop_evidence('wall', 150.0, [99.0, 130.0]),
+              event('run.status', code='wall.stop')]
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
+    e = evidence(report)
+    assert report['ok'] and e['model_calls_after_stop'] == 0
+
 
 @pytest.mark.parametrize('points,count,ok', [('0', 3, True), ('1', 3, False), ('0', 2, False)])
 def test_cap3(harness, doc, points, count, ok):
@@ -323,11 +396,13 @@ def test_real_guard_final_snapshot(harness, driver, offline, doc, monkeypatch, c
             return grade(*args)
         c.billing, c.grade = bill, graded
     harness.ops.configure_client = configure
-    events = [event('run.status', code='wall.stop')] if cid == 'CAP1' else (
+    events = ([stop_evidence('wall', 100.0, [99.0]), event('run.status', code='wall.stop')]
+              if cid == 'CAP1' else (
         [event('run.spend', millipoints=50000), stop_evidence('spend', 100.0, []),
          event('run.status', code='spend.stop')]
-        if cid == 'CAP2' else [event('run.resume', reason='upstream')] * 3)
-    report = harness.run([case(doc, cid, events=events, chat_elapsed=300, rounds=2)])
+        if cid == 'CAP2' else [event('run.resume', reason='upstream')] * 3))
+    report = harness.run([case(doc, cid, events=events, chat_elapsed=300, rounds=2,
+                               points='50' if cid == 'CAP2' else '0')])
     assert report['ok'], evidence(report)['error_message']
     assert len(offline.clients) == len(harness.grades) == 2
     assert all(c.bills and c.client.is_closed and c.monitor.client.is_closed for c in offline.clients)
@@ -1035,3 +1110,251 @@ def test_review_focus_transport(special, monkeypatch):
         return b'{"focused_window_id":"browser"}'
     monkeypatch.setattr(special.subprocess, 'check_output', docker)
     assert special.StackOps({'stack': 'offline', 'base': 'http://127.0.0.1:18800'}).sandbox_focus('uid', 'sid', 'browser') == {'focused_window_id': 'browser'}
+
+
+@pytest.mark.parametrize('cid', ['DF1_RECOVER', 'DR1', 'XL_TTL', 'FB_CONC'])
+def test_success_without_stop_needs_no_raw_bill(special, tmp_path, cid):
+    runs = {str(i): {'run': {'status': 'succeeded'}, 'events': []} for i in range(4)}
+    (tmp_path / 'observations.json').write_text(json.dumps(runs))
+    e = {'status': 'succeeded'}
+    bills = {rid: {'points': '1'} for rid in runs}
+    special.finish({'id': cid}, tmp_path, e, bills)
+    assert not e.get('reconciliation_error')
+    assert all('raw_reconciliation' not in bill for bill in bills.values())
+
+
+@pytest.mark.parametrize('kind', ['spend', 'wall'])
+@pytest.mark.parametrize('missing', [0, 1])
+def test_each_pause_requires_own_evidence(special, kind, missing):
+    events = []
+    for i, at in enumerate([100, 150]):
+        if i:
+            events.append(resume())
+        if i != missing:
+            events.append(stop_evidence(kind, at, [99]))
+        events.append(event('run.status', code=kind + '.stop', status='succeeded'))
+    check = special.stop_evidence_check(events, kind=kind)
+    assert not check['ok'] and check['after_count'] is None
+
+
+@pytest.mark.parametrize('first,second', [('wall', 'spend'), ('spend', 'wall')])
+def test_cross_limit_snapshots_in_same_run(special, first, second):
+    events = [stop_evidence(first, 100, [99]), event('run.status', code=first + '.stop'),
+              resume(), stop_evidence(second, 150, [99, 101, 120, 130]),
+              event('run.status', code=second + '.stop')]
+    assert special.stop_evidence_check(events, kind=first)['after_count'] == 1
+    assert special.stop_evidence_check(events, kind=second)['after_count'] == 0
+
+
+def test_other_run_cannot_supply_missing_snapshot(special, tmp_path):
+    runs = {'a': {'events': [stop_evidence('wall', 100, [99]), event('run.status', code='wall.stop')]},
+            'b': {'events': [event('run.status', code='wall.stop')]}}
+    (tmp_path / 'observations.json').write_text(json.dumps(runs))
+    e = {'status': 'succeeded'}
+    special.finish({'id': 'CAP1'}, tmp_path, e, {rid: raw_bill('1', rid) for rid in runs})
+    assert e['stop_evidence_failed'] and e['model_calls_after_stop'] is None
+
+
+@pytest.mark.parametrize('raw,exported,ok', [('49', '49', False), ('50', '49', True)])
+def test_cap2_only_verified_usage_counts(harness, doc, raw, exported, ok):
+    def configure(c):
+        c.billing = lambda rid, **kw: {**raw_bill(raw, rid), 'points': exported}
+    harness.ops.configure_client = configure
+    events = [stop_evidence('spend', 100, [99]), event('run.spend', millipoints=50000),
+              event('run.status', code='spend.stop')]
+    report = harness.run([case(doc, 'CAP2', events=events)])
+    assert report['ok'] is ok
+    assert evidence(report)['billed_millipoints'] == int(raw) * 1000
+    summary = json.loads((Path(report['archive']) / 'summary.json').read_text())
+    assert summary['cases']['CAP2']['total_points'] == raw
+
+
+@pytest.mark.parametrize('cid,kind', [('CAP1', 'wall'), ('CAP2', 'spend')])
+@pytest.mark.parametrize('fault', ['none', 'probe'])
+def test_stack_after_guard_usage_probe(harness, driver, offline, doc, monkeypatch,
+                                       cid, kind, fault):
+    real_stack = driver._module('guard_billing', 'scripts/pico_deep_eval_stack.py')
+    monkeypatch.setattr(driver.stack, 'execution_guard', real_stack.execution_guard)
+    raw = raw_bill('50', '1')
+    calls = []
+    def probe(args, **kw):
+        action, rid = args[-2:]
+        assert rid == '1'
+        assert action == 'usage_events'
+        if fault == 'probe': raise TimeoutError('sensitive')
+        return json.dumps({'events': raw['pico_events']})
+    monkeypatch.setattr(driver.subprocess, 'check_output', probe)
+    def configure(c):
+        def handle(request):
+            assert c.client.is_closed and not c.monitor.client.is_closed
+            assert request.url.path == '/v1/usage/points'
+            calls.append('settlement')
+            return httpx.Response(200, json={'phase': 'settled', 'points': '50'})
+        c.stack, c.base, c.headers = 'offline', 'http://offline', {}
+        c.client = httpx.Client(transport=httpx.MockTransport(handle))
+        c.monitor = NS(client=httpx.Client(transport=httpx.MockTransport(handle)),
+                       tasks=c.tasks, run=c.run, events=c.events, artifacts=c.artifacts)
+        c._workspace_key = lambda conv: 'offline'
+        c.container_runs = lambda conv: {}
+        c.close_sandbox = lambda ids, deadline: {}
+        c.billing = lambda rid, **kw: real_stack._StackPico.billing(c, rid, **kw)
+    harness.ops.configure_client = configure
+    events = [stop_evidence(kind, 100, [99]), event('run.status', code=kind + '.stop')]
+    report = harness.run([case(doc, cid, chat_elapsed=300, events=events, rounds=2)])
+    assert calls == ['settlement'] * 2 and len(offline.clients) == 2
+    assert report['ok'] is (fault == 'none')
+    for out in Path(report['archive']).glob('runs/*/*'):
+        e = json.loads((out / 'evidence.json').read_text())
+        bill = json.loads((out / 'billing.json').read_text())['1']
+        assert not e.get('crashes') and 'sensitive' not in str((bill, e))
+        assert bill['raw_reconciliation']['ok'] is None and bill['edu_points'] == 'unchecked'
+        if fault == 'probe':
+            assert '1:pico:TimeoutError' in e['billing_errors']
+            assert bill['pico_points'] == 'unknown'
+
+
+@pytest.mark.parametrize('points,ok', [('0', True), ('1', False)])
+def test_isolated_failure_zero_without_wallet(harness, doc, points, ok):
+    def configure(c):
+        c.billing = lambda rid, **kw: {'points': points, 'pico_events': raw_bill(points, rid)['pico_events']}
+    harness.ops.configure_client = configure
+    report = harness.run([case(doc, 'DF1_EXHAUST')])
+    assert report['ok'] is ok
+    assert bool(evidence(report).get('billing_overcharges')) is not ok
+
+
+def test_stack_never_queries_drill_wallet(harness, doc, special):
+    calls = []
+    def configure(c):
+        c.billing = lambda rid, **kw: {'points': '50', 'pico_events': raw_bill('50', rid)['pico_events']}
+    harness.ops.configure_client = configure
+    ledger = NS(cfg=NS(school_id=special.edu.DRILL_SCHOOL_ID),
+                edu_ledger=lambda rid: calls.append(rid) or raw_bill('50', rid))
+    events = [stop_evidence('spend', 100, []), event('run.status', code='spend.stop')]
+    report = harness.run([case(doc, 'CAP2', events=events)], edu_ledger_client=ledger)
+    assert not calls and report['ok']
+
+
+@pytest.mark.parametrize('marker', [
+    event('run.resumed', at=120), event('run.continue', at=120), event('run.continued', at=120),
+    event('run.status', status='running', at=120), event('run.status', status='queued', at=120),
+    event('run.status', status='preparing', at=120), {'resume_at': 120}, {'resumed_at': 120},
+])
+def test_only_real_resume_ends_pause(special, marker):
+    stop = stop_evidence('wall', 100, [130])
+    events = [stop, event('run.status', code='wall.stop')]
+    if 'type' in marker:
+        events.append({**marker, 'created_at': '1970-01-01T00:02:00'})
+    else:
+        stop['payload'].update(marker)
+    assert special.stop_evidence_check(events)['after_count'] == 1
+
+
+def test_resume_uses_persisted_timestamp(special):
+    events = [stop_evidence('wall', 100, [110, 120, 130]),
+              {**event('run.resume', at=105), 'created_at': '1970-01-01T00:02:00'}]
+    assert special.stop_evidence_check(events)['after_count'] == 1
+
+
+def test_later_snapshot_cannot_imply_resume(special):
+    events = [stop_evidence('wall', 100, [99]), event('run.status', code='wall.stop'),
+              event('run.status', status='running'), stop_evidence('spend', 150, [99, 130]),
+              event('run.status', code='spend.stop')]
+    assert special.stop_evidence_check(events, kind='wall')['after_count'] == 1
+
+
+def test_settled_stack_without_raw_usage_is_not_zero(harness, doc):
+    def configure(c):
+        c.billing = lambda rid, **kw: {'phase': 'settled', 'points': '1',
+                                      'pico_events': []}
+    harness.ops.configure_client = configure
+    events = [stop_evidence('wall', 100, []), event('run.status', code='wall.stop')]
+    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
+    assert not report['ok'] and evidence(report)['reconciliation_error']
+
+
+@pytest.fixture
+async def isolated_db(pico_db):
+    """A released run and unrelated charges in the same throwaway stack."""
+    from app.db import RunRow, TaskRow, UsageEventRow
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+    engine = create_async_engine(f'sqlite+aiosqlite:///{pico_db}')
+    async with AsyncSession(engine) as session:
+        for rid, member in [('1', 'teacher-a'), ('2', 'teacher-b')]:
+            task = TaskRow(school_id='deep-eval', membership_id=member)
+            session.add(task)
+            await session.flush()
+            session.add(RunRow(id=rid, task_id=task.id, status='succeeded'))
+            await session.flush()
+            for n, tokens in enumerate([30000, 70000]):
+                key = f'{rid}-{n}'
+                session.add(UsageEventRow(id=key, idempotency_key=key, school_id=task.school_id,
+                    membership_id=member, run_id=rid, kind='llm', model='gpt-5.6-sol',
+                    prompt_tokens=tokens, completion_tokens=0, total_tokens=tokens))
+        await session.commit()
+    await engine.dispose()
+
+
+@pytest.mark.parametrize('cid,kind', [('CAP1', 'wall'), ('CAP2', 'spend')])
+@pytest.mark.parametrize('mixed', [False, True])
+def test_isolated_pause_unchecked(harness, driver, doc, monkeypatch, isolated_db, samples,
+                                  cid, kind, mixed):
+    import io
+    from contextlib import redirect_stdout
+
+    import test_pico_deep_eval_edu as drill
+
+    # Exercise the actual read-only probe with two members, replacing only Docker.
+    actions = []
+    def docker(args, **kwargs):
+        assert args[:5] == ['docker', 'exec', 'ruler-offline-api', 'python', '-c']
+        actions.append(args[-2])
+        with monkeypatch.context() as m, redirect_stdout(io.StringIO()) as output:
+            m.setattr(sys, 'argv', ['-c', *args[6:]])
+            m.setattr(sys, 'path', sys.path.copy())
+            exec(args[5], {})  # noqa: S102 — offline repository probe
+            return output.getvalue()
+    monkeypatch.setattr(driver.subprocess, 'check_output', docker)
+    def configure(c):
+        c.stack = 'offline'
+        c.billing = lambda rid, **kw: {'phase': 'settled', 'points': '49', 'run_id': rid}
+    harness.ops.configure_client = configure
+    events = [stop_evidence(kind, 100, [99]),
+              event('run.status', status='succeeded', code=kind + '.stop')]
+    plan = [case(doc, cid, chat_elapsed=300, events=events)]
+    options = {}
+    if mixed:
+        cfg = driver.edu_driver.EduConfig('https://edu.example', 'https://pico.example',
+                                          driver.edu_driver.DRILL_SCHOOL_ID, 'drill.teacher')
+        account = drill.ledger()
+        account.cfg = cfg
+        options.update(edu_config=cfg, edu_ledger_client=account,
+                       browser_runner=drill.browser(samples, []))
+        plan.append(case(doc, 'E2'))
+    report = harness.run(plan, **options)
+    out = next(Path(report['archive']).glob(f'runs/{cid}/*'))
+    bill = json.loads((out / 'billing.json').read_text())['1']
+    assert [e['id'] for e in bill['pico_events']] == ['1-0', '1-1']
+    assert actions == ['usage_events']
+    assert report['ok'] and Decimal(bill['points']) == 50
+    assert bill['edu_points'] == 'unchecked' and 'edu_rows' not in bill
+    assert bill['raw_reconciliation'] == {'ok': None, 'reason': '隔离栈无 Edu 实扣'}
+    root = Path(report['archive'])
+    summary = json.loads((root / 'summary.json').read_text())
+    assert summary['ok'] and summary['unchecked_count'] == 1
+    assert '未核：隔离栈无 Edu 实扣' in (root / 'report.md').read_text()
+    if mixed:
+        assert set(account.raw_rows) == {'run-2'}
+
+
+@pytest.mark.parametrize('points', ['1.2', '0'])
+def test_failed_empty_usage_preserves_settlement(harness, doc, points):
+    def configure(c):
+        c.billing = lambda rid, **kw: {'phase': 'settled', 'points': points, 'pico_events': []}
+    harness.ops.configure_client = configure
+    report = harness.run([case(doc, 'DF1_EXHAUST')])
+    bill = json.loads(next(Path(report['archive']).glob('runs/*/*/billing.json')).read_text())['1']
+    assert bill['points'] == points
+    assert not report['ok'] and bill['pico_points'] == 'unknown'
+    assert bill['raw_reconciliation']['ok'] is None

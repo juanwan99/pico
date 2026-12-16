@@ -84,7 +84,7 @@ LAW: docs/LAW-NO-SELF-BUILD-THIN-ADAPTER.md
 
 ## 5. 现况缺口
 
-- 常驻 CORE **14 个**（`capability_loading.py` 为真源）。办公写路径只常驻 `sandbox_office_lib` + `read_office_skill`。`generate_*` / `sandbox_pptx_lib` / inspect / verify / edit / render 已从网关拆除（#952），不是 EXTENDED 别名。不要再加调度器 / tool_search。  
+- 常驻 CORE 以 `capability_loading.py` 的 `CORE_VISIBLE_TOOLS` 为真源（文档不抄个数）。办公写路径只常驻 `sandbox_office_lib` + `read_office_skill`。办公文档生成器 `generate_docx/pptx/xlsx_document` / `sandbox_pptx_lib` / inspect / verify / edit / render 已从网关拆除（#952），不是 EXTENDED 别名；生成网页 `generate_html_document`、生图 `generate_image`、画结构图 `generate_diagram` 是保留的常驻能力（业主 2026-12-15）。不要再加调度器 / tool_search。  
 - 再加办公动词 = 打回。  
 - `skill-deliverable` 只留何时用 + 观察回执，禁止再灌交付剧本。  
 - 仓内已有场景 Skill 苗头（教案/出题）；须保持「不自动套用」，禁止再铺成默认工作流。  

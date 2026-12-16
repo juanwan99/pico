@@ -606,6 +606,7 @@ describe('Pico mobile task conversations', () => {
     });
     expect(version(user.messageId)).toBe(5);
     expect(version(assistant.messageId)).toBe(5);
+    expect(assistant.messageId).toBe(uuidv5(`${runId}:assistant`, uuidv5.URL));
     expect(convo.messages).toEqual([user._id, assistant._id]);
     await sync().expect(200, { created: 0 });
     expect(updateConvo).toHaveBeenCalledTimes(1);

@@ -23,6 +23,7 @@ from typing import Any, cast
 from pico_orchestrator.delivery_policy import (
     DELIVERY_BASIS_KEY,
     collapse_named_outputs,
+    count_user_artifacts,
     delivery_basis_of,
     delivery_input_titles,
     extract_file_artifacts,
@@ -33,6 +34,7 @@ from pico_orchestrator.delivery_policy import (
     turn_teacher_prompt,
 )
 from pico_orchestrator.gateway import ArtifactStore, Principal
+from pico_orchestrator.human_package import sanitize_user_facing_text, titles_from_tool_results
 from pico_orchestrator.pi_runtime import count_write_tool_successes
 from pico_orchestrator.provider import resolve_provider
 from pico_orchestrator.run_types import EventEmitter, RunCaps, RunResult
@@ -67,6 +69,13 @@ from pico_orchestrator.true_pi.events import (
     map_event,
 )
 from pico_orchestrator.true_pi.runner import LOOK_CAP_STEER
+from pico_orchestrator.true_pi.self_check import (
+    answer_claims_files,
+    has_explicit_delivery,
+    self_check_failure,
+    self_check_prompt,
+    self_check_teacher_note,
+)
 from pico_orchestrator.true_pi.timing import TurnTiming
 from pico_orchestrator.true_pi.tool_server import ToolServer
 from pico_orchestrator.user_errors import cancelled_status, enrich_fail_payload, is_input_too_long
@@ -454,8 +463,8 @@ async def run_true_pi_agent(
 _LIVE_KINDS = frozenset({"tool.call", "message.stream", "thinking.delta", "message.delta"})
 # Failures whose copy says whether files were already saved; salvage decides that.
 _SALVAGE_CODES = frozenset({"true_pi.stream_closed", "runner.box_killed", "runner.restart"})
-# Shown at once: waiting in the runner's line is not a model attempt.
-_PASS_KINDS = frozenset({"run.queued"})
+# Run events survive a discarded attempt without marking the model as live.
+_PASS_KINDS = frozenset({"run.queued", "run.steer", "run.limit_warn"})
 
 
 class _FailoverGate:
@@ -466,6 +475,9 @@ class _FailoverGate:
         self._note = note
         self._held: list[tuple[str, dict[str, Any]]] = []
         self.live = False
+        # The 80% steer belongs to the run, even when we discard a model's events.
+        self.limit_warned = False
+        self.turn: teacher_steer.LiveTurn | None = None
         self.salvage: Callable[[], Awaitable[list[tuple[str, dict[str, Any]]] | None]] | None = None
 
     async def finish(self) -> None:
@@ -704,11 +716,11 @@ async def _run_true_pi_once(
     live_key = None
     live: teacher_steer.LiveTurn | None = None
     state = continuation.state if continuation is not None else EventMapState()
-    limit_warned = bool(getattr(state, "_limit_warned", False))
+    limit_warned = failover_gate is not None and failover_gate.limit_warned
     limit_warn_task: asyncio.Task[None] | None = None
     unanswered_asks: list[str] = []
     stop = asyncio.Event()
-    timed_out = asyncio.Event()
+    wall_stop_at: float | None = None
     loop = asyncio.get_running_loop()
     started = loop.time()
     timing = TurnTiming(started)
@@ -735,12 +747,17 @@ async def _run_true_pi_once(
     close_later = False
     salvage_failed_attempt: Callable[[], Awaitable[None]] | None = None
 
+    def _wall_stop_time() -> float | None:
+        nonlocal wall_stop_at
+        if wall_stop_at is None and wall_expired(loop.time(), deadline):
+            wall_stop_at = time.time()
+        return wall_stop_at
+
     async def _watcher() -> None:
         while not stop.is_set():
             if await is_cancelled():
                 return
-            if wall_expired(loop.time(), deadline):
-                timed_out.set()
+            if _wall_stop_time() is not None:
                 return
             try:
                 await asyncio.wait_for(stop.wait(), timeout=_CANCEL_POLL)
@@ -748,15 +765,49 @@ async def _run_true_pi_once(
                 pass
 
     async def _steer_limit_warn() -> None:
+        nonlocal limit_warned
         if client is None:
             return
+        # Split steer at the transport boundary. After send, a lost reply
+        # cannot rule out delivery, so only an explicit rejection permits retry.
+        req_id = f"s-{uuid.uuid4().hex[:8]}"
         try:
-            await client.steer(LIMIT_WARN_STEER)
-        except Exception as exc:  # noqa: BLE001 — a missed reminder never fails a run
-            logger.warning("true_pi limit warn steer failed: %s", type(exc).__name__)
+            await client.transport.send(
+                {"id": req_id, "type": "steer", "message": LIMIT_WARN_STEER}
+            )
+        except Exception as exc:  # noqa: BLE001 — transport errors must not fail the run
+            logger.warning("true_pi limit warn send failed run_id=%s: %s", rid, type(exc).__name__)
+            return
+        try:
+            reply = await client.transport.wait_response("steer", req_id=req_id, timeout=10.0)
+        except (TruePiClientError, OSError) as exc:
+            logger.warning("true_pi limit warn ack lost run_id=%s: %s", rid, type(exc).__name__)
+        else:
+            if reply.get("success") is False:
+                logger.warning("true_pi limit warn rejected run_id=%s", rid)
+                return
+
+        limit_warned = True
+        if failover_gate is not None:
+            failover_gate.limit_warned = True
+        try:
+            await emit("run.limit_warn", tag)
+        except Exception:
+            logger.exception("true_pi run.limit_warn write failed run_id=%s", rid)
 
     watcher = asyncio.create_task(_watcher())
     try:
+        if caps.outputs_since > 0 and not limit_warned:
+            # A restart keeps the run's tool ledger but creates a new failover gate.
+            factory = _ledger_session_factory(artifact_store)
+            if factory is not None:
+                from app.db import EventRow
+                from sqlalchemy import select
+
+                async with factory() as session:
+                    limit_warned = await session.scalar(select(EventRow.id).where(
+                        EventRow.run_id == rid, EventRow.type == "run.limit_warn",
+                    ).limit(1)) is not None
         if transport is None:
             provider = resolve_provider()
             if provider is None:
@@ -1262,6 +1313,7 @@ async def _run_true_pi_once(
             if added:
                 payload["required_outputs"] = added
             await emit("run.steer", payload)
+        carried: list[str] = []
         if not shadow:
             # pico#1318: the teacher's next message steers this turn instead of stopping it.
             live_key = teacher_steer.turn_key(
@@ -1269,7 +1321,13 @@ async def _run_true_pi_once(
                 getattr(principal, "membership_id", ""),
                 conversation_id,
             )
+            if failover_gate is not None and failover_gate.turn is not None:
+                # Wait for the old client's last steer ack before taking its remaining input.
+                async with failover_gate.turn.lock:
+                    carried = failover_gate.turn.take_pending()
             live = teacher_steer.register(live_key, client)
+            if failover_gate is not None:
+                failover_gate.turn = live
         if queued:
             # Out of line: the strip stops saying 排队中. Time in line is not
             # the run's: wall cap and no-progress fuse start now.
@@ -1277,9 +1335,9 @@ async def _run_true_pi_once(
             started = loop.time()
             deadline = wall_deadline(started, int(getattr(caps, "max_seconds", 0) or 0))
             last_progress_wall = fuse_from = started
-            if timed_out.is_set():
+            if wall_stop_at is not None:
                 # The watcher fired on the old deadline while in line.
-                timed_out.clear()
+                wall_stop_at = None
                 watcher = asyncio.create_task(_watcher())
         await emit(
             "run.model",
@@ -1322,6 +1380,8 @@ async def _run_true_pi_once(
             for text in continuation.pending:
                 await _record_steer(text, late=True)
             full_prompt = "\n\n".join([full_prompt, *continuation.pending])
+        if carried:
+            full_prompt = "\n\n".join([full_prompt, *carried])
 
         # Spend cap (#1104 IN3, #1581): model usage so far + metered non-llm tool rows.
         spend_cap = max(0, int(getattr(caps, "max_millipoints", 0) or 0))
@@ -1398,6 +1458,16 @@ async def _run_true_pi_once(
                 else:
                     await _send_abort()
 
+        async def _finish_wall_stop(stop_at: float) -> RunResult:
+            await _abort_run(closing=True, code="wall.stop")
+            await salvage_outputs()
+            if not toolless:
+                await _emit_stop_evidence(emit, run_id=rid, kind="wall", at=stop_at, tag=tag)
+            return await _wall_stop(
+                emit, toolless=toolless, caps=caps, state=state,
+                unanswered_asks=unanswered_asks, principal=principal, tag=tag,
+            )
+
         async def _finish_spend_stop() -> RunResult:
             stop_at = spend_stop_at if spend_stop_at is not None else time.time()
             await _abort_run(closing=True, code="spend.stop")
@@ -1431,7 +1501,7 @@ async def _run_true_pi_once(
 
         async def _drive(prompt_text: str, images: list[dict[str, Any]]) -> RunResult | None:
             """One prompt on the live Pi session. Returns a RunResult only on an early stop."""
-            nonlocal spend_tripped, limit_warned, limit_warn_task, spend_stop_at
+            nonlocal spend_tripped, limit_warn_task, spend_stop_at
             if spend_tripped or await _spend_exceeded():
                 spend_tripped = True
                 spend_stop_at = spend_stop_at if spend_stop_at is not None else time.time()
@@ -1454,14 +1524,18 @@ async def _run_true_pi_once(
                     # Cancellation is already enforced by the main loop + _watcher.
                     if event.type == "message_update":
                         continue
-                    if stop.is_set() or timed_out.is_set() or await is_cancelled():
+                    if stop.is_set() or wall_stop_at is not None or await is_cancelled():
                         break
                     prev_tool_oks = state.tool_oks
                     if live is not None and event.type == "message_start":
                         msg = event.raw.get("message")
                         if isinstance(msg, dict) and msg.get("role") == "user":
                             said = _text_from_message(msg)
-                            if live.seen(said):
+                            if carried and said == full_prompt.strip():
+                                for text in carried:
+                                    await _record_steer(text, late=True)
+                                carried.clear()
+                            elif live.seen(said):
                                 await _record_steer(said)
                     if event.type == "tool_execution_start":
                         ran_tools.add(str(event.raw.get("toolName") or event.raw.get("tool") or ""))
@@ -1579,27 +1653,17 @@ async def _run_true_pi_once(
                         )
                         await emit("run.status", cancelled_status(**tag))
                         return _result("cancelled", state, principal=principal)
-                    if timed_out.is_set() or wall_expired(loop.time(), deadline):
-                        stop_at = time.time()
-                        await _abort_run(closing=True, code="wall.stop")
-                        await salvage_outputs()
-                        await _emit_stop_evidence(
-                            emit, run_id=rid, kind="wall", at=stop_at, tag=tag
-                        )
-                        return await _wall_stop(
-                            emit,
-                            toolless=toolless,
-                            caps=caps,
-                            state=state,
-                            unanswered_asks=unanswered_asks,
-                            principal=principal,
-                            tag=tag,
-                        )
+                    if (stop_at := _wall_stop_time()) is not None:
+                        return await _finish_wall_stop(stop_at)
                     if spend_tripped or await _spend_exceeded():
                         spend_tripped = True
                         spend_stop_at = spend_stop_at if spend_stop_at is not None else time.time()
                         break
-                    if not limit_warned and not toolless and not state.settled:
+                    # One attempt per client, even while waiting for the steer ack.
+                    if (
+                        not limit_warned and limit_warn_task is None
+                        and not toolless and not state.settled
+                    ):
                         wall_near = (
                             deadline is not None
                             and loop.time() >= started + (deadline - started) * LIMIT_WARN_RATIO
@@ -1610,8 +1674,6 @@ async def _run_true_pi_once(
                             and spent_milli >= spend_cap * LIMIT_WARN_RATIO
                         )
                         if wall_near or spend_near:
-                            limit_warned = True
-                            state._limit_warned = True  # type: ignore[attr-defined]
                             limit_warn_task = asyncio.create_task(_steer_limit_warn())
                     # Hung tool (Pi bash has no default timeout): abort the turn,
                     # then the same-session resume below asks for another way.
@@ -1862,11 +1924,7 @@ async def _run_true_pi_once(
                 if wait_s is not None:
                     # The watcher finishes on cancellation or the run deadline.
                     await asyncio.wait({watcher}, timeout=wait_s)
-                    if (
-                        await is_cancelled()
-                        or timed_out.is_set()
-                        or wall_expired(loop.time(), deadline)
-                    ):
+                    if await is_cancelled() or _wall_stop_time() is not None:
                         break
                     resume_waited += wait_s
                     last_progress_wall = fuse_from = loop.time()
@@ -1891,7 +1949,7 @@ async def _run_true_pi_once(
             if (
                 can_enter_workspace and tool_server is not None and tool_server.workspace_requested
                 and state.settled and not state.provider_error
-                and not timed_out.is_set() and not wall_expired(loop.time(), deadline)
+                and _wall_stop_time() is None
                 and not await is_cancelled() and not await _spend_exceeded()
             ):
                 pending: list[str] = []
@@ -1936,25 +1994,16 @@ async def _run_true_pi_once(
         # pico#1334 ②: before landing, while the box is alive (the runner will
         # not read outputs/ under a running box), check the answer against what
         # is really there. Facts → one more round; still off → fail on them.
-        from pico_orchestrator.true_pi.self_check import (
-            self_check_failure,
-            self_check_prompt,
-            self_check_teacher_note,
-        )
-
         async def _turn_healthy() -> bool:
             return (
                 state.settled
                 and not state.provider_error
                 # pico#1604: a cut reply fails below; checking it would prompt one more round.
                 and state.last_stop != "length"
-                and not timed_out.is_set()
-                and not wall_expired(loop.time(), deadline)
+                and _wall_stop_time() is None
                 and not _hitl_ask_timed_out(transport)
                 and not await is_cancelled()
             )
-
-        from pico_orchestrator.true_pi.self_check import answer_claims_files
 
         def box_untouched() -> bool:
             # Only Pico's own hands ran so far (they live in pico-api, not the box)
@@ -1977,7 +2026,15 @@ async def _run_true_pi_once(
         check_facts: list[str] = []
         if (
             not plan_execution_skipped
-            and ((ws_on and not toolless) or required_outputs)
+            and (
+                (ws_on and not toolless)
+                or required_outputs
+                # Gateway tools can deliver directly to this run without entering a box.
+                or (
+                    turn_can_write() and hasattr(artifact_store, "list_run_titles")
+                    and state.final_parts and has_explicit_delivery(state.final_parts[-1])
+                )
+            )
             and not (
                 not required_outputs
                 and box_untouched()
@@ -2070,22 +2127,8 @@ async def _run_true_pi_once(
             await emit("run.status", cancelled_status(**tag))
             return _result("cancelled", state, principal=principal)
 
-        if timed_out.is_set() or wall_expired(loop.time(), deadline):
-            stop_at = time.time()
-            await _abort_run(closing=True, code="wall.stop")
-            await salvage_outputs()
-            await _emit_stop_evidence(
-                emit, run_id=rid, kind="wall", at=stop_at, tag=tag
-            )
-            return await _wall_stop(
-                emit,
-                toolless=toolless,
-                caps=caps,
-                state=state,
-                unanswered_asks=unanswered_asks,
-                principal=principal,
-                tag=tag,
-            )
+        if (stop_at := _wall_stop_time()) is not None:
+            return await _finish_wall_stop(stop_at)
 
         if not state.settled and not state.started:
             # Stream ended with no agent_start (e.g. process died).
@@ -2327,10 +2370,6 @@ async def _run_true_pi_once(
         watcher.cancel()
         with suppress(asyncio.CancelledError):
             await watcher
-        if limit_warn_task is not None and not limit_warn_task.done():
-            limit_warn_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await limit_warn_task
         if client is not None and close_later:
             _close_in_background(client)
         elif client is not None:
@@ -2340,6 +2379,10 @@ async def _run_true_pi_once(
         if tool_server is not None:
             with suppress(Exception):
                 await tool_server.stop()
+        if limit_warn_task is not None:
+            # An ack can arrive while the client closes. Resolve it and finish
+            # recording before a backup or restart can decide to send again.
+            await limit_warn_task
 
 
 _CLOSING: set[asyncio.Task[None]] = set()
@@ -2452,6 +2495,8 @@ async def _self_check_now(
     from pico_orchestrator.true_pi.self_check import (
         CHECK_TIMEOUT_S,
         box_check_command,
+        cites_source,
+        delivery_clauses,
         parse_box_report,
         self_check_facts,
     )
@@ -2477,7 +2522,10 @@ async def _self_check_now(
                 raise TruePiClientError("读取交付核对的工作区文件失败")
             logger.info("true_pi self_check unreadable run_id=%s", rid)
             return []
-    had = any(not os.path.basename(p).startswith(".") for p in (before or {}))
+    prior_titles = {
+        name for name in map(os.path.basename, before or {}) if not name.startswith(".")
+    }
+    had = bool(prior_titles)
     artifact_titles: dict[str, str] = {}
     if artifact_store is not None:
         if hasattr(artifact_store, "list_run_titles"):
@@ -2518,9 +2566,30 @@ async def _self_check_now(
         if can_land_fenced:
             for name, _body in fenced:
                 artifact_titles.setdefault(name, "")
+    prior_clause = any(part.prior and part.delivered for part in delivery_clauses(answer))
+    source = cites_source(answer)
+    input_titles: set[str] = set()
+    if prior_clause or source:
+        # Earlier chat deliveries can substantiate a recap or a cited source
+        # (also in a workspace), never this turn's count.
+        factory = _ledger_session_factory(artifact_store)
+        if factory is not None:
+            from app.db import RunRow
+            from app.delivery_gate import prior_user_artifacts
+
+            async with factory() as session:
+                run = await session.get(RunRow, rid)
+                if run is not None:
+                    prior = await prior_user_artifacts(session, run)
+                    if prior_clause:
+                        had = had or count_user_artifacts(prior) > 0
+                    prior_titles |= {title for _, title, _ in prior}
+                    if source:
+                        # Uploads are inputs only: a source, never a delivery.
+                        input_titles = await delivery_input_titles(session, run)
     facts = self_check_facts(
         answer, report, had_files_before=had, asked=asked, artifact_titles=artifact_titles,
-        required_outputs=required_outputs,
+        required_outputs=required_outputs, prior_titles=prior_titles, input_titles=input_titles,
     )
     logger.info("true_pi self_check run_id=%s files=%s facts=%s", rid, len(report["files"]), len(facts))
     return facts
@@ -2686,6 +2755,9 @@ async def _emit_stop_evidence(
     """Independent stop boundary and upstream request ledger for cancel/pause exits (#1662)."""
     from pico_orchestrator import upstream
 
+    run = upstream.run_state(run_id)
+    if run is not None:
+        await run.stop_proxy()
     requests = upstream.llm_requests(run_id)
     await emit(
         "run.stop_evidence",
@@ -2833,10 +2905,6 @@ def _result(
     principal: Principal | None = None,
     unanswered_asks: list[str] | None = None,
 ) -> RunResult:
-    from pico_orchestrator.human_package import (
-        sanitize_user_facing_text,
-        titles_from_tool_results,
-    )
     from pico_orchestrator.redact import redact_tenant_text
 
     titles = titles_from_tool_results(state.tool_results)

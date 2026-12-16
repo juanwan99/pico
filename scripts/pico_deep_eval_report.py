@@ -15,7 +15,7 @@ _spec.loader.exec_module(_checkers)
 REDLINES = _checkers.REDLINES
 COLUMNS = ['batch', 'case_id', 'group', 'expected_outcome', 'round', 'uid', 'run_ids', 'status',
            'window_overlap', 'grade_ok', 'reliability_clean', 'redlines', 'elapsed_s', 'active_work_s',
-           'points', 'compactions', 'compaction_failed', 'archive_path', 'error_message']
+           'points', 'unchecked', 'compactions', 'compaction_failed', 'archive_path', 'error_message']
 
 
 def _read(path):
@@ -33,6 +33,9 @@ def _run(batch, path):
         'meta', 'evidence', 'grade', 'billing', 'observations')]
     case = meta.get('case', {})
     points = _sum_points(r['pico_points'] for r in bills['runs']) if 'runs' in bills else _sum_points(b['points'] for b in bills.values())
+    entries = ((r['run_id'], r) for r in bills['runs']) if 'runs' in bills else bills.items()
+    unchecked = [f"{rid} 未核：{bill['raw_reconciliation']['reason']}" for rid, bill in entries
+                 if bill.get('edu_points') == 'unchecked']
     redlines = [f'{k}={"unknown" if e[k] is None else e[k]}' for k in REDLINES
                 if k in e and (e[k] is None or e[k] > 0)]
     redlines += grade.get('reliability_failures', [])
@@ -51,7 +54,7 @@ def _run(batch, path):
         'status': e.get('status', ''), 'window_overlap': bool(e.get('window_overlap')),
         'grade_ok': bool(grade.get('ok')), 'reliability_clean': not redlines, 'redlines': redlines,
         'elapsed_s': elapsed, 'active_work_s': e.get('active_work_seconds'),
-        'points': points,
+        'points': points, 'unchecked': unchecked,
         'compactions': e.get('compactions', 0), 'compaction_failed': e.get('compaction_failed', 0),
         'archive_path': str(path), 'error_message': e.get('error_message', '')}
 
@@ -145,6 +148,7 @@ def summarize_archive(archive_path, *, baseline_path=None):
                 for k in ('succeeded', 'failed_clean', 'other')}
     incidents = [r for r in valid if r['redlines']]
     s = {'total_runs': len(runs), 'valid_runs': len(valid), 'runs': runs, 'cases': cases,
+        'unchecked_count': sum(len(r['unchecked']) for r in valid),
         'window_overlap_runs': [r for r in runs if r['window_overlap']],
         'reliability_incidents': incidents,
         'delivery_groups': groups, 'fault_groups': faults,
@@ -169,7 +173,8 @@ def summarize_archive(archive_path, *, baseline_path=None):
 def render_markdown(summary):
     s = summary
     lines = ['# Pico 深度测试报表', '', '## 总览', '',
-             f'结论：{"通过" if s["ok"] else "未通过"}；全量 {s["total_runs"]}，有效 {s["valid_runs"]}。']
+             f'结论：{"通过" if s["ok"] else "未通过"}；全量 {s["total_runs"]}，有效 {s["valid_runs"]}。',
+             f'有效运行中实扣未核 {s["unchecked_count"]} 条。']
     if not s['valid_runs']: lines.append('无有效运行记录。')
     def table(title, rows, columns):
         lines.extend(['', f'## {title}', '', '| ' + ' | '.join(columns) + ' |',

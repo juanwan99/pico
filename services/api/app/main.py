@@ -988,19 +988,19 @@ async def sandbox_session_meta(
             },
         )
     except ToolError as exc:
-        if exc.code == "sandbox.forbidden":
-            status = 403
-        elif exc.code == "sandbox.session_not_found":
-            status = 404
-        else:
-            status = 400
+        status = {"sandbox.forbidden": 403, "sandbox.session_not_found": 404}.get(exc.code, 400)
+        if status == 404 and session_id != "current":
+            return JSONResponse(
+                content={"session_id": session_id, "alive": False},
+                headers={"Cache-Control": "no-store"},
+            )
         raise HTTPException(
             status_code=status, detail={"code": exc.code, "message": exc.message}
         ) from exc
     if not isinstance(meta, dict):
         raise HTTPException(status_code=502, detail={"code": "sandbox.unavailable"})
     return JSONResponse(
-        content=_sandbox_public_meta(session_id, meta),
+        content={**_sandbox_public_meta(session_id, meta), "alive": True},
         headers={"Cache-Control": "no-store"},
     )
 
@@ -1672,6 +1672,8 @@ def _run_dict(r) -> dict:
     return {
         "id": r.id,
         "task_id": r.task_id,
+        "request_message_id": r.request_message_id,
+        "created_at": r.created_at.isoformat(),
         "status": r.status,
         "model": r.model,
         "prompt": r.prompt,
@@ -1829,6 +1831,7 @@ async def tasks(
                 "model": run.model,
                 "error": run.error,
                 "user_message": user_msg,
+                "created_at": run.created_at.isoformat(),
                 "started_at": run.started_at.isoformat() if run.started_at else None,
                 "ended_at": run.ended_at.isoformat() if run.ended_at else None,
             }

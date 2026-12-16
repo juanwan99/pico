@@ -29,11 +29,19 @@ def test_source_locks_composer_and_dead_chrome() -> None:
     result = (ROOT / "apps/librechat/client/src/components/Chat/ResultPanel.tsx").read_text()
     pane = (ROOT / "apps/librechat/client/src/components/Chat/SandboxWebPane.tsx").read_text()
     zh = (ROOT / "apps/librechat/client/src/locales/zh-Hans/translation.json").read_text()
+    brand = (
+        ROOT / "apps/librechat/client/src/locales/pico/zh-Hans.brand.json"
+    ).read_text()
+    backfill = (
+        ROOT / "apps/librechat/client/src/locales/pico/zh-Hans.upstream-backfill.json"
+    ).read_text()
     chat_view = (ROOT / "apps/librechat/client/src/components/Chat/ChatView.tsx").read_text()
 
     assert "调用技能与指令" not in landing
     assert "调用技能与指令" not in pico_landing
     assert "调用技能与指令" not in zh
+    assert "调用技能与指令" not in brand
+    assert "调用技能与指令" not in backfill
     assert "export { default } from './PicoLanding'" in landing
     assert "composer-plus" in pico_landing
     assert "PicoComposerToolbar" in chat_form

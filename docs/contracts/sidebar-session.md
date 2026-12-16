@@ -86,12 +86,16 @@ before the first token, the stream carries a status frame:
 {"pico_retry":{"attempt":2,"wait_s":2.0}}
 ```
 
-`attempt` starts at 2, and `wait_s` is the delay before that attempt (an
-immediate backup switch reports `0.0`). The `pico_retry` payload has only
-`attempt` and `wait_s` — no model, URL, or other internal detail — and its
-chunk has an empty `delta` that does not change the answer text. Retries only
-happen before the first token; once text has started no `pico_retry` frame is
-sent. Each run's notices are isolated to its own stream. Existing clients may
+`attempt` starts at 2. `wait_s` is the delay returned by `pause()` for that
+attempt, including `0.0` for an immediate backup switch. The `pico_retry`
+payload contains only these two fields and its chunk has an empty `delta`.
+Each run's notices are isolated to its own stream.
+
+On direct streams, each scheduled retry or switch produces exactly one frame
+in attempt order, even if the last attempt fails or returns no text. All such
+frames precede the first answer text, any `pico_error`, the finish chunk and
+`[DONE]`. A first-attempt success has no retry frames. Once text has started,
+Pico neither retries nor emits further retry frames. Existing clients may
 ignore both top-level fields.
 
 ## 4. Left-page table reads
