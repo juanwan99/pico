@@ -62,7 +62,8 @@ if os.path.isfile(path):
         data = {}
 data.update(state=state, updated=now, detail=msg[:400])
 data["last_ok" if state == "OK" else "last_fail"] = now
-json.dump(data, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+with open(path, "w", encoding="utf-8") as status:
+    json.dump(data, status, ensure_ascii=False)
 PY
 }
 
@@ -296,7 +297,7 @@ DRILL_STATUS="${PICO_BACKUP_DRILL_STATUS:-$LOG_DIR/pico-backup-drill-status.json
 CORRUPT=""  # "" | armed (asked, byte not flipped yet) | flipped
 
 drill_alert() {
-  STATUS_JSON="$DRILL_STATUS" write_status FAIL "$1"
+  STATUS_JSON="$DRILL_STATUS" write_status FAIL "$1" || log "cannot write FAIL to $DRILL_STATUS"
   if [[ -f "$ALERT_BIN" ]]; then
     python3 "$ALERT_BIN" --subject "[pico] 备份恢复演练失败 $(hostname)" \
       --body "pico 备份恢复演练失败：$1。看 $LOG_DIR/pico-backup.log。" >/dev/null 2>&1 || true
@@ -426,13 +427,13 @@ raise SystemExit(0 if qc == "ok" and runs > 0 else 1)')" || drill_fail "pico.db:
     log "CORRUPT_MISSED $latest"
     exit 1
   fi
-  STATUS_JSON="$DRILL_STATUS" write_status OK "$latest"
+  STATUS_JSON="$DRILL_STATUS" write_status OK "$latest" || drill_fail "cannot write OK to $DRILL_STATUS"
   log "DRILL_OK $latest"
 }
 
 # A run that never starts (timer off, host down, script gone) writes no FAIL: watch the age.
 cmd_watch() {
-  local verdict
+  local verdict rc=0
   verdict="$(python3 - "$STATUS_JSON" "$STALE_HOURS" <<'PY'
 import datetime, json, os, sys
 path, hours = sys.argv[1], float(sys.argv[2])
@@ -447,11 +448,13 @@ last_alert = data.get("last_stale_alert")
 if last_alert and (now - datetime.datetime.fromisoformat(last_alert)).total_seconds() < 12 * 3600:
     print("STALE_ALERTED")  # one mail per 12 h, not one per hour
     raise SystemExit
-data["last_stale_alert"] = now.isoformat(timespec="seconds")
-json.dump(data, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+# Deliver the alert even if recording its timestamp fails.
 print("STALE " + ("never" if age is None else "%.1fh" % age))
+data["last_stale_alert"] = now.isoformat(timespec="seconds")
+with open(path, "w", encoding="utf-8") as status:
+    json.dump(data, status, ensure_ascii=False)
 PY
-)"
+)" || rc=$?
   log "watch $verdict"
   if [[ "$verdict" == STALE\ * ]] && [[ -f "$ALERT_BIN" ]]; then
     local timer=pico-backup.timer
@@ -460,6 +463,7 @@ PY
       --body "pico 上次成功备份：${verdict#STALE }前。看 $LOG_DIR/pico-backup.log、$STATUS_JSON 和 systemctl --user status $timer。" \
       >/dev/null 2>&1 || log "alert mail failed"
   fi
+  return "$rc"
 }
 
 case "${1:-}" in

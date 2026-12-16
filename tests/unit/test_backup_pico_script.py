@@ -648,21 +648,52 @@ def test_watch_with_unavailable_work(tmp_path):
     assert (tmp_path / "alert.log").is_file()
 
 
-def test_local_unwritable_status_alerts_before_rotation(tmp_path):
+@pytest.mark.parametrize("failure", ["open", "flush"])
+def test_local_unwritable_status_alerts_before_rotation(tmp_path, failure):
     status = tmp_path / "logs/pico-backup-local-status.json"
-    status.mkdir(parents=True)
+    status.parent.mkdir()
+    if failure == "open":
+        status.mkdir()
+    else:
+        status.symlink_to("/dev/full")
     local = tmp_path / "pico-backup-local"
     for day in range(1, 4):
         (local / _stamp(day)).mkdir(parents=True)
         (local / _stamp(day) / "COMPLETE").write_text(_stamp(day))
     result = _run_backup(tmp_path, command="run-local", stamp=_stamp(4))
-    assert result.returncode == 1
+    log = (tmp_path / "logs/pico-backup.log").read_text()
+    assert result.returncode == 1, log
     assert sorted(p.parent.name for p in local.glob("*/COMPLETE")) == [
         _stamp(day) for day in range(1, 5)
     ]
     assert str(status) in (tmp_path / "alert.log").read_text()
-    assert "FAIL" in (tmp_path / "logs/pico-backup.log").read_text()
+    assert f"cannot write FAIL to {status}" in log
+    assert f"FAIL cannot write OK to {status}" in log
+    assert f" OK {_stamp(4)}" not in log
     _assert_local_only(tmp_path)
+
+
+@pytest.mark.parametrize("step", ["", "mongorestore"])
+def test_local_drill_full_status_disk_still_alerts(tmp_path, step):
+    assert _run_backup(tmp_path, command="run-local", stamp=_stamp(1)).returncode == 0
+    status = tmp_path / "logs/pico-backup-local-drill-status.json"
+    status.symlink_to("/dev/full")
+    result = _run_backup(tmp_path, step, command="drill-local")
+    log = (tmp_path / "logs/pico-backup.log").read_text()
+    assert result.returncode == 1, log
+    assert "DRILL_OK" not in log
+    assert f"cannot write FAIL to {status}" in log
+    assert (step or f"cannot write OK to {status}") in (tmp_path / "alert.log").read_text()
+    _assert_local_only(tmp_path)
+
+
+def test_stale_watch_full_status_disk_still_alerts(tmp_path):
+    status = tmp_path / "logs/pico-backup-local-status.json"
+    status.parent.mkdir()
+    status.symlink_to("/dev/full")
+    result = _run_backup(tmp_path, command="watch", status_path=status)
+    assert result.returncode == 1, (tmp_path / "logs/pico-backup.log").read_text()
+    assert "pico-backup-local.timer" in (tmp_path / "alert.log").read_text()
 
 
 @pytest.mark.parametrize("name", ["pico-backup-local", "pico-backup"])
