@@ -53,7 +53,10 @@ import {
   queueTitleGeneration,
   streamStatusQueryKey,
 } from '~/data-provider';
-import useEventHandlers, { buildCreatedInitialResponse } from './useEventHandlers';
+import useEventHandlers, {
+  buildCreatedInitialResponse,
+  shouldFetchTitle,
+} from './useEventHandlers';
 import useSteerConvert from '~/hooks/Chat/useSteerConvert';
 import { useAuthContext } from '~/hooks/AuthContext';
 import useUsageHandler from './useUsageHandler';
@@ -1663,14 +1666,10 @@ export default function useResumableSSE(
           setStreamId(newStreamId);
           // Optimistically add to active jobs
           addActiveJob(newStreamId);
-          // Queue title generation if this is a new conversation (first message).
-          // Skip temporary conversations — the server never generates titles for
-          // them, so polling would 404 indefinitely.
-          const isNewConvo = isInitialNewConversation(submission);
-          if (isNewConvo && !submission.isTemporary) {
-            queueTitleGeneration(newStreamId);
-          }
           if (isInitialNewConversation(submission)) {
+            if (shouldFetchTitle(queryClient, submission)) {
+              queueTitleGeneration(newStreamId);
+            }
             optimisticStreamIdsRef.current.add(newStreamId);
             replaceNewConversationUrl(newStreamId);
           }
