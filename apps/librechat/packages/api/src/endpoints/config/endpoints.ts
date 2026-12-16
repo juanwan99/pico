@@ -122,9 +122,10 @@ export function createEndpointsConfigService(deps: EndpointsConfigDeps): {
         continue;
       }
       const config =
-        entry.type === EModelEndpoint.custom
+        appConfig.endpoints?.all ??
+        (entry.type === EModelEndpoint.custom
           ? getCustomEndpointConfig({ endpoint, appConfig })
-          : appConfig.endpoints?.[endpoint as Exclude<EModelEndpoint, EModelEndpoint.custom>];
+          : appConfig.endpoints?.[endpoint as Exclude<EModelEndpoint, EModelEndpoint.custom>]);
       if (typeof config?.titleConvo === 'boolean') {
         mergedConfig[endpoint] = { ...entry, titleConvo: config.titleConvo };
       }

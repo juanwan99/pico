@@ -10,10 +10,12 @@ import {
   ContentTypes,
   tPresetSchema,
   tMessageSchema,
+  isAgentsEndpoint,
   tConvoUpdateSchema,
   isAssistantsEndpoint,
 } from 'librechat-data-provider';
 import type {
+  Agent,
   TMessage,
   TSubmission,
   TBaseEndpoint,
@@ -110,7 +112,12 @@ export const isInitialNewConversationSubmission = ({
 
 export function shouldFetchTitle(client: QueryClient, { conversation, isTemporary }: TSubmission) {
   const endpoints = client.getQueryData<Record<string, TBaseEndpoint>>([QueryKeys.endpoints]);
-  return !isTemporary && endpoints?.[conversation.endpoint ?? '']?.titleConvo !== false;
+  const agent =
+    isAgentsEndpoint(conversation.endpoint) && conversation.agent_id
+      ? client.getQueryData<Agent>([QueryKeys.agent, conversation.agent_id])
+      : undefined;
+  const endpoint = agent?.provider ?? conversation.endpoint;
+  return !isTemporary && endpoints?.[endpoint ?? '']?.titleConvo !== false;
 }
 
 export const mergeRegenerateFinalMessages = ({

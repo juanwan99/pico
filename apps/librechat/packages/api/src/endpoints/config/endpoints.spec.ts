@@ -1,4 +1,5 @@
 import { Types } from 'mongoose';
+import { AppService } from '@librechat/data-schemas';
 import {
   AuthType,
   AgentCapabilities,
@@ -63,6 +64,26 @@ function fakeReq(overrides: TestRequestOverrides = {}): ServerRequest {
 
 describe('createEndpointsConfigService', () => {
   describe('getEndpointsConfig', () => {
+    it.each([false, true])('prioritizes all.titleConvo=%s', async (titleConvo) => {
+      const { getEndpointsConfig } = createEndpointsConfigService(createMockDeps());
+      const config = await AppService({
+        config: { endpoints: { all: { titleConvo }, openAI: { titleConvo: !titleConvo } } },
+      });
+      const result = await getEndpointsConfig(fakeReq({ config }));
+
+      expect(result?.openAI).toHaveProperty('titleConvo', titleConvo);
+    });
+
+    it('uses the entire all config even when it omits titleConvo', async () => {
+      const { getEndpointsConfig } = createEndpointsConfigService(createMockDeps());
+      const config = await AppService({
+        config: { endpoints: { all: { titleModel: 'model' }, openAI: { titleConvo: false } } },
+      });
+      const result = await getEndpointsConfig(fakeReq({ config }));
+
+      expect(result?.openAI).not.toHaveProperty('titleConvo');
+    });
+
     it.each([false, true])('passes through openAI titleConvo=%s', async (titleConvo) => {
       const { getEndpointsConfig } = createEndpointsConfigService(createMockDeps());
       const config = appConfig({ endpoints: { openAI: { titleConvo } } });

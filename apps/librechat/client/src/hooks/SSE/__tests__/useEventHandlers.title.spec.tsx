@@ -29,6 +29,7 @@ describe.each([
   ['final', 'openAI'],
   ['final', 'assistants'],
   ['resumable', 'openAI'],
+  ['resumable', 'agents'],
 ])('%s first turn on %s', (mode, endpoint) => {
   it.each([
     { titleConvo: false, isTemporary: false, requests: 0 },
@@ -41,12 +42,20 @@ describe.each([
       const conversationId = `${mode}-${endpoint}-${titleConvo}-${isTemporary}`;
       mockStream = new EventTarget();
       const client = new QueryClient();
+      const agent = endpoint === 'agents' ? { id: 'agent_saved', provider: 'openAI' } : undefined;
+      if (agent) {
+        client.setQueryData([QueryKeys.agent, agent.id], agent);
+      }
+      const provider = agent?.provider ?? endpoint;
       const { getEndpointsConfig } = createEndpointsConfigService({
         getAppConfig: jest.fn(),
-        loadDefaultEndpointsConfig: async () => ({ [endpoint]: { userProvide: false } }),
+        loadDefaultEndpointsConfig: async () => ({
+          [endpoint]: { userProvide: false },
+          [provider]: { userProvide: false },
+        }),
         loadCustomEndpointsConfig: jest.fn(),
       });
-      const endpoints = { [endpoint]: titleConvo === undefined ? {} : { titleConvo } };
+      const endpoints = { [provider]: titleConvo === undefined ? {} : { titleConvo } };
       const response = await getEndpointsConfig({ config: { endpoints } });
       client.setQueryData([QueryKeys.endpoints], response);
       client.setQueryData(startupConfigKey(false), { balance: { enabled: false } });
@@ -56,7 +65,7 @@ describe.each([
       const get = jest.spyOn(request, 'get').mockResolvedValue({ title: '生成的标题' });
       jest.spyOn(request, 'post').mockResolvedValue({ streamId: conversationId });
       const submission = {
-        conversation: { conversationId: null, endpoint },
+        conversation: { conversationId: null, endpoint, agent_id: agent?.id },
         endpointOption: { endpoint },
         userMessage: { messageId: 'u', parentMessageId: Constants.NO_PARENT, text: '写课时计划' },
         initialResponse: { messageId: 'a', text: '' },
