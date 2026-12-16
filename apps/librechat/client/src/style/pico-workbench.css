@@ -1,3 +1,7 @@
+/* One PostCSS pass keeps token fallbacks and places Tailwind variants after overrides. */
+@import './pico-tokens.css';
+@import '../style.css';
+
 /* ========== Pico Workbench pixel home (clean-room) ========== */
 html:not(.dark) body,
 html:not(.dark) #root {
