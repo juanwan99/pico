@@ -55,11 +55,12 @@ const canonicalDigest = (table: object) => {
 };
 
 // SHA-256 of canonical `key\0value\n` rows for the pre-migration active tables
-// (everything in the old zh-Hans/en tables except the 28/10 dead Pico-only keys).
+// (everything in the old zh-Hans/en tables except the 28/10 dead Pico-only keys),
+// plus the 19 shared-component strings that upstream en lacked (#1743).
 const PRE_MIGRATION_ZH_ACTIVE_DIGEST =
-  '8352dbd570e2efce45f880f27e8a387afd14f26f8c29ddd27c48953d6365f05a';
+  'd23d12d5d34550fe5c102e798f17b4bc4691b885a3a76db5380228f92d1d6d17';
 const PRE_MIGRATION_EN_ACTIVE_DIGEST =
-  '0d79e5aa089a98685b0319ad53456e566544aac252a592fe51415bfe93ad28e6';
+  '77e12947004d047e20493cb5d0d0d820c043b3396dc582096a4c20f0795ba387';
 
 describe('Pico i18n overlay', () => {
   afterEach(() => {
@@ -70,11 +71,11 @@ describe('Pico i18n overlay', () => {
 
   it('merges overlay layers with brand priority over upstream and backfill', () => {
     expect(Object.keys(upstreamZh).length).toBe(1390);
-    expect(Object.keys(zhBackfill).length).toBe(702);
+    expect(Object.keys(zhBackfill).length).toBe(721);
     expect(Object.keys(zhBrand).length).toBe(124);
-    expect(Object.keys(enOverride).length).toBe(4);
-    expect(Object.keys(picoTranslationZhHans).length).toBe(2095);
-    expect(Object.keys(picoTranslationEn).length).toBe(2094);
+    expect(Object.keys(enOverride).length).toBe(23);
+    expect(Object.keys(picoTranslationZhHans).length).toBe(2114);
+    expect(Object.keys(picoTranslationEn).length).toBe(2113);
 
     for (const key of Object.keys(zhBackfill)) {
       expect((upstreamZh as Record<string, string>)[key]).toBeUndefined();
