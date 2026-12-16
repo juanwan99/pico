@@ -669,6 +669,11 @@ def test_review_r3_bare_verb_without_completion_or_gong_is_not_copy_claim(text, 
     ("已按您的需要生成三份报告，您还要我附上四份原件，以便核对吗？", [3]),
     ("附上三份报告，需要我再附上四份原件，方便比对吗？", [3]),
     ("已生成两份。如需附上三份公报，请告诉我。", []),
+    ("请附上 3 份原始公报，我再核对。", []),
+    ("麻烦您附上三份原件，我再核对", []),
+    ("本次无需附上 3 份原始公报。", []),
+    ("已生成 3 份教案，无须另附上 4 份原件。", [3]),
+    ("请查收：附上 3 份教案。", [3]),
 ])
 def test_review_copy_claims(text, expected):
     facts = self_check_facts(
@@ -677,3 +682,15 @@ def test_review_copy_claims(text, expected):
     assert facts == [f"这一轮有 2 个新文件，回答说 {n} 份。" for n in expected]
     if expected:
         assert answer_claims_files(text)
+
+
+def test_turn_claim_may_cite_an_existing_input() -> None:
+    # A file cited as the source of this turn's work is not this turn's output.
+    report = _report([{"name": n, "ext": ".txt"} for n in ("d.txt", "e.txt")],
+                     names=["旧版.txt", "d.txt", "e.txt"])
+    text = "本轮已根据「旧版.txt」生成 2 份文件：「d.txt」「e.txt」。"
+    assert self_check_facts(text, report, had_files_before=True) == []
+    claimed = "本轮已生成「旧版.txt」和「d.txt」。"
+    assert self_check_facts(claimed, report, had_files_before=True) == [
+        "回答提到的 旧版.txt 在 outputs 里没有。"
+    ]

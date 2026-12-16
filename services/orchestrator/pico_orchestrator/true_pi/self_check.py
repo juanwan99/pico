@@ -141,7 +141,7 @@ _TURN = re.compile(
     r"(?=\s*(?:$|我|已|按|根据|为|共|又|再|另|附上|交了|" + _NUM + r"\s*份))"
 )
 _NEGATED_ACTION = re.compile(
-    r"(?:未|没|无法|不(?!同))(?:能|有)?(?:(?:按|根据)[^已下后并而]*|[^已的下后并而]*)$"
+    r"(?:未|没|无法|无[需须]|不(?!同))(?:能|有)?(?:(?:按|根据)[^已下后并而]*|[^已的下后并而]*)$"
 )
 _COPY_QUANTITY = re.compile(r"(?:^|" + _TOTAL + r"\s*)" + _NUM + r"\s*份")
 _COPY_COMPLEMENT = re.compile(r"供|给|用于|用作|[：:]")
@@ -187,6 +187,9 @@ def _delivered_objects(clause: str, question: bool) -> Iterator[str]:
         end = verbs[i + 1].start() if i + 1 < len(verbs) else len(clause)
         tail = clause[start:end].strip()
         if _NEGATED_ACTION.search(prefix) or re.search(r"是否|要不要|如(?:果)?需", prefix):
+            continue
+        # 请附上… asks the teacher for material, it delivers nothing.
+        if re.search(r"(?:请|麻烦|烦请)(?:您|你|老师)?$", prefix.strip()):
             continue
         completed = "已" in prefix
         if question and (
@@ -340,10 +343,15 @@ def self_check_facts(
             available = previous
         elif part.prior is False:
             available = delivered
+        verb = _DELIVERY_VERB.search(part.text)
         for m in _NAMED_FILE.finditer(part.text):
             name = os.path.basename(m.group(1) or m.group(2))
+            # A name before this turn's action is its source, not its output.
+            source = part.prior is False and verb is not None and m.end() <= verb.start()
             # A quoted name may also be an input, an outputs/ path cannot.
-            if name in available or (not m.group(1) and (name in others or name in (asked or ""))):
+            if name in (names | previous if source else available) or (
+                not m.group(1) and (name in others or name in (asked or ""))
+            ):
                 continue
             missing_names[name] = (
                 f"回答提到的 {name} 不在此前交付的文件里。" if part.prior

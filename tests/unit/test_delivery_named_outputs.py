@@ -871,6 +871,8 @@ async def test_sidebar_prior_delivery(named_gate, member, chat, answer, failed):
     ("上轮已生成 3 份教案，见「d.txt」。本轮已生成 2 份课件。", True),
     ("上轮已生成教案，见「a.txt」。本轮已生成 2 份课件。", False),
     ("上轮已生成三份教案，已导出两份课件，见「a.txt」「e.txt」。", True),
+    ("本轮已根据「a.txt」生成 2 份课件。", False),
+    ("本轮已根据「a.txt」生成「a.txt」和「e.txt」。", True),
 ])
 async def test_sidebar_mixed_turn_counts(named_gate, answer, failed):
     from app.artifact_store import LedgerArtifactStore
