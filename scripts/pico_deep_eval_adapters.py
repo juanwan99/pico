@@ -1,4 +1,4 @@
-"""Drill-only CLI adapters and the isolated ruler stack's test debit probe."""
+"""Drill-only adapters for the existing E-group single-object command protocol."""
 import argparse
 import inspect
 import json
@@ -25,13 +25,22 @@ def ids(body, name):
     return value
 
 
-def pico_engine():
+async def pico_data(request, school):
+    """Runs inside the API image: existing ORM/usage meter and scoped sidecar clients."""
+    import json
     from pathlib import Path
+    from types import SimpleNamespace
 
-    from app.db import _sqlite_base_dir
+    import httpx
+    from app.db import EventRow, RunRow, TaskRow, _sqlite_base_dir
     from app.settings import get_settings
+    from app.usage_ledger import list_usage_events_for_run, usage_event_dict
+    from pico_orchestrator.gateway import ToolError
+    from pico_orchestrator.sandbox_sidecar import sidecar_json
+    from pico_orchestrator.true_pi.runner import WorkspaceKey, runner_token, runner_url
+    from sqlalchemy import select
     from sqlalchemy.engine import make_url
-    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
     # Do not call init_db: that creates/migrates tables. Open the same file read-only.
     url = make_url(get_settings().pico_database_url)
@@ -40,100 +49,14 @@ def pico_engine():
         path = _sqlite_base_dir() / path
     url = url.set(drivername='sqlite+aiosqlite', database=f'file:{path}',
                   query={**url.query, 'mode': 'ro', 'uri': 'true'})
-    return create_async_engine(url), path.with_name('deep-eval-debits.sqlite')
-
-
-async def run_scope(session, run_id, school):
-    from app.db import RunRow, TaskRow
-
-    run = await session.get(RunRow, run_id)
-    task = await session.get(TaskRow, run.task_id) if run is not None else None
-    if task is None or task.school_id != school:
-        raise ValueError('run does not belong to drill school')
-    return run, task
-
-
-async def post_test_debits(run_id):
-    """Execute member debits in the throwaway stack before the execution guard exits."""
-    import sqlite3
-    from contextlib import closing
-    from decimal import Decimal
-
-    from app.points_meter import format_millipoints
-    from app.usage_ledger import export_usage_events
-    from sqlalchemy.ext.asyncio import AsyncSession
-
-    engine, journal = pico_engine()
+    engine = create_async_engine(url)
     try:
         async with AsyncSession(engine) as session:
-            run, task = await run_scope(session, run_id, 'deep-eval')
-            member = task.membership_id
-            cursor = {'since': run.created_at.isoformat()}
-            charges = []
-            while cursor:
-                page = await export_usage_events(session, school_id=task.school_id, **cursor)
-                for event in page['events']:
-                    if (event['run_id'] == run.id and event['membership_id'] == member
-                            and event['extra']['bill_to'] == 'member'
-                            and event['points'] is not None and Decimal(event['points']) > 0):
-                        charges.append((event['id'], int(Decimal(event['points']) * 1000)))
-                cursor = page['next']
-    finally:
-        await engine.dispose()
-
-    # Only deep-eval members have accounts here. Zero is the opening balance
-    # of the test account, with the member's net spend recorded as a negative balance.
-    with closing(sqlite3.connect(journal)) as db, db:
-        db.execute('CREATE TABLE IF NOT EXISTS accounts (membership_id TEXT PRIMARY KEY, '
-                   'balance_milli INTEGER NOT NULL DEFAULT 0)')
-        db.execute('CREATE TABLE IF NOT EXISTS debits (school_id TEXT, '
-                   'membership_id TEXT, run_id TEXT, pico_event_id TEXT, points TEXT)')
-        db.execute('INSERT INTO accounts (membership_id) VALUES (?) '
-                   'ON CONFLICT(membership_id) DO NOTHING', (member,))
-        before, = db.execute('SELECT balance_milli FROM accounts WHERE membership_id=?',
-                             (member,)).fetchone()
-        for key, cost in charges:
-            after, = db.execute('UPDATE accounts SET balance_milli=balance_milli-? '
-                                'WHERE membership_id=? RETURNING balance_milli',
-                                (cost, member)).fetchone()
-            db.execute('INSERT INTO debits VALUES (?, ?, ?, ?, ?)',
-                       (task.school_id, member, run_id, key, format_millipoints(before - after)))
-            before = after
-
-
-async def pico_data(request, school):
-    """Runs inside the API image: existing ORM/usage meter and scoped sidecar clients."""
-    import json
-    from types import SimpleNamespace
-
-    import httpx
-    from app.db import EventRow, RunRow, TaskRow
-    from app.usage_ledger import list_usage_events_for_run, usage_event_dict
-    from pico_orchestrator.gateway import ToolError
-    from pico_orchestrator.sandbox_sidecar import sidecar_json
-    from pico_orchestrator.true_pi.runner import WorkspaceKey, runner_token, runner_url
-    from sqlalchemy import select
-    from sqlalchemy.ext.asyncio import AsyncSession
-
-    engine, journal = pico_engine()
-    try:
-        async with AsyncSession(engine) as session:
-            action = request['action']
-            if action in {'usage_events', 'isolated_debits'}:
-                run, task = await run_scope(session, request['run_id'], school)
-                if action == 'isolated_debits':
-                    import sqlite3
-                    from contextlib import closing
-
-                    if school != 'deep-eval':
-                        raise ValueError('isolated stack required')
-                    with closing(sqlite3.connect(f'{journal.as_uri()}?mode=ro', uri=True)) as db:
-                        rows = db.execute(
-                            'SELECT pico_event_id, points FROM debits '
-                            'WHERE school_id=? AND membership_id=? AND run_id=?',
-                            (school, task.membership_id, run.id))
-                        return {'rows': [{'pico_event_id': key, 'points': amount}
-                                         for key, amount in rows]}
+            if request['action'] == 'usage_events':
+                run = await session.get(RunRow, request['run_id'])
+                task = await session.get(TaskRow, run.task_id) if run is not None else None
+                if task is None or task.school_id != school:
+                    raise ValueError('run does not belong to drill school')
                 principal = SimpleNamespace(school_id=school, membership_id=task.membership_id,
                                             scopes=[])
                 rows = await list_usage_events_for_run(session, principal, run.id)
@@ -204,16 +127,11 @@ def command(args, *, input=None):
     return result.stdout
 
 
-def container_source(entry):
-    return ('import asyncio, json, sys\n'
-            "sys.path[:0] = ['services/api', 'services/orchestrator', 'services']\n"
-            + inspect.getsource(pico_engine) + inspect.getsource(run_scope)
-            + inspect.getsource(entry))
-
-
 def read_pico(request):
     container = required(os.environ, 'PICO_DEEP_EVAL_API_CONTAINER')
-    source = (container_source(pico_data)
+    source = ('import asyncio, json, sys\n'
+              "sys.path[:0] = ['services/api', 'services/orchestrator', 'services']\n"
+              + inspect.getsource(pico_data)
               + '\ntry:\n    print(json.dumps(asyncio.run(asyncio.wait_for('
               + f'pico_data(json.load(sys.stdin), {DRILL_SCHOOL_ID!r}), timeout=20))))'
               + '\nexcept Exception as exc:\n'
@@ -272,11 +190,8 @@ def ledger(request):
     event_ids = ids(request, 'pico_event_ids')
     # edu has no run_id column. Confirm membership in the run's original event set first.
     events = probe({'action': 'usage_events', 'run_id': run_id})['events']
-    actual = {e['id'] for e in events}
-    if not set(event_ids) <= actual:
+    if not set(event_ids) <= {e['id'] for e in events}:
         raise ValueError('pico_event_ids do not belong to drill run')
-    if set(event_ids) != actual:
-        return {'events_changed': True}
     import psycopg
 
     with psycopg.connect(required(os.environ, 'PICO_DEEP_EVAL_EDU_DSN'), connect_timeout=5,

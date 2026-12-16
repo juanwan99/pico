@@ -529,3 +529,16 @@ def test_e5_stop_reliability_blocks_seven_of_eight(edu, cfg, samples, tmp_path, 
     assert group['pass_rate'] == 7 / 8
     assert not group['ok'] and not summary['ok']
     assert summary['reliability_incidents'][0]['case_id'] == 'E5'
+
+
+def test_e8_does_not_match_unchecked_snapshot(edu, tmp_path):
+    records = rows()
+    records[-1].update(edu_points='unchecked',
+                       raw_reconciliation={'ok': None, 'reason': '新增用量后等待扣款超时'})
+    evidence = {}
+    edu.reconcile_e_batch(tmp_path, records, tmp_path, evidence)
+    assert evidence['reconciliation_error'] == 1
+    output = list(csv.DictReader((tmp_path / 'reconciliation.csv').open()))
+    stopped, = [r for r in output if r['run_id'] == 'stopped']
+    assert stopped['match'] == stopped['edu_points'] == 'unchecked'
+    assert records[-1]['raw_reconciliation']['ok'] is None

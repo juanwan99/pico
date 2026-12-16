@@ -39,11 +39,6 @@ def harness(special, driver, offline, monkeypatch, tmp_path):
         def health(self): self.healths += 1
         def read_file(self, client, conv, name): return self.files[Path(name).name]
     ops = Ops(); ops.files = {}
-    post = driver._post_state_debits
-    def post_debits(c, rid):
-        if hasattr(c, 'stack'):
-            post(c, rid)
-    monkeypatch.setattr(driver, '_post_state_debits', post_debits)
     d = Document(); d.add_paragraph('匿名中间成果'); d.save(tmp_path / 'progress.docx')
     w = Workbook(); w.active.append(['匿名预算', 100]); w.active['B2'] = '=B1+1'; w.save(tmp_path / 'progress.xlsx')
     ops.files = {p.name: p.read_bytes() for p in tmp_path.glob('progress.*')}
@@ -94,8 +89,7 @@ def raw_bill(points, rid):
     event_id = f'ev-{rid}'
     return {'points': value,
             'pico_events': [{'id': event_id, 'kind': 'llm', 'points': value,
-                             'tokens_unknown': False, 'estimated': False}],
-            'edu_rows': [{'pico_event_id': event_id, 'points': value}]}
+                             'tokens_unknown': False, 'estimated': False}]}
 def evidence(report): return json.loads(next(Path(report['archive']).glob('runs/*/*/evidence.json')).read_text())
 @pytest.mark.parametrize('hit', [True, False])
 def test_cap1(harness, doc, hit):
@@ -159,7 +153,7 @@ def test_cap2_finish_amount_sources(special, tmp_path, missing):
     (tmp_path / 'observations.json').write_text(json.dumps(records))
     bills = {rid: raw_bill('25', rid) for rid in records}
     if missing == 'bill': del bills['two']
-    if missing == 'rows': bills['two']['edu_rows'] = []
+    if missing == 'rows': del bills['two']['pico_events']
     if missing == 'all': bills.clear()
     e = {'status': 'succeeded'}
     special.finish({'id': 'CAP2'}, tmp_path, e, bills)
@@ -270,38 +264,6 @@ def test_cap1_resumed_normal_call_stays_green(harness, doc):
     e = evidence(report)
     assert report['ok'] and e['model_calls_after_stop'] == 0
 
-
-@pytest.mark.parametrize('edu_rows,points,ok', [
-    ([{'pico_event_id': 'e1', 'points': '15'},
-      {'pico_event_id': 'e2', 'points': '35'}], '50', True),
-    ([{'pico_event_id': 'e1', 'points': '15'}], '15', False),
-    ([{'pico_event_id': 'e1', 'points': '15'},
-      {'pico_event_id': 'e2', 'points': '35'},
-      {'pico_event_id': 'e1', 'points': '15'}], '50', False),
-    (None, '50', False),
-])
-def test_cap2_raw_reconciliation(harness, doc, edu_rows, points, ok):
-    pico_events = [
-        {'id': 'e1', 'kind': 'llm', 'points': '15',
-         'tokens_unknown': False, 'estimated': False},
-        {'id': 'e2', 'kind': 'llm', 'points': '35',
-         'tokens_unknown': False, 'estimated': False},
-    ]
-    def configure(client):
-        def billing(rid, **kw):
-            bill = {'points': points}
-            if edu_rows is not None:
-                bill.update(pico_events=pico_events, edu_rows=edu_rows)
-            return bill
-        client.billing = billing
-    harness.ops.configure_client = configure
-    events = [event('run.spend', millipoints=50000),
-              stop_evidence('spend', 100.0, [99.0]),
-              event('run.status', code='spend.stop')]
-    report = harness.run([case(doc, 'CAP2', events=events, points=points)])
-    e = evidence(report)
-    assert report['ok'] is ok
-    assert (e.get('reconciliation_error', 0) == 0) is ok
 
 @pytest.mark.parametrize('points,count,ok', [('0', 3, True), ('1', 3, False), ('0', 2, False)])
 def test_cap3(harness, doc, points, count, ok):
@@ -1208,9 +1170,9 @@ def test_cap2_only_verified_usage_counts(harness, doc, raw, exported, ok):
 
 
 @pytest.mark.parametrize('cid,kind', [('CAP1', 'wall'), ('CAP2', 'spend')])
-@pytest.mark.parametrize('fault', ['none', 'no_journal', 'timeout', 'auth', 'probe'])
-def test_stack_after_guard_independent_ledger(harness, driver, offline, doc, monkeypatch,
-                                               cid, kind, fault):
+@pytest.mark.parametrize('fault', ['none', 'probe'])
+def test_stack_after_guard_usage_probe(harness, driver, offline, doc, monkeypatch,
+                                       cid, kind, fault):
     real_stack = driver._module('guard_billing', 'scripts/pico_deep_eval_stack.py')
     monkeypatch.setattr(driver.stack, 'execution_guard', real_stack.execution_guard)
     raw = raw_bill('50', '1')
@@ -1218,16 +1180,9 @@ def test_stack_after_guard_independent_ledger(harness, driver, offline, doc, mon
     def probe(args, **kw):
         action, rid = args[-2:]
         assert rid == '1'
-        if action == 'usage_events':
-            if fault == 'probe': raise TimeoutError('sensitive')
-            return json.dumps({'events': raw['pico_events']})
-        if action == 'isolated_settle':
-            if fault == 'auth': raise PermissionError('sensitive')
-            return '{}'
-        assert action == 'isolated_debits'
-        if fault == 'timeout': raise TimeoutError('sensitive')
-        if fault == 'no_journal': raise FileNotFoundError('sensitive')
-        return json.dumps({'rows': raw['edu_rows']})
+        assert action == 'usage_events'
+        if fault == 'probe': raise TimeoutError('sensitive')
+        return json.dumps({'events': raw['pico_events']})
     monkeypatch.setattr(driver.subprocess, 'check_output', probe)
     def configure(c):
         def handle(request):
@@ -1252,29 +1207,10 @@ def test_stack_after_guard_independent_ledger(harness, driver, offline, doc, mon
         e = json.loads((out / 'evidence.json').read_text())
         bill = json.loads((out / 'billing.json').read_text())['1']
         assert not e.get('crashes') and 'sensitive' not in str((bill, e))
-        assert bill['raw_reconciliation']['ok'] is (fault == 'none')
-        if fault in {'timeout', 'auth', 'probe'}:
-            side = 'pico' if fault == 'probe' else 'isolated'
-            error = 'PermissionError' if fault == 'auth' else 'TimeoutError'
-            assert f'1:{side}:{error}' in e['billing_errors']
-            assert bill['pico_points' if side == 'pico' else 'edu_points'] == 'unknown'
-
-
-def test_state_failed_settlement_does_not_read_old_debits(harness, doc, driver, monkeypatch):
-    calls = []
-    def configure(c):
-        c.billing = lambda rid, **kw: {'points': '0', 'pico_events': []}
-    harness.ops.configure_client = configure
-    def probe(client, rid, action):
-        calls.append(action)
-        raise TimeoutError('sensitive')
-    monkeypatch.setattr(driver, '_stack_probe', probe)
-    monkeypatch.setattr(driver, '_post_state_debits',
-                        lambda client, rid: probe(client, rid, 'isolated_settle'))
-    events = [stop_evidence('wall', 100, []), event('run.status', code='wall.stop')]
-    report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
-    assert not report['ok'] and calls == ['isolated_settle']
-    assert evidence(report)['billing_errors'] == ['1:isolated:TimeoutError']
+        assert bill['raw_reconciliation']['ok'] is None and bill['edu_points'] == 'unchecked'
+        if fault == 'probe':
+            assert '1:pico:TimeoutError' in e['billing_errors']
+            assert bill['pico_points'] == 'unknown'
 
 
 @pytest.mark.parametrize('points,ok', [('0', True), ('1', False)])
@@ -1296,7 +1232,7 @@ def test_stack_never_queries_drill_wallet(harness, doc, special):
                 edu_ledger=lambda rid: calls.append(rid) or raw_bill('50', rid))
     events = [stop_evidence('spend', 100, []), event('run.status', code='spend.stop')]
     report = harness.run([case(doc, 'CAP2', events=events)], edu_ledger_client=ledger)
-    assert not calls and not report['ok']
+    assert not calls and report['ok']
 
 
 @pytest.mark.parametrize('marker', [
@@ -1330,19 +1266,11 @@ def test_later_snapshot_cannot_imply_resume(special):
 def test_settled_stack_without_raw_usage_is_not_zero(harness, doc):
     def configure(c):
         c.billing = lambda rid, **kw: {'phase': 'settled', 'points': '1',
-                                      'pico_events': [], 'edu_rows': []}
+                                      'pico_events': []}
     harness.ops.configure_client = configure
     events = [stop_evidence('wall', 100, []), event('run.status', code='wall.stop')]
     report = harness.run([case(doc, 'CAP1', chat_elapsed=300, events=events)])
     assert not report['ok'] and evidence(report)['reconciliation_error']
-
-
-def test_failed_run_does_not_ignore_actual_debit(harness, doc):
-    def configure(c):
-        c.billing = lambda rid, **kw: {**raw_bill('0', rid), 'edu_rows': raw_bill('1', rid)['edu_rows']}
-    harness.ops.configure_client = configure
-    report = harness.run([case(doc, 'DF1_EXHAUST')])
-    assert not report['ok'] and evidence(report)['billing_overcharges'] == 1
 
 
 @pytest.fixture
@@ -1366,37 +1294,22 @@ async def isolated_db(pico_db):
                     prompt_tokens=tokens, completion_tokens=0, total_tokens=tokens))
         await session.commit()
     await engine.dispose()
-    return pico_db.with_name('deep-eval-debits.sqlite')
 
 
 @pytest.mark.parametrize('cid,kind', [('CAP1', 'wall'), ('CAP2', 'spend')])
-@pytest.mark.parametrize('mixed,fault', [(False, ''), (True, ''), (False, 'missing'),
-                                         (True, 'duplicate'), (False, 'swap')])
-def test_isolated_pause_debits(harness, driver, doc, monkeypatch, isolated_db, samples,
-                               cid, kind, mixed, fault):
+@pytest.mark.parametrize('mixed', [False, True])
+def test_isolated_pause_unchecked(harness, driver, doc, monkeypatch, isolated_db, samples,
+                                  cid, kind, mixed):
     import io
-    import sqlite3
-    from contextlib import closing, redirect_stdout
+    from contextlib import redirect_stdout
 
     import test_pico_deep_eval_edu as drill
 
-    # Only replace Docker transport. Run the actual container code and alter the
-    # committed debits, never the raw usage probe or the reconciliation result.
+    # Exercise the actual read-only probe with two members, replacing only Docker.
+    actions = []
     def docker(args, **kwargs):
         assert args[:5] == ['docker', 'exec', 'ruler-offline-api', 'python', '-c']
-        if args[-2] == 'isolated_settle':
-            assert harness.ops.active
-        if args[-2] == 'isolated_debits':
-            assert not harness.ops.active
-            with closing(sqlite3.connect(isolated_db)) as db, db:
-                assert db.execute('SELECT * FROM accounts').fetchall() == [('teacher-a', -50000)]
-                if fault == 'missing':
-                    db.execute("DELETE FROM debits WHERE pico_event_id='1-1'")
-                elif fault == 'duplicate':
-                    db.execute("INSERT INTO debits SELECT * FROM debits WHERE pico_event_id='1-0'")
-                elif fault == 'swap':
-                    db.execute("UPDATE debits SET points=CASE pico_event_id WHEN '1-0' "
-                               "THEN '35' ELSE '15' END")
+        actions.append(args[-2])
         with monkeypatch.context() as m, redirect_stdout(io.StringIO()) as output:
             m.setattr(sys, 'argv', ['-c', *args[6:]])
             m.setattr(sys, 'path', sys.path.copy())
@@ -1423,28 +1336,25 @@ def test_isolated_pause_debits(harness, driver, doc, monkeypatch, isolated_db, s
     out = next(Path(report['archive']).glob(f'runs/{cid}/*'))
     bill = json.loads((out / 'billing.json').read_text())['1']
     assert [e['id'] for e in bill['pico_events']] == ['1-0', '1-1']
-    assert report['ok'] is (not fault), bill
-    assert bill['ledger_mode'] == 'isolated'
-    assert bill['raw_reconciliation']['ok'] is (not fault)
-    assert len(bill['edu_rows']) == {'missing': 1, 'duplicate': 3}.get(fault, 2)
-    if not fault:
-        assert Decimal(bill['points']) == 50
+    assert actions == ['usage_events']
+    assert report['ok'] and Decimal(bill['points']) == 50
+    assert bill['edu_points'] == 'unchecked' and 'edu_rows' not in bill
+    assert bill['raw_reconciliation'] == {'ok': None, 'reason': '隔离栈无 Edu 实扣'}
+    root = Path(report['archive'])
+    summary = json.loads((root / 'summary.json').read_text())
+    assert summary['ok'] and summary['unchecked_count'] == 1
+    assert '未核：隔离栈无 Edu 实扣' in (root / 'report.md').read_text()
     if mixed:
         assert set(account.raw_rows) == {'run-2'}
 
 
-def test_no_test_debit_cannot_be_created_by_reconciliation(driver, monkeypatch):
-    calls, rows = [], []
-    raw = raw_bill('50', '1')
-
-    def probe(client, rid, action):
-        calls.append(action)
-        if action == 'isolated_settle':
-            rows.extend(raw['edu_rows'])
-        return {'events': raw['pico_events'], 'rows': rows}
-
-    monkeypatch.setattr(driver, '_stack_probe', probe)
-    bill = {'phase': 'settled', 'points': '50'}
-    driver._collect_state_bill('1', bill, NS(), {'run': {'status': 'paused'}}, [])
-    assert not driver.edu_driver.raw_billing_reconciliation(bill)['ok']
-    assert calls == ['isolated_debits', 'usage_events']
+@pytest.mark.parametrize('points', ['1.2', '0'])
+def test_failed_empty_usage_preserves_settlement(harness, doc, points):
+    def configure(c):
+        c.billing = lambda rid, **kw: {'phase': 'settled', 'points': points, 'pico_events': []}
+    harness.ops.configure_client = configure
+    report = harness.run([case(doc, 'DF1_EXHAUST')])
+    bill = json.loads(next(Path(report['archive']).glob('runs/*/*/billing.json')).read_text())['1']
+    assert bill['points'] == points
+    assert not report['ok'] and bill['pico_points'] == 'unknown'
+    assert bill['raw_reconciliation']['ok'] is None

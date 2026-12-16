@@ -119,8 +119,12 @@ def _points(value):
 def billing_violation(record, pico_points, edu_points):
     if record['run']['status'] != 'failed':
         return False
-    p, d = _points(pico_points), _points(edu_points)
-    return 'unknown' in (p, d) or any(Decimal(v) != 0 for v in (p, d))
+    values = [pico_points] if edu_points == 'unchecked' else [pico_points, edu_points]
+    return any(v == 'unknown' or Decimal(v) != 0 for v in map(_points, values))
+
+
+def unchecked(reason):
+    return {'edu_points': 'unchecked', 'raw_reconciliation': {'ok': None, 'reason': reason}}
 
 
 class LedgerPollError(RuntimeError):
@@ -144,21 +148,28 @@ def collect_case_billing(case, run_ids, run_statuses, *, pico_billing_fn, edu_le
             row[key] = None
             try:
                 result = fn(rid, **({'status': row['status']} if side == 'pico' else {}))
-                if side == 'edu' and isinstance(result, dict) and 'pico_events' in result:
-                    row.update(pico_events=result['pico_events'], pico_points=_points(result['pico_points']))
+                if side == 'edu' and isinstance(result, dict):
+                    if 'pico_events' in result:
+                        row.update(pico_events=result['pico_events'],
+                                   pico_points=_points(result['pico_points']))
+                    if result.get('points') == 'unchecked':
+                        row.update(unchecked(result['reason']), edu_rows=result['edu_rows'])
+                        continue
                 row[f'{side}_points'] = _points(result)
                 if isinstance(result, dict) and key in result:
                     row[key] = result[key]
                 elif read_rows is not None and row[f'{side}_points'] != 'unknown':
                     row[key] = read_rows(rid)
             except LedgerPollError as exc:
-                row.update(edu_points='unknown', edu_rows=exc.rows, **exc.refreshed)
+                row.update(edu_points='unknown', edu_rows=exc.rows, **exc.refreshed,
+                           raw_reconciliation={'ok': False, 'error': exc.error_type})
                 errors.append(f'{rid}:edu:{exc.error_type}')
             except Exception as exc:  # noqa: BLE001 — retain failure type without credentials
                 row[f'{side}_points'] = 'unknown'
                 errors.append(f'{rid}:{side}:{type(exc).__name__}')
-        row['raw_reconciliation'] = raw_reconciliation(
-            row.get('pico_events'), row.get('edu_rows'))
+        if 'raw_reconciliation' not in row:
+            row['raw_reconciliation'] = raw_reconciliation(
+                row.get('pico_events'), row.get('edu_rows'))
         runs.append(row)
     return {'case_id': case['id'], 'runs': runs}
 
@@ -278,14 +289,6 @@ def raw_reconciliation(pico_events, edu_rows):
     }
 
 
-def raw_billing_reconciliation(bill):
-    """The points view signals settlement only. Compare the two raw ledgers."""
-    events = bill.get('pico_events')
-    if bill.get('phase') == 'settled' and events == []:
-        return raw_reconciliation(None, bill.get('edu_rows'))
-    return raw_reconciliation(events, bill.get('edu_rows'))
-
-
 def _stopped_run_events(client, run_id):
     getter = getattr(client, 'run_events', None)
     if not callable(getter):
@@ -320,6 +323,11 @@ def reconcile_e_batch(batch_dir, current_runs, out_artifacts_dir, e):
         writer = csv.DictWriter(stream, fieldnames=['case_id', 'run_id', 'status', 'pico_points', 'edu_points', 'match'])
         writer.writeheader()
         for r in sorted(runs, key=lambda r: (r['case_id'], r['run_id'])):
+            if r.get('edu_points') == 'unchecked':
+                errors += 1
+                writer.writerow({key: r[key] for key in writer.fieldnames if key != 'match'}
+                                | {'match': 'unchecked'})
+                continue
             p, d = [_points(None if r.get('tokens_unknown') else r.get(f'{side}_points')) for side in ('pico', 'edu')]
             known = 'unknown' not in (p, d)
             overcharge = billing_violation({'run': r}, p, d)

@@ -480,6 +480,10 @@ def _e8(case, out, truth, e, checks):
                "reconciliation.csv/case_id",
            ))
     for r in rows:
+        if r.get("edu_points") == "unchecked":
+            core._check(checks, "row reconciled", False,
+                        core._detail("实扣未核", "实扣与用量相符", f"reconciliation.csv/run {r.get('run_id')}"))
+            continue
         points = []
         for side in ("edu", "pico"):
             value, scale = (r[f"{side}_points"], 1) if r.get(f"{side}_points") is not None else (

@@ -7,7 +7,13 @@ import time
 from decimal import Decimal
 
 import httpx
-from pico_deep_eval_edu import STOPPED, LedgerPollError, fetch_wallet_snapshot, validate_edu_config
+from pico_deep_eval_edu import (
+    STOPPED,
+    LedgerPollError,
+    _raw_amount,
+    fetch_wallet_snapshot,
+    validate_edu_config,
+)
 from pico_deep_eval_stack import _remaining
 
 
@@ -156,9 +162,8 @@ class LiveEduLedgerClient(_DrillClient):
                     bill.get('phase') == 'settled' and bill.get('points') is not None))):
                 result.update(points=str(total), tokens_unknown=False); break
             if not self._poll(deadline) or time.monotonic() >= deadline:
-                if (not events and status in STOPPED
-                        and (status == 'failed' or (
-                            bill.get('phase') == 'pending' and bill.get('points') is None))):
+                if (not events and status in STOPPED - {'failed'}
+                        and bill.get('phase') == 'pending' and bill.get('points') is None):
                     result.update(points='0', tokens_unknown=False)
                 break
         result['pico_events'] = events
@@ -172,73 +177,72 @@ class LiveEduLedgerClient(_DrillClient):
                               self._request('GET', url, edu=True, deadline=deadline, **kw))
         if run_id not in self.raw_events:
             self.raw_events[run_id] = _events(self.probe('usage_events', run_id=run_id, deadline=deadline))
+        events = self.raw_events[run_id]
+        bill = self.billing.get(run_id, {})
+        if _unknown(events) or (not events and bill.get('points') != '0'):
+            return {'points': None, 'tokens_unknown': True}
+
+        current_rows = None
         refreshed = {}
         while True:
-            result = self._read_debits(run_id, deadline, refreshed)
-            if not result.get('events_changed'):
-                return {**refreshed, **result}
-            if not self._poll(deadline) or time.monotonic() >= deadline:
-                return {**refreshed, 'points': None, 'tokens_unknown': True}
-            # A release raced the previous snapshot. Reread both sides within
-            # the same deadline, never query Edu with the old event IDs.
-            status = self.billing.get(run_id, {}).get('status', status)
-            pico = self._pico_billing(run_id, status, deadline)
-            refreshed = {'pico_events': pico['pico_events'], 'pico_points': pico['points']}
-            if pico['tokens_unknown']:
-                return {**refreshed, 'points': None, 'tokens_unknown': True}
-
-    def _read_debits(self, run_id, deadline, refreshed):
-        events = self.raw_events[run_id]
-        if _unknown(events): return {'points': None, 'tokens_unknown': True}
-        ids = [e['id'] for e in events]
-        if not ids and self.billing.get(run_id, {}).get('points') != '0':
-            return {'points': None, 'tokens_unknown': True}
-        free_sandbox_ids = {e['id'] for e in events if _is_free_sandbox(e)}
-        required = {
-            e['id'] for e in events
-            if e['id'] not in free_sandbox_ids and _amount(e['points']) > 0
-        }
-        current_rows = None
-        while True:
+            ids = [e['id'] for e in events]
             try:
                 response = _invoke(self.ledger_cmd, {'school_id': self.cfg.school_id, 'run_id': run_id,
                     'pico_event_ids': ids}, self.run_command, deadline=deadline)
-                if response.get('events_changed'):
-                    return response
                 rows = response.get('rows')
                 if not isinstance(rows, list) or any(
                         not isinstance(r, dict) or not isinstance(r.get('pico_event_id'), str)
                         or 'points' not in r for r in rows):
                     raise ValueError('ledger missing row fields')
+                current_rows = [
+                    {'pico_event_id': r['pico_event_id'], 'points': r['points']} for r in rows
+                ]
+                self.raw_rows[run_id] = current_rows
+                # The ledger only sees the IDs we sent. Check for releases during
+                # the query before accepting even a complete (or empty) result.
+                latest = _events(self.probe('usage_events', run_id=run_id, deadline=deadline))
+                if {e['id'] for e in latest} != set(ids):
+                    refreshed = {'pico_events': latest, 'pico_points': 'unknown'}
+                    pico = self._pico_billing(run_id, bill.get('status', status), deadline)
+                    events = pico['pico_events']
+                    refreshed = {'pico_events': events, 'pico_points': pico['points']}
+                    if pico['tokens_unknown']:
+                        break
+                elif (total := self._debit_total(events, current_rows)) is not None:
+                    return {**refreshed, 'points': str(total), 'tokens_unknown': False}
             except (TimeoutError, RuntimeError, ValueError) as exc:
-                if current_rows is None and not refreshed:
+                if current_rows is None:
                     raise
+                if refreshed and isinstance(exc, TimeoutError):
+                    break
                 raise LedgerPollError(exc, current_rows, refreshed) from exc
-            current_rows = [
-                {'pico_event_id': r['pico_event_id'], 'points': r['points']} for r in rows
-            ]
-            self.raw_rows[run_id] = current_rows
-            row_ids = [r['pico_event_id'] for r in rows]
-            unique_row_ids = set(row_ids)
-            points_valid = True
-            for r in rows:
-                if r['points'] is None:
-                    if r['pico_event_id'] not in free_sandbox_ids:
-                        points_valid = False
-                else:
-                    try: _amount(r['points'])
-                    except ValueError: points_valid = False
-            if (len(row_ids) == len(unique_row_ids)
-                    and required <= unique_row_ids <= set(ids)
-                    and points_valid):
-                total = sum(
-                    (Decimal(0) if r['points'] is None else _amount(r['points']) for r in rows),
-                    Decimal(0),
-                )
-                return {'points': str(total), 'tokens_unknown': False}
             if not self._poll(deadline) or time.monotonic() >= deadline:
-                # Preserve this response even when the debits never reconciled.
-                return {'points': None, 'tokens_unknown': True, 'edu_rows': current_rows}
+                break
+        if refreshed:
+            return {**refreshed, 'points': 'unchecked', 'reason': '新增用量后等待扣款超时',
+                    'edu_rows': current_rows}
+        return {'points': None, 'tokens_unknown': True, 'edu_rows': current_rows}
+
+    @staticmethod
+    def _debit_total(events, rows):
+        free_sandbox_ids = {e['id'] for e in events if _is_free_sandbox(e)}
+        required = {
+            e['id'] for e in events
+            if e['id'] not in free_sandbox_ids and _amount(e['points']) > 0
+        }
+        row_ids = {r['pico_event_id'] for r in rows}
+        if len(row_ids) != len(rows) or not required <= row_ids <= {e['id'] for e in events}:
+            return None
+        total = Decimal(0)
+        for row in rows:
+            if row['points'] is None and row['pico_event_id'] in free_sandbox_ids:
+                continue
+            amount = _raw_amount(row['points'])
+            if amount is None:
+                return None
+            total += amount
+        return total
+
     def run_events(self, run_id):
         deadline = min(time.monotonic() + self.grace_s, self.release_by)
         body = self._json(f'/v1/runs/{run_id}/events', deadline=deadline)

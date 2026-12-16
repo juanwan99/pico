@@ -1,6 +1,7 @@
 """#1506 B1-2b: regular isolated-stack runs; hidden truth never enters uploads."""
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import shutil
@@ -112,43 +113,25 @@ def _snapshot(client, conv, out, n, ops=None):
     return workspace['files']
 
 
-def _stack_command(client, rid, action, source):
-    raw = subprocess.check_output([
-        'docker', 'exec', f'ruler-{client.stack}-api', 'python', '-c', source, action, rid,
-    ], text=True, timeout=stack._remaining(client.checker_deadline, 30))
-    return raw
+def _collect_state_bill(rid, bill, client, errors):
+    from pico_deep_eval_adapters import pico_data
 
-
-def _post_state_debits(client, rid):
-    from pico_deep_eval_adapters import container_source, post_test_debits
-
-    source = container_source(post_test_debits) + "\nasyncio.run(post_test_debits(sys.argv[2]))"
-    _stack_command(client, rid, 'isolated_settle', source)
-
-
-def _stack_probe(client, rid, action):
-    from pico_deep_eval_adapters import container_source, pico_data
-
-    source = (container_source(pico_data)
+    bill.update(edu_driver.unchecked('隔离栈无 Edu 实扣'))
+    if 'pico_events' in bill:
+        return
+    source = ('import asyncio, json, sys\n'
+              "sys.path[:0] = ['services/api', 'services/orchestrator', 'services']\n"
+              + inspect.getsource(pico_data)
               + "\nrequest = {'action': sys.argv[1], 'run_id': sys.argv[2]}\n"
               "print(json.dumps(asyncio.run(pico_data(request, 'deep-eval'))))")
-    return json.loads(_stack_command(client, rid, action, source))
-
-
-def _collect_state_bill(rid, bill, client, record, errors):
-    if 'edu_rows' not in bill and not special.plain_failure(record):
-        bill['ledger_mode'] = 'isolated'
-        try:
-            bill['edu_rows'] = _stack_probe(client, rid, 'isolated_debits')['rows']
-        except Exception as exc:  # noqa: BLE001 — retain the probe failure, never substitute usage
-            bill['edu_points'] = 'unknown'
-            errors.append(f'{rid}:isolated:{type(exc).__name__}')
-    if 'pico_events' not in bill:
-        try:
-            bill['pico_events'] = _stack_probe(client, rid, 'usage_events')['events']
-        except Exception as exc:  # noqa: BLE001 — evidence failures must not abort dispatch
-            bill['pico_points'] = 'unknown'
-            errors.append(f'{rid}:pico:{type(exc).__name__}')
+    try:
+        raw = subprocess.check_output([
+            'docker', 'exec', f'ruler-{client.stack}-api', 'python', '-c', source,
+            'usage_events', rid,
+        ], text=True, timeout=stack._remaining(client.checker_deadline, 30))
+        bill['pico_events'] = json.loads(raw)['events']
+    except Exception as exc:  # noqa: BLE001 — evidence failures must not abort dispatch
+        errors.append(f'{rid}:pico:{type(exc).__name__}')
 
 
 def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
@@ -213,7 +196,6 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
         except Exception as exc:  # noqa: BLE001 — watchdog failure cancels the batch and is retained
             e['crashes'] = 1; e['error_message'] += f'; memory watchdog: {exc}'; stop.set(); client.client.close()
     replies, seen_artifacts, watch_done = [], {}, threading.Event(); capture = Capture()
-    debit_errors = {}
     watch = threading.Thread(target=monitor_memory, daemon=True)
     try:
         guard = nullcontext(lambda cancel: client.client.close()) if case['id'] == 'FB_CONC' else stack.execution_guard(client, conv, e, deadline, stop)
@@ -253,14 +235,6 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
                 if case['id'] == 'XL_TTL' and len(replies) == 2:
                     browser_files = special.ttl_capture(case, client, out, ops, idle)
                 if not special.supported(case): grade = client.grade(case, out / 'artifacts', truth, e, deadline)
-            if ops:
-                records = json.loads((out / 'observations.json').read_text())
-                for rid, record in records.items():
-                    if special.requires_state_raw(case, record) and not special.plain_failure(record):
-                        try:
-                            _post_state_debits(client, rid)
-                        except Exception as exc:  # noqa: BLE001 — retain the failed debit, still read usage
-                            debit_errors[rid] = type(exc).__name__
     except Exception as exc:  # noqa: BLE001 — preserve failed run evidence, never a fake pass
         e['crashes'] = 1; e['error_message'] += f'; {type(exc).__name__}: {exc}'
         grade = {'ok': False, 'error': e['error_message']}
@@ -277,13 +251,9 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
                 if case['id'] != 'FB_CONC': bills[rid] = client.billing(rid, status=record['run']['status'])
                 bill = bills.get(rid)
                 if special.requires_state_raw(case, record):
-                    if rid in debit_errors:
-                        bill.update(ledger_mode='isolated', edu_rows=None, edu_points='unknown')
-                        e.setdefault('billing_errors', []).append(f'{rid}:isolated:{debit_errors[rid]}')
-                    _collect_state_bill(rid, bill, client, record,
-                                        e.setdefault('billing_errors', []))
+                    _collect_state_bill(rid, bill, client, e.setdefault('billing_errors', []))
                 elif isinstance(bill, dict) and edu_driver.billing_violation(
-                        record, bill.get('points'), bill.get('points')):
+                        record, bill.get('points'), 'unchecked'):
                     e['billing_overcharges'] = 1
             if special.supported(case):
                 special.finish(case, out, e, bills)

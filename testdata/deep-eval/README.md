@@ -41,11 +41,11 @@ B1-2b常规执行：`python3 scripts/pico-deep-eval.py --stack base --idx 0 --mo
 归档为`<archive-dir>/<YYYYMMDD-HHMMSS>-<6hex>/runs/<case>/r<round>-<uid>/`，目录独立且永不覆写；每run存`meta/evidence/grade/observations/billing.json`及`artifacts/turns/RNN/`版本快照，按工作区outputs内相对路径还原。隐藏truth仅留本地inputs供离线判分，大小写、符号链接、穿越及压缩包中的truth均拒绝上传。
 B1-3c已接XL_TTL/FB_CONC，以及CAP1–CAP4、DF1–DF3的RECOVER/EXHAUST、DR1–DR3和R/A/B/C/N/F。03:30停派、03:45主动取消、03:50释放资源；越界run标`window_overlap`立即停派。运行期间内存低于阈值即取消本批在途任务；03:30只停派，在途用例可续轮至03:45。断流恢复同样采证；历史归档按工作区哈希补齐快照，避免最近80条列表截断。仅在编排/单测合入且获准后执行真实上游，当前离线测试不代表深测已开跑或通过。
 
-B1-3a状态题独占隔离栈，临时覆写仅限`ruler-<stack>-api`；每题finally无条件恢复原容器配置并复核`/health`为200，恢复失败立即停队。故障桩仅绑回环且每run独立state/log与reset_token，题毕mode=off并精确统计本轮注入；失败/暂停同样从工作区取中间产物，真实事件和账单判上限与失败零扣费；cancelled / paused 按已用实扣，按停核查见 #1662，按expected_outcome合并终态。
+B1-3a状态题独占隔离栈，临时覆写仅限`ruler-<stack>-api`；每题finally无条件恢复原容器配置并复核`/health`为200，恢复失败立即停队。故障桩仅绑回环且每run独立state/log与reset_token，题毕mode=off并精确统计本轮注入；失败/暂停同样从工作区取中间产物，用真实事件和原始用量判上限与失败零分，按停核查见 #1662，按expected_outcome合并终态。
 
-#1662 状态题按 run 核账。单跑及混跑 E 组时，取消、暂停及 CAP2 都在 `ruler-<stack>-api` 内核对 `deep-eval` 测试租户的个人扣账。隔离栈保持 Edu 关闭，演练校钱包只供 E 组使用。普通失败轮按原始用量核零分，已有实扣行也须核零分。普通成功轮无需原始核账。CAP2 只用核验通过的原始用量合计判断积分上限。
+#1662 只有演练校 E 组核对 Edu 实扣。隔离栈关闭 Edu，单跑或与 E 组混跑时，取消、暂停、失败及 CAP2 的账单在 `billing.json` 中写 `edu_points="unchecked"`、`raw_reconciliation.ok=null`，原因是「隔离栈无 Edu 实扣」。实扣一栏不参与隔离栈判分，停后调用仍逐段检查。`summary.json` 的 `unchecked_count` 和 `report.md` 总览按有效运行中的账单条数统计未核项，明细列出 run 和原因。
 
-隔离模式在内部 `billing.json` 标记 `ledger_mode=isolated`。`scripts/pico_deep_eval_runner.py` 在执行守卫退出前单独启动 `scripts/pico_deep_eval_adapters.py` 的测试扣账流程。它通过 `export_usage_events` 分页消费本轮已放行的个人正分事件，在临时栈的 `deep-eval-debits.sqlite` 中逐笔扣减成员测试账户。测试余额从零起算，负值表示累计支出。每笔流水取扣减前后的余额差，与余额一起提交，随栈销毁。核账阶段按学校、成员、run 只读回查扣账行（沿用 `edu_rows` 字段），与只读探针取得的完整原始用量按事件 ID、逐笔金额、总额核对。漏扣、重复扣、金额不符或缺证据均判红。此路径只验证隔离测试扣账，不能证明真实 Edu 钱包已扣款。
+隔离栈按 run 只读 Pico 原始用量。CAP2 用原始事件合计判断积分上限，失败轮须有明确的零分用量。失败轮缺原始用量记 `unknown` 并判红，空合计不覆盖已结算的 `points`。普通成功轮无需原始核账。
 
 每次 `wall.stop`、`spend.stop` 暂停出口各须有对应的 `run.stop_evidence`。墙钟取首次发现到期的时刻。停止出口关闭该 run 的代理派发并等待重试任务结束，再采集请求账。合并同一 run 各类快照，逐段检查停止后、`run.resume` 的 `created_at` 之前发起的请求。普通运行状态不能截断区间。CAP1 明确超时失败时沿用干净失败判据，无需暂停证据。
 
@@ -61,7 +61,7 @@ B1-4：每批结束自动写`summary.json`、`runs.csv`、`report.md`，保留�
 B2a接入E1–E8协调器：`--cases E1 --edu-base <edu> --pico-ui-base <pico> --edu-login drill.<教师>`；仅E组无需`--stack`，固定演练校ID并拒绝非`drill.*`账号；dry-run/report-only无需身份参数。
 浏览器采用stdin/stdout逐行JSON：先接收spec，登录后发`session/conversation_id`、逐run发`run/run_id/status`，E5停止后发`stopped/run_id`，每步等待`{continue:true}`才续做，最后发`{type:result,evidence:回执}`；注入runner接受`checkpoint`回调及`stop`事件。口令仅走环境，令牌/个人账不入提示词或meta/evidence，隐藏truth不上传。
 每run的`billing.json`含`case_id/runs`，账本客户端提供`pico_billing(run_id,status=...)`、`edu_ledger(run_id)`、`run_events(run_id)`及`lifecycle(conversation_id,cfg)`（复用现有stack执行守卫兼容客户端）；内存/截止/异常均取消服务端并核实释放、回收浏览器进程组；E5检查点须核零残留才放行，finally逐run采账，失败侧记unknown及脱敏异常类型；浏览器脚本由B2b提供，缺依赖绝不伪绿。
-每run内部证据`billing.json`保留Pico原始`usage_events`（`pico_events`）、Edu逐行`edu_rows`（带`pico_event_id`）及`raw_reconciliation`（按事件 ID 逐笔核对 Decimal 金额，再核总额，缺行/重复行/重复ID/unknown/非有限数/总额不等都判红）；对外`reconciliation.csv`列不变，逐行证据只进内部`billing.json`。已结算的非失败轮缺原始事件判红。用量未知时保留本次读到的原始行，判红。Edu 轮询中途超时或探针报错时，保留本次轮询最后一次成功读取的明细（含空列表），本次从未读到则为 `null`。实扣记为 `unknown`，在 `billing_errors` 记录脱敏异常类型并判红，不读历史缓存。
+每run内部证据`billing.json`保留Pico原始`usage_events`（`pico_events`）、Edu逐行`edu_rows`（带`pico_event_id`）及`raw_reconciliation`（按事件 ID 逐笔核对 Decimal 金额，再核总额，缺行/重复行/重复ID/unknown/非有限数/总额不等都判红）；对外`reconciliation.csv`列不变，逐行证据只进内部`billing.json`。失败轮或已结算轮缺原始事件记 `unknown` 并判红。用量未知时保留本次读到的原始行，判红。Edu 轮询中途超时或探针报错时，保留本次轮询最后一次成功读取的明细（含空列表），本次从未读到则为 `null`。一般探针异常将实扣记为 `unknown`，在 `billing_errors` 记录脱敏异常类型并判红，不读历史缓存。新增用量后的超时见下文。
 E5在服务端写下`run.cancel_requested`后，以事件里的服务端Unix时间`at`为停止边界（不用运行时察觉取消的时刻）；runtime在取消/暂停出口发`run.stop_evidence`，记录`kind`（cancel/spend/wall）、`at`（取消轮用运行时出口时间，暂停轮用触发上限的Unix时间）和上游逐次请求账`requests`（每次实际发往上游的请求，含429/504失败与首分片前取消，记录Unix `at`与单调`mono`）。E5判停后模型调用数为`requests[*].at > 服务端取消时间`的数量，必须为0；缺证据、字段非法或停后新增调用都计入 E 组可靠性事故，整批判红。成功轮事件序列不变，不新增`run.stop_evidence`也不补`run.timing`。
 E8在自身结算、下载后按同批每次执行的 `run_ids` 和 `stopped_run_id` 检查账单是否齐全，Decimal逐行核账并覆盖模型同名`reconciliation.csv`；unknown不当0、缺题/差额/failed 扣费、原始逐行对账失败均判红；cancelled / paused 按已用实扣，截图PNG与HAR必须独立存在且非空。
 
@@ -71,7 +71,7 @@ B2b-1：E组实跑须提供 `--edu-ledger-cmd '<只读账本适配器>'` 与 `--
 - Pico探针：`{"action":"residuals","conversation_id":"<id>","run_id":"<id>"}` → `{"residual_containers_after_stop":0,"residual_locks_after_stop":0,"workspace_idle":true}`；终态等待与残留轮询共用15秒宽限截止，三项清空立即放行，期满返最后采样，协调器同时核两项计数为0和workspace_idle=true才放行，否则判失败；迟到回执报错。
 - Pico探针：`{"action":"lifecycle_state","conversation_id":"<id>"}` → `{"containers":{"<box-id>":"<run-id>"},"workspace":{"idle":false}}`。
 - Pico受控关闭：`{"action":"close_sandbox","conversation_id":"<id>","session_ids":["<sid>"]}` → `{"<sid>":{"absent":true}}`；须关闭并验证指定会话已不存在。
-- Edu账本：`{"school_id":"<演练校ID>","run_id":"<id>","pico_event_ids":["<event-id>"]}` → `{"rows":[{"pico_event_id":"<event-id>","points":"0.123"}]}`；只读查询 `public.pico_wallet_ledger` 的 `kind='debit' AND billed_to='member'` 原始行，严格按演练校、run及事件ID限定，不另建账本或换算积分。复查发现本轮新增事件时返回 `{"events_changed":true}`，跳过旧 ID 查询。协调器在同一账本截止时间内重采两侧，无法确认则判红。
+- Edu账本：`{"school_id":"<演练校ID>","run_id":"<id>","pico_event_ids":["<event-id>"]}` → `{"rows":[{"pico_event_id":"<event-id>","points":"0.123"}]}`；只读查询 `public.pico_wallet_ledger` 的 `kind='debit' AND billed_to='member'` 原始行，严格按演练校、run及事件ID限定，不另建账本或换算积分。协调器每次读完扣款行都复查本轮原始事件，包括首次为空的情况。若事件集合变化，在原截止时间内保留已读明细，用更新后的 ID 重查扣款。超时仍未确认时，实扣和 E8 的 `match` 均记 `unchecked`（未核），E 组核账不通过。
 
 #1646 起跑适配器（在仓库根目录执行，所有连接值由起跑方注入）：
 

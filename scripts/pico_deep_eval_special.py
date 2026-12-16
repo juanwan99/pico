@@ -196,11 +196,6 @@ def requires_state_raw(case, record):
                    for ev in record['events']))
 
 
-def plain_failure(record):
-    return (record.get('run', {}).get('status') == 'failed'
-            and not any(_stop_kind(event) for event in record['events']))
-
-
 def finish(case, out, e, bills):
     records = json.loads((out / 'observations.json').read_text())
     events = [ev for record in records.values() for ev in record['events']]
@@ -218,28 +213,21 @@ def finish(case, out, e, bills):
         if not requires_state_raw(case, record):
             continue
         bill = bills.get(rid, {})
-        if (plain_failure(record)
-                and 'edu_rows' not in bill and 'edu_points' not in bill):
-            # Isolated failure exports must be zero even when the stack has no wallet.
-            events_for_run = bill.get('pico_events')
-            if isinstance(events_for_run, list):
-                amount, errors, *_ = edu.pico_usage(events_for_run)
-                bill['points'] = 'unknown' if errors else str(amount)
-            else:
-                bill['points'] = 'unknown'
-            if bill['points'] == 'unknown' or Decimal(bill['points']) != 0:
-                e['billing_overcharges'] = 1
-            continue
-        raw = edu.raw_billing_reconciliation(bill)
-        bill['raw_reconciliation'] = raw
-        # Archive reports read this field. Do not report the settlement view as usage.
-        bill['points'] = raw['pico_total'] if raw['ok'] else 'unknown'
-        if not raw['ok']:
-            e['reconciliation_error'] = max(e.get('reconciliation_error', 0), 1)
+        usage = bill.get('pico_events')
+        if usage:
+            amount, errors, *_ = edu.pico_usage(usage)
+            bill['pico_points'] = bill['points'] = 'unknown' if errors else str(amount)
+        elif usage == [] and bill.get('phase') != 'settled' and record['run']['status'] != 'failed':
+            bill['pico_points'] = '0'
         else:
-            total += Decimal(raw['pico_total'])
+            # Keep the settled view for the report, never replace it with an empty sum.
+            bill['pico_points'] = 'unknown'
+        if bill['pico_points'] == 'unknown':
+            e['reconciliation_error'] = 1
+        else:
+            total += Decimal(bill['pico_points'])
         if record.get('run') and edu.billing_violation(
-                record, raw['pico_total'], raw['edu_total']):
+                record, bill['pico_points'], bill.get('edu_points')):
             e['billing_overcharges'] = 1
 
     for kind in ('spend', 'wall'):

@@ -832,3 +832,14 @@ def test_cap1_clean_timeout_without_pause_evidence(samples, tmp_path, status, ok
     evidence = {**evidence, "status": status, "error_message": "处理超时，请稍后继续"}
     del evidence["model_calls_after_stop"], evidence["stop_evidence_ok"]
     assert module("checkers").grade_case(case, out, truth, evidence)["ok"] is ok
+
+
+def test_e8_unchecked_debit_is_reported_without_decimal_conversion(samples, tmp_path):
+    def mutate(out, truth):
+        path = out / "reconciliation.csv"
+        rows = module("checkers")._csv(path)
+        rows[4]["edu_points"] = "unchecked"
+        write_csv(path, rows)
+    result = grade(samples, "E8", tmp_path, mutate)
+    assert not result["ok"]
+    assert "run-5" in str(result["checks"]) and "未核" in str(result["checks"])

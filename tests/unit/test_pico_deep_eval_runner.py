@@ -104,8 +104,7 @@ def offline(driver, monkeypatch):
             self.bills.append((rid, status))
             event = {'id': f'ev-{rid}', 'kind': 'llm', 'points': '0',
                      'tokens_unknown': False, 'estimated': False}
-            return {'run_id': rid, 'points': '0', 'pico_events': [event],
-                    'edu_rows': [{'pico_event_id': event['id'], 'points': '0'}]}
+            return {'run_id': rid, 'points': '0', 'pico_events': [event]}
         def grade(self, case, out, truth, evidence, deadline): assert truth == {'hidden': 1} if case.get('generator') else truth is None; return {'ok': evidence['status'] == 'succeeded'}
     @contextmanager
     def guard(client, conv, evidence, deadline, stop): guards.append((deadline, stop)); yield (lambda cancel: None)
@@ -702,10 +701,9 @@ def test_pico_usage_cannot_stand_in_for_edu_debits(driver, monkeypatch):
         client = NS(stack='offline', base='http://offline', headers={}, client=http,
                     checker_deadline=time.monotonic() + 5)
         bill = {'points': '50'}
-        driver._collect_state_bill('r', bill, client, {'run': {'status': 'paused'}}, [])
+        driver._collect_state_bill('r', bill, client, [])
         assert bill['pico_events'] == [event]
-        raw = driver.edu_driver.raw_billing_reconciliation(bill)
-    assert not raw['ok'] and bill.get('edu_rows') is None
+    assert bill['edu_points'] == 'unchecked' and 'edu_rows' not in bill
 
 
 def test_capacity_coordinator_can_probe_after_actor_guards(driver, monkeypatch):
@@ -717,6 +715,6 @@ def test_capacity_coordinator_can_probe_after_actor_guards(driver, monkeypatch):
         return json.dumps({'events': [], 'rows': []})
     monkeypatch.setattr(driver.subprocess, 'check_output', probe)
     bill, errors = {'points': '0'}, []
-    driver._collect_state_bill('actor-1', bill, client, {'run': {'status': 'cancelled'}}, errors)
+    driver._collect_state_bill('actor-1', bill, client, errors)
     assert not errors and all(rid == 'actor-1' and 0 < timeout <= 5 for rid, timeout in calls)
-    assert driver.edu_driver.raw_billing_reconciliation(bill)['ok']
+    assert bill['raw_reconciliation']['ok'] is None and bill['edu_points'] == 'unchecked'
