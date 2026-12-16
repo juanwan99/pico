@@ -8,15 +8,18 @@ jest.mock('@librechat/client', () => ({ useToastContext: () => ({ showToast: moc
 
 jest.mock('~/store', () => ({
   saveDrafts: { key: 'saveDrafts', default: true },
+  runEndByIndex: () => 'runEnd',
+  submissionByIndex: () => 'submission',
 }));
 
 jest.mock('~/Providers', () => ({
   useChatFormContext: jest.fn(),
-  useChatContext: () => ({ getMessages: mockGetMessages }),
+  useChatContext: () => ({ getMessages: mockGetMessages, index: 0 }),
 }));
 
 jest.mock('~/data-provider', () => ({
   useGetFiles: jest.fn(),
+  useStreamStatus: () => mockStreamStatus,
 }));
 
 jest.mock('~/utils', () => ({
@@ -37,6 +40,9 @@ import { encodeBase64, getAskAnswerDraftId, getDraft, setDraft } from '~/utils';
 import store from '~/store';
 import { ContinueDraftContext, useAutoSave } from './useAutoSave';
 
+let mockStreamStatus: { data?: { active: boolean }; isFetching: boolean };
+let mockResumeId: string | undefined;
+let mockRunEnd: { conversationId: string } | null;
 const mockGetMessages = jest.fn();
 const mockSetValue = jest.fn();
 const mockGetDraft = getDraft as jest.Mock;
@@ -48,7 +54,14 @@ const makeTextAreaRef = (value = '') =>
   }) as unknown as React.RefObject<HTMLTextAreaElement>;
 
 beforeEach(() => {
+  mockStreamStatus = { isFetching: true };
+  mockRunEnd = null;
+  mockResumeId = undefined;
   (useRecoilValue as jest.Mock).mockImplementation((atom) => {
+    if (atom === 'runEnd') return mockRunEnd;
+    if (atom === 'submission' && mockResumeId) {
+      return { conversation: { conversationId: mockResumeId }, resumeStreamId: mockResumeId };
+    }
     if (atom === store.saveDrafts) return true;
     return undefined;
   });
@@ -334,6 +347,12 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       },
       show: (conversationId: string, isSubmitting: boolean) =>
         tab.rerender({ conversationId, isSubmitting }),
+      finish: () => {
+        mockRunEnd = { conversationId: id };
+        drafts.clearAllDrafts(id);
+        tab.rerender({ conversationId: id, isSubmitting: false });
+        mockRunEnd = null;
+      },
       unmount: tab.unmount,
       queue: (text: string) => {
         textarea.value = text;
@@ -351,30 +370,6 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     };
   }
 
-  it('isolates the live composer even with autosave disabled', () => {
-    (useRecoilValue as jest.Mock).mockReturnValue(false);
-    const tab = openTab(Constants.NEW_CONVO);
-    tab.show(Constants.NEW_CONVO, true);
-    tab.type('未发的草稿', uploads[0]);
-    tab.show('chat-b', true);
-    expect(tab.current()).toEqual(['']);
-    tab.show('chat-b', false);
-    expect(tab.current()).toEqual(['']);
-    expect(localStorage.length).toBe(0);
-  });
-
-  it('keeps the same composer when the first submission gets its ID with autosave off', () => {
-    (useRecoilValue as jest.Mock).mockReturnValue(false);
-    const tab = openTab(Constants.NEW_CONVO);
-    tab.show(Constants.NEW_CONVO, true);
-    tab.type('下一条', uploads[0]);
-    mockGetMessages.mockReturnValue([{ conversationId: 'chat-a' }]);
-    tab.show('chat-a', true);
-    tab.show('chat-a', false);
-    expect(tab.current()).toEqual(['下一条', 'alpha']);
-    expect(localStorage.length).toBe(0);
-  });
-
   it.each([true, false])('restores continue on reload and completion (cached files=%s)', (cached) => {
     const first = openTab('chat-a');
     first.type('留给下一轮', uploads[0]);
@@ -388,11 +383,93 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       resumed.show('chat-a', true);
     }
     expect(resumed.current()).toEqual(['留给下一轮', 'alpha']);
-    drafts.clearAllDrafts('chat-a');
-    resumed.show('chat-a', false);
+    resumed.finish();
     expect(resumed.current()).toEqual(['留给下一轮', 'alpha']);
     expect(drafts.getDraft('chat-a')).toBe('留给下一轮');
     expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'chat-a')).toBe('["alpha"]');
+  });
+
+  it('keeps the running draft on SSE navigation cleanup and resumes it on return', () => {
+    const tab = openTab('chat-a');
+    tab.type('留在甲', uploads[0]);
+    tab.continue();
+    tab.show('chat-a', false); // navigation closed the stream before B loaded
+    const pending = `${Constants.PENDING_CONVO}:chat-a`;
+    expect(drafts.getDraft(pending)).toBe('留在甲');
+    tab.show('chat-b', false);
+    expect(tab.current()).toEqual(['']);
+    tab.show('chat-a', false);
+    mockStreamStatus = { data: { active: true }, isFetching: false };
+    tab.show('chat-a', true);
+    expect(tab.current()).toEqual(['留在甲', 'alpha']);
+    tab.finish();
+    expect(tab.current()).toEqual(['留在甲', 'alpha']);
+    expect(drafts.getDraft(pending)).toBe('');
+  });
+
+  it('switches directly between two running drafts before resuming the destination', () => {
+    const second = openTab('chat-b');
+    second.type('乙的原稿', uploads[1]);
+    second.continue();
+    second.unmount();
+    const tab = openTab('chat-a');
+    tab.type('甲的原稿', uploads[0]);
+    tab.continue();
+    tab.show('chat-a', false);
+    tab.show('chat-b', false);
+    mockResumeId = 'chat-b';
+    mockStreamStatus = { data: { active: true }, isFetching: false };
+    tab.show('chat-b', true);
+    expect(tab.current()).toEqual(['乙的原稿', 'beta']);
+    expect(drafts.getDraft(`${Constants.PENDING_CONVO}:chat-b`)).toBe('乙的原稿');
+    expect(drafts.getDraft(`${Constants.PENDING_CONVO}:chat-a`)).toBe('甲的原稿');
+  });
+
+  it('recovers edits after offline completion and retires the pending draft before a new send', () => {
+    drafts.setDraft({ id: 'chat-a', value: '原稿' });
+    const first = openTab('chat-a');
+    first.type('原稿', uploads[0]);
+    first.continue();
+    first.type('修改后', uploads[1]);
+    first.unmount();
+    const pending = `${Constants.PENDING_CONVO}:chat-a`;
+    expect(drafts.getDraft(pending)).toBe('修改后');
+    const reopened = openTab('chat-a');
+    mockStreamStatus = { data: { active: false }, isFetching: false };
+    reopened.show('chat-a', false);
+    expect(reopened.current()).toEqual(['修改后', 'beta']);
+    expect(drafts.getDraft('chat-a')).toBe('修改后');
+    expect(drafts.getDraft(pending)).toBe('');
+    expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + pending)).toBeNull();
+    reopened.show('chat-a', true);
+    expect(reopened.current()).toEqual(['']);
+  });
+
+  it('keeps the current draft when attaching to a running stream with no scoped draft', () => {
+    drafts.setDraft({ id: 'chat-a', value: '保留原稿' });
+    localStorage.setItem(LocalStorageKeys.FILES_DRAFT + 'chat-a', '["alpha"]');
+    const tab = openTab('chat-a');
+    mockResumeId = 'chat-a';
+    tab.show('chat-a', true);
+    expect(tab.current()).toEqual(['保留原稿', 'alpha']);
+    tab.finish();
+    expect(tab.current()).toEqual(['保留原稿', 'alpha']);
+  });
+
+  it('does not revive the original draft after all its text and files were consumed', () => {
+    jest.useFakeTimers();
+    try {
+      drafts.setDraft({ id: 'chat-a', value: '排队前原稿' });
+      const first = openTab('chat-a');
+      first.continue();
+      first.queue('排队前原稿');
+      first.unmount();
+      mockStreamStatus = { data: { active: false }, isFetching: false };
+      const reopened = openTab('chat-a');
+      expect(reopened.current()).toEqual(['']);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it('does not restore an autosaved queue item on reconnect after a form reset', () => {
@@ -417,10 +494,8 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     const second = openTab('chat-b');
     second.type('乙的下条消息', uploads[1]);
     second.continue();
-    drafts.clearAllDrafts('chat-b');
-    second.show('chat-b', false);
-    drafts.clearAllDrafts('chat-a');
-    first.show('chat-a', false);
+    second.finish();
+    first.finish();
     expect(first.current()).toEqual(['甲的下条消息', 'alpha']);
     expect(second.current()).toEqual(['乙的下条消息', 'beta']);
     expect(drafts.getDraft('chat-a')).toBe('甲的下条消息');

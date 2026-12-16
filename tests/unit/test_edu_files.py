@@ -929,6 +929,49 @@ def test_pending_draft_paperclip_is_claimed(client: TestClient) -> None:
     assert items[0]["title"] == "本轮草稿.pdf"
 
 
+@pytest.mark.parametrize("has_run", [False, True])
+def test_school_material_before_pending_upload_claim(client: TestClient, has_run: bool) -> None:
+    """A saved school original is a file task, not a previous chat turn."""
+    import asyncio
+
+    from app.auth import Principal
+    from app.db import RunRow, TaskRow, session_factory
+    from app.edu_files import uploads_for_conversation, workspace_files_from_rows
+    from app.edu_school import _workspace_named_file
+
+    principal = Principal(
+        school_id="school-a", membership_id="m-edu", scopes=["ai:run", "ai:read"],
+        iss="test", aud="test", exp=0, raw={},
+    )
+    pending = "pending_local"
+    res = client.post(
+        "/v1/files",
+        headers={"authorization": f"Bearer {_token()}", "X-Conversation-Id": pending},
+        json={"filename": "local.txt", "content_b64": base64.b64encode(b"local").decode()},
+    )
+    assert res.status_code == 200, res.text
+
+    async def _read():
+        cid = "chat-a"
+        await _workspace_named_file(
+            principal, filename="school.txt", data=b"school", conversation_id=cid,
+        )
+        async with session_factory()() as session:
+            if has_run:
+                session.add(TaskRow(
+                    school_id=principal.school_id, membership_id=principal.membership_id,
+                    conversation_id=cid, runs=[RunRow(status="succeeded")],
+                ))
+                await session.commit()
+            rows = await uploads_for_conversation(session, principal, cid, pending)
+            return dict(await workspace_files_from_rows(session, rows))
+
+    expected = {"school.txt": b"school"}
+    if not has_run:
+        expected["local.txt"] = b"local"
+    assert asyncio.run(_read()) == expected
+
+
 @pytest.mark.parametrize("minutes", [0, 10])
 def test_unbound_paperclip_is_not_stolen(client: TestClient, minutes: int) -> None:
     """A recent upload without a draft ID does not belong to any chat."""

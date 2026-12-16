@@ -34,9 +34,18 @@ let mockParentId = 'msg-user';
 let mockHistory: unknown[];
 const mockFile = { file_id: 'upload', filename: '草稿.docx', bytes: 1024, size: 1024, progress: 1 };
 
-jest.mock('recoil', () => ({ useRecoilValue: () => mockSaveDrafts }));
-jest.mock('~/store', () => ({ saveDrafts: 'saveDrafts' }));
-jest.mock('~/data-provider', () => ({ useGetFiles: () => ({ data: [mockFile] }) }));
+let mockRunEnd: { conversationId: string } | null;
+jest.mock('recoil', () => ({
+  useRecoilValue: (key: string) =>
+    key === 'saveDrafts' ? mockSaveDrafts : key === 'runEnd' ? mockRunEnd : null,
+}));
+jest.mock('~/store', () => ({
+  saveDrafts: 'saveDrafts', runEndByIndex: () => 'runEnd', submissionByIndex: () => 'submission',
+}));
+jest.mock('~/data-provider', () => ({
+  useGetFiles: () => ({ data: [mockFile] }),
+  useStreamStatus: () => ({ isFetching: false }),
+}));
 
 jest.mock('~/utils', () => ({
   ...jest.requireActual('~/utils/drafts'),
@@ -324,6 +333,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     mockHistory = [messages[0]];
     mockFiles = new Map();
     mockSaveDrafts = true;
+    mockRunEnd = null;
     mockFormValues.text = '';
   });
 
@@ -458,10 +468,10 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
   });
 
-  it('reads fresh history after import even if a cached mobile chat is refetching', async () => {
+  it.each([true, false])('reads fresh history after import during a history fetch (cached=%s)', async (cached) => {
     const client = new QueryClient();
     const queryKey = ['history', 'convo-1'];
-    client.setQueryData(queryKey, messages);
+    if (cached) client.setQueryData(queryKey, messages);
     let finish!: () => void;
     const queryFn = jest.fn()
       .mockReturnValueOnce(new Promise((resolve) => { finish = () => resolve(messages); }))
@@ -472,14 +482,44 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
       ...base, ledger: ledger({ task: mobileTask, run: mobileRun }),
       refetchMessages: observer.refetch, latestMessageId: mobileReply.messageId,
     };
-    const view = render(<PicoChatTaskBar {...props} />);
+    const view = render(<PicoChatTaskBar {...props} messages={client.getQueryData(queryKey)}
+      historyLoading={!observer.getCurrentResult().isFetched} />);
     await act(async () => { await Promise.resolve(); });
+    expect(mockSync).toHaveBeenCalledTimes(1);
     await act(async () => { finish(); await old; });
+    await act(async () => {
+      view.rerender(<PicoChatTaskBar {...props} messages={client.getQueryData(queryKey)}
+        historyLoading={!observer.getCurrentResult().isFetched} />);
+    });
+    expect(mockSync).toHaveBeenCalledTimes(1);
     const history = client.getQueryData<typeof messages>(queryKey);
     view.rerender(<PicoChatTaskBar {...props} messages={history} />);
     client.clear();
     expect(queryFn).toHaveBeenCalledTimes(2);
     expect(screen.getByTestId('task-continue-button')).toBeInTheDocument();
+  });
+
+  it('reports a failed cold history refresh and reads the mobile reply on retry', async () => {
+    const report = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const error = new Error('offline');
+    const refetchMessages = jest.fn()
+      .mockResolvedValueOnce({ isError: true, error })
+      .mockResolvedValueOnce({ isError: false });
+    const props = {
+      ...base, ledger: ledger({ task: mobileTask, run: mobileRun }), messages: null,
+      latestMessageId: mobileReply.messageId, refetchMessages,
+    };
+    const view = render(<PicoChatTaskBar {...props} historyLoading />);
+    await act(async () => { await Promise.resolve(); });
+    expect(refetchMessages).not.toHaveBeenCalled();
+    await act(async () => { view.rerender(<PicoChatTaskBar {...props} historyLoading={false} />); });
+    expect(screen.getByRole('alert')).toHaveTextContent('手机任务同步失败');
+    expect(report).toHaveBeenCalledWith('Pico task conversation sync failed', error);
+    await act(async () => { fireEvent.click(screen.getByTestId('task-reply-retry')); });
+    expect(refetchMessages).toHaveBeenCalledTimes(2);
+    view.rerender(<PicoChatTaskBar {...props} messages={[mobileReply]} historyLoading={false} />);
+    expect(screen.getByTestId('task-continue-button')).toBeEnabled();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('shows desktop history errors on automatic refresh and manual retry', async () => {
@@ -704,6 +744,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
         />
         <button
           onClick={() => {
+            mockRunEnd = { conversationId: mockConversationId };
             clearAllDrafts(mockConversationId);
             setSending(false);
           }}

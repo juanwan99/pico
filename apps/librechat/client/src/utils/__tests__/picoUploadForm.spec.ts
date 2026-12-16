@@ -113,7 +113,7 @@ describe('picoUploadForm helpers', () => {
     sessionStorage.clear();
   });
 
-  it('appends pending_ conversationId only for non-temporary NEW_CONVO conversation uploads', () => {
+  it('appends pending_ conversationId for both regular and temporary NEW_CONVO uploads', () => {
     const newChatForm = new FormData();
     applyPicoUploadForm(newChatForm, {
       isConversationUpload: true,
@@ -132,8 +132,8 @@ describe('picoUploadForm helpers', () => {
       isTemporary: true,
       isAssistants: false,
     });
-    expect(tempForm.get('conversationId')).toBeNull();
-    expect(sessionStorage.getItem('pico:pendingConvo')).toBeNull();
+    expect(tempForm.get('conversationId')).toMatch(/^pending_/);
+    expect(tempForm.get('conversationId')).toBe(sessionStorage.getItem('pico:pendingConvo'));
   });
 
   it('skips message_file when toolResource is provided or on assistants endpoints', () => {
@@ -207,7 +207,7 @@ describe('Pico upload form behavior in useFileHandling', () => {
     expect(mockAddFile).toHaveBeenCalledWith(expect.objectContaining({ filename: 'notes.txt' }));
   });
 
-  it('does not attach pending_ conversationId for temporary chat uploads', async () => {
+  it('shares the first submission id for temporary chat uploads', async () => {
     mockIsTemporary = true;
     mockConversation = {
       conversationId: Constants.NEW_CONVO,
@@ -221,9 +221,9 @@ describe('Pico upload form behavior in useFileHandling', () => {
 
     expect(mockMutate).toHaveBeenCalledTimes(1);
     const formData: FormData = mockMutate.mock.calls[0][0];
-    expect(formData.get('conversationId')).toBeNull();
     expect(formData.get('isTemporary')).toBe('true');
-    expect(sessionStorage.getItem('pico:pendingConvo')).toBeNull();
+    expect(formData.get('conversationId')).toMatch(/^pending_/);
+    expect(formData.get('conversationId')).toBe(sessionStorage.getItem('pico:pendingConvo'));
   });
 
   it('marks message_file=true when tool_resource is absent even with agent_id, and omits it when tool_resource is set', async () => {

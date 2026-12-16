@@ -148,6 +148,7 @@ export function PicoChatTaskBar({
   cancellableRunId,
   latestMessageId,
   messages,
+  historyLoading,
   refetchMessages,
 }: {
   isSubmitting: boolean;
@@ -157,6 +158,7 @@ export function PicoChatTaskBar({
   cancellableRunId?: string;
   latestMessageId?: string | null;
   messages?: TMessage[] | null;
+  historyLoading?: boolean;
   refetchMessages: (options: { cancelRefetch: boolean }) => Promise<{
     isError: boolean;
     error: unknown;
@@ -168,6 +170,7 @@ export function PicoChatTaskBar({
   const [syncFailedRun, setSyncFailedRun] = useState<string | null>(null);
   const [replyRetry, setReplyRetry] = useState(0);
   const mobile = Boolean(isMobile(ledger.task));
+  const waitingForHistory = mobile && historyLoading;
   const sync = useRef<{ id: string; retry: number; pending: Promise<unknown> }>();
   // Desktop saves can lag terminal events. The bridge skips already imported tasks,
   // so a successful refresh with no matching mobile reply needs no further prompts.
@@ -187,7 +190,9 @@ export function PicoChatTaskBar({
           };
         }
         await sync.current.pending;
-        if (cancelled) {
+        // React Query can cancel a cached refetch but shares an initial fetch.
+        // Once that fetch settles, reuse the import and request fresh history.
+        if (cancelled || waitingForHistory) {
           return;
         }
       }
@@ -207,7 +212,7 @@ export function PicoChatTaskBar({
       }
     });
     return () => { cancelled = true; };
-  }, [needsReply, continueRunId, mobile, desktopEvents, replyRetry, refetchMessages]);
+  }, [needsReply, continueRunId, mobile, desktopEvents, replyRetry, refetchMessages, waitingForHistory]);
 
   const [sendFailed, setSendFailed] = useState(false);
   useEffect(() => {

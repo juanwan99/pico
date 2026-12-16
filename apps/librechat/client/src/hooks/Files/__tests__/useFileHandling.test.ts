@@ -343,7 +343,7 @@ describe('useFileHandling', () => {
 
       expect(mockMutate).toHaveBeenCalledTimes(1);
       const formData: FormData = mockMutate.mock.calls[0][0];
-      expect(formData.get('conversationId')).toBeNull();
+      expect(formData.get('conversationId')).toMatch(/^pending_/);
       expect(formData.get('isTemporary')).toBe('true');
     });
 

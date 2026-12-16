@@ -63,6 +63,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
     data: messagesTree = null,
     refetch: refetchMessages,
     isLoading,
+    isFetched,
     isFetching,
   } = useGetMessagesByConvoId(
     conversationId ?? '',
@@ -86,16 +87,26 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
   const chatHelpers = useChatHelpers(index, conversationId);
   const addedChatHelpers = useAddedResponse();
   const continueDraft = useRef<string | null>(null);
-  const liveId = chatHelpers.conversation?.conversationId;
-  // The created event writes the assigned conversation id into the new-chat cache.
+  const liveId = chatHelpers.conversation?.conversationId ?? Constants.NEW_CONVO;
+  const saveDrafts = useRecoilValue(store.saveDrafts);
+  const previousChat = useRef(liveId);
+
+  // ChatForm can unmount while sidebar navigation clears the /c/new cache.
+  // Only a created event in that cache links the old composer to a new id.
   useLayoutEffect(() => {
-    if (
-      rootSubmission && !rootSubmission.conversation?.conversationId && liveId &&
-      getMessagesConversationId(chatHelpers.getMessages(Constants.NEW_CONVO) ?? []) === liveId
-    ) {
+    const previous = previousChat.current;
+    previousChat.current = liveId;
+    const assigned = getMessagesConversationId(chatHelpers.getMessages(Constants.NEW_CONVO) ?? []);
+    if (rootSubmission && !rootSubmission.conversation?.conversationId && assigned === liveId) {
       markPendingRebind(liveId);
     }
-  }, [rootSubmission, liveId, chatHelpers.getMessages]);
+    if (saveDrafts || previous === liveId ||
+        (previous === Constants.NEW_CONVO && assigned === liveId)) {
+      return;
+    }
+    methods.setValue('text', '');
+    chatHelpers.setFiles(new Map());
+  }, [rootSubmission, liveId, saveDrafts, methods, chatHelpers.getMessages, chatHelpers.setFiles]);
 
   useAdaptiveSSE(rootSubmission, chatHelpers, false, index);
 
@@ -200,6 +211,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                         cancellableRunId={cancellableRunId}
                         latestMessageId={chatHelpers.latestMessageId}
                         messages={flatMessages}
+                        historyLoading={!isFetched}
                         refetchMessages={refetchMessages}
                       />
                     </>

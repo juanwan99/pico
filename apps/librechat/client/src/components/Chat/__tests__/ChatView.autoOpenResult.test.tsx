@@ -9,17 +9,20 @@ let mockMessages: TMessage[] = [];
 let mockLedgerEvents: PicoRunEvent[] = [];
 let mockLedgerArtifacts: PicoArtifact[] = [];
 let mockCompact = false;
+let mockSubmitting = false;
+const mockSetValue = jest.fn();
+const mockSetFiles = jest.fn();
 
 jest.mock('react-router-dom', () => ({
   useParams: () => ({ conversationId: mockRouteConvoId }),
 }));
 
 jest.mock('recoil', () => ({
-  useRecoilValue: () => false,
+  useRecoilValue: (key: string) => key === 'isSubmittingFamily' && mockSubmitting,
 }));
 
 jest.mock('react-hook-form', () => ({
-  useForm: () => ({}),
+  useForm: () => ({ setValue: mockSetValue }),
 }));
 
 jest.mock('~/store', () => ({
@@ -39,7 +42,9 @@ jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string) => key,
   useChatHelpers: () => ({
     conversation: mockChatConvoId ? { conversationId: mockChatConvoId } : null,
-    getMessages: () => mockMessages,
+    getMessages: (id?: string) =>
+      id === 'new' && mockRouteConvoId !== 'new' ? [] : mockMessages,
+    setFiles: mockSetFiles,
   }),
 }));
 
@@ -155,6 +160,7 @@ describe('ChatView auto-open result panel (#1495)', () => {
     mockLedgerEvents = [];
     mockLedgerArtifacts = [];
     mockCompact = false;
+    mockSubmitting = false;
     Object.defineProperty(window, 'matchMedia', {
       writable: true,
       value: jest.fn().mockImplementation(() => ({
@@ -163,6 +169,42 @@ describe('ChatView auto-open result panel (#1495)', () => {
         removeEventListener: jest.fn(),
       })),
     });
+  });
+
+  it.each([true, false])('isolates drafts with autosave off (ChatForm remount=%s)', (remount) => {
+    mockChatConvoId = Constants.NEW_CONVO;
+    mockMessages = [{ ...userTurn, conversationId: null }];
+    mockSubmitting = true;
+    const view = render(<ChatView />);
+    expect(screen.getByTestId('chatform-stub')).toBeInTheDocument();
+    mockSetValue('text', '甲的草稿');
+    mockSetFiles(new Map([['alpha', { file_id: 'alpha' }]]));
+
+    // Sidebar navigation empties the new-chat cache before the destination arrives.
+    if (remount) {
+      mockMessages = [];
+      mockSubmitting = false;
+      view.rerender(<ChatView index={0} />);
+      expect(screen.queryByTestId('chatform-stub')).not.toBeInTheDocument();
+    }
+    mockChatConvoId = mockRouteConvoId = 'chat-b';
+    mockMessages = [{ ...userTurn, conversationId: 'chat-b' }];
+    view.rerender(remount ? <ChatView /> : <ChatView index={0} />);
+    expect(screen.getByTestId('chatform-stub')).toBeInTheDocument();
+    expect(mockSetValue).toHaveBeenLastCalledWith('text', '');
+    expect(mockSetFiles).toHaveBeenLastCalledWith(new Map());
+  });
+
+  it('keeps the composer when the new-chat cache confirms its own assigned id', () => {
+    mockChatConvoId = Constants.NEW_CONVO;
+    mockSubmitting = true;
+    mockMessages = [{ ...userTurn, conversationId: null }];
+    const view = render(<ChatView />);
+    mockMessages = [userTurn];
+    mockChatConvoId = userTurn.conversationId!;
+    view.rerender(<ChatView index={0} />);
+    expect(mockSetValue).not.toHaveBeenCalled();
+    expect(mockSetFiles).not.toHaveBeenCalled();
   });
 
   it('opens the right panel during /c/new once ledger has a real conversationId and sandbox.session', () => {

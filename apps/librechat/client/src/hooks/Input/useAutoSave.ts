@@ -10,7 +10,7 @@ import { clearAllDrafts, clearDraft, encodeBase64, getDraft, setDraft } from '~/
 import { peekPendingConvoId } from '~/utils/picoPendingConvo';
 import { getMessagesConversationId } from '~/hooks/Chat/cache';
 import { useChatContext, useChatFormContext } from '~/Providers';
-import { useGetFiles } from '~/data-provider';
+import { useGetFiles, useStreamStatus } from '~/data-provider';
 import store from '~/store';
 
 // Only the task-bar submit leaves the composer's draft in place across the stream.
@@ -40,48 +40,55 @@ export const useAutoSave = ({
   // setting for auto-save
   const { control, getValues, setValue } = useChatFormContext();
   const empty = useWatch({ control, name: 'text' }) === '';
-  const { getMessages } = useChatContext();
+  const { getMessages, index } = useChatContext();
   const { showToast } = useToastContext();
   const toast = useRef(showToast);
   toast.current = showToast;
   const continueDraft = useContext(ContinueDraftContext);
-  const keepingDraft = Boolean(_conversationId && continueDraft?.current === _conversationId);
   const saveDrafts = useRecoilValue<boolean>(store.saveDrafts);
-  // A navigation can change the conversation before the old stream flag clears.
-  // Only the new-chat cache can identify the destination of a first submission.
-  const previousChat = useRef(_conversationId);
+  const submission = useRecoilValue(store.submissionByIndex(index));
+  const resuming = submission != null && 'resumeStreamId' in submission &&
+    submission.conversation?.conversationId === _conversationId;
+  const keepingDraft = Boolean(
+    _conversationId && (continueDraft?.current === _conversationId || resuming),
+  );
+  const runEnd = useRecoilValue(store.runEndByIndex(index));
+  // Observe the status fetched by useResumeOnLoad without starting a second request.
+  const status = useStreamStatus(_conversationId ?? undefined, false);
+  const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
   const pendingOwner = useRef<string | null | undefined>(null);
   const sameOwner =
     pendingOwner.current === _conversationId ||
     (pendingOwner.current === Constants.NEW_CONVO &&
       getMessagesConversationId(getMessages(Constants.NEW_CONVO) ?? []) === _conversationId);
-  const usePending = isSubmitting && (!pendingOwner.current || sameOwner);
-  // localStorage is shared across tabs. Never read an unowned PENDING draft.
   const owner = _conversationId === Constants.NEW_CONVO ? peekPendingConvoId() : _conversationId;
-  const conversationId = draftId ?? (usePending && owner
-    ? `${Constants.PENDING_CONVO}:${owner}`
-    : _conversationId);
+  const pendingId = owner ? `${Constants.PENDING_CONVO}:${owner}` : null;
+  // Navigation drops isSubmitting too. Only a run-end event settles a live stream.
+  // On return, open the scoped draft first, then migrate it if the job ended offline.
+  const onPending = pendingId != null && currentConversationId === pendingId;
+  const ended = sameOwner
+    ? runEnd?.conversationId === _conversationId
+    : !status.isFetching && status.data?.active === false;
+  const reopenPending = saveDrafts && !isSubmitting && pendingId != null && !onPending &&
+    currentConversationId !== _conversationId &&
+    (localStorage.getItem(LocalStorageKeys.TEXT_DRAFT + pendingId) != null ||
+      localStorage.getItem(LocalStorageKeys.FILES_DRAFT + pendingId) != null);
+  const usePending = isSubmitting
+    ? !pendingOwner.current || sameOwner
+    : (onPending && !ended) || reopenPending;
+  const conversationId = draftId ?? (usePending && pendingId ? pendingId : _conversationId);
 
   useEffect(() => {
-    if (!saveDrafts && previousChat.current !== _conversationId && !sameOwner) {
-      setValue('text', '');
-      setFiles(new Map());
-    }
-    previousChat.current = _conversationId;
-    if (!isSubmitting) {
+    if (!isSubmitting && (!sameOwner || !usePending)) {
       pendingOwner.current = null;
-    } else if (usePending) {
+    } else if (isSubmitting && usePending) {
       pendingOwner.current = _conversationId;
     }
     if (continueDraft && (!isSubmitting || !keepingDraft)) {
       continueDraft.current = null;
     }
-  }, [
-    continueDraft, isSubmitting, keepingDraft, usePending, _conversationId,
-    saveDrafts, sameOwner, setFiles, setValue,
-  ]);
+  }, [continueDraft, isSubmitting, keepingDraft, sameOwner, usePending, _conversationId]);
 
-  const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
   const { data: fileList } = useGetFiles<TFile[]>();
   // History and the running stream can both arrive before the files query on reload.
   const [restoringIds, setRestoringIds] = useState<string[]>([]);
@@ -220,7 +227,7 @@ export const useAutoSave = ({
       keepingDraft && usePending && !draftId && currentConversationId === _conversationId;
     // When the first turn gets its id or a stream ends, keep the live composer
     // (including any programmatic reset) only for the same conversation.
-    const keepComposer = sameOwner && !draftId &&
+    const keepComposer = (onPending || sameOwner) && !draftId &&
       currentConversationId?.startsWith(`${Constants.PENDING_CONVO}:`);
     try {
       if (keepComposer) {
@@ -247,6 +254,7 @@ export const useAutoSave = ({
     currentConversationId,
     conversationId,
     sameOwner,
+    onPending,
     keepingDraft,
     usePending,
     _conversationId,
@@ -288,6 +296,10 @@ export const useAutoSave = ({
           JSON.stringify(fileIds),
         );
       }
+      if (keepingDraft && !draftId && conversationId === pendingId) {
+        // The pending copy now owns both text and files, even when later emptied.
+        clearAllDrafts(_conversationId);
+      }
     } catch (error) {
       console.error(error);
       toast.current({
@@ -296,7 +308,7 @@ export const useAutoSave = ({
       });
     }
   }, [
-    conversationId, saveDrafts, currentConversationId, fileIds,
+    conversationId, saveDrafts, currentConversationId, fileIds, pendingId, _conversationId,
     keepingDraft, draftId, isSubmitting, empty, usePending, textAreaRef, saveComposerText,
   ]);
 };

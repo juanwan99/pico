@@ -393,11 +393,13 @@ async def uploads_for_conversation(
         TaskRow.school_id == principal.school_id,
         TaskRow.membership_id == principal.membership_id,
     )
-    sources = (await session.execute(
-        select(TaskRow.source).where(*owned, TaskRow.conversation_id == cid).distinct()
+    # School originals can already have file tasks before the first chat run.
+    run_sources = (await session.execute(
+        select(TaskRow.source).where(*owned, TaskRow.conversation_id == cid, TaskRow.runs.any())
+        .distinct()
     )).scalars().all()
     paperclip = TaskRow.title.startswith(EDU_READ_PREFIX)
-    if not sources and pending_id and pending_id.startswith("pending_") and pending_id != cid:
+    if not run_sources and pending_id and pending_id.startswith("pending_") and pending_id != cid:
         # If the bridge already rebound the upload, read it at its current owner below.
         await session.execute(
             update(TaskRow)
@@ -423,7 +425,7 @@ async def uploads_for_conversation(
         return []
     # Mobile keeps its original names as older photos leave the turn's window.
     titles = [(src.id, src.title) for src in picked]
-    if "mobile" in sources:
+    if "mobile" in run_sources:
         titles = (
             await session.execute(
                 uploads.with_only_columns(ArtifactRow.id, ArtifactRow.title)
