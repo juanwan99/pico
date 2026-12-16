@@ -15,7 +15,7 @@ import {
   type PicoTask,
   type PicoTaskLatestRun,
 } from '~/data-provider/pico/api';
-import { conversationFiles } from '~/utils/picoLatestArtifacts';
+import { artifactLinks, conversationFiles } from '~/utils/picoLatestArtifacts';
 import { liveAskEvent } from '~/utils/picoAskPrompt';
 import { workbenchToolResultLine, workbenchToolStepLine } from '~/utils/picoWorkbenchProgress';
 import { teacherSafe } from '~/utils/picoTeacherText';
@@ -57,6 +57,8 @@ export type PicoLedgerState = {
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'running', 'preparing']);
 /** How many newest tasks to inspect when recovering an active Run after reload. */
 const ACTIVE_RUN_SCAN_LIMIT = 5;
+// list_artifacts_for_conversation returns at most 80 raw versions, including extractions.
+const CONVERSATION_ARTIFACT_LIMIT = 80;
 const RECOVERY_WINDOW_MS = 30_000;
 const LIVE_POLL_MS = 2000;
 const TAIL_POLL_MS = 500;
@@ -670,6 +672,11 @@ export function usePicoTaskLedger(
   const [eventsStatus, setEventsStatus] = useState<EventsLoadStatus>('idle');
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [{ artifacts, byFilename }, setFiles] = useState(() => conversationFiles([]));
+  const linkHistory = useRef<{
+    key: string;
+    request: Promise<PicoArtifact[]>;
+    files?: PicoArtifact[];
+  }>();
   const [loading, setLoading] = useState(false);
   const [cancelRequestInFlight, setCancelRequestInFlight] = useState(false);
   const [rerunRequestInFlight, setRerunRequestInFlight] = useState(false);
@@ -915,6 +922,7 @@ export function usePicoTaskLedger(
 
   useEffect(() => {
     setTask(null);
+    linkHistory.current = undefined;
     setRun(null);
     resetEvents('idle');
     setFiles(({ byFilename }) => conversationFiles([], [], byFilename));
@@ -1014,7 +1022,44 @@ export function usePicoTaskLedger(
         if (cancelled) {
           return;
         }
-        setFiles(({ byFilename }) => conversationFiles(merged.enriched, merged.convo, byFilename));
+        // Only reply links need files outside the conversation window. Share the
+        // same read across polls without delaying current chips or run events.
+        const past = merged.convo.length >= CONVERSATION_ARTIFACT_LIMIT
+          ? tasks.filter((task) => task.id !== preferred.task.id)
+          : [];
+        const key = JSON.stringify(past.map((task) => [task.id, task.latest_run?.id]));
+        if (past.length && linkHistory.current?.key !== key) {
+          linkHistory.current = {
+            key,
+            request: Promise.all(past.map((task) => getPicoTask(task.id))).then((details) =>
+              details.flatMap((detail) => detail.artifacts),
+            ),
+          };
+        }
+        const history = past.length ? linkHistory.current : undefined;
+        const cached = history?.files;
+        setFiles(({ byFilename }) =>
+          conversationFiles(merged.enriched, merged.convo, byFilename, cached),
+        );
+        if (history && !cached) {
+          void history.request
+            .then((files) => {
+              if (cancelled) return;
+              history.files = files;
+              setFiles((current) => ({
+                ...current,
+                byFilename: artifactLinks(
+                  [...merged.convo, ...merged.enriched, ...files],
+                  current.byFilename,
+                ),
+              }));
+            })
+            .catch((error) => {
+              if (cancelled) return;
+              linkHistory.current = undefined;
+              setLoadError(eventsLoadErrorMessage(error));
+            });
+        }
         const nextRun = mergePolledRun(runRef.current, preferred.run);
         // A live snapshot cannot confirm a terminal result, even for the same run.
         const previousRun = runRef.current;

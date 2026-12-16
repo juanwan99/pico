@@ -81,11 +81,20 @@ export function conversationFiles(
   taskFiles: PicoArtifact[],
   conversation: PicoArtifact[] = [],
   previous?: ReadonlyMap<string, PicoArtifact>,
+  history: PicoArtifact[] = [],
 ) {
   // Keep the current task first for chips and counts. For reply links the
   // conversation endpoint orders revisions across tasks, including restores.
   const artifacts = latestArtifactsByFilename([...taskFiles, ...conversation]);
-  const originals = [...conversation, ...taskFiles].filter((item) => !isDerivedArtifact(item));
+  const byFilename = artifactLinks([...conversation, ...taskFiles, ...history], previous);
+  return { artifacts, byFilename };
+}
+
+export function artifactLinks(
+  items: PicoArtifact[],
+  previous?: ReadonlyMap<string, PicoArtifact>,
+): ReadonlyMap<string, PicoArtifact> {
+  const originals = items.filter((item) => !isDerivedArtifact(item));
   const links = latestArtifactsByFilename(originals).filter(
     (item) => item.kind !== 'plan' && item.id && displayName(item) && !isBookkeepingArtifact(item),
   );
@@ -95,7 +104,7 @@ export function conversationFiles(
     previous?.size === links.length &&
     links.every((item) => previous.get(key(item))?.id === item.id)
   ) {
-    return { artifacts, byFilename: previous };
+    return previous;
   }
   const byFilename = new Map<string, PicoArtifact>();
   for (const item of links) {
@@ -104,7 +113,7 @@ export function conversationFiles(
       byFilename.set(name, item);
     }
   }
-  return { artifacts, byFilename };
+  return byFilename;
 }
 
 const OFFICE_EXT = /\.(pptx|docx|xlsx)$/i;

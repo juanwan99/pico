@@ -7,7 +7,7 @@ import CodeBlock from '~/components/Messages/Content/CodeBlock';
 import useHasAccess from '~/hooks/Roles/useHasAccess';
 import { useFileDownload } from '~/data-provider';
 import { useCodeBlockContext } from '~/Providers';
-import { usePicoArtifactLinkContext } from '~/Providers/PicoArtifactLinkContext';
+import { PicoArtifactLinkContext, usePicoArtifactLinkContext } from '~/Providers/PicoArtifactLinkContext';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import { handleDoubleClick, triggerDownload } from '~/utils';
 import { useLocalize } from '~/hooks';
@@ -197,10 +197,13 @@ export const a: React.ElementType = memo(function MarkdownAnchor({ href, childre
   const { refetch: downloadFile } = useFileDownload(user?.id ?? '', file_id, { direct: false });
   const props: { target?: string; onClick?: React.MouseEventHandler } = { target: '_blank' };
 
+  const label = (
+    <PicoArtifactLinkContext.Provider value={null}>{children}</PicoArtifactLinkContext.Provider>
+  );
   if (!file_id || !filename) {
     return (
       <a href={href} {...props}>
-        {children}
+        {label}
       </a>
     );
   }
@@ -237,7 +240,7 @@ export const a: React.ElementType = memo(function MarkdownAnchor({ href, childre
       }
       {...props}
     >
-      {children}
+      {label}
     </a>
   );
 });

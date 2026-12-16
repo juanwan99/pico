@@ -1,4 +1,5 @@
 import React from 'react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { RecoilRoot } from 'recoil';
 import { MemoryRouter } from 'react-router-dom';
 import ResultPanel from '~/components/Chat/ResultPanel';
@@ -84,6 +85,32 @@ describe('Markdown file links (#1612)', () => {
     expect(sessionStorage.getItem('pico.pendingPreviewArtifactId')).toBe('art-practice');
   });
 
+  it('keeps bold and inline code inside existing Markdown links on their original URL', () => {
+    const href = 'https://example.org/calendar.xlsx';
+    const file = artifact('sheet', '课表.xlsx', 'xlsx');
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <RecoilRoot>
+          <PicoArtifactLinkProvider byFilename={conversationFiles([file]).byFilename}>
+            <Markdown
+              content={'[**课表.xlsx**](' + href + ') [`课表.xlsx`](' + href + ') **课表.xlsx**'}
+              isLatestMessage={false}
+            />
+          </PicoArtifactLinkProvider>
+        </RecoilRoot>
+      </QueryClientProvider>,
+    );
+    const anchors = screen.getAllByRole('link');
+    expect(anchors).toHaveLength(2);
+    expect(anchors[0].querySelector('strong')).toHaveTextContent(file.title);
+    expect(anchors[1].querySelector('code')).toHaveTextContent(file.title);
+    for (const anchor of anchors) {
+      expect(anchor).toHaveAttribute('href', href);
+      expect(anchor.querySelector('button')).toBeNull();
+    }
+    expect(screen.getAllByTestId('pico-artifact-file-link')).toHaveLength(1);
+  });
+
   it('leaves unknown names, ordinary code and multi-line code blocks unchanged', () => {
     renderMarkdown(
       [
@@ -163,6 +190,7 @@ describe('Markdown file links (#1612)', () => {
   it.each([
     ['outputs/Unit 1/单元教案.docx', '单元教案.docx'],
     ['outputs/一、二年级/课表.xlsx', '课表.xlsx'],
+    ['Lesson Plans/单元教案.docx', '单元教案.docx'],
     ['Unit 1/一、二年级/课表.xlsx', '课表.xlsx'],
     ['/workspace/outputs/期中考试通知.docx', '期中考试通知.docx'],
     ['一、二年级课表.xlsx', '一、二年级课表.xlsx'],
@@ -209,6 +237,7 @@ describe('Markdown file links (#1612)', () => {
 
   it.each([
     ['grade_stats.py', 'py', 'print(42)'],
+    ['generate_html.py', 'py', 'print("<html>")'],
     ['run.sh', 'sh', 'echo hello'],
   ])('opens %s as text from the reply in the result panel', async (name, kind, source) => {
     const files = [artifact('script', name, kind)];
@@ -277,6 +306,19 @@ describe('Markdown file links (#1612)', () => {
     );
     expect(screen.queryByTestId('pico-artifact-file-link')).not.toBeInTheDocument();
     expect(screen.getByText('python outputs/grade_stats.py').tagName).toBe('CODE');
+  });
+
+  it('keeps commands with arbitrary script paths selectable as ordinary code', () => {
+    const command = 'python scripts/grade_stats.py';
+    renderMarkdown(
+      '`' + command + '` 和 **请查看 scripts/grade_stats.py** 和 **脚本：scripts/grade_stats.py**',
+      [artifact('stats', 'grade_stats.py', 'py')],
+    );
+    expect(screen.queryByTestId('pico-artifact-file-link')).toBeNull();
+    const code = screen.getByText(command);
+    expect(code.tagName).toBe('CODE');
+    fireEvent.doubleClick(code);
+    expect(window.getSelection()?.toString()).toBe(command);
   });
 
   it('still matches a single file with spaces in its name under a directory', () => {

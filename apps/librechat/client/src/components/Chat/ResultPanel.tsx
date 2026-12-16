@@ -177,8 +177,12 @@ function safeArtifactUrl(raw: string): string | null {
   }
 }
 
+function fileExtension(name: string) {
+  return name.match(/\.[^./\\]+$/)?.[0] ?? '';
+}
+
 function artifactGlyphKind(name: string, kind: string): ArtifactItem['kind'] {
-  const value = `${name} ${kind}`.toLowerCase();
+  const value = [fileExtension(name), kind].join(' ').toLowerCase();
   if (/(?:\.html?|html)/.test(value)) {
     return 'html';
   }
@@ -192,20 +196,14 @@ function inlineArtifactBlob(body: string, name?: string): Blob {
   return new Blob([body], { type: 'text/plain;charset=utf-8' });
 }
 
-function isHtmlArtifact(artifact: ArtifactItem): boolean {
-  return (
-    artifact.kind === 'html' ||
-    /\.html?$/i.test(artifact.name || '') ||
-    /html/i.test(artifact.kindLabel || '')
-  );
-}
-
-function isImageArtifact(artifact: ArtifactItem, blobType?: string): boolean {
-  return (
-    /\.(png|jpe?g|gif|webp)$/i.test(artifact.name || '') ||
-    /image/i.test(artifact.kindLabel || '') ||
-    /image\//i.test(blobType || '')
-  );
+function previewKind(artifact: ArtifactItem, blobType = '') {
+  if (isOfficeArtifact(artifact)) {
+    return 'office';
+  }
+  if (isCodeOnlyArtifact(detectArtifactTypeFromFile({ filename: artifact.name }))) {
+    return 'text';
+  }
+  return classifyArtifactPreview(fileExtension(artifact.name), artifact.kindLabel, blobType);
 }
 
 function isOfficeArtifact(artifact: ArtifactItem): boolean {
@@ -392,8 +390,7 @@ export default function ResultPanel({
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [previewPdf, setPreviewPdf] = useState<string | null>(null);
   const [previewOffice, setPreviewOffice] = useState<string | null>(null);
-  const [previewTitle, setPreviewTitle] = useState<string | null>(null);
-  const [previewArtifactId, setPreviewArtifactId] = useState<string | null>(null);
+  const [previewArtifact, setPreviewArtifact] = useState<ArtifactItem | null>(null);
   const [localSandbox, setLocalSandbox] = useState<{
     sessionId: string;
     url: string;
@@ -512,7 +509,7 @@ export default function ResultPanel({
     paneZoom.reset();
     // Reset scale when the teacher opens a different file or site.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [previewArtifactId, sandboxSession?.sessionId]);
+  }, [previewArtifact?.id, sandboxSession?.sessionId]);
 
   useEffect(() => {
     const onViewportResize = () => {
@@ -557,8 +554,7 @@ export default function ResultPanel({
     setPreviewImage(null);
     setPreviewPdf(null);
     setPreviewOffice(null);
-    setPreviewTitle(null);
-    setPreviewArtifactId(null);
+    setPreviewArtifact(null);
   };
 
   const openWebsiteInPane = async (rawUrl: string, message?: TMessage) => {
@@ -736,10 +732,9 @@ export default function ResultPanel({
   };
 
   const applyBlobPreview = async (artifact: ArtifactItem, blob: Blob) => {
-    const kind = classifyArtifactPreview(artifact.name, artifact.kindLabel, blob.type);
-    setPreviewTitle(artifact.name || '产物预览');
-    setPreviewArtifactId(artifact.id);
-    if (kind === 'html' || isHtmlArtifact(artifact) || /text\/html/i.test(blob.type || '')) {
+    const kind = previewKind(artifact, blob.type);
+    setPreviewArtifact(artifact);
+    if (kind === 'html') {
       setPreviewHtml(await readBlobText(blob, artifact.body));
       setView('overview');
       return;
@@ -754,14 +749,14 @@ export default function ResultPanel({
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 120_000);
       return;
     }
-    if (kind === 'image' || isImageArtifact(artifact, blob.type)) {
+    if (kind === 'image') {
       const objectUrl = URL.createObjectURL(blob);
       setPreviewImage(objectUrl);
       setView('overview');
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
       return;
     }
-    if (kind === 'office' || isOfficeArtifact(artifact)) {
+    if (kind === 'office') {
       if (artifact.picoArtifact) {
         try {
           const htmlBlob = await getPicoArtifactContent(artifact.id, false, { preview: true });
@@ -826,8 +821,8 @@ export default function ResultPanel({
         await applyBlobPreview(artifact, await response.blob());
         return;
       }
-      const kind = classifyArtifactPreview(artifact.name, artifact.kindLabel);
-      if (artifact.picoArtifact && (kind === 'office' || isOfficeArtifact(artifact))) {
+      const kind = previewKind(artifact);
+      if (artifact.picoArtifact && kind === 'office') {
         await applyBlobPreview(artifact, new Blob());
         return;
       }
@@ -864,8 +859,7 @@ export default function ResultPanel({
         return;
       }
       takePendingPreviewId();
-      const code = isCodeOnlyArtifact(detectArtifactTypeFromFile({ filename: match.name }));
-      void openArtifact(code ? { ...match, kindLabel: 'text' } : match);
+      void openArtifact(match);
     };
     consume();
     window.addEventListener(PICO_PENDING_PREVIEW_EVENT, consume);
@@ -944,15 +938,8 @@ export default function ResultPanel({
     }
   };
 
-  const previewArtifact = previewArtifactId
-    ? artifacts.find((item) => item.id === previewArtifactId)
-    : undefined;
-  const officePreview =
-    previewHtml !== null &&
-    Boolean(
-      (previewArtifact && isOfficeArtifact(previewArtifact)) ||
-        /\.(docx?|pptx?|xlsx?|odt|odp|ods)$/i.test(previewTitle || ''),
-    );
+  const previewTitle = previewArtifact?.name || '产物预览';
+  const officePreview = previewHtml !== null && previewArtifact && isOfficeArtifact(previewArtifact);
 
   const showZoom = Boolean(previewHtml || previewImage);
 

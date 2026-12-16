@@ -3,8 +3,8 @@ import type { PicoArtifact } from '~/data-provider/pico/api';
 import { stashPendingPreviewId } from '~/utils/picoOpenInPane';
 
 function findArtifact(text: string, byFilename: ReadonlyMap<string, PicoArtifact>) {
-  const name = text.trim().toLowerCase();
-  const exact = byFilename.get(name);
+  const name = text.trim();
+  const exact = byFilename.get(name.toLowerCase());
   if (exact) {
     return exact;
   }
@@ -18,16 +18,17 @@ function findArtifact(text: string, byFilename: ReadonlyMap<string, PicoArtifact
   const invalidPath = segments.some(
     (part, i) =>
       (i > 0 && !part) ||
-      byFilename.has(part) ||
-      // A command or description before the workspace path is not part of its name.
-      (i === 0 && /[\s：](?:outputs|\.{1,2})$/.test(part)) ||
+      byFilename.has(part.toLowerCase()) ||
+      // A command or description can precede a relative path in the first
+      // segment. Nested folder names can contain spaces.
+      (i === 0 && /(?:^[a-z][\w.-]*\s+(?=\D)|\s+[a-z_][\w.-]*$|：)/.test(part)) ||
       // A preceding filename can be absent from this conversation.
-      /[^.]\.[a-z][a-z0-9]*$/.test(part),
+      /[^.]\.[a-z][a-z0-9]*$/i.test(part),
   );
   if (invalidPath) {
     return null;
   }
-  return byFilename.get(filename) ?? null;
+  return byFilename.get(filename.toLowerCase()) ?? null;
 }
 
 export type PicoArtifactLinkContextValue = {
@@ -36,7 +37,7 @@ export type PicoArtifactLinkContextValue = {
   openArtifact: (artifactId: string) => void;
 };
 
-const PicoArtifactLinkContext = createContext<PicoArtifactLinkContextValue | null>(null);
+export const PicoArtifactLinkContext = createContext<PicoArtifactLinkContextValue | null>(null);
 
 export function usePicoArtifactLinkContext(): PicoArtifactLinkContextValue | null {
   return useContext(PicoArtifactLinkContext);
