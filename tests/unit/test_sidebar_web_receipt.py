@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from app import db, openai_compat
 from app.auth import issue_test_token
 from app.settings import get_settings
-from pico_orchestrator import provider, runtime, web_tools
+from pico_orchestrator import pi_runtime, provider, runtime, web_tools
+from pico_orchestrator.gateway import ToolError
 from pico_orchestrator.run_types import RunResult
+from pico_orchestrator.tools_builtin import build_default_gateway
+from pico_orchestrator.true_pi.client import RpcEvent
+from pico_orchestrator.true_pi.events import EventMapState, map_event
+from pico_orchestrator.true_pi.tool_server import ToolServer
 from sqlalchemy import event
 
 
@@ -252,3 +259,79 @@ async def test_disconnect_after_fetch_cancels_without_receipt(reads, monkeypatch
     assert "首段" in first.decode() and b"pico_web_search" not in first
     await asyncio.wait_for(it.aclose(), 5)
     assert stopped.is_set() and not reads
+
+
+@pytest.fixture
+def missing_page(monkeypatch):
+    url = "https://example.org/missing"
+    target = web_tools.parse_public_http_url(url)
+    monkeypatch.setattr(web_tools, "assert_public_http_url", AsyncMock(return_value=target))
+    monkeypatch.setattr(web_tools, "_fetch_once", AsyncMock(return_value=httpx.Response(404)))
+    return {"url": url}
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("hosted", [False, True])
+async def test_fetch_404_receipt(reads, monkeypatch, missing_page, hosted, stream):
+    async def true_pi(*, principal, run_id, emit, **kwargs):
+        server = ToolServer(principal=principal, gateway=build_default_gateway(), run_id=run_id)
+        base = await server.start()
+        try:
+            async with httpx.AsyncClient(trust_env=False) as client:
+                response = await client.post(
+                    f"{base}/v1/tool",
+                    headers={"Authorization": f"Bearer {server.token}"},
+                    json={"tool": "web_fetch", "arguments": missing_page},
+                )
+        finally:
+            await server.stop()
+        body = response.json()
+        result = body["result"] if body["ok"] else body
+        await map_event(
+            RpcEvent({"type": "tool_execution_end", "toolName": "web_fetch", "result": result}),
+            emit=emit,
+            state=EventMapState(),
+        )
+        return RunResult(status="succeeded", final_text="未读到页面")
+
+    if hosted:
+        monkeypatch.setenv("PICO_HOSTED_LOOP", "1")
+        # Restore the runtime when the request hook replaces it with its sidebar wrapper.
+        monkeypatch.setattr(
+            runtime, "run_agent_runtime", AsyncMock(wraps=runtime.run_agent_runtime)
+        )
+        cfg = provider.ProviderConfig("deepseek", "test", "", "gpt-test")
+        monkeypatch.setattr(pi_runtime, "resolve_provider", lambda: cfg)
+        monkeypatch.setattr(pi_runtime, "_llm_client", lambda _: None)
+        fn = SimpleNamespace(name="web_fetch", arguments=json.dumps(missing_page))
+        call = SimpleNamespace(id="fetch-1", function=fn)
+        messages = [
+            SimpleNamespace(content="", tool_calls=[call]),
+            SimpleNamespace(content="未读到页面", tool_calls=[]),
+        ]
+        answers = [SimpleNamespace(choices=[SimpleNamespace(message=m)]) for m in messages]
+        monkeypatch.setattr(pi_runtime, "call_once", AsyncMock(side_effect=answers))
+    else:
+        monkeypatch.setattr(runtime, "run_agent_runtime", true_pi)
+
+    reply = await _chat(stream=stream)
+    hits = ((await _frames(reply))[-1] if stream else reply)["pico_web_search"]
+    assert hits["retrieved"] is False and hits["honest_miss"] is True
+    assert hits["sources"] == []
+    assert hits["message"] == "页面返回 HTTP 404，无法读取正文。"
+    assert len(reads) == 1
+
+
+@pytest.mark.parametrize("entry", ["workbench.chat", "sidebar.lesson-chat"])
+async def test_fetch_404_still_raises_outside_sidebar(reads, monkeypatch, missing_page, entry):
+    async def run(*, principal, **kwargs):
+        with pytest.raises(ToolError, match="HTTP 404"):
+            await web_tools.web_fetch_handler(principal, missing_page)
+        return RunResult(status="succeeded", final_text="未读到页面")
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", run)
+    if entry == "sidebar.lesson-chat":
+        monkeypatch.setenv("PICO_RUNNER_URL", "http://runner")
+    assert "pico_web_search" not in await _chat(entry=entry)
+    assert "pico_web_search" not in (await _frames(await _chat(entry=entry, stream=True)))[-1]
+    assert not reads
