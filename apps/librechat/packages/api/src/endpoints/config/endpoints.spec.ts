@@ -63,6 +63,42 @@ function fakeReq(overrides: TestRequestOverrides = {}): ServerRequest {
 
 describe('createEndpointsConfigService', () => {
   describe('getEndpointsConfig', () => {
+    it.each([false, true])('passes through openAI titleConvo=%s', async (titleConvo) => {
+      const { getEndpointsConfig } = createEndpointsConfigService(createMockDeps());
+      const config = appConfig({ endpoints: { openAI: { titleConvo } } });
+      const result = await getEndpointsConfig(fakeReq({ config }));
+
+      expect(result?.openAI).toMatchObject({ userProvide: false, titleConvo });
+    });
+
+    it('omits titleConvo when the endpoint does not configure it', async () => {
+      const { getEndpointsConfig } = createEndpointsConfigService(createMockDeps());
+      const config = appConfig({ endpoints: { openAI: {} } });
+      const result = await getEndpointsConfig(fakeReq({ config }));
+
+      expect(result?.openAI).not.toHaveProperty('titleConvo');
+    });
+
+    it('keeps title settings scoped to each request', async () => {
+      const deps = createMockDeps({
+        loadDefaultEndpointsConfig: jest.fn().mockResolvedValue({
+          openAI: { userProvide: false },
+          assistants: { userProvide: true },
+        }),
+      });
+      const { getEndpointsConfig } = createEndpointsConfigService(deps);
+      const config = appConfig({
+        endpoints: { openAI: { titleConvo: false }, assistants: { titleConvo: true } },
+      });
+      const first = await getEndpointsConfig(fakeReq({ config }));
+      const second = await getEndpointsConfig(fakeReq({ user: { id: 'u2', role: 'ADMIN' } }));
+
+      expect(second?.openAI).not.toHaveProperty('titleConvo');
+      expect(second?.assistants).not.toHaveProperty('titleConvo');
+      expect(first?.openAI).toHaveProperty('titleConvo', false);
+      expect(first?.assistants).toMatchObject({ userProvide: true, titleConvo: true });
+    });
+
     it('merges default and custom endpoints', async () => {
       const deps = createMockDeps({
         loadDefaultEndpointsConfig: jest.fn().mockResolvedValue({
@@ -288,6 +324,7 @@ describe('createEndpointsConfigService', () => {
                       custom: [
                         {
                           name: 'FOO',
+                          titleConvo: false,
                           apiKey: '${FOO_KEY}',
                           baseURL: '${FOO_URL}',
                           models: { fetch: true },
@@ -325,6 +362,7 @@ describe('createEndpointsConfigService', () => {
         ]),
       );
       expect(result?.FOO).toEqual(expect.objectContaining({ type: EModelEndpoint.custom }));
+      expect(result?.FOO).toHaveProperty('titleConvo', false);
     });
   });
 

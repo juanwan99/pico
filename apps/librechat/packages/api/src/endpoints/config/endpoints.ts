@@ -11,6 +11,7 @@ import type { ServerRequest, TCustomEndpointsConfig } from '~/types';
 import type { GetAppConfigOptions } from '~/app/service';
 import { loadCustomEndpointsConfig as defaultLoadCustomEndpoints } from '~/endpoints/custom';
 import { getAppConfigOptionsFromUser } from '~/app/service';
+import { getCustomEndpointConfig } from '~/app/config';
 
 type PartialEndpointEntry = Partial<TConfig> & Record<string, unknown>;
 type DefaultEndpointsResult = Record<string, PartialEndpointEntry | false | null>;
@@ -114,6 +115,19 @@ export function createEndpointsConfigService(deps: EndpointsConfigDeps): {
         userProvideSessionToken: process.env.BEDROCK_AWS_SESSION_TOKEN === AuthType.USER_PROVIDED,
         userProvideBearerToken: process.env.BEDROCK_AWS_BEARER_TOKEN === AuthType.USER_PROVIDED,
       };
+    }
+
+    for (const [endpoint, entry] of Object.entries(mergedConfig)) {
+      if (!entry) {
+        continue;
+      }
+      const config =
+        entry.type === EModelEndpoint.custom
+          ? getCustomEndpointConfig({ endpoint, appConfig })
+          : appConfig.endpoints?.[endpoint as Exclude<EModelEndpoint, EModelEndpoint.custom>];
+      if (typeof config?.titleConvo === 'boolean') {
+        mergedConfig[endpoint] = { ...entry, titleConvo: config.titleConvo };
+      }
     }
 
     return orderEndpointsConfig(mergedConfig as TEndpointsConfig);

@@ -9,6 +9,15 @@ import { findConversationInInfinite } from '~/utils';
 import useEventHandlers from '../useEventHandlers';
 import useResumableSSE from '../useResumableSSE';
 
+// The client maps the API's ~/ imports to client/src. Supply the unused server
+// dependencies here so the cache receives the real getEndpointsConfig result.
+jest.mock('../../../app/service', () => ({}), { virtual: true });
+jest.mock('../../../app/config', () => ({}), { virtual: true });
+jest.mock('../../../endpoints/custom', () => ({}), { virtual: true });
+const { createEndpointsConfigService } = jest.requireActual(
+  '../../../../../packages/api/src/endpoints/config/endpoints',
+);
+
 jest.mock('~/hooks/AuthContext', () => ({ useAuthContext: () => ({ isAuthenticated: true }) }));
 jest.mock('~/Providers', () => ({ useLiveAnnouncer: () => ({ announcePolite: jest.fn() }) }));
 let mockStream: EventTarget;
@@ -16,19 +25,30 @@ jest.mock('sse.js', () => ({
   SSE: jest.fn(() => Object.assign(mockStream, { stream: jest.fn(), close: jest.fn() })),
 }));
 
-describe.each(['final', 'resumable'])('%s first turn', (mode) => {
+describe.each([
+  ['final', 'openAI'],
+  ['final', 'assistants'],
+  ['resumable', 'openAI'],
+])('%s first turn on %s', (mode, endpoint) => {
   it.each([
     { titleConvo: false, isTemporary: false, requests: 0 },
     { titleConvo: true, isTemporary: false, requests: 1 },
+    { titleConvo: undefined, isTemporary: false, requests: 1 },
     { titleConvo: true, isTemporary: true, requests: 0 },
   ])(
     'titleConvo=$titleConvo, temporary=$isTemporary',
     async ({ titleConvo, isTemporary, requests }) => {
-      const conversationId = `${mode}-${titleConvo}-${isTemporary}`;
-      const endpoint = mode === 'resumable' ? 'openAI' : 'assistants';
+      const conversationId = `${mode}-${endpoint}-${titleConvo}-${isTemporary}`;
       mockStream = new EventTarget();
       const client = new QueryClient();
-      client.setQueryData([QueryKeys.endpoints], { [endpoint]: { titleConvo } });
+      const { getEndpointsConfig } = createEndpointsConfigService({
+        getAppConfig: jest.fn(),
+        loadDefaultEndpointsConfig: async () => ({ [endpoint]: { userProvide: false } }),
+        loadCustomEndpointsConfig: jest.fn(),
+      });
+      const endpoints = { [endpoint]: titleConvo === undefined ? {} : { titleConvo } };
+      const response = await getEndpointsConfig({ config: { endpoints } });
+      client.setQueryData([QueryKeys.endpoints], response);
       client.setQueryData(startupConfigKey(false), { balance: { enabled: false } });
       client.setQueryData([QueryKeys.activeJobs], { activeJobIds: [] });
       const sidebar = [QueryKeys.allConversations];
