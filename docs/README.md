@@ -22,7 +22,7 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 | 模型 | 聊天/出图统一 New API（`openai-responses` / Gemini 渠道）；对外只叫 Pico | 「DeepSeek 聊天核」当现网；为厂牌再造直连核 |
 | 计量 | New API 管渠道/密钥/统计；Pico 记 `usage_events`→积分；edu 钱包只认 export | Pico 做钱；edu 另接模型第二账 |
 | 办公天花板 | 隔离工作区（成熟办公库 + 上游 Pi 内建工具）；成熟文档 skill 可常驻 | spec / `generate_*` 是真源或上限；pico-api 内 AST/import jail 当隔离 |
-| 办公写路 | 只 `sandbox_office_lib`；`generate_*` / inspect / edit 已从网关拆除（#952） | 把库存 spec 当天花板；再挂 generate 别名 |
+| 办公写路 | 只 `sandbox_office_lib`；办公文档生成器 `generate_docx/pptx/xlsx_document` / inspect / edit 已从网关拆除（#952）；生成网页 / 生图 / 结构图常驻 | 把库存 spec 当天花板；再挂 generate 别名 |
 | Pico 自己 | 账本、授权、门闩、人包、门脸 | 第二套 Agent OS / 办公 OS / PDF 核 / 发布通道 / 计费 OS |
 | 工作法 | 本窗合一 · 只写 pico · live = origin/main | 主管/执行者编制 · docs-only 不部 |
 
