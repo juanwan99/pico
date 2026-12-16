@@ -1,0 +1,6 @@
+{
+  "com_nav_stop_generating": "Stop screen output (cloud task may continue)",
+  "com_ui_my_model_endpoint_description": "Use your own OpenAI-compatible endpoint. The model itself is free of Pico points; the bill goes to your own provider. Errors never fall back to the school model.",
+  "com_ui_settings_label_my_model_endpoint": "My Interface",
+  "com_ui_task_input_placeholder": "Message"
+}

@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
+import type { PicoArtifact, PicoRunEvent } from '~/data-provider/pico/api';
 import { processStepLines, usePicoTaskLedger } from '~/hooks/Pico/usePicoTaskLedger';
+import { artifactsForRun } from '~/utils/picoLatestArtifacts';
 import { isUnnamedConvoTitle } from '~/utils/picoConvoTitle';
 import { collectPicoSandboxSession } from '~/utils/picoSandboxSession';
 import { isAskUserWaiting } from '~/utils/picoAskPrompt';
@@ -10,6 +12,16 @@ import {
   latestUserOpenOfficeIntent,
   latestUserOpenWebsiteIntent,
 } from '~/utils/picoOpenInPane';
+
+type ResultHistory = {
+  started: boolean;
+  previous?: { runId?: string; active: boolean; artifacts: PicoArtifact[] };
+  loadingArtifacts?: PicoArtifact[];
+  loadingEvents?: PicoRunEvent[];
+  lastSeq: Map<string, number>;
+  awaitingRun?: boolean;
+  pending?: { fileIds: Set<string>; sessionId?: string };
+};
 
 type PicoChatViewConversation = {
   conversationId?: string | null;
@@ -23,6 +35,7 @@ type PicoChatViewHelpers = {
 
 export type PicoChatViewStateArgs = {
   conversationId?: string | null;
+  clientRequestId?: string;
   isSubmitting: boolean;
   messagesTree?: TMessage[] | null;
   chatHelpers: PicoChatViewHelpers;
@@ -30,6 +43,7 @@ export type PicoChatViewStateArgs = {
 
 export function usePicoChatViewState({
   conversationId,
+  clientRequestId,
   isSubmitting,
   messagesTree,
   chatHelpers,
@@ -40,7 +54,6 @@ export function usePicoChatViewState({
   const [compactResult, setCompactResult] = useState(
     () => typeof window !== 'undefined' && window.matchMedia('(max-width: 1024px)').matches,
   );
-  const [resultOpen, setResultOpen] = useState(false);
   const flatMessages = useMemo(
     () => chatHelpers.getMessages?.() ?? null,
     [chatHelpers, messagesTree, isSubmitting],
@@ -63,6 +76,22 @@ export function usePicoChatViewState({
     conversationId,
     chatHelpers.conversation?.conversationId,
   );
+  // The empty landing page can still have the previous conversation in Recoil.
+  const resultId = isLandingPage ? Constants.NEW_CONVO : ledgerConversationId;
+  const [resultOpen, setResultOpen] = useState(false);
+  const [resultScope, setResultScope] = useState({ id: resultId, switched: false });
+  const history = useRef<ResultHistory>({ started: false, lastSeq: new Map() });
+  if (resultScope.id !== resultId) {
+    // Saving the first turn on /c/new keeps the same panel. On navigation,
+    // reset before rendering children, even if the ledger still belongs to A.
+    const savingDraft =
+      resultScope.id === Constants.NEW_CONVO && conversationId === Constants.NEW_CONVO;
+    setResultScope({ id: resultId, switched: !savingDraft });
+    if (!savingDraft) {
+      setResultOpen(false);
+    }
+  }
+
   const ledger = usePicoTaskLedger(ledgerConversationId, isSubmitting);
   const runActive = ['queued', 'running', 'preparing'].includes(ledger.run?.status || '');
   const cancellableRunId = runActive ? ledger.run?.id : undefined;
@@ -90,28 +119,145 @@ export function usePicoChatViewState({
     return () => media.removeEventListener('change', syncResultLayout);
   }, []);
 
-  // Open the right rail when the teacher asked to open a site/browser, or
-  // when the ledger already has something to show. Idle chat stays closed.
   useEffect(() => {
-    if (openPaneIntent) {
+    history.current = { started: false, lastSeq: new Map() };
+  }, [resultScope]);
+
+  useEffect(() => {
+    // ask() assigns a fresh id to manual and queued turns. Resume has none.
+    // Remember the submission even if SSE finishes before the ledger catches up.
+    if (resultScope.switched && clientRequestId && history.current.previous) {
+      history.current.awaitingRun = true;
+    }
+  }, [clientRequestId, resultScope]);
+
+  const hasMessages = Boolean(messagesTree?.length);
+  const loadingResults = resultScope.switched && ledger.loading;
+  const hasTask = resultScope.switched && Boolean(ledger.task);
+  const activeResultRun = resultScope.switched && runActive;
+  const compactOpen = resultScope.switched && compactResult && !openPaneIntent && resultOpen;
+  const runId = ledger.run?.id;
+  useEffect(() => {
+    if (hasMessages && openPaneIntent) {
       setResultOpen(true);
-      return;
     }
     if (
-      compactResult ||
-      isLandingPage ||
       !ledgerConversationId ||
-      ledgerConversationId === Constants.NEW_CONVO
+      ledgerConversationId === Constants.NEW_CONVO ||
+      (ledger.task?.conversation_id && ledger.task.conversation_id !== ledgerConversationId)
     ) {
       return;
     }
-    const realArtifacts = (ledger.artifacts ?? []).filter(
+
+    const seen = history.current;
+    let { artifacts, events } = ledger;
+    if (resultScope.switched) {
+      if (compactOpen || (hasMessages && openPaneIntent)) {
+        seen.pending = undefined;
+      }
+      if (loadingResults) {
+        // The route renders once before the ledger starts its first request.
+        if (!seen.started) {
+          seen.previous = undefined;
+          seen.started = true;
+        }
+        seen.loadingArtifacts = artifacts;
+        seen.loadingEvents = events;
+        return;
+      }
+      // A successful empty read replaces artifacts, a failed one keeps them.
+      // Rebind/stop errors share ledger.error and say nothing about this read.
+      if (!seen.previous && !hasTask && seen.loadingArtifacts === artifacts) {
+        return;
+      }
+    }
+    if (!hasMessages) {
+      return;
+    }
+    if (resultScope.switched) {
+      const { previous } = seen;
+      seen.started ||= Boolean(runId || artifacts.length || events.length);
+      // The ledger replaces artifacts on a successful poll. A local stop
+      // updates the run status alone, before the next task selection.
+      if (previous?.artifacts !== artifacts) {
+        seen.previous = { runId, active: activeResultRun, artifacts };
+      }
+
+      // An active task can give way to an already finished one. A follow-up
+      // also switches runs, even when the previous poll still showed activity.
+      let newRun = false;
+      if (previous && runId && previous.runId !== runId) {
+        newRun = !previous.active || Boolean(seen.awaitingRun);
+        seen.awaitingRun = false;
+      }
+      if (previous && (previous.runId === runId || newRun)) {
+        const ids = new Set(previous.artifacts.map((item) => item.id));
+        artifacts = artifactsForRun(artifacts, runId).filter((item) => !ids.has(item.id));
+      } else {
+        artifacts = [];
+      }
+
+      // A failed event request keeps the old array. Only a fresh response
+      // can establish an empty event history for an existing run.
+      const emptyResponse = !events.length && seen.loadingEvents && seen.loadingEvents !== events;
+      const last = events[events.length - 1];
+      const lastSeq = runId ? seen.lastSeq.get(runId) : undefined;
+      if (runId && last?.run_id === runId) {
+        seen.lastSeq.set(runId, last.seq);
+      } else if (runId && (emptyResponse || newRun)) {
+        seen.lastSeq.set(runId, 0);
+      }
+      events = events.filter(
+        (event) => event.run_id === runId && (lastSeq != null ? event.seq > lastSeq : newRun),
+      );
+    }
+    if (openPaneIntent || compactOpen) {
+      return;
+    }
+    const files = artifacts.filter(
       (item) => !(item.kind === 'doc' && (item.title || '').trim() === '回复摘要'),
     );
-    if (realArtifacts.length > 0 || collectPicoSandboxSession(ledger.events)) {
+    const session = collectPicoSandboxSession(events);
+    if (compactResult) {
+      if (resultScope.switched && (files.length || session)) {
+        seen.pending ??= { fileIds: new Set() };
+        for (const file of files) {
+          seen.pending.fileIds.add(file.id);
+        }
+        if (session) {
+          seen.pending.sessionId = session.sessionId;
+        }
+      }
+      return;
+    }
+    // Files survive across turns. An unmounted panel can only show the
+    // browser session still present in the current ledger events.
+    const { pending } = seen;
+    seen.pending = undefined;
+    if (
+      files.length ||
+      session ||
+      (pending && ledger.artifacts.some((file) => pending.fileIds.has(file.id))) ||
+      (pending?.sessionId &&
+        collectPicoSandboxSession(ledger.events)?.sessionId === pending.sessionId)
+    ) {
       setResultOpen(true);
     }
-  }, [compactResult, isLandingPage, ledgerConversationId, ledger.artifacts, ledger.events, openPaneIntent]);
+  }, [
+    compactResult,
+    hasMessages,
+    ledgerConversationId,
+    ledger.task?.conversation_id,
+    runId,
+    activeResultRun,
+    compactOpen,
+    loadingResults,
+    hasTask,
+    ledger.artifacts,
+    ledger.events,
+    openPaneIntent,
+    resultScope,
+  ]);
 
   return {
     isLandingPage,
