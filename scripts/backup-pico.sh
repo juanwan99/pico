@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# pico#1270 · Daily pico backup, off this host → Google Drive (gdrive:pico-backup).
+# Daily pico backup, local (#1735) or Google Drive (#1270).
 #
+#   backup-pico.sh run-local    publish a complete, unsplit backup on this host
+#   backup-pico.sh drill-local  restore the newest local backup (also accepts --corrupt)
 #   backup-pico.sh run     dump, upload, verify sizes, then clean local or keep failed uploads
 #   backup-pico.sh drill   pull the newest backup and restore it into throwaway containers
 #                          (--corrupt flips one byte first: proves a bad backup is stopped;
@@ -15,7 +17,7 @@
 #   librechat-files.tgz     LibreChat uploads + images
 #   meili.dump              Meilisearch dump with vectors (a rebuild would re-embed the whole KB)
 #   SHA256SUMS
-#   COMPLETE                written last, after the remote size check: the drill only picks these
+#   COMPLETE                written last (after size check for remote): the drill only picks these
 # Never restores onto live. Fails closed: status JSON + mail alert.
 set -euo pipefail
 
@@ -24,6 +26,8 @@ PROXY="${PICO_BACKUP_PROXY:-http://127.0.0.1:7893}"
 KEEP_DAYS="${PICO_BACKUP_KEEP_DAYS:-15}"
 WORK="${PICO_BACKUP_WORK:-/data/ops/pico-backup-work}"
 KEEP_DIR="${PICO_BACKUP_KEEP_DIR:-/data/ops/pico-backup-keep}"
+LOCAL_DIR="${PICO_BACKUP_LOCAL_DIR:-$(dirname -- "$WORK")/pico-backup-local}"
+LOCAL_KEEP="${PICO_BACKUP_LOCAL_KEEP:-3}"
 LOG_DIR="${PICO_BACKUP_LOG_DIR:-$HOME/logs}"
 STATUS_JSON="${PICO_BACKUP_STATUS_JSON:-$LOG_DIR/pico-backup-status.json}"
 ALERT_BIN="${PICO_BACKUP_ALERT:-$HOME/scripts/edu-backup-alert.py}"
@@ -159,16 +163,38 @@ resolve_api_container() {
 }
 
 cmd_run() {
+  local stamp dir
+  if [[ "$1" == run-local ]]; then
+    STATUS_JSON="$LOG_DIR/pico-backup-local-status.json"
+    # Route unhandled errors (e.g. SHA256SUMS or rename) through fail once, in the parent.
+    set -E
+    trap '(( BASH_SUBSHELL )) || fail "local backup failed at line $LINENO"' ERR
+  fi
+  package_backup "$1"
+  if [[ "$1" == run-local ]]; then
+    publish_local
+  else
+    upload_backup
+  fi
+}
+
+# Set the caller's stamp and dir under the shared run lock.
+package_backup() {
+  local f
   API="$(resolve_api_container)" || fail "no running pico-api container"
   trap 'fail "超时或被停（SIGTERM）"' TERM
   exec 9>"$WORK/run.lock"
   flock -n 9 || fail "another run holds the lock"
-  curl -sS -o /dev/null --max-time 8 -x "$PROXY" https://www.googleapis.com/ || fail "proxy ${PROXY} cannot reach googleapis"
-  local stamp dir
+  if [[ "$1" == run ]]; then
+    curl -sS -o /dev/null --max-time 8 -x "$PROXY" https://www.googleapis.com/ || fail "proxy ${PROXY} cannot reach googleapis"
+  fi
   # Packaging-stage failures (no trap yet) and SIGKILL leave a stamp dir in $WORK: drop it (we hold the lock; KEEP_DIR untouched).
   find "$WORK" -mindepth 1 -maxdepth 1 -type d -name '20*' -exec rm -rf {} +
   stamp="$(date +%Y%m%dT%H%M%S%z)"
   dir="$WORK/$stamp"
+  if [[ "$1" == run-local ]]; then
+    trap "$(printf 'rm -rf -- %q' "$dir")" EXIT
+  fi
   mkdir -p "$dir"
 
   log "mongo"
@@ -213,6 +239,9 @@ PY
   dump_meili "$dir/meili.dump"
 
   (cd "$dir" && sha256sum -- * >SHA256SUMS)
+}
+
+upload_backup() {
   # Sums are of the whole files; big ones go up as NAME.part-000, -001, … (drill joins them).
   local f
   for f in "$dir"/*; do
@@ -233,6 +262,25 @@ PY
   rclone_cmd delete "$REMOTE" --min-age "${KEEP_DAYS}d" --drive-use-trash=false || log "prune skipped"
   rclone_cmd rmdirs "$REMOTE" --leave-root || true
   write_status OK "$stamp $(du -sb "$dir" | cut -f1) bytes"
+  log "OK $stamp"
+}
+
+# Only completed timestamp directories participate in both rotation and restore.
+local_complete() {
+  find "$LOCAL_DIR" -regextype posix-extended -mindepth 2 -maxdepth 2 -type f \
+    -regex '.*/20[0-9]{6}T[0-9]{6}[+-][0-9]{4}/COMPLETE' -printf '%h\n' | LC_ALL=C sort -r
+}
+
+publish_local() {
+  local bytes
+  mkdir -p "$LOCAL_DIR"
+  printf '%s\n' "$stamp" >"$dir/COMPLETE"
+  bytes="$(du -sb "$dir" | cut -f1)"
+  # rename fails across filesystems instead of exposing a partial copy with COMPLETE.
+  python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$dir" "$LOCAL_DIR/$stamp"
+  trap - EXIT
+  local_complete | tail -n "+$((LOCAL_KEEP + 1))" | xargs -r -d '\n' rm -rf --
+  write_status OK "$stamp $bytes bytes"
   log "OK $stamp"
 }
 
@@ -272,8 +320,11 @@ latest_complete() {
 }
 
 cmd_drill() {
-  local corrupt="${1:-}" latest dir img_api img_meili out n f part base api_container
+  local source="$1" corrupt="${2:-}" latest dir img_api img_meili out n f part base api_container
   local root_gb work_gb min_root min_work
+  if [[ "$source" == drill-local ]]; then
+    DRILL_STATUS="$LOG_DIR/pico-backup-local-drill-status.json"
+  fi
   [[ "$corrupt" == --corrupt ]] && CORRUPT=armed
   resolve_api_container >/dev/null || drill_fail "no running pico-api container"
   min_root="${PICO_BACKUP_DRILL_MIN_ROOT_GB:-20}"
@@ -282,13 +333,23 @@ cmd_drill() {
   [[ "$root_gb" -ge "$min_root" ]] || drill_fail "/: available ${root_gb}GB < minimum ${min_root}GB"
   work_gb="$(df -BG --output=avail "$WORK" | tail -1 | tr -d '[:space:]G')" || drill_fail "df $WORK"
   [[ "$work_gb" -ge "$min_work" ]] || drill_fail "$WORK: available ${work_gb}GB < minimum ${min_work}GB"
-  export https_proxy="$PROXY" HTTPS_PROXY="$PROXY"
-  latest="$(latest_complete 2>/dev/null)" || true
-  [[ -n "$latest" ]] || drill_fail "no complete backup on $REMOTE"
+  if [[ "$source" == drill-local ]]; then
+    latest="$(local_complete | sed -n '1p')" || drill_fail "list $LOCAL_DIR"
+    [[ -n "$latest" ]] || drill_fail "no complete backup on $LOCAL_DIR"
+    latest="${latest##*/}"
+  else
+    export https_proxy="$PROXY" HTTPS_PROXY="$PROXY"
+    latest="$(latest_complete 2>/dev/null)" || true
+    [[ -n "$latest" ]] || drill_fail "no complete backup on $REMOTE"
+  fi
   dir="$WORK/drill-$latest"
   rm -rf "$WORK"/drill-* && mkdir -p "$dir"
   trap "docker rm -fv pico-drill-mongo pico-drill-meili >/dev/null 2>&1 || true; $(printf 'rm -rf -- %q' "$dir")" EXIT
-  rclone_cmd copy "$REMOTE/$latest" "$dir" || drill_fail "download $latest"
+  if [[ "$source" == drill-local ]]; then
+    cp -a "$LOCAL_DIR/$latest/." "$dir/" || drill_fail "copy $latest"
+  else
+    rclone_cmd copy "$REMOTE/$latest" "$dir" || drill_fail "download $latest"
+  fi
   for part in "$dir"/*.part-000; do
     [[ -e "$part" ]] || continue
     base="${part%.part-000}"
@@ -396,8 +457,8 @@ PY
 }
 
 case "${1:-}" in
-  run) exec >>"$LOG_DIR/pico-backup.log" 2>&1; cmd_run ;;
-  drill) exec >>"$LOG_DIR/pico-backup.log" 2>&1; cmd_drill "${2:-}" ;;
+  run|run-local) exec >>"$LOG_DIR/pico-backup.log" 2>&1; cmd_run "$1" ;;
+  drill|drill-local) exec >>"$LOG_DIR/pico-backup.log" 2>&1; cmd_drill "$1" "${2:-}" ;;
   watch) exec >>"$LOG_DIR/pico-backup.log" 2>&1; cmd_watch ;;
-  *) echo "usage: $0 run|drill [--corrupt]|watch" >&2; exit 2 ;;
+  *) echo "usage: $0 run|run-local|drill [--corrupt]|drill-local [--corrupt]|watch" >&2; exit 2 ;;
 esac
