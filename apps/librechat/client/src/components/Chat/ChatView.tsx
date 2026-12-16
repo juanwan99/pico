@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo } from 'react';
+import { memo, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { useRecoilValue } from 'recoil';
 import { useForm } from 'react-hook-form';
 import { Spinner } from '@librechat/client';
@@ -29,6 +29,9 @@ import { PicoChatResultRail, PicoChatTaskBar } from './PicoChatChrome';
 import Header from './Header';
 import { cn } from '~/utils';
 import store from '~/store';
+import { getMessagesConversationId } from '~/hooks/Chat/cache';
+import { ContinueDraftContext } from '~/hooks/Input/useAutoSave';
+import { markPendingRebind } from '~/utils/picoPendingConvo';
 import { usePicoChatViewState } from '~/hooks/Pico/usePicoChatViewState';
 import { PicoRunStepsContext } from '~/hooks/Pico/PicoRunStepsContext';
 import { PointsMeterProvider } from '~/hooks/Pico/usePointsMeter';
@@ -82,6 +85,17 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
 
   const chatHelpers = useChatHelpers(index, conversationId);
   const addedChatHelpers = useAddedResponse();
+  const continueDraft = useRef<string | null>(null);
+  const liveId = chatHelpers.conversation?.conversationId;
+  // The created event writes the assigned conversation id into the new-chat cache.
+  useLayoutEffect(() => {
+    if (
+      rootSubmission && !rootSubmission.conversation?.conversationId && liveId &&
+      getMessagesConversationId(chatHelpers.getMessages(Constants.NEW_CONVO) ?? []) === liveId
+    ) {
+      markPendingRebind(liveId);
+    }
+  }, [rootSubmission, liveId, chatHelpers.getMessages]);
 
   useAdaptiveSSE(rootSubmission, chatHelpers, false, index);
 
@@ -163,6 +177,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
             conversationId={conversationId}
           >
           <PicoRunStepsContext.Provider value={runSteps}>
+          <ContinueDraftContext.Provider value={continueDraft}>
           <Presentation>
             <div className="relative flex h-full w-full flex-col">
               <div className="flex min-h-0 flex-1 flex-row">
@@ -240,6 +255,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
               </div>
             </div>
           </Presentation>
+          </ContinueDraftContext.Provider>
           </PicoRunStepsContext.Provider>
           </PointsMeterProvider>
         </AddedChatContext.Provider>

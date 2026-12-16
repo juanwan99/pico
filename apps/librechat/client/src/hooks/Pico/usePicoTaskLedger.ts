@@ -33,8 +33,6 @@ const PAUSE_REASON_BY_CODE: Record<string, string> = {
 export type PicoLedgerState = {
   task: PicoTask | null;
   run: PicoRun | null;
-  /** Chat turns oldest first. Retries share a task and one chat reply. */
-  turns: Array<{ task: PicoTask; runs: PicoRun[] }>;
   events: PicoRunEvent[];
   artifacts: PicoArtifact[];
   statusLabel: string | null;
@@ -102,7 +100,7 @@ export function pauseCodeForRun(run: PicoRun | null, events: PicoRunEvent[]): st
   if (!run || ACTIVE_RUN_STATUSES.has(run.status)) {
     return null;
   }
-  if (run.status === 'cancelled' || (run.cancel_requested && run.status === 'succeeded')) {
+  if (run.status === 'cancelled' || run.cancel_requested) {
     return null;
   }
   const code = lastRunStatusPayload(run.id, events)?.code;
@@ -119,7 +117,7 @@ export function continueKindForRun(
   if (pauseCodeForRun(run, events)) {
     return 'pause';
   }
-  if (!run || ACTIVE_RUN_STATUSES.has(run.status) || run.status !== 'failed') {
+  if (run?.status !== 'failed' || run.cancel_requested) {
     return null;
   }
   return lastRunStatusPayload(run.id, events)?.retryable === true ? 'retryable' : null;
@@ -172,7 +170,7 @@ function latestByRun<T>(items: T[], getRun: (item: T) => PicoTaskLatestRun | nul
 
 export function pickPreferredTaskRuns(
   entries: Array<{ task: PicoTask; runs: PicoRun[] }>,
-): { task: PicoTask; run: PicoRun | null; runs: PicoRun[] } | null {
+): { task: PicoTask; run: PicoRun | null } | null {
   if (!entries.length) {
     return null;
   }
@@ -184,7 +182,6 @@ export function pickPreferredTaskRuns(
     entries[0];
   return {
     task: chosen.task,
-    runs: chosen.runs,
     run: pickPreferredRun(chosen.runs),
   };
 }
@@ -200,52 +197,36 @@ export async function verifyLatestRunForContinue(
   if (!conversationId || conversationId === 'new') {
     return 'stale';
   }
-  if (ACTIVE_RUN_STATUSES.has(expectedRun.status)) {
-    return 'stale';
-  }
-  let tasks: PicoTask[];
-  try {
-    tasks = (await listPicoTasks(conversationId)).tasks || [];
-    if (!tasks.length) {
-      const pending = readPendingId();
-      if (pending && pending !== conversationId) {
-        tasks = (await listPicoTasks(pending)).tasks || [];
-      }
-    }
-  } catch {
-    return 'error';
-  }
-  if (!tasks.length) {
-    return 'stale';
-  }
-  if (tasks.some(({ latest_run }) => latest_run && ACTIVE_RUN_STATUSES.has(latest_run.status))) {
-    return 'stale';
-  }
-  const newestWithRun = latestByRun(tasks, (task) => task.latest_run);
-  if (!newestWithRun || !newestWithRun.latest_run) {
-    return 'stale';
-  }
-  if (
-    newestWithRun.latest_run.id !== expectedRun.id ||
-    newestWithRun.id !== expectedRun.task_id ||
-    newestWithRun.latest_run.status !== expectedRun.status ||
-    newestWithRun.latest_run.cancel_requested === true
-  ) {
+  if (isActiveRun(expectedRun) || expectedRun.cancel_requested) {
     return 'stale';
   }
   try {
-    const runs = (await listPicoTaskRuns(expectedRun.task_id)).runs || [];
-    if (runs.some((candidate) => isActiveRun(candidate))) {
+    const tasks = await conversationTasks(conversationId);
+    const summary = tasks.find(({ id }) => id === expectedRun.task_id)?.latest_run;
+    if (summary && (summary.id !== expectedRun.id || summary.cancel_requested)) {
       return 'stale';
     }
-    const latest = runs[0];
-    if (!latest || latest.id !== expectedRun.id || latest.status !== expectedRun.status) {
-      return 'stale';
-    }
+    // Only the selected task and tasks without a summary need a runs request.
+    const entries = await Promise.all(
+      tasks.map(async (task) => {
+        if (task.latest_run && task.id !== expectedRun.task_id) {
+          return { task, runs: [{ ...task.latest_run, task_id: task.id }] };
+        }
+        const { runs } = await listPicoTaskRuns(task.id);
+        return { task, runs };
+      }),
+    );
+    const latest = pickPreferredTaskRuns(entries)?.run;
+    return latest &&
+      latest.id === expectedRun.id &&
+      latest.task_id === expectedRun.task_id &&
+      latest.status === expectedRun.status &&
+      !latest.cancel_requested
+      ? 'ok'
+      : 'stale';
   } catch {
     return 'error';
   }
-  return 'ok';
 }
 
 function eventsLoadErrorMessage(error: unknown): string {
@@ -661,20 +642,17 @@ export function computeRunStatusLabel(
   return run.status;
 }
 
-function readPendingId(): string | null {
-  try {
-    const p = sessionStorage.getItem('pico:pendingConvo');
-    if (p && p.startsWith('pending_')) {
-      return p;
-    }
-    const from = sessionStorage.getItem('pico:rebindFrom');
-    if (from && from.startsWith('pending_')) {
-      return from;
-    }
-  } catch {
-    /* ignore */
-  }
-  return null;
+function pendingForConversation(conversationId: string) {
+  const from = sessionStorage.getItem('pico:rebindFrom');
+  return from?.startsWith('pending_') && sessionStorage.getItem('pico:rebindTo') === conversationId
+    ? from
+    : null;
+}
+
+async function conversationTasks(conversationId: string) {
+  const { tasks } = await listPicoTasks(conversationId);
+  const pending = !tasks.length && pendingForConversation(conversationId);
+  return pending ? (await listPicoTasks(pending)).tasks : tasks;
 }
 
 export function usePicoTaskLedger(
@@ -683,7 +661,6 @@ export function usePicoTaskLedger(
 ): PicoLedgerState {
   const [task, setTask] = useState<PicoTask | null>(null);
   const [run, setRun] = useState<PicoRun | null>(null);
-  const [turns, setTurns] = useState<PicoLedgerState['turns']>([]);
   const [events, setEvents] = useState<PicoRunEvent[]>([]);
   const [eventsStatus, setEventsStatus] = useState<EventsLoadStatus>('idle');
   const [eventsError, setEventsError] = useState<string | null>(null);
@@ -719,9 +696,6 @@ export function usePicoTaskLedger(
     setEventsError(null);
   }, []);
   const resetEvents = useCallback((status: 'idle' | 'loading') => {
-    if (status === 'idle') {
-      setTurns([]);
-    }
     setEvents([]);
     beginEventPhase(status);
   }, [beginEventPhase]);
@@ -911,20 +885,12 @@ export function usePicoTaskLedger(
     let cancelled = false;
     (async () => {
       try {
-        let from = sessionStorage.getItem('pico:rebindFrom');
-        const to = sessionStorage.getItem('pico:rebindTo') || conversationId;
-        if (!from) {
-          const pending = readPendingId();
-          if (pending && pending !== conversationId) {
-            from = pending;
-          }
-        }
-        if (from && from.startsWith('pending_') && to && to !== from) {
-          await rebindConversation(from, to);
+        const from = pendingForConversation(conversationId);
+        if (from) {
+          await rebindConversation(from, conversationId);
           if (!cancelled) {
             sessionStorage.removeItem('pico:rebindFrom');
             sessionStorage.removeItem('pico:rebindTo');
-            sessionStorage.removeItem('pico:pendingConvo');
             setRebindError(null);
             setTick((n) => n + 1);
           }
@@ -986,14 +952,7 @@ export function usePicoTaskLedger(
       setLoading(true);
       setLoadError(null);
       try {
-        // Query real id first; if empty (first msg race), also try pending_*
-        let tasks = (await listPicoTasks(conversationId)).tasks || [];
-        if (!tasks.length) {
-          const pending = readPendingId();
-          if (pending && pending !== conversationId) {
-            tasks = (await listPicoTasks(pending)).tasks || [];
-          }
-        }
+        const tasks = await conversationTasks(conversationId);
         if (cancelled) {
           return;
         }
@@ -1068,15 +1027,6 @@ export function usePicoTaskLedger(
         } else if (isActiveRun(previousRun) !== isActiveRun(nextRun)) {
           beginEventPhase('loading');
         }
-        // The first scan is exhaustive. Later polls only re-read selected
-        // tasks, so retain older turns (including mobile retry chains) in order.
-        setTurns((previous) =>
-          tasks.slice().reverse().flatMap((task) => {
-            const entry = entries.find((item) => item.task.id === task.id) ??
-              previous.find((item) => item.task.id === task.id);
-            return entry?.runs.length ? [entry] : [];
-          }),
-        );
         // Even within a single phase, only the newest overlapping poll
         // can publish events or report a failure.
         const phase = { status: eventsStateRef.current.status };
@@ -1162,7 +1112,6 @@ export function usePicoTaskLedger(
   return {
     task,
     run,
-    turns,
     events,
     artifacts,
     statusLabel: computeRunStatusLabel(run, isSubmitting, artifacts, events, { eventsStatus }),

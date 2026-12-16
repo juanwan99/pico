@@ -1,7 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
+import { useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
 import { v5 as uuidv5 } from 'uuid';
 import type { TMessage } from 'librechat-data-provider';
 import { PicoIcon } from '~/components/ui/pico-icons';
+import { ContinueDraftContext } from '~/hooks/Input/useAutoSave';
 import { pauseCodeForRun, type PicoLedgerState } from '~/hooks/Pico/usePicoTaskLedger';
 import { syncPicoTaskConversations } from '~/data-provider/pico/api';
 import { getPicoModelMode } from '~/utils/picoModelPref';
@@ -20,73 +21,32 @@ function isMobile(task: PicoLedgerState['task']) {
   return task && 'source' in task && task.source === 'mobile';
 }
 
-function replyForTask(messages: TMessage[] | null | undefined, ledger: PicoLedgerState) {
-  const { run, turns, events } = ledger;
-  if (!run || !messages) {
+function replyIdForRun({ task, run, events }: PicoLedgerState) {
+  if (!run) {
     return;
   }
-  let index = turns.findIndex(({ runs }) => runs.some(({ id }) => id === run.id));
-  // The mobile bridge commits a single pair per task. Any successful
-  // import in its retry chain may have supplied that pair.
-  while (index >= 0 && isMobile(turns[index].task)) {
-    const { task, runs } = turns[index];
-    for (const candidate of runs) {
-      if (candidate.status !== 'succeeded' && candidate.status !== 'failed') {
-        continue;
-      }
-      const id = uuidv5(`${candidate.id}:assistant`, uuidv5.URL);
-      const imported = messages.find((message) => message.messageId === id);
-      if (imported) {
-        return imported;
-      }
-    }
-    const latest = task.latest_run;
-    const truncated = runs[0].id === run.id
-      ? pauseCodeForRun(run, events) === 'output.truncated' &&
-        events.some(({ type, run_id, payload }) =>
-          run_id === run.id && type === 'message.final' && payload.kind !== 'error' &&
-          typeof payload.text === 'string' && payload.text.trim(),
-        )
-      : latest && 'code' in latest && latest.code === 'output.truncated';
-    if (runs.some(({ status }) => status === 'succeeded') || truncated) {
-      return;
-    }
-    // No imported body for this failure. Resolve the preceding turn by
-    // its own identity, even when this tab has not fetched it yet.
-    index--;
+  if (!isMobile(task)) {
+    // Desktop replies require an explicit LibreChat id. History order is unrelated.
+    return 'message_id' in run && typeof run.message_id === 'string' ? run.message_id : undefined;
   }
-  if (index < 0) {
+  // Match picoTaskConversation.js. A failed run only imports a truncated, non-error body.
+  if (
+    run.status === 'failed' &&
+    (pauseCodeForRun(run, events) !== 'output.truncated' ||
+      !events.some(({ type, run_id, payload }) =>
+        run_id === run.id && type === 'message.final' && payload.kind !== 'error' &&
+        typeof payload.text === 'string' && payload.text.trim(),
+      ))
+  ) {
     return;
   }
+  return uuidv5(`${run.id}:assistant`, uuidv5.URL);
+}
 
-  // Desktop user messages are written at submission. Reserve their slots
-  // before pairing replies by parent, independent of assistant write order.
-  // Regenerations share a parent but have their own task. Ledger retries do not.
-  const mobileUsers = new Set(
-    turns.filter(({ task }) => isMobile(task))
-      .flatMap(({ runs }) => runs.map(({ id }) => uuidv5(`${id}:user`, uuidv5.URL))),
+function persistedReply(messages: TMessage[] | null | undefined, id: string) {
+  return messages?.find((message) =>
+    message.messageId === id && message.isCreatedByUser === false && message.createdAt,
   );
-  const slots = new Map<string, number>();
-  const replies: Array<TMessage | undefined> = [];
-  for (const message of messages) {
-    if (message.isCreatedByUser && !mobileUsers.has(message.messageId)) {
-      slots.set(message.messageId, replies.length);
-      replies.push(undefined);
-    } else if (message.isCreatedByUser === false && message.parentMessageId) {
-      const slot = slots.get(message.parentMessageId);
-      if (slot != null) {
-        if (replies[slot]) {
-          replies.push(message);
-        } else {
-          replies[slot] = message;
-        }
-      }
-    }
-  }
-  const position = turns.slice(0, index).filter(({ task }) => !isMobile(task)).length;
-  // Undated SSE placeholders need a history refresh before sending.
-  const reply = replies[position];
-  return reply?.createdAt ? reply : undefined;
 }
 
 function TaskRunBarWithContinue({
@@ -96,6 +56,7 @@ function TaskRunBarWithContinue({
 }: TaskRunBarProps & { ledger: PicoLedgerState; setSendFailed: (failed: boolean) => void }) {
   const { submitMessage } = useSubmitMessage();
   const form = useChatFormContext();
+  const continueDraft = useContext(ContinueDraftContext);
   const { conversation, getMessages, latestMessageId } = useChatContext();
   const [continuing, setContinuing] = useState(false);
   const continuingRef = useRef(false);
@@ -131,7 +92,8 @@ function TaskRunBarWithContinue({
       if (verdict === 'error') {
         return { ok: false, message: '暂时无法确认任务最新状态，请稍后重试' };
       }
-      const reply = replyForTask(getMessages(), ledger);
+      const id = replyIdForRun(ledger);
+      const reply = id && persistedReply(getMessages(), id);
       if (
         !reply ||
         reply.messageId !== latestMessageId ||
@@ -155,6 +117,9 @@ function TaskRunBarWithContinue({
         console.error(error);
         setSendFailed(true);
         return;
+      }
+      if (continueDraft) {
+        continueDraft.current = reply.conversationId;
       }
       if (draft) {
         form.setValue('text', draft, { shouldDirty: true });
@@ -187,8 +152,10 @@ export function PicoChatTaskBar({
   refetchMessages: (options: { cancelRefetch: boolean }) => void;
 }) {
   const continueRunId = !canCancelTask && ledger.continueKind ? ledger.run?.id : null;
-  const reply = continueRunId ? replyForTask(messages, ledger) : null;
-  const needsReply = Boolean(continueRunId && !reply);
+  const replyId = continueRunId && replyIdForRun(ledger);
+  const reply = replyId ? persistedReply(messages, replyId) : null;
+  const needsReply = Boolean(replyId && !reply);
+  const [syncFailedRun, setSyncFailedRun] = useState<string | null>(null);
   const [replyRetry, setReplyRetry] = useState(0);
   const mobile = isMobile(ledger.task);
   const sync = useRef<{ id: string; retry: number; pending: Promise<unknown> }>();
@@ -213,10 +180,16 @@ export function PicoChatTaskBar({
     void sync.current.pending.then(
       () => {
         if (!cancelled) {
+          setSyncFailedRun(null);
           void refetchMessages({ cancelRefetch: false });
         }
       },
-      (error) => console.error('Pico task conversation sync failed', error),
+      (error) => {
+        if (!cancelled) {
+          console.error('Pico task conversation sync failed', error);
+          setSyncFailedRun(continueRunId);
+        }
+      },
     );
     return () => { cancelled = true; };
   }, [needsReply, continueRunId, mobile, ledger.events, replyRetry, refetchMessages]);
@@ -276,12 +249,19 @@ export function PicoChatTaskBar({
       )}
       {needsReply && (
         <div className="flex items-center justify-between gap-2 px-4 py-1.5 text-xs">
-          <span>还没同步到这次回复</span>
+          {syncFailedRun === continueRunId ? (
+            <span role="alert" className="text-red-700">手机任务同步失败，请重试</span>
+          ) : (
+            <span>还没同步到这次回复</span>
+          )}
           <button
             type="button"
             data-testid="task-reply-retry"
             className="rounded-full border border-current px-2 py-0.5"
-            onClick={() => setReplyRetry((value) => value + 1)}
+            onClick={() => {
+              setSyncFailedRun(null);
+              setReplyRetry((value) => value + 1);
+            }}
           >
             重试同步
           </button>

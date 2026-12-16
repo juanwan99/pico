@@ -6,6 +6,7 @@ import {
   listPicoRunEvents,
   listPicoTaskRuns,
   listPicoTasks,
+  rebindConversation,
   retryPicoRun,
 } from '~/data-provider/pico/api';
 import {
@@ -919,6 +920,14 @@ describe('pause and continue kind (#1607)', () => {
     expect(label).not.toContain('先停在这里');
   });
 
+  it.each([
+    { code: 'runner.error', retryable: true },
+    { code: 'output.truncated', retryable: false },
+  ])('never continues a failed run after cancellation (%j)', (payload) => {
+    const run = { ...succeeded(), status: 'failed', cancel_requested: true };
+    expect(continueKindForRun(run, statusEvent(payload))).toBeNull();
+  });
+
   it('returns no continue for non-retryable, missing field, cancelled, active or normal completed runs', () => {
     const failed = { id: 'run-fail', task_id: 'task-1', status: 'failed' };
     expect(
@@ -1180,9 +1189,9 @@ describe('review round 1 fixes (#1607)', () => {
         },
       ],
     });
-    mockedListRuns.mockResolvedValue({
-      runs: [{ id: 'run-pause', task_id: 'task-1', status: 'succeeded' }],
-    });
+    mockedListRuns.mockImplementation(async (id) => ({
+      runs: id === 'task-upload' ? [] : [expected],
+    }));
     await expect(verifyLatestRunForContinue('conversation-1', expected)).resolves.toBe('ok');
     expect(mockedListRuns).toHaveBeenCalledWith('task-1');
 
@@ -1304,6 +1313,64 @@ describe('continue across ledger updates (#1607)', () => {
   });
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it.each([undefined, null])('checks runs when latest_run is %s', async (latest_run) => {
+    mockedListTasks.mockResolvedValue({ tasks: [{ ...task, latest_run }] });
+    await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('ok');
+    expect(mockedListRuns).toHaveBeenCalledTimes(1);
+    mockedListRuns.mockRejectedValueOnce(new Error('unavailable'));
+    await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('error');
+  });
+
+  it('checks other unsummarized tasks for newer or active runs, ignoring uploads', async () => {
+    mockedListTasks.mockResolvedValue({
+      tasks: [{ ...task, latest_run: run }, { id: 'old', title: '旧任务' }],
+    });
+    const retry = { ...run, id: 'retry', task_id: 'old', started_at: '2026-12-14T11:00:00' };
+    mockedListRuns.mockImplementation(async (id) => ({ runs: id === 'old' ? [retry] : [run] }));
+    await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('stale');
+    await expect(verifyLatestRunForContinue('conversation', retry)).resolves.toBe('ok');
+    retry.status = 'running';
+    await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('stale');
+    mockedListRuns.mockImplementation(async (id) => ({ runs: id === 'old' ? [] : [run] }));
+    await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('ok');
+  });
+
+  it('rejects a cancellation already visible on the task summary', async () => {
+    mockedListTasks.mockResolvedValue({
+      tasks: [{ ...task, latest_run: { ...run, cancel_requested: true } }],
+    });
+    await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('stale');
+  });
+
+  it('rejects cancellation recorded in runs after the task list was read', async () => {
+    mockedListRuns.mockResolvedValue({ runs: [{ ...run, cancel_requested: true }] });
+    await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('stale');
+  });
+
+  it('does not attach a pending first turn to a different conversation', async () => {
+    sessionStorage.setItem('pico:pendingConvo', 'pending_first');
+    mockedListTasks.mockImplementation(async (id) => ({
+      tasks: id === 'pending_first' ? [{ ...task, latest_run: run }] : [],
+    }));
+    const { result } = renderHook(() => usePicoTaskLedger('existing', false));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(rebindConversation).not.toHaveBeenCalled();
+    expect(result.current.run).toBeNull();
+    await expect(verifyLatestRunForContinue('existing', run)).resolves.toBe('stale');
+    sessionStorage.clear();
+  });
+
+  it('uses the pending id when the first turn has an explicit destination', async () => {
+    sessionStorage.setItem('pico:rebindFrom', 'pending_first');
+    sessionStorage.setItem('pico:rebindTo', 'chat-a');
+    mockedListTasks.mockImplementation(async (id) => ({
+      tasks: id === 'pending_first' ? [{ ...task, latest_run: run }] : [],
+    }));
+    await expect(verifyLatestRunForContinue('chat-b', run)).resolves.toBe('stale');
+    await expect(verifyLatestRunForContinue('chat-a', run)).resolves.toBe('ok');
+    sessionStorage.clear();
   });
 
   it('publishes only the mobile turn’s own final body and last status on each tail poll', async () => {
@@ -1455,7 +1522,7 @@ describe('continue across ledger updates (#1607)', () => {
     const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
     await waitFor(() => expect(result.current.eventsStatus).toBe('loaded'));
     expect(result.current.run?.id).toBe(retry.id);
-    expect(result.current.turns.map(({ task }) => task.id)).toEqual(['old', 'task']);
+    expect(result.current.task?.id).toBe('old');
     expect(recoveryTaskCandidates(tasks, task.id, false)).toContain(tasks.at(-1));
     await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('stale');
     await expect(verifyLatestRunForContinue('conversation', retry)).resolves.toBe('ok');
@@ -1472,7 +1539,7 @@ describe('continue across ledger updates (#1607)', () => {
     await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('stale');
   });
 
-  it('binds a retry to the original reply without reading its pause code from that reply', async () => {
+  it('reads a retry’s pause code from its own events', async () => {
     const retry = { ...run, id: 'retry', started_at: '2026-12-14T11:00:00' };
     mockedListRuns.mockResolvedValue({ runs: [retry, run] });
     mockedListEvents.mockResolvedValue({
@@ -1489,7 +1556,7 @@ describe('continue across ledger updates (#1607)', () => {
     });
     const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
     await waitFor(() => expect(result.current.continueKind).toBe('pause'));
-    expect(result.current.turns.map(({ runs }) => runs)).toEqual([[retry, run]]);
+    expect(result.current.events).toEqual(expect.arrayContaining([{ ...pause, run_id: retry.id }]));
     expect(result.current.run?.id).toBe(retry.id);
   });
 });

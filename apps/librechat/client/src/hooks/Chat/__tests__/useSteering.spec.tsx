@@ -13,15 +13,6 @@ const mockShowToast = jest.fn();
 const mockMarkUsage = jest.fn();
 let mockMessages: TMessage[] | undefined;
 
-// Import the actual draft and steering utilities without mounting unrelated UI modules.
-jest.mock('~/utils', () => ({
-  ...jest.requireActual('~/utils/drafts'),
-  ...jest.requireActual('~/utils/steer'),
-}));
-jest.mock('~/hooks/Files', () => ({
-  useSetFilesToDelete: jest.requireActual('~/hooks/Files/useSetFilesToDelete').default,
-}));
-
 jest.mock('~/data-provider', () => ({
   useSteerMessageMutation: () => ({ mutate: mockMutate }),
   useGetMessagesByConvoId: (_id: string, config?: { select?: (messages: unknown) => unknown }) => ({
@@ -1159,60 +1150,49 @@ describe('useSteering', () => {
   });
 
   describe('composer draft consumption', () => {
-    const conversationDraftKey = LocalStorageKeys.TEXT_DRAFT + CONVO_ID;
-    const otherDraftKey = LocalStorageKeys.TEXT_DRAFT + Constants.PENDING_CONVO;
+    /** `useAutoSave` drafts under PENDING_CONVO for the whole run, and the
+     *  composer clears via the form's programmatic `reset()` — which fires no
+     *  `input` event, so nothing else drops the draft. Left behind, run end
+     *  migrates it onto the conversation and restores it into the textarea,
+     *  resurfacing text the user already sent. */
+    const pendingDraftKey = `${LocalStorageKeys.TEXT_DRAFT}${Constants.PENDING_CONVO}`;
 
-    const stageDraft = () => localStorage.setItem(conversationDraftKey, 'ZHJhZnRlZCB0ZXh0');
+    const stageDraft = () => localStorage.setItem(pendingDraftKey, 'ZHJhZnRlZCB0ZXh0');
 
     beforeEach(() => {
       localStorage.clear();
-      localStorage.setItem(otherDraftKey, 'other');
     });
 
-    it('clears only the tab draft when queueing before the first id arrives', () => {
-      sessionStorage.setItem('pico:pendingConvo', 'pending_tab');
-      const key = LocalStorageKeys.TEXT_DRAFT + 'pending_tab';
-      localStorage.setItem(key, 'draft');
-      const { result } = setup({ conversationId: Constants.NEW_CONVO });
-      act(() => { result.current.queueFromComposer('next'); });
-      sessionStorage.removeItem('pico:pendingConvo');
-      expect(localStorage.getItem(key)).toBeNull();
-      expect(localStorage.getItem(otherDraftKey)).toBe('other');
-    });
-
-    it('drops the conversation draft when queueing from the composer', () => {
+    it('drops the pending draft when queueing from the composer', () => {
       stageDraft();
       const { result } = setup();
       act(() => {
         result.current.queueFromComposer('queued follow up');
       });
       expect(result.current.queueKey).toBe(CONVO_ID);
-      expect(localStorage.getItem(conversationDraftKey)).toBeNull();
-      expect(localStorage.getItem(otherDraftKey)).toBe('other');
+      expect(localStorage.getItem(pendingDraftKey)).toBeNull();
     });
 
-    it('drops the conversation draft when steering from the composer', () => {
+    it('drops the pending draft when steering from the composer', () => {
       stageDraft();
       const { result } = setup();
       act(() => {
         result.current.steerFromComposer('steered text');
       });
       expect(mockMutate).toHaveBeenCalledTimes(1);
-      expect(localStorage.getItem(conversationDraftKey)).toBeNull();
-      expect(localStorage.getItem(otherDraftKey)).toBe('other');
+      expect(localStorage.getItem(pendingDraftKey)).toBeNull();
     });
 
-    it('drops the conversation draft on interrupt & send', () => {
+    it('drops the pending draft on interrupt & send', () => {
       stageDraft();
       const { result } = setup();
       act(() => {
         result.current.interruptAndSend('interrupting text');
       });
-      expect(localStorage.getItem(conversationDraftKey)).toBeNull();
-      expect(localStorage.getItem(otherDraftKey)).toBe('other');
+      expect(localStorage.getItem(pendingDraftKey)).toBeNull();
     });
 
-    it('keeps the conversation draft when the submit is refused', () => {
+    it('keeps the pending draft when the submit is refused', () => {
       // Nothing left the composer, so its draft must survive: an empty
       // submission and an in-flight upload both refuse without consuming.
       stageDraft();
@@ -1221,7 +1201,7 @@ describe('useSteering', () => {
         expect(result.current.queueFromComposer('held by upload')).toBe(false);
         expect(result.current.submitDuringRun('   ')).toBe(false);
       });
-      expect(localStorage.getItem(conversationDraftKey)).toBe('ZHJhZnRlZCB0ZXh0');
+      expect(localStorage.getItem(pendingDraftKey)).toBe('ZHJhZnRlZCB0ZXh0');
     });
   });
 });
