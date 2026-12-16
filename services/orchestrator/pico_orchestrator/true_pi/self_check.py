@@ -17,10 +17,11 @@ import base64
 import json
 import os
 import re
-from collections.abc import Collection, Mapping
-from typing import Any
+from collections.abc import Collection, Iterator, Mapping
+from typing import Any, NamedTuple
 
 from pico_orchestrator.delivery_policy import (
+    count_user_artifacts,
     looks_like_clarification,
     looks_like_delivery_claim,
     looks_like_redelivery_claim,
@@ -131,21 +132,27 @@ _CN_NUM = {"一": 1, "两": 2, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6,
 _NUM = r"(\d{1,3}|[一两二三四五六七八九十])"
 _SLIDES = re.compile(_NUM + r"\s*(?:张\s*(?:幻灯片|PPT|课件)?|页\s*(?:幻灯片|PPT|课件))", re.IGNORECASE)
 _PDF_PAGES = re.compile(_NUM + r"\s*页\s*(?:的\s*)?PDF", re.IGNORECASE)
-_DELIVER = r"(?:生成|交付|导出|创建|附上)"
-# Modifiers may precede the first delivery verb; they cannot swallow its object
-# and bind the source quantity to a later verb in the same clause.
-_COMPLETED_DELIVERY = r"已(?:经)?(?:(?!" + _DELIVER + r")[^，。；：\n,;:！？!?])*" + _DELIVER
-# A purpose / recipient complement follows the delivered object. Its 的 does
-# not make the preceding quantity a source modifier (e.g. 文档供您明天的教研使用).
-_COPY_NOUN_PHRASE = r"(?:(?!供|给|用于|用作)[^，。；：\n,;:！？!?])*"
-_DELIVERY_WITH_COUNT = r"(?:(?:本次\s*)?共(?:计)?\s*" + _DELIVER + r"(?:了)?|" + _DELIVER + r"了)"
-_COPIES = re.compile(
-    r"(?:" + _COMPLETED_DELIVERY + r"(?:了)?|" + _DELIVERY_WITH_COUNT
-    + r"|附上|交了)\s*"
-    + _NUM + r"\s*份(?!" + _COPY_NOUN_PHRASE + r"的)|"
-    + r"(?:^|[，。；：\n,;:！？!?])\s*(?:(?:本次\s*)?共(?:计)?\s*)?" + _NUM
-    + r"\s*份[^的，。；：\n,;:！？!?]*?" + _COMPLETED_DELIVERY
-    + r"(?:完毕|完成|好)?了?(?=\s*(?:[，。；：\n,;:！？!?]|$))"
+_DELIVERY_VERB = re.compile(r"生成|交付|导出|创建|附上|交了")
+_TOTAL = r"(?:共计?|合计|总计)"
+# A turn adverb heads the action (optionally after its subject). A time
+# inside a condition or a reference to the teacher's request does not.
+_TURN = re.compile(
+    r"^(?:我们?)?在?(?:(?P<prior>上一?[轮次]|之前|此前|先前)|[本这]一?[轮次])"
+    r"(?=\s*(?:$|我|已|按|根据|为|共|又|再|另|附上|交了|" + _NUM + r"\s*份))"
+)
+_NEGATED_ACTION = re.compile(
+    r"(?:未|没|无法|无[需须]|不(?!同))(?:能|有)?(?:(?:按|根据)[^已下后并而]*|[^已的下后并而]*)$"
+)
+_COPY_QUANTITY = re.compile(r"(?:^|" + _TOTAL + r"\s*)" + _NUM + r"\s*份")
+_COPY_COMPLEMENT = re.compile(r"供|给|用于|用作|[：:]")
+# In 「N 份 X 的 Y」 only a description of Y moves the count past 的.
+# Check the modifier as a whole: 带… / 含… introduce features, degree
+# and modal adverbs introduce predicates. A following possessive still
+# binds the quantity to the source (e.g. 不同的材料的对比表).
+_COPY_ATTRIBUTE = re.compile(
+    r"(?:带|含|附|配|有|包含|按|适合|面向|针对|可|能|不|各|更|最|较|很).+"
+    r"|(?:独立|完整|详细|精简|全新|简洁|清晰|相同|一致|单独|相互独立)"
+    r"|.+(?:过|化|完毕)"
 )
 _MD_ITALIC = re.compile(r"(?<!\w)\*([^*\n]+?)\*(?!\w)|(?<!\w)_([^_\n]+?)_(?!\w)")
 
@@ -159,6 +166,113 @@ def _num(raw: str) -> int:
     return int(raw) if raw.isdigit() else _CN_NUM.get(raw, 0)
 
 
+class DeliveryClause(NamedTuple):
+    text: str
+    prior: bool | None
+    delivered: bool
+    counts: tuple[int, ...]
+
+    @property
+    def explicit(self) -> bool:
+        return bool(self.counts) or (self.delivered and self.prior is not None)
+
+
+def _delivered_objects(clause: str, question: bool) -> Iterator[str]:
+    """Yield the object of each completed action, even if it has no quantity."""
+    verbs = list(_DELIVERY_VERB.finditer(clause))
+    start = 0
+    for i, verb in enumerate(verbs):
+        prefix = clause[start:verb.start()]
+        start = verb.end()
+        end = verbs[i + 1].start() if i + 1 < len(verbs) else len(clause)
+        tail = clause[start:end].strip()
+        if _NEGATED_ACTION.search(prefix) or re.search(r"是否|要不要|如(?:果)?需", prefix):
+            continue
+        # 请附上… asks the teacher for material, it delivers nothing.
+        if re.search(r"(?:请|麻烦|烦请)(?:您|你|老师)?$", prefix.strip()):
+            continue
+        completed = "已" in prefix
+        # 附上…后，我再核对 sets a condition; 已生成…后 / 生成了…后 still report one.
+        if not completed and not tail.startswith("了") and re.search(r"后$", tail):
+            continue
+        if question and (
+            clause.endswith(("？", "?"))
+            or (not completed and re.search(r"需要|要我|希望|想要|可以|能否", prefix))
+        ):
+            continue
+        if completed and re.fullmatch(r"(?:完毕|完成|好)?了?", tail):
+            yield prefix.partition("已")[0]
+        elif (
+            completed or verb.group() in ("附上", "交了")
+            or tail.startswith("了") or re.search(_TOTAL + r"\s*$", prefix)
+        ):
+            yield re.sub(r"^了?\s*(?:(?:以下|如下)\s*)?", "", tail)
+
+
+def _object_counts(phrase: str) -> Iterator[int]:
+    for quantity in _COPY_QUANTITY.finditer(phrase):
+        obj = _COPY_COMPLEMENT.split(phrase[quantity.end():], maxsplit=1)[0].strip()
+        modifier, _, _ = obj.rpartition("的")
+        if modifier and ("的" in modifier or not _COPY_ATTRIBUTE.fullmatch(modifier.strip())):
+            continue
+        count = _num(quantity[1])
+        if count:
+            yield count
+
+
+def delivery_clauses(answer: str) -> Iterator[DeliveryClause]:
+    """Keep a total or a file list with its action until another action starts."""
+    for sentence in re.split(r"[。；;！!]|(?<=[？?])", _strip_md_emphasis(answer)):
+        question = sentence.rstrip().endswith(("？", "?"))
+        prior = None
+        pending = False
+        delivered = False
+        for part in re.split(r"[，,\n]", sentence):
+            clause = part.strip()
+            if not clause:
+                continue
+            verb = _DELIVERY_VERB.search(clause)
+            prefix = clause[:verb.start()] if verb else clause
+            turn = _TURN.match(clause)
+            if turn and not re.search(r"已.*的.*已", prefix):
+                prior = bool(turn["prior"])
+                clause = clause[turn.end():].strip()
+                pending = not clause
+                delivered = False
+                if pending:
+                    continue
+            elif not pending and verb:
+                prior = None
+            pending = False
+            if (
+                delivered and re.match(_TOTAL, clause) and not verb
+                and not re.search(r"未|没|无法", clause)
+            ):
+                objects = [clause]
+            else:
+                objects = list(_delivered_objects(clause, question))
+            delivered = bool(objects)
+            counts = tuple(n for obj in objects for n in _object_counts(obj))
+            yield DeliveryClause(clause, prior, delivered, counts)
+
+
+def _is_source(part: DeliveryClause, m: re.Match[str]) -> bool:
+    """A name before this turn's action is its source, not its output."""
+    verb = _DELIVERY_VERB.search(part.text)
+    return not part.prior and verb is not None and m.end() <= verb.start()
+
+
+def cites_source(answer: str) -> bool:
+    """Whether this turn's action names an existing file it worked from."""
+    return any(
+        _is_source(part, m) for part in delivery_clauses(answer) for m in _NAMED_FILE.finditer(part.text)
+    )
+
+
+def has_explicit_delivery(answer: str) -> bool:
+    return any(part.explicit for part in delivery_clauses(answer))
+
+
 def answer_claims_files(answer: str) -> bool:
     """Whether the answer could draw a fact when outputs/ got nothing new this turn.
 
@@ -166,13 +280,14 @@ def answer_claims_files(answer: str) -> bool:
     claim or a named file; an answer with neither needs no box check (edu-core#5227).
     """
     text = (answer or "").strip()
+    if has_explicit_delivery(text):
+        return True
     if not text or looks_like_clarification(text):
         return False
     return bool(
         looks_like_delivery_claim(text)
         or looks_like_redelivery_claim(text)
         or _NAMED_FILE.search(text)
-        or _COPIES.search(_strip_md_emphasis(text))
     )
 
 
@@ -183,6 +298,8 @@ def self_check_facts(
     had_files_before: bool,
     asked: str = "",
     artifact_titles: Collection[str] = (),
+    prior_titles: Collection[str] = (),
+    input_titles: Collection[str] = (),
     required_outputs: Collection[str] | None = None,
 ) -> list[str]:
     """Chinese fact lines when the answer and delivered files disagree. Empty = fine.
@@ -193,10 +310,11 @@ def self_check_facts(
     """
     text = (answer or "").strip()
     files = [f for f in report.get("files") or [] if isinstance(f, Mapping)]
-    names = {str(n) for n in report.get("names") or []}
-    names.update(artifact_titles)
+    box_names = {str(n) for n in report.get("names") or []}
+    names = box_names | set(artifact_titles)
     others = {str(n) for n in report.get("others") or []}
     delivered = {str(f.get("name") or "") for f in files} | set(artifact_titles)
+    previous = (names - delivered) | set(prior_titles)
     required = (
         named_outputs(asked, others | (names - delivered))
         if required_outputs is None else required_outputs
@@ -208,22 +326,55 @@ def self_check_facts(
             f"老师点名要交的 {'、'.join(missing)} 这一轮没有"
             "（缺的细节按合理默认补上，并在回答里说明假设）。"
         )
-    if not text or looks_like_clarification(text):
+    # A follow-up question does not cancel an explicit delivery claim.
+    # Compare each quantity independently. One combined file remains a choice.
+    clauses = list(delivery_clauses(text))
+    copies = {n for part in clauses if not part.prior for n in part.counts}
+    if copies:
+        count = count_user_artifacts([{"title": title} for title in delivered])
+        for claimed in sorted(copies):
+            if 2 <= count < claimed:
+                facts.append(f"这一轮有 {count} 个新文件，回答说 {claimed} 份。")
+    # A recap only substantiates its own action. Other completed actions
+    # in a mixed answer still need a new file even without a quantity.
+    clarification = looks_like_clarification(text)
+    if not delivered:
+        recap = any(part.prior and part.delivered for part in clauses)
+        missing_claim = any(
+            (part.explicit or (recap and part.delivered))
+            and (not part.prior or not had_files_before)
+            for part in clauses
+        )
+        missing_file = not clarification and (
+            (looks_like_delivery_claim(text) and not had_files_before)
+            or looks_like_redelivery_claim(text)
+        )
+        if missing_claim or missing_file:
+            facts.append("回答说交了文件，但这一轮 outputs 里没有新文件，也没有改过的文件。")
+    if not text or clarification:
         return facts
-    named: dict[str, bool] = {}
-    for m in _NAMED_FILE.finditer(text):
-        name = os.path.basename(m.group(1) or m.group(2))
-        named[name] = named.get(name, False) or bool(m.group(1))
-    # A ledger artifact from this run also substantiates a delivery claim.
-    # Otherwise keep the same reading as the API delivery gate (#1167).
-    if not files and not artifact_titles and (
-        (looks_like_delivery_claim(text) and not had_files_before) or looks_like_redelivery_claim(text)
-    ):
-        facts.append("回答说交了文件，但这一轮 outputs 里没有新文件，也没有改过的文件。")
-    # An outputs/ path must match a delivery. A quoted name may also be a teacher's input.
-    for name, in_outputs in named.items():
-        if name not in names and (in_outputs or (name not in others and name not in (asked or ""))):
-            facts.append(f"回答提到的 {name} 在 outputs 里没有。")
+    missing_names: dict[str, str] = {}
+    for part in clauses:
+        available = names
+        if part.prior:
+            available = previous
+        elif part.prior is False:
+            available = delivered
+        for m in _NAMED_FILE.finditer(part.text):
+            name = os.path.basename(m.group(1) or m.group(2))
+            if _is_source(part, m):
+                # A quoted source may be an earlier file or upload; an outputs/ path must be there.
+                allowed = box_names if m.group(1) else names | previous | set(input_titles)
+            else:
+                allowed = available
+            # A quoted name may also be an input, an outputs/ path cannot.
+            if name in allowed or (not m.group(1) and (name in others or name in (asked or ""))):
+                continue
+            missing_names[name] = (
+                f"回答提到的 {name} 不在此前交付的文件里。" if part.prior
+                else f"回答提到的 {name} 在 outputs 里没有。"
+            )
+    facts.extend(missing_names.values())
     for f in files:
         name = str(f.get("name") or "")
         if f.get("error"):
@@ -247,14 +398,6 @@ def self_check_facts(
         have = int(pdfs[0].get("pages") or 0)
         if len(said) == 1 and have not in said:
             facts.append(f"{pdfs[0].get('name')} 有 {have} 页，回答说 {said.pop()} 页。")
-    # Only copies claimed as delivered; counts of source materials say nothing about delivery.
-    # One combined file remains a choice, not a miss.
-    said = {_num(m.group(1) or m.group(2)) for m in _COPIES.finditer(_strip_md_emphasis(text))} - {0}
-    delivered_titles = {str(f.get("name") or "") for f in files}
-    delivered_titles.update(named.keys() & artifact_titles)
-    count = len(delivered_titles)
-    if len(said) == 1 and 2 <= count < next(iter(said)):
-        facts.append(f"这一轮有 {count} 个新文件，回答说 {next(iter(said))} 份。")
     return facts
 
 

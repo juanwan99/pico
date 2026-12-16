@@ -23,6 +23,7 @@ from typing import Any, cast
 from pico_orchestrator.delivery_policy import (
     DELIVERY_BASIS_KEY,
     collapse_named_outputs,
+    count_user_artifacts,
     delivery_basis_of,
     delivery_input_titles,
     extract_file_artifacts,
@@ -33,6 +34,7 @@ from pico_orchestrator.delivery_policy import (
     turn_teacher_prompt,
 )
 from pico_orchestrator.gateway import ArtifactStore, Principal
+from pico_orchestrator.human_package import sanitize_user_facing_text, titles_from_tool_results
 from pico_orchestrator.pi_runtime import count_write_tool_successes
 from pico_orchestrator.provider import resolve_provider
 from pico_orchestrator.run_types import EventEmitter, RunCaps, RunResult
@@ -67,6 +69,13 @@ from pico_orchestrator.true_pi.events import (
     map_event,
 )
 from pico_orchestrator.true_pi.runner import LOOK_CAP_STEER
+from pico_orchestrator.true_pi.self_check import (
+    answer_claims_files,
+    has_explicit_delivery,
+    self_check_failure,
+    self_check_prompt,
+    self_check_teacher_note,
+)
 from pico_orchestrator.true_pi.timing import TurnTiming
 from pico_orchestrator.true_pi.tool_server import ToolServer
 from pico_orchestrator.user_errors import cancelled_status, enrich_fail_payload, is_input_too_long
@@ -1985,12 +1994,6 @@ async def _run_true_pi_once(
         # pico#1334 ②: before landing, while the box is alive (the runner will
         # not read outputs/ under a running box), check the answer against what
         # is really there. Facts → one more round; still off → fail on them.
-        from pico_orchestrator.true_pi.self_check import (
-            self_check_failure,
-            self_check_prompt,
-            self_check_teacher_note,
-        )
-
         async def _turn_healthy() -> bool:
             return (
                 state.settled
@@ -2001,8 +2004,6 @@ async def _run_true_pi_once(
                 and not _hitl_ask_timed_out(transport)
                 and not await is_cancelled()
             )
-
-        from pico_orchestrator.true_pi.self_check import answer_claims_files
 
         def box_untouched() -> bool:
             # Only Pico's own hands ran so far (they live in pico-api, not the box)
@@ -2025,7 +2026,15 @@ async def _run_true_pi_once(
         check_facts: list[str] = []
         if (
             not plan_execution_skipped
-            and ((ws_on and not toolless) or required_outputs)
+            and (
+                (ws_on and not toolless)
+                or required_outputs
+                # Gateway tools can deliver directly to this run without entering a box.
+                or (
+                    turn_can_write() and hasattr(artifact_store, "list_run_titles")
+                    and state.final_parts and has_explicit_delivery(state.final_parts[-1])
+                )
+            )
             and not (
                 not required_outputs
                 and box_untouched()
@@ -2486,6 +2495,8 @@ async def _self_check_now(
     from pico_orchestrator.true_pi.self_check import (
         CHECK_TIMEOUT_S,
         box_check_command,
+        cites_source,
+        delivery_clauses,
         parse_box_report,
         self_check_facts,
     )
@@ -2511,7 +2522,10 @@ async def _self_check_now(
                 raise TruePiClientError("读取交付核对的工作区文件失败")
             logger.info("true_pi self_check unreadable run_id=%s", rid)
             return []
-    had = any(not os.path.basename(p).startswith(".") for p in (before or {}))
+    prior_titles = {
+        name for name in map(os.path.basename, before or {}) if not name.startswith(".")
+    }
+    had = bool(prior_titles)
     artifact_titles: dict[str, str] = {}
     if artifact_store is not None:
         if hasattr(artifact_store, "list_run_titles"):
@@ -2552,9 +2566,30 @@ async def _self_check_now(
         if can_land_fenced:
             for name, _body in fenced:
                 artifact_titles.setdefault(name, "")
+    prior_clause = any(part.prior and part.delivered for part in delivery_clauses(answer))
+    source = cites_source(answer)
+    input_titles: set[str] = set()
+    if prior_clause or source:
+        # Earlier chat deliveries can substantiate a recap or a cited source
+        # (also in a workspace), never this turn's count.
+        factory = _ledger_session_factory(artifact_store)
+        if factory is not None:
+            from app.db import RunRow
+            from app.delivery_gate import prior_user_artifacts
+
+            async with factory() as session:
+                run = await session.get(RunRow, rid)
+                if run is not None:
+                    prior = await prior_user_artifacts(session, run)
+                    if prior_clause:
+                        had = had or count_user_artifacts(prior) > 0
+                    prior_titles |= {title for _, title, _ in prior}
+                    if source:
+                        # Uploads are inputs only: a source, never a delivery.
+                        input_titles = await delivery_input_titles(session, run)
     facts = self_check_facts(
         answer, report, had_files_before=had, asked=asked, artifact_titles=artifact_titles,
-        required_outputs=required_outputs,
+        required_outputs=required_outputs, prior_titles=prior_titles, input_titles=input_titles,
     )
     logger.info("true_pi self_check run_id=%s files=%s facts=%s", rid, len(report["files"]), len(facts))
     return facts
@@ -2870,10 +2905,6 @@ def _result(
     principal: Principal | None = None,
     unanswered_asks: list[str] | None = None,
 ) -> RunResult:
-    from pico_orchestrator.human_package import (
-        sanitize_user_facing_text,
-        titles_from_tool_results,
-    )
     from pico_orchestrator.redact import redact_tenant_text
 
     titles = titles_from_tool_results(state.tool_results)
