@@ -3,6 +3,7 @@ import {
   getPicoSandboxScreenshot,
   getPicoSandboxSession,
   holdPicoSandboxSession,
+  PicoHttpError,
   postPicoSandboxInput,
   streamPicoSandbox,
   type PicoSandboxFrame,
@@ -10,6 +11,7 @@ import {
 import SandboxWebPane from '../SandboxWebPane';
 
 jest.mock('~/data-provider/pico/api', () => ({
+  PicoHttpError: jest.requireActual('~/data-provider/pico/api').PicoHttpError,
   destroyPicoSandboxSession: jest.fn(),
   focusPicoSandboxWindow: jest.fn(),
   getPicoSandboxScreenshot: jest.fn(),
@@ -71,7 +73,7 @@ describe('SandboxWebPane connection states', () => {
         }),
     );
     shot.mockImplementation(never);
-    meta.mockResolvedValue({ url: 'https://example.com/' });
+    meta.mockResolvedValue({ alive: true, url: 'https://example.com/' });
     (postPicoSandboxInput as jest.Mock).mockReset().mockResolvedValue({});
     Object.defineProperty(Image.prototype, 'decode', {
       configurable: true,
@@ -366,7 +368,7 @@ describe('SandboxWebPane connection states', () => {
       .mockReset()
       .mockRejectedValueOnce(new Error('pico 500: boom'))
       .mockResolvedValueOnce({ human_hold: false, ai_acting: false });
-    meta.mockResolvedValue({ url: 'https://example.com/', human_hold: true, ai_acting: false });
+    meta.mockResolvedValue({ alive: true, url: 'https://example.com/', human_hold: true, ai_acting: false });
     shot.mockRejectedValue(new Error('pico 503: unavailable'));
     render(<SandboxWebPane sessionId="sbox_s" kind="browser" />);
     await advance(0);
@@ -396,7 +398,7 @@ describe('SandboxWebPane connection states', () => {
 
   it('idle page: 让 AI 接着做 stays while reconnecting, and typing keeps going into the page', async () => {
     const node = <div data-testid="hand-back-node" />;
-    meta.mockResolvedValue({ url: 'https://example.com/', human_hold: false, ai_acting: false });
+    meta.mockResolvedValue({ alive: true, url: 'https://example.com/', human_hold: false, ai_acting: false });
     shot.mockRejectedValue(new Error('pico 503: unavailable'));
     render(<SandboxWebPane sessionId="sbox_s" kind="browser" handBack={node} />);
     await advance(0);
@@ -423,12 +425,35 @@ describe('SandboxWebPane connection states', () => {
     expect(screen.queryByTestId('sandbox-web-error')).not.toBeInTheDocument();
   });
 
+  it.each(['live', 'failed'])(
+    'a late screenshot 404 ends the same session even after it reached %s',
+    async (state) => {
+      let rejectShot!: (err: Error) => void;
+      shot.mockImplementationOnce(
+        () => new Promise((_resolve, reject) => { rejectShot = reject; }),
+      );
+      if (state === 'live') {
+        shot.mockResolvedValue(png());
+      }
+      render(<SandboxWebPane sessionId={`sbox_late_${state}`} kind="browser" />);
+      await advance(state === 'live' ? 400 : 15_000);
+      expect(pane()).toHaveAttribute('data-live', state);
+      const shots = shot.mock.calls.length;
+      await act(async () => rejectShot(new PicoHttpError('找不到该隔离会话', 0, 404)));
+      expect(pane()).toHaveAttribute('data-live', 'dead');
+      await advance(5_000);
+      expect(shot).toHaveBeenCalledTimes(shots);
+      expect(meta).toHaveBeenCalledTimes(shots);
+      expect(streams[0].signal.aborted).toBe(true);
+    },
+  );
+
   it('404 still means the sandbox is closed: 沙箱已关闭 + 重新打开', async () => {
     const onReopen = jest.fn();
-    shot.mockRejectedValue(new Error('pico 404: sandbox.session_not_found'));
+    shot.mockRejectedValue(new PicoHttpError('找不到该隔离会话', 0, 404));
     render(
       <SandboxWebPane
-        sessionId="sbox_s"
+        sessionId="sbox_closed"
         kind="browser"
         initialUrl="https://example.com/"
         onReopen={onReopen}
@@ -499,13 +524,14 @@ describe('SandboxWebPane connection states', () => {
       goneA = reject;
     });
     gone.catch(() => undefined);
-    meta.mockImplementation((id: string) =>
-      id === 'sbox_a' ? gone : Promise.resolve({ url: 'https://example.com/b' }),
+    meta.mockResolvedValueOnce({ alive: true }).mockImplementation((id: string) =>
+      id === 'sbox_a' ? gone : Promise.resolve({ alive: true, url: 'https://example.com/b' }),
     );
     shot.mockImplementation((id: string) => (id === 'sbox_a' ? gone : never()));
     const { rerender } = render(<SandboxWebPane sessionId="sbox_a" kind="browser" />);
     await advance(0);
     await frame(streams[0], 'A1');
+    await advance(2_000); // Leave a metadata refresh for A in flight.
     rerender(<SandboxWebPane sessionId="sbox_b" kind="browser" />);
     await advance(0);
     expect(streams.map((s) => s.sessionId)).toEqual(['sbox_a', 'sbox_b']);
@@ -515,10 +541,10 @@ describe('SandboxWebPane connection states', () => {
     expect(viewportSrc()).toBe('data:image/jpeg;base64,B1');
 
     await act(async () => {
-      goneA(new Error('pico 404: sandbox.session_not_found'));
+      goneA(new PicoHttpError('找不到该隔离会话', 0, 404));
       await jest.advanceTimersByTimeAsync(0);
     });
-    await endStream(streams[0], new Error('old stream stopped'));
+    await endStream(streams[0], new PicoHttpError('找不到该隔离会话', 0, 404));
     expect(pane()).toHaveAttribute('data-live', 'live');
     expect(screen.queryByTestId('sandbox-reconnecting')).not.toBeInTheDocument();
     expect(viewportSrc()).toBe('data:image/jpeg;base64,B1');
