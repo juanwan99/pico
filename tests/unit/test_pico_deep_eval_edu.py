@@ -20,7 +20,25 @@ def edu(): return importlib.import_module('pico_deep_eval_edu')
 @pytest.fixture
 def cfg(edu): return edu.EduConfig('https://edu.example', 'https://pico.example', edu.DRILL_SCHOOL_ID, 'drill.teacher')
 def read(path): return json.loads(path.read_text())
-def rows(): return [{'case_id': f'E{i}', 'run_id': f'run-{i}', 'status': 'succeeded', 'pico_points': '0.100000000000000001', 'edu_points': '0.100000000000000001'} for i in range(1, 9)] + [{'case_id': 'E5', 'run_id': 'stopped', 'status': 'stopped', 'pico_points': '0', 'edu_points': '0'}]
+def raw_fields(pico_points, edu_points, run_id):
+    event = {'id': f'ev-{run_id}', 'kind': 'llm', 'points': pico_points,
+             'tokens_unknown': False, 'estimated': False}
+    return {'pico_events': [event],
+            'edu_rows': [{'pico_event_id': event['id'], 'points': edu_points}]}
+def rows(): return [{'case_id': f'E{i}', 'run_id': f'run-{i}', 'status': 'succeeded', 'pico_points': '0.100000000000000001', 'edu_points': '0.100000000000000001', **raw_fields('0.100000000000000001', '0.100000000000000001', f'run-{i}')} for i in range(1, 9)] + [{'case_id': 'E5', 'run_id': 'stopped', 'status': 'stopped', 'pico_points': '0', 'edu_points': '0', **raw_fields('0', '0', 'stopped')}]
+def set_points(account, pico_fn, edu_fn):
+    def pico_billing(rid, **kw):
+        value = pico_fn(rid) if callable(pico_fn) else pico_fn
+        event = {'id': f'ev-{rid}', 'kind': 'llm', 'points': value,
+                 'tokens_unknown': False, 'estimated': False}
+        account.raw_events[rid] = [event]
+        return {'points': value, 'pico_events': [event]}
+    def edu_ledger(rid):
+        value = edu_fn(rid) if callable(edu_fn) else edu_fn
+        rows = [{'pico_event_id': f'ev-{rid}', 'points': value}]
+        account.raw_rows[rid] = rows
+        return {'points': value, 'edu_rows': rows}
+    account.pico_billing, account.edu_ledger = pico_billing, edu_ledger
 def ledger():
     client = synthetic_client.__wrapped__(); client.tasks = lambda conv: []; post = client.client.post
     def cancel(*a, **kw): response = post(*a, **kw); response.request = runner.httpx.Request('POST', a[0]); return response
@@ -34,12 +52,15 @@ def ledger():
             'requests': [{'at': 9.0, 'mono': 0.0}]}},
     ]
     client.client.post = cancel
-    return NS(
-        pico_billing=lambda rid, **kw: {'points': '0' if rid == 'stopped' else '0.100000000000000001'},
-        edu_ledger=lambda rid: {'points': '0' if rid == 'stopped' else '0.100000000000000001'},
+    account = NS(
+        pico_billing=None, edu_ledger=None,
+        raw_events={}, raw_rows={},
         run_events=lambda rid: stop_events if rid == 'stopped' else [],
         lifecycle=lambda *a: client,
     )
+    set_points(account, lambda rid: '0' if rid == 'stopped' else '0.100000000000000001',
+               lambda rid: '0' if rid == 'stopped' else '0.100000000000000001')
+    return account
 def browser(samples, seen, **changes):
     def call(spec, *, checkpoint, stop):
         seen.append(spec); cid = spec['case_id']; source, _, evidence, _ = samples[cid]
@@ -177,9 +198,9 @@ def test_archive_merge_keeps_repeated_rows(edu, tmp_path):
 @pytest.mark.parametrize("stop_points", ["0", "4.510"])
 def test_all_cases_reconcile_after_e8_download_and_settlement(edu, cfg, samples, tmp_path, stop_points):
     account = ledger()
-    account.pico_billing = account.edu_ledger = lambda rid, **kw: {
-        "points": stop_points if rid == "stopped" else "0.100000000000000001"
-    }
+    set_points(account,
+               lambda rid: stop_points if rid == "stopped" else "0.100000000000000001",
+               lambda rid: stop_points if rid == "stopped" else "0.100000000000000001")
     for i in range(1, 9):
         result = execute(edu, cfg, tmp_path, [samples[f'E{i}'][3]], browser(samples, []),
                          edu_ledger_client=account)
@@ -281,7 +302,7 @@ def test_review_receipt_and_cleanup_timeout_cancel(edu, cfg, samples, tmp_path, 
     ('E5', 'stopped', 'cancelled', True), ('E5', 'stopped', 'canceled', True), ('E5', 'stopped', 'failed', False)])
 def test_review_server_terminal_authority(edu, cfg, samples, tmp_path, cid, rid, status, ok):
     account = ledger(); account.lifecycle().run = lambda key: {'id': key, 'status': status if key == rid else 'succeeded'}
-    account.pico_billing = lambda *a, **kw: {'points': '0'}; account.edu_ledger = lambda *a: {'points': '0'}
+    set_points(account, '0', '0')
     result = execute(edu, cfg, tmp_path, [samples[cid][3]], browser(samples, []), edu_ledger_client=account, mem_reader=lambda: 16384)
     e = read(Path(result['out']) / 'evidence.json'); assert result['ok'] is ok
     assert e['status'] == ('succeeded' if ok else status) and not e.get('crashes')
@@ -306,16 +327,17 @@ def test_failed_only_billing_redline(edu, status, pico, paid, bad):
     assert edu.billing_violation({'run': {'status': status}, 'events': []}, pico, paid) is bad
 
 
-@pytest.mark.parametrize("status,paid", [("cancelled", "1"), ("cancelled", "2")])
-def test_e5_paid_stop_does_not_require_model_call_evidence(edu, cfg, samples, tmp_path, status, paid):
+@pytest.mark.parametrize("status,paid,ok", [("cancelled", "1", True), ("cancelled", "2", False)])
+def test_e5_paid_stop_does_not_require_model_call_evidence(edu, cfg, samples, tmp_path, status, paid, ok):
     account = ledger()
-    account.pico_billing = lambda rid, **kw: {"points": "1" if rid == "stopped" else "0"}
-    account.edu_ledger = lambda rid: {"points": paid if rid == "stopped" else "0"}
+    set_points(account, lambda rid: "1" if rid == "stopped" else "0",
+               lambda rid: paid if rid == "stopped" else "0")
     account.lifecycle().run = lambda rid: {"id": rid, "status": status if rid == "stopped" else "succeeded"}
     result = execute(edu, cfg, tmp_path, [samples['E5'][3]], browser(samples, []), edu_ledger_client=account)
-    assert result['ok']
+    assert result['ok'] is ok
     e = read(Path(result['out']) / 'evidence.json')
     assert not e.get('billing_overcharges')
+    if not ok: assert e.get('reconciliation_error')
     assert all('model_calls_after_stop' not in row for row in read(Path(result['out']) / 'billing.json')['runs'])
 
 
@@ -326,7 +348,8 @@ def test_e5_paid_stop_does_not_require_model_call_evidence(edu, cfg, samples, tm
     ("cancelled", "1", "2", True), ("paused", "1", "unknown", True)])
 def test_e8_reconciles_exported_points(edu, tmp_path, status, pico, paid, bad):
     records = rows()
-    records[-1].update(status=status, pico_points=pico, edu_points=paid)
+    records[-1].update(status=status, pico_points=pico, edu_points=paid,
+                       **raw_fields(pico, paid, 'stopped'))
     e = {}
     edu.reconcile_e_batch(tmp_path, records, tmp_path, e)
     assert (e['reconciliation_error'] > 0) is bad
@@ -413,3 +436,109 @@ def test_e8_raw_reconciliation_red_even_when_points_equal(edu, tmp_path):
     assert e_bad['reconciliation_error'] > 0
     csv_rows = list(csv.DictReader((tmp_path / 'reconciliation.csv').open()))
     assert list(csv_rows[0]) == ['case_id', 'run_id', 'status', 'pico_points', 'edu_points', 'match']
+
+
+def test_e8_missing_raw_fields_or_rows_is_red(edu, tmp_path):
+    records = rows()
+    errors = {}
+    edu.reconcile_e_batch(tmp_path, records, tmp_path, errors)
+    assert errors['reconciliation_error'] == 0
+    missing_fields = json.loads(json.dumps(records))
+    missing_fields[-1].pop('pico_events')
+    missing_fields[-1].pop('edu_rows')
+    e_missing = {}
+    edu.reconcile_e_batch(tmp_path, missing_fields, tmp_path, e_missing)
+    assert e_missing['reconciliation_error'] > 0
+    missing_row = json.loads(json.dumps(records))
+    missing_row[-1]['pico_events'][0]['points'] = '0.2'
+    missing_row[-1]['edu_rows'] = []
+    e_rows = {}
+    edu.reconcile_e_batch(tmp_path, missing_row, tmp_path, e_rows)
+    assert e_rows['reconciliation_error'] > 0
+
+
+def test_e8_same_total_swapped_debits(edu, tmp_path):
+    records = rows()
+    stopped = records[-1]
+    stopped.update(pico_points='50', edu_points='50')
+    stopped['pico_events'] = [raw_fields(p, p, key)['pico_events'][0]
+                              for key, p in [('a', '15'), ('b', '35')]]
+    stopped['edu_rows'] = [{'pico_event_id': 'ev-b', 'points': '15'},
+                           {'pico_event_id': 'ev-a', 'points': '35'}]
+    evidence = {}
+    edu.reconcile_e_batch(tmp_path, records, tmp_path, evidence)
+    assert evidence['reconciliation_error'] == 1
+    assert not stopped['raw_reconciliation']['ok']
+    stopped['edu_rows'][0]['points'], stopped['edu_rows'][1]['points'] = '35.000', '15.0'
+    assert edu.raw_reconciliation(stopped['pico_events'], stopped['edu_rows'])['ok']
+
+
+@pytest.mark.parametrize('side', ['pico', 'edu'])
+@pytest.mark.parametrize('failure', ['timeout', 'unknown'])
+def test_unconfirmed_probe_does_not_use_partial_cache(edu, side, failure):
+    errors = []
+    def fail(*args, **kw):
+        if failure == 'timeout':
+            raise TimeoutError('sensitive')
+        return {'points': None, 'tokens_unknown': True}
+    def zero(*args, **kw):
+        return {'points': '0'}
+    bill = edu.collect_case_billing(
+        {'id': 'E5'}, ['r'], {'r': 'stopped'},
+        pico_billing_fn=fail if side == 'pico' else zero,
+        edu_ledger_fn=fail if side == 'edu' else zero,
+        raw_events_fn=lambda rid: [], raw_rows_fn=lambda rid: [], errors=errors)
+    row, = bill['runs']
+    assert errors == ([f'r:{side}:TimeoutError'] if failure == 'timeout' else [])
+    assert row[f'{side}_points'] == 'unknown'
+    assert not row['raw_reconciliation']['ok']
+
+
+@pytest.mark.parametrize('missing', ['stopped', 'run-5', 'current', 'none'])
+def test_e8_run_coverage_from_execution_evidence(edu, tmp_path, missing):
+    path = tmp_path / 'runs/E5/r1-test'
+    path.mkdir(parents=True)
+    (path / 'evidence.json').write_text(json.dumps(
+        {'run_ids': ['run-5'], 'stopped_run_id': 'stopped'}))
+    records = rows()
+    (path / 'billing.json').write_text(json.dumps({'case_id': 'E5', 'runs': [
+        r for r in records if r['case_id'] == 'E5' and r['run_id'] != missing]}))
+    evidence = {'run_ids': ['run-8', 'extra'] if missing == 'current' else ['run-8']}
+    edu.reconcile_e_batch(tmp_path, [r for r in records if r['case_id'] != 'E5'], tmp_path, evidence)
+    assert evidence['reconciliation_error'] == int(missing != 'none')
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_e5_stop_reliability_blocks_seven_of_eight(edu, cfg, samples, tmp_path, missing):
+    from test_pico_deep_eval_report import add
+
+    account = ledger()
+    events = account.run_events('stopped')
+    if missing:
+        events.pop()
+    else:
+        events[-1]['payload']['requests'].append({'at': 10.5, 'mono': 1.0, 'status': 429})
+    for i in range(1, 9):
+        if i != 5:
+            add(tmp_path, f'E{i}', 'E')
+    result = execute(edu, cfg, tmp_path / '20261204-220000-aaaaaa', [samples['E5'][3]],
+                     browser(samples, []), edu_ledger_client=account, mem_reader=lambda: 16384)
+    assert not result['ok']
+    summary = runner.report_mod.write_report(tmp_path)
+    group = summary['delivery_groups']['E']
+    assert group['pass_rate'] == 7 / 8
+    assert not group['ok'] and not summary['ok']
+    assert summary['reliability_incidents'][0]['case_id'] == 'E5'
+
+
+def test_e8_does_not_match_unchecked_snapshot(edu, tmp_path):
+    records = rows()
+    records[-1].update(edu_points='unchecked',
+                       raw_reconciliation={'ok': None, 'reason': '新增用量后等待扣款超时'})
+    evidence = {}
+    edu.reconcile_e_batch(tmp_path, records, tmp_path, evidence)
+    assert evidence['reconciliation_error'] == 1
+    output = list(csv.DictReader((tmp_path / 'reconciliation.csv').open()))
+    stopped, = [r for r in output if r['run_id'] == 'stopped']
+    assert stopped['match'] == stopped['edu_points'] == 'unchecked'
+    assert records[-1]['raw_reconciliation']['ok'] is None
