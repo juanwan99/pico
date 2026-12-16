@@ -699,7 +699,8 @@ export function usePicoTaskLedger(
     setEventsError(null);
   }, []);
   const resetEvents = useCallback((status: 'idle' | 'loading') => {
-    setEvents([]);
+    // The result panel treats a fresh empty array as a successful event read.
+    setEvents((current) => (current.length ? [] : current));
     beginEventPhase(status);
   }, [beginEventPhase]);
   const retryEvents = useCallback(() => {

@@ -189,7 +189,7 @@ function TaskRunBar({
       ) : canCancel ? (
         <>
           <RunLoadingIndicator
-            label={completedLabel ? undefined : statusLabel ?? undefined}
+            label={isSubmitting && !completedLabel ? statusLabel ?? undefined : undefined}
             className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]"
           />
           <button
