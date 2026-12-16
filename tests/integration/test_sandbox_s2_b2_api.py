@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sys
+import time
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,7 +18,7 @@ sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 from pico_orchestrator.sandbox_view import LOGIN_COPY
 from pico_orchestrator.web_guard import parse_public_http_url
 from sandbox_worker.browser import VIEWPORT_HEIGHT, VIEWPORT_WIDTH
-from sandbox_worker.runtime import RUNTIME
+from sandbox_worker.runtime import RUNTIME, SESSION_TTL_S
 
 PAGE = """<!DOCTYPE html>
 <html><head><title>教案首页</title></head>
@@ -226,6 +228,37 @@ def test_missing_session_only_changes_metadata_response(client) -> None:
     assert meta.json() == {"session_id": session_id, "alive": False}
 
 
+def test_expired_files_session_is_gone_on_first_metadata_read(client) -> None:
+    owner = _headers(client, "member-a")
+    opened = client.post("/v1/sandbox/sessions", headers=owner, json={"kind": "files"})
+    assert opened.status_code == 200, opened.text
+    session_id = opened.json()["session_id"]
+    session = RUNTIME.get(session_id)
+    assert session is not None
+    session.last_used = time.time() - SESSION_TTL_S - 1
+
+    surface = session.focused().surface
+    with patch.object(surface, "screenshot_png", wraps=surface.screenshot_png) as shot:
+        meta = client.get(f"/v1/sandbox/sessions/{session_id}", headers=owner)
+    assert meta.status_code == 200
+    assert meta.json() == {"session_id": session_id, "alive": False}
+    assert meta.headers["cache-control"] == "no-store"
+    assert RUNTIME.get(session_id) is None
+    shot.assert_not_awaited()
+
+
+def test_current_session_returns_404_without_an_active_desk(client) -> None:
+    owner = _headers(client, "member-a")
+    other = _headers(client, "member-b")
+    opened = client.post("/v1/sandbox/sessions", headers=owner, json={"kind": "files"})
+    assert opened.status_code == 200, opened.text
+    path = "/v1/sandbox/sessions/current"
+    missing = client.get(path, headers=other)
+    assert missing.status_code == 404
+    assert missing.json()["detail"]["code"] == "sandbox.session_not_found"
+    assert client.get(path, headers=owner).json()["alive"] is True
+
+
 @pytest.mark.parametrize("status", [400, 502])
 def test_session_meta_sidecar_errors_are_not_expiry(client, monkeypatch, status) -> None:
     from pico_orchestrator.gateway import ToolError
@@ -233,7 +266,6 @@ def test_session_meta_sidecar_errors_are_not_expiry(client, monkeypatch, status)
     async def sidecar_error(*args, **kwargs):
         if status == 400:
             raise ToolError("sandbox.unavailable", "隔离沙箱暂不可用")
-        return None
 
     monkeypatch.setattr("pico_orchestrator.sandbox_sidecar.sidecar_json", sidecar_error)
     response = client.get("/v1/sandbox/sessions/sbox_test", headers=_headers(client, "member-a"))

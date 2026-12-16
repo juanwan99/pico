@@ -988,12 +988,12 @@ async def sandbox_session_meta(
             },
         )
     except ToolError as exc:
-        if exc.code == "sandbox.session_not_found":
+        status = {"sandbox.forbidden": 403, "sandbox.session_not_found": 404}.get(exc.code, 400)
+        if status == 404 and session_id != "current":
             return JSONResponse(
                 content={"session_id": session_id, "alive": False},
                 headers={"Cache-Control": "no-store"},
             )
-        status = 403 if exc.code == "sandbox.forbidden" else 400
         raise HTTPException(
             status_code=status, detail={"code": exc.code, "message": exc.message}
         ) from exc
