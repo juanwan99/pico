@@ -872,6 +872,7 @@ async def test_sidebar_prior_delivery(named_gate, member, chat, answer, failed):
     ("上轮已生成教案，见「a.txt」。本轮已生成 2 份课件。", False),
     ("上轮已生成三份教案，已导出两份课件，见「a.txt」「e.txt」。", True),
     ("本轮已根据「a.txt」生成 2 份课件。", False),
+    ("已根据「a.txt」生成 2 份课件。", False),
     ("本轮已根据「a.txt」生成「a.txt」和「e.txt」。", True),
 ])
 async def test_sidebar_mixed_turn_counts(named_gate, answer, failed):
@@ -938,6 +939,37 @@ async def test_runtime_uses_real_workspace_and_prior_ledger_inputs(monkeypatch, 
     assert not [p for k, p in events if k == "run.resume"]
     model = next(p for k, p in events if k == "run.model")
     assert set(model["workspace_files_before"]) == {"data.xlsx", "成绩.xlsx", "notes.md"}
+
+
+async def test_workspace_answer_may_cite_last_chat_delivery(monkeypatch, named_gate):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import ArtifactRow, RunRow, TaskRow
+    from pico_orchestrator.true_pi import runner
+
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
+    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
+    after = _report([{"name": n, "ext": ".docx", "chars": 300} for n in ("d.docx", "e.docx")],
+                    names=["d.docx", "e.docx"])
+    turn = _turn("本轮已根据「旧版.txt」生成 2 份文件。")
+    turn.insert(2, {"type": "tool_execution_start", "toolName": "write"})
+    # No named output in the prompt: the self-check is the only box read.
+    transport = FakeTransport(scripted=turn, assistant_text="", bash_outputs=[json.dumps(after)])
+    transport.runner = SimpleNamespace(key="cite-workspace")
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a",
+                            conversation_id="chat"))
+        session.add(RunRow(id="prior", task_id="task"))
+        session.add(RunRow(id="run", task_id="task"))
+        session.add(ArtifactRow(task_id="task", run_id="prior", title="旧版.txt",
+                                kind="txt", inline="body", byte_size=4))
+    emit = AsyncMock()
+    result = await run_true_pi_agent(
+        prompt="照旧版再做两份", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        transport=transport, artifact_store=LedgerArtifactStore(named_gate, run_id="run"),
+        run_id="run", caps=RunCaps(max_seconds=5),
+    )
+    assert result.status == "succeeded"
+    assert not [c for c in emit.call_args_list if c.args[0] == "run.resume"]
 
 
 async def test_named_ledger_lookup_failure_propagates(monkeypatch):

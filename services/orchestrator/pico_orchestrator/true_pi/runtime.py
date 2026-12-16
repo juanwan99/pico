@@ -2584,10 +2584,10 @@ async def _self_check_now(
         if can_land_fenced:
             for name, _body in fenced:
                 artifact_titles.setdefault(name, "")
-    recap = any(part.prior and part.delivered for part in delivery_clauses(answer))
-    if not workspace and (recap or cites_source(answer)):
-        # Earlier chat deliveries can substantiate a recap or a cited source,
-        # never this turn's count.
+    recap = not workspace and any(part.prior and part.delivered for part in delivery_clauses(answer))
+    if recap or cites_source(answer):
+        # Earlier chat deliveries can substantiate a chat recap or a cited
+        # source (also in a workspace), never this turn's count.
         factory = _ledger_session_factory(artifact_store)
         if factory is not None:
             from app.db import RunRow

@@ -519,6 +519,7 @@ async def test_box_tool_ran_still_checks_a_data_answer(monkeypatch) -> None:
     "交了 3 份材料的汇总给明天的参会老师。",
     "已生成 3 份统计公报的汇总用于明天的教研。",
     "已生成 3 份统计公报的汇总用作明天的教研材料。",
+    "附上 3 份原始公报后，我再核对。",
 ])
 def test_source_copies_are_not_a_delivery_count(text):
     report = _report([
@@ -543,6 +544,8 @@ def test_source_copies_are_not_a_delivery_count(text):
     "交了 3 份文件给明天的参会老师。",
     "已生成 3 份文档用于明天的教研。",
     "已生成 3 份文档用作明天的教研材料。",
+    "已生成 3 份文档后，我又核对了一遍。",
+    "生成了 3 份文档后，我又核对了一遍。",
 ])
 def test_real_delivery_copy_mismatch_still_fails(text):
     report = _report([{"name": n, "ext": ".docx", "chars": 300}
@@ -690,6 +693,10 @@ def test_turn_claim_may_cite_an_existing_input() -> None:
                      names=["旧版.txt", "d.txt", "e.txt"])
     text = "本轮已根据「旧版.txt」生成 2 份文件：「d.txt」「e.txt」。"
     assert self_check_facts(text, report, had_files_before=True) == []
+    # Unmarked turn in the sidebar: the source is last turn's delivery.
+    sidebar = _report([{"name": n, "ext": ".txt"} for n in ("d.txt", "e.txt")])
+    unmarked = "已根据「旧版.txt」生成 2 份文件：「d.txt」「e.txt」。"
+    assert self_check_facts(unmarked, sidebar, had_files_before=True, prior_titles={"旧版.txt"}) == []
     claimed = "本轮已生成「旧版.txt」和「d.txt」。"
     assert self_check_facts(claimed, report, had_files_before=True) == [
         "回答提到的 旧版.txt 在 outputs 里没有。"

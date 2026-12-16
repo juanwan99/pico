@@ -192,6 +192,9 @@ def _delivered_objects(clause: str, question: bool) -> Iterator[str]:
         if re.search(r"(?:请|麻烦|烦请)(?:您|你|老师)?$", prefix.strip()):
             continue
         completed = "已" in prefix
+        # 附上…后，我再核对 sets a condition; 已生成…后 / 生成了…后 still report one.
+        if not completed and not tail.startswith("了") and re.search(r"后$", tail):
+            continue
         if question and (
             clause.endswith(("？", "?"))
             or (not completed and re.search(r"需要|要我|希望|想要|可以|能否", prefix))
@@ -256,7 +259,7 @@ def delivery_clauses(answer: str) -> Iterator[DeliveryClause]:
 def _is_source(part: DeliveryClause, m: re.Match[str]) -> bool:
     """A name before this turn's action is its source, not its output."""
     verb = _DELIVERY_VERB.search(part.text)
-    return part.prior is False and verb is not None and m.end() <= verb.start()
+    return not part.prior and verb is not None and m.end() <= verb.start()
 
 
 def cites_source(answer: str) -> bool:
