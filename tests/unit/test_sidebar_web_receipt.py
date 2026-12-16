@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -261,18 +262,42 @@ async def test_disconnect_after_fetch_cancels_without_receipt(reads, monkeypatch
     assert stopped.is_set() and not reads
 
 
-@pytest.fixture
-def missing_page(monkeypatch):
-    url = "https://example.org/missing"
-    target = web_tools.parse_public_http_url(url)
-    monkeypatch.setattr(web_tools, "assert_public_http_url", AsyncMock(return_value=target))
-    monkeypatch.setattr(web_tools, "_fetch_once", AsyncMock(return_value=httpx.Response(404)))
-    return {"url": url}
+@pytest.fixture(
+    params=[
+        pytest.param((httpx.Response(404), "页面返回 HTTP 404，无法读取正文。"), id="404"),
+        pytest.param(
+            (
+                httpx.Response(200, headers={"content-type": "application/pdf"}, content=b"%PDF"),
+                "拒绝读取非文本页面",
+            ),
+            id="pdf",
+        ),
+        pytest.param((None, "无法解析主机名：example.org"), id="dns"),
+        pytest.param(
+            (
+                httpx.Response(302, headers={"location": "http://127.0.0.1/"}),
+                "拒绝访问内网或链路本地地址",
+            ),
+            id="redirect",
+        ),
+    ]
+)
+def failed_page(request, monkeypatch):
+    response, message = request.param
+    dns = Mock(return_value=[(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("93.184.216.34", 0))])
+    if response is None:
+        dns.side_effect = socket.gaierror()
+    monkeypatch.setattr(socket, "getaddrinfo", dns)
+    fetch = AsyncMock(return_value=response)
+    monkeypatch.setattr(web_tools, "_fetch_once", fetch)
+    return {"url": "https://example.org/page"}, message, fetch
 
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("hosted", [False, True])
-async def test_fetch_404_receipt(reads, monkeypatch, missing_page, hosted, stream):
+async def test_fetch_failure_receipt(reads, monkeypatch, failed_page, hosted, stream):
+    args, message, fetch = failed_page
+
     async def true_pi(*, principal, run_id, emit, **kwargs):
         server = ToolServer(principal=principal, gateway=build_default_gateway(), run_id=run_id)
         base = await server.start()
@@ -281,7 +306,7 @@ async def test_fetch_404_receipt(reads, monkeypatch, missing_page, hosted, strea
                 response = await client.post(
                     f"{base}/v1/tool",
                     headers={"Authorization": f"Bearer {server.token}"},
-                    json={"tool": "web_fetch", "arguments": missing_page},
+                    json={"tool": "web_fetch", "arguments": args},
                 )
         finally:
             await server.stop()
@@ -303,7 +328,7 @@ async def test_fetch_404_receipt(reads, monkeypatch, missing_page, hosted, strea
         cfg = provider.ProviderConfig("deepseek", "test", "", "gpt-test")
         monkeypatch.setattr(pi_runtime, "resolve_provider", lambda: cfg)
         monkeypatch.setattr(pi_runtime, "_llm_client", lambda _: None)
-        fn = SimpleNamespace(name="web_fetch", arguments=json.dumps(missing_page))
+        fn = SimpleNamespace(name="web_fetch", arguments=json.dumps(args))
         call = SimpleNamespace(id="fetch-1", function=fn)
         messages = [
             SimpleNamespace(content="", tool_calls=[call]),
@@ -315,18 +340,27 @@ async def test_fetch_404_receipt(reads, monkeypatch, missing_page, hosted, strea
         monkeypatch.setattr(runtime, "run_agent_runtime", true_pi)
 
     reply = await _chat(stream=stream)
-    hits = ((await _frames(reply))[-1] if stream else reply)["pico_web_search"]
+    frames = await _frames(reply) if stream else []
+    hits = (frames[-1] if stream else reply)["pico_web_search"]
     assert hits["retrieved"] is False and hits["honest_miss"] is True
     assert hits["sources"] == []
-    assert hits["message"] == "页面返回 HTTP 404，无法读取正文。"
+    assert hits["message"] == message
     assert len(reads) == 1
+    assert fetch.await_count == (0 if fetch.return_value is None else 1)
+    if stream:
+        content = "".join(frame["choices"][0]["delta"].get("content", "") for frame in frames)
+        assert "读页未完成" in content
+        assert "已读页" not in content
 
 
 @pytest.mark.parametrize("entry", ["workbench.chat", "sidebar.lesson-chat"])
-async def test_fetch_404_still_raises_outside_sidebar(reads, monkeypatch, missing_page, entry):
+async def test_fetch_still_raises_outside_sidebar(reads, monkeypatch, failed_page, entry):
+    args, message, _ = failed_page
+
     async def run(*, principal, **kwargs):
-        with pytest.raises(ToolError, match="HTTP 404"):
-            await web_tools.web_fetch_handler(principal, missing_page)
+        with pytest.raises(ToolError) as exc:
+            await web_tools.web_fetch_handler(principal, args)
+        assert exc.value.message == message
         return RunResult(status="succeeded", final_text="未读到页面")
 
     monkeypatch.setattr(runtime, "run_agent_runtime", run)

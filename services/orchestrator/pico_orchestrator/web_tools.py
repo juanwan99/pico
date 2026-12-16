@@ -735,7 +735,7 @@ async def web_fetch_handler(principal: Principal, args: dict[str, Any]) -> dict[
             },
             ok=False,
         )
-        if sidebar_pi and exc.code == "web.fetch_failed":
+        if sidebar_pi and exc.code in {"web.fetch_failed", "web.denied"}:
             # Both Pi runtimes emit search.sources from the returned tool result.
             return {
                 "retrieved": False,

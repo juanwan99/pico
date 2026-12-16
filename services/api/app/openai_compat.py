@@ -3013,9 +3013,18 @@ async def chat_completions(
             elif event_type == "tool.result":
                 if edu_sidebar:
                     from pico_orchestrator.workbench_progress import (
+                        _result_dict,
                         sidebar_progress_delta,
+                        tool_result_failed,
                     )
 
+                    # Hosted Pi's ok means the gateway returned, even for a failed fetch.
+                    if (
+                        not box_turn
+                        and payload.get("tool") == "web_fetch"
+                        and tool_result_failed(_result_dict(payload.get("result")))
+                    ):
+                        payload = {**payload, "ok": False}
                     text = sidebar_progress_delta(event_type, payload)
                     if text:
                         await q.put(_sidebar_step(text, box_turn=box_turn))
