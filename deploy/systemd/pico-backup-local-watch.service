@@ -1,0 +1,7 @@
+[Unit]
+Description=pico local backup freshness watch
+
+[Service]
+Type=oneshot
+Environment=PICO_BACKUP_STATUS_JSON=%h/logs/pico-backup-local-status.json
+ExecStart=/bin/bash /opt/pico/scripts/backup-pico.sh watch

@@ -1,5 +1,6 @@
 """Daily backup, restore drill, and local retention on upload failure."""
 
+import fcntl
 import gzip
 import hashlib
 import json
@@ -92,14 +93,36 @@ def test_backup_timeout_leaves_room() -> None:
 def _run_backup(
     tmp_path: Path, fail_step: str = "", *, command="run", names="pico-pico-api-26\n",
     override="", ps_rc=0, disk_gb=(100, 100), min_gb=None,
-    names_after_download=None, corrupt=False,
+    names_after_download=None, corrupt=False, stamp="", status_path=None,
 ) -> subprocess.CompletedProcess[str]:
     commands = {
-        "curl": "exit 0\n",
+        "curl": 'echo curl >>"$BACKUP_TEST_EVENTS"\n',
+        "split": 'echo split >>"$BACKUP_TEST_EVENTS"\ncommand -p split "$@"\n',
+        "date": """
+if [[ "$1" == +%Y%m%dT%H%M%S%z && -n "$BACKUP_TEST_STAMP" ]]; then
+  echo "$BACKUP_TEST_STAMP"
+else
+  command -p date "$@"
+fi
+""",
+        "sha256sum": """
+[[ "$BACKUP_TEST_FAIL_STEP" != sha256sum ]] || exit 1
+command -p sha256sum "$@"
+""",
         "docker": """
 set -eu
 printf '%s\n' "$*" >>"$BACKUP_TEST_DOCKER_LOG"
 printf 'docker %s\n' "$*" >>"$BACKUP_TEST_EVENTS"
+if [[ -n "$BACKUP_TEST_FAIL_STEP" && "$*" == *"$BACKUP_TEST_FAIL_STEP"* ]]; then exit 2; fi
+if [[ "$*" == *mongodump* && -n "$BACKUP_TEST_STAMP" ]]; then
+  head -c 1048577 /dev/zero
+  exit 0
+fi
+if [[ "$*" == *" tar -C "* ]]; then
+  cat "$BACKUP_TEST_RESTORE/pico-data.tgz"
+  exit 0
+fi
+if [[ "$BACKUP_TEST_FAIL_STEP" == empty && "$*" == *" cat /meili_data/"* ]]; then exit 0; fi
 if [[ "$1" == ps ]]; then
   if [[ -f "$BACKUP_TEST_CURRENT_NAMES" ]]; then
     cat "$BACKUP_TEST_CURRENT_NAMES"
@@ -109,6 +132,7 @@ if [[ "$1" == ps ]]; then
   exit "$BACKUP_TEST_PS_RC"
 fi
 if [[ "$1" == inspect ]]; then echo fixture-image; exit 0; fi
+if [[ "$*" == *"mongorestore --archive --gzip --quiet"* ]]; then exit 0; fi
 if [[ "$*" == *'quick_check='* ]]; then echo 'quick_check=ok runs=1'; exit 0; fi
 if [[ "$*" == *'countDocuments'* ]]; then echo 'conversations=1 messages=1'; exit 0; fi
 if [[ "$*" == *'ping:1'* ]]; then echo 1; exit 0; fi
@@ -168,7 +192,7 @@ fi
     env_file = tmp_path / "pico.env"
     env_file.write_text("MEILI_MASTER_KEY=test\n", encoding="utf-8")
     restore = tmp_path / "restore"
-    restore.mkdir()
+    restore.mkdir(exist_ok=True)
     for name in ("mongo.archive.gz", "pico.db.gz"):
         (restore / name).write_bytes(gzip.compress(b"fixture"))
     for name in ("pico-data.tgz", "teacher-disks.tgz", "librechat-files.tgz"):
@@ -177,10 +201,16 @@ fi
     (restore / "meili.dump").write_text("fixture dump\n")
     (restore / "SHA256SUMS").write_text("".join(
         f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.name}\n"
-        for f in restore.iterdir()
+        for f in restore.iterdir() if f.name != "SHA256SUMS"
     ))
+    alert = tmp_path / "alert.py"
+    alert.write_text(
+        "import sys\nfrom pathlib import Path\n"
+        "Path(__file__).with_suffix('.log').write_text(' '.join(sys.argv[1:]))\n"
+    )
     env = {
         **os.environ,
+        "BACKUP_TEST_STAMP": stamp,
         "PICO_BACKUP_API_CONTAINER": override,
         "PICO_BACKUP_DRILL_STATUS": str(tmp_path / "drill-status.json"),
         "BACKUP_TEST_RESTORE": str(restore),
@@ -202,12 +232,12 @@ fi
         "PICO_BACKUP_WORK": str(tmp_path / "work"),
         "PICO_BACKUP_KEEP_DIR": str(tmp_path / "keep"),
         "PICO_BACKUP_LOG_DIR": str(tmp_path / "logs"),
-        "PICO_BACKUP_STATUS_JSON": str(tmp_path / "status.json"),
-        "PICO_BACKUP_ALERT": str(tmp_path / "no-alert"),
+        "PICO_BACKUP_STATUS_JSON": str(status_path or tmp_path / "status.json"),
+        "PICO_BACKUP_ALERT": str(alert),
         "PICO_BACKUP_REMOTE": "gdrive:fixture",
         "PICO_BACKUP_RCLONE": str(tmp_path / "rclone"),
         "PICO_BACKUP_RETRY_MAX": "1",
-        "PICO_BACKUP_PART_MB": "128",
+        "PICO_BACKUP_PART_MB": "1" if stamp else "128",
         "BACKUP_TEST_FAIL_STEP": fail_step,
     }
     return subprocess.run(
@@ -434,3 +464,258 @@ def test_drill_explicit_api_override_survives_download(tmp_path):
 def test_drill_timer_runs_sunday_after_daily_backup():
     timer = SCRIPT.parents[1] / "deploy/systemd/pico-backup-drill.timer"
     assert "OnCalendar=Sun *-*-* 13:00:00" in timer.read_text()
+
+
+def _stamp(day):
+    return f"202612{day:02d}T021000-0800"
+
+
+def _assert_local_only(tmp_path):
+    assert not (tmp_path / "rclone.log").exists()
+    assert not (tmp_path / "status.json").exists()
+    assert not (tmp_path / "drill-status.json").exists()
+    assert not (tmp_path / "keep").exists()
+    events = (tmp_path / "events.log").read_text().splitlines()
+    assert "curl" not in events and "split" not in events
+
+
+@pytest.mark.parametrize("keep", [None, 2])
+def test_local_rotation_and_watch(tmp_path, monkeypatch, keep):
+    local = tmp_path / "pico-backup-local"
+    if keep:
+        local = tmp_path / "custom"
+        monkeypatch.setenv("PICO_BACKUP_LOCAL_DIR", str(local))
+        monkeypatch.setenv("PICO_BACKUP_LOCAL_KEEP", str(keep))
+    incomplete = local / _stamp(5)
+    incomplete.mkdir(parents=True)
+    status_path = tmp_path / "logs/pico-backup-local-status.json"
+    for day in range(1, 5):
+        stamp = _stamp(day)
+        result = _run_backup(tmp_path, command="run-local", stamp=stamp)
+        assert result.returncode == 0, result.stderr
+        folder = local / stamp
+        assert (folder / "COMPLETE").read_text().strip() == stamp
+        assert {p.name for p in folder.iterdir()} == {
+            p.name for p in (tmp_path / "restore").iterdir()
+        } | {"COMPLETE"}
+        subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=folder, check=True)
+        status = json.loads(status_path.read_text())
+        assert status["state"] == "OK" and stamp in status["detail"]
+        assert not list((tmp_path / "work").glob("20*"))
+    assert incomplete.is_dir()
+    assert sorted(p.parent.name for p in local.glob("*/COMPLETE")) == [
+        _stamp(day) for day in range(5 - (keep or 3), 5)
+    ]
+    result = _run_backup(tmp_path, command="watch", status_path=status_path)
+    assert result.returncode == 0
+    assert "watch FRESH" in (tmp_path / "logs/pico-backup.log").read_text()
+    assert not (tmp_path / "alert.log").exists()
+    _assert_local_only(tmp_path)
+
+
+@pytest.mark.parametrize("step", [
+    "mongodump", "target=/backup", "tar -C /app/data", "tar -C /var/lib/pico/teacher-disks",
+    "tar -C /app -czf", " -e K ", "cat /meili_data/", "empty", "sha256sum",
+])
+def test_local_failure_alerts_and_preserves_backups(tmp_path, step):
+    local = tmp_path / "pico-backup-local"
+    old = [_stamp(day) for day in range(1, 4)]
+    for stamp in old:
+        (local / stamp).mkdir(parents=True)
+        (local / stamp / "COMPLETE").write_text(stamp)
+    result = _run_backup(tmp_path, step, command="run-local", stamp=_stamp(4))
+    assert result.returncode == 1, result.stderr
+    status = json.loads((tmp_path / "logs/pico-backup-local-status.json").read_text())
+    assert status["state"] == "FAIL" and status["detail"]
+    assert status["detail"] in (tmp_path / "alert.log").read_text()
+    assert sorted(p.name for p in local.iterdir()) == old
+    assert [(local / s / "COMPLETE").read_text() for s in old] == old
+    assert not list((tmp_path / "work").glob("20*"))
+    _assert_local_only(tmp_path)
+
+
+def test_local_run_respects_shared_run_lock(tmp_path):
+    active = tmp_path / "work" / _stamp(1)
+    active.mkdir(parents=True)
+    with (active.parent / "run.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        result = _run_backup(tmp_path, command="run-local", stamp=_stamp(2))
+    assert result.returncode == 1 and active.is_dir()
+    assert "another run holds the lock" in (tmp_path / "alert.log").read_text()
+    _assert_local_only(tmp_path)
+
+
+def test_local_drill_no_complete(tmp_path):
+    (tmp_path / "pico-backup-local" / _stamp(1)).mkdir(parents=True)
+    result = _run_backup(tmp_path, command="drill-local")
+    assert result.returncode == 1
+    status = json.loads((tmp_path / "logs/pico-backup-local-drill-status.json").read_text())
+    assert status["state"] == "FAIL" and "no complete backup" in status["detail"]
+    assert status["detail"] in (tmp_path / "alert.log").read_text()
+    _assert_local_only(tmp_path)
+
+
+def test_local_drill_and_corruption(tmp_path):
+    local = tmp_path / "pico-backup-local"
+    (local / _stamp(1)).mkdir(parents=True)
+    (local / _stamp(1) / "COMPLETE").touch()
+    (local / _stamp(3)).mkdir()
+    result = _run_backup(tmp_path, command="run-local", stamp=_stamp(2))
+    assert result.returncode == 0, result.stderr
+    daily = tmp_path / "logs/pico-backup-local-status.json"
+    daily_before = daily.read_bytes()
+    log = tmp_path / "logs/pico-backup.log"
+    status = tmp_path / "logs/pico-backup-local-drill-status.json"
+    result = _run_backup(tmp_path, command="drill-local")
+    assert result.returncode == 0, log.read_text()
+    assert f"DRILL_OK {_stamp(2)}" in log.read_text()
+    assert "drill mongo:" in log.read_text() and "drill meili:" in log.read_text()
+    before = status.read_bytes()
+    assert json.loads(before)["state"] == "OK"
+    result = _run_backup(tmp_path, command="drill-local", corrupt=True)
+    assert result.returncode == 0 and "CORRUPT_CAUGHT sha256 mismatch" in log.read_text()
+    assert status.read_bytes() == before
+    assert not (tmp_path / "alert.log").exists()
+    folder = local / _stamp(2)
+    subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=folder, check=True)
+    with (folder / "mongo.archive.gz").open("r+b") as archive:
+        archive.write(b"x")
+    result = _run_backup(tmp_path, command="drill-local")
+    assert result.returncode == 1 and json.loads(status.read_bytes())["state"] == "FAIL"
+    assert "sha256 mismatch" in (tmp_path / "alert.log").read_text()
+    assert daily.read_bytes() == daily_before
+    assert not list((tmp_path / "work").glob("drill-*"))
+    _assert_local_only(tmp_path)
+
+
+@pytest.mark.parametrize(("suffix", "command", "schedule"), [
+    ("", "run-local", "*-*-* 02:10:00"),
+    ("-watch", "watch", "hourly"),
+    ("-drill", "drill-local", "Sun *-*-* 13:00:00"),
+])
+def test_local_backup_units(suffix, command, schedule):
+    units = SCRIPT.parents[1] / "deploy/systemd"
+    base = units / f"pico-backup-local{suffix}"
+    service = base.with_suffix(".service").read_text()
+    timer = base.with_suffix(".timer").read_text()
+    assert f"ExecStart=/bin/bash /opt/pico/scripts/backup-pico.sh {command}" in service.splitlines()
+    assert "PICO_BACKUP_REMOTE" not in service and "PICO_BACKUP_PROXY" not in service
+    assert f"OnCalendar={schedule}" in timer and "Persistent=true" in timer
+    if command == "watch":
+        assert "Environment=PICO_BACKUP_STATUS_JSON=%h/logs/pico-backup-local-status.json" in service
+    else:
+        original = (units / f"pico-backup{suffix}.service").read_text()
+        for line in original.splitlines():
+            if line.startswith(("Nice=", "IOSchedulingClass=", "TimeoutStartSec=")):
+                assert line in service.splitlines()
+
+
+@pytest.mark.parametrize("keep", ["0", "-1", "bad"])
+def test_local_invalid_keep_stops_before_packaging(tmp_path, monkeypatch, keep):
+    monkeypatch.setenv("PICO_BACKUP_LOCAL_KEEP", keep)
+    previous = tmp_path / "pico-backup-local" / _stamp(1) / "COMPLETE"
+    previous.parent.mkdir(parents=True)
+    previous.write_text(_stamp(1))
+    result = _run_backup(tmp_path, command="run-local", stamp=_stamp(2))
+    assert result.returncode == 1
+    assert previous.read_text() == _stamp(1)
+    assert not (tmp_path / "docker.log").exists()
+    status = json.loads((tmp_path / "logs/pico-backup-local-status.json").read_text())
+    assert status["state"] == "FAIL" and "PICO_BACKUP_LOCAL_KEEP" in status["detail"]
+    assert status["detail"] in (tmp_path / "alert.log").read_text()
+
+
+@pytest.mark.parametrize(("command", "status_name"), [
+    ("run-local", "pico-backup-local-status.json"),
+    ("drill-local", "pico-backup-local-drill-status.json"),
+])
+def test_local_unavailable_work_alerts(tmp_path, command, status_name):
+    work = tmp_path / "work"
+    work.touch()  # mkdir must fail even when the test runs as root
+    result = _run_backup(tmp_path, command=command)
+    assert result.returncode == 1
+    status = json.loads((tmp_path / "logs" / status_name).read_text())
+    assert status["state"] == "FAIL" and str(work) in status["detail"]
+    assert status["detail"] in (tmp_path / "alert.log").read_text()
+    assert not (tmp_path / "docker.log").exists()
+
+
+def test_watch_with_unavailable_work(tmp_path):
+    (tmp_path / "work").touch()
+    status = tmp_path / "logs/pico-backup-local-status.json"
+    result = _run_backup(tmp_path, command="watch", status_path=status)
+    assert result.returncode == 0
+    assert "last_stale_alert" in json.loads(status.read_text())
+    assert (tmp_path / "alert.log").is_file()
+
+
+@pytest.mark.parametrize("failure", ["open", "flush", "full_disk"])
+def test_local_unwritable_status_alerts_before_rotation(tmp_path, failure):
+    status = tmp_path / "logs/pico-backup-local-status.json"
+    status.parent.mkdir()
+    log_path = status.parent / "pico-backup.log"
+    if failure == "open":
+        status.mkdir()
+    else:
+        status.symlink_to("/dev/full")
+    if failure == "full_disk":
+        log_path.symlink_to("/dev/full")
+    local = tmp_path / "pico-backup-local"
+    for day in range(1, 4):
+        (local / _stamp(day)).mkdir(parents=True)
+        (local / _stamp(day) / "COMPLETE").write_text(_stamp(day))
+    result = _run_backup(tmp_path, command="run-local", stamp=_stamp(4))
+    assert result.returncode == 1, result.stderr
+    assert f"cannot write OK to {status}" in (tmp_path / "alert.log").read_text()
+    assert sorted(p.parent.name for p in local.glob("*/COMPLETE")) == [
+        _stamp(day) for day in range(1, 5)
+    ]
+    if failure != "full_disk":
+        log = log_path.read_text()
+        assert f"cannot write FAIL to {status}" in log
+        assert f"FAIL cannot write OK to {status}" in log
+        assert f" OK {_stamp(4)}" not in log
+    _assert_local_only(tmp_path)
+
+
+@pytest.mark.parametrize("step", ["", "mongorestore"])
+@pytest.mark.parametrize("full_log", [False, True])
+def test_local_drill_full_status_disk_still_alerts(tmp_path, step, full_log):
+    assert _run_backup(tmp_path, command="run-local", stamp=_stamp(1)).returncode == 0
+    status = tmp_path / "logs/pico-backup-local-drill-status.json"
+    status.symlink_to("/dev/full")
+    log_path = status.parent / "pico-backup.log"
+    if full_log:
+        log_path.unlink()
+        log_path.symlink_to("/dev/full")
+    result = _run_backup(tmp_path, step, command="drill-local")
+    assert result.returncode == 1, result.stderr
+    if not full_log:
+        log = log_path.read_text()
+        assert "DRILL_OK" not in log
+        assert f"cannot write FAIL to {status}" in log
+    assert (step or f"cannot write OK to {status}") in (tmp_path / "alert.log").read_text()
+    _assert_local_only(tmp_path)
+
+
+@pytest.mark.parametrize("full", ["status", "log", "both"])
+def test_stale_watch_full_disk_still_alerts(tmp_path, full):
+    status = tmp_path / "logs/pico-backup-local-status.json"
+    status.parent.mkdir()
+    if full != "log":
+        status.symlink_to("/dev/full")
+    if full != "status":
+        (status.parent / "pico-backup.log").symlink_to("/dev/full")
+    result = _run_backup(tmp_path, command="watch", status_path=status)
+    assert result.returncode != 0, result.stderr
+    assert "pico-backup-local.timer" in (tmp_path / "alert.log").read_text()
+
+
+@pytest.mark.parametrize("name", ["pico-backup-local", "pico-backup"])
+def test_stale_watch_names_matching_timer(tmp_path, name):
+    status = tmp_path / "logs" / f"{name}-status.json"
+    status.parent.mkdir()
+    status.write_text('{"last_ok":"2020-01-01T00:00:00+00:00"}')
+    result = _run_backup(tmp_path, command="watch", status_path=status)
+    assert result.returncode == 0
+    assert f"systemctl --user status {name}.timer" in (tmp_path / "alert.log").read_text()
