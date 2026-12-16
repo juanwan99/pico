@@ -1,5 +1,4 @@
-import { RecoilRoot } from 'recoil';
-import { render as renderView, screen } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
 import type { PicoArtifact, PicoRunEvent } from '~/data-provider/pico/api';
@@ -12,16 +11,12 @@ let mockLedgerArtifacts: PicoArtifact[] = [];
 let mockCompact = false;
 let mockSubmitting = false;
 const mockSetValue = jest.fn();
-const mockSetFiles = jest.fn();
 
 jest.mock('react-router-dom', () => ({
   useParams: () => ({ conversationId: mockRouteConvoId }),
 }));
 
-const render = (element: JSX.Element) => renderView(element, { wrapper: RecoilRoot });
-
 jest.mock('recoil', () => ({
-  ...jest.requireActual('recoil'),
   useRecoilValue: (key: string) => key === 'isSubmittingFamily' && mockSubmitting,
 }));
 
@@ -32,7 +27,6 @@ jest.mock('react-hook-form', () => ({
 jest.mock('~/store', () => ({
   __esModule: true,
   default: {
-    filesOwnerByIndex: jest.requireActual('recoil').atomFamily({ key: 'filesOwnerByIndex', default: null }),
     submissionByIndex: () => 'submissionByIndex',
     isSubmittingFamily: () => 'isSubmittingFamily',
     centerFormOnLanding: 'centerFormOnLanding',
@@ -49,7 +43,6 @@ jest.mock('~/hooks', () => ({
     conversation: mockChatConvoId ? { conversationId: mockChatConvoId } : null,
     getMessages: (id?: string) =>
       id === 'new' && mockRouteConvoId !== 'new' ? [] : mockMessages,
-    setFiles: mockSetFiles,
   }),
 }));
 
@@ -176,14 +169,13 @@ describe('ChatView auto-open result panel (#1495)', () => {
     });
   });
 
-  it.each([true, false])('isolates drafts with autosave off (ChatForm remount=%s)', (remount) => {
+  it.each([true, false])('isolates text with autosave off (ChatForm remount=%s)', (remount) => {
     mockChatConvoId = Constants.NEW_CONVO;
     mockMessages = [{ ...userTurn, conversationId: null }];
     mockSubmitting = true;
     const view = render(<ChatView />);
     expect(screen.getByTestId('chatform-stub')).toBeInTheDocument();
     mockSetValue('text', '甲的草稿');
-    mockSetFiles(new Map([['alpha', { file_id: 'alpha' }]]));
 
     // Sidebar navigation empties the new-chat cache before the destination arrives.
     if (remount) {
@@ -197,27 +189,6 @@ describe('ChatView auto-open result panel (#1495)', () => {
     view.rerender(remount ? <ChatView /> : <ChatView index={0} />);
     expect(screen.getByTestId('chatform-stub')).toBeInTheDocument();
     expect(mockSetValue).toHaveBeenLastCalledWith('text', '');
-    expect(mockSetFiles).toHaveBeenLastCalledWith(new Map());
-  });
-
-  it('retires an abandoned pending id after a full reload of the empty new-chat landing', () => {
-    mockChatConvoId = Constants.NEW_CONVO;
-    sessionStorage.setItem('pico:pendingConvo', 'pending_abandoned');
-    render(<ChatView />);
-    expect(sessionStorage.getItem('pico:pendingConvo')).toBeNull();
-  });
-
-  it.each(['chat-a', 'chat-b'])('checks the owner after visiting skills and returning to %s', (id) => {
-    mockChatConvoId = mockRouteConvoId = 'chat-a';
-    mockMessages = [{ ...userTurn, conversationId: 'chat-a' }];
-    const view = render(<ChatView />);
-    const files = new Map([['alpha', { file_id: 'alpha' }]]);
-    mockSetFiles(files);
-    view.rerender(<div>技能与连接器</div>);
-    mockChatConvoId = mockRouteConvoId = id;
-    mockMessages = [{ ...userTurn, conversationId: id }];
-    view.rerender(<ChatView />);
-    expect(mockSetFiles).toHaveBeenLastCalledWith(id === 'chat-b' ? new Map() : files);
   });
 
   it('keeps the composer when the new-chat cache confirms its own assigned id', () => {
@@ -229,7 +200,6 @@ describe('ChatView auto-open result panel (#1495)', () => {
     mockChatConvoId = userTurn.conversationId!;
     view.rerender(<ChatView index={0} />);
     expect(mockSetValue).not.toHaveBeenCalled();
-    expect(mockSetFiles).not.toHaveBeenCalled();
   });
 
   it('opens the right panel during /c/new once ledger has a real conversationId and sandbox.session', () => {

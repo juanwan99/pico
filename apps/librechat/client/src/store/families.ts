@@ -111,12 +111,6 @@ const conversationByIndex = atomFamily<TConversation | null, string | number>({
   ] as const,
 });
 
-// The attachment map outlives ChatView when visiting a non-chat route.
-const filesOwnerByIndex = atomFamily<string | null, string | number>({
-  key: 'filesOwnerByIndex',
-  default: null,
-});
-
 const filesByIndex = atomFamily<Map<string, ExtendedFile>, string | number>({
   key: 'filesByIndex',
   default: new Map(),
@@ -575,7 +569,6 @@ export default {
   conversationKeysAtom,
   conversationByIndex,
   filesByIndex,
-  filesOwnerByIndex,
   presetByIndex,
   submissionByIndex,
   textByIndex,

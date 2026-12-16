@@ -3,8 +3,6 @@ import { useRecoilValue, useSetRecoilState } from 'recoil';
 import { useChatContext, useChatFormContext, useAddedChatContext } from '~/Providers';
 import { useGetLatestMessage } from '~/hooks/Messages/useLatestMessage';
 import { useAuthContext } from '~/hooks/AuthContext';
-import { applyPicoUploadForm } from '~/utils/picoUploadForm';
-import { workspaceContextPrefix } from '~/components/Chat/Input/WorkspaceSelector';
 import useSubmitMessage from '../useSubmitMessage';
 
 const mockSetActivePrompt = jest.fn();
@@ -19,7 +17,6 @@ jest.mock('recoil', () => ({
 }));
 
 jest.mock('librechat-data-provider', () => ({
-  Constants: jest.requireActual('librechat-data-provider').Constants,
   replaceSpecialVars: jest.fn(({ text }) => text),
 }));
 
@@ -77,19 +74,6 @@ describe('useSubmitMessage', () => {
       getMessages,
       setMessages,
     });
-  });
-
-  it('passes the temporary upload id to the first turn conversation marker', () => {
-    const upload = new FormData();
-    applyPicoUploadForm(upload, {
-      conversationId: 'new', isTemporary: true, isConversationUpload: true, isAssistants: false,
-    });
-    mockUseChatContext.mockReturnValue({
-      ask, index: 0, getMessages, setMessages, conversation: { conversationId: 'new' },
-    });
-    const { result } = renderHook(() => useSubmitMessage());
-    act(() => { result.current.submitMessage({ text: '读取文档' }); });
-    expect(workspaceContextPrefix).toHaveBeenCalledWith(upload.get('conversationId'));
   });
 
   it.each(['继续', '普通消息'])('never rebinds an unfinished new chat to an existing chat (%s)', (text) => {

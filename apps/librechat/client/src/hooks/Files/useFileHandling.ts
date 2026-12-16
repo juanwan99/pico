@@ -13,7 +13,7 @@ import {
   getEndpointFileConfig,
   defaultAssistantsVersion,
 } from 'librechat-data-provider';
-import type { EModelEndpoint, TEndpointsConfig, TError, TFileUpload } from 'librechat-data-provider';
+import type { EModelEndpoint, TEndpointsConfig, TError } from 'librechat-data-provider';
 import type { TConversation } from 'librechat-data-provider';
 import type { ExtendedFile, FileSetter } from '~/common';
 import { logger, validateFiles, cachePreview, getCachedPreview, removePreviewEntry } from '~/utils';
@@ -118,7 +118,7 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
 
   const uploadFile = useUploadFileMutation(
     {
-      onSuccess: (data: TFileUpload & Pick<ExtendedFile, 'picoDraft'>, formData) => {
+      onSuccess: (data, formData) => {
         clearUploadTimer(data.temp_file_id);
         if (shouldShortCircuitAgentUpload(agent_id, formData)) {
           queryClient.refetchQueries([QueryKeys.agent, agent_id]);
@@ -143,7 +143,6 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
             data.temp_file_id,
             {
               progress: 1,
-              picoDraft: data.picoDraft,
               file_id: data.file_id,
               temp_file_id: data.temp_file_id,
               filepath: data.filepath,

@@ -574,7 +574,6 @@ export type TOptionSettings = {
 };
 
 export interface ExtendedFile {
-  picoDraft?: { conversationId: string; artifactId: string };
   file?: File;
   file_id: string;
   temp_file_id?: string;

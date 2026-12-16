@@ -594,56 +594,6 @@ def test_chat_request_message_id_in_runs(client, monkeypatch, stream, direct):
     assert client.get(f"/v1/runs/{run['id']}", headers=owner).json()["run"] == run
 
 
-@pytest.mark.parametrize("marker", ["chat-b", "pending_a"])
-def test_continue_does_not_claim_another_draft(client, monkeypatch, marker):
-    prompts = []
-
-    async def answer(**kwargs):
-        prompts.append(kwargs["prompt"])
-        return openai_compat.RunResult(status="succeeded", final_text="接着做")
-
-    monkeypatch.setattr(openai_compat, "_use_direct_model", lambda *a, **kw: False)
-    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", answer)
-    owner = _headers(entry="workbench.chat")
-    other = _headers(member="teacher-b", entry="workbench.chat")
-    _upload_photo(client, {**other, "X-Conversation-Id": "pending_a"}, "other.png")
-    for pending in ("pending_a", "pending_c"):
-        upload = client.post(
-            "/v1/files", headers={**owner, "X-Conversation-Id": pending},
-            json={"filename": pending + ".txt", "content_b64": base64.b64encode(b"abc").decode()},
-        )
-        assert upload.status_code == 200, upload.text
-
-    def chat(cid, messages):
-        response = client.post(
-            "/v1/chat/completions", headers={**owner, "X-Conversation-Id": cid},
-            json={"model": "pico-fast", "messages": messages, "stream": False},
-        )
-        assert response.status_code == 200, response.text
-
-    history = [{"role": "user", "content": "整理"}, {"role": "assistant", "content": "先停"}]
-    chat("chat-b", [*history, {"role": "user", "content": f"【Pico-Convo:{marker}】继续"}])
-    chat("chat-a", [{"role": "user", "content": "【Pico-Convo:pending_a】整理"}])
-    chat("chat-c", [{"role": "user", "content": "【Pico-Convo:pending_c】整理"}])
-    assert "pending_c.txt" not in prompts[0] and "pending_a.txt" not in prompts[0]
-    assert "pending_a.txt" in prompts[1] and "pending_c.txt" not in prompts[1]
-    assert "pending_c.txt" in prompts[2] and "pending_a.txt" not in prompts[2]
-    assert all("other.png" not in prompt for prompt in prompts)
-
-    async def bindings():
-        async with session_factory()() as session:
-            return (await session.execute(
-                select(db.ArtifactRow.title, TaskRow.conversation_id)
-                .join(TaskRow, TaskRow.id == db.ArtifactRow.task_id)
-                .where(db.ArtifactRow.title.in_(["pending_a.txt", "pending_c.txt", "other.png"]))
-            )).all()
-
-    assert set(asyncio.run(bindings())) == {
-        ("pending_a.txt", "chat-a"), ("pending_c.txt", "chat-c"), ("other.png", "pending_a"),
-    }
-
-
-
 def test_librechat_request_message_header():
     from pathlib import Path
 

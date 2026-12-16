@@ -194,7 +194,7 @@ def test_post_markdown_is_workspace_readable(client: TestClient, tmp_path, monke
     asyncio.run(_check())
 
 
-def _workspace_bytes(conversation_id: str, pending_id: str | None = None) -> dict[str, bytes]:
+def _workspace_bytes(conversation_id: str) -> dict[str, bytes]:
     import asyncio
 
     from app.auth import Principal
@@ -213,7 +213,7 @@ def _workspace_bytes(conversation_id: str, pending_id: str | None = None) -> dic
 
     async def _go() -> tuple[dict[str, bytes], list[dict]]:
         async with session_factory()() as session:
-            rows = await uploads_for_conversation(session, principal, conversation_id, pending_id)
+            rows = await uploads_for_conversation(session, principal, conversation_id)
             return dict(await workspace_files_from_rows(session, rows)), rows
 
     files, rows = asyncio.run(_go())
@@ -823,8 +823,8 @@ def test_scan_pdf_paperclip_pages_go_to_vision(client: TestClient) -> None:
     clear_conversation_images(cid)
 
 
-def test_new_chat_pdf_is_claimed_by_its_draft_id(client: TestClient) -> None:
-    """The first send explicitly identifies the pending upload from /c/new."""
+def test_unbound_new_chat_paperclip_is_claimed(client: TestClient) -> None:
+    """LibreChat /c/new omits X-Conversation-Id; first send must still see the file."""
     import asyncio
 
     import pytest
@@ -845,7 +845,7 @@ def test_new_chat_pdf_is_claimed_by_its_draft_id(client: TestClient) -> None:
     token = _token()
     res = client.post(
         "/v1/files",
-        headers={"authorization": f"Bearer {token}", "X-Conversation-Id": "pending_scan"},
+        headers={"authorization": f"Bearer {token}"},
         json={
             "filename": "地理答案扫描.pdf",
             "content_b64": base64.b64encode(raw).decode("ascii"),
@@ -868,7 +868,7 @@ def test_new_chat_pdf_is_claimed_by_its_draft_id(client: TestClient) -> None:
     async def _claim() -> list:
         factory = session_factory()
         async with factory() as session:
-            items = await uploads_for_conversation(session, principal, cid, "pending_scan")
+            items = await uploads_for_conversation(session, principal, cid)
             await ensure_paperclip_pdf_pages(session, principal, cid, items)
             other = await uploads_for_conversation(session, principal, "convo-other-tab")
         return items, other
@@ -884,46 +884,6 @@ def test_new_chat_pdf_is_claimed_by_its_draft_id(client: TestClient) -> None:
     assert "把相关页截图上传" not in injected
     assert "没抽出正文" not in injected
     clear_conversation_images(cid)
-
-
-@pytest.mark.parametrize("bridge_first", [True, False])
-def test_removed_paperclip_stays_out_of_first_workspace(client: TestClient, bridge_first) -> None:
-    pending = "pending_first"
-    owner = {"authorization": f"Bearer {_token()}"}
-    ids = []
-    for raw in (b"remove", b"keep"):
-        upload = client.post(
-            "/v1/files",
-            headers={**owner, "X-Conversation-Id": pending},
-            json={"filename": "same.txt", "content_b64": base64.b64encode(raw).decode()},
-        )
-        assert upload.status_code == 200, upload.text
-        ids.append(upload.json()["id"])
-
-    def detach(index, headers=owner, cid=pending):
-        return client.delete(
-            f"/v1/files/{ids[index]}/draft", headers=headers, params={"conversation_id": cid},
-        )
-
-    other = issue_test_token(
-        school_id="school-a", membership_id="m-other", scopes=["ai:run"], settings=get_settings(),
-    )
-    assert detach(1, {"authorization": f"Bearer {other}"}).status_code == 404
-    assert detach(1, cid="pending_other").status_code == 404
-    removed = detach(0)
-    assert removed.status_code == 200, removed.text
-    assert client.get(f"/v1/files/{ids[0]}", headers=owner).status_code == 200
-    if bridge_first:
-        bound = client.post(
-            "/v1/tasks/rebind-conversation", headers=owner,
-            json={"from_conversation_id": pending, "to_conversation_id": "chat-a"},
-        )
-        assert bound.json()["updated"] == 1
-    files, rows = _workspace_bytes("chat-a", pending)
-    assert files == {"same.txt": b"keep"}
-    assert rows["same.txt"]["id"] == ids[1]
-    assert detach(1, cid="chat-a").status_code == 404
-    assert _workspace_bytes("chat-a")[0] == files
 
 
 def test_pending_draft_paperclip_is_claimed(client: TestClient) -> None:
@@ -961,60 +921,15 @@ def test_pending_draft_paperclip_is_claimed(client: TestClient) -> None:
     async def _claim() -> list:
         factory = session_factory()
         async with factory() as session:
-            assert not await uploads_for_conversation(session, principal, "another-chat")
-            return await uploads_for_conversation(session, principal, "convo-after-new", pending)
+            return await uploads_for_conversation(session, principal, "convo-after-new")
 
     items = asyncio.run(_claim())
     assert items
     assert items[0]["title"] == "本轮草稿.pdf"
 
 
-@pytest.mark.parametrize("has_run", [False, True])
-def test_school_material_before_pending_upload_claim(client: TestClient, has_run: bool) -> None:
-    """A saved school original is a file task, not a previous chat turn."""
-    import asyncio
-
-    from app.auth import Principal
-    from app.db import RunRow, TaskRow, session_factory
-    from app.edu_files import uploads_for_conversation, workspace_files_from_rows
-    from app.edu_school import _workspace_named_file
-
-    principal = Principal(
-        school_id="school-a", membership_id="m-edu", scopes=["ai:run", "ai:read"],
-        iss="test", aud="test", exp=0, raw={},
-    )
-    pending = "pending_local"
-    res = client.post(
-        "/v1/files",
-        headers={"authorization": f"Bearer {_token()}", "X-Conversation-Id": pending},
-        json={"filename": "local.txt", "content_b64": base64.b64encode(b"local").decode()},
-    )
-    assert res.status_code == 200, res.text
-
-    async def _read():
-        cid = "chat-a"
-        await _workspace_named_file(
-            principal, filename="school.txt", data=b"school", conversation_id=cid,
-        )
-        async with session_factory()() as session:
-            if has_run:
-                session.add(TaskRow(
-                    school_id=principal.school_id, membership_id=principal.membership_id,
-                    conversation_id=cid, runs=[RunRow(status="succeeded")],
-                ))
-                await session.commit()
-            rows = await uploads_for_conversation(session, principal, cid, pending)
-            return dict(await workspace_files_from_rows(session, rows))
-
-    expected = {"school.txt": b"school"}
-    if not has_run:
-        expected["local.txt"] = b"local"
-    assert asyncio.run(_read()) == expected
-
-
-@pytest.mark.parametrize("minutes", [0, 10])
-def test_unbound_paperclip_is_not_stolen(client: TestClient, minutes: int) -> None:
-    """A recent upload without a draft ID does not belong to any chat."""
+def test_stale_unbound_paperclip_is_not_stolen(client: TestClient) -> None:
+    """A leftover /c/new upload from 10 minutes ago must not ride into this chat."""
     import asyncio
     from datetime import UTC, datetime, timedelta
 
@@ -1035,7 +950,7 @@ def test_unbound_paperclip_is_not_stolen(client: TestClient, minutes: int) -> No
     leftover_id = leftover.json()["id"]
     fresh = client.post(
         "/v1/files",
-        headers={"authorization": f"Bearer {token}", "X-Conversation-Id": "pending_fresh"},
+        headers={"authorization": f"Bearer {token}"},
         json={
             "filename": "地理答案本轮.md",
             "content_b64": base64.b64encode("本轮正文 PICO860-FRESH\n".encode()).decode("ascii"),
@@ -1057,12 +972,9 @@ def test_unbound_paperclip_is_not_stolen(client: TestClient, minutes: int) -> No
         async with factory() as session:
             row = await session.get(ArtifactRow, leftover_id)
             assert row is not None
-            row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=minutes)
+            row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)
             await session.commit()
-            assert not await uploads_for_conversation(session, principal, "another-chat")
-            return await uploads_for_conversation(
-                session, principal, "convo-fresh-turn", "pending_fresh"
-            )
+            return await uploads_for_conversation(session, principal, "convo-fresh-turn")
 
     items = asyncio.run(_age_and_claim())
     titles = [str(row.get("title") or "") for row in items]

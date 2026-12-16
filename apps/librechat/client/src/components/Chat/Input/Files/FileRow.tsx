@@ -1,9 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect } from 'react';
 import { useToastContext } from '@librechat/client';
 import { EToolResources } from 'librechat-data-provider';
 import type { ExtendedFile } from '~/common';
 import { useDeleteFilesMutation } from '~/data-provider';
-import { detachDraftFile } from '~/data-provider/pico/api';
 import { logger, getCachedPreview } from '~/utils';
 import { useFileDeletion } from '~/hooks/Files';
 import FileContainer from './FileContainer';
@@ -34,7 +33,6 @@ export default function FileRow({
   Wrapper?: React.FC<{ children: React.ReactNode }>;
 }) {
   const localize = useLocalize();
-  const [removing, setRemoving] = useState(0);
   const { showToast } = useToastContext();
   const files = Array.from(_files?.values() ?? []).filter((file) =>
     fileFilter ? fileFilter(file) : true,
@@ -66,7 +64,7 @@ export default function FileRow({
       return;
     }
 
-    if (removing || files.some((file) => file.progress < 1)) {
+    if (files.some((file) => file.progress < 1)) {
       setFilesLoading(true);
       return;
     }
@@ -75,7 +73,7 @@ export default function FileRow({
       setFilesLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [files, removing]);
+  }, [files]);
 
   if (files.length === 0) {
     return null;
@@ -113,20 +111,7 @@ export default function FileRow({
             { map: new Map(), uniqueFiles: [] as ExtendedFile[] },
           )
           .uniqueFiles.map((file: ExtendedFile, index: number) => {
-            const handleDelete = async () => {
-              // LibreChat batches deletes. Unlink the original before the next send can claim it.
-              if (file.picoDraft) {
-                setRemoving((count) => count + 1);
-                try {
-                  await detachDraftFile(file.picoDraft);
-                } catch (error) {
-                  console.error(error);
-                  showToast({ message: '附件移除失败，请重试', status: 'error' });
-                  return;
-                } finally {
-                  setRemoving((count) => count - 1);
-                }
-              }
+            const handleDelete = () => {
               if (abortUpload && file.progress < 1) {
                 abortUpload();
               }

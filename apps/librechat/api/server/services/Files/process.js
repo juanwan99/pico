@@ -48,17 +48,13 @@ const { ingestOfficeToPico } = require('./picoOfficeIngest');
 const db = require('~/models');
 
 async function ingestComposerUpload(req, file, filename, extraPath) {
-  const original = await ingestOfficeToPico({
+  await ingestOfficeToPico({
     req,
     filename: filename ?? file?.originalname,
     filepath: extraPath || file?.path,
     filePath: file?.path,
     buffer: file?.buffer,
   });
-  const conversationId = req.body.conversationId;
-  return original && conversationId?.startsWith('pending_')
-    ? { picoDraft: { conversationId, artifactId: original.id } }
-    : {};
 }
 
 /**
@@ -667,8 +663,8 @@ const processFileUpload = async ({ req, res, metadata, sseStream }) => {
     },
     true,
   );
-  const draft = await ingestComposerUpload(req, file, filename ?? file.originalname, filepath);
-  sendUploadSuccess(res, sseStream, 'File uploaded and processed successfully', { ...result, ...draft });
+  await ingestComposerUpload(req, file, filename ?? file.originalname, filepath);
+  sendUploadSuccess(res, sseStream, 'File uploaded and processed successfully', result);
 };
 
 /**
@@ -689,7 +685,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
   const { agent_id, tool_resource, file_id, temp_file_id = null } = metadata;
   // Workbench composer POSTs here (not processFileUpload). Copy bytes
   // while multer still has the temp file; T-AGENT-PLAIN-V1 F2.
-  const draft = await ingestComposerUpload(req, file, file?.originalname);
+  await ingestComposerUpload(req, file, file?.originalname);
 
   let messageAttachment = !!metadata.message_file;
 
@@ -810,7 +806,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
         });
       }
       const result = await db.createFile(fileInfo, true);
-      sendUploadSuccess(res, sseStream, 'Agent file uploaded and processed successfully', { ...result, ...draft });
+      sendUploadSuccess(res, sseStream, 'Agent file uploaded and processed successfully', result);
     };
 
     const fileConfig = mergeFileConfig(appConfig.fileConfig);
@@ -1056,7 +1052,7 @@ const processAgentFileUpload = async ({ req, res, metadata, sseStream }) => {
 
   const result = await db.createFile(fileInfo, true);
 
-  sendUploadSuccess(res, sseStream, 'Agent file uploaded and processed successfully', { ...result, ...draft });
+  sendUploadSuccess(res, sseStream, 'Agent file uploaded and processed successfully', result);
 };
 
 /**

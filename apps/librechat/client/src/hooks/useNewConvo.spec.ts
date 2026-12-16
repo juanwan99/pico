@@ -1,5 +1,4 @@
 import { act, renderHook } from '@testing-library/react';
-import { applyPicoUploadForm } from '~/utils/picoUploadForm';
 import { ensurePendingConvoId, peekPendingConvoId } from '~/utils/picoPendingConvo';
 import useNewConvo from './useNewConvo';
 
@@ -34,17 +33,13 @@ jest.mock('./Agents', () => ({ useApplyModelSpecEffects: () => jest.fn() }));
 jest.mock('./Audio', () => ({ usePauseGlobalAudio: () => ({ pauseGlobalAudio: jest.fn() }) }));
 jest.mock('~/hooks', () => ({ useHasAccess: () => true }));
 
-it.each([true, false])('drops an unsent upload on explicit new chat (temporary=%s)', (isTemporary) => {
+it('retires the pending id only on explicit new chat', () => {
   sessionStorage.clear();
-  const form = new FormData();
-  applyPicoUploadForm(form, {
-    isTemporary, isConversationUpload: true, conversationId: 'new', isAssistants: false,
-  });
+  const pending = ensurePendingConvoId();
   const { result } = renderHook(() => useNewConvo());
   act(() => result.current.newConversation({ modelsData: {} }));
-  expect(peekPendingConvoId()).toBe(form.get('conversationId'));
+  expect(peekPendingConvoId()).toBe(pending);
   act(() => result.current.newConversation());
-  expect(mockSetFiles).toHaveBeenCalledWith(new Map());
   expect(peekPendingConvoId()).toBeNull();
-  expect(ensurePendingConvoId()).not.toBe(form.get('conversationId'));
+  expect(ensurePendingConvoId()).not.toBe(pending);
 });

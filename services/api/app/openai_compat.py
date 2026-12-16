@@ -669,13 +669,6 @@ def _history_for_agent(messages: list[ChatMessage]) -> list[dict[str, Any]]:
 
 
 
-def _conversation_marker(prompt: str) -> str | None:
-    import re
-
-    match = re.search(r"【Pico-Convo:([^】]+)】", prompt)
-    return match.group(1).strip()[:128] if match else None
-
-
 def _conversation_id_from(
     body: ChatCompletionRequest,
     x_conversation_id: str | None,
@@ -687,8 +680,12 @@ def _conversation_id_from(
             v = body.metadata.get(k)
             if v:
                 return str(v)[:128]
-    if marker := _conversation_marker(_last_user_prompt(body.messages)):
-        return marker
+    # parse 【Pico-Convo:xxx】 from latest user message
+    import re
+    prompt = _last_user_prompt(body.messages)
+    m = re.search(r"【Pico-Convo:([^】]+)】", prompt)
+    if m:
+        return m.group(1).strip()[:128]
     if body.user and body.user.strip() and body.user not in {"default", "user"}:
         return body.user.strip()[:128]
     return None
@@ -2015,7 +2012,6 @@ async def chat_completions(
         request_tools = []
     plan_on = _request_plan_on(body, x_pico_plan)
     conversation_id = _conversation_id_from(body, x_conversation_id)
-    history = _history_for_agent(body.messages)
     if box_turn:
         _require_box_turn(conversation_id, principal.membership_id)
     turn_images = merge_images(turn_images, conversation_images(conversation_id))
@@ -2070,8 +2066,7 @@ async def chat_completions(
             from app.edu_files import uploads_for_conversation
 
             upload_items = await uploads_for_conversation(
-                named_session, principal, conversation_id or "",
-                pending_id=None if history else _conversation_marker(raw_for_user),
+                named_session, principal, conversation_id or ""
             )
             from app.edu_files import (
                 ensure_paperclip_pdf_pages,
@@ -2211,6 +2206,7 @@ async def chat_completions(
             prompt=prompt,
         )
 
+    history = _history_for_agent(body.messages)
     # edu sidebar (附属标记) is chat, not delivery — never land files.
     # Routing does not guess min_artifacts / force_agent from the prompt.
     chat_only = _sidebar_chat_only(edu_sidebar=edu_sidebar, json_only=json_only)

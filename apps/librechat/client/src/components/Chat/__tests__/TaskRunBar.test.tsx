@@ -1,9 +1,9 @@
 import { TextDecoder, TextEncoder } from 'util';
-import { useRef, useState } from 'react';
+import { useState } from 'react';
 import { v5 as uuidv5 } from 'uuid';
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
-import { Constants, LocalStorageKeys } from 'librechat-data-provider';
-import { ContinueDraftContext, useAutoSave } from '~/hooks/Input/useAutoSave';
+import { Constants } from 'librechat-data-provider';
+import { useAutoSave } from '~/hooks/Input/useAutoSave';
 import { clearAllDrafts, getDraft } from '~/utils/drafts';
 import type { ExtendedFile } from '~/common';
 import { act, fireEvent, render, screen } from '@testing-library/react';
@@ -27,12 +27,10 @@ const mockSetValue = jest.fn((name: 'text', value: string) => {
   mockFormValues[name] = value;
 });
 let mockSaveDrafts = true;
-let mockFiles = new Map<string, ExtendedFile>();
 let mockConversationId = 'convo-1';
 let mockActiveReplyId = 'msg-tail';
 let mockParentId = 'msg-user';
 let mockHistory: unknown[];
-const mockFile = { file_id: 'upload', filename: '草稿.docx', bytes: 1024, size: 1024, progress: 1 };
 
 let mockRunEnd: { conversationId: string } | null;
 jest.mock('recoil', () => ({
@@ -43,7 +41,7 @@ jest.mock('~/store', () => ({
   saveDrafts: 'saveDrafts', runEndByIndex: () => 'runEnd', submissionByIndex: () => 'submission',
 }));
 jest.mock('~/data-provider', () => ({
-  useGetFiles: () => ({ data: [mockFile] }),
+  useGetFiles: () => ({ data: [] }),
   useStreamStatus: () => ({ isFetching: false }),
 }));
 
@@ -62,7 +60,6 @@ jest.mock('~/hooks', () => ({
 
 jest.mock('~/Providers', () => ({
   useChatContext: () => ({
-    files: mockFiles,
     latestMessageId: mockActiveReplyId,
     getMessages: () => [
       ...mockHistory,
@@ -331,7 +328,6 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     mockActiveReplyId = 'msg-tail';
     mockParentId = 'msg-user';
     mockHistory = [messages[0]];
-    mockFiles = new Map();
     mockSaveDrafts = true;
     mockRunEnd = null;
     mockFormValues.text = '';
@@ -716,18 +712,8 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
   });
 
   function Composer() {
-    const draft = useRef<string | null>(null);
-    return (
-      <ContinueDraftContext.Provider value={draft}>
-        <ComposerWithTaskBar />
-      </ContinueDraftContext.Provider>
-    );
-  }
-
-  function ComposerWithTaskBar() {
     const [sending, setSending] = useState(false);
     const [files, setFiles] = useState(new Map<string, ExtendedFile>());
-    mockFiles = files;
     useAutoSave({ files, setFiles, isSubmitting: sending, conversationId: mockConversationId });
     mockSubmitMessage.mockImplementation(() => {
       mockFormValues.text = '';
@@ -735,7 +721,6 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     });
     return (
       <>
-        <button onClick={() => setFiles(new Map([[mockFile.file_id, mockFile]]))}>附件</button>
         <PicoChatTaskBar
           {...base}
           ledger={ledger()}
@@ -757,7 +742,6 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
 
   it('never asks to resend an accepted continue when draft storage is full', async () => {
     const { rerender } = render(<Composer />);
-    fireEvent.click(screen.getByText('附件'));
     mockFormValues.text = '待发文字';
     const error = new DOMException('quota', 'QuotaExceededError');
     const report = jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -776,7 +760,6 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
       expect(mockShowToast).toHaveBeenCalledWith(
         expect.objectContaining({ message: '已发送，草稿保存失败' }),
       );
-      expect(mockFiles.has(mockFile.file_id)).toBe(true);
       // The app toast provider rerenders when the toast opens.
       rerender(<Composer />);
       expect(mockShowToast).toHaveBeenCalledTimes(1);
@@ -862,11 +845,10 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     [true, '问'],
     [false, '下一条问题'],
   ] as const)(
-    'preserves staged text and files through useAutoSave (enabled=%s, text=%s)',
+    'preserves staged text through useAutoSave (enabled=%s, text=%s)',
     async (enabled, text) => {
       mockSaveDrafts = enabled;
       render(<Composer />);
-      fireEvent.click(screen.getByText('附件'));
       mockFormValues.text = text;
       await act(async () => {
         fireEvent.click(screen.getByTestId('task-continue-button'));
@@ -874,16 +856,11 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
       expect(screen.getByTestId('task-stop-button')).toBeInTheDocument();
       expect(mockFormValues.text).toBe(text);
       if (!enabled) expect(localStorage.length).toBe(0);
-      expect(mockFiles.has(mockFile.file_id)).toBe(true);
       fireEvent.click(screen.getByText('结束'));
       expect(mockFormValues.text).toBe(text);
-      expect(mockFiles.has(mockFile.file_id)).toBe(true);
       expect(getDraft(String(Constants.PENDING_CONVO))).toBe('');
       if (enabled) {
         expect(getDraft(mockConversationId)).toBe(text);
-        expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + mockConversationId)).toBe(
-          '["upload"]',
-        );
       } else {
         expect(localStorage.length).toBe(0);
       }

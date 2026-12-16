@@ -11,7 +11,7 @@ export type PicoUploadFormContext = {
 
 /**
  * Apply Pico upload FormData rules:
- * 1. Share the first submission's pending_* id on /c/new, including temporary chats.
+ * 1. Lazily generate/reuse a pending_* conversationId on /c/new non-temporary uploads.
  * 2. Mark non-assistant uploads without an explicit tool_resource as message_file='true'
  *    (Pico paperclip has no LibreChat destination menu).
  */
@@ -19,6 +19,7 @@ export function applyPicoUploadForm(formData: FormData, ctx: PicoUploadFormConte
   if (
     ctx.isConversationUpload &&
     ctx.conversationId === Constants.NEW_CONVO &&
+    !ctx.isTemporary &&
     formData.get('conversationId') == null
   ) {
     formData.append('conversationId', ensurePendingConvoId());

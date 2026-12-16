@@ -440,15 +440,6 @@ router.delete('/v1/workspaces/:id', (req, res) => {
   }
 });
 
-router.delete('/v1/files/:fileId/draft', (req, res) => {
-  try {
-    assertId(req.params.fileId, 'fileId');
-    return proxy(req, res, `/v1/files/${req.params.fileId}/draft`);
-  } catch (e) {
-    return res.status(400).json({ error: 'bad_request', message: e.message });
-  }
-});
-
 router.post('/v1/tasks/rebind-conversation', (req, res) =>
   proxy(req, res, '/v1/tasks/rebind-conversation'),
 );

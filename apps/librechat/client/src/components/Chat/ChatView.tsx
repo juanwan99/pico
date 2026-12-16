@@ -1,5 +1,5 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
-import { useRecoilState, useRecoilValue } from 'recoil';
+import { useRecoilValue } from 'recoil';
 import { useForm } from 'react-hook-form';
 import { Spinner } from '@librechat/client';
 import { useParams } from 'react-router-dom';
@@ -30,8 +30,7 @@ import Header from './Header';
 import { cn } from '~/utils';
 import store from '~/store';
 import { getMessagesConversationId } from '~/hooks/Chat/cache';
-import { ContinueDraftContext } from '~/hooks/Input/useAutoSave';
-import { discardPendingConvo, markPendingRebind } from '~/utils/picoPendingConvo';
+import { markPendingRebind } from '~/utils/picoPendingConvo';
 import { usePicoChatViewState } from '~/hooks/Pico/usePicoChatViewState';
 import { PicoRunStepsContext } from '~/hooks/Pico/PicoRunStepsContext';
 import { PointsMeterProvider } from '~/hooks/Pico/usePointsMeter';
@@ -86,40 +85,25 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
 
   const chatHelpers = useChatHelpers(index, conversationId);
   const addedChatHelpers = useAddedResponse();
-  const continueDraft = useRef<string | null>(null);
   const liveId = chatHelpers.conversation?.conversationId ?? Constants.NEW_CONVO;
   const saveDrafts = useRecoilValue(store.saveDrafts);
-  const [filesOwner, setFilesOwner] = useRecoilState(store.filesOwnerByIndex(index));
+  const previousChat = useRef(liveId);
 
   // ChatForm can unmount while sidebar navigation clears the /c/new cache.
   // Only a created event in that cache links the old composer to a new id.
   useLayoutEffect(() => {
+    const previous = previousChat.current;
+    previousChat.current = liveId;
     const assigned = getMessagesConversationId(chatHelpers.getMessages(Constants.NEW_CONVO) ?? []);
     if (rootSubmission && !rootSubmission.conversation?.conversationId && assigned === liveId) {
       markPendingRebind(liveId);
     }
-    if (filesOwner === liveId) {
+    if (saveDrafts || previous === liveId ||
+        (previous === Constants.NEW_CONVO && assigned === liveId)) {
       return;
     }
-    setFilesOwner(liveId);
-    if (filesOwner === Constants.NEW_CONVO && assigned === liveId) {
-      return;
-    }
-    // A fresh landing has no previous attachment map, including after a reload.
-    if (liveId === Constants.NEW_CONVO || filesOwner === Constants.NEW_CONVO) {
-      discardPendingConvo();
-    }
-    if (filesOwner == null) {
-      return;
-    }
-    if (!saveDrafts) {
-      methods.setValue('text', '');
-    }
-    chatHelpers.setFiles(new Map());
-  }, [
-    rootSubmission, liveId, filesOwner, setFilesOwner, saveDrafts, methods,
-    chatHelpers.getMessages, chatHelpers.setFiles,
-  ]);
+    methods.setValue('text', '');
+  }, [rootSubmission, liveId, saveDrafts, methods, chatHelpers.getMessages]);
 
   useAdaptiveSSE(rootSubmission, chatHelpers, false, index);
 
@@ -201,7 +185,6 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
             conversationId={conversationId}
           >
           <PicoRunStepsContext.Provider value={runSteps}>
-          <ContinueDraftContext.Provider value={continueDraft}>
           <Presentation>
             <div className="relative flex h-full w-full flex-col">
               <div className="flex min-h-0 flex-1 flex-row">
@@ -280,7 +263,6 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
               </div>
             </div>
           </Presentation>
-          </ContinueDraftContext.Provider>
           </PicoRunStepsContext.Provider>
           </PointsMeterProvider>
         </AddedChatContext.Provider>

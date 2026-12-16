@@ -1,8 +1,7 @@
-import { useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
 import { mobileReplyId } from '../../../../api/server/services/picoTaskConversationId';
 import type { TMessage } from 'librechat-data-provider';
 import { PicoIcon } from '~/components/ui/pico-icons';
-import { ContinueDraftContext } from '~/hooks/Input/useAutoSave';
 import { pauseCodeForRun, type PicoLedgerState } from '~/hooks/Pico/usePicoTaskLedger';
 import { syncPicoTaskConversations } from '~/data-provider/pico/api';
 import { getPicoModelMode } from '~/utils/picoModelPref';
@@ -65,7 +64,6 @@ function TaskRunBarWithContinue({
 }: TaskRunBarProps & { ledger: PicoLedgerState; setSendFailed: (failed: boolean) => void }) {
   const { submitMessage } = useSubmitMessage();
   const form = useChatFormContext();
-  const continueDraft = useContext(ContinueDraftContext);
   const { conversation, getMessages, latestMessageId } = useChatContext();
   const [continuing, setContinuing] = useState(false);
   const continuingRef = useRef(false);
@@ -125,9 +123,6 @@ function TaskRunBarWithContinue({
         console.error(error);
         setSendFailed(true);
         return;
-      }
-      if (continueDraft) {
-        continueDraft.current = reply.conversationId;
       }
       if (draft) {
         form.setValue('text', draft, { shouldDirty: true });

@@ -113,7 +113,7 @@ describe('picoUploadForm helpers', () => {
     sessionStorage.clear();
   });
 
-  it('appends pending_ conversationId for both regular and temporary NEW_CONVO uploads', () => {
+  it('appends pending_ conversationId only for non-temporary NEW_CONVO conversation uploads', () => {
     const newChatForm = new FormData();
     applyPicoUploadForm(newChatForm, {
       isConversationUpload: true,
@@ -132,8 +132,8 @@ describe('picoUploadForm helpers', () => {
       isTemporary: true,
       isAssistants: false,
     });
-    expect(tempForm.get('conversationId')).toMatch(/^pending_/);
-    expect(tempForm.get('conversationId')).toBe(sessionStorage.getItem('pico:pendingConvo'));
+    expect(tempForm.get('conversationId')).toBeNull();
+    expect(sessionStorage.getItem('pico:pendingConvo')).toBeNull();
   });
 
   it('skips message_file when toolResource is provided or on assistants endpoints', () => {
@@ -207,7 +207,7 @@ describe('Pico upload form behavior in useFileHandling', () => {
     expect(mockAddFile).toHaveBeenCalledWith(expect.objectContaining({ filename: 'notes.txt' }));
   });
 
-  it('shares the first submission id for temporary chat uploads', async () => {
+  it('does not attach pending_ conversationId for temporary chat uploads', async () => {
     mockIsTemporary = true;
     mockConversation = {
       conversationId: Constants.NEW_CONVO,
@@ -221,9 +221,9 @@ describe('Pico upload form behavior in useFileHandling', () => {
 
     expect(mockMutate).toHaveBeenCalledTimes(1);
     const formData: FormData = mockMutate.mock.calls[0][0];
+    expect(formData.get('conversationId')).toBeNull();
     expect(formData.get('isTemporary')).toBe('true');
-    expect(formData.get('conversationId')).toMatch(/^pending_/);
-    expect(formData.get('conversationId')).toBe(sessionStorage.getItem('pico:pendingConvo'));
+    expect(sessionStorage.getItem('pico:pendingConvo')).toBeNull();
   });
 
   it('marks message_file=true when tool_resource is absent even with agent_id, and omits it when tool_resource is set', async () => {
@@ -255,25 +255,6 @@ describe('Pico upload form behavior in useFileHandling', () => {
     const toolForm: FormData = mockMutate.mock.calls[1][0];
     expect(toolForm.get('tool_resource')).toBe(EToolResources.execute_code);
     expect(toolForm.get('message_file')).toBeNull();
-  });
-
-  it('keeps the pending attachment identity on the completed upload chip', () => {
-    jest.useFakeTimers();
-    try {
-      renderHook(() => useFileHandling());
-      const picoDraft = { conversationId: 'pending_first', artifactId: 'original-id' };
-      act(() => {
-        capturedMutationOpts.onSuccess?.(
-          { file_id: 'lc-id', temp_file_id: 'temp', picoDraft }, new FormData(),
-        );
-        jest.runOnlyPendingTimers();
-      });
-      expect(mockUpdateFileById).toHaveBeenLastCalledWith(
-        'temp', expect.objectContaining({ progress: 1, file_id: 'lc-id', picoDraft }), false,
-      );
-    } finally {
-      jest.useRealTimers();
-    }
   });
 
   it('updates chip progress in onSuccess for agent message_file uploads and short-circuits non-message agent uploads', () => {
