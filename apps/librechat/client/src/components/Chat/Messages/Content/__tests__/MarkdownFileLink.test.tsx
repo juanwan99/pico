@@ -87,7 +87,7 @@ describe('Markdown file links (#1612)', () => {
   it('leaves unknown names, ordinary code and multi-line code blocks unchanged', () => {
     renderMarkdown(
       [
-        '提到的 **旧版教案.docx** 不在本会话，另有 `print()`。',
+        '提到的 **旧版教案.docx** 不在本会话，另有 `print()` 和单元教案.docx。',
         '',
         '```js',
         'const x = 1;',
@@ -161,6 +161,9 @@ describe('Markdown file links (#1612)', () => {
   });
 
   it.each([
+    ['outputs/Unit 1/单元教案.docx', '单元教案.docx'],
+    ['outputs/一、二年级/课表.xlsx', '课表.xlsx'],
+    ['Unit 1/一、二年级/课表.xlsx', '课表.xlsx'],
     ['/workspace/outputs/期中考试通知.docx', '期中考试通知.docx'],
     ['一、二年级课表.xlsx', '一、二年级课表.xlsx'],
     ['outputs/一、二年级课表.XLSX', '一、二年级课表.xlsx'],
@@ -233,6 +236,37 @@ describe('Markdown file links (#1612)', () => {
       expect(screen.getByTestId('artifact-inline-preview')).toHaveTextContent(source);
     } finally {
       jest.restoreAllMocks();
+    }
+  });
+
+  it('previews the latest Office contents from both reply styles', async () => {
+    const files = conversationFiles([
+      artifact('v3', '单元教案.docx'),
+      artifact('v2', '单元教案.docx'),
+      artifact('v1', '单元教案.docx'),
+      artifact('practice', '课堂练习.docx'),
+    ]);
+    const getContent = jest.spyOn(api, 'getPicoArtifactContent').mockImplementation(async (id) =>
+      new Blob(['<article>' + id + '</article>'], { type: 'text/html' }),
+    );
+    jest.spyOn(api, 'listPicoMemory').mockResolvedValue({ files: [] });
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <RecoilRoot>
+          <PicoArtifactLinkProvider byFilename={files.byFilename}>
+            <Markdown content={'**单元教案.docx** 和 `outputs/Unit 1/课堂练习.docx`'} isLatestMessage={false} />
+            <ResultPanel picoArtifacts={files.artifacts} />
+          </PicoArtifactLinkProvider>
+        </RecoilRoot>
+      </MemoryRouter>,
+    );
+    const links = screen.getAllByTestId('pico-artifact-file-link');
+    for (const [index, id] of ['v3', 'practice'].entries()) {
+      fireEvent.click(links[index]);
+      expect(await screen.findByTestId('artifact-office-iframe')).toHaveAttribute(
+        'srcdoc', '<article>' + id + '</article>',
+      );
+      expect(getContent).toHaveBeenLastCalledWith(id, false, { preview: true });
     }
   });
 

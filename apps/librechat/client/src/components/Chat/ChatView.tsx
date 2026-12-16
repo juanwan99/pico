@@ -150,13 +150,6 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
     messagesTree,
     chatHelpers,
   });
-  const firstTurn = flatMessages?.find((message) => message.isCreatedByUser);
-  const { confirmFirstTurn } = ledger;
-  useEffect(() => {
-    if (firstTurn?.conversationId) {
-      confirmFirstTurn(firstTurn.conversationId, firstTurn.text);
-    }
-  }, [confirmFirstTurn, firstTurn?.conversationId, firstTurn?.text]);
   const openResultPanel = useCallback(() => setResultOpen(true), [setResultOpen]);
 
   let content: JSX.Element | null | undefined;
@@ -208,6 +201,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
             conversationId={conversationId}
           >
           <PicoRunStepsContext.Provider value={runSteps}>
+          <PicoArtifactLinkProvider byFilename={ledger.byFilename} onOpenResultPanel={openResultPanel}>
           <Presentation>
             <div className="relative flex h-full w-full flex-col">
               <div className="flex min-h-0 flex-1 flex-row">
@@ -241,12 +235,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                       isLandingPage ? 'pico-wb-landing-fill h-full min-h-0' : 'overflow-y-auto',
                     )}
                   >
-                    <PicoArtifactLinkProvider
-                      byFilename={ledger.byFilename}
-                      onOpenResultPanel={openResultPanel}
-                    >
-                      {content}
-                    </PicoArtifactLinkProvider>
+                    {content}
                     {!isLandingPage &&
                     conversationId &&
                     conversationId !== Constants.SEARCH ? (
@@ -291,6 +280,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
               </div>
             </div>
           </Presentation>
+          </PicoArtifactLinkProvider>
           </PicoRunStepsContext.Provider>
           </PointsMeterProvider>
         </AddedChatContext.Provider>

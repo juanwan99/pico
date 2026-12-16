@@ -77,21 +77,24 @@ export function normalizeArtifactLinkName(value: string): string {
   return base.trim().toLowerCase();
 }
 
-export function latestConversationArtifacts(items: PicoArtifact[]) {
-  return latestArtifactsByFilename(items.filter((item) => !isDerivedArtifact(item)));
-}
-
 export function conversationFiles(
-  items: PicoArtifact[],
+  taskFiles: PicoArtifact[],
+  conversation: PicoArtifact[] = [],
   previous?: ReadonlyMap<string, PicoArtifact>,
 ) {
-  const artifacts = latestConversationArtifacts(items);
-  const links = artifacts.filter(
+  // Keep the current task first for chips and counts. For reply links the
+  // conversation endpoint orders revisions across tasks, including restores.
+  const artifacts = latestArtifactsByFilename([...taskFiles, ...conversation]);
+  const originals = [...conversation, ...taskFiles].filter((item) => !isDerivedArtifact(item));
+  const links = latestArtifactsByFilename(originals).filter(
     (item) => item.kind !== 'plan' && item.id && displayName(item) && !isBookkeepingArtifact(item),
   );
   const key = (item: PicoArtifact) => normalizeArtifactLinkName(displayName(item));
   // The same file version has an immutable ID. Polling may only enrich its metadata.
-  if (previous?.size === links.length && links.every((item) => previous.get(key(item))?.id === item.id)) {
+  if (
+    previous?.size === links.length &&
+    links.every((item) => previous.get(key(item))?.id === item.id)
+  ) {
     return { artifacts, byFilename: previous };
   }
   const byFilename = new Map<string, PicoArtifact>();

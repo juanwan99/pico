@@ -4,7 +4,7 @@
  * Chat column carries MainDeliveryStrip (open/download first); this panel
  * keeps the engineer timeline + full chips.
  */
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import type { TMessage } from 'librechat-data-provider';
 import {
@@ -35,6 +35,7 @@ import {
   type OfficeOpenIntent,
   type ResultPaneView,
 } from '~/utils/picoOpenInPane';
+import { usePicoArtifactLinkContext } from '~/Providers/PicoArtifactLinkContext';
 import { detectArtifactTypeFromFile, isCodeOnlyArtifact } from '~/utils/artifacts';
 import { latestArtifactsByFilename } from '~/utils/picoLatestArtifacts';
 import { resolveLedgerConversationId } from '~/utils/picoLedgerConvo';
@@ -232,6 +233,37 @@ export function formatRunTokenUsage(_run?: PicoRun | null): string | null {
   return null;
 }
 
+function picoArtifactItem(artifact: PicoArtifact): ArtifactItem {
+  const name =
+    artifact.user_label?.trim() || artifact.title?.trim() || UNNAMED_ARTIFACT;
+  const kindLabel = artifact.kind?.trim() || UNKNOWN_KIND;
+  const encoding = (artifact.content_encoding || 'utf8').toLowerCase();
+  // Binary (base64) must never be treated as UTF-8 text in the panel.
+  const body =
+    encoding === 'utf8' && typeof artifact.inline === 'string'
+      ? artifact.inline
+      : undefined;
+  const byteSize =
+    typeof artifact.byte_size === 'number' && artifact.byte_size >= 0
+      ? artifact.byte_size
+      : body !== undefined
+        ? inlineArtifactBlob(body, name).size
+        : undefined;
+  return {
+    id: artifact.id,
+    name,
+    kindLabel,
+    sizeLabel: formatSize(byteSize) || '—',
+    kind: artifactGlyphKind(name, kindLabel),
+    url: undefined as string | undefined,
+    body,
+    picoArtifact: true,
+    contentEncoding: encoding,
+    byteSize,
+    contentSha256: artifact.content_sha256,
+  };
+}
+
 function collectArtifacts(messages: TMessage[] | null | undefined): ArtifactItem[] {
   if (!messages?.length) {
     return [];
@@ -371,7 +403,7 @@ export default function ResultPanel({
   } | null>(null);
   const [websiteError, setWebsiteError] = useState<string | null>(null);
   const [chromeOpen, setChromeOpen] = useState(false);
-  const openedWebsiteRef = useRef<{ url: string } | null>(null);
+  const openedWebsiteRef = useRef<string | null>(null);
   const autoWebsiteAttemptRef = useRef<WebsiteAttempt | null>(null);
   const [paneWidth, setPaneWidth] = useState(() =>
     readStoredResultPaneWidth(
@@ -394,26 +426,9 @@ export default function ResultPanel({
   const runSandboxId = runSandbox?.sessionId;
   const lastRunSandboxIdRef = useRef<string>();
   const ledgerSandbox = runSandbox || lastRunSandbox;
-  const runId = run?.id;
-  const officeBox = useMemo(() => {
-    // Two distinct opens can target the same file. Consume each ledger event once.
-    for (let i = (runEvents?.length ?? 0) - 1; i >= 0; i--) {
-      const event = runEvents![i];
-      if (event.run_id !== runId) {
-        continue;
-      }
-      const box = collectPicoOfficeContentBox([event]);
-      if (box) {
-        return { ...box, seq: event.seq };
-      }
-    }
-    return null;
-  }, [runEvents, runId]);
+  const officeBox = useMemo(() => collectPicoOfficeContentBox(runEvents), [runEvents]);
   const sandboxSession = localSandbox || ledgerSandbox;
   const openedOfficeRef = useRef<string | null>(null);
-  const lastOfficeSeq = useRef(-1);
-  const explicitPreviewRef = useRef(false);
-  const openRequestIdRef = useRef(0);
   const ledgerConversationId = resolveLedgerConversationId(
     conversationId,
     messages?.[0]?.conversationId,
@@ -424,18 +439,6 @@ export default function ResultPanel({
   }>();
 
   const artifactControlsRef = useRef<() => void>(() => undefined);
-
-  useLayoutEffect(() => {
-    // A retry may reuse the same user message. Only this conversation and run
-    // own the request, the explicit selection and the consumed Office event.
-    openRequestIdRef.current += 1;
-    explicitPreviewRef.current = false;
-    openedOfficeRef.current = null;
-    lastOfficeSeq.current = -1;
-    clearFilePreview();
-    setArtifactAction(null);
-    setArtifactError(null);
-  }, [ledgerConversationId, runId]);
 
   useEffect(() => {
     const previous = previousConversation.current;
@@ -449,6 +452,7 @@ export default function ResultPanel({
     lastRunSandboxIdRef.current = undefined;
     openedWebsiteRef.current = null;
     autoWebsiteAttemptRef.current = null;
+    openedOfficeRef.current = null;
     setWebsiteError(null);
     artifactControlsRef.current();
   }, [conversationId, ledgerConversationId]);
@@ -459,8 +463,8 @@ export default function ResultPanel({
       setLocalSandbox(null);
     }
   }, [runSandboxId]);
-  const previewActive = [previewHtml, previewImage, previewPdf, previewText, previewOffice].some(
-    (value) => value !== null,
+  const previewActive = Boolean(
+    previewHtml || previewImage || previewPdf || previewText || previewOffice,
   );
   const messageArts = useMemo(() => collectArtifacts(messages), [messages]);
   const artifacts = useMemo(() => {
@@ -474,39 +478,7 @@ export default function ResultPanel({
           }
           return true;
         })
-        .map((artifact) => {
-          const name =
-            artifact.user_label?.trim() || artifact.title?.trim() || UNNAMED_ARTIFACT;
-          const kindLabel = artifact.kind?.trim() || UNKNOWN_KIND;
-          const encoding = (artifact.content_encoding || 'utf8').toLowerCase();
-          const kind = artifactGlyphKind(name, kindLabel);
-          // The content endpoint resolves HTML ledger references into image data URLs.
-          const inline = encoding === 'utf8' && typeof artifact.inline === 'string'
-            ? artifact.inline
-            : undefined;
-          const body = kind === 'html' && inline && /pico-artifact:/i.test(inline)
-            ? undefined
-            : inline;
-          const byteSize =
-            typeof artifact.byte_size === 'number' && artifact.byte_size >= 0
-              ? artifact.byte_size
-              : inline !== undefined
-                ? inlineArtifactBlob(inline, name).size
-                : undefined;
-          return {
-            id: artifact.id,
-            name,
-            kindLabel,
-            sizeLabel: formatSize(byteSize) || '—',
-            kind,
-            url: undefined as string | undefined,
-            body,
-            picoArtifact: true,
-            contentEncoding: encoding,
-            byteSize,
-            contentSha256: artifact.content_sha256,
-          };
-        });
+        .map(picoArtifactItem);
       // Filename-first: real files before misc. Keep composer uploads even when
       // the ledger already has generated HTML — otherwise PDF「打开」disappears.
       const seen = new Set(mapped.map((item) => item.id));
@@ -520,14 +492,6 @@ export default function ResultPanel({
     return messageArts;
   }, [picoArtifacts, messageArts]);
 
-  const hasExplicitPreview = () => {
-    const pending = peekPendingPreviewId();
-    return (
-      explicitPreviewRef.current ||
-      (pending !== null && artifacts.some((item) => item.id === pending))
-    );
-  };
-
   const artifactControls = usePicoListControls(artifacts, {
     sorts: ARTIFACT_SORTS,
     filters: ARTIFACT_FILTERS,
@@ -536,7 +500,7 @@ export default function ResultPanel({
   artifactControlsRef.current = artifactControls.clearFilters;
 
   useEffect(() => {
-    if (officeBox?.artifactId || hasExplicitPreview()) {
+    if (officeBox?.artifactId) {
       return;
     }
     if (sandboxSession) {
@@ -587,7 +551,7 @@ export default function ResultPanel({
     window.addEventListener('pointerup', onUp);
   };
 
-  function clearFilePreview() {
+  const clearFilePreview = () => {
     setPreviewText(null);
     setPreviewHtml(null);
     setPreviewImage(null);
@@ -595,8 +559,7 @@ export default function ResultPanel({
     setPreviewOffice(null);
     setPreviewTitle(null);
     setPreviewArtifactId(null);
-    setView('web');
-  }
+  };
 
   const openWebsiteInPane = async (rawUrl: string, message?: TMessage) => {
     const url = rawUrl.trim();
@@ -616,17 +579,16 @@ export default function ResultPanel({
     if (attempt && autoWebsiteAttemptRef.current === attempt) {
       return;
     }
-    if (!url || openedWebsiteRef.current?.url === url) {
+    if (!url || openedWebsiteRef.current === url) {
       if (url && sandboxSession) {
         setView('web');
       }
       return;
     }
-    // A retry may use the same URL. Only the current opening owns the response.
-    const opening = { url };
-    openedWebsiteRef.current = opening;
+    openedWebsiteRef.current = url;
     setWebsiteError(null);
     clearFilePreview();
+    setView('web');
     try {
       const request = attempt?.request ?? openPicoSandboxBrowser(url);
       if (key) {
@@ -643,7 +605,6 @@ export default function ResultPanel({
         autoWebsiteAttemptRef.current.request = request;
       }
       const meta = await request;
-      if (openedWebsiteRef.current !== opening) return;
       const sessionId = String(meta.session_id || '').trim();
       if (!sessionId.startsWith('sbox_')) {
         throw new Error(WEBSITE_OPEN_FAILED);
@@ -656,15 +617,19 @@ export default function ResultPanel({
         kind: String(meta.kind || 'browser'),
       });
     } catch (err) {
-      if (openedWebsiteRef.current !== opening) return;
-      openedWebsiteRef.current = null;
+      if (openedWebsiteRef.current === url) {
+        openedWebsiteRef.current = null;
+      }
       const message = err instanceof PicoHttpError ? err.message : null;
       // picoFetch may already have replaced an unsafe server message.
       setWebsiteError(teacherSafe(message === GENERIC_RETRY ? null : message, WEBSITE_OPEN_FAILED));
     }
   };
 
-  const matchOfficeArtifact = (intent: OfficeOpenIntent) => {
+  const matchOfficeArtifact = (intent: OfficeOpenIntent, artifactId?: string) => {
+    if (artifactId) {
+      return artifacts.find((item) => item.id === artifactId);
+    }
     const want = (intent.filename || '').trim().toLowerCase();
     return artifacts.find((item) => {
       const name = item.name || '';
@@ -681,32 +646,26 @@ export default function ResultPanel({
     });
   };
 
-  const openOfficeInPane = async (intent: OfficeOpenIntent, source: 'manual' | 'auto') => {
-    const match = matchOfficeArtifact(intent);
+  const openOfficeInPane = async (intent: OfficeOpenIntent, artifactId?: string) => {
+    const match = matchOfficeArtifact(intent, artifactId);
     if (!match) {
       setWebsiteError('没有可打开的文件。请先生成或上传，再点结果区打开。');
       return;
     }
-    await openArtifact(match, source);
+    await openArtifact(match);
   };
 
   useEffect(() => {
     const office = latestUserOpenOfficeIntent(messages);
     const site = latestUserOpenWebsiteIntent(messages);
-    if (hasExplicitPreview()) {
-      return;
-    }
     if (office) {
-      if (officeBox) {
-        return;
-      }
       const match = matchOfficeArtifact(office);
       if (match) {
         if (openedOfficeRef.current === match.id) {
           return;
         }
         openedOfficeRef.current = match.id;
-        void openArtifact(match, 'auto');
+        void openOfficeInPane(office);
         return;
       }
       // 「打开一个测试word」fires before generate finishes. Wait — do not
@@ -715,7 +674,7 @@ export default function ResultPanel({
       if (runBusy || artifacts.length === 0) {
         return;
       }
-      void openOfficeInPane(office, 'auto');
+      void openOfficeInPane(office);
       return;
     }
     const userMessage = site
@@ -747,7 +706,7 @@ export default function ResultPanel({
     );
     // Intent is derived from the latest user turn; reopen when the file lands.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, ledgerSandbox, artifacts, run?.status, runId, officeBox?.seq]);
+  }, [messages, ledgerSandbox, artifacts, run?.status]);
 
   const readArtifactBlob = async (artifact: ArtifactItem, download: boolean): Promise<Blob> => {
     // Binary artifacts always fetch bytes from the content API (bytes-safe).
@@ -776,20 +735,12 @@ export default function ResultPanel({
     }
   };
 
-  const applyBlobPreview = async (artifact: ArtifactItem, blob: Blob, requestId: number) => {
-    const isCurrent = () => openRequestIdRef.current === requestId;
-    if (!isCurrent()) {
-      return;
-    }
+  const applyBlobPreview = async (artifact: ArtifactItem, blob: Blob) => {
     const kind = classifyArtifactPreview(artifact.name, artifact.kindLabel, blob.type);
     setPreviewTitle(artifact.name || '产物预览');
     setPreviewArtifactId(artifact.id);
     if (kind === 'html' || isHtmlArtifact(artifact) || /text\/html/i.test(blob.type || '')) {
-      const text = await readBlobText(blob, artifact.body);
-      if (!isCurrent()) {
-        return;
-      }
-      setPreviewHtml(text);
+      setPreviewHtml(await readBlobText(blob, artifact.body));
       setView('overview');
       return;
     }
@@ -816,9 +767,6 @@ export default function ResultPanel({
           const htmlBlob = await getPicoArtifactContent(artifact.id, false, { preview: true });
           const ctype = (htmlBlob.type || '').toLowerCase();
           const text = await readBlobText(htmlBlob);
-          if (!isCurrent()) {
-            return;
-          }
           const looksHtml =
             /text\/html/.test(ctype) ||
             text.includes('<html') ||
@@ -830,33 +778,16 @@ export default function ResultPanel({
             setWebsiteError(null);
             return;
           }
-        } catch (error) {
-          // The content API also rejects invalid OOXML on download. Only preview
-          // rendering and legacy conversion failures leave a downloadable original.
-          const conversionFailed =
-            error instanceof Error &&
-            error.message.startsWith('pico 415:') &&
-            (error.message.includes('无法展开这份 Office 文件的内容框') ||
-              /\.(doc|xls|ppt)$/i.test(artifact.name));
-          if (!conversionFailed) {
-            throw error;
-          }
+        } catch {
+          /* fall through to honest copy */
         }
       }
-      if (!isCurrent()) {
-        return;
-      }
-      explicitPreviewRef.current = false;
       setPreviewOffice(OFFICE_NO_PREVIEW_COPY);
       setView('overview');
       return;
     }
-    if (kind === 'text' || isCodeOnlyArtifact(detectArtifactTypeFromFile({ filename: artifact.name }))) {
-      const text = await readBlobText(blob, artifact.body);
-      if (!isCurrent()) {
-        return;
-      }
-      setPreviewText(text);
+    if (kind === 'text' || (blob.size <= 512_000 && kind !== 'download')) {
+      setPreviewText(await readBlobText(blob, artifact.body));
       setView('overview');
       return;
     }
@@ -867,14 +798,11 @@ export default function ResultPanel({
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
-    explicitPreviewRef.current = false;
     setArtifactError('无法在线预览该类型产物，已改为下载');
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
   };
 
-  const openArtifact = async (artifact: ArtifactItem, source: 'manual' | 'auto') => {
-    explicitPreviewRef.current = source === 'manual';
-    const requestId = ++openRequestIdRef.current;
+  const openArtifact = async (artifact: ArtifactItem) => {
     dismissOverlayMenus();
     setArtifactAction({ id: artifact.id, type: 'open' });
     setArtifactError(null);
@@ -888,7 +816,6 @@ export default function ResultPanel({
         }
         const parsed = new URL(url);
         if (parsed.origin !== window.location.origin) {
-          explicitPreviewRef.current = false;
           await openWebsiteInPane(url);
           return;
         }
@@ -896,57 +823,62 @@ export default function ResultPanel({
         if (!response.ok) {
           throw new Error(`pico ${response.status}: artifact preview`);
         }
-        if (openRequestIdRef.current !== requestId) {
-          return;
-        }
-        await applyBlobPreview(artifact, await response.blob(), requestId);
+        await applyBlobPreview(artifact, await response.blob());
         return;
       }
       const kind = classifyArtifactPreview(artifact.name, artifact.kindLabel);
       if (artifact.picoArtifact && (kind === 'office' || isOfficeArtifact(artifact))) {
-        await applyBlobPreview(artifact, new Blob(), requestId);
+        await applyBlobPreview(artifact, new Blob());
         return;
       }
       const blob = await readArtifactBlob(artifact, false);
-      await applyBlobPreview(artifact, blob, requestId);
+      await applyBlobPreview(artifact, blob);
     } catch (openError) {
-      if (openRequestIdRef.current === requestId) {
-        explicitPreviewRef.current = false;
-        setArtifactError(artifactActionError('open', openError));
-      }
+      setArtifactError(artifactActionError('open', openError));
     } finally {
-      if (openRequestIdRef.current === requestId) {
-        setArtifactAction(null);
-      }
+      setArtifactAction((current) =>
+        current?.id === artifact.id && current.type === 'open' ? null : current,
+      );
     }
   };
 
+  const links = usePicoArtifactLinkContext();
   useEffect(() => {
     const consume = () => {
       const pending = peekPendingPreviewId();
       if (!pending) {
         return;
       }
-      const match = artifacts.find((item) => item.id === pending);
+      let match = artifacts.find((item) => item.id === pending);
+      // A same-name extraction or an older active task may own the visible chip.
+      // Reply links also address originals in the conversation by their exact ID.
+      if (!match && links) {
+        for (const file of links.byFilename.values()) {
+          if (file.id === pending) {
+            match = picoArtifactItem(file);
+            break;
+          }
+        }
+      }
       if (!match) {
         return;
       }
       takePendingPreviewId();
-      void openArtifact(match, 'manual');
+      const code = isCodeOnlyArtifact(detectArtifactTypeFromFile({ filename: match.name }));
+      void openArtifact(code ? { ...match, kindLabel: 'text' } : match);
     };
     consume();
     window.addEventListener(PICO_PENDING_PREVIEW_EVENT, consume);
     return () => window.removeEventListener(PICO_PENDING_PREVIEW_EVENT, consume);
     // Strip stashes an id then opens this panel; consume once the file list is ready.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [artifacts]);
+  }, [artifacts, links]);
 
   useEffect(() => {
-    if (!officeBox || officeBox.seq <= lastOfficeSeq.current) {
+    if (!officeBox?.artifactId) {
       return;
     }
-    lastOfficeSeq.current = officeBox.seq;
-    if (hasExplicitPreview()) {
+    if (openedOfficeRef.current === officeBox.artifactId) {
       return;
     }
     const match =
@@ -960,10 +892,11 @@ export default function ResultPanel({
         picoArtifact: true,
         contentEncoding: 'base64',
       } satisfies ArtifactItem);
-    void openArtifact(match, 'auto');
+    openedOfficeRef.current = officeBox.artifactId;
+    void openArtifact(match);
     // Agent open lands in the 沙箱 pane as a content box, not a screenshot session.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [officeBox, artifacts, ledgerConversationId, runId]);
+  }, [officeBox?.artifactId, artifacts]);
 
   const downloadArtifact = async (artifact: ArtifactItem) => {
     dismissOverlayMenus();
@@ -1151,10 +1084,7 @@ export default function ResultPanel({
                 <button
                   type="button"
                   className="text-[11px] text-[#6b6b6b] underline"
-                  onClick={() => {
-                    explicitPreviewRef.current = false;
-                    clearFilePreview();
-                  }}
+                  onClick={clearFilePreview}
                 >
                   关闭预览
                 </button>
@@ -1421,7 +1351,7 @@ export default function ResultPanel({
                         type="button"
                         data-testid="artifact-open-button"
                         className="h-9 rounded-lg border border-black/[0.08] bg-white px-3 text-[12px] font-medium text-[#3d3d3d] hover:bg-[#f7f7f7] disabled:cursor-not-allowed disabled:opacity-60 dark:border-border-light dark:bg-surface-secondary dark:text-text-primary"
-                        onClick={() => void openArtifact(a, 'manual')}
+                        onClick={() => void openArtifact(a)}
                         disabled={artifactAction !== null}
                         aria-busy={
                           artifactAction?.id === a.id && artifactAction.type === 'open'
@@ -1497,10 +1427,10 @@ export default function ResultPanel({
                     return;
                   }
                   if (kind && kind !== 'browser' && kind !== 'files') {
-                    void openOfficeInPane(
-                      { kind: kind as OfficeOpenIntent['kind'], filename: sandboxSession.title },
-                      'manual',
-                    );
+                    void openOfficeInPane({
+                      kind: kind as OfficeOpenIntent['kind'],
+                      filename: sandboxSession.title,
+                    });
                     return;
                   }
                   if (url) {
@@ -1510,19 +1440,14 @@ export default function ResultPanel({
                 onOpenOfficeFile={(filename) => {
                   const match = artifacts.find((item) => item.name === filename);
                   if (match) {
-                    void openArtifact(match, 'manual');
+                    void openArtifact(match);
                     return;
                   }
-                  // The conversation/run layout effect and every new preview invalidate this lookup.
-                  explicitPreviewRef.current = true;
-                  const requestId = ++openRequestIdRef.current;
                   void (async () => {
                     try {
                       const meta = await openPicoSandboxDocument({ filename });
-                      if (requestId !== openRequestIdRef.current) return;
                       const aid = String(meta.artifact_id || '').trim();
                       if (!aid) {
-                        explicitPreviewRef.current = false;
                         setWebsiteError('没有可打开的文件。请先生成或上传，再点结果区打开。');
                         return;
                       }
@@ -1534,12 +1459,9 @@ export default function ResultPanel({
                         kind: 'file',
                         picoArtifact: true,
                         contentEncoding: 'base64',
-                      }, 'manual');
+                      });
                     } catch {
-                      if (requestId === openRequestIdRef.current) {
-                        explicitPreviewRef.current = false;
-                        setWebsiteError('打开文档失败，请稍后重试');
-                      }
+                      setWebsiteError('打开文档失败，请稍后重试');
                     }
                   })();
                 }}

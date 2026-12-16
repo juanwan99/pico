@@ -19,7 +19,8 @@ function findArtifact(text: string, byFilename: ReadonlyMap<string, PicoArtifact
     (part, i) =>
       (i > 0 && !part) ||
       byFilename.has(part) ||
-      /[\s,，、;；：]/.test(part) ||
+      // A command or description before the workspace path is not part of its name.
+      (i === 0 && /[\s：](?:outputs|\.{1,2})$/.test(part)) ||
       // A preceding filename can be absent from this conversation.
       /[^.]\.[a-z][a-z0-9]*$/.test(part),
   );

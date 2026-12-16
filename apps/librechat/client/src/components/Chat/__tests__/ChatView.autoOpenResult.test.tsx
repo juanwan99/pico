@@ -5,11 +5,15 @@ import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
 import type { PicoArtifact, PicoRun, PicoRunEvent } from '~/data-provider/pico/api';
 import { ensurePendingConvoId, peekPendingConvoId } from '~/utils/picoPendingConvo';
+import { conversationFiles } from '~/utils/picoLatestArtifacts';
+import { peekPendingPreviewId } from '~/utils/picoOpenInPane';
 
+const mockArtifactLinkCallbacks: Array<(id: string) => void> = [];
 let mockChatConvoId: string | undefined;
 let mockMessages: TMessage[] = [];
 let mockLedgerEvents: PicoRunEvent[] = [];
 let mockLedgerArtifacts: PicoArtifact[] = [];
+let mockByFilename = conversationFiles([]).byFilename;
 let mockRun: PicoRun | null = null;
 let mockSubmission: {
   conversation: { conversationId: string | null };
@@ -80,13 +84,13 @@ jest.mock('~/hooks/Pico/usePicoTaskLedger', () => ({
     task: null,
     run: mockRun,
     events: mockLedgerEvents,
-    ...mockLedgerFiles,
+    artifacts: mockLedgerArtifacts,
+    byFilename: mockByFilename,
     statusLabel: null,
     processHint: null,
     loading: false,
     error: null,
     refresh: jest.fn(),
-    confirmFirstTurn: mockConfirmFirstTurn,
     cancelling: false,
     cancelRun: jest.fn(),
     rerunning: false,
@@ -201,6 +205,7 @@ describe('ChatView auto-open result panel (#1495)', () => {
     mockMessages = [];
     mockLedgerEvents = [];
     mockLedgerArtifacts = [];
+    mockByFilename = conversationFiles([]).byFilename;
     sessionStorage.clear();
     mockSubmitting = false;
     mockRun = null;
@@ -420,7 +425,9 @@ describe('ChatView auto-open result panel (#1495)', () => {
     mockChatConvoId = firstId;
     mockMessages = [userTurn];
     mockLedgerEvents = [];
-    mockLedgerFiles = conversationFiles([{ id: 'art-1', kind: 'doc', title: '回复摘要' }]);
+    mockLedgerArtifacts = [
+      { id: 'art-1', kind: 'doc', title: '回复摘要' } as PicoArtifact,
+    ];
 
     renderChat(mockChatConvoId);
     expect(screen.queryByTestId('result-panel-stub')).not.toBeInTheDocument();
@@ -428,12 +435,14 @@ describe('ChatView auto-open result panel (#1495)', () => {
 
   it('opens a closed compact result panel with the latest file ID from the reply', () => {
     mockCompact = true;
-    mockRouteConvoId = userTurn.conversationId ?? undefined;
+    mockChatConvoId = firstId;
     mockMessages = [userTurn];
-    mockLedgerFiles = conversationFiles(
+    const files = conversationFiles(
       ['v3', 'v2', 'v1'].map((id) => ({ id, title: '课表.xlsx', kind: 'xlsx' })),
     );
-    render(<ChatView />);
+    mockLedgerArtifacts = files.artifacts;
+    mockByFilename = files.byFilename;
+    renderChat(firstId);
     expect(screen.queryByTestId('result-panel-stub')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: '课表.xlsx' }));
     expect(peekPendingPreviewId()).toBe('v3');
@@ -441,20 +450,15 @@ describe('ChatView auto-open result panel (#1495)', () => {
   });
 
   it('keeps the artifact link open callback stable across ChatView renders', () => {
-    mockRouteConvoId = '8d2dfc97-a368-4b85-aa54-104f098600c2';
-    mockChatConvoId = '8d2dfc97-a368-4b85-aa54-104f098600c2';
-    mockMessages = [userTurn];
-    mockLedgerEvents = [];
-    mockLedgerFiles = conversationFiles([]);
+    mockChatConvoId = otherId;
+    mockMessages = [{ ...userTurn, conversationId: otherId }];
     mockArtifactLinkCallbacks.length = 0;
-
-    const { rerender } = render(<ChatView index={0} />);
-    expect(mockArtifactLinkCallbacks.length).toBeGreaterThan(0);
+    renderChat(otherId);
     const first = mockArtifactLinkCallbacks.at(-1);
-
+    expect(first).toEqual(expect.any(Function));
     mockArtifactLinkCallbacks.length = 0;
-    rerender(<ChatView index={1} />);
-    expect(mockArtifactLinkCallbacks.length).toBeGreaterThan(0);
+    mockSubmitting = true;
+    fireEvent.click(screen.getByText('会话 B'));
     expect(mockArtifactLinkCallbacks.at(-1)).toBe(first);
   });
 });

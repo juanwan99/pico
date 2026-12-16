@@ -54,6 +54,19 @@ it('keeps the newest plan ahead of a same-name file from an older run', () => {
   expect(conversationFiles([upload, plan]).byFilename.get(upload.title)).toBe(upload);
 });
 
+it('keeps every display chip in main order and excludes sidecars only from links', () => {
+  const items = [
+    { id: 'plan', kind: 'plan', title: '计划.md' },
+    { id: 'old', kind: 'md', title: '计划.md' },
+    { id: 'text', kind: 'kb_text', title: '资料.pdf' },
+    { id: 'excerpt', kind: 'edu_excerpt', title: '摘要.json' },
+    { id: 'pdf', kind: 'pdf', title: '资料.pdf' },
+  ];
+  const files = conversationFiles(items);
+  expect(files.artifacts).toEqual(latestArtifactsByFilename(items));
+  expect([...files.byFilename.values()]).toEqual([items[4]]);
+});
+
 describe('latestArtifactsByFilename', () => {
   it('keeps the newest chip when the same filename repeats', () => {
     const out = latestArtifactsByFilename([
