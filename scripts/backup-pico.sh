@@ -5,6 +5,7 @@
 #   backup-pico.sh drill-local  restore the newest local backup (also accepts --corrupt)
 #   backup-pico.sh run     dump, upload, verify sizes, then clean local or keep failed uploads
 #   backup-pico.sh drill   pull the newest backup and restore it into throwaway containers
+#                          (both drills require --allow-daytime from 06:00 to 22:00 Beijing time)
 #                          (--corrupt flips one byte first: proves a bad backup is stopped;
 #                           CORRUPT_CAUGHT exits 0 and leaves the real drill status alone)
 #   backup-pico.sh watch   alert when the last good backup is older than STALE_HOURS (26)
@@ -326,12 +327,29 @@ latest_complete() {
 }
 
 cmd_drill() {
-  local source="$1" corrupt="${2:-}" latest dir img_api img_meili out n f part base api_container
-  local root_gb work_gb min_root min_work
+  local source="$1" latest dir img_api img_meili out n f part base api_container
+  local root_gb work_gb min_root min_work arg hour allow_daytime="" device disk io_limit
+  local -a limits
+  shift
+  for arg; do
+    case "$arg" in
+      --corrupt) CORRUPT=armed ;;
+      --allow-daytime) allow_daytime=1 ;;
+    esac
+  done
+  hour="$(TZ=Asia/Shanghai date +%H)"
+  if (( 10#$hour >= 6 && 10#$hour < 22 )); then
+    if [[ -z "$allow_daytime" ]]; then
+      log "$source: 北京时间 06:00–22:00 拒绝启动恢复演练，确需放行请加 --allow-daytime"
+      exit 1
+    fi
+    log "$source: --allow-daytime 放行白天恢复演练"
+  fi
   if [[ "$source" == drill-local ]]; then
     DRILL_STATUS="$LOG_DIR/pico-backup-local-drill-status.json"
   fi
-  [[ "$corrupt" == --corrupt ]] && CORRUPT=armed
+  ionice -c3 -p "$$" || drill_fail "ionice"
+  renice +10 -p "$$" >/dev/null || drill_fail "renice"
   mkdir -p "$WORK" || drill_fail "cannot create $WORK"
   resolve_api_container >/dev/null || drill_fail "no running pico-api container"
   min_root="${PICO_BACKUP_DRILL_MIN_ROOT_GB:-20}"
@@ -340,6 +358,13 @@ cmd_drill() {
   [[ "$root_gb" -ge "$min_root" ]] || drill_fail "/: available ${root_gb}GB < minimum ${min_root}GB"
   work_gb="$(df -BG --output=avail "$WORK" | tail -1 | tr -d '[:space:]G')" || drill_fail "df $WORK"
   [[ "$work_gb" -ge "$min_work" ]] || drill_fail "$WORK: available ${work_gb}GB < minimum ${min_work}GB"
+  # Docker's io.max needs the whole disk, even when WORK is on a partition.
+  device="$(findmnt -nr --nofsroot -o SOURCE -T "$WORK")" || drill_fail "findmnt $WORK"
+  disk="$(lsblk -snrpo NAME,TYPE "$device" | awk '$2 == "disk" {print $1}')" \
+    || drill_fail "lsblk $device for $WORK"
+  [[ -n "$disk" ]] || drill_fail "no disk for $WORK ($device)"
+  io_limit="$disk:${PICO_BACKUP_DRILL_IO_BPS:-40mb}"
+  limits=(--cpus "${PICO_BACKUP_DRILL_CPUS:-1}" --device-read-bps "$io_limit" --device-write-bps "$io_limit")
   if [[ "$source" == drill-local ]]; then
     latest="$(local_complete | sed -n '1p')" || drill_fail "list $LOCAL_DIR"
     [[ -n "$latest" ]] || drill_fail "no complete backup on $LOCAL_DIR"
@@ -363,7 +388,7 @@ cmd_drill() {
     cat "$base".part-* >"$base" || drill_fail "join $(basename "$base")"
     rm -f "$base".part-*
   done
-  if [[ "$corrupt" == --corrupt ]]; then
+  if [[ "$CORRUPT" == armed ]]; then
     # invert byte 1000 (a fixed value would be no change when the byte already held it)
     n="$(dd if="$dir/mongo.archive.gz" bs=1 skip=1000 count=1 status=none | od -An -tu1 | tr -d ' ')"
     printf "\\x$(printf %02x $((n ^ 255)))" | dd of="$dir/mongo.archive.gz" bs=1 seek=1000 conv=notrunc status=none
@@ -374,7 +399,7 @@ cmd_drill() {
   log "drill $latest: sha256 ok"
 
   mkdir -p "$dir/mongo-db"
-  docker run -d --rm --name pico-drill-mongo --network none \
+  docker run -d --rm --name pico-drill-mongo --network none "${limits[@]}" \
     -v "$dir/mongo-db:/data/db" --user "$(id -u):$(id -g)" mongo:7 >/dev/null || drill_fail "start mongo"
   for _ in $(seq 1 30); do
     docker exec pico-drill-mongo mongosh --quiet --eval 'db.runCommand({ping:1}).ok' 2>/dev/null | grep -qx 1 && break
@@ -408,13 +433,13 @@ raise SystemExit(0 if qc == "ok" and runs > 0 else 1)')" || drill_fail "pico.db:
 
   img_meili="$(docker inspect -f '{{.Config.Image}}' "$MEILI")"
   mkdir -p "$dir/meili-db"
-  docker run -d --rm --name pico-drill-meili --network none -v "$dir/meili.dump:/d.dump:ro" \
-    -v "$dir/meili-db:/meili_data" --user "$(id -u):$(id -g)" \
+  docker run -d --rm --name pico-drill-meili --network none "${limits[@]}" \
+    -v "$dir/meili.dump:/d.dump:ro" -v "$dir/meili-db:/meili_data" --user "$(id -u):$(id -g)" \
     "$img_meili" meilisearch --import-dump /d.dump --db-path /meili_data/db --master-key drill-only-key >/dev/null \
     || drill_fail "start meili"
   out=""
-  # 72k documents took 9 min to import on 10-15; leave room for growth (30 min).
-  for _ in $(seq 1 600); do
+  # Allow 90 minutes for import under the CPU and disk limits.
+  for _ in $(seq 1 1800); do
     out="$(docker exec pico-drill-meili sh -c 'wget -qO- http://127.0.0.1:7700/health' 2>/dev/null)" || true
     [[ "$out" == *available* ]] && break
     sleep 3
@@ -470,8 +495,8 @@ PY
 
 case "${1:-}" in
   run|run-local) exec >>"$LOG_DIR/pico-backup.log" 2>&1; cmd_run "$1" ;;
-  drill|drill-local) exec >>"$LOG_DIR/pico-backup.log" 2>&1; cmd_drill "$1" "${2:-}" ;;
+  drill|drill-local) exec >>"$LOG_DIR/pico-backup.log" 2>&1; cmd_drill "$@" ;;
   watch) exec >>"$LOG_DIR/pico-backup.log" 2>&1; cmd_watch ;;
-  *) echo "usage: $0 run|run-local|drill [--corrupt]|drill-local [--corrupt]|watch" >&2; exit 2 ;;
+  *) echo "usage: $0 run|run-local|drill [--allow-daytime] [--corrupt]|drill-local [--allow-daytime] [--corrupt]|watch" >&2; exit 2 ;;
 esac
 exit "$log_rc"
