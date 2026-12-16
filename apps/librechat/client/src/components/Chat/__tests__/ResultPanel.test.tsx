@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
 import type { TMessage } from 'librechat-data-provider';
@@ -1313,6 +1313,78 @@ describe('ResultPanel sandbox web pane', () => {
         expect(streamIds()).toEqual([expired.session_id, newId]);
       },
     );
+
+    it.each(['success', 'failure'])(
+      'keeps the new same-host AI session after a late shortcut %s',
+      async (outcome) => {
+        const expired = { ...oldDesk, session_id: `sbox_expired_race_${outcome}` };
+        const url = 'https://example.com/next';
+        const next = { ...shortcut, messageId: `race-${outcome}`, text: `打开 ${url}` };
+        const messages = [shortcut, next];
+        const nextRun = { ...run(), id: 'run-2', status: 'running' };
+        const aiEvents = ledger({ ...newDesk, url }).map((event) => ({
+          ...event,
+          run_id: nextRun.id,
+        }));
+        const pending = Promise.withResolvers<typeof oldDesk>();
+        jest.mocked(openPicoSandboxBrowser).mockReturnValueOnce(pending.promise);
+        jest
+          .mocked(getPicoSandboxSession)
+          .mockRejectedValueOnce(new PicoHttpError('找不到该隔离会话', 0, 404));
+        const { rerender } = render(
+          panel([shortcut], ledger(expired), shortcut.conversationId, run()),
+        );
+        expect(await screen.findByText('沙箱已关闭')).toBeVisible();
+        rerender(panel(messages, ledger(expired), shortcut.conversationId, nextRun));
+        expect(openPicoSandboxBrowser).toHaveBeenCalledWith(url);
+        rerender(panel(messages, aiEvents, shortcut.conversationId, nextRun));
+        expect(await screen.findByTestId('sandbox-web-viewport')).toHaveAttribute(
+          'data-session-id',
+          newId,
+        );
+
+        await act(async () => {
+          if (outcome === 'success') {
+            pending.resolve({ session_id: 'sbox_slow_shortcut', url });
+          } else {
+            pending.reject(new PicoHttpError('沙箱已满', 0, 429));
+          }
+        });
+        expect(screen.getByTestId('sandbox-web-viewport')).toHaveAttribute(
+          'data-session-id',
+          newId,
+        );
+        expect(streamIds()).toEqual([expired.session_id, newId]);
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      },
+    );
+
+    it('keeps the other conversation empty when the original shortcut returns', async () => {
+      const pending = Promise.withResolvers<typeof oldDesk>();
+      jest.mocked(openPicoSandboxBrowser).mockReturnValueOnce(pending.promise);
+      const { rerender } = render(panel([{ ...shortcut, messageId: 'late-before-navigation' }]));
+      expect(openPicoSandboxBrowser).toHaveBeenCalledWith(oldDesk.url);
+      rerender(panel([], [], 'another-conversation'));
+      await act(async () => pending.resolve(oldDesk));
+      expect(screen.getByTestId('sandbox-empty')).toBeVisible();
+      expect(streamIds()).toEqual([]);
+    });
+
+    it('keeps a newer shortcut when the previous shortcut returns last', async () => {
+      const pending = Promise.withResolvers<typeof oldDesk>();
+      jest
+        .mocked(openPicoSandboxBrowser)
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce(newDesk);
+      const first = { ...shortcut, messageId: 'late-before-new-shortcut' };
+      const next = { ...shortcut, messageId: 'newer-shortcut', text: `打开 ${newDesk.url}` };
+      const { rerender } = render(panel([first]));
+      rerender(panel([first, next]));
+      expect(await screen.findByTestId('sandbox-web-viewport')).toBeVisible();
+      await act(async () => pending.resolve(oldDesk));
+      expect(screen.getByTestId('sandbox-web-viewport')).toHaveAttribute('data-session-id', newId);
+      expect(streamIds()).toEqual([newId]);
+    });
 
     it('opens the same URL again for a new message after the previous shortcut expired', async () => {
       const expired = { ...oldDesk, session_id: 'sbox_expired_same_url' };

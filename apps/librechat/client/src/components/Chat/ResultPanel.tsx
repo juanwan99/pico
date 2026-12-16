@@ -584,8 +584,14 @@ export default function ResultPanel({
     setWebsiteError(null);
     clearFilePreview();
     setView('web');
+    const ledgerIdAtOpen = lastRunSandboxIdRef.current;
+    const request = attempt?.request ?? openPicoSandboxBrowser(url);
+    // A new ledger session or a newer shortcut owns the pane even if this request finishes last.
+    const shortcutSuperseded = () =>
+      message &&
+      (lastRunSandboxIdRef.current !== ledgerIdAtOpen ||
+        autoWebsiteAttemptRef.current?.request !== request);
     try {
-      const request = attempt?.request ?? openPicoSandboxBrowser(url);
       if (key) {
         if (!attempt) {
           attempt = { url, request };
@@ -600,6 +606,9 @@ export default function ResultPanel({
         autoWebsiteAttemptRef.current.request = request;
       }
       const meta = await request;
+      if (shortcutSuperseded()) {
+        return;
+      }
       const sessionId = String(meta.session_id || '').trim();
       if (!sessionId.startsWith('sbox_')) {
         throw new Error(WEBSITE_OPEN_FAILED);
@@ -612,6 +621,9 @@ export default function ResultPanel({
         kind: String(meta.kind || 'browser'),
       });
     } catch (err) {
+      if (shortcutSuperseded()) {
+        return;
+      }
       if (openedWebsiteRef.current === url) {
         openedWebsiteRef.current = null;
       }
