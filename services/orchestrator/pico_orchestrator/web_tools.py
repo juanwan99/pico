@@ -27,7 +27,7 @@ import httpx
 from pico_orchestrator.brain_ha import one_shot_model
 from pico_orchestrator.gateway import Principal, ToolError
 from pico_orchestrator.provider import resolve_provider
-from pico_orchestrator.usage_hook import emit_search_usage
+from pico_orchestrator.usage_hook import emit_search_usage, is_search_tool
 from pico_orchestrator.web_guard import (
     assert_public_http_url,
     parse_public_http_url,
@@ -735,17 +735,9 @@ async def web_fetch_handler(principal: Principal, args: dict[str, Any]) -> dict[
         raise last_error from None
 
 
-def teacher_sources_footer(tool_results: list[tuple[str, dict[str, Any]]] | None) -> str:
-    """Append visible sources (or honest 未检索) when search/fetch ran."""
-    hits = [
-        (name, payload)
-        for name, payload in (tool_results or [])
-        if name in {"web_search", "web_fetch"} and isinstance(payload, dict)
-    ]
-    if not hits:
-        return ""
+def _clean_web_sources(hits: list[dict[str, Any]]) -> list[dict[str, str]]:
     sources: list[dict[str, str]] = []
-    for _name, payload in hits:
+    for payload in hits:
         for item in payload.get("sources") or []:
             if not isinstance(item, dict):
                 continue
@@ -756,10 +748,31 @@ def teacher_sources_footer(tool_results: list[tuple[str, dict[str, Any]]] | None
             )
             if cleaned:
                 sources.append(cleaned)
-    sources = _dedupe_sources(sources)
+    return _dedupe_sources(sources)
+
+
+def collect_web_hits(events: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Aggregate this run's ordered search.sources events, excluding knowledge-base hits."""
+    hits = [row for row in events if is_search_tool(row["tool"])]
+    if not hits:
+        return None
+    sources = _clean_web_sources([row for row in hits if row["retrieved"]])
     if sources:
-        return _teacher_sources_md(sources, honest_miss=False)
-    return "未检索到可用来源"
+        return {"retrieved": True, "sources": sources}
+    message = next((row["message"] for row in reversed(hits) if row.get("message")), "")
+    return {"retrieved": False, "sources": [], "message": message}
+
+
+def teacher_sources_footer(tool_results: list[tuple[str, dict[str, Any]]] | None) -> str:
+    """Append visible sources (or honest 未检索) when search/fetch ran."""
+    hits = [
+        payload
+        for name, payload in (tool_results or [])
+        if is_search_tool(name) and isinstance(payload, dict)
+    ]
+    if not hits:
+        return ""
+    return _teacher_sources_md(_clean_web_sources(hits), honest_miss=False)
 
 
 def attach_teacher_sources(
