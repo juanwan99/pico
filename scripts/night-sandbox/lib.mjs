@@ -313,3 +313,41 @@ export async function limitedSandboxLink(base) {
     },
   };
 }
+
+/** Use the deep-eval browser's CDP tap and SSE parser on the page's own XHRs. */
+export async function observeSse(page, origin) {
+  const { loadSse } = await import('../pico_deep_eval_browser.mjs');
+  const { SSE } = await loadSse();
+  const cdp = await page.context().newCDPSession(page);
+  const streams = new Map();
+  cdp.on('Network.responseReceived', ({ requestId, type, response }) => {
+    const url = new URL(response.url);
+    if (type !== 'XHR' || url.origin !== origin || response.mimeType !== 'text/event-stream') return;
+    const buffered = cdp.send('Network.streamResourceContent', { requestId })
+      .catch(error => ({ error }));
+    streams.set(requestId, { path: url.pathname, type: response.mimeType, buffered, chunks: [] });
+  });
+  cdp.on('Network.dataReceived', ({ requestId, data }) => {
+    if (data) streams.get(requestId)?.chunks.push(Buffer.from(data, 'base64'));
+  });
+  await cdp.send('Network.enable');
+  return {
+    async events(matches) {
+      const events = [];
+      for (const stream of streams.values()) {
+        if (!matches(stream.path, stream.type)) continue;
+        const { bufferedData, error } = await stream.buffered;
+        if (error) throw error;
+        const parser = new SSE(origin + stream.path, { start: false });
+        parser.dispatchEvent = event => {
+          if (event?.data?.startsWith('{')) events.push(JSON.parse(event.data));
+        };
+        const data = [Buffer.from(bufferedData, 'base64'), ...stream.chunks];
+        parser.xhr = { status: 200, responseText: Buffer.concat(data).toString('utf8') };
+        parser._onStreamLoaded();
+      }
+      return events;
+    },
+    close: () => cdp.detach(),
+  };
+}

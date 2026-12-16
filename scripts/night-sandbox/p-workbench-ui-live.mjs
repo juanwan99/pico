@@ -1,19 +1,21 @@
 #!/usr/bin/env node
 /** #1733 · one dedicated drill teacher, one browser, one short prompt. */
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { sanitizeHar } from '../pico_deep_eval_browser_lib.mjs';
 import {
-  ROOT, eduPassword, gotoRetry, loadPlaywright, loginWithEdu, messageInput, shot, writeJson,
+  ROOT, eduPassword, ensureDir, gotoRetry, loadPlaywright, loginWithEdu, messageInput, observeSse, shot, writeJson,
 } from './lib.mjs';
 
 const usage = 'node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url <工作台地址> --edu-login <drill.*> --edu-school <建校演练校 id> [--out <目录>]';
 const homeInput = '#pico-wb-home-input';
-const prompt = '只回一个字：好';
+const prompt = '请按顺序写出十二生肖，用顿号分隔，只写名称。';
+export const uploadName = 'workbench.log';
 const routesDir = path.join(ROOT, 'apps/librechat/client/src/routes');
 const routeFile = name => readFileSync(path.join(routesDir, name), 'utf8');
 
@@ -47,14 +49,13 @@ export function checkRoute(expected, actual, visible) {
   return visible && actual === (expected === '/more/files' ? '/c/new' : expected);
 }
 
-// #1688: style/pico-workbench.css:3 imports upstream style.css (Tailwind:1–3)
-// before these light theme overrides. Values resolved from style/pico-tokens.css.
+// style/pico-workbench.css:2–3 imports tokens then upstream style.css:3 (@tailwind utilities).
+// AssistantPage.tsx:144,126 applies these equal-specificity utilities over the token defaults.
+const badge = '.pico-card .pico-icon-medallion.size-12';
 export const styles = [
-  { selector: '#root', property: 'backgroundColor', value: 'rgb(245, 244, 250)' }, // :8, shell :8
-  { selector: homeInput, property: 'lineHeight', value: '24.8px' }, // :36, body :105,109
-  { selector: homeInput, property: 'color', value: 'rgb(26, 27, 34)' }, // :37, ink :72
-  { selector: '.pico-wb-composer', property: 'borderTopColor', value: 'rgba(66, 133, 244, 0.16)' }, // :59
-  { selector: homeInput, pseudo: '::placeholder', property: 'color', value: 'rgb(154, 154, 154)' }, // :67 overrides :40
+  { selector: badge, property: 'width', value: '48px' }, // size-12 vs pico-tokens.css:398
+  { selector: badge, property: 'height', value: '48px' }, // size-12 vs pico-tokens.css:399
+  { selector: '.pico-panel svg.pico-icon', property: 'color', value: 'rgb(90, 93, 107)' }, // ink-2 vs :373
 ];
 
 export function matchesStyles(values) {
@@ -75,15 +76,28 @@ export function hasRawKey(text) {
   return /\bcom_[a-z0-9_]+/i.test(text);
 }
 
-// Linux abstract socket: per account across output directories, released on process exit.
-export async function acquireAccount(loginName) {
+// Linux abstract sockets release on process exit, including an interrupted run.
+async function acquireLock(key, label) {
   const lock = createServer();
   await new Promise((resolve, reject) => {
     lock.once('error', error => reject(new Error(error.code === 'EADDRINUSE'
-      ? '同一账号正在运行，不能并发。' : '账号锁启动失败。')));
-    lock.listen('\0pico-workbench-ui-' + loginName.toLowerCase(), resolve);
+      ? '同一' + label + '正在运行，不能并发。' : label + '锁启动失败。')));
+    lock.listen('\0pico-workbench-ui-' + key, resolve);
   });
   return lock;
+}
+
+export async function acquireAccount(loginName, out) {
+  ensureDir(out);
+  const key = createHash('sha256').update(realpathSync(out)).digest('hex');
+  const account = await acquireLock(loginName.toLowerCase(), '账号');
+  try {
+    const directory = await acquireLock('out-' + key, '输出目录');
+    return { close() { directory.close(); account.close(); } };
+  } catch (error) {
+    account.close();
+    throw error;
+  }
 }
 
 export function cleanReport(report, secrets) {
@@ -113,7 +127,13 @@ async function record(name, action, capture) {
 export async function runChecks(actions, capture, cleanup, errors = []) {
   const checks = [];
   for (const [name, action] of Object.entries(actions)) {
-    checks.push(await record(name, action, capture));
+    const row = await record(name, action, capture);
+    if (name === 'chatHeader') {
+      checks[0].chatHeader = row;
+      if (row.status === 'FAIL') checks[0].status = 'FAIL';
+    } else {
+      checks.push(row);
+    }
   }
   const report = { checks };
   try {
@@ -125,6 +145,9 @@ export async function runChecks(actions, capture, cleanup, errors = []) {
   if (errors.length) {
     checks[0].errors = errors;
     checks[0].status = 'FAIL';
+  }
+  for (const row of checks) {
+    if (row.rawKeyScreens?.length) row.status = 'FAIL';
   }
   report.exitCode = report.cleanup === 'PASS' && checks.every(row => row.status === 'PASS') ? 0 : 1;
   return report;
@@ -153,6 +176,13 @@ async function clickedResponse(page, method, pathname, click) {
   return response;
 }
 
+export async function checkRemoval(fileId, response) {
+  assert.ok(fileId);
+  assert.deepEqual(response.request().postDataJSON().files.map(file => file.file_id), [fileId]);
+  assert.equal(response.status(), 200);
+  assert.equal((await response.json()).message, 'Files deleted successfully');
+}
+
 async function composer(page, row, capture) {
   const form = page.getByTestId('pico-wb-home-composer');
   const input = await messageInput(page);
@@ -163,12 +193,12 @@ async function composer(page, row, capture) {
   const [picker] = await Promise.all([
     page.waitForEvent('filechooser'), form.getByTestId('composer-plus').click(),
   ]);
-  await clickedResponse(page, 'POST', /^\/api\/files$/, () =>
-    picker.setFiles({ name: 'workbench.txt', mimeType: 'text/plain', buffer: Buffer.from('Pico') }));
+  const upload = await clickedResponse(page, 'POST', /^\/api\/files$/, () =>
+    picker.setFiles({ name: uploadName, mimeType: 'text/plain', buffer: Buffer.from('Pico') }));
   const chip = form.getByTestId('composer-attached-file');
-  await chip.getByText('workbench.txt', { exact: true }).waitFor();
-  await chip.locator('.spinner').waitFor({ state: 'hidden' });
   try {
+    await chip.getByText(uploadName, { exact: true }).waitFor();
+    await chip.locator('.spinner').waitFor({ state: 'hidden' });
     row.step = 'paste';
     await input.focus();
     await input.press('End');
@@ -179,9 +209,13 @@ async function composer(page, row, capture) {
     await capture(row.attachment);
     row.step = 'remove-file';
   } finally {
-    await clickedResponse(page, 'DELETE', /^\/api\/files$/, () =>
+    const removed = await clickedResponse(page, 'DELETE', /^\/api\/files$/, () =>
       chip.getByRole('button', { name: '移除文件' }).click());
     await chip.waitFor({ state: 'hidden' });
+    const file = upload.headers()['content-type'].startsWith('text/event-stream')
+      ? JSON.parse((await upload.text()).match(/^event:data\nid:.*\ndata:(.+)$/m)[1])
+      : await upload.json();
+    await checkRemoval(file.file_id, removed);
   }
 
   row.step = 'limit';
@@ -227,16 +261,17 @@ async function routes(page, base, row, capture) {
       await landmark.or(page.getByTestId('login-button')).first().waitFor();
       const url = new URL(page.url());
       assert.ok(url.origin === base && checkRoute(link.path, url.pathname, await landmark.isVisible()));
-      if (link.path === '/c/new') {
+      if (link.path === '/assistants') {
         item.step = 'style';
-        item.computed = await page.evaluate(rules => rules.map(({ selector, property, pseudo }) =>
-          getComputedStyle(document.querySelector(selector), pseudo)[property]), styles);
+        item.computed = await page.evaluate(rules => rules.map(({ selector, property }) =>
+          getComputedStyle(document.querySelector(selector))[property]), styles);
         assert.ok(matchesStyles(item.computed));
       }
     }, capture);
     row.links.push(result);
   }
   assert.ok(new Set(row.links.map(item => item.path)).size >= 9);
+  assert.ok(row.links.some(item => item.computed));
   assert.ok(row.links.every(item => item.status === 'PASS'));
 }
 
@@ -261,15 +296,40 @@ export function isReplyStream(pathname, type, conversationId) {
   return pathname === '/api/agents/chat/stream/' + conversationId && /^text\/event-stream\b/.test(type);
 }
 
+export async function successfulSubmission(page, click, created) {
+  let id;
+  const isPost = req => req.method() === 'POST' && chatPost.test(new URL(req.url()).pathname);
+  const remember = req => {
+    if (isPost(req)) id ??= req.postDataJSON().clientRequestId;
+  };
+  page.on('request', remember);
+  try {
+    const [res] = await Promise.all([
+      page.waitForResponse(res => id && res.ok() && isPost(res.request()) &&
+        res.request().postDataJSON().clientRequestId === id, { timeout: 150000 }),
+      click(),
+    ]);
+    return await trackSubmission(res.request(), created);
+  } finally {
+    page.off('request', remember);
+  }
+}
+
+export function streamed(events, partial, answer) {
+  const end = events.findIndex(event => event.final === true);
+  return !!partial && partial !== answer && answer.startsWith(partial) && end > 0 &&
+    events.slice(0, end).some(event => event.event === 'on_message_delta' &&
+      [event.data?.delta?.content].flat().some(part => part?.type === 'text' && part.text));
+}
+
+export function messagesReplaced(previous, ids = Array.from(
+  document.querySelectorAll('.message-render'), node => node.id,
+)) {
+  return ids.length > 0 && ids.every(id => id && !previous.includes(id));
+}
+
 async function workbench(page, base, out, token, errors) {
   const created = new Set();
-  const streams = new Set();
-  page.on('response', response => {
-    const url = new URL(response.url());
-    if (url.origin === base && response.ok() && url.pathname.startsWith('/api/agents/chat/stream/')) {
-      streams.add(response);
-    }
-  });
   const rawKeys = [];
   const capture = async filename => {
     const text = await page.evaluate(() => [
@@ -287,27 +347,30 @@ async function workbench(page, base, out, token, errors) {
   const panel = page.getByTestId('result-panel');
   const toggle = page.getByTestId('result-panel-toggle');
   const reply = page.locator('.agent-turn .message-content').filter({ hasText: /\S/ }).last();
-  let before, current, answer, header;
+  let before, current;
+  const messageIds = () => page.locator('.message-render').evaluateAll(nodes => nodes.map(n => n.id));
+  async function baseline() {
+    await page.locator('.user-turn').filter({ hasText: prompt }).first().waitFor();
+    return { ids: await messageIds(), answers: await page.locator('.agent-turn .message-content').allInnerTexts() };
+  }
   const openChat = async id => {
+    const previous = await messageIds();
     await byId(id).getByTestId('convo-title').click();
     await page.waitForURL(base + '/c/' + id);
-    await page.locator('.message-render').first().waitFor();
+    await page.waitForFunction(messagesReplaced, previous);
   };
   async function openOther() {
     const other = items.filter({ hasNot: menu(current) }).first();
     const id = await other.getByTestId('convo-menu-trigger').getAttribute('id');
     await openChat(id.slice('conversation-menu-'.length));
   }
-  async function verifyReturn() {
+  async function verifyReturn(original) {
     await openChat(current);
-    await page.locator('.user-turn').filter({ hasText: prompt }).first().waitFor();
-    await reply.waitFor();
-    assert.equal(await reply.innerText(), answer);
+    assert.deepEqual(await baseline(), original);
   }
 
   const actions = {
-    async home(row) {
-      header = row;
+    async home() {
       await page.locator(homeInput).waitFor();
       assert.equal(new URL(page.url()).pathname, '/c/new');
       await page.locator('.pico-wb-landing h1').filter({ hasText: 'Pico，我帮你' }).waitFor();
@@ -326,7 +389,8 @@ async function workbench(page, base, out, token, errors) {
         await composer(page, row, capture);
       } finally {
         page.off('request', count);
-        for (const request of unexpected) await trackSubmission(request, created);
+        const attempts = await Promise.allSettled(unexpected.map(req => trackSubmission(req, created)));
+        assert.ok(attempts.every(result => result.status === 'fulfilled'));
       }
     },
     async stream(row) {
@@ -339,25 +403,36 @@ async function workbench(page, base, out, token, errors) {
       row.step = 'send';
       await page.getByTestId('new-chat-button').click();
       await page.locator(homeInput).fill(prompt);
-      const [submission] = await Promise.all([
-        page.waitForRequest(req => req.method() === 'POST' && chatPost.test(new URL(req.url()).pathname)),
-        page.getByTestId('send-button').click(),
-      ]);
-      current = await trackSubmission(submission, created);
-      row.step = 'stream';
-      const stop = page.getByTestId('task-stop-button');
-      await stop.waitFor();
-      await page.waitForURL(base + '/c/' + current);
-      header.chatHeader = await record('header', () =>
-        page.getByTestId('chat-header-column').waitFor(), capture);
-      row.step = 'finish';
-      await reply.waitFor({ timeout: 120000 });
-      await stop.waitFor({ state: 'hidden', timeout: 120000 });
-      await page.getByTestId('task-run-bar').getByText(/^已完成/).waitFor();
-      answer = await reply.innerText();
-      assert.ok([...streams].some(res => isReplyStream(
-        new URL(res.url()).pathname, res.headers()['content-type'], current)));
+      const monitor = await observeSse(page, base);
+      let first;
+      try {
+        // Start before clicking: a short reply can finish before Playwright reads the POST body.
+        first = await page.evaluateHandle(() => {
+          let partial = '';
+          const observer = new MutationObserver(() => {
+            const stop = document.querySelector('[data-testid="stop-generation-button"]');
+            const text = document.querySelector('.agent-turn .message-content');
+            if (stop?.checkVisibility() && text?.checkVisibility()) partial = text.innerText.trim();
+            if (partial) observer.disconnect();
+          });
+          observer.observe(document.body, { childList: true, characterData: true, subtree: true });
+          return { read: () => partial, close: () => observer.disconnect() };
+        });
+        current = await successfulSubmission(page, () => page.getByTestId('send-button').click(), created);
+        row.step = 'stream';
+        await page.waitForURL(base + '/c/' + current);
+        await reply.waitFor({ timeout: 120000 });
+        row.step = 'finish';
+        await page.getByTestId('stop-generation-button').waitFor({ state: 'hidden', timeout: 120000 });
+        await page.getByTestId('task-stop-button').waitFor({ state: 'hidden' });
+        await page.getByTestId('task-run-bar').getByText(/^已完成/).waitFor();
+        const events = await monitor.events((url, type) => isReplyStream(url, type, current));
+        assert.ok(streamed(events, await first.evaluate(value => value.read()), (await reply.innerText()).trim()));
+      } finally {
+        await Promise.all([monitor.close(), first?.evaluate(value => value.close())]);
+      }
     },
+    chatHeader: () => page.getByTestId('chat-header-column').waitFor(),
     async sidebar(row) {
       assert.ok(current);
       await byId(current).locator('[aria-current="page"]').waitFor();
@@ -367,11 +442,13 @@ async function workbench(page, base, out, token, errors) {
         assert.equal(await items.count(), 1);
         return;
       }
+      const original = await baseline();
       await openOther();
-      await verifyReturn();
+      await verifyReturn(original);
     },
     async reset(row) {
       assert.ok(current);
+      const original = await baseline();
       // A may have artifacts which auto-open its own rail. B is our plain-text chat.
       if (before.history === 'empty') {
         row.step = 'copy';
@@ -383,6 +460,7 @@ async function workbench(page, base, out, token, errors) {
         assert.ok(id && id !== current);
         created.add(id);
         await page.waitForURL(base + '/c/' + id);
+        await page.waitForFunction(messagesReplaced, original.ids);
         await byId(id).locator('[aria-current="page"]').waitFor();
       } else {
         await openOther();
@@ -395,7 +473,7 @@ async function workbench(page, base, out, token, errors) {
       row.expanded = 'expanded.png';
       await capture(row.expanded);
       row.step = 'reset';
-      await verifyReturn();
+      await verifyReturn(original);
       await toggle.waitFor();
       assert.ok(!await panel.isVisible());
     },
@@ -403,17 +481,10 @@ async function workbench(page, base, out, token, errors) {
     routes: row => routes(page, base, row, capture),
     async copy(row) {
       row.rawKeyScreens = rawKeys;
-      assert.equal(rawKeys.length, 0);
     },
   };
-  const result = await runChecks(actions, capture,
+  return runChecks(actions, capture,
     () => deleteCreated(page.request, base, token, created), errors);
-  if (header.chatHeader?.status !== 'PASS') {
-    header.status = 'FAIL';
-    header.step = 'chat-header';
-    result.exitCode = 1;
-  }
-  return result;
 }
 
 async function main() {
@@ -425,7 +496,7 @@ async function main() {
     help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log(usage + '\n仅演练校，口令从环境变量读取。同一账号不能并发。');
+    console.log(usage + '\n仅演练校，口令从环境变量读取。同一账号或同一输出目录不能并发。');
     return 0;
   }
   const base = new URL(values['base-url']).origin;
@@ -435,7 +506,7 @@ async function main() {
   let password, lock;
   try {
     password = eduPassword(edu);
-    lock = await acquireAccount(edu.loginName);
+    lock = await acquireAccount(edu.loginName, values.out);
   } catch (error) {
     console.error(error.message);
     return 1;

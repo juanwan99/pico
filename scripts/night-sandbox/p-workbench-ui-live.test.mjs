@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -6,6 +8,7 @@ import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
 import {
   acquireAccount, checkRoute, cleanReport, deepLinks, deleteCreated, hasRawKey,
   inputBlocked, matchesStyles, runChecks, styles, historyState, isReplyStream, newChatId, trackSubmission,
+  checkRemoval, messagesReplaced, streamed, successfulSubmission, uploadName,
 } from './p-workbench-ui-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-ui-live.mjs', import.meta.url));
@@ -33,14 +36,14 @@ test('help and missing password work without a browser or network', () => {
 });
 
 test('same teacher excluded, other teachers independent, release allows rerun', async () => {
-  const first = await acquireAccount('drill.unit');
+  const first = await acquireAccount('drill.unit', '.');
   try {
-    await assert.rejects(acquireAccount('drill.unit'), /并发/);
-    (await acquireAccount('drill.other')).close();
+    await assert.rejects(acquireAccount('drill.unit', 'scripts'), /并发/);
+    (await acquireAccount('drill.other', 'scripts')).close();
   } finally {
     first.close();
   }
-  (await acquireAccount('drill.unit')).close();
+  (await acquireAccount('drill.unit', '.')).close();
 });
 
 test('routes come from both router files, exclude login, admin and unresolved params', () => {
@@ -165,4 +168,93 @@ test('an accidental oversized send also gets cleaned up without deleting history
   await trackSubmission(create(null), ids);
   await assert.rejects(trackSubmission(create('previous'), ids));
   assert.deepEqual([...ids], ['oversize']);
+});
+
+test('plain text upload avoids Pico ingest and removal verifies the uploaded ID and success', async () => {
+  const source = file => readFileSync(new URL('../../apps/librechat/' + file, import.meta.url), 'utf8');
+  const ingest = source('api/server/services/Files/picoOfficeIngest.js').split('const INGEST_EXT = new Set([')[1].split(']);')[0];
+  assert.equal(uploadName, 'workbench.log');
+  assert.ok(!ingest.includes("'.log'"));
+  assert.match(source('packages/data-provider/src/file-config.ts'), /log.*text\/plain/);
+  const deletion = (file_id, status) => ({
+    request: () => ({ postDataJSON: () => ({ files: [{ file_id }] }) }),
+    status: () => status, json: async () => ({ message: 'Files deleted successfully' }),
+  });
+  await checkRemoval('upload', deletion('upload', 200));
+  await assert.rejects(checkRemoval('upload', deletion('other', 200)));
+  await assert.rejects(checkRemoval('upload', deletion('upload', 204)));
+});
+
+test('retry after disconnect and SERVER_NOT_READY records only our successful creation', async () => {
+  const page = new EventEmitter();
+  const created = new Set();
+  let respond;
+  page.waitForResponse = match => new Promise(resolve => {
+    respond = res => { if (match(res)) resolve(res); };
+  });
+  const click = () => {
+    for (const [key, status] of [['sent', 0], ['sent', 503], ['other', 200], ['sent', 200]]) {
+      const req = {
+        url: () => 'https://example.invalid/api/agents/chat/Pico', method: () => 'POST',
+        postDataJSON: () => ({ clientRequestId: key }), response: async () => res,
+      };
+      const res = { request: () => req, ok: () => status === 200, json: async () => ({ conversationId: key }) };
+      page.emit('request', req);
+      if (status) respond(res);
+    }
+  };
+  assert.equal(await successfulSubmission(page, click, created), 'sent');
+  assert.deepEqual([...created], ['sent']);
+  assert.equal(page.listenerCount('request'), 0);
+});
+
+test('stream requires text delta then final and visible incremental reply while stopping is possible', () => {
+  const delta = { event: 'on_message_delta', data: { delta: { content: [{ type: 'text', text: '鼠' }] } } };
+  const final = { final: true };
+  const answer = '鼠、牛';
+  assert.ok(streamed([delta, final], '鼠', answer));
+  for (const events of [[delta], [final], [final, delta], [{ event: 'on_message_delta' }, final]]) {
+    assert.ok(!streamed(events, '鼠', answer));
+  }
+  for (const first of ['', answer, '旧消息']) assert.ok(!streamed([delta, final], first, answer));
+});
+
+test('new URL with old, mixed or blank messages does not count as a switch', () => {
+  const before = ['user', 'answer'];
+  for (const ids of [before, [], [''], ['other', 'answer']]) assert.ok(!messagesReplaced(before, ids));
+  assert.ok(messagesReplaced(before, ['other']));
+});
+
+test('assistant detail and link use the Pico utilities which win by import order', () => {
+  assert.ok(deepLinks().some(link => link.path === '/assistants'));
+  assert.ok(matchesStyles(['48px', '48px', 'rgb(90, 93, 107)']));
+  assert.ok(!matchesStyles(['40px', '40px', 'rgb(26, 27, 34)']));
+});
+
+test('chat header runs independently of stream failure and belongs to home', async () => {
+  const report = await runChecks({
+    home() {}, stream() { throw new Error('stop'); }, chatHeader() {}, sidebar() {},
+  }, () => {});
+  assert.deepEqual(report.checks.map(row => row.status), ['PASS', 'FAIL', 'PASS']);
+  assert.equal(report.checks[0].chatHeader.status, 'PASS');
+  const broken = await runChecks({ home() {}, chatHeader() { throw new Error('missing'); } }, () => {});
+  assert.equal(broken.checks[0].status, 'FAIL');
+});
+
+test('last screenshot can fail copy and exit code', async () => {
+  const names = [];
+  const report = await runChecks({ copy(row) { row.rawKeyScreens = names; } }, name => names.push(name));
+  assert.deepEqual(names, ['copy.png']);
+  assert.equal(report.checks[0].status, 'FAIL');
+  assert.equal(report.exitCode, 1);
+});
+
+test('different teachers cannot overwrite the same output even under a path alias', async () => {
+  const first = await acquireAccount('drill.one', '.');
+  try {
+    await assert.rejects(acquireAccount('drill.two', './scripts/..').then(lock => lock.close()), /目录/);
+    (await acquireAccount('drill.two', 'scripts')).close();
+  } finally {
+    first.close();
+  }
 });
