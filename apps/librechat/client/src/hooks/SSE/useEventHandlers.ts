@@ -15,11 +15,13 @@ import {
 } from 'librechat-data-provider';
 import type {
   TMessage,
+  TSubmission,
+  TBaseEndpoint,
   TConversation,
   EventSubmission,
   TStartupConfig,
 } from 'librechat-data-provider';
-import type { InfiniteData } from '@tanstack/react-query';
+import type { InfiniteData, QueryClient } from '@tanstack/react-query';
 import type { SetterOrUpdater } from 'recoil';
 import type { TResData, TFinalResData, ConvoGenerator } from '~/common';
 import type { ConversationCursorData } from '~/utils';
@@ -105,6 +107,11 @@ export const isInitialNewConversationSubmission = ({
   userMessage,
 }: Pick<EventSubmission, 'userMessage'>): boolean =>
   userMessage?.parentMessageId === Constants.NO_PARENT;
+
+export function shouldFetchTitle(client: QueryClient, { conversation, isTemporary }: TSubmission) {
+  const endpoints = client.getQueryData<Record<string, TBaseEndpoint>>([QueryKeys.endpoints]);
+  return !isTemporary && endpoints?.[conversation.endpoint ?? '']?.titleConvo !== false;
+}
 
 export const mergeRegenerateFinalMessages = ({
   messages,
@@ -662,12 +669,7 @@ export default function useEventHandlers({
   const finalHandler = useCallback(
     (data: TFinalResData, submission: EventSubmission) => {
       const { requestMessage, responseMessage, conversation, runMessages } = data;
-      const {
-        messages,
-        conversation: submissionConvo,
-        isRegenerate = false,
-        isTemporary: _isTemporary = false,
-      } = submission;
+      const { messages, conversation: submissionConvo, isRegenerate = false } = submission;
       const serverConversation = conversation as TConversation;
 
       try {
@@ -742,8 +744,11 @@ export default function useEventHandlers({
 
         const isNewConvo = conversation.conversationId !== submissionConvo.conversationId;
 
-        // Skip temporary conversations — the server never generates titles for them.
-        if (isNewConvo && conversation.conversationId && !_isTemporary) {
+        if (
+          isNewConvo &&
+          conversation.conversationId &&
+          shouldFetchTitle(queryClient, submission)
+        ) {
           queueTitleGeneration(conversation.conversationId);
         }
 
