@@ -93,9 +93,30 @@ export function inputBlocked(message, submissions) {
     '输入过长（100001 字，上限 100000 字）。请缩短问题后重试；系统不会静默截断后继续执行。';
 }
 
-export function historyState(count, loading) {
+// The sidebar can fetch its first page before loginWithEdu returns.
+export function watchHistory(page, base) {
+  const matches = res => res.request().method() === 'GET' &&
+    res.url() === base + '/api/convos?projectId=unassigned';
+  let response;
+  const remember = res => {
+    if (matches(res)) response = res;
+  };
+  page.on('response', remember);
+  return async () => {
+    page.off('response', remember);
+    const initial = response ?? await page.waitForResponse(matches);
+    assert.ok(initial.ok());
+    return (await initial.json()).conversations;
+  };
+}
+
+export function historyState(count, loading, conversations) {
   assert.ok(!loading);
-  return count ? 'existing' : 'empty';
+  assert.ok(Array.isArray(conversations));
+  // ReactVirtualized mounts only a window of the loaded conversations.
+  const empty = conversations.length === 0;
+  assert.equal(count === 0, empty);
+  return empty ? 'empty' : 'existing';
 }
 
 const rawKey = /\bcom_[a-z0-9_]+/i;
@@ -430,25 +451,22 @@ export async function successfulSubmission(page, click, created) {
 
 export function watchReply(page) {
   return page.evaluateHandle(() => {
-    let sawStop = false, sawText = false;
+    let sawStop = false;
     const observer = new MutationObserver(() => {
-      sawStop ||= !!document.querySelector('[data-testid="stop-generation-button"]')
+      sawStop = !!document.querySelector('[data-testid="stop-generation-button"]')
         ?.checkVisibility({ visibilityProperty: true });
-      // TextPart marks a live reply as submitting. All deltas may paint in one frame.
-      sawText ||= Array.from(document.querySelectorAll('.agent-turn .message-content.submitting'))
-        .some(el => el.checkVisibility({ visibilityProperty: true }) && el.innerText.trim());
-      if (sawStop && sawText) observer.disconnect();
+      if (sawStop) observer.disconnect();
     });
     observer.observe(document.body, {
-      childList: true, subtree: true, characterData: true, attributeFilter: ['class'],
+      childList: true, subtree: true, attributeFilter: ['class'],
     });
-    return { read: () => sawStop && sawText, close: () => observer.disconnect() };
+    return { read: () => sawStop, close: () => observer.disconnect() };
   });
 }
 
-export function streamed(events, sawLiveReply, answer) {
+export function streamed(events, sawStop, answer) {
   const end = events.findIndex(event => event.final === true);
-  return sawLiveReply && !!answer.trim() && end > 0 &&
+  return sawStop && !!answer.trim() && end > 0 &&
     events[end].aborted !== true && events[end].responseMessage?.unfinished !== true &&
     events.slice(0, end).some(event => event.event === 'on_message_delta' &&
       [event.data?.delta?.content].flat().some(part => part?.type === 'text' && part.text));
@@ -533,7 +551,7 @@ export async function openChat(page, base, id, click, { original, statusFor } = 
   if (original) assert.deepEqual(await baseline(page), original);
 }
 
-async function workbench(page, base, out, token, errors) {
+async function workbench(page, base, out, token, errors, readHistory) {
   const created = new Set();
   const rawKeys = [];
   const copy = { rawKeyScreens: rawKeys };
@@ -585,10 +603,11 @@ async function workbench(page, base, out, token, errors) {
     },
     async stream(row) {
       before = await record('history-before', async snapshot => {
+        const conversations = await readHistory();
         await list.waitFor();
         const loading = list.locator('.animate-pulse');
         await loading.waitFor({ state: 'hidden' });
-        snapshot.history = historyState(await items.count(), await loading.isVisible());
+        snapshot.history = historyState(await items.count(), await loading.isVisible(), conversations);
       }, capture);
       row.step = 'send';
       await page.getByTestId('new-chat-button').click();
@@ -600,11 +619,11 @@ async function workbench(page, base, out, token, errors) {
         current = await successfulSubmission(page, () => page.getByTestId('send-button').click(), created);
         row.step = 'stream';
         await page.waitForURL(base + '/c/' + current);
-        await reply.waitFor({ timeout: 120000 });
+        await page.getByTestId('task-run-bar').getByText(/^已完成/).waitFor({ timeout: 120000 });
         row.step = 'finish';
-        await page.getByTestId('stop-generation-button').waitFor({ state: 'hidden', timeout: 120000 });
+        await page.getByTestId('stop-generation-button').waitFor({ state: 'hidden' });
         await page.getByTestId('task-stop-button').waitFor({ state: 'hidden' });
-        await page.getByTestId('task-run-bar').getByText(/^已完成/).waitFor();
+        await reply.waitFor();
         const events = await monitor.events((url, type) => isReplyStream(url, type, current));
         assert.ok(streamed(events, await live.evaluate(value => value.read()), await reply.innerText()));
       } finally {
@@ -707,9 +726,10 @@ async function main() {
       if (msg.type() === 'error') errors.push('console');
     });
     stage = 'login';
+    const readHistory = watchHistory(page, base);
     token = await loginWithEdu(page, base, edu);
     stage = 'checks';
-    const report = await workbench(page, base, values.out, token, errors);
+    const report = await workbench(page, base, values.out, token, errors, readHistory);
     stage = 'report';
     writeJson(path.join(values.out, 'REPORT.json'), cleanReport(report, [password, token]));
     const passed = report.checks.filter(row => row.status === 'PASS').length;

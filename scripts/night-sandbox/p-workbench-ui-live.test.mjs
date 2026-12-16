@@ -11,7 +11,8 @@ import {
   acquireAccount, checkRoute, cleanReport, deepLinks, deleteCreated, hasRawKey,
   inputBlocked, matchesStyles, runChecks, styles, historyState, isReplyStream, newChatId, trackSubmission,
   checkRemoval, messagesReplaced, streamed, successfulSubmission, uploadName,
-  checkStyles, openChat, openOther, prepareCleanup, projects, waitForRoute, watchPopups, watchReply, watchStatuses,
+  checkStyles, openChat, openOther, prepareCleanup, projects, waitForRoute, watchHistory, watchPopups,
+  watchReply, watchStatuses,
 } from './p-workbench-ui-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-ui-live.mjs', import.meta.url));
@@ -82,10 +83,13 @@ test('overlong input requires original alert and zero submissions', () => {
   assert.ok(!inputBlocked('输入过长', 0));
 });
 
-test('history must finish loading before a zero count means empty', () => {
-  assert.equal(historyState(0, false), 'empty');
-  assert.equal(historyState(2, false), 'existing');
-  assert.throws(() => historyState(0, true));
+test('unassigned history and the loaded virtual list must agree on emptiness', () => {
+  const history = Array.from({ length: 25 }, (_, conversationId) => ({ conversationId }));
+  assert.equal(historyState(0, false, []), 'empty');
+  assert.equal(historyState(12, false, history), 'existing');
+  assert.throws(() => historyState(0, true, []));
+  assert.throws(() => historyState(0, false, history), assert.AssertionError);
+  assert.throws(() => historyState(1, false, []), assert.AssertionError);
 });
 
 test('visible raw locale keys including embedded labels fail', () => {
@@ -305,6 +309,28 @@ async function localPage(t, body, path = '/c/old') {
   return page;
 }
 
+test('only a successful initial unassigned GET can confirm empty history', async t => {
+  const page = await localPage(t, '<main></main>', '/c/new');
+  let result;
+  await page.route('**/api/convos?*', route => route.fulfill(
+    route.request().url().endsWith('?projectId=unassigned') ? result : { json: { conversations: [] } }));
+  for (result of [{ json: { conversations: [] } }, { status: 500, json: { conversations: [] } },
+    { json: { conversations: [{ conversationId: 'old' }] } }]) {
+    const readHistory = watchHistory(page, base);
+    await page.evaluate(async () => {
+      await fetch('/api/convos?projectId=other');
+      await fetch('/api/convos?projectId=unassigned');
+      await fetch('/api/convos?projectId=unassigned&cursor=next');
+    });
+    const check = async () => historyState(0, false, await readHistory());
+    if (result.status || result.json.conversations.length) {
+      await assert.rejects(check(), assert.AssertionError);
+    } else {
+      assert.equal(await check(), 'empty');
+    }
+  }
+});
+
 for (const state of ['preserved', 'lost on render', 'missing from response']) {
   test('switch back after warm cache and target GET: ' + state, async t => {
     const page = await localPage(t, '<div class="message-render" id="old"></div>');
@@ -394,22 +420,33 @@ test('partial reply followed by either kind of aborted final fails', () => {
   }
 });
 
-test('reply must render while submitting, including when all deltas share one frame', async t => {
+test('delta and final in one frame can paint only the finished reply, but stop must appear', async t => {
   const page = await localPage(t, '<div class="agent-turn"></div>');
-  for (const live of [true, false]) {
+  const events = [
+    { event: 'on_message_delta', data: { delta: { content: { type: 'text', text: '好' } } } },
+    { final: true },
+  ];
+  for (const showStop of [true, false]) {
     const watch = await watchReply(page);
-    await page.evaluate(() => {
-      document.body.insertAdjacentHTML('beforeend', '<button data-testid="stop-generation-button">停止</button>');
-    });
-    await page.evaluate(live => {
-      document.querySelector('.agent-turn').innerHTML =
-        '<div class="message-content submitting">' + (live ? '鼠、牛' : '') + '</div>';
-    }, live);
-    await page.evaluate(() => {
-      document.querySelector('button').remove();
-      document.querySelector('.agent-turn').innerHTML = '<div class="message-content">鼠、牛</div>';
-    });
-    assert.equal(await watch.evaluate(value => value.read()), live);
+    await page.evaluate(showStop => {
+      document.querySelector('.agent-turn').replaceChildren();
+      if (showStop) document.body.insertAdjacentHTML('beforeend', '<button data-testid="stop-generation-button">停止</button>');
+    }, showStop);
+    await page.evaluate(([delta, final]) => {
+      const turn = document.querySelector('.agent-turn');
+      const text = delta.data.delta.content.text;
+      const frame = requestAnimationFrame(() => {
+        turn.innerHTML = '<div class="message-content submitting">' + text + '</div>';
+      });
+      if (final.final) {
+        cancelAnimationFrame(frame);
+        document.querySelector('button')?.remove();
+        turn.innerHTML = '<div class="message-content">' + text + '</div>';
+      }
+    }, events);
+    assert.ok(!await page.getByTestId('stop-generation-button').isVisible());
+    const sawStop = await watch.evaluate(value => value.read());
+    assert.equal(streamed(events, sawStop, await page.locator('.message-content').innerText()), showStop);
     await watch.evaluate(value => value.close());
   }
 });
