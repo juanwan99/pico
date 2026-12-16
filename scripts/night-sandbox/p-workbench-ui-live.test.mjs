@@ -11,7 +11,7 @@ import {
   acquireAccount, checkRoute, cleanReport, deepLinks, deleteCreated, hasRawKey,
   inputBlocked, matchesStyles, runChecks, styles, historyState, isReplyStream, newChatId, trackSubmission,
   checkRemoval, messagesReplaced, streamed, successfulSubmission, uploadName,
-  checkStyles, openChat, openOther, prepareCleanup, projects, waitForRoute, watchPopups, watchReply,
+  checkStyles, openChat, openOther, prepareCleanup, projects, waitForRoute, watchPopups, watchReply, watchStatuses,
 } from './p-workbench-ui-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-ui-live.mjs', import.meta.url));
@@ -324,7 +324,7 @@ for (const state of ['preserved', 'lost on render', 'missing from response']) {
         }
       });
     }, state);
-    const switched = openChat(page, base, 'created', click, original);
+    const switched = openChat(page, base, 'created', click, { original });
     if (state === 'preserved') await switched;
     else await assert.rejects(switched, assert.AssertionError);
   });
@@ -437,28 +437,85 @@ test('cleanup waits for browser refresh and uses the new authorization throughou
   assert.equal(page.listenerCount('response'), 0);
 });
 
-test('generating conversations are clickable even when no other menu exists', async t => {
+async function historyPage(t, menu = false) {
   const page = await localPage(t, `
     <div class="message-render" id="old"></div>
     <div data-testid="convo-item"><div aria-current="page"><span data-testid="convo-title">当前</span></div>
       <button data-testid="convo-menu-trigger" id="conversation-menu-old"></button></div>
-    <div data-testid="convo-item"><span data-testid="convo-title">生成中</span><svg class="animate-spin"></svg></div>`);
-  await page.route('**/api/messages/live', route => route.fulfill({ json: [{ messageId: 'u' }] }));
-  await page.route('**/api/agents/chat/status/live', route => route.fulfill({
-    json: { active: true, resumeState: { responseMessageId: 'pending' } },
+    <div data-testid="convo-item"><div><span data-testid="convo-title">同名</span></div>
+      ${menu ? '<button data-testid="convo-menu-trigger" id="conversation-menu-live"></button>'
+    : '<svg class="animate-spin"></svg>'}</div>
+    <div data-testid="convo-item"><div><span data-testid="convo-title">同名</span></div>
+      <svg class="animate-spin"></svg></div>`);
+  await page.route('**/api/messages/*', route => route.fulfill({
+    json: [{ messageId: route.request().url().split('/').pop() }],
   }));
   await page.evaluate(() => {
-    document.querySelectorAll('[data-testid=convo-title]')[1].onclick = async () => {
-      history.pushState({}, '', '/c/live');
-      await fetch('/api/messages/live');
-      await fetch('/api/agents/chat/status/live');
-      document.querySelector('.message-render').outerHTML =
-        '<div class="message-render" id="u"></div><div class="message-render" id="pending"></div>';
+    const titles = document.querySelectorAll('[data-testid=convo-title]');
+    window.switchTo = async (id, index) => {
+      history.pushState({}, '', '/c/' + id);
+      document.querySelector('[aria-current]').removeAttribute('aria-current');
+      titles[index].parentElement.setAttribute('aria-current', 'page');
+      const messages = await (await fetch('/api/messages/' + id)).json();
+      document.querySelector('.message-render').id = messages[0].messageId;
     };
   });
-  await openOther(page, base, page.getByTestId('convo-item'));
-  assert.equal(page.url(), base + '/c/live');
-});
+  return page;
+}
+
+for (const menu of [true, false]) {
+  test('clicking B cannot certify C even when URL, request and body agree, menu=' + menu, async t => {
+    const page = await historyPage(t, menu);
+    await page.evaluate(() => {
+      document.querySelectorAll('[data-testid=convo-title]')[1].onclick = () => window.switchTo('third', 2);
+    });
+    const items = page.getByTestId('convo-item');
+    await assert.rejects(openOther(page, base, items, watchStatuses(page, base)), assert.AssertionError);
+    assert.equal(page.url(), base + '/c/third');
+  });
+}
+
+for (const mode of ['cached', 'refetch', 'inactive']) {
+  test('revisit generating history with unsaved reply: ' + mode, async t => {
+    const page = await historyPage(t);
+    const items = page.getByTestId('convo-item');
+    const statusFor = watchStatuses(page, base);
+    let requests = 0;
+    const refetch = Promise.withResolvers();
+    await page.route('**/api/agents/chat/status/live', async route => {
+      if (++requests === 2) await refetch.promise;
+      await route.fulfill({ json: {
+        active: requests === 1 || mode !== 'inactive', resumeState: { responseMessageId: 'pending' },
+      } });
+    });
+    await page.evaluate(mode => {
+      const titles = document.querySelectorAll('[data-testid=convo-title]');
+      let first = true;
+      titles[1].onclick = async () => {
+        if (first) await fetch('/api/agents/chat/status/live');
+        else if (mode !== 'cached') fetch('/api/agents/chat/status/live');
+        await window.switchTo('live', 1);
+        document.body.insertAdjacentHTML('beforeend', '<div class="message-render" id="pending"></div>');
+        first = false;
+      };
+      titles[0].onclick = () => {
+        document.querySelector('#pending').remove();
+        window.switchTo('old', 0);
+      };
+    }, mode);
+    await openOther(page, base, items, statusFor);
+    assert.equal(page.url(), base + '/c/live');
+    await openChat(page, base, 'old', () => items.first().getByTestId('convo-title').click());
+    // Hold the new response until the check sees the unsaved message.
+    const revisit = openOther(page, base, items, id => {
+      refetch.resolve();
+      return statusFor(id);
+    }).finally(refetch.resolve);
+    if (mode === 'inactive') await assert.rejects(revisit, assert.AssertionError);
+    else await revisit;
+    assert.equal(requests, mode === 'cached' ? 1 : 2);
+  });
+}
 
 test('switching out rejects messages from a third conversation even at the correct URL', async t => {
   const page = await localPage(t, '<div class="message-render" id="old"></div>');

@@ -462,14 +462,30 @@ export function messagesReplaced(previous, ids = Array.from(
 
 const messageIds = page => page.locator('.message-render').evaluateAll(nodes => nodes.map(n => n.id));
 
-async function checkRenderedMessages(page, previous, messages, statuses, id) {
+// useStreamStatus can reuse its last result across sidebar and reset. A refetch
+// supersedes that result as soon as it starts, even before its headers arrive.
+export function watchStatuses(page, base) {
+  const prefix = base + '/api/agents/chat/status/';
+  const requests = new Map();
+  page.on('request', request => {
+    if (request.url().startsWith(prefix)) requests.set(request.url(), request);
+  });
+  return async id => {
+    const url = prefix + id;
+    const request = requests.get(url) ?? await page.waitForRequest(url);
+    const status = await request.response();
+    assert.ok(status?.ok());
+    return status.json();
+  };
+}
+
+async function checkRenderedMessages(page, previous, messages, statusFor, id) {
   await page.waitForFunction(messagesReplaced, previous);
   const rendered = await messageIds(page);
   const target = new Set(messages.map(message => message.messageId));
-  // useResumeOnLoad can render a live turn that isn't in the saved list yet.
-  const status = statuses?.get(id);
-  if (status?.ok()) {
-    const { active, resumeState } = await status.json();
+  // Only a live history turn can supply IDs outside the refreshed message list.
+  if (statusFor && rendered.some(messageId => !target.has(messageId))) {
+    const { active, resumeState } = await statusFor(id);
     if (active && resumeState) {
       target.add(resumeState.userMessage?.messageId);
       target.add(resumeState.responseMessageId);
@@ -483,44 +499,38 @@ async function baseline(page) {
   return { ids: await messageIds(page), answers: await page.locator('.agent-turn .message-content').allInnerTexts() };
 }
 
-export async function openOther(page, base, items) {
-  const title = items.filter({ hasNot: page.locator('[aria-current="page"]') })
-    .getByTestId('convo-title').first();
-  await openChat(page, base, null, () => title.click());
+export async function openOther(page, base, items, statusFor) {
+  // Pin the actual title: the first non-current row changes after the click.
+  const title = await items.filter({ hasNot: page.locator('[aria-current="page"]') })
+    .getByTestId('convo-title').first().elementHandle();
+  const id = await title.evaluate(node => node.closest('[data-testid="convo-item"]')
+    .querySelector('[id^="conversation-menu-"]')?.id.slice('conversation-menu-'.length));
+  await openChat(page, base, id, () => title.click(), { statusFor });
+  // Convo replaces the menu with a spinner while generating.
+  if (!id) assert.ok(await title.evaluate(node => !!node.closest('[aria-current="page"]')));
 }
 
-export async function openChat(page, base, id, click, original) {
+export async function openChat(page, base, id, click, { original, statusFor } = {}) {
   const previous = await messageIds(page);
   const from = page.url();
-  const statuses = new Map();
-  const prefix = base + '/api/agents/chat/status/';
-  const remember = res => {
-    if (res.url().startsWith(prefix)) statuses.set(res.url().slice(prefix.length), res);
-  };
-  page.on('response', remember);
-  try {
-    // A generating row has no menu ID. Match the click's request to the new route.
-    const navigation = page.waitForURL(url => url.origin === base && url.href !== from &&
-      (id ? url.pathname === '/c/' + id : /^\/c\/[^/]+$/.test(url.pathname)))
-      .then(() => new URL(page.url()).pathname.slice(3));
-    const [request, targetId] = await Promise.all([
-      page.waitForRequest(async req => {
-        if (req.method() !== 'GET' || !req.url().startsWith(base + '/api/messages/')) return false;
-        return req.url() === base + '/api/messages/' + await navigation;
-      }),
-      navigation, click(),
-    ]);
-    const response = await request.response();
-    assert.ok(response?.ok());
-    const messages = await response.json();
-    // React Query reconciles the warm cache after the body arrives.
-    await page.evaluate(() => new Promise(resolve =>
-      requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await checkRenderedMessages(page, previous, messages, statuses, targetId);
-    if (original) assert.deepEqual(await baseline(page), original);
-  } finally {
-    page.off('response', remember);
-  }
+  const navigation = page.waitForURL(url => url.origin === base && url.href !== from &&
+    /^\/c\/[^/]+$/.test(url.pathname)).then(() => new URL(page.url()).pathname.slice(3));
+  const [request, targetId] = await Promise.all([
+    page.waitForRequest(async req => {
+      if (req.method() !== 'GET' || !req.url().startsWith(base + '/api/messages/')) return false;
+      return req.url() === base + '/api/messages/' + await navigation;
+    }),
+    navigation, click(),
+  ]);
+  if (id) assert.equal(targetId, id);
+  const response = await request.response();
+  assert.ok(response?.ok());
+  const messages = await response.json();
+  // React Query reconciles the warm cache after the body arrives.
+  await page.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await checkRenderedMessages(page, previous, messages, statusFor, targetId);
+  if (original) assert.deepEqual(await baseline(page), original);
 }
 
 async function workbench(page, base, out, token, errors) {
@@ -536,6 +546,7 @@ async function workbench(page, base, out, token, errors) {
     if (hasRawKey(text)) rawKeys.push(filename);
     await shot(page, path.join(out, filename), { allowSmall: true });
   };
+  const statusFor = watchStatuses(page, base);
   const sidebar = page.getByTestId('sidebar-task-history');
   const list = sidebar.locator('.ReactVirtualized__List');
   const items = list.getByTestId('convo-item');
@@ -546,7 +557,7 @@ async function workbench(page, base, out, token, errors) {
   const reply = page.locator('.agent-turn .message-content').filter({ hasText: /\S/ }).last();
   let before, current;
   const returnToCurrent = original => openChat(page, base, current,
-    () => byId(current).getByTestId('convo-title').click(), original);
+    () => byId(current).getByTestId('convo-title').click(), { original });
 
   const actions = {
     async home() {
@@ -611,7 +622,7 @@ async function workbench(page, base, out, token, errors) {
         return;
       }
       const original = await baseline(page);
-      await openOther(page, base, items);
+      await openOther(page, base, items, statusFor);
       await returnToCurrent(original);
     },
     async reset(row) {
@@ -634,7 +645,7 @@ async function workbench(page, base, out, token, errors) {
         await checkRenderedMessages(page, original.ids, messages);
         await byId(id).locator('[aria-current="page"]').waitFor();
       } else {
-        await openOther(page, base, items);
+        await openOther(page, base, items, statusFor);
       }
       row.step = 'open';
       await page.locator('.message-render').first().waitFor();
