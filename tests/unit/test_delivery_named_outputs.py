@@ -874,6 +874,10 @@ async def test_sidebar_prior_delivery(named_gate, member, chat, answer, failed):
     ("本轮已根据「a.txt」生成 2 份课件。", False),
     ("已根据「a.txt」生成 2 份课件。", False),
     ("本轮已根据「a.txt」生成「a.txt」和「e.txt」。", True),
+    # An upload from an earlier message is a source, never a delivery.
+    ("本轮已根据「旧版.txt」生成 2 份课件。", False),
+    # An outputs/ path must exist in outputs; the ledger cannot vouch for it.
+    ("本轮已根据 outputs/a.txt 生成 2 份课件。", True),
 ])
 async def test_sidebar_mixed_turn_counts(named_gate, answer, failed):
     from app.artifact_store import LedgerArtifactStore
@@ -887,6 +891,8 @@ async def test_sidebar_mixed_turn_counts(named_gate, answer, failed):
             for title in titles:
                 session.add(ArtifactRow(task_id="task", run_id=rid, title=title,
                                         kind="txt", inline="body", byte_size=4))
+        session.add(ArtifactRow(task_id="task", run_id=None, title="旧版.txt",
+                                kind="txt", inline="body", byte_size=4))
     emit = AsyncMock()
     result = await run_true_pi_agent(
         prompt="进度怎么样了？", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
@@ -965,6 +971,34 @@ async def test_workspace_answer_may_cite_last_chat_delivery(monkeypatch, named_g
     emit = AsyncMock()
     result = await run_true_pi_agent(
         prompt="照旧版再做两份", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        transport=transport, artifact_store=LedgerArtifactStore(named_gate, run_id="run"),
+        run_id="run", caps=RunCaps(max_seconds=5),
+    )
+    assert result.status == "succeeded"
+    assert not [c for c in emit.call_args_list if c.args[0] == "run.resume"]
+
+
+async def test_workspace_recap_of_same_name_diagram_reads_ledger(monkeypatch, named_gate):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import ArtifactRow, RunRow, TaskRow
+    from pico_orchestrator.true_pi import runner
+
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
+    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
+    turn = _turn("上轮已生成「结构图.png」，本轮已生成「结构图.png」。")
+    turn.insert(2, {"type": "tool_execution_start", "toolName": "write"})
+    transport = FakeTransport(scripted=turn, assistant_text="", bash_outputs=[json.dumps(_report())])
+    transport.runner = SimpleNamespace(key="recap-workspace")
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a",
+                            conversation_id="chat"))
+        for rid in ("prior", "run"):
+            session.add(RunRow(id=rid, task_id="task"))
+            session.add(ArtifactRow(task_id="task", run_id=rid, title="结构图.png",
+                                    kind="png", inline="body", byte_size=4))
+    emit = AsyncMock()
+    result = await run_true_pi_agent(
+        prompt="再画一张", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
         transport=transport, artifact_store=LedgerArtifactStore(named_gate, run_id="run"),
         run_id="run", caps=RunCaps(max_seconds=5),
     )

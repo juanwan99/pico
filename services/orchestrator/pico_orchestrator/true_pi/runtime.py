@@ -2584,10 +2584,13 @@ async def _self_check_now(
         if can_land_fenced:
             for name, _body in fenced:
                 artifact_titles.setdefault(name, "")
-    recap = not workspace and any(part.prior and part.delivered for part in delivery_clauses(answer))
-    if recap or cites_source(answer):
-        # Earlier chat deliveries can substantiate a chat recap or a cited
-        # source (also in a workspace), never this turn's count.
+    prior_clause = any(part.prior and part.delivered for part in delivery_clauses(answer))
+    recap = not workspace and prior_clause
+    source = cites_source(answer)
+    input_titles: set[str] = set()
+    if prior_clause or source:
+        # Earlier chat deliveries can substantiate a recap or a cited source
+        # (also in a workspace), never this turn's count.
         factory = _ledger_session_factory(artifact_store)
         if factory is not None:
             from app.db import RunRow
@@ -2599,10 +2602,13 @@ async def _self_check_now(
                     prior = await prior_user_artifacts(session, run)
                     if recap:
                         had = count_user_artifacts(prior) > 0
-                    prior_titles = {title for _, title, _ in prior}
+                    prior_titles |= {title for _, title, _ in prior}
+                    if source:
+                        # Uploads are inputs only: a source, never a delivery.
+                        input_titles = await delivery_input_titles(session, run)
     facts = self_check_facts(
         answer, report, had_files_before=had, asked=asked, artifact_titles=artifact_titles,
-        required_outputs=required_outputs, prior_titles=prior_titles,
+        required_outputs=required_outputs, prior_titles=prior_titles, input_titles=input_titles,
     )
     logger.info("true_pi self_check run_id=%s files=%s facts=%s", rid, len(report["files"]), len(facts))
     return facts

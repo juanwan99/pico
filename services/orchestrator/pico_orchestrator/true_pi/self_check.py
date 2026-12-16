@@ -299,6 +299,7 @@ def self_check_facts(
     asked: str = "",
     artifact_titles: Collection[str] = (),
     prior_titles: Collection[str] = (),
+    input_titles: Collection[str] = (),
     required_outputs: Collection[str] | None = None,
 ) -> list[str]:
     """Chinese fact lines when the answer and delivered files disagree. Empty = fine.
@@ -361,10 +362,13 @@ def self_check_facts(
             available = delivered
         for m in _NAMED_FILE.finditer(part.text):
             name = os.path.basename(m.group(1) or m.group(2))
+            if _is_source(part, m):
+                # A quoted source may be an earlier file or upload; an outputs/ path must be there.
+                allowed = names if m.group(1) else names | previous | set(input_titles)
+            else:
+                allowed = available
             # A quoted name may also be an input, an outputs/ path cannot.
-            if name in (names | previous if _is_source(part, m) else available) or (
-                not m.group(1) and (name in others or name in (asked or ""))
-            ):
+            if name in allowed or (not m.group(1) and (name in others or name in (asked or ""))):
                 continue
             missing_names[name] = (
                 f"回答提到的 {name} 不在此前交付的文件里。" if part.prior
