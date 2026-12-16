@@ -19,7 +19,7 @@ from app.settings import millipoints_for_usage, tool_millipoints_for_run
 from app.usage_ledger import record_usage_event, run_tool_millipoints
 from pico_orchestrator.run_caps import caps_for_tier
 from pico_orchestrator.run_types import RunCaps
-from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent
+from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent, TruePiClientError
 from pico_orchestrator.true_pi.events import EventMapState, map_event
 from pico_orchestrator.true_pi.runtime import LIMIT_WARN_STEER, run_true_pi_agent
 from pico_orchestrator.true_pi.tool_server import ToolServer
@@ -247,8 +247,9 @@ async def test_spend_cap_80_percent_does_not_repeat_while_run_continues() -> Non
 @pytest.mark.asyncio
 async def test_no_limit_warn_without_cap_or_below_80_percent() -> None:
     for cap, turn, max_seconds in [
-        (0, (1000, 100), 10),  # no spend cap set (cap=0)
-        (1_000, (500, 100), 10),  # 600/1000 = 60%, below 80%
+        (0, (1000, 100), 0),  # neither cap set
+        (0, (1000, 100), 10),  # only a wall cap
+        (1_000, (699, 100), 10),  # just below 80%
     ]:
         tr = FakeTransport(
             scripted=[{"type": "agent_start"}, *_turn(*turn), {"type": "agent_end"}],
@@ -294,6 +295,95 @@ async def test_wall_time_80_percent_warns_once_then_wall_stops() -> None:
     assert steers == [LIMIT_WARN_STEER]
     assert result.status == "succeeded"
     _assert_stop(events, "wall.stop")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("code", ["wall.stop", "spend.stop"])
+@pytest.mark.parametrize("locked", [False, True])
+async def test_limit_warning_ledger_wait_does_not_delay_abort(
+    code: str, locked: bool, caplog: pytest.LogCaptureFixture,
+) -> None:
+    import sqlite3
+
+    from sqlalchemy.exc import OperationalError
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    writing, release, aborted = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    class Attempt(FakeTransport):
+        async def send(self, cmd: dict[str, Any]) -> None:
+            await super().send(cmd)
+            if cmd["type"] == "abort":
+                aborted.set()
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        if k == "run.limit_warn":
+            writing.set()
+            await release.wait()  # The ledger writer is locked past the hard stop.
+            if locked:
+                raise OperationalError(None, None, sqlite3.OperationalError("database is locked"))
+        events.append((k, p))
+
+    spend = code == "spend.stop"
+    tr = Attempt(scripted=[{"type": "agent_start"}, *(_turn(700, 100) if spend else [])])
+    run = asyncio.create_task(run_true_pi_agent(
+        prompt="long task", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+        caps=RunCaps(
+            max_seconds=2, backend_model="primary", max_millipoints=1_000 if spend else 0,
+            millipoints_for_usage=_one_milli_per_token,
+        ),
+        transport=tr,
+    ))
+    try:
+        await asyncio.wait_for(writing.wait(), timeout=5)
+        if spend:
+            for ev in _turn(150, 50):
+                await tr._event_q.put(RpcEvent(ev))
+        await asyncio.wait_for(aborted.wait(), timeout=1.5)
+    finally:
+        release.set()
+        result = await run
+    assert result.status == "succeeded"
+    _assert_stop(events, code)
+    assert [c["message"] for c in tr.sent if c["type"] == "steer"] == [LIMIT_WARN_STEER]
+    assert [k for k, _ in events].count("run.limit_warn") == (0 if locked else 1)
+    if locked:
+        assert "run.limit_warn" in caplog.text and "database is locked" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_spend_then_wall_share_one_warning_and_teacher_steer_is_separate() -> None:
+    from pico_orchestrator.true_pi import steer as teacher_steer
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    tr = _LimitWarnTransport([(700, 100)])
+    principal = Principal()
+    conv, said = "cap-conv", "改成表格"
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    async def interrupt() -> None:
+        await asyncio.wait_for(tr.steer_seen.wait(), timeout=1)
+        key = teacher_steer.turn_key(principal.school_id, principal.membership_id, conv)
+        assert await teacher_steer.steer(key, said)
+        for text in (LIMIT_WARN_STEER, said):
+            msg = {"role": "user", "content": text}
+            await tr._event_q.put(RpcEvent({"type": "message_start", "message": msg}))
+
+    run = run_true_pi_agent(
+        prompt="long task", principal=principal, emit=emit, is_cancelled=_not_cancelled,
+        caps=RunCaps(
+            max_seconds=2, backend_model="gemini-3.8-flash", max_millipoints=1_000,
+            millipoints_for_usage=_one_milli_per_token,
+        ),
+        transport=tr, conversation_id=conv,
+    )
+    result, _ = await asyncio.gather(run, interrupt())
+    assert result.status == "succeeded"
+    _assert_stop(events, "wall.stop")
+    assert [c["message"] for c in tr.sent if c["type"] == "steer"] == [LIMIT_WARN_STEER, said]
+    assert [p["text"] for k, p in events if k == "run.steer"] == [said]
 
 
 def test_caps_for_tier_carries_spend_cap() -> None:
@@ -721,6 +811,225 @@ async def _run_box(tmp_path: Path, run_id: str, *, emit: Any = None, is_cancelle
         prompt=run_id, principal=Principal(), emit=emit or noop,
         is_cancelled=is_cancelled or _not_cancelled, caps=caps, session_dir=tmp_path, run_id=run_id,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure,spend_cap,warn_on", [
+    ("after_steer", 0, ["primary"]),
+    ("on_prompt", 0, ["backup"]),
+    ("after_steer", 1_000, ["primary"]),
+    ("disconnect", 1_000, ["backup"]),
+    ("late_ack", 1_000, ["primary"]),
+    ("lost_ack", 1_000, ["primary"]),
+    ("lost_ack", 0, ["primary"]),
+    ("rejected", 1_000, ["primary", "backup"]),
+    ("ledger_locked", 1_000, ["primary"]),
+])
+async def test_limit_warning_once_across_pre_output_503_failover(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, spend_cap: int,
+    warn_on: list[str],
+) -> None:
+    from pico_orchestrator import brain_ha
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    attempts: list[_BoxBase] = []
+    closing = asyncio.Event()
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        if k == "run.limit_warn" and failure == "ledger_locked":
+            raise RuntimeError("database is locked")
+        events.append((k, p))
+
+    async def prior_tools(_principal: Any, _rid: str) -> int:
+        return 800
+
+    class Attempt(_BoxBase):
+        def __init__(self, **kw: Any) -> None:
+            super().__init__(**kw)
+            attempts.append(self)
+
+        async def send(self, cmd: dict[str, Any]) -> None:
+            trigger = "prompt" if failure == "on_prompt" else "steer"
+            fail = self.model == "primary" and cmd["type"] == trigger
+            if not (fail and failure == "disconnect"):
+                await super().send(cmd)
+            if fail:
+                error = {"type": "agent_end", "errorMessage": "HTTP 503"}
+                await self._event_q.put(RpcEvent(error))
+                if failure == "disconnect":
+                    raise ConnectionError("disconnected before sending steer")
+
+        async def wait_response(self, command_type: str, **kw: Any) -> dict[str, Any]:
+            reply = await super().wait_response(command_type, **kw)
+            if self.model == "primary" and command_type == "steer":
+                if failure == "rejected":
+                    reply["success"] = False
+                if failure == "late_ack":
+                    await closing.wait()
+                if failure == "lost_ack":
+                    # Pi accepted the steer, but the connection dropped before its ack.
+                    raise TruePiClientError("process ended before response steer")
+            return reply
+
+        async def close(self, *, kill: bool = True) -> None:
+            closing.set()
+            await super().close(kill=kill)
+
+    _patch_box(monkeypatch, _StubGateway(), Attempt)
+    monkeypatch.setattr(brain_ha, "brain_candidates", lambda *a, **kw: ["primary", "backup"])
+    result = await run_true_pi_agent(
+        prompt="long task", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+        caps=RunCaps(
+            max_seconds=2, backend_model="primary", max_millipoints=spend_cap,
+            tool_millipoints_for_run=prior_tools,
+        ),
+        session_dir=tmp_path,
+    )
+    assert [tr.model for tr in attempts] == ["primary", "backup"]
+    assert result.status == "succeeded"
+    _assert_stop(events, "wall.stop")
+    assert any(c["type"] == "abort" for c in attempts[-1].sent)
+    assert [
+        (tr.model, c["message"]) for tr in attempts for c in tr.sent if c["type"] == "steer"
+    ] == [(model, LIMIT_WARN_STEER) for model in warn_on]
+    assert [k for k, _ in events].count("run.limit_warn") == (0 if failure == "ledger_locked" else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("consumed", [0, 1, 2])
+async def test_accepted_steers_survive_pre_output_503(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, consumed: int,
+) -> None:
+    from app.openai_compat import ChatSteerRequest, chat_steer
+    from app.settings import Settings
+    from pico_orchestrator import brain_ha
+
+    events: list[tuple[str, dict[str, Any]]] = []
+    prompts: list[str] = []
+    recorded_before_backup: list[str] = []
+    changes = ["改成表格", "按年级排序"]
+    ready = asyncio.get_running_loop().create_future()
+
+    async def emit(k: str, p: dict[str, Any]) -> None:
+        events.append((k, p))
+
+    class Attempt(_BoxBase):
+        async def send(self, cmd: dict[str, Any]) -> None:
+            await super().send(cmd)
+            if cmd["type"] != "prompt":
+                return
+            prompts.append(cmd["message"])
+            if self.model == "primary":
+                ready.set_result(self)
+            else:
+                recorded_before_backup.extend(p["text"] for k, p in events if k == "run.steer")
+                msg = {"role": "user", "content": cmd["message"]}
+                await self._event_q.put(RpcEvent({"type": "message_start", "message": msg}))
+                for ev in [*_turn(10, 2), {"type": "agent_end"}]:
+                    await self._event_q.put(RpcEvent(ev))
+
+    async def interrupt() -> None:
+        primary = await ready
+        settings = Settings(_env_file=None, pico_env="test", pico_openai_proxy_key="pico-dev")
+        for text in changes:
+            response = await chat_steer(
+                ChatSteerRequest(text=text), authorization="Bearer pico-dev",
+                x_conversation_id="conv", x_pico_membership_id="member-a", settings=settings,
+            )
+            assert response.status_code == 202
+        for text in changes[:consumed]:
+            msg = {"role": "user", "content": text}
+            await primary._event_q.put(RpcEvent({"type": "message_start", "message": msg}))
+        await primary._event_q.put(RpcEvent({"type": "agent_end", "errorMessage": "HTTP 503"}))
+
+    _patch_box(monkeypatch, _StubGateway(), Attempt)
+    monkeypatch.setattr(brain_ha, "brain_candidates", lambda *a, **kw: ["primary", "backup"])
+    run = run_true_pi_agent(
+        prompt="整理名单", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+        caps=RunCaps(max_seconds=2, backend_model="primary"), conversation_id="conv",
+        session_dir=tmp_path,
+    )
+    result, _ = await asyncio.wait_for(asyncio.gather(run, interrupt()), timeout=5)
+    assert result.status == "succeeded"
+    assert prompts == ["整理名单", "\n\n".join(["整理名单", *changes[consumed:]])]
+    assert recorded_before_backup == changes[:consumed]
+    assert [p["text"] for k, p in events if k == "run.steer"] == changes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resume_id,lost_ack", [("first", False), ("first", True), ("other", False)])
+async def test_limit_warning_survives_workspace_restart(
+    ledger_db: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, resume_id: str, lost_ack: bool,
+) -> None:
+    import time
+
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import RunRow, TaskRow, append_event
+    from app.run_resume import _resume_caps
+    from pico_orchestrator import brain_ha
+
+    async with ledger_db() as session:
+        session.add(TaskRow(id="t", school_id="school-a", membership_id="member-a", title="t"))
+        for rid in {"first", resume_id}:
+            session.add(RunRow(id=rid, task_id="t", status="running"))
+        await session.commit()
+    for rid in {"first", resume_id}:
+        await _add_search(rid, task_id="t")  # 14,500 / 18,125 = 80%
+    events: list[tuple[str, dict[str, Any]]] = []
+    steers: list[str] = []
+    warned = asyncio.Event()
+
+    class Attempt(_BoxBase):
+        async def wait_response(self, command_type: str, **kw: Any) -> dict[str, Any]:
+            reply = await super().wait_response(command_type, **kw)
+            if command_type == "steer" and lost_ack and len(steers) == 1:
+                raise TruePiClientError("timeout waiting for response steer")
+            if command_type == "prompt" and warned.is_set():
+                # Resume starts at 80%. The next model turn takes it over the hard cap.
+                for ev in _turn(60_000, 10_000):
+                    self._event_q.put_nowait(RpcEvent(ev))
+            return reply
+
+        async def send(self, cmd: dict[str, Any]) -> None:
+            await super().send(cmd)
+            if cmd["type"] == "steer":
+                steers.append(cmd["message"])
+                warned.set()
+
+    _patch_box(monkeypatch, _StubGateway(), Attempt)
+    monkeypatch.setattr(brain_ha, "brain_candidates", lambda primary, **kw: [primary])
+
+    async def drive(run_id: str, caps: RunCaps) -> Any:
+        async def emit(k: str, p: dict[str, Any]) -> None:
+            async with ledger_db() as session:
+                await append_event(session, run_id, k, p)
+            events.append((k, p))
+
+        return await run_true_pi_agent(
+            prompt="整理名单", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+            caps=caps, run_id=run_id, session_dir=tmp_path, conversation_id="conv",
+            artifact_store=LedgerArtifactStore(ledger_db, task_id="t", run_id=run_id),
+        )
+
+    spec = {
+        "started": time.time(),
+        "caps": {"max_seconds": 0, "backend_model": "gemini-3.8-flash", "max_millipoints": 18_125},
+    }
+    first = asyncio.create_task(drive("first", RunCaps(
+        **spec["caps"], tool_millipoints_for_run=tool_millipoints_for_run,
+    )))
+    try:
+        await asyncio.wait_for(warned.wait(), timeout=15)
+    finally:
+        first.cancel()  # API shutdown before any model output
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    result = await asyncio.wait_for(drive(resume_id, _resume_caps(spec)), timeout=15)
+    assert result.status == "succeeded"
+    _assert_stop(events, "spend.stop", 54_500)
+    expected = 1 if resume_id == "first" else 2
+    assert steers == [LIMIT_WARN_STEER] * expected
+    assert [k for k, _ in events].count("run.limit_warn") == expected
 
 
 def test_caps_for_tier_and_settings_wire_tool_pricer() -> None:

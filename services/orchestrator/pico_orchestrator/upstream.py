@@ -31,11 +31,12 @@ import hashlib
 import os
 import time
 from collections import Counter, OrderedDict
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Coroutine, Iterator
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
+from typing import Any
 
 CALL_BUDGET = 3
 RUN_SPARE = 6
@@ -343,9 +344,13 @@ class Call:
     sent: int = 0
     refused: int = field(default=0)
 
-    def can_extra(self) -> bool:
+    def check_extra(self) -> bool:
         st = _RUNS.get(self.run_id or "")
-        return self.sent < self.budget and (st is None or st.spare > 0)
+        if self.sent >= self.budget or (st is not None and st.spare <= 0):
+            self.refused += 1
+            count(self.purpose, "budget_spent")
+            return False
+        return True
 
     def allow(self) -> bool:
         if self.sent == 0:
@@ -354,11 +359,9 @@ class Call:
             if st is not None:
                 st.sent += 1
             return True
-        st = run_state(self.run_id)
-        if self.sent >= self.budget or (st is not None and st.spare <= 0):
-            self.refused += 1
-            count(self.purpose, "budget_spent")
+        if not self.check_extra():
             return False
+        st = run_state(self.run_id)
         self.sent += 1
         if st is not None:
             st.spare -= 1
@@ -367,7 +370,7 @@ class Call:
 
 
 async def race[T](
-    start: Callable[[int], Awaitable[T] | None],
+    start: Callable[[int], Coroutine[Any, Any, T] | None],
     call: Call,
     *,
     relaunch: Callable[[BaseException], bool],
@@ -382,24 +385,29 @@ async def race[T](
     attempt = 0
     last_exc: Exception | None = None
     st = run_state(call.run_id or CALLER.get().run_id)
-    while call.allow():
+    while True:
         aw = start(attempt)
         if aw is None:
             break
-        if attempt:
-            count(call.purpose, "retry")
-        try:
-            return await aw, attempt
-        except Exception as exc:
-            if not relaunch(exc):
-                raise
-            last_exc = exc
-            extra = call.can_extra()
-            wait = pause(exc, attempt) if extra else 0.0
-            if extra and st is not None:
-                st.retries.append(RetryNotice(attempt + 2, float(wait)))
-        if wait > 0:
-            await asyncio.sleep(wait)
+        # Select a real candidate before announcing it. Close the unstarted
+        # coroutine if cancelled during backoff or another call uses the spare.
+        with closing(aw):
+            if last_exc is not None:
+                wait = pause(last_exc, attempt - 1)
+                if st is not None:
+                    st.retries.append(RetryNotice(attempt + 1, float(wait)))
+                if wait > 0:
+                    await asyncio.sleep(wait)
+            if not call.allow():
+                break
+            if attempt:
+                count(call.purpose, "retry")
+            try:
+                return await aw, attempt
+            except Exception as exc:
+                if not relaunch(exc) or not call.check_extra():
+                    raise
+                last_exc = exc
         attempt += 1
     if last_exc is not None:
         raise last_exc
