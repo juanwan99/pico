@@ -88,6 +88,8 @@ class _DrillClient:
         cap = kw.pop('timeout', 10); timeout = cap if deadline is None else _remaining(deadline, cap)
         try:
             response = self.http.request(method, url, timeout=timeout, **kw)
+        except httpx.TimeoutException:
+            raise TimeoutError('drill HTTP timed out') from None
         except httpx.HTTPError:
             raise RuntimeError('drill HTTP transport failed') from None
         if deadline is not None: _remaining(deadline)
@@ -198,6 +200,11 @@ class LiveEduLedgerClient(_DrillClient):
                     {'pico_event_id': r['pico_event_id'], 'points': r['points']} for r in rows
                 ]
                 self.raw_rows[run_id] = current_rows
+                debits = {r['pico_event_id']: r['points'] for r in current_rows}
+                if len(debits) != len(current_rows):
+                    # Further releases cannot undo a duplicate. Reconcile the original rows.
+                    return {**refreshed, 'points': None, 'tokens_unknown': True,
+                            'edu_rows': current_rows}
                 # The ledger only sees the IDs we sent. Check for releases during
                 # the query before accepting even a complete (or empty) result.
                 latest = _events(self.probe('usage_events', run_id=run_id, deadline=deadline))
@@ -208,7 +215,7 @@ class LiveEduLedgerClient(_DrillClient):
                     refreshed = {'pico_events': events, 'pico_points': pico['points']}
                     if pico['tokens_unknown']:
                         break
-                elif (total := self._debit_total(events, current_rows)) is not None:
+                elif (total := self._debit_total(events, debits)) is not None:
                     return {**refreshed, 'points': str(total), 'tokens_unknown': False}
             except (TimeoutError, RuntimeError, ValueError) as exc:
                 if current_rows is None:
@@ -224,20 +231,19 @@ class LiveEduLedgerClient(_DrillClient):
         return {'points': None, 'tokens_unknown': True, 'edu_rows': current_rows}
 
     @staticmethod
-    def _debit_total(events, rows):
+    def _debit_total(events, debits):
         free_sandbox_ids = {e['id'] for e in events if _is_free_sandbox(e)}
         required = {
             e['id'] for e in events
             if e['id'] not in free_sandbox_ids and _amount(e['points']) > 0
         }
-        row_ids = {r['pico_event_id'] for r in rows}
-        if len(row_ids) != len(rows) or not required <= row_ids <= {e['id'] for e in events}:
+        if not required <= debits.keys() <= {e['id'] for e in events}:
             return None
         total = Decimal(0)
-        for row in rows:
-            if row['points'] is None and row['pico_event_id'] in free_sandbox_ids:
+        for event_id, points in debits.items():
+            if points is None and event_id in free_sandbox_ids:
                 continue
-            amount = _raw_amount(row['points'])
+            amount = _raw_amount(points)
             if amount is None:
                 return None
             total += amount

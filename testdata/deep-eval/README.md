@@ -71,7 +71,7 @@ B2b-1：E组实跑须提供 `--edu-ledger-cmd '<只读账本适配器>'` 与 `--
 - Pico探针：`{"action":"residuals","conversation_id":"<id>","run_id":"<id>"}` → `{"residual_containers_after_stop":0,"residual_locks_after_stop":0,"workspace_idle":true}`；终态等待与残留轮询共用15秒宽限截止，三项清空立即放行，期满返最后采样，协调器同时核两项计数为0和workspace_idle=true才放行，否则判失败；迟到回执报错。
 - Pico探针：`{"action":"lifecycle_state","conversation_id":"<id>"}` → `{"containers":{"<box-id>":"<run-id>"},"workspace":{"idle":false}}`。
 - Pico受控关闭：`{"action":"close_sandbox","conversation_id":"<id>","session_ids":["<sid>"]}` → `{"<sid>":{"absent":true}}`；须关闭并验证指定会话已不存在。
-- Edu账本：`{"school_id":"<演练校ID>","run_id":"<id>","pico_event_ids":["<event-id>"]}` → `{"rows":[{"pico_event_id":"<event-id>","points":"0.123"}]}`；只读查询 `public.pico_wallet_ledger` 的 `kind='debit' AND billed_to='member'` 原始行，严格按演练校、run及事件ID限定，不另建账本或换算积分。协调器每次读完扣款行都复查本轮原始事件，包括首次为空的情况。若事件集合变化，在原截止时间内保留已读明细，用更新后的 ID 重查扣款。超时仍未确认时，实扣和 E8 的 `match` 均记 `unchecked`（未核），E 组核账不通过。
+- Edu账本：`{"school_id":"<演练校ID>","run_id":"<id>","pico_event_ids":["<event-id>"]}` → `{"rows":[{"pico_event_id":"<event-id>","points":"0.123"}]}`；只读查询 `public.pico_wallet_ledger` 的 `kind='debit' AND billed_to='member'` 原始行，严格按演练校、run及事件ID限定，不另建账本或换算积分。同一次查询返回重复的 `pico_event_id` 时，保留全部扣款行，立即交给逐行核账判红，E8 的 `match` 记 `false`。其余情况都复查本轮原始事件，包括首次为空的情况。若事件集合变化，在原截止时间内保留已读明细，用更新后的 ID 重查扣款。发现新增用量后，若复查结算状态的 HTTP 请求超时或等待扣款超时，实扣和 E8 的 `match` 均记 `unchecked`（未核），E 组核账不通过。
 
 #1646 起跑适配器（在仓库根目录执行，所有连接值由起跑方注入）：
 

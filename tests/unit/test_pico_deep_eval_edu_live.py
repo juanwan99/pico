@@ -158,10 +158,13 @@ def test_residual_types(live, cfg, env, key, value):
         result = original(args, **kw); body = json.loads(result.stdout); body[key] = value
         return NS(returncode=0, stdout=json.dumps(body))
     with pytest.raises(ValueError): live.make_residual_checker(cfg, **{**env.options, 'grace_s': 1, 'subprocess_run': command})('conv', 'run', cfg)
-def test_auth_failure_never_exposes_secrets(env, capsys):
-    def fail(request): raise httpx.ReadTimeout('synthetic-secret synthetic-ticket Bearer synthetic-token')
+@pytest.mark.parametrize('failure,expected', [
+    (httpx.ReadTimeout, TimeoutError), (httpx.ConnectError, RuntimeError),
+])
+def test_auth_failure_never_exposes_secrets(env, capsys, failure, expected):
+    def fail(request): raise failure('synthetic-secret synthetic-ticket Bearer synthetic-token')
     env.client.http = httpx.Client(transport=httpx.MockTransport(fail))
-    with pytest.raises(RuntimeError) as error: env.client.pico_billing('run')
+    with pytest.raises(expected) as error: env.client.pico_billing('run')
     assert not any(v in str(error.value) + str(capsys.readouterr()) for v in ( 'synthetic-secret', 'synthetic-ticket', 'synthetic-token'))
     env.client.http.close()
 def test_settlement_waits_and_preserves_run_cache(env):
@@ -608,7 +611,11 @@ def test_ledger_poll_failure_retains_only_this_attempt(env, last, failure, reaso
         raw_rows_fn=client.raw_rows.get, errors=errors)['runs']
     assert row['edu_rows'] == expected
     assert row['edu_points'] == 'unknown' and not row['raw_reconciliation']['ok']
-    assert errors == [f'run:edu:{reason}']
+    if last == 'duplicate':
+        assert 'duplicate edu row event-a' in row['raw_reconciliation']['error']
+        assert not errors  # A duplicate is conclusive even while another debit is missing.
+    else:
+        assert errors == [f'run:edu:{reason}']
 
 
 def stopped_bill(client):
@@ -750,6 +757,54 @@ def test_poll_keeps_rows_across_new_usage(env, outcome):
         assert row['edu_rows'] == [first] and row['edu_points'] == 'unchecked'
         assert row['raw_reconciliation']['ok'] is None
         assert '超时' in row['raw_reconciliation']['reason']
+
+
+@pytest.mark.parametrize('outcome,match,unchecked', [
+    ('duplicate', 'false', 0), ('http_timeout', 'unchecked', 1),
+])
+def test_new_usage_e8_and_report(env, tmp_path, outcome, match, unchecked):
+    import csv
+
+    import pico_deep_eval_report as report
+    from test_pico_deep_eval_edu import rows
+    from test_pico_deep_eval_report import add
+
+    client = env.client
+    events, env.events = env.events, env.events[:1]
+    first, second = [{'pico_event_id': e['id'], 'points': e['points']} for e in events]
+    original = client.run_command
+
+    def command(args, **kw):
+        result = original(args, **kw)
+        if args == client.ledger_cmd and env.events != events:
+            env.events = events
+            if outcome == 'duplicate':
+                env.rows = [first, first, second]
+        return result
+
+    def on_request(request):
+        if (outcome == 'http_timeout' and env.events == events
+                and request.url.path.endswith('/v1/usage/points')):
+            raise httpx.ReadTimeout('synthetic-secret')
+
+    client.run_command = command
+    client.http.event_hooks['request'].append(on_request)
+    row = stopped_bill(client)
+    assert row['pico_events'] == events
+    folder = add(tmp_path, 'E5', 'E', bills={'runs': [row]}, run_ids=['run'])
+    evidence = {}
+    edu.reconcile_e_batch(folder.parents[2], rows()[:-1], tmp_path, evidence)
+    with (tmp_path / 'reconciliation.csv').open() as stream:
+        stopped, = [r for r in csv.DictReader(stream) if r['run_id'] == 'run']
+    assert evidence['reconciliation_error'] == 1
+    assert (stopped['match'], report.summarize_archive(tmp_path)['unchecked_count']) == (
+        match, unchecked)
+    if outcome == 'duplicate':
+        assert row['edu_rows'] == [first, first, second]
+        assert 'duplicate edu row event-a' in row['raw_reconciliation']['error']
+    else:
+        assert row['edu_rows'] == [first] and row['edu_points'] == 'unchecked'
+        assert row['raw_reconciliation']['ok'] is None
 
 
 def test_usage_recheck_timeout_cannot_confirm_previous_snapshot(env):
