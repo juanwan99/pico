@@ -607,3 +607,69 @@ def test_local_backup_units(suffix, command, schedule):
         for line in original.splitlines():
             if line.startswith(("Nice=", "IOSchedulingClass=", "TimeoutStartSec=")):
                 assert line in service.splitlines()
+
+
+@pytest.mark.parametrize("keep", ["0", "-1", "bad"])
+def test_local_invalid_keep_stops_before_packaging(tmp_path, monkeypatch, keep):
+    monkeypatch.setenv("PICO_BACKUP_LOCAL_KEEP", keep)
+    previous = tmp_path / "pico-backup-local" / _stamp(1) / "COMPLETE"
+    previous.parent.mkdir(parents=True)
+    previous.write_text(_stamp(1))
+    result = _run_backup(tmp_path, command="run-local", stamp=_stamp(2))
+    assert result.returncode == 1
+    assert previous.read_text() == _stamp(1)
+    assert not (tmp_path / "docker.log").exists()
+    status = json.loads((tmp_path / "logs/pico-backup-local-status.json").read_text())
+    assert status["state"] == "FAIL" and "PICO_BACKUP_LOCAL_KEEP" in status["detail"]
+    assert status["detail"] in (tmp_path / "alert.log").read_text()
+
+
+@pytest.mark.parametrize(("command", "status_name"), [
+    ("run-local", "pico-backup-local-status.json"),
+    ("drill-local", "pico-backup-local-drill-status.json"),
+])
+def test_local_unavailable_work_alerts(tmp_path, command, status_name):
+    work = tmp_path / "work"
+    work.touch()  # mkdir must fail even when the test runs as root
+    result = _run_backup(tmp_path, command=command)
+    assert result.returncode == 1
+    status = json.loads((tmp_path / "logs" / status_name).read_text())
+    assert status["state"] == "FAIL" and str(work) in status["detail"]
+    assert status["detail"] in (tmp_path / "alert.log").read_text()
+    assert not (tmp_path / "docker.log").exists()
+
+
+def test_watch_with_unavailable_work(tmp_path):
+    (tmp_path / "work").touch()
+    status = tmp_path / "logs/pico-backup-local-status.json"
+    result = _run_backup(tmp_path, command="watch", status_path=status)
+    assert result.returncode == 0
+    assert "last_stale_alert" in json.loads(status.read_text())
+    assert (tmp_path / "alert.log").is_file()
+
+
+def test_local_unwritable_status_alerts_before_rotation(tmp_path):
+    status = tmp_path / "logs/pico-backup-local-status.json"
+    status.mkdir(parents=True)
+    local = tmp_path / "pico-backup-local"
+    for day in range(1, 4):
+        (local / _stamp(day)).mkdir(parents=True)
+        (local / _stamp(day) / "COMPLETE").write_text(_stamp(day))
+    result = _run_backup(tmp_path, command="run-local", stamp=_stamp(4))
+    assert result.returncode == 1
+    assert sorted(p.parent.name for p in local.glob("*/COMPLETE")) == [
+        _stamp(day) for day in range(1, 5)
+    ]
+    assert str(status) in (tmp_path / "alert.log").read_text()
+    assert "FAIL" in (tmp_path / "logs/pico-backup.log").read_text()
+    _assert_local_only(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["pico-backup-local", "pico-backup"])
+def test_stale_watch_names_matching_timer(tmp_path, name):
+    status = tmp_path / "logs" / f"{name}-status.json"
+    status.parent.mkdir()
+    status.write_text('{"last_ok":"2020-01-01T00:00:00+00:00"}')
+    result = _run_backup(tmp_path, command="watch", status_path=status)
+    assert result.returncode == 0
+    assert f"systemctl --user status {name}.timer" in (tmp_path / "alert.log").read_text()

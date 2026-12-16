@@ -30,6 +30,7 @@ LOCAL_DIR="${PICO_BACKUP_LOCAL_DIR:-$(dirname -- "$WORK")/pico-backup-local}"
 LOCAL_KEEP="${PICO_BACKUP_LOCAL_KEEP:-3}"
 LOG_DIR="${PICO_BACKUP_LOG_DIR:-$HOME/logs}"
 STATUS_JSON="${PICO_BACKUP_STATUS_JSON:-$LOG_DIR/pico-backup-status.json}"
+LOCAL_STATUS_JSON="$LOG_DIR/pico-backup-local-status.json"
 ALERT_BIN="${PICO_BACKUP_ALERT:-$HOME/scripts/edu-backup-alert.py}"
 PICO_ENV="${PICO_BACKUP_ENV:-/opt/pico/.env}"
 API="${PICO_BACKUP_API_CONTAINER:-}"
@@ -44,7 +45,7 @@ STALE_HOURS="${PICO_BACKUP_STALE_HOURS:-26}"
 PART_MB="${PICO_BACKUP_PART_MB:-128}"
 
 umask 077
-mkdir -p "$WORK" "$LOG_DIR"
+mkdir -p "$LOG_DIR"
 
 log() { printf '%s %s\n' "$(date -Iseconds)" "$*" >&2; }
 
@@ -67,7 +68,7 @@ PY
 
 fail() {
   local why="$1"
-  write_status FAIL "$why"
+  write_status FAIL "$why" || log "cannot write FAIL to $STATUS_JSON"
   if [[ -f "$ALERT_BIN" ]]; then
     python3 "$ALERT_BIN" --subject "[pico] 备份失败 $(hostname)" \
       --body "pico 每日备份失败：$why。看 $LOG_DIR/pico-backup.log 与 $STATUS_JSON。" >/dev/null 2>&1 || true
@@ -165,7 +166,8 @@ resolve_api_container() {
 cmd_run() {
   local stamp dir
   if [[ "$1" == run-local ]]; then
-    STATUS_JSON="$LOG_DIR/pico-backup-local-status.json"
+    STATUS_JSON="$LOCAL_STATUS_JSON"
+    [[ "$LOCAL_KEEP" =~ ^[1-9][0-9]*$ ]] || fail "PICO_BACKUP_LOCAL_KEEP must be a positive integer"
     # Route unhandled errors (e.g. SHA256SUMS or rename) through fail once, in the parent.
     set -E
     trap '(( BASH_SUBSHELL )) || fail "local backup failed at line $LINENO"' ERR
@@ -181,6 +183,7 @@ cmd_run() {
 # Set the caller's stamp and dir under the shared run lock.
 package_backup() {
   local f
+  mkdir -p "$WORK" || fail "cannot create $WORK"
   API="$(resolve_api_container)" || fail "no running pico-api container"
   trap 'fail "超时或被停（SIGTERM）"' TERM
   exec 9>"$WORK/run.lock"
@@ -279,8 +282,8 @@ publish_local() {
   # rename fails across filesystems instead of exposing a partial copy with COMPLETE.
   python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$dir" "$LOCAL_DIR/$stamp"
   trap - EXIT
-  local_complete | tail -n "+$((LOCAL_KEEP + 1))" | xargs -r -d '\n' rm -rf --
-  write_status OK "$stamp $bytes bytes"
+  write_status OK "$stamp $bytes bytes" || fail "cannot write OK to $STATUS_JSON"
+  local_complete | sed "1,${LOCAL_KEEP}d" | xargs -r -d '\n' rm -rf --
   log "OK $stamp"
 }
 
@@ -326,6 +329,7 @@ cmd_drill() {
     DRILL_STATUS="$LOG_DIR/pico-backup-local-drill-status.json"
   fi
   [[ "$corrupt" == --corrupt ]] && CORRUPT=armed
+  mkdir -p "$WORK" || drill_fail "cannot create $WORK"
   resolve_api_container >/dev/null || drill_fail "no running pico-api container"
   min_root="${PICO_BACKUP_DRILL_MIN_ROOT_GB:-20}"
   min_work="${PICO_BACKUP_DRILL_MIN_WORK_GB:-30}"
@@ -450,8 +454,10 @@ PY
 )"
   log "watch $verdict"
   if [[ "$verdict" == STALE\ * ]] && [[ -f "$ALERT_BIN" ]]; then
+    local timer=pico-backup.timer
+    [[ "$STATUS_JSON" == "$LOCAL_STATUS_JSON" ]] && timer=pico-backup-local.timer
     python3 "$ALERT_BIN" --subject "[pico] 备份超过 ${STALE_HOURS} 小时没有成功 $(hostname)" \
-      --body "pico 上次成功备份：${verdict#STALE }前。看 $LOG_DIR/pico-backup.log、$STATUS_JSON 和 systemctl --user status pico-backup.timer。" \
+      --body "pico 上次成功备份：${verdict#STALE }前。看 $LOG_DIR/pico-backup.log、$STATUS_JSON 和 systemctl --user status $timer。" \
       >/dev/null 2>&1 || log "alert mail failed"
   fi
 }
