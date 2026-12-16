@@ -253,6 +253,19 @@ def delivery_clauses(answer: str) -> Iterator[DeliveryClause]:
             yield DeliveryClause(clause, prior, delivered, counts)
 
 
+def _is_source(part: DeliveryClause, m: re.Match[str]) -> bool:
+    """A name before this turn's action is its source, not its output."""
+    verb = _DELIVERY_VERB.search(part.text)
+    return part.prior is False and verb is not None and m.end() <= verb.start()
+
+
+def cites_source(answer: str) -> bool:
+    """Whether this turn's action names an existing file it worked from."""
+    return any(
+        _is_source(part, m) for part in delivery_clauses(answer) for m in _NAMED_FILE.finditer(part.text)
+    )
+
+
 def has_explicit_delivery(answer: str) -> bool:
     return any(part.explicit for part in delivery_clauses(answer))
 
@@ -343,13 +356,10 @@ def self_check_facts(
             available = previous
         elif part.prior is False:
             available = delivered
-        verb = _DELIVERY_VERB.search(part.text)
         for m in _NAMED_FILE.finditer(part.text):
             name = os.path.basename(m.group(1) or m.group(2))
-            # A name before this turn's action is its source, not its output.
-            source = part.prior is False and verb is not None and m.end() <= verb.start()
             # A quoted name may also be an input, an outputs/ path cannot.
-            if name in (names | previous if source else available) or (
+            if name in (names | previous if _is_source(part, m) else available) or (
                 not m.group(1) and (name in others or name in (asked or ""))
             ):
                 continue

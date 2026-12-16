@@ -2513,6 +2513,7 @@ async def _self_check_now(
     from pico_orchestrator.true_pi.self_check import (
         CHECK_TIMEOUT_S,
         box_check_command,
+        cites_source,
         delivery_clauses,
         parse_box_report,
         self_check_facts,
@@ -2583,8 +2584,10 @@ async def _self_check_now(
         if can_land_fenced:
             for name, _body in fenced:
                 artifact_titles.setdefault(name, "")
-    if not workspace and any(part.prior and part.delivered for part in delivery_clauses(answer)):
-        # Earlier chat deliveries can substantiate a recap, never this turn's count.
+    recap = any(part.prior and part.delivered for part in delivery_clauses(answer))
+    if not workspace and (recap or cites_source(answer)):
+        # Earlier chat deliveries can substantiate a recap or a cited source,
+        # never this turn's count.
         factory = _ledger_session_factory(artifact_store)
         if factory is not None:
             from app.db import RunRow
@@ -2594,7 +2597,8 @@ async def _self_check_now(
                 run = await session.get(RunRow, rid)
                 if run is not None:
                     prior = await prior_user_artifacts(session, run)
-                    had = count_user_artifacts(prior) > 0
+                    if recap:
+                        had = count_user_artifacts(prior) > 0
                     prior_titles = {title for _, title, _ in prior}
     facts = self_check_facts(
         answer, report, had_files_before=had, asked=asked, artifact_titles=artifact_titles,
