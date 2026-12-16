@@ -44,6 +44,8 @@
 - git SHA 不当 Docker build-arg（§15）；同机只能一个 prod-update（flock，§97）；生产容器不继承宿主代理（§96）。
 - 吞错：`catch_guard.py` 挡新改行里的空 except / 不记原因就 return·continue；确有理由行尾写 `# swallow-ok: <原因>`。
 
+工作台登录态手动验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
+
 ## E2E 过门登记（`ap-check` 机读，格式固定，每条独占一行）
 
 命中下列路径的 PR，回执附 `E2E: <命令> → <结果> @<环境>`；`prod-update` 末尾跑同一条冒烟，失败即部署失败（#1095）。
