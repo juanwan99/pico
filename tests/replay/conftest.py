@@ -166,24 +166,31 @@ class Stack:
 
     async def _read_turn(
         self, client: httpx.AsyncClient, conversation: str, prompt: str, allow_interrupt: bool
-    ) -> str:
+    ) -> dict:
         body = {"model": "pico-deep", "stream": True,
                 "messages": [{"role": "user", "content": prompt}]}
         headers = {"X-Conversation-Id": conversation, "Accept": "text/event-stream"}
         reply: list[str] = []
+        stream_end: list[str] = []
         try:
             async with client.stream("POST", "/v1/chat/completions", json=body,
                                      headers=headers) as resp:
                 resp.raise_for_status()
                 async for line in resp.aiter_lines():
-                    if not line.startswith("data:") or line[5:].strip() == "[DONE]":
+                    if not line.startswith("data:"):
                         continue
-                    for choice in json.loads(line[5:]).get("choices") or []:
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        stream_end.append("[DONE]")
+                        continue
+                    for choice in json.loads(data).get("choices") or []:
                         reply.append(str((choice.get("delta") or {}).get("content") or ""))
+                        if choice.get("finish_reason"):
+                            stream_end.append(f"finish:{choice['finish_reason']}")
         except httpx.HTTPError:
             if not allow_interrupt:
                 raise
-        return "".join(reply)
+        return {"reply": "".join(reply), "stream_end": stream_end}
 
     async def _watch_actions(self, conversation: str) -> None:
         for action in self.actions:
@@ -244,20 +251,21 @@ class Stack:
                 self._read_turn(stream_client, conversation, prompt, allow_interrupt)
             )
             try:
-                reply, _ = await asyncio.gather(read, watcher)
+                turn, _ = await asyncio.gather(read, watcher)
             except BaseException:
                 for task in (read, watcher):
                     if not task.done():
                         task.cancel()
                 raise
         else:
-            reply = await self._read_turn(stream_client, conversation, prompt, False)
+            turn = await self._read_turn(stream_client, conversation, prompt, False)
         if stream_client is not self.client:
             await stream_client.aclose()
         tasks, run = await self._wait_terminal(conversation)
         run_id = run["id"]
         return {
-            "reply": reply,
+            "reply": turn["reply"],
+            "stream_end": turn["stream_end"],
             "task": tasks[0],
             "run": (await self.get(f"/v1/runs/{run_id}"))["run"],
             "events": (await self.get(f"/v1/runs/{run_id}/events"))["events"],

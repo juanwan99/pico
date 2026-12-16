@@ -10,12 +10,12 @@
  * 接管 stops the task and holds the page (the AI's hands are refused) until 交还 AI.
  * Hand back (#1238): the AI's turn ended on this page →「让 AI 接着做」(the caller's node).
  * States (#1596): connecting → live; a drop → reconnecting (over the last frame); no picture by
- * the deadline → failed + 重试 (rebuilds only the stream); 404 → dead. Each stream build gets a
+ * the deadline → failed + 重试 (checks the same session again); expiry → dead. Each stream build gets a
  * number, and answers carrying an older number are dropped. A polled window drops only after
  * STREAM_RETRY_MS of failing screenshots. Typing goes on while reconnecting; 交还 AI and
  *「让 AI 接着做」stay while reconnecting or failed.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import {
   destroyPicoSandboxSession,
@@ -91,6 +91,10 @@ const VIEWPORT_H = 800;
 const REOPEN_BUTTON_CLASS =
   'rounded-lg bg-[#1a1a1a] px-3.5 py-1.5 text-[13px] font-medium text-white';
 
+// The rail can remount with the same ledger event. Remember expired IDs across mounts.
+const missingSessions = new Set<string>();
+const sessionExpiry = new EventTarget();
+
 type PaneLive = 'connecting' | 'live' | 'reconnecting' | 'failed' | 'dead';
 type PanePoint = { x: number; y: number };
 type PaneDrag = {
@@ -156,7 +160,9 @@ export default function SandboxWebPane({
   const [status, setStatus] = useState('打开中');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [live, setLive] = useState<PaneLive>('connecting');
+  const [live, setLive] = useState<PaneLive>(() =>
+    missingSessions.has(sessionId) ? 'dead' : 'connecting',
+  );
   const [chromeOpen, setChromeOpen] = useState(false);
   const [humanHold, setHumanHold] = useState(false);
   const [aiActing, setAiActing] = useState(false);
@@ -177,6 +183,7 @@ export default function SandboxWebPane({
    */
   const streamSeqRef = useRef(0);
   const streamingRef = useRef(false);
+  const connectionRef = useRef<AbortController | null>(null);
   /** Screenshot requests are numbered as sent; one that lands only counts if it is newer. */
   const shotSeqRef = useRef(0);
   const shotLandedRef = useRef(0);
@@ -246,11 +253,31 @@ export default function SandboxWebPane({
 
   const markDead = useCallback(() => {
     streamSeqRef.current += 1;
+    connectionRef.current?.abort();
     setPane('dead');
     setStatus('已关');
     setError(null);
     setChromeOpen(false);
   }, [setPane]);
+
+  // A request from an earlier mount can return after the teacher reopens the same pane.
+  useLayoutEffect(() => {
+    sessionExpiry.addEventListener(sessionId, markDead);
+    return () => sessionExpiry.removeEventListener(sessionId, markDead);
+  }, [markDead, sessionId]);
+
+  const expireSession = useCallback(() => {
+    missingSessions.add(sessionId);
+    sessionExpiry.dispatchEvent(new Event(sessionId));
+  }, [sessionId]);
+
+  const stopIfMissing = useCallback((err: unknown) => {
+    if (!(err instanceof Error && 'status' in err && err.status === 404)) {
+      return false;
+    }
+    expireSession();
+    return true;
+  }, [expireSession]);
 
   /** Gave up on this stream build: everything still in flight is dropped until 重试. */
   const markFailed = useCallback(() => {
@@ -293,14 +320,18 @@ export default function SandboxWebPane({
 
   /** Resolves true only when this screenshot is the one now on screen. */
   const refreshShot = useCallback(async (): Promise<boolean> => {
+    const signal = connectionRef.current?.signal;
+    if (!signal || signal.aborted) {
+      return false;
+    }
     const seq = streamSeqRef.current;
     const n = ++shotSeqRef.current;
     let blob: Blob;
     try {
-      blob = await getPicoSandboxScreenshot(sessionId);
+      blob = await getPicoSandboxScreenshot(sessionId, signal);
     } catch (err) {
-      if (n < shotLandedRef.current) {
-        return false; // a newer screenshot is already on screen
+      if (stopIfMissing(err) || n < shotLandedRef.current) {
+        return false;
       }
       throw err;
     }
@@ -316,22 +347,7 @@ export default function SandboxWebPane({
     setImage({ src: next });
     showPicture();
     return true;
-  }, [sessionId, showPicture]);
-
-  const refreshMeta = useCallback(async () => {
-    const seq = streamSeqRef.current;
-    try {
-      const meta = await getPicoSandboxSession(sessionId);
-      if (seq === streamSeqRef.current) {
-        applyMeta(meta);
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (seq === streamSeqRef.current && message.includes('404')) {
-        markDead();
-      }
-    }
-  }, [applyMeta, markDead, sessionId]);
+  }, [sessionId, showPicture, stopIfMissing]);
 
   const stopped = live === 'failed' || live === 'dead';
 
@@ -339,64 +355,57 @@ export default function SandboxWebPane({
     if (stopped) {
       return;
     }
-    let cancelled = false;
+    const abort = new AbortController();
+    connectionRef.current = abort;
+    const { signal } = abort;
+    let retry = 0;
+    let interval = 0;
+    const refreshMeta = async () => {
+      let meta;
+      try {
+        meta = await getPicoSandboxSession(sessionId, signal);
+      } catch (err) {
+        stopIfMissing(err); // Transient errors retry on the next metadata tick.
+        return false;
+      }
+      if (meta.alive === false) {
+        expireSession();
+      } else if (!signal.aborted) {
+        applyMeta(meta);
+      }
+      return meta.alive;
+    };
     const tick = async () => {
       const seq = streamSeqRef.current;
       try {
         const landed = await refreshShot();
-        if (landed && !cancelled && seq === streamSeqRef.current) {
+        if (landed && !signal.aborted && seq === streamSeqRef.current) {
           setStatus('请在此画面操作');
           setError(null);
         }
-      } catch (err) {
-        if (!cancelled && seq === streamSeqRef.current) {
-          const message = err instanceof Error ? err.message : String(err);
-          if (message.includes('404')) {
-            markDead();
-          } else if (!streamingRef.current) {
-            // Frames own the picture while they stream, as in refreshShot. A polled window has
-            // no stream to say it dropped: it drops when screenshots keep failing and none has
-            // landed for STREAM_RETRY_MS, not on one failing while the page navigates.
-            if (Date.now() - pictureAtRef.current >= STREAM_RETRY_MS) {
-              losePicture();
-            }
+      } catch {
+        if (!signal.aborted && seq === streamSeqRef.current && !streamingRef.current) {
+          // A polled window drops only after STREAM_RETRY_MS without a screenshot.
+          if (Date.now() - pictureAtRef.current >= STREAM_RETRY_MS) {
+            losePicture();
           }
         }
       }
     };
-    void tick();
-    void refreshMeta();
     let ticks = 0;
-    const id = window.setInterval(() => {
-      if (cancelled || liveRef.current === 'dead') {
+    const poll = () => {
+      if (signal.aborted) {
         return;
       }
       ticks += 1;
-      if (streamingRef.current) {
-        if (ticks % META_EVERY_TICKS === 0) {
-          void refreshMeta();
-        }
-        return;
+      if (!streamingRef.current) {
+        void tick();
       }
-      void tick();
-      void refreshMeta();
-    }, POLL_MS);
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current);
-        objectUrlRef.current = null;
+      if (!streamingRef.current || ticks % META_EVERY_TICKS === 0) {
+        void refreshMeta();
       }
     };
-  }, [losePicture, markDead, refreshMeta, refreshShot, stopped]);
 
-  useEffect(() => {
-    if (stopped) {
-      return;
-    }
-    const abort = new AbortController();
-    let retry = 0;
     const run = async () => {
       const seq = streamSeqRef.current;
       try {
@@ -411,7 +420,7 @@ export default function SandboxWebPane({
               const decoded = new Image();
               decoded.src = src;
               await decoded.decode();
-              if (abort.signal.aborted || seq !== streamSeqRef.current) {
+              if (signal.aborted || seq !== streamSeqRef.current) {
                 return;
               }
               if (!streamingRef.current) {
@@ -425,12 +434,14 @@ export default function SandboxWebPane({
               stopStreaming();
             }
           },
-          abort.signal,
+          signal,
         );
-      } catch {
-        /* fall back to polling below */
+      } catch (err) {
+        if (stopIfMissing(err)) {
+          return;
+        }
       }
-      if (abort.signal.aborted || seq !== streamSeqRef.current) {
+      if (signal.aborted || seq !== streamSeqRef.current) {
         return;
       }
       // Only a stream that was drawing the picture takes it down; PNG polling answers for itself.
@@ -447,14 +458,33 @@ export default function SandboxWebPane({
         }
       }, STREAM_RETRY_MS);
     };
-    void run();
+    // A restored ledger ID may already be gone. Only metadata can tell us without a 404.
+    const connect = async () => {
+      const alive = await refreshMeta();
+      if (signal.aborted) {
+        return;
+      }
+      if (!alive) {
+        retry = window.setTimeout(connect, POLL_MS);
+        return;
+      }
+      void tick();
+      void run();
+      interval = window.setInterval(poll, POLL_MS);
+    };
+    void connect();
     return () => {
       streamSeqRef.current += 1;
       abort.abort();
+      window.clearInterval(interval);
       window.clearTimeout(retry);
       streamingRef.current = false;
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
     };
-  }, [losePicture, sessionId, showPicture, stopStreaming, stopped]);
+  }, [applyMeta, expireSession, losePicture, refreshShot, sessionId, showPicture, stopIfMissing, stopStreaming, stopped]);
 
   // Connecting / reconnecting never hang: no picture by the deadline → 画面没连上 + 重试.
   useEffect(() => {
@@ -776,7 +806,11 @@ export default function SandboxWebPane({
       if (next.kind !== 'browser') {
         stopStreaming();
       }
-      await refreshShot();
+      if (liveRef.current === 'failed') {
+        retryStream();
+      } else {
+        await refreshShot();
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (message.includes('404') || message.includes('session_not_found')) {

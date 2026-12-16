@@ -695,7 +695,6 @@ class SandboxRuntime:
         return self._public_meta(session, message=f"已切到{chosen.kind}窗口")
 
     async def screenshot(self, session: SandboxSession) -> dict[str, Any]:
-        await self._purge()
         await self._sync(session)
         await self._save_login(session, throttle=True)
         return self._public_meta(
@@ -704,6 +703,16 @@ class SandboxRuntime:
         )
 
     async def pane_meta(self, session: SandboxSession) -> dict[str, Any]:
+        # The embedded sidecar has already resolved the session before the TTL purge.
+        return await self.session_meta(
+            session.session_id, school_id=session.school_id, membership_id=session.membership_id
+        )
+
+    async def session_meta(
+        self, session_id: str, *, school_id: str, membership_id: str
+    ) -> dict[str, Any]:
+        await self._purge()
+        session = self.require_owner(session_id, school_id=school_id, membership_id=membership_id)
         win = session.focused()
         if not session.is_streaming(win):
             return await self.screenshot(session)

@@ -8,8 +8,9 @@ run must have delivered, compared with what the store reads back (not the model'
 Optional ``scenario.json`` supplies ``max_context`` (test-only model policy override),
 ``prompts`` (successive real API turns), ``status``/``expected_status``, injected
 ``compaction_failure``, ``actions`` (data-driven cancel / restart steps keyed by
-``upstream_calls``), and expected delivery/script checks. ``known_red`` declares exact
-red-line values pending a decision (``pending`` issue).
+``upstream_calls``), expected stream end frames (``expected_stream_end``, e.g.
+``["finish:stop", "[DONE]"]``), and expected delivery/script checks. ``known_red``
+declares exact red-line values pending a decision (``pending`` issue).
 
     pytest -q tests/replay            # compare
     pytest -q tests/replay --update   # rewrite events.expected.jsonl from this run
@@ -208,6 +209,10 @@ async def test_replay(name, stack_for, offline, update, caplog):
     if "expected_usage_rows" in config:
         assert len(out["usage"]) == int(config["expected_usage_rows"]), (
             f"账单行数不对：{len(out['usage'])}"
+        )
+    if "expected_stream_end" in config:
+        assert out["stream_end"] == config["expected_stream_end"], (
+            f"流结束帧不对：期望 {config['expected_stream_end']}，实为 {out['stream_end']}"
         )
     if name == "tool-timeout":
         out["events"] = _stable_timeout_events(out["events"])

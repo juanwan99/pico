@@ -130,7 +130,8 @@ def test_t1_t2_t3_persist_after_destroy(client) -> None:
     assert closed.json()["destroyed"] is True
     assert closed.json()["persist"] is True
     gone = client.get(f"/v1/sandbox/sessions/{sid}", headers=owner)
-    assert gone.status_code == 404
+    assert gone.status_code == 200
+    assert gone.json() == {"session_id": sid, "alive": False}
     still = client.get("/v1/sandbox/disk", headers=owner)
     assert unique in [f["name"] for f in still.json().get("files") or []]
 

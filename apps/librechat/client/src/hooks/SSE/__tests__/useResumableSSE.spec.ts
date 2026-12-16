@@ -181,10 +181,6 @@ jest.mock('librechat-data-provider', () => {
       refreshToken: jest.fn(),
       dispatchTokenUpdatedEvent: jest.fn(),
     },
-    dataService: {
-      ...actual.dataService,
-      updateConversation: jest.fn().mockResolvedValue({}),
-    },
   };
 });
 
@@ -1110,7 +1106,7 @@ describe('useResumableSSE', () => {
     expect(mockErrorHandler).toHaveBeenCalledWith(
       expect.objectContaining({
         data: {
-          text: 'failed to start',
+          text: JSON.stringify({ message: 'failed to start' }),
           metadata: { streamStartFailed: true },
         },
         submission,

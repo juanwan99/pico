@@ -15,6 +15,7 @@ describe('SandboxWebPane download files sort/filter (#1497)', () => {
     jest.clearAllMocks();
     (getPicoSandboxScreenshot as jest.Mock).mockResolvedValue(new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }));
     (getPicoSandboxSession as jest.Mock).mockResolvedValue({
+      alive: true,
       session_id: 'sbox_files_1', kind: 'files', title: '下载文件',
       files: [{ name: '成绩表.xlsx' }, { name: 'A通知.pdf' }, { name: '教案.docx' }],
       windows: [{ id: 'w-files', kind: 'files', title: '文件' }], focused_window_id: 'w-files',

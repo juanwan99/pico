@@ -2,7 +2,7 @@ import { useCallback } from 'react';
 import { useRecoilValue, useSetRecoilState } from 'recoil';
 import { Constants, EToolResources } from 'librechat-data-provider';
 import store, { ephemeralAgentByConvoId } from '~/store';
-import useFileHandling from './useFileHandling';
+import { usePicoFileHandling } from './useFileHandling';
 
 /**
  * Returns a function that attaches files to a chosen upload destination, enabling the
@@ -10,7 +10,7 @@ import useFileHandling from './useFileHandling';
  * preserve legacy behavior). Shared by the paste, drag, and modal flows.
  */
 export default function useFileUploadRouter() {
-  const { handleFiles } = useFileHandling();
+  const { handleFiles } = usePicoFileHandling();
   const conversation = useRecoilValue(store.conversationByIndex(0)) || undefined;
   const setEphemeralAgent = useSetRecoilState(
     ephemeralAgentByConvoId(conversation?.conversationId ?? Constants.NEW_CONVO),

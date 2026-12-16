@@ -957,7 +957,7 @@ async def stream_chat(
         and not verify_lane
         and not transcribe_lane
     )
-    retry_same_model = transcribe_lane or score_lane
+    fixed_model = verify_lane or transcribe_lane or score_lane
     effective_thinking = lane_thinking if (verify_lane and thinking is None) else thinking
     ocr_lane = (
         _bare_model(model).lower() in {OCR_LANE, OCR_VERIFY_LANE}
@@ -1031,23 +1031,8 @@ async def stream_chat(
         except Exception as e:
             if provider.name == PERSONAL_PROVIDER_NAME:
                 # pico#1331: the teacher's own interface errored. Surface it
-                # verbatim (tagged, classified by user_errors.py) — never the
-                # Kimi/DeepSeek fallback below, never the busy/retry copy.
+                # verbatim (tagged, classified by user_errors.py).
                 raise RuntimeError(f"{PERSONAL_ENDPOINT_ERROR_TAG}{e}") from e
-            fallback = _deepseek_config()
-            can_fallback = (
-                not retry_same_model
-                and provider.name == "kimi"
-                and fallback is not None
-                and (_is_auth_error(e) or _is_model_missing_error(e))
-            )
-            if can_fallback:
-                try:
-                    async for piece in _iter_provider(fallback, fallback.model):
-                        yield piece
-                    return
-                except Exception as fallback_exc:  # noqa: BLE001 — surface as user RuntimeError
-                    e = fallback_exc
             msg = str(e)
             low = msg.lower()
             if is_proxy_first_byte_timeout(e):
@@ -1071,27 +1056,28 @@ async def stream_chat(
                 raise RuntimeError(upstream.BUSY_TEXT) from e
             raise RuntimeError(f"模型调用失败：{msg}") from e
 
+    def _direct_candidates(primary: str) -> list[str]:
+        from pico_orchestrator.brain_ha import brain_candidates
+        from pico_orchestrator.vision import model_accepts_image
+
+        return [m for m in brain_candidates(primary) if not images or model_accepts_image(m)]
+
     # Same New API, next model when the primary's channel is down (#1248).
     # Grading scores (#1643), transcription (#1630), and verification (#1502) stay on their
     # configured model, ignoring brain_candidates / mark_down and long-session models.
     models = [model_id]
     if score_lane and finish_out is not None:
         finish_out["model"] = model_id
-    if verify_lane or retry_same_model:
+    if fixed_model:
         from pico_orchestrator.brain_ha import long_session_models
 
         if model_id in long_session_models():
             label = "公式二验" if verify_lane else "阅卷评分" if score_lane else "阅卷转写"
             raise RuntimeError(f"模型调用失败：{model_id} 只给多轮会话用，不能用于{label}")
     elif cfg.name == "deepseek" and uses_new_api_openai_overlay(cfg):
-        from pico_orchestrator.brain_ha import brain_candidates, long_session_models
-        from pico_orchestrator.vision import model_accepts_image
+        from pico_orchestrator.brain_ha import long_session_models
 
-        # One call, one answer: never on AIProxy, which only takes long
-        # multi-round sessions (owner 10-18, pico#1344).
-        models = [
-            m for m in brain_candidates(model_id) if not images or model_accepts_image(m)
-        ]
+        models = _direct_candidates(model_id)
         if not models and model_id in long_session_models():
             raise RuntimeError(f"模型调用失败：{model_id} 只给多轮会话用，这次没有别的模型可用")
         models = models or [model_id]
@@ -1099,22 +1085,24 @@ async def stream_chat(
 
     # One budget (pico#1271): count the first try, retries, and model switches
     # together. Skip a channel marked down during this call.
-    plan = [models[0], models[1], models[0], *models[2:]] if len(models) > 1 else [models[0]] * 3
+    order = (
+        [models[0], models[1], models[0], *models[2:]]
+        if len(models) > 1 else [models[0]] * upstream.CALL_BUDGET
+    )
+    plan = [(cfg if mid == model_id else replace(cfg, model=mid), mid) for mid in order]
     dead: set[str] = set()
     switched: set[int] = set()
-    picked: dict[int, str] = {}
     retry: dict[int, bool] = {}
 
     def start(k: int):
-        while k < len(plan) and plan[k] in dead:
+        while k < len(plan) and plan[k][1] in dead:
             plan.pop(k)
         if k >= len(plan):
             return None
-        mid = plan[k]
-        picked[k] = mid
-        return _open(cfg if mid == model_id else replace(cfg, model=mid), mid)
+        return _open(k)
 
-    async def _open(provider: ProviderConfig, mid: str):
+    async def _open(k: int):
+        provider, mid = plan[k]
         pieces = _pump(provider, mid)
         try:
             first = await anext(pieces)
@@ -1125,15 +1113,37 @@ async def stream_chat(
                 await pieces.aclose()
             text = f"{exc} {exc.__cause__ or ''}"
             cause = exc.__cause__
-            status = getattr(cause, "status_code", None)
+            # Plain-text SDK errors need not include the HTTP status in their message.
+            status = upstream.status_of(exc)
+            auth_or_missing = status in (401, 404)
+            # Only a failure before the first piece can change providers. Keep
+            # the remaining attempts on the backup, under the same race budget.
+            if (
+                not fixed_model
+                and provider.name == "kimi"
+                and isinstance(cause, Exception)
+                and (auth_or_missing or _is_auth_error(cause) or _is_model_missing_error(cause))
+            ):
+                fallback = _deepseek_config()
+                if fallback is not None and (candidates := _direct_candidates(fallback.model)):
+                    fallback = replace(fallback, model=candidates[0])
+                    for i in range(k + 1, len(plan)):
+                        plan[i] = (fallback, fallback.model)
+                    switched.add(id(exc))
+                    retry[id(exc)] = True
+                    raise
             if status is not None:
                 verdict = upstream.verdict(status)
             elif isinstance(cause, (TimeoutError, httpx.HTTPError, APIConnectionError)):
                 verdict = "retry"  # no answer at all
             else:
                 verdict = "stop"
-            # No channel / key suspended / model refused: this model cannot answer.
-            # Transcription/scoring retry that same model within the budget (#1630/#1643).
+            # Verification retries 401/404 on its pinned model, but a channel outage
+            # still stops verification. Transcription/scoring keep their own retry policy.
+            retry_verify = (
+                verify_lane and provider.name != PERSONAL_PROVIDER_NAME and auth_or_missing
+            )
+            retry_same_model = transcribe_lane or score_lane or retry_verify
             if not retry_same_model and (is_model_dead(text) or verdict == "switch"):
                 dead.add(mid)
                 # The marking token has its own channels: its gap says nothing about chat's.
@@ -1144,9 +1154,10 @@ async def stream_chat(
                 dead.add(mid)
             # The head model failing before output gets the next model whatever the
             # relay said (#1261); from a backup only a known relay / key fault does.
-            head = mid == models[0]
+            head = plan[k] == plan[0]
             retry[id(exc)] = isinstance(exc, RuntimeError) and (
-                is_failover_error(text, first=head)
+                retry_verify
+                or is_failover_error(text, first=head)
                 or verdict in {"retry", "switch"}
                 or (head and len(set(models)) > 1)
             )
@@ -1163,7 +1174,7 @@ async def stream_chat(
         # the next model goes at once; the same busy relay gets a pause
         pause=lambda exc, n: 0.0 if id(exc) in switched else upstream.backoff(exc, n),
     )
-    mid = picked[attempt]
+    _, mid = plan[attempt]
     try:
         if first is not None:
             yield first

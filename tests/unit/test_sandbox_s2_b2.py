@@ -287,6 +287,33 @@ async def test_expired_browser_session_stays_closed_for_next_round(embedded_runt
     assert exc.value.code == "sandbox.session_not_found"
 
 
+@pytest.mark.parametrize("member", ["member-a", "member-b"])
+async def test_worker_metadata_purges_expired_desk_before_owner_lookup(
+    embedded_runtime, monkeypatch, member
+) -> None:
+    import httpx
+    from sandbox_worker.app import app
+
+    monkeypatch.delenv("PICO_SANDBOX_TOKEN", raising=False)
+    opened = await embedded_runtime.open_files_desk(
+        school_id="school-a", membership_id="member-a", run_id=None
+    )
+    session = embedded_runtime.get(opened["session_id"])
+    assert session is not None
+    session.last_used = time.time() - runtime_module.SESSION_TTL_S - 1
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://sidecar"
+    ) as client:
+        response = await client.get(
+            f"/v1/internal/sessions/{session.session_id}",
+            params={"school_id": "school-a", "membership_id": member},
+        )
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "sandbox.session_not_found"
+    assert embedded_runtime.get(session.session_id) is None
+
+
 @pytest.mark.parametrize(
     ("name", "expected"),
     [

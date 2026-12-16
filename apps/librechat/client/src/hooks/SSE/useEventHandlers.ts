@@ -10,17 +10,20 @@ import {
   ContentTypes,
   tPresetSchema,
   tMessageSchema,
+  isAgentsEndpoint,
   tConvoUpdateSchema,
   isAssistantsEndpoint,
-  dataService,
 } from 'librechat-data-provider';
 import type {
+  Agent,
   TMessage,
+  TSubmission,
+  TBaseEndpoint,
   TConversation,
   EventSubmission,
   TStartupConfig,
 } from 'librechat-data-provider';
-import type { InfiniteData } from '@tanstack/react-query';
+import type { InfiniteData, QueryClient } from '@tanstack/react-query';
 import type { SetterOrUpdater } from 'recoil';
 import type { TResData, TFinalResData, ConvoGenerator } from '~/common';
 import type { ConversationCursorData } from '~/utils';
@@ -35,7 +38,11 @@ import {
   removeConvoFromAllQueries,
   findConversationInInfinite,
 } from '~/utils';
-import { isUnnamedConvoTitle, titleFromFirstMessage } from '~/utils/picoConvoTitle';
+import {
+  hasRealConvoTitle,
+  persistConvoTitle,
+  resolveFirstTurnTitle,
+} from '~/utils/picoConvoTitle';
 import {
   startupConfigKey,
   queueTitleGeneration,
@@ -69,7 +76,7 @@ type TTitleEvent = {
   };
 };
 
-const hasRealTitle = (title?: string | null): title is string => !isUnnamedConvoTitle(title);
+const hasRealTitle = hasRealConvoTitle;
 
 /** Skill caches refreshed when a chat turn authors a skill via `create_file`/`edit_file`. */
 const SKILL_QUERY_KEYS = [
@@ -102,6 +109,16 @@ export const isInitialNewConversationSubmission = ({
   userMessage,
 }: Pick<EventSubmission, 'userMessage'>): boolean =>
   userMessage?.parentMessageId === Constants.NO_PARENT;
+
+export function shouldFetchTitle(client: QueryClient, { conversation, isTemporary }: TSubmission) {
+  const endpoints = client.getQueryData<Record<string, TBaseEndpoint>>([QueryKeys.endpoints]);
+  const agent =
+    isAgentsEndpoint(conversation.endpoint) && conversation.agent_id
+      ? client.getQueryData<Agent>([QueryKeys.agent, conversation.agent_id])
+      : undefined;
+  const endpoint = agent?.provider ?? conversation.endpoint;
+  return !isTemporary && endpoints?.[endpoint ?? '']?.titleConvo !== false;
+}
 
 export const mergeRegenerateFinalMessages = ({
   messages,
@@ -250,11 +267,9 @@ export const getConvoTitle = ({
   conversationId?: string | null;
   firstMessage?: string | null;
 }): string | null | undefined => {
-  if (parentId === Constants.NO_PARENT && isUnnamedConvoTitle(currentTitle)) {
-    const snippet = titleFromFirstMessage(firstMessage ?? '');
-    if (snippet) {
-      return snippet;
-    }
+  const firstTurnTitle = resolveFirstTurnTitle({ parentId, currentTitle, firstMessage });
+  if (firstTurnTitle) {
+    return firstTurnTitle;
   }
   if (
     parentId !== Constants.NO_PARENT &&
@@ -275,17 +290,6 @@ export const getConvoTitle = ({
   }
   return currentTitle;
 };
-
-function persistNamedTitle(conversationId: string | null | undefined, title: string | null | undefined) {
-  if (!conversationId || conversationId === Constants.NEW_CONVO || !hasRealTitle(title)) {
-    return;
-  }
-  void dataService
-    .updateConversation({ conversationId, title })
-    .catch(() => {
-      /* local snippet still shows */
-    });
-}
 
 export default function useEventHandlers({
   setMessages,
@@ -507,7 +511,7 @@ export default function useEventHandlers({
 
         if (requestMessage.parentMessageId === Constants.NO_PARENT) {
           upsertConvoInAllQueries(queryClient, update);
-          persistNamedTitle(update.conversationId, update.title);
+          persistConvoTitle(update.conversationId, update.title);
         } else {
           updateConvoInAllQueries(queryClient, update.conversationId!, (_c) => update, true);
         }
@@ -590,7 +594,7 @@ export default function useEventHandlers({
         if (!isTemporary) {
           if (parentMessageId === Constants.NO_PARENT) {
             upsertConvoInAllQueries(queryClient, update);
-            persistNamedTitle(update.conversationId, update.title);
+            persistConvoTitle(update.conversationId, update.title);
           } else {
             updateConvoInAllQueries(queryClient, update.conversationId!, (_c) => update, true);
           }
@@ -672,12 +676,7 @@ export default function useEventHandlers({
   const finalHandler = useCallback(
     (data: TFinalResData, submission: EventSubmission) => {
       const { requestMessage, responseMessage, conversation, runMessages } = data;
-      const {
-        messages,
-        conversation: submissionConvo,
-        isRegenerate = false,
-        isTemporary: _isTemporary = false,
-      } = submission;
+      const { messages, conversation: submissionConvo, isRegenerate = false } = submission;
       const serverConversation = conversation as TConversation;
 
       try {
@@ -752,8 +751,11 @@ export default function useEventHandlers({
 
         const isNewConvo = conversation.conversationId !== submissionConvo.conversationId;
 
-        // Skip temporary conversations — the server never generates titles for them.
-        if (isNewConvo && conversation.conversationId && !_isTemporary) {
+        if (
+          isNewConvo &&
+          conversation.conversationId &&
+          shouldFetchTitle(queryClient, submission)
+        ) {
           queueTitleGeneration(conversation.conversationId);
         }
 

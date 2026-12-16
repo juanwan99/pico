@@ -1,0 +1,9 @@
+[Unit]
+Description=pico daily local backup
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/pico/scripts/backup-pico.sh run-local
+TimeoutStartSec=6h
+Nice=10
+IOSchedulingClass=idle

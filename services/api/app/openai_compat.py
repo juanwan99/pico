@@ -2715,9 +2715,11 @@ async def chat_completions(
             nxt = asyncio.create_task(it.__anext__())
             try:
                 while True:
+                    done, _ = await asyncio.wait({nxt}, timeout=SSE_IDLE_POLL_SECONDS)
+                    # A single read can schedule several retries and then yield, fail or end.
+                    # Drain them on every wake-up before result() exposes that outcome.
                     for frame in retry_frames(run_id):
                         yield "frame", frame
-                    done, _ = await asyncio.wait({nxt}, timeout=SSE_IDLE_POLL_SECONDS)
                     if not done:
                         continue
                     try:

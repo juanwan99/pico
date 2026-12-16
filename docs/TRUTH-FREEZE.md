@@ -13,7 +13,7 @@ OWNER_ORDER_2026-09-06: 北极星 v1.4 — 产品主线是办公（Word/Excel/HT
 OWNER_ORDER_2026-09-14: 知识库入库（kb/ingest）文字层为空的 PDF 与 png/jpg 走 RapidOCR 渲页兜底进 Meili（#994 阶段 2 · #997）。
 OWNER_ORDER_2026-09-14b: 质量和效率压过旧禁令（#1005）。embedding / rerank **只准经 New API**，Pico 不认厂牌；Meili 可开 hybrid。回形针：原件进工作区优先；仍禁 Pico 自建 PDF 阅读器核。架构冻结 90 天 / 一天一部作废。
 OWNER_ORDER_2026-09-08: 名实 — 默认核 = 真 Pi（`pi-true`），hosted `pi_runtime` 只回滚；聊天脑 = New API `openai-responses`（现网模型见 EXPERIENCE §34），不是「DeepSeek 聊天核」；隔离办公库是天花板。Pico 与 edu 的模型调用 / 统计 / 渠道管理终局统一走 New API；Pico 不做钱；edu 钱包只认 Pico export，禁止另接一套模型账。本仓仍禁止写 edu-cloud / edu-core。
-OWNER_ORDER_2026-09-08b: 正本清源 — 知识库是 Meili 挂载，不是 Pico 检索产品。禁止 Pico 自选 embedding 厂牌，禁止把「待统一」写成施工卡。`generate_*` / inspect 投影是待拆污染，不是快路建设许可证。
+OWNER_ORDER_2026-09-08b: 正本清源 — 知识库是 Meili 挂载，不是 Pico 检索产品。禁止 Pico 自选 embedding 厂牌，禁止把「待统一」写成施工卡。`generate_*` / inspect 投影是待拆污染，不是快路建设许可证。（2026-12-15 业主收窄：`generate_*` 只指办公文档生成器 `generate_docx/pptx/xlsx_document`，生成网页 / 生图 / 结构图是常驻能力，见 P0d。）
 OWNER_ORDER_2026-09-08c: 办公计算机 v2 — 隔离容器内跑完整 Python + 办公库是天花板执行层，不算自制 jail。Pico 不维护 import 白名单 / AST jail；隔离靠容器合同，不靠解释器。方案 docs/PLAN-OFFICE-COMPUTER-V2.md · #959。宿主 shell 仍禁。
 OWNER_ORDER_2026-09-28: 第一需求 = 长任务 / 复杂任务高质量跑完（#1090）。瓶颈 = harness。放开 A–F：A 真 Pi 打开内建工具（read/write/edit/bash），整个 Pi 跑在隔离工作区容器 · B 附件进工作区，模型自读自渲自检（撤厚桥四层对检查的禁令）· C 执行与 pico-api 进程分离，部署不杀在飞，Pi `--session` 续跑 · D 历史交 Pi 会话 + 官方 compaction，撤 Pico 截断 · E 撤墙钟熔断，只留成本/用量帽 · F Skill 可常驻成熟文档 skill。工作区全出网（仍禁内网/宿主/云元数据）。保留：租户隔离 · 密钥不进执行容器 · 不碰宿主 shell · Pico 唯一账本 · 发布走 edu · 本仓不写 edu · LAW §0-supreme。
 OWNER_ORDER_2026-09-30: 整体向 Codex / Claude Code 看齐：连续、流畅的长任务，**编程等复杂任务与办公并列**（「写代码是仆人 / 不对标 Codex」SUPERSEDED）。Pi 内建 read/write/edit/bash 开放。执行搬专用机：**不要虚拟沙箱**（不要 gVisor），普通 Docker 或裸机即可；专用机不放 New API 钥 / Pico 库 / edu 库，机上 shell 不算「宿主 shell」。搬机前同机保留 gVisor（生产机有钥有库）。仍留：生产机宿主 shell 禁 · 密钥不进执行机 · 一次 run 一个工作目录 · Pico 唯一账本 · 发布走 edu · 本仓不写 edu · LAW §0-supreme。
@@ -43,7 +43,7 @@ RELATED: docs/HANDOFF-WB-PI.md → docs/DIRECTION-NOW.md（北极星）→ docs/
 | P0 | **用法 = Grok**：通用 LLM；老师的话是 user；系统纪律是 system，不得冒充人话；工具/材料/Skill 是挂载，模型自己决定调不调。没点名不交件。禁止读正文猜任务、force_agent 自动挂交付、把「必须交 N 个文件」焊进 user prompt。真源：DIRECTION-NOW §0-star |
 | P0b | **第一需求 = 长任务高质量跑完**（业主 2026-09-28 · #1090）。瓶颈 = harness。Pico 不自研 PDF/办公阅读核、不交件监工。附件进隔离工作区，模型自读自渲自检（「厚桥四层对检查的禁令」SUPERSEDED）。历史交 Pi 会话 + 官方 compaction，撤 Pico 截断。 |
 | P0c | **能力并列 · 禁焊死路径**（#744）：多项能力同时可被模型选用。禁止把「必须真图 / 必须某厂 / 必须某工具」写成唯一主路。先扎实能力，再优化编排。以后多源自动编排仍用上游 Pi，禁止自研第二编排核。 |
-| P0d | **专用动词是捷径，工作环境交成熟上游**（#919 · 业主 2026-09-28 放开 A/F）：天花板 = 隔离工作区里的成熟办公库 + 上游 Pi 内建工具。`generate_*` / inspect / 按地址薄改是**待拆污染**，禁止再当快路建设、禁止加厚 spec。成熟文档 skill 可常驻；其余 Skill 仍只收窄，不得当权限裁剪器藏已承诺能力。文件、程序执行、依赖、进程生命周期交给隔离工作区容器（整个 Pi 在箱内）。Pico 保留身份授权、唯一账本、产品对象、交互与交付门闩。新能力先问哪段成熟方案接走职责。 |
+| P0d | **专用动词是捷径，工作环境交成熟上游**（#919 · 业主 2026-09-28 放开 A/F）：天花板 = 隔离工作区里的成熟办公库 + 上游 Pi 内建工具。办公文档生成器 `generate_docx/pptx/xlsx_document`（spec→generate 快路）/ inspect / 按地址薄改是**已拆污染**（#952），禁止再当快路建设、禁止加厚 spec；生成网页 `generate_html_document`、生图 `generate_image`、画结构图 `generate_diagram` 是保留的常驻能力，不算待拆（业主 2026-12-15 收窄）。成熟文档 skill 可常驻；其余 Skill 仍只收窄，不得当权限裁剪器藏已承诺能力。文件、程序执行、依赖、进程生命周期交给隔离工作区容器（整个 Pi 在箱内）。Pico 保留身份授权、唯一账本、产品对象、交互与交付门闩。新能力先问哪段成熟方案接走职责。 |
 | P0e | **办公与编程并列**（业主 2026-09-06 + 2026-09-28 + 2026-09-30）：Word / Excel / HTML / PPT 是主场景；编程等复杂任务同样要连续跑完，整体对标 Codex / Claude Code。天花板 = 隔离工作区真跑 python-docx / openpyxl / python-pptx + 文档 skill 工艺 + 上游 Pi 内建 read/write/edit/bash。不要自制通用 jail。不要 Pi 市场办公包。**生产机（有 New API 钥 / Pico 库 / edu 库）宿主 shell 仍禁。密钥不进执行机。** 专用执行机（无钥无库）用普通 Docker 或裸机，不要虚拟沙箱；搬机前同机保留 gVisor。工作区容器全出网（禁内网/宿主/云元数据）。隔离容器内完整 Python + 办公库是天花板执行层，不算 bash、不算自制 jail。Pico 不维护 import 白名单 / AST jail。执行与 pico-api 进程分离；部署不杀在飞；中断用 Pi `--session` 续跑。撤墙钟熔断，只留成本/用量帽。 |
 | P0f | **模型与计量上游 = New API**（业主 2026-09-08）：聊天、出图、以及后续要统计/计费的模型调用只打 New API（现网 `127.0.0.1:3000`，槽位名可仍是 `DEEPSEEK_*` / `PICO_IMAGE_GATEWAY_*`）。渠道、密钥、轮询、账号管理在 New API。Pico 只记 `usage_events` 并派生积分。钱在 edu-core，只拉 Pico export 的 `points`，禁止再乘，禁止 edu 另接厂牌直连当第二账。禁止为 DeepSeek/Kimi/Claude/Grok 再造直连核。对外身份只叫 Pico。知识库 = Meili 挂载（chunk 级）；**embedding / rerank 只准经 New API**，禁止 Pico 自选厂牌。本仓不写 edu。 |
 | P1 | Pico = **任务型 AI 工作台（Web）** 底座（对话 + 办事 + 产物 + 唯一 AI 账本 + 控制面）；办事程度类 WorkBuddy（六条）。P1 不得压过 P0。办事 = 办公文件与编程等复杂任务并列。 |
@@ -143,7 +143,7 @@ edu-cloud→ 现网服役/对账（非本仓工作区）
 | 编排默认 | 真 Pi（`health.default_runtime=pi-true` · `PICO_TRUE_PI_DEFAULT=1`）。核以生产 tip 为准 |
 | 模型默认 | New API `openai-responses`（EXPERIENCE §34）。槽位名仍 `DEEPSEEK_*`。出图同一 New API。Meili = chunk 关键词挂载；hybrid 等 New API embedding 渠道 live |
 | 计量 | Pico `usage_events` + 派生积分；edu 拉 export。渠道管理在 New API。Pico 不做钱 |
-| 办公写路径 | 天花板 = 隔离 `sandbox_office_lib`。`generate_*` / inspect = 已拆（#952）。老师聊天选路见 #944。**执行后端现状：独立无网办公容器，完整 Python + 成熟办公库；API 只作调用与产物门闩，不再用进程内受限解释器隔离**（#959 / #964；`services/orchestrator/pico_orchestrator/office/sandbox_lib.py:165`、`services/orchestrator/pico_orchestrator/office/sandbox_lib.py:262`；`docker-compose.host.yml:242`）。与 WHAT-IS-PICO §4.2 的隔离办公库条目一致 |
+| 办公写路径 | 天花板 = 隔离 `sandbox_office_lib`。办公文档生成器 `generate_docx/pptx/xlsx_document` / inspect = 已拆（#952）；生成网页 / 生图 / 结构图常驻。老师聊天选路见 #944。**执行后端现状：独立无网办公容器，完整 Python + 成熟办公库；API 只作调用与产物门闩，不再用进程内受限解释器隔离**（#959 / #964；`services/orchestrator/pico_orchestrator/office/sandbox_lib.py:165`、`services/orchestrator/pico_orchestrator/office/sandbox_lib.py:262`；`docker-compose.host.yml:242`）。与 WHAT-IS-PICO §4.2 的隔离办公库条目一致 |
 | 遗产 | hosted `pi_runtime`、Kimi Agent 模块仍在仓内，flag 开启才走 |
 | 自研环 | 仍删除；不得回流 |
 
@@ -160,7 +160,7 @@ edu-cloud→ 现网服役/对账（非本仓工作区）
 | **v1.6** | 2026-09-05 | 北极星 v1.3：能力并列 · 捷径/天花板 · 工作环境交成熟上游（P0c/P0d/C9） |
 | **v1.7** | 2026-09-06 | 北极星 v1.4：办公主线（Word/Excel/HTML/PPT）· 写代码是仆人 · 本阶段接办公计算机 · 不要 bash（P0e/C10） |
 | **v1.8** | 2026-09-08 | 名实：A3/O1 默认核 = 真 Pi（hosted 只回滚）；A4/O2/P0f 现网脑与计量上游 = New API（Pico+edu 统一，Pico 不做钱，本仓不写 edu）；办公天花板 = 隔离库，`generate_*` 是未退役快路；#942 只证调用面 |
-| **v1.9** | 2026-09-08 | 正本清源：知识库=Meili 挂载，禁止 Pico embedding 厂牌路由与「待统一」施工卡；inspect 投影器退出 CORE；出图只认 New API gateway；`generate_*` 标待拆污染不是快路建设 |
+| **v1.9** | 2026-09-08 | 正本清源：知识库=Meili 挂载，禁止 Pico embedding 厂牌路由与「待统一」施工卡；inspect 投影器退出 CORE；出图只认 New API gateway；`generate_*` 标待拆污染不是快路建设（2026-12-15 收窄为办公文档生成器，见 P0d） |
 | **v2.0** | 2026-09-08 | 办公计算机 v2：「不要 bash」边界钉死（宿主 shell / 宿主 builtins / 通用 exec 动词）；隔离容器内完整 Python 是天花板执行层，不算 bash；pico-api 内解释器 jail 定性为自制 jail 待拆；C1/C9/C10 收窄 |
 | **v2.1** | 2026-09-14 | 文件能读：kb/ingest 文字层为空 → RapidOCR 渲页兜底（轮子自带 ONNX，无 torch）；png/jpg 同口；Office 入库改直调 Docling 格式后端（DocumentConverter 在 no-torch 镜像导入即挂，现网 Office 入库曾 100% 断）；P0b 厚桥四层不动 |
 | **v2.2** | 2026-09-15 | #1005：质量和效率压过旧禁令。embedding/rerank 只经 New API；Meili 可 hybrid；回形针原件优先、读不了才 OCR 文本 |
@@ -200,7 +200,7 @@ edu-cloud→ 现网服役/对账（非本仓工作区）
 - 正本清源：Pico 禁止自选 Meili embedding 厂牌；知识库只挂载 Meili 关键词；禁止再开 T-EMBED 施工卡
 - 出图只认 New API gateway；删除智谱/直连 Gemini 出图产品路
 - `inspect_document` / `verify_document` 退出 CORE 常驻（办公投影器）
-- `generate_*` / spec 标为待拆污染，禁止再写成快路建设许可证；模型面拆除走 #952（实现现状，不升冻结版本）
+- `generate_*` / spec 标为待拆污染，禁止再写成快路建设许可证；模型面拆除走 #952（实现现状，不升冻结版本）。2026-12-15 业主收窄为办公文档生成器，生成网页 / 生图 / 结构图常驻（见 P0d）
 
 ### v2.0 · 2026-09-08
 

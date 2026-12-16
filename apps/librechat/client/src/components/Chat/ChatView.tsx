@@ -141,6 +141,10 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
     runStatusLabel,
   } = usePicoChatViewState({
     conversationId,
+    clientRequestId:
+      rootSubmission?.conversation?.conversationId === conversationId
+        ? rootSubmission?.clientRequestId
+        : undefined,
     isSubmitting,
     messagesTree,
     chatHelpers,
