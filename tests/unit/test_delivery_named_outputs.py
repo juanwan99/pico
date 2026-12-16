@@ -820,6 +820,12 @@ async def test_sidebar_copy_count_uses_current_run_deliveries(named_gate, answer
     ("member-a", "chat", "已生成 3 份文件，请在结果区下载", True),
     ("member-a", "chat", "附上 3 份文件，是否需要我再做一版？", True),
     ("member-a", "chat", "上轮已生成 2 份文件，本次已导出 3 份文件", True),
+    ("member-a", "chat", "上轮已生成 2 份文件，本轮已生成课件，请在结果区下载", True),
+    ("member-a", "chat", "上轮已生成两份文件。另外已导出课件。", True),
+    ("member-a", "chat", "本轮已生成课件，请在结果区下载", True),
+    ("member-a", "chat", "本次，已导出课件。上轮已生成两份文件。", True),
+    ("member-a", "chat", "上轮已生成 2 份文件，本次未能按您的要求附上原件。", False),
+    ("member-a", "chat", "上轮，已生成两份文件，见「a.txt」「b.txt」。", False),
     ("other", "chat", "上轮已生成 2 份文件，请在结果区下载", True),
     ("member-a", "other", "上轮已生成 2 份文件，请在结果区下载", True),
     ("member-a", "chat", "本轮已重新生成 2 份文件，请在结果区下载", True),
@@ -858,6 +864,13 @@ async def test_sidebar_prior_delivery(named_gate, member, chat, answer, failed):
     ("本次已交付两份课件，上一次已导出三份教案。", False),
     ("上轮已生成教案，共三份。本次附上两份课件。", False),
     ("上轮已生成 3 份教案，本轮已生成 3 份课件", True),
+    ("上轮，我已生成 3 份教案，本轮已生成 2 份课件", False),
+    ("上轮已生成 3 份教案：「a.txt」「b.txt」「c.txt」，本轮已生成 2 份课件", False),
+    ("本轮已交付两份，见「d.txt」「e.txt」。上次已导出三份，见「a.txt」「b.txt」「c.txt」。", False),
+    ("上轮已生成 3 份教案，见「a.txt」。本轮已生成 2 份课件，见「a.txt」「e.txt」。", True),
+    ("上轮已生成 3 份教案，见「d.txt」。本轮已生成 2 份课件。", True),
+    ("上轮已生成教案，见「a.txt」。本轮已生成 2 份课件。", False),
+    ("上轮已生成三份教案，已导出两份课件，见「a.txt」「e.txt」。", True),
 ])
 async def test_sidebar_mixed_turn_counts(named_gate, answer, failed):
     from app.artifact_store import LedgerArtifactStore

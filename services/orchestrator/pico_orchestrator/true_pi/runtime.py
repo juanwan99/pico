@@ -71,7 +71,7 @@ from pico_orchestrator.true_pi.events import (
 from pico_orchestrator.true_pi.runner import LOOK_CAP_STEER
 from pico_orchestrator.true_pi.self_check import (
     answer_claims_files,
-    claimed_copy_counts,
+    has_explicit_delivery,
     self_check_failure,
     self_check_prompt,
     self_check_teacher_note,
@@ -1984,7 +1984,7 @@ async def _run_true_pi_once(
                 # Gateway tools can deliver directly to this run without entering a box.
                 or (
                     turn_can_write() and hasattr(artifact_store, "list_run_titles")
-                    and state.final_parts and claimed_copy_counts(state.final_parts[-1])
+                    and state.final_parts and has_explicit_delivery(state.final_parts[-1])
                 )
             )
             and not (
@@ -2461,7 +2461,7 @@ async def _self_check_now(
     from pico_orchestrator.true_pi.self_check import (
         CHECK_TIMEOUT_S,
         box_check_command,
-        copy_claims,
+        delivery_clauses,
         parse_box_report,
         self_check_facts,
     )
@@ -2487,7 +2487,10 @@ async def _self_check_now(
                 raise TruePiClientError("读取交付核对的工作区文件失败")
             logger.info("true_pi self_check unreadable run_id=%s", rid)
             return []
-    had = any(not os.path.basename(p).startswith(".") for p in (before or {}))
+    prior_titles = {
+        name for name in map(os.path.basename, before or {}) if not name.startswith(".")
+    }
+    had = bool(prior_titles)
     artifact_titles: dict[str, str] = {}
     if artifact_store is not None:
         if hasattr(artifact_store, "list_run_titles"):
@@ -2528,10 +2531,7 @@ async def _self_check_now(
         if can_land_fenced:
             for name, _body in fenced:
                 artifact_titles.setdefault(name, "")
-    if (
-        not workspace and not artifact_titles and not required_outputs
-        and any(prior for _, prior in copy_claims(answer))
-    ):
+    if not workspace and any(part.prior and part.delivered for part in delivery_clauses(answer)):
         # Earlier chat deliveries can substantiate a recap, never this turn's count.
         factory = _ledger_session_factory(artifact_store)
         if factory is not None:
@@ -2543,10 +2543,10 @@ async def _self_check_now(
                 if run is not None:
                     prior = await prior_user_artifacts(session, run)
                     had = count_user_artifacts(prior) > 0
-                    report["names"] = [title for _, title, _ in prior]
+                    prior_titles = {title for _, title, _ in prior}
     facts = self_check_facts(
         answer, report, had_files_before=had, asked=asked, artifact_titles=artifact_titles,
-        required_outputs=required_outputs,
+        required_outputs=required_outputs, prior_titles=prior_titles,
     )
     logger.info("true_pi self_check run_id=%s files=%s facts=%s", rid, len(report["files"]), len(facts))
     return facts

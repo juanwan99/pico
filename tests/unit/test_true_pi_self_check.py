@@ -163,6 +163,14 @@ def test_copy_count_combines_all_outputs_and_ledger_files_by_title() -> None:
     assert facts == ["这一轮有 4 个新文件，回答说 5 份。"]
 
 
+def test_recap_cannot_borrow_a_new_workspace_title():
+    report = _report([{"name": "new.txt"}], names=["old.txt", "new.txt"])
+    answer = "上轮已生成一份，见「new.txt」。本轮已生成一份，见「new.txt」。"
+    assert self_check_facts(answer, report, had_files_before=True) == [
+        "回答提到的 new.txt 不在此前交付的文件里。"
+    ]
+
+
 def test_prompt_is_facts_only_and_failure_fits_user_errors() -> None:
     facts = ["回答提到的 a.docx 在 outputs 里没有。", "b.pptx 有 6 张幻灯片，回答说 10 张。"]
     plain = "系统核对：\n- 回答提到的 a.docx 在 outputs 里没有。\n- b.pptx 有 6 张幻灯片，回答说 10 张。"
@@ -639,6 +647,28 @@ def test_review_r3_bare_verb_without_completion_or_gong_is_not_copy_claim(text, 
     ("已生成 2 份文件，是否还需要我附上 3 份原始公报？", []),
     ("要不要再附上三份原件？已生成四份文件。", [4]),
     ("已生成三份文件，需要我再附上四份原件吗？", [3]),
+    ("本轮按您上次提出的要求已生成 3 份教案", [3]),
+    ("根据您此前提供的材料已导出 3 份文件。", [3]),
+    ("上次已提交的材料我已生成 3 份报告", [3]),
+    ("已生成 3 份带答案的练习卷", [3]),
+    ("已生成 3 份精简的教案", [3]),
+    ("已生成 3 份全新的教案", [3]),
+    ("已生成三份完整的汇总表。", [3]),
+    ("三份含图表的报告已导出。", [3]),
+    ("已生成 3 份成绩单的汇总表和分析报告", []),
+    ("已导出三份试卷的答案。", []),
+    ("三份讲义的封面已生成。", []),
+    ("三份问卷的对比结果已生成。", []),
+    ("已生成三份反馈的整理结果。", []),
+    ("本次未能按您的要求附上 3 份原始公报", []),
+    ("没能根据您给的格式附上三份原件，另附上四份简报。", [4]),
+    ("已生成 2 份报告，共 3 份原始公报均未附上", []),
+    ("已生成 2 份报告，共 3 份原始公报均未提供", []),
+    ("已导出三份报告，合计四份原件没有单独交付。", [3]),
+    ("已生成 2 份报告，您还需要我附上 3 份原始公报，以便核对吗？", []),
+    ("已按您的需要生成三份报告，您还要我附上四份原件，以便核对吗？", [3]),
+    ("附上三份报告，需要我再附上四份原件，方便比对吗？", [3]),
+    ("已生成两份。如需附上三份公报，请告诉我。", []),
 ])
 def test_review_copy_claims(text, expected):
     facts = self_check_facts(
