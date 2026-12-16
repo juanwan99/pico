@@ -420,7 +420,7 @@ describe('SandboxWebPane connection states', () => {
       fireEvent.change(typer, { target: { value: 'abc' } });
       await jest.advanceTimersByTimeAsync(60);
     });
-    expect(postPicoSandboxInput).toHaveBeenCalledWith('sbox_s', { text: 'abc' });
+    expect(postPicoSandboxInput).toHaveBeenCalledWith('sbox_s', { text: 'abc' }, streams[0].signal);
     // The keys went in; the picture still being down is not 操作未送出.
     expect(screen.queryByTestId('sandbox-web-error')).not.toBeInTheDocument();
   });
