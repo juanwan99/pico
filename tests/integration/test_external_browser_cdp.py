@@ -1482,13 +1482,40 @@ async def test_cdp_gate_focus_moves_during_watch(controlled_browser, monkeypatch
         assert await page.evaluate("window.__picoExtWatch.internal") == 0
 
 
-async def test_cdp_gate_target_survives_push_state(controlled_browser):
+@pytest.mark.parametrize("action", ["key", "navigate"])
+async def test_cdp_main_action_after_child_switch(controlled_browser, action):
+    ext = controlled_browser
+    page = ext._page
+    with _fake_site() as other:
+        await page.set_content("""
+            <button onclick="window.hit = true">普通按钮</button>
+            <iframe src="/frame"></iframe>""")
+        child = page.frames[1]
+        await ext.click_ref(_ref_for(await ext.snapshot(), "button", "帧按钮"))
+        assert await child.evaluate("window._clicked") == 1
+        await page.locator("button").focus()
+        await child.goto(f"{other}/frame")
+        if action == "key":
+            await ext.press_key("Enter")
+            assert await page.evaluate("window.hit")
+            assert not await child.evaluate("window._clicked")
+        else:
+            target = f"{guard.origin_of(page.url)}/page2"
+            await ext.navigate(target)
+            assert page.url == target
+        assert ext.state == "acting"
+
+
+@pytest.mark.parametrize("reread", [False, True])
+async def test_cdp_gate_target_survives_push_state(controlled_browser, reread):
     ext = controlled_browser
     with _fake_site() as other:
         await ext._page.set_content('<iframe src="/frame"></iframe>')
         frame = ext._page.frames[1]
         await ext.click_ref(_ref_for(await ext.snapshot(), "button", "帧按钮"))
         await ext._page.evaluate("history.pushState({}, '', '/next')")
+        if reread:
+            await ext.snapshot()
         assert ext.state == "acting"
         await frame.goto(other)
         assert ext.state == "waiting_human"

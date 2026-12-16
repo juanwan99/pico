@@ -743,8 +743,9 @@ async def clicked_child(monkeypatch):
         return Handle()
 
     async def origin(script):
-        assert script == "self.origin"
-        return guard.origin_of(child.url)
+        if script == "self.origin":
+            return guard.origin_of(child.url)
+        return await child.evaluate(script)
 
     monkeypatch.setattr(base.FakeLocator, "element_handle", handle, raising=False)
     monkeypatch.setattr(child.main_frame, "evaluate", origin)
@@ -781,9 +782,28 @@ async def test_main_ref_after_child_still_checks_main_redirect(clicked_child):
     assert "other.test" in err.value.message
 
 
+@pytest.mark.parametrize("action", ["key", "navigate", "back"])
+async def test_main_action_after_child_switch(clicked_child, action):
+    ext, page, child = clicked_child
+    page.active_info = page.elements["e2"]
+    child.url = "https://other.test/frame"
+    page.emit("framenavigated", child.main_frame)
+    if action == "key":
+        await ext.press_key("Enter")
+        assert page.actions == [("click", "f1e2"), ("key", "Enter")]
+    elif action == "navigate":
+        await ext.navigate("http://intranet.test/new")
+        assert page.url == "http://intranet.test/new"
+    else:
+        await ext.navigate_back()
+        assert page.url == "http://intranet.test/prev"
+    assert ext.state == "acting"
+
+
+@pytest.mark.parametrize("reread", [False, True])
 @pytest.mark.parametrize("url", ["http://intranet.test/form#step", "http://intranet.test/new"])
 @pytest.mark.parametrize("via", ["history", "navigate", "back"])
-async def test_gate_target_survives_history_change(clicked_child, url, via):
+async def test_gate_target_survives_history_change(clicked_child, url, via, reread):
     ext, page, child = clicked_child
     if via == "history":
         await page.goto(url)
@@ -791,6 +811,8 @@ async def test_gate_target_survives_history_change(clicked_child, url, via):
         await ext.navigate(url)
     else:
         await ext.navigate_back()
+    if reread:
+        await ext.snapshot()
     assert ext.state == "acting"
     child.url = "https://other.test/"
     page.emit("framenavigated", child.main_frame)

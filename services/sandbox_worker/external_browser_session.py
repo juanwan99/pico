@@ -77,7 +77,7 @@ class ExternalBrowserSession:
         return [self._watch(p) for c in self._ctxs
                 for p in (getattr(c, "pages", None) or ()) if not p.is_closed()]
     def _detached(self, frame: Any) -> None:
-        if frame is self._target and self.state == "acting":
+        if self._target and frame is self._target[0] and self.state == "acting":
             self._target = None
             if not self._navigating:
                 self._wait_human("目标子框架已脱离，无法确认来源")
@@ -88,23 +88,24 @@ class ExternalBrowserSession:
             return
         origin = _g.origin_of(frame.url)
         if frame is not page.main_frame:
-            if frame is not self._target:
+            target = self._target
+            if not target or frame is not target[0]:
                 return
-            # Between actions on the same main-page snapshot, the next ref selects
-            # its own frame. An in-flight wait or main-frame navigation keeps tracking.
-            if not self._inflight and self._stamp and self._stamp[2] == self._nav[page]:
+            # A snapshot refresh must not reset the main-frame history at selection.
+            if (not self._inflight or self._navigating) and target[1] == self._nav[page]:
                 return
             if not origin or self._origins.is_allowed(origin):
-                return self._check_navigation(frame)
+                return self._check_navigation(target)
         if not self._origins.is_allowed(origin):
             self._wait_human(f"页面来源变化：{origin or '未知'}")
-    async def _check_navigation(self, frame: Any) -> None:
+    async def _check_navigation(self, target: tuple[Any, int]) -> None:
+        frame, _ = target
         epoch = self._interrupt
         try:
             origin = await asyncio.wait_for(frame.evaluate("self.origin"), 1.5)
         except (_pw.Error, TimeoutError):
             origin = ""
-        if (epoch is self._interrupt and frame is self._target and self.state == "acting"
+        if (epoch is self._interrupt and target is self._target and self.state == "acting"
                 and not self._origins.is_allowed(origin)):
             self._wait_human(f"子框架来源变化：{origin or '未知'}")
     def _on_close(self, p: Any) -> None:
@@ -164,7 +165,7 @@ class ExternalBrowserSession:
             self._dispatch_gate(epoch, page)
             raise self._wait_human("无法确认子框架来源") from exc
         self._dispatch_gate(epoch, page, {"frame_url": url})
-        self._target = frame
+        self._target = (frame, self._nav[page])
         return frame
 
     def authorize_origin(self, origin: str) -> str:

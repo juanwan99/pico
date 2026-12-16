@@ -138,7 +138,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
             nonlocal started
             if page and opening is None:
                 await self._verify_stamp(page, False, start=True)
-            if self._target and epoch is self._interrupt:
+            if opening is None and self._target and epoch is self._interrupt:
                 await self._check_navigation(self._target)
             self._dispatch_gate(epoch, page, opening=opening)
             if key:
@@ -178,7 +178,8 @@ class ExternalBrowserPage(ExternalBrowserSession):
                 await self._try(page.evaluate(_WATCH_JS, -1), 1.0, 0)
         try:
             op.done() and not op.cancelled() and op.exception()
-            if self._target and self.state == "acting" and epoch is self._interrupt:
+            if (opening is None and self._target and self.state == "acting"
+                    and epoch is self._interrupt):
                 await self._check_navigation(self._target)
             self._dispatch_gate(epoch, page)
             return op.result()
@@ -312,6 +313,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
         if not token or len(token) > 32:
             raise ToolError("tool.invalid_arguments", "key 必须是按键名，例如 Enter / Tab")
         await self._verify_stamp(page, False)
+        self._target = None
         await self._run(page.keyboard.press(token), page, "按键失败", key=token)
     async def wait_for(self, *, text: str = "", text_gone: str = "", seconds: float = 0.0) -> None:
         page, sec = self._guard(True), max(0.0, min(float(seconds or 0.0), _b.WAIT_MAX_S))
