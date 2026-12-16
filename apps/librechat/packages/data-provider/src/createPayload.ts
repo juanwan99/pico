@@ -1,6 +1,7 @@
 import type * as t from './types';
 import { EndpointURLs } from './config';
 import * as s from './schemas';
+import { picoSkillMarker } from './picoSkillMarker';
 
 /** Resolves the browser's IANA timezone so the server can localize prompt variables. */
 function getUserTimezone(): string | undefined {
@@ -9,25 +10,6 @@ function getUserTimezone(): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-function picoSkillMarker(manualSkills?: string[]): string {
-  const first = manualSkills?.find((skill) => typeof skill === 'string' && skill.trim());
-  if (!first) {
-    return '';
-  }
-  const normalized = first.trim().toLowerCase().replace(/_/g, '-');
-  const aliases: Record<string, string> = {
-    'skill.chat': 'skill-chat',
-    'skill-chat': 'skill-chat',
-    'skill.read': 'skill-read',
-    'skill-read': 'skill-read',
-    'skill.write-s7': 'skill-write-s7',
-    'skill.write_s7': 'skill-write-s7',
-    'skill-write-s7': 'skill-write-s7',
-  };
-  const id = aliases[first.trim().toLowerCase()] ?? aliases[normalized];
-  return id ? `【Pico-Skill:${id}】\n` : '';
 }
 
 export default function createPayload(submission: t.TSubmission) {
