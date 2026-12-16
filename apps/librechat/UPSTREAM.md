@@ -21,7 +21,7 @@ Scope paths checked against `19be8f60`:
 | --- | --- | --- | --- |
 | `client/src/components/Chat/Input/ChatForm.tsx` | Calls `usePicoComposer(...)`, renders `<PicoComposerToolbar>` slot, keeps one-row composer layout (`data-testid="composer-one-row"`), removes `BadgeRow` / `AudioRecorder` / `TokenUsage` (see config audit below), forwards `conversation?.pico_plan` and `stableSetConversation` in `ChatFormWrapper`. | `client/src/hooks/Pico/usePicoComposer.ts`, `client/src/components/Chat/Input/ComposerPlusMenu.tsx` | `client/src/components/Chat/Input/ChatForm.tsx` (check `packages/chat` split during 1b) |
 | `client/src/hooks/Input/useTextarea.ts` | Replaces inline `handlePaste` + document capture listener with single `usePicoPaste(...)` call. | `client/src/hooks/Pico/usePicoPaste.ts` | `client/src/hooks/Input/useTextarea.ts` |
-| `client/src/hooks/Files/useFileHandling.ts` | Calls `applyPicoUploadForm(...)` in `startUpload` (replaces upstream `if (!agent_id)` block), calls `shouldShortCircuitAgentUpload(agent_id, formData)` + trailing `refetchQueries` in `onSuccess`, sets `filename: originalFile.name` on `initialExtendedFile`. | `client/src/utils/picoUploadForm.ts`, `client/src/utils/picoPendingConvo.ts` | `client/src/hooks/Files/useFileHandling.ts` |
+| `client/src/hooks/Files/useFileHandling.ts` | `useFileHandlingCore` accepts the Pico adapter for upload metadata, initial filenames and agent progress. The named `useFileHandling` runs without it. `useFileHandlingNoChatContext` and `usePicoFileHandling` opt in. See #1728 below for the remaining default import switch. | `client/src/hooks/Pico/picoFileHandling.ts`, `client/src/utils/picoUploadForm.ts`, `client/src/utils/picoPendingConvo.ts` | `client/src/hooks/Files/useFileHandling.ts` |
 | `client/src/hooks/Files/useDragHelpers.ts` | Replaces `options.length === 0 / 1` branch with `resolveUploadRoute(item.files, options)` (unchanged in 1a-①; already a thin call site). | `client/src/utils/picoUploadRoute.ts` | `client/src/hooks/Files/useDragHelpers.ts` |
 | `client/src/utils/index.ts` | Re-exports `./pasteFiles`, `./picoUploadRoute`, and `getSsoLoginMessage`. | `client/src/utils/pasteFiles.ts`, `client/src/utils/picoUploadRoute.ts`, `client/src/utils/getSsoLoginMessage.ts` | `client/src/utils/index.ts` |
 
@@ -43,7 +43,7 @@ Scope paths checked against `19be8f60`:
 | `client/src/components/Chat/Input/Files/AttachFileMenu.tsx` | Dead code (only referenced by unrendered `AttachFileChat`). Dead i18n key `com_ui_attach_file_options` removed from `locales/zh-Hans/translation.json`. | Removed/migrated into `packages/chat` in v0.8.9. |
 | `client/src/components/Chat/Input/Files/__tests__/AttachFileChat.spec.tsx` | Test for dead `AttachFileChat`. | Removed/migrated in v0.8.9. |
 | `client/src/components/Chat/Input/ToolsDropdown.tsx` | Dead code (only referenced by unrendered `BadgeRow`). Dead i18n key `com_ui_tools_options` removed from `locales/zh-Hans/translation.json`. | Removed/migrated into `packages/chat` in v0.8.9. |
-| `client/src/hooks/Files/__tests__/useFileHandling.test.ts` | Pico upload assertions moved to `client/src/utils/__tests__/picoUploadForm.spec.ts`. Two upstream assertions (`does not enter assistants upload path when override is agents` expecting `message_file === null`, and `falls back to "default" when no conversation endpoint and no override` expecting `conversationId === null`) intentionally contradict Pico upload behavior; upstream jest is outside CI. | Keep upstream verbatim on 1b upgrade. |
+| `client/src/hooks/Files/__tests__/useFileHandling.test.ts` | The upstream suite exercises the default export. It expects no agent `message_file` and no draft `conversationId`. See #1728 below. | Keep upstream verbatim on 1b upgrade. |
 | `client/src/utils/files.ts` | `UploadRouteDecision` and `resolveUploadRoute` moved to `client/src/utils/picoUploadRoute.ts` and re-exported from `client/src/utils/index.ts`. | Keep upstream verbatim on 1b upgrade. |
 
 ### 4. Upstream files deleted prior to 1a-① (recorded for completeness)
@@ -58,10 +58,11 @@ Scope paths checked against `19be8f60`:
 - `client/src/components/Chat/Input/ComposerPlusMenu.tsx` — `ComposerModeSwitch`, `ComposerPlanToggle`, `useComposerAttachInput`, `PicoComposerToolbar` (plus archived `ComposerMyEndpointBadge`).
 - `client/src/components/Chat/Input/WorkspaceSelector.tsx` — Pico workspace selector (`035a9648`).
 - `client/src/hooks/Pico/usePicoComposer.ts` — Composer state (`materials`, `picoMode`, `picoPlanOn`, `applyPicoMode`, `applyPicoPlan`, `NEW_CONVO` reset, `attach`).
+- `client/src/hooks/Pico/picoFileHandling.ts` — Binds the existing upload helpers and exposes the original file name for attachment chips.
 - `client/src/hooks/Pico/usePicoPaste.ts` — Clipboard file/text paste handler and document capture-phase listener.
 - `client/src/utils/picoUploadRoute.ts` — Single-destination upload route resolver (`resolveUploadRoute`).
 - `client/src/utils/picoUploadForm.ts` — Lazy `pending_*` conversation binding, default `message_file='true'`, and agent upload `onSuccess` short-circuit rule.
-- Tests: `client/src/hooks/Pico/__tests__/usePicoComposer.spec.tsx`, `client/src/hooks/Pico/__tests__/usePicoPaste.spec.tsx`, `client/src/utils/__tests__/picoUploadForm.spec.ts`, `client/src/utils/__tests__/picoResolveUploadRoute.spec.ts`.
+- Tests: `client/src/hooks/Pico/__tests__/usePicoFileHandling.spec.ts`, `client/src/hooks/Pico/__tests__/usePicoComposer.spec.tsx`, `client/src/hooks/Pico/__tests__/usePicoPaste.spec.tsx`, `client/src/utils/__tests__/picoUploadForm.spec.ts`, `client/src/utils/__tests__/picoResolveUploadRoute.spec.ts`.
 
 ### 6. Audit notes (upstream config switches & upload metadata)
 
@@ -69,6 +70,7 @@ Scope paths checked against `19be8f60`:
   - `BadgeRow`: Upstream `hideBadgeRow` only exists on `modelSpecs.list[]` entries (Pico does not define `modelSpecs`), and `BadgeRow.tsx` still mounts `<BadgeRowProvider>`, a wrapper `<div>`, and `<ToolDialogs />` even when `showEphemeralBadges={false}`. Kept removed in `ChatForm.tsx`.
   - `AudioRecorder`: Controlled by Recoil `store.speechToText`, which defaults to `true` via `atomWithLocalStorage('speechToText', true)` and can be re-enabled from settings/localStorage. Kept removed in `ChatForm.tsx`.
   - `TokenUsage`: Upstream checks `startupConfig?.interface?.contextUsage === false` (defaults to `true` in `packages/data-provider/src/config.ts`). Current `librechat.yaml` and `e2e/config/librechat.e2e.yaml` do not set `interface.contextUsage: false` and are outside this card's scope; restoring `<TokenUsage />` here would expose the meter unexpectedly. Kept removed for now; can return to upstream once `interface.contextUsage: false` is set in config during 1b.
+- **#1728 default import switch** — `client/src/hooks/Files/useFileUploadRouter.ts` and `client/src/utils/__tests__/picoUploadForm.spec.ts` both consume the default hook. They need the named `usePicoFileHandling` import before the default can switch to `useFileHandling`. Until then, the default retains Pico behavior and two upstream assertions fail. The picker and landing page already use `useFileHandlingNoChatContext`.
 - **Why `useFileHandling.ts` cannot use `additionalMetadata` alone**:
   1. `additionalMetadata` is built at render time, whereas `ensurePendingConvoId()` must run lazily on actual upload so `/c/new` never writes `sessionStorage['pico:pendingConvo']` before a file is uploaded.
   2. Drag-and-drop (`useDragHelpers.ts`) and paste (`usePicoPaste.ts`) go through `useFileUploadRouter.ts` -> parameterless `useFileHandling()`, without passing `additionalMetadata` or reading `isTemporary`.
