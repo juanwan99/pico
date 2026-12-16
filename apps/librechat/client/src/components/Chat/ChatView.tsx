@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo } from 'react';
+import { memo, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { useRecoilValue } from 'recoil';
 import { useForm } from 'react-hook-form';
 import { Spinner } from '@librechat/client';
@@ -29,6 +29,8 @@ import { PicoChatResultRail, PicoChatTaskBar } from './PicoChatChrome';
 import Header from './Header';
 import { cn } from '~/utils';
 import store from '~/store';
+import { getMessagesConversationId } from '~/hooks/Chat/cache';
+import { discardPendingConvo, markPendingRebind, peekPendingConvoId } from '~/utils/picoPendingConvo';
 import { usePicoChatViewState } from '~/hooks/Pico/usePicoChatViewState';
 import { PicoRunStepsContext } from '~/hooks/Pico/PicoRunStepsContext';
 import { PointsMeterProvider } from '~/hooks/Pico/usePointsMeter';
@@ -58,7 +60,9 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
 
   const {
     data: messagesTree = null,
+    refetch: refetchMessages,
     isLoading,
+    isFetched,
     isFetching,
   } = useGetMessagesByConvoId(
     conversationId ?? '',
@@ -81,6 +85,35 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
 
   const chatHelpers = useChatHelpers(index, conversationId);
   const addedChatHelpers = useAddedResponse();
+  const liveId = chatHelpers.conversation?.conversationId ?? Constants.NEW_CONVO;
+  const saveDrafts = useRecoilValue(store.saveDrafts);
+  const previousChat = useRef(liveId);
+  const firstTurn = useRef<{ requestId: string; pending: string | null } | null>(null);
+
+  // ChatForm can unmount while sidebar navigation clears the /c/new cache.
+  // Only a created event in that cache links the old composer to a new id.
+  useLayoutEffect(() => {
+    const previous = previousChat.current;
+    previousChat.current = liveId;
+    const assigned = getMessagesConversationId(chatHelpers.getMessages(Constants.NEW_CONVO) ?? []);
+    // Reserve the draft id for this accepted submission, even before its created event.
+    const requestId = !rootSubmission?.conversation?.conversationId
+      ? rootSubmission?.clientRequestId
+      : undefined;
+    if (requestId && firstTurn.current?.requestId !== requestId) {
+      firstTurn.current = { requestId, pending: peekPendingConvoId() };
+      discardPendingConvo();
+    }
+    if (requestId && firstTurn.current?.pending && assigned === liveId) {
+      markPendingRebind(liveId, firstTurn.current.pending);
+      firstTurn.current.pending = null;
+    }
+    if (saveDrafts || previous === liveId ||
+        (previous === Constants.NEW_CONVO && assigned === liveId)) {
+      return;
+    }
+    methods.setValue('text', '');
+  }, [rootSubmission, liveId, saveDrafts, methods, chatHelpers.getMessages]);
 
   useAdaptiveSSE(rootSubmission, chatHelpers, false, index);
 
@@ -186,6 +219,10 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                         waitingAsk={waitingAsk}
                         canCancelTask={canCancelTask}
                         cancellableRunId={cancellableRunId}
+                        latestMessageId={chatHelpers.latestMessageId}
+                        messages={flatMessages}
+                        historyLoading={!isFetched}
+                        refetchMessages={refetchMessages}
                       />
                     </>
                   )}

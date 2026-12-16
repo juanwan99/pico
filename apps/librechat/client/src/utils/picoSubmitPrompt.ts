@@ -1,6 +1,6 @@
 import { expertSystemLine } from './picoModelPref';
 import { picoPromptUserMarker, type PicoMembershipUser } from './picoMembership';
-import { ensurePendingConvoId, markPendingRebind } from './picoPendingConvo';
+import { ensurePendingConvoId } from './picoPendingConvo';
 import { workspaceContextPrefix } from './picoWorkspaceContext';
 
 export type PicoSubmitConversation = {
@@ -112,8 +112,6 @@ export function preparePicoSubmitText({
   // First message: LibreChat still has "new" — reuse the paperclip draft id.
   if (!convoId || convoId === 'new') {
     convoId = ensurePendingConvoId();
-  } else {
-    markPendingRebind(convoId);
   }
   const picoUser = picoPromptUserMarker(user);
   let wsPrefix = workspaceContextPrefix(convoId);

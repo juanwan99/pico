@@ -42,6 +42,7 @@ import { useResetChatBadges } from './useChatBadges';
 import { useApplyModelSpecEffects } from './Agents';
 import { usePauseGlobalAudio } from './Audio';
 import { useHasAccess } from '~/hooks';
+import { discardPendingConvo } from '~/utils/picoPendingConvo';
 import store from '~/store';
 
 const useNewConvo = (index = 0) => {
@@ -369,6 +370,7 @@ const useNewConvo = (index = 0) => {
             source: file.source as FileSources, // Ensure that the source is of type FileSources
           }));
 
+        discardPendingConvo();
         setFiles(new Map());
         localStorage.setItem(LocalStorageKeys.FILES_TO_DELETE, JSON.stringify({}));
 

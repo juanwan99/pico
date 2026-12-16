@@ -205,7 +205,7 @@ def test_task_summaries_batch_failure_codes_from_status_events(client, count):
             continue
         assert set(summary) == {
             "id", "status", "cancel_requested", "model", "error", "user_message",
-            "started_at", "ended_at", "code",
+            "created_at", "started_at", "ended_at", "code",
         }
         assert summary["code"] == "output.truncated"
         assert "半截正文" not in json.dumps(summary, ensure_ascii=False)
@@ -562,3 +562,58 @@ def test_recent_filters_empty_truncations_before_limit(client, source):
             headers=_headers(),
         ).json()
         assert [t["reply"] for t in result["turns"]] == ["保留半截"]
+
+
+@pytest.mark.parametrize("stream,direct", [(True, False), (True, True), (False, False)])
+def test_chat_request_message_id_in_runs(client, monkeypatch, stream, direct):
+    async def answer(**kwargs):
+        return openai_compat.RunResult(status="succeeded", final_text="接着做")
+
+    async def stream_chat(*args, **kwargs):
+        yield "接着做"
+
+    monkeypatch.setattr(openai_compat, "_use_direct_model", lambda *a, **kw: direct)
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", answer)
+    monkeypatch.setattr("pico_orchestrator.provider.stream_chat", stream_chat)
+    owner = _headers(entry="workbench.chat")
+    message_id = "3756c88e-e68f-4434-9992-1a3f30c86cf7"
+    response = client.post(
+        "/v1/chat/completions",
+        headers={**owner, "X-Conversation-Id": "chat", "X-Pico-Request-Message-Id": message_id},
+        json={"model": "pico-fast", "stream": stream,
+              "messages": [{"role": "user", "content": "继续"}]},
+    )
+    assert response.status_code == 200, response.text
+    [task] = client.get("/v1/tasks?conversation_id=chat", headers=owner).json()["tasks"]
+    path = f"/v1/tasks/{task['id']}/runs"
+    assert client.get(path, headers=_headers(member="teacher-b")).status_code == 404
+    [run] = client.get(path, headers=owner).json()["runs"]
+    assert run["status"] == "succeeded", run
+    assert run["request_message_id"] == message_id
+    assert run["created_at"] == task["latest_run"]["created_at"]
+    assert client.get(f"/v1/runs/{run['id']}", headers=owner).json()["run"] == run
+
+
+def test_librechat_request_message_header():
+    from pathlib import Path
+
+    import yaml
+
+    config = yaml.safe_load((Path(__file__).parents[2] / "librechat.yaml").read_text())
+    headers = config["endpoints"]["openAI"]["headers"]
+    assert headers["X-Pico-Request-Message-Id"] == "{{LIBRECHAT_BODY_PARENTMESSAGEID}}"
+
+
+def test_old_runs_keep_null_request_message_id():
+    from sqlalchemy import create_engine
+
+    engine = create_engine("sqlite://")
+    with engine.begin() as conn:
+        db.Base.metadata.create_all(conn)
+        conn.execute(TaskRow.__table__.insert(), {"id": "t", "school_id": "s", "membership_id": "m"})
+        conn.execute(RunRow.__table__.insert(), {"id": "r", "task_id": "t"})
+        if "request_message_id" in RunRow.__table__.columns:
+            conn.exec_driver_sql("ALTER TABLE runs DROP COLUMN request_message_id")
+        db._migrate_sqlite_sync(conn)
+        db._migrate_sqlite_sync(conn)
+        assert conn.exec_driver_sql("SELECT request_message_id FROM runs").scalar_one() is None

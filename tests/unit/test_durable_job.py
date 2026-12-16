@@ -291,6 +291,7 @@ async def test_stream_finishes_with_delta_done_and_matching_policy(stream_runs, 
     assert "第二段" in wire.decode() and wire.endswith(b"data: [DONE]\n\n")
     run, events, usage = await _stream_rows(control)
     assert run.status == "succeeded" and not run.cancel_requested
+    assert run.request_message_id is None
     assert not any(kind in {"run.client_gone", "run.client_detached"} for kind, _ in events)
     durable = next(payload for kind, payload in events if kind == "run.durable")
     assert durable["detach_on_disconnect"] is (not sidebar)

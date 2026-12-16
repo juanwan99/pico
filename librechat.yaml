@@ -24,3 +24,5 @@ endpoints:
       # SSO / LibreChat display name → thin day-use SYSTEM (b64: for CJK).
       X-Pico-Display-Name: "{{LIBRECHAT_USER_NAME}}"
       X-Conversation-Id: "{{LIBRECHAT_BODY_CONVERSATIONID}}"
+      # AgentClient passes the assistant id as messageId and the teacher id as its parent.
+      X-Pico-Request-Message-Id: "{{LIBRECHAT_BODY_PARENTMESSAGEID}}"

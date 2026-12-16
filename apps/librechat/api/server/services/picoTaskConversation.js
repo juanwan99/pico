@@ -5,6 +5,8 @@ const { getOpenAIModels } = require('@librechat/api');
 const { logger } = require('~/config');
 const { deleteMessages, getConvo, getMessages, saveMessage, updateMessage } = require('~/models');
 
+const { mobileReplyId } = require('./picoTaskConversationId');
+
 const endpoint = EModelEndpoint.openAI;
 const MAX_TASK_PAGES = 200;
 const TASK_PAGE_LIMIT = 100;
@@ -258,7 +260,7 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
     const convo = await getConvo(ctx.userId, conversationId);
     const existingMsgs = convo ? await loadConvoMessages() : [];
     const userMessageId = uuidv5(`${runId}:user`, uuidv5.URL);
-    const assistantMessageId = uuidv5(`${runId}:assistant`, uuidv5.URL);
+    const assistantMessageId = mobileReplyId(runId);
     const pairIds = [userMessageId, assistantMessageId];
     const prevUser = existingMsgs.find((msg) => msg.messageId === userMessageId);
     const prevAssistant = existingMsgs.find((msg) => msg.messageId === assistantMessageId);

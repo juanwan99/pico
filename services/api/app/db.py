@@ -108,6 +108,7 @@ class RunRow(Base):
     token_usage_json: Mapped[str] = mapped_column(Text, default="{}")
     cancel_requested: Mapped[int] = mapped_column(Integer, default=0)
     owner_id: Mapped[str | None] = mapped_column(String(36), default=RUN_OWNER_ID)
+    request_message_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
@@ -414,6 +415,9 @@ def _migrate_sqlite_sync(conn) -> None:
     if "owner_id" not in run_columns:
         conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN owner_id VARCHAR(36)")
 
+    if "request_message_id" not in run_columns:
+        conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN request_message_id TEXT")
+
     run_indexes = {row[1] for row in conn.exec_driver_sql("PRAGMA index_list(runs)")}
     if _RUNS_TERMINAL_DONE_AT.name not in run_indexes:
         conn.execute(CreateIndex(_RUNS_TERMINAL_DONE_AT, if_not_exists=True))
@@ -572,6 +576,10 @@ async def init_db() -> None:
         if "sqlite" in url:
             await conn.run_sync(_migrate_sqlite_sync)
             await conn.run_sync(_scrub_usage_events_sync)
+        elif conn.dialect.name == "postgresql":
+            await conn.exec_driver_sql(
+                "ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_message_id TEXT"
+            )
     _engine_url = url
 
 
