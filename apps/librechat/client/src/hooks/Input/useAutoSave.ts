@@ -5,7 +5,8 @@ import { SetterOrUpdater, useRecoilValue } from 'recoil';
 import { LocalStorageKeys, Constants } from 'librechat-data-provider';
 import type { TFile } from 'librechat-data-provider';
 import type { ExtendedFile } from '~/common';
-import { clearDraft, encodeBase64, getDraft, isAskAnswerDraftId, setDraft } from '~/utils';
+import { clearAllDrafts, clearDraft, encodeBase64, getDraft, setDraft } from '~/utils';
+import { peekPendingConvoId } from '~/utils/picoPendingConvo';
 import { getMessagesConversationId } from '~/hooks/Chat/cache';
 import { useChatContext, useChatFormContext } from '~/Providers';
 import { useGetFiles } from '~/data-provider';
@@ -52,7 +53,11 @@ export const useAutoSave = ({
     (pendingOwner.current === Constants.NEW_CONVO &&
       getMessagesConversationId(getMessages(Constants.NEW_CONVO) ?? []) === _conversationId);
   const usePending = isSubmitting && !keepingDraft && (!pendingOwner.current || sameOwner);
-  const conversationId = draftId ?? (usePending ? Constants.PENDING_CONVO : _conversationId);
+  // localStorage is shared across tabs. Never read an unowned PENDING draft.
+  const owner = _conversationId === Constants.NEW_CONVO ? peekPendingConvoId() : _conversationId;
+  const conversationId = draftId ?? (usePending && owner
+    ? `${Constants.PENDING_CONVO}:${owner}`
+    : _conversationId);
 
   useEffect(() => {
     if (!isSubmitting) {
@@ -196,49 +201,15 @@ export const useAutoSave = ({
       return;
     }
 
-    // clear attachment files when switching conversation
-    setFiles(new Map());
-
+    // When the first turn gets its id or a stream ends, keep the live composer
+    // (including any programmatic reset) only for the same conversation.
+    const keepComposer = sameOwner && !draftId &&
+      currentConversationId?.startsWith(`${Constants.PENDING_CONVO}:`);
     try {
-      // Check for transition from PENDING_CONVO to a valid conversationId.
-      // An ask-answer key is excluded: it is a temporary overlay, not the
-      // pending draft's destination — migrating would delete the very draft
-      // the answer-phase swap-back is supposed to restore.
-      if (
-        currentConversationId === Constants.PENDING_CONVO &&
-        sameOwner &&
-        conversationId !== Constants.PENDING_CONVO &&
-        !isAskAnswerDraftId(conversationId) &&
-        conversationId.length > 3
-      ) {
-        const pendingDraft = localStorage.getItem(
-          `${LocalStorageKeys.TEXT_DRAFT}${Constants.PENDING_CONVO}`,
-        );
-
-        // Clear the pending text draft, if it exists, and save the current draft to the new conversationId;
-        // otherwise, save the current text area value to the new conversationId
-        localStorage.removeItem(`${LocalStorageKeys.TEXT_DRAFT}${Constants.PENDING_CONVO}`);
-        if (pendingDraft) {
-          localStorage.setItem(`${LocalStorageKeys.TEXT_DRAFT}${conversationId}`, pendingDraft);
-        } else if (textAreaRef?.current?.value) {
-          setDraft({ id: conversationId, value: textAreaRef.current.value });
-        }
-        const pendingFileDraft = localStorage.getItem(
-          `${LocalStorageKeys.FILES_DRAFT}${Constants.PENDING_CONVO}`,
-        );
-
-        if (pendingFileDraft) {
-          localStorage.setItem(
-            `${LocalStorageKeys.FILES_DRAFT}${conversationId}`,
-            pendingFileDraft,
-          );
-          localStorage.removeItem(`${LocalStorageKeys.FILES_DRAFT}${Constants.PENDING_CONVO}`);
-          const filesDraft = JSON.parse(pendingFileDraft || '[]') as string[];
-          if (filesDraft.length > 0) {
-            restoreFiles(conversationId);
-          }
-        }
-      } else if (currentConversationId != null && currentConversationId) {
+      if (keepComposer) {
+        setDraft({ id: conversationId, value: textAreaRef?.current?.value });
+        clearAllDrafts(currentConversationId);
+      } else if (currentConversationId) {
         saveText(currentConversationId);
       }
     } catch (error) {
@@ -247,13 +218,17 @@ export const useAutoSave = ({
     }
 
     // An outgoing save failure must not leave that draft in the destination chat.
-    restoreText(conversationId);
-    restoreFiles(conversationId);
+    if (!keepComposer) {
+      setFiles(new Map());
+      restoreText(conversationId);
+      restoreFiles(conversationId);
+    }
     setCurrentConversationId(conversationId);
   }, [
     currentConversationId,
     conversationId,
     sameOwner,
+    draftId,
     restoreFiles,
     textAreaRef,
     restoreText,

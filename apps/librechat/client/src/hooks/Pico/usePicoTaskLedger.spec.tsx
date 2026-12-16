@@ -1486,6 +1486,36 @@ describe('continue across ledger updates (#1607)', () => {
     expect(result.current.continueKind).toBe('pause');
   });
 
+  it.each([true, false])('keeps a newer queued cancellation ahead of a pause (dates=%s)', async (dates) => {
+    const paused = { ...run, created_at: dates ? '2026-12-14T09:59:00' : undefined };
+    const stopped = {
+      id: 'stopped', task_id: 'new', status: 'cancelled', started_at: null,
+      created_at: dates ? '2026-12-14T10:30:00' : undefined,
+    };
+    const newer = { id: 'new', title: '排队时停止', latest_run: stopped };
+    const older = { ...task, latest_run: paused };
+    mockedListTasks.mockResolvedValue({ tasks: [newer, older] });
+    mockedListRuns.mockImplementation(async (id) => ({ runs: [id === 'new' ? stopped : paused] }));
+    const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
+    await waitFor(() => expect(result.current.eventsStatus).toBe('loaded'));
+    expect(result.current.run?.id).toBe(stopped.id);
+    expect(result.current.continueKind).toBeNull();
+    await expect(verifyLatestRunForContinue('conversation', paused)).resolves.toBe('stale');
+  });
+
+  it('rejects the previous pause after a queued retry of an older task was cancelled', async () => {
+    const paused = { ...run, created_at: '2026-12-14T09:59:00' };
+    const stopped = {
+      id: 'stop', task_id: 'old', status: 'cancelled', started_at: null,
+      created_at: '2026-12-14T10:30:00',
+    };
+    mockedListTasks.mockResolvedValue({ tasks: [
+      { ...task, latest_run: paused }, { id: 'old', title: '旧任务', latest_run: stopped },
+    ] });
+    mockedListRuns.mockResolvedValue({ runs: [paused] });
+    await expect(verifyLatestRunForContinue('conversation', paused)).resolves.toBe('stale');
+  });
+
   it('selects by start order even if an older retry finishes later', async () => {
     const retry = { ...run, id: 'retry', task_id: 'old', ended_at: '2026-12-14T12:00:00' };
     const next = { ...run, started_at: '2026-12-14T11:00:00', ended_at: '2026-12-14T11:05:00' };

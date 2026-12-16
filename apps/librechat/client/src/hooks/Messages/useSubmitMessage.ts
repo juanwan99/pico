@@ -10,7 +10,7 @@ import store from '~/store';
 import { workspaceContextPrefix } from '~/components/Chat/Input/WorkspaceSelector';
 import { expertSystemLine } from '~/utils/picoModelPref';
 import { picoPromptUserMarker } from '~/utils/picoMembership';
-import { ensurePendingConvoId, markPendingRebind } from '~/utils/picoPendingConvo';
+import { ensurePendingConvoId } from '~/utils/picoPendingConvo';
 
 type ProjectConversation = {
   conversationId?: string | null;
@@ -139,8 +139,6 @@ export default function useSubmitMessage() {
       // First message: LibreChat still has "new" — reuse the paperclip draft id.
       if (!convoId || convoId === 'new') {
         convoId = ensurePendingConvoId();
-      } else {
-        markPendingRebind(convoId);
       }
       const picoUser = picoPromptUserMarker(
         user as { id?: string; _id?: string; eduId?: string; eduSchoolId?: string } | undefined,

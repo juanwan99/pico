@@ -7,6 +7,10 @@ import useSubmitMessage from '../useSubmitMessage';
 
 const mockSetActivePrompt = jest.fn();
 
+jest.mock('~/components/Chat/Input/WorkspaceSelector', () => ({
+  workspaceContextPrefix: jest.fn(() => ''),
+}));
+
 jest.mock('recoil', () => ({
   useRecoilValue: jest.fn(),
   useSetRecoilState: jest.fn(),
@@ -70,6 +74,20 @@ describe('useSubmitMessage', () => {
       getMessages,
       setMessages,
     });
+  });
+
+  it.each(['继续', '普通消息'])('never rebinds an unfinished new chat to an existing chat (%s)', (text) => {
+    sessionStorage.setItem('pico:pendingConvo', 'pending_first');
+    mockUseChatContext.mockReturnValue({
+      ask, index: 0, getMessages, setMessages, conversation: { conversationId: 'mobile-b' },
+    });
+    ask.mockReturnValue(true);
+    const { result } = renderHook(() => useSubmitMessage());
+    act(() => { result.current.submitMessage({ text }); });
+    expect(ask).toHaveBeenCalled();
+    expect(sessionStorage.getItem('pico:rebindTo')).toBeNull();
+    expect(sessionStorage.getItem('pico:rebindFrom')).toBeNull();
+    expect(sessionStorage.getItem('pico:pendingConvo')).toBe('pending_first');
   });
 
   it('propagates blocked submits so direct callers can preserve their text', () => {

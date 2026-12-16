@@ -1,5 +1,5 @@
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
-import { v5 as uuidv5 } from 'uuid';
+import { mobileReplyId } from '../../../../api/server/services/picoTaskConversationId';
 import type { TMessage } from 'librechat-data-provider';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import { ContinueDraftContext } from '~/hooks/Input/useAutoSave';
@@ -21,15 +21,27 @@ function isMobile(task: PicoLedgerState['task']) {
   return task && 'source' in task && task.source === 'mobile';
 }
 
-function replyIdForRun({ task, run, events }: PicoLedgerState) {
+// undefined means there is no unique target. null means the reply may still be saving.
+function persistedReply(
+  { task, run, events }: PicoLedgerState,
+  messages: TMessage[] | null | undefined,
+): TMessage | null | undefined {
   if (!run) {
     return;
   }
   if (!isMobile(task)) {
-    // Desktop replies require an explicit LibreChat id. History order is unrelated.
-    return 'message_id' in run && typeof run.message_id === 'string' ? run.message_id : undefined;
+    if (!run.request_message_id) {
+      return;
+    }
+    const replies = messages?.filter((message) =>
+      message.isCreatedByUser === false && message.parentMessageId === run.request_message_id,
+    );
+    if (replies && replies.length > 1) {
+      return;
+    }
+    return replies?.[0]?.createdAt ? replies[0] : null;
   }
-  // Match picoTaskConversation.js. A failed run only imports a truncated, non-error body.
+  // The bridge only imports failed runs with a non-error truncated body.
   if (
     run.status === 'failed' &&
     (pauseCodeForRun(run, events) !== 'output.truncated' ||
@@ -40,13 +52,10 @@ function replyIdForRun({ task, run, events }: PicoLedgerState) {
   ) {
     return;
   }
-  return uuidv5(`${run.id}:assistant`, uuidv5.URL);
-}
-
-function persistedReply(messages: TMessage[] | null | undefined, id: string) {
+  const id = mobileReplyId(run.id);
   return messages?.find((message) =>
     message.messageId === id && message.isCreatedByUser === false && message.createdAt,
-  );
+  ) ?? null;
 }
 
 function TaskRunBarWithContinue({
@@ -92,8 +101,7 @@ function TaskRunBarWithContinue({
       if (verdict === 'error') {
         return { ok: false, message: '暂时无法确认任务最新状态，请稍后重试' };
       }
-      const id = replyIdForRun(ledger);
-      const reply = id && persistedReply(getMessages(), id);
+      const reply = persistedReply(ledger, getMessages());
       if (
         !reply ||
         reply.messageId !== latestMessageId ||
@@ -149,18 +157,21 @@ export function PicoChatTaskBar({
   cancellableRunId?: string;
   latestMessageId?: string | null;
   messages?: TMessage[] | null;
-  refetchMessages: (options: { cancelRefetch: boolean }) => void;
+  refetchMessages: (options: { cancelRefetch: boolean }) => Promise<{
+    isError: boolean;
+    error: unknown;
+  }>;
 }) {
   const continueRunId = !canCancelTask && ledger.continueKind ? ledger.run?.id : null;
-  const replyId = continueRunId && replyIdForRun(ledger);
-  const reply = replyId ? persistedReply(messages, replyId) : null;
-  const needsReply = Boolean(replyId && !reply);
+  const reply = continueRunId ? persistedReply(ledger, messages) : undefined;
+  const needsReply = reply === null;
   const [syncFailedRun, setSyncFailedRun] = useState<string | null>(null);
   const [replyRetry, setReplyRetry] = useState(0);
   const mobile = isMobile(ledger.task);
   const sync = useRef<{ id: string; retry: number; pending: Promise<unknown> }>();
-  // Wait for the bridge once per run or manual retry. Each terminal poll
-  // can then re-read history without starting another import.
+  // Desktop saves can lag terminal events. The bridge skips already imported tasks,
+  // so a successful refresh with no matching mobile reply needs no further prompts.
+  const desktopEvents = mobile ? null : ledger.events;
   useEffect(() => {
     if (!needsReply || !continueRunId) {
       return;
@@ -177,22 +188,27 @@ export function PicoChatTaskBar({
       };
     }
     let cancelled = false;
-    void sync.current.pending.then(
-      () => {
-        if (!cancelled) {
-          setSyncFailedRun(null);
-          void refetchMessages({ cancelRefetch: false });
-        }
-      },
-      (error) => {
-        if (!cancelled) {
-          console.error('Pico task conversation sync failed', error);
-          setSyncFailedRun(continueRunId);
-        }
-      },
-    );
+    const refresh = async () => {
+      await sync.current!.pending;
+      if (cancelled) {
+        return;
+      }
+      const result = await refetchMessages({ cancelRefetch: false });
+      if (result.isError) {
+        throw result.error;
+      }
+      if (!cancelled) {
+        setSyncFailedRun(null);
+      }
+    };
+    void refresh().catch((error) => {
+      if (!cancelled) {
+        console.error('Pico task conversation sync failed', error);
+        setSyncFailedRun(continueRunId);
+      }
+    });
     return () => { cancelled = true; };
-  }, [needsReply, continueRunId, mobile, ledger.events, replyRetry, refetchMessages]);
+  }, [needsReply, continueRunId, mobile, desktopEvents, replyRetry, refetchMessages]);
 
   const [sendFailed, setSendFailed] = useState(false);
   useEffect(() => {
@@ -247,7 +263,7 @@ export function PicoChatTaskBar({
           没送出去，再点一次
         </div>
       )}
-      {needsReply && (
+      {needsReply && (!mobile || syncFailedRun === continueRunId) && (
         <div className="flex items-center justify-between gap-2 px-4 py-1.5 text-xs">
           {syncFailedRun === continueRunId ? (
             <span role="alert" className="text-red-700">手机任务同步失败，请重试</span>
@@ -258,10 +274,7 @@ export function PicoChatTaskBar({
             type="button"
             data-testid="task-reply-retry"
             className="rounded-full border border-current px-2 py-0.5"
-            onClick={() => {
-              setSyncFailedRun(null);
-              setReplyRetry((value) => value + 1);
-            }}
+            onClick={() => setReplyRetry((value) => value + 1)}
           >
             重试同步
           </button>

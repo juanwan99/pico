@@ -116,7 +116,7 @@ describe('useAutoSave — conversation switching', () => {
 
 describe('useAutoSave — ask-answer draft swap', () => {
   const askDraftId = getAskAnswerDraftId('action-1');
-  const pendingTextKey = `${LocalStorageKeys.TEXT_DRAFT}${Constants.PENDING_CONVO}`;
+  const pendingTextKey = `${LocalStorageKeys.TEXT_DRAFT}${Constants.PENDING_CONVO}:convo-1`;
 
   afterEach(() => {
     localStorage.clear();
@@ -171,7 +171,7 @@ describe('useAutoSave — ask-answer draft swap', () => {
     });
 
     expect(mockSetDraft).toHaveBeenCalledWith({
-      id: Constants.PENDING_CONVO,
+      id: `${Constants.PENDING_CONVO}:convo-1`,
       value: 'mid-run typing',
     });
     expect(localStorage.getItem(pendingTextKey)).toBe(encodeBase64('pre-pause draft'));
@@ -180,7 +180,7 @@ describe('useAutoSave — ask-answer draft swap', () => {
 
   it('restores the stashed draft when the question resolves', () => {
     mockGetDraft.mockImplementation((id: string) =>
-      id === Constants.PENDING_CONVO ? 'pre-pause draft' : '',
+      id === `${Constants.PENDING_CONVO}:convo-1` ? 'pre-pause draft' : '',
     );
 
     const { rerender } = renderHook(
@@ -258,7 +258,7 @@ describe('useAutoSave — debounced autosave', () => {
     });
 
     expect(mockSetDraft).toHaveBeenLastCalledWith({
-      id: Constants.PENDING_CONVO,
+      id: `${Constants.PENDING_CONVO}:convo-1`,
       value: '',
     });
   });
@@ -404,6 +404,35 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'chat-b')).toBe(
       draft ? '["beta"]' : null,
     );
+  });
+
+  it.each([true, false])('isolates a normal B send after unfinished A (same tab=%s)', (sameTab) => {
+    const first = openTab(Constants.NEW_CONVO);
+    first.show(Constants.NEW_CONVO, true);
+    first.type('甲的草稿', uploads[0]);
+    const other = sameTab ? first : openTab('chat-b');
+    if (sameTab) first.show('chat-b', false);
+    other.show('chat-b', true);
+    expect(other.current()).toEqual(['']);
+    other.show('chat-b', false);
+    expect(other.current()).toEqual(['']);
+    expect(drafts.getDraft('chat-b')).toBe('');
+    expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'chat-b')).toBeNull();
+    if (!sameTab) {
+      mockGetMessages.mockReturnValue([{ conversationId: 'chat-a' }]);
+      first.show('chat-a', false);
+      expect(first.current()).toEqual(['甲的草稿', 'alpha']);
+    }
+  });
+
+  it('does not restore an unowned legacy pending draft into a new send', () => {
+    drafts.setDraft({ id: Constants.PENDING_CONVO, value: '甲的草稿' });
+    localStorage.setItem(LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO, '["alpha"]');
+    const other = openTab('chat-b');
+    other.show('chat-b', true);
+    expect(other.current()).toEqual(['']);
+    other.show('chat-b', false);
+    expect(other.current()).toEqual(['']);
   });
 
   it('keeps the first draft when the new chat really receives its id', () => {

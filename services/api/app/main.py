@@ -1672,6 +1672,8 @@ def _run_dict(r) -> dict:
     return {
         "id": r.id,
         "task_id": r.task_id,
+        "request_message_id": r.request_message_id,
+        "created_at": r.created_at.isoformat(),
         "status": r.status,
         "model": r.model,
         "prompt": r.prompt,
@@ -1829,6 +1831,7 @@ async def tasks(
                 "model": run.model,
                 "error": run.error,
                 "user_message": user_msg,
+                "created_at": run.created_at.isoformat(),
                 "started_at": run.started_at.isoformat() if run.started_at else None,
                 "ended_at": run.ended_at.isoformat() if run.ended_at else None,
             }

@@ -802,6 +802,7 @@ async def _ledger_task_run(
     model: str,
     conversation_id: str | None,
     workspace_id: str | None,
+    request_message_id: str | None = None,
     skill_snapshot: dict[str, Any] | None = None,
     delivery_basis: dict[str, Any] | None = None,
     status: str = "running",
@@ -842,6 +843,7 @@ async def _ledger_task_run(
                 status=status,
                 prompt=prompt,
                 model=model or "",
+                request_message_id=request_message_id,
                 started_at=started,
                 token_usage_json=json.dumps(initial_usage, ensure_ascii=False),
             )
@@ -1858,6 +1860,7 @@ async def chat_completions(
     body: ChatCompletionRequest,
     authorization: str | None = Header(default=None),
     x_conversation_id: str | None = Header(default=None, alias="X-Conversation-Id"),
+    request_message_id: str | None = Header(default=None, alias="X-Pico-Request-Message-Id"),
     x_workspace_id: str | None = Header(default=None, alias="X-Workspace-Id"),
     x_pico_membership_id: str | None = Header(default=None, alias="X-Pico-Membership-Id"),
     x_pico_display_name: str | None = Header(default=None, alias="X-Pico-Display-Name"),
@@ -2517,6 +2520,7 @@ async def chat_completions(
             conversation_id=conversation_id,
             workspace_id=workspace_id,
             skill_snapshot=skill_snapshot,
+            request_message_id=request_message_id,
             delivery_basis=delivery_basis,
         )
         if use_direct:
@@ -2756,6 +2760,7 @@ async def chat_completions(
                 conversation_id=conversation_id,
                 workspace_id=workspace_id,
                 skill_snapshot=skill_snapshot,
+                request_message_id=request_message_id,
                 delivery_basis=delivery_basis,
             )
             system = (
@@ -2912,6 +2917,7 @@ async def chat_completions(
                     status="running",
                     prompt=prompt,
                     model=model,
+                    request_message_id=request_message_id,
                     started_at=_utcnow(),
                     token_usage_json=json.dumps(initial_usage, ensure_ascii=False),
                 )

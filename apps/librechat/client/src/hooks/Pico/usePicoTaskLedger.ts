@@ -32,7 +32,7 @@ const PAUSE_REASON_BY_CODE: Record<string, string> = {
 
 export type PicoLedgerState = {
   task: PicoTask | null;
-  run: PicoRun | null;
+  run: (PicoRun & { request_message_id?: string | null }) | null;
   events: PicoRunEvent[];
   artifacts: PicoArtifact[];
   statusLabel: string | null;
@@ -153,14 +153,17 @@ export function pickPreferredRun(runs: PicoRun[]): PicoRun | null {
 // Tasks are ordered by creation, but retrying an old task creates a new run.
 function latestByRun<T>(items: T[], getRun: (item: T) => PicoTaskLatestRun | null | undefined) {
   let latest: T | undefined;
-  let latestTime = 0;
+  let latestTime: string | null | undefined;
   for (const item of items) {
     const run = getRun(item);
     if (!run) {
       continue;
     }
-    const time = Date.parse(run.started_at || '') || 0;
-    if (!latest || time > latestTime) {
+    // A queued cancellation never starts. Keep API order if dates are unavailable.
+    const time = 'created_at' in run && typeof run.created_at === 'string'
+      ? run.created_at
+      : run.started_at;
+    if (!latest || (time && latestTime && time > latestTime)) {
       latest = item;
       latestTime = time;
     }
