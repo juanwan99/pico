@@ -3,6 +3,7 @@ import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
 import type { PicoArtifact, PicoRun, PicoRunEvent } from '~/data-provider/pico/api';
 import * as picoApi from '~/data-provider/pico/api';
+import { markPendingRebind } from '~/utils/picoPendingConvo';
 import { usePicoChatViewState } from '../usePicoChatViewState';
 
 type LedgerMock = {
@@ -254,14 +255,15 @@ describe('usePicoChatViewState', () => {
     it.each([true, false])(
       'tracks deliveries after a failed attachment rebind (existing task: %s)',
       async (existing) => {
-        sessionStorage.setItem('pico:pendingConvo', 'pending_draft');
+        markPendingRebind(otherId, 'pending_draft');
         api.rebindConversation.mockRejectedValue(new Error('502'));
         api.listPicoTasks.mockResolvedValue({ tasks: existing ? [task] : [] });
         api.listPicoTaskRuns.mockResolvedValue({ runs: [currentRun] });
         api.getPicoTask.mockResolvedValue({ task, artifacts: [currentFile] });
         api.listPicoRunEvents.mockResolvedValue({ events: [] });
         const result = await switchToB();
-        sessionStorage.removeItem('pico:pendingConvo');
+        sessionStorage.removeItem('pico:rebindFrom');
+        sessionStorage.removeItem('pico:rebindTo');
         expect(api.rebindConversation).toHaveBeenCalledWith('pending_draft', otherId);
         expect(result.current.ledger.error).toContain('附的文件');
         expect(result.current.ledger.artifacts).toEqual(existing ? [currentFile] : []);

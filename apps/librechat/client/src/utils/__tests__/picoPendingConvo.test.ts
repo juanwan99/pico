@@ -1,4 +1,4 @@
-import { ensurePendingConvoId, markPendingRebind, peekPendingConvoId } from '~/utils/picoPendingConvo';
+import { discardPendingConvo, ensurePendingConvoId, markPendingRebind, peekPendingConvoId } from '~/utils/picoPendingConvo';
 
 describe('picoPendingConvo', () => {
   beforeEach(() => {
@@ -14,7 +14,8 @@ describe('picoPendingConvo', () => {
 
   it('hands the draft to rebind when the real conversation id arrives', () => {
     const pending = ensurePendingConvoId();
-    markPendingRebind('c-real');
+    discardPendingConvo();
+    markPendingRebind('c-real', pending);
     expect(peekPendingConvoId()).toBeNull();
     expect(sessionStorage.getItem('pico:rebindFrom')).toBe(pending);
     expect(sessionStorage.getItem('pico:rebindTo')).toBe('c-real');
