@@ -816,6 +816,12 @@ async def test_sidebar_copy_count_uses_current_run_deliveries(named_gate, answer
     ("member-a", "chat", "上轮已生成 2 份文件，请在结果区下载", False),
     ("member-a", "chat", "上轮已生成 2 份文件，见「a.txt」和「b.txt」", False),
     ("member-a", "chat", "上轮已生成 2 份文件，见「a.txt」和「c.txt」", True),
+    ("member-a", "chat", "本轮已生成 3 份文件，请在结果区下载", True),
+    ("member-a", "chat", "已生成 3 份文件，请在结果区下载", True),
+    ("member-a", "chat", "附上 3 份文件，是否需要我再做一版？", True),
+    ("member-a", "chat", "上轮已生成 2 份文件，本次已导出 3 份文件", True),
+    ("other", "chat", "上轮已生成 2 份文件，请在结果区下载", True),
+    ("member-a", "other", "上轮已生成 2 份文件，请在结果区下载", True),
     ("member-a", "chat", "本轮已重新生成 2 份文件，请在结果区下载", True),
     ("other", "chat", "已生成 2 份文件，请在结果区下载", True),
     ("member-a", "other", "已生成 2 份文件，请在结果区下载", True),
@@ -834,6 +840,37 @@ async def test_sidebar_prior_delivery(named_gate, member, chat, answer, failed):
         session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a",
                             conversation_id="chat"))
         session.add(RunRow(id="run", task_id="task"))
+    emit = AsyncMock()
+    result = await run_true_pi_agent(
+        prompt="进度怎么样了？", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=LedgerArtifactStore(named_gate, run_id="run"), run_id="run",
+        transport=FakeTransport(scripted=_turn(answer), scripted_after_prompt=[_turn(answer)]),
+        caps=RunCaps(edu_sidebar=True),
+    )
+    assert result.status == ("failed" if failed else "succeeded")
+    assert sum(c.args[0] == "run.resume" for c in emit.call_args_list) == int(failed)
+    if failed:
+        assert result.code == "delivery.self_check"
+
+
+@pytest.mark.parametrize("answer,failed", [
+    ("上轮已生成 3 份教案，本轮已生成 2 份课件", False),
+    ("本次已交付两份课件，上一次已导出三份教案。", False),
+    ("上轮已生成教案，共三份。本次附上两份课件。", False),
+    ("上轮已生成 3 份教案，本轮已生成 3 份课件", True),
+])
+async def test_sidebar_mixed_turn_counts(named_gate, answer, failed):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import ArtifactRow, RunRow, TaskRow
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a",
+                            conversation_id="chat"))
+        for rid, titles in (("prior", ("a.txt", "b.txt", "c.txt")), ("run", ("d.txt", "e.txt"))):
+            session.add(RunRow(id=rid, task_id="task"))
+            for title in titles:
+                session.add(ArtifactRow(task_id="task", run_id=rid, title=title,
+                                        kind="txt", inline="body", byte_size=4))
     emit = AsyncMock()
     result = await run_true_pi_agent(
         prompt="进度怎么样了？", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,

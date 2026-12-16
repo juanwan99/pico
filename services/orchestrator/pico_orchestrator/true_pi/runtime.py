@@ -2461,6 +2461,7 @@ async def _self_check_now(
     from pico_orchestrator.true_pi.self_check import (
         CHECK_TIMEOUT_S,
         box_check_command,
+        copy_claims,
         parse_box_report,
         self_check_facts,
     )
@@ -2527,7 +2528,10 @@ async def _self_check_now(
         if can_land_fenced:
             for name, _body in fenced:
                 artifact_titles.setdefault(name, "")
-    if not workspace and not artifact_titles and not required_outputs:
+    if (
+        not workspace and not artifact_titles and not required_outputs
+        and any(prior for _, prior in copy_claims(answer))
+    ):
         # Earlier chat deliveries can substantiate a recap, never this turn's count.
         factory = _ledger_session_factory(artifact_store)
         if factory is not None:
