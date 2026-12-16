@@ -184,8 +184,6 @@ export default function SandboxWebPane({
   const streamSeqRef = useRef(0);
   const streamingRef = useRef(false);
   const connectionRef = useRef<AbortController | null>(null);
-  // Only a successful metadata check enables interaction for this connection.
-  const [activeSignal, setActiveSignal] = useState(() => AbortSignal.abort());
   /** Screenshot requests are numbered as sent; one that lands only counts if it is newer. */
   const shotSeqRef = useRef(0);
   const shotLandedRef = useRef(0);
@@ -207,16 +205,13 @@ export default function SandboxWebPane({
   }, [sessionId, fileControls.clearFilters]);
 
   const inOrder = useCallback(<T,>(send: () => T | Promise<T>) => {
-    const next = inputChainRef.current.then(() => {
-      activeSignal.throwIfAborted();
-      return send();
-    });
+    const next = inputChainRef.current.then(send);
     inputChainRef.current = next.catch(() => undefined);
     return next;
-  }, [activeSignal]);
+  }, []);
 
   const postInOrder = (body: Parameters<typeof postPicoSandboxInput>[1]) =>
-    inOrder(() => postPicoSandboxInput(sessionId, body, activeSignal));
+    inOrder(() => postPicoSandboxInput(sessionId, body));
 
   const applyMeta = useCallback((meta: {
     url?: string;
@@ -287,7 +282,6 @@ export default function SandboxWebPane({
   /** Gave up on this stream build: everything still in flight is dropped until 重试. */
   const markFailed = useCallback(() => {
     streamSeqRef.current += 1;
-    connectionRef.current?.abort();
     setPane('failed');
     setStatus('画面没连上');
     setError(null);
@@ -325,8 +319,9 @@ export default function SandboxWebPane({
   }, [setPane]);
 
   /** Resolves true only when this screenshot is the one now on screen. */
-  const refreshShot = useCallback(async (signal: AbortSignal): Promise<boolean> => {
-    if (signal.aborted) {
+  const refreshShot = useCallback(async (): Promise<boolean> => {
+    const signal = connectionRef.current?.signal;
+    if (!signal || signal.aborted) {
       return false;
     }
     const seq = streamSeqRef.current;
@@ -383,7 +378,7 @@ export default function SandboxWebPane({
     const tick = async () => {
       const seq = streamSeqRef.current;
       try {
-        const landed = await refreshShot(signal);
+        const landed = await refreshShot();
         if (landed && !signal.aborted && seq === streamSeqRef.current) {
           setStatus('请在此画面操作');
           setError(null);
@@ -473,7 +468,6 @@ export default function SandboxWebPane({
         retry = window.setTimeout(connect, POLL_MS);
         return;
       }
-      setActiveSignal(signal);
       void tick();
       void run();
       interval = window.setInterval(poll, POLL_MS);
@@ -482,11 +476,6 @@ export default function SandboxWebPane({
     return () => {
       streamSeqRef.current += 1;
       abort.abort();
-      window.clearTimeout(typedRef.current.timer);
-      window.clearTimeout(scrollRef.current.timer);
-      typedRef.current = { text: '', timer: 0 };
-      scrollRef.current = { dy: 0, timer: 0, running: false };
-      dragRef.current = null;
       window.clearInterval(interval);
       window.clearTimeout(retry);
       streamingRef.current = false;
@@ -545,7 +534,7 @@ export default function SandboxWebPane({
             viewport_width: w,
             viewport_height: h,
             device_pixel_ratio: dpr,
-          }, activeSignal);
+          });
         }
       }).catch(() => {
         if (fitRef.current === next) {
@@ -557,7 +546,7 @@ export default function SandboxWebPane({
     const observer = new ResizeObserver(send);
     observer.observe(stage);
     return () => observer.disconnect();
-  }, [activeSignal, fitsPane, inOrder, sessionId]);
+  }, [fitsPane, inOrder, sessionId]);
 
   const sendInput = async (body: { click_x?: number; click_y?: number; text?: string; key?: string }) => {
     setBusy(true);
@@ -568,7 +557,7 @@ export default function SandboxWebPane({
       // While reconnecting the poll brings the picture back; a failing screenshot here would
       // read as 操作未送出 for keys that did go in.
       if (!streamingRef.current && liveRef.current === 'live') {
-        await refreshShot(activeSignal);
+        await refreshShot();
       }
       setStatus('已送进隔离浏览器');
     } catch (err) {
@@ -716,7 +705,7 @@ export default function SandboxWebPane({
           const dy = Math.round(pending.dy);
           pending.dy = 0;
           if (dy) {
-            return postPicoSandboxInput(sessionId, { scroll_dy: dy }, activeSignal);
+            return postPicoSandboxInput(sessionId, { scroll_dy: dy });
           }
         });
       }
@@ -812,13 +801,16 @@ export default function SandboxWebPane({
       const meta = await focusPicoSandboxWindow(sessionId, {
         window_id: next.window_id,
         kind: next.kind,
-      }, activeSignal);
-      if (activeSignal.aborted) return;
+      });
       applyMeta(meta);
       if (next.kind !== 'browser') {
         stopStreaming();
       }
-      await refreshShot(activeSignal);
+      if (liveRef.current === 'failed') {
+        retryStream();
+      } else {
+        await refreshShot();
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (message.includes('404') || message.includes('session_not_found')) {
@@ -914,7 +906,7 @@ export default function SandboxWebPane({
                 item.focused === '1' ? 'bg-white font-medium shadow-sm' : 'text-[#6b6b6b]'
               }`}
               onClick={() => void switchWindow(item)}
-              disabled={busy || activeSignal.aborted}
+              disabled={busy}
             >
               {item.title || item.kind}
             </button>

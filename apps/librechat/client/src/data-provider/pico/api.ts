@@ -587,14 +587,12 @@ export async function streamPicoSandbox(
 export async function focusPicoSandboxWindow(
   sessionId: string,
   body: { window_id?: string; kind?: string },
-  signal: AbortSignal,
 ) {
   return picoFetch<PicoSandboxSessionMeta>(
     `/v1/sandbox/sessions/${encodeURIComponent(sessionId)}/focus`,
     {
       method: 'POST',
       body: JSON.stringify(body),
-      signal,
     },
   );
 }

@@ -74,7 +74,7 @@ describe('SandboxWebPane fits the pane', () => {
         viewport_width: 480,
         viewport_height: 620,
         device_pixel_ratio: 1.5,
-      }, expect.any(AbortSignal));
+      });
 
       (postPicoSandboxInput as jest.Mock).mockClear();
       Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 3 });
@@ -89,7 +89,7 @@ describe('SandboxWebPane fits the pane', () => {
         viewport_width: 860,
         viewport_height: 620,
         device_pixel_ratio: 2,
-      }, expect.any(AbortSignal));
+      });
     } finally {
       Object.defineProperty(window, 'devicePixelRatio', dpr!);
     }
@@ -175,9 +175,7 @@ describe('SandboxWebPane fits the pane', () => {
         fireEvent.click(img, { clientX: 465, clientY: 600 });
         await jest.advanceTimersByTimeAsync(400);
       });
-      expect(postPicoSandboxInput).toHaveBeenCalledWith(
-        'sbox_fit', { click_x: 465, click_y: 600 }, fetchMock.mock.calls[0][1].signal,
-      );
+      expect(postPicoSandboxInput).toHaveBeenCalledWith('sbox_fit', { click_x: 465, click_y: 600 });
       expect(getPicoSandboxScreenshot).not.toHaveBeenCalled();
 
       await act(async () => {
@@ -227,13 +225,12 @@ describe('SandboxWebPane fits the pane', () => {
       }
       fireEvent.click(img, { clientX: 60, clientY: 80 });
     });
-    const signal = jest.mocked(streamPicoSandbox).mock.calls[0][2];
-    expect(post.mock.calls).toEqual([['sbox_fit', { scroll_dy: 50 }, signal]]);
+    expect(post.mock.calls).toEqual([['sbox_fit', { scroll_dy: 50 }]]);
     await act(async () => finishScroll({}));
     expect(post.mock.calls).toEqual([
-      ['sbox_fit', { scroll_dy: 50 }, signal],
-      ['sbox_fit', { click_x: 60, click_y: 80 }, signal],
-      ['sbox_fit', { scroll_dy: 230 }, signal],
+      ['sbox_fit', { scroll_dy: 50 }],
+      ['sbox_fit', { click_x: 60, click_y: 80 }],
+      ['sbox_fit', { scroll_dy: 230 }],
     ]);
   });
 });

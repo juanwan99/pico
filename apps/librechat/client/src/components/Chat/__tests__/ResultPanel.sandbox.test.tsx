@@ -106,78 +106,57 @@ describe('ResultPanel sandbox HTTP responses (#1746)', () => {
     expect(request).toHaveBeenCalledTimes(count);
   });
 
-  it('drops buffered typing and scrolling when the next poll reports expiry', async () => {
-    const id = 'sbox_buffered_input';
-    request.mockImplementation(async (url: string) =>
-      url.includes('/stream') ? new Promise(() => undefined) : live,
-    );
-    render(panel(id));
-    await advance(390);
-    fireEvent.change(screen.getByTestId('sandbox-web-type'), { target: { value: 'abc' } });
-    fireEvent.wheel(screen.getByTestId('sandbox-web-viewport'), { deltaY: 80 });
-    request.mockImplementation(async (url: string) => url.endsWith(id) ? expired : live);
-    await advance(10);
-    expect(screen.getByText('沙箱已关闭')).toBeVisible();
-    await advance(500);
-    expect(request.mock.calls.filter(([url]) => url.endsWith('/input'))).toHaveLength(0);
-  });
-
-  it('aborts in-flight input and drops keys queued behind it on expiry', async () => {
-    const id = 'sbox_queued_input';
-    const pending = Promise.withResolvers<typeof live>();
-    const inputs = () => request.mock.calls.filter(([url]) => url.endsWith('/input'));
+  it('sends queued Enter after the text even if the teacher collapses the pane', async () => {
+    const id = 'sbox_collapsed_input';
+    const text = Promise.withResolvers<typeof live>();
+    const inputs = () => request.mock.calls
+      .filter(([url]) => url.endsWith('/input'))
+      .map(([, init]) => JSON.parse(init.body));
     request.mockImplementation(async (url: string) => {
       if (url.includes('/stream')) return new Promise(() => undefined);
-      return url.endsWith('/input') ? pending.promise : live;
+      return url.endsWith('/input') ? text.promise : live;
     });
-    render(panel(id));
+    const pane = render(panel(id));
     await advance(0);
     const typer = screen.getByTestId('sandbox-web-type');
-    fireEvent.keyDown(typer, { key: 'Tab' });
+    fireEvent.change(typer, { target: { value: 'abc' } });
     fireEvent.keyDown(typer, { key: 'Enter' });
     await advance(0);
-    expect(inputs()).toHaveLength(1);
-    request.mockImplementation(async (url: string) => url.endsWith(id) ? expired : live);
-    await advance(400);
-    expect(screen.getByText('沙箱已关闭')).toBeVisible();
-    await act(async () => pending.resolve(live));
-    expect(inputs()).toHaveLength(1);
-    expect(inputs()[0][1].signal.aborted).toBe(true);
+    expect(inputs()).toEqual([{ text: 'abc' }]);
+    pane.unmount();
+    const before = request.mock.calls.length;
+    await act(async () => text.resolve(live));
+    await advance(500);
+    expect(inputs()).toEqual([{ text: 'abc' }, { key: 'Enter' }]);
+    expect(request).toHaveBeenCalledTimes(before + 1);
   });
 
-  it.each(['click', 'pending focus'])('gates %s on the new metadata check during 重试', async (action) => {
-    const id = 'sbox_multi_window_' + (action === 'click' ? 'click' : 'pending');
+  it('switches directly to the files window after the browser picture times out', async () => {
+    const id = 'sbox_timeout_files';
     const base = `/api/pico/v1/sandbox/sessions/${id}`;
     const windows = [
       { window_id: 'w1', kind: 'browser' },
       { window_id: 'w2', kind: 'files' },
     ];
-    const focus = Promise.withResolvers<typeof live>();
+    let kind = 'browser';
     request.mockImplementation(async (url: string) => {
-      if (url === base) return { ok: true, json: async () => ({ alive: true, windows }) };
-      if (url.endsWith('/focus')) return focus.promise;
+      if (url === base + '/focus') kind = 'files';
+      if (url === base || url === base + '/focus') {
+        return { ok: true, json: async () => ({ alive: true, windows, kind }) };
+      }
+      if (kind === 'files' && url.endsWith('/screenshot')) return live;
       return new Promise(() => undefined);
     });
     render(panel(id));
-    await advance(0);
-    const button = screen.getByTestId('sandbox-window-files');
-    if (action === 'pending focus') {
-      fireEvent.click(button);
-      await advance(0);
-      expect(request).toHaveBeenCalledWith(base + '/focus', expect.anything());
-    }
     await advance(15_000);
-    expect(button).toBeDisabled();
-    const check = Promise.withResolvers<typeof live>();
-    request.mockClear().mockImplementation(async (url: string) => url === base ? check.promise : live);
-    fireEvent.click(screen.getByTestId('sandbox-retry'));
-    if (action === 'click') fireEvent.click(button);
-    await act(async () => focus.resolve(live));
-    expect(request.mock.calls.map(([url]) => url)).toEqual([base]);
-    expect(button).toBeDisabled();
-    await act(async () => check.resolve(live));
-    expect(button).toBeEnabled();
+    expect(screen.getByTestId('sandbox-failed')).toBeVisible();
+    fireEvent.click(screen.getByTestId('sandbox-window-files'));
+    await advance(0);
+    expect(request).toHaveBeenCalledWith(base + '/focus', expect.objectContaining({
+      body: JSON.stringify({ window_id: 'w2', kind: 'files' }),
+    }));
     expect(screen.getByTestId('sandbox-web-viewport')).toBeVisible();
+    expect(screen.queryByTestId('sandbox-failed')).not.toBeInTheDocument();
   });
 
   it.each([
