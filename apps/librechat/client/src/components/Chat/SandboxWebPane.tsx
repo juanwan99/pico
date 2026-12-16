@@ -91,6 +91,9 @@ const VIEWPORT_H = 800;
 const REOPEN_BUTTON_CLASS =
   'rounded-lg bg-[#1a1a1a] px-3.5 py-1.5 text-[13px] font-medium text-white';
 
+// The rail can remount with the same ledger event. Only a 404 retires its session ID.
+const missingSessions = new Set<string>();
+
 type PaneLive = 'connecting' | 'live' | 'reconnecting' | 'failed' | 'dead';
 type PanePoint = { x: number; y: number };
 type PaneDrag = {
@@ -156,7 +159,9 @@ export default function SandboxWebPane({
   const [status, setStatus] = useState('打开中');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [live, setLive] = useState<PaneLive>('connecting');
+  const [live, setLive] = useState<PaneLive>(() =>
+    missingSessions.has(sessionId) ? 'dead' : 'connecting',
+  );
   const [chromeOpen, setChromeOpen] = useState(false);
   const [humanHold, setHumanHold] = useState(false);
   const [aiActing, setAiActing] = useState(false);
@@ -171,6 +176,8 @@ export default function SandboxWebPane({
   const imgRef = useRef<HTMLImageElement>(null);
   const liveRef = useRef(live);
   liveRef.current = live;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
   /**
    * Number of the current stream build (new session, 重试, failed, dead each start a new one);
    * frames, screenshots and errors carrying an older number are dropped.
@@ -252,6 +259,18 @@ export default function SandboxWebPane({
     setChromeOpen(false);
   }, [setPane]);
 
+  // A 404 applies to the session, even if the stream timed out while the request was in flight.
+  const stopIfMissing = useCallback((err: unknown) => {
+    if (!(err instanceof Error && 'status' in err && err.status === 404)) {
+      return false;
+    }
+    missingSessions.add(sessionId);
+    if (sessionId === sessionIdRef.current) {
+      markDead();
+    }
+    return true;
+  }, [markDead, sessionId]);
+
   /** Gave up on this stream build: everything still in flight is dropped until 重试. */
   const markFailed = useCallback(() => {
     streamSeqRef.current += 1;
@@ -293,14 +312,17 @@ export default function SandboxWebPane({
 
   /** Resolves true only when this screenshot is the one now on screen. */
   const refreshShot = useCallback(async (): Promise<boolean> => {
+    if (liveRef.current === 'dead') {
+      return false;
+    }
     const seq = streamSeqRef.current;
     const n = ++shotSeqRef.current;
     let blob: Blob;
     try {
       blob = await getPicoSandboxScreenshot(sessionId);
     } catch (err) {
-      if (n < shotLandedRef.current) {
-        return false; // a newer screenshot is already on screen
+      if (stopIfMissing(err) || n < shotLandedRef.current) {
+        return false;
       }
       throw err;
     }
@@ -316,7 +338,7 @@ export default function SandboxWebPane({
     setImage({ src: next });
     showPicture();
     return true;
-  }, [sessionId, showPicture]);
+  }, [sessionId, showPicture, stopIfMissing]);
 
   const refreshMeta = useCallback(async () => {
     const seq = streamSeqRef.current;
@@ -326,12 +348,9 @@ export default function SandboxWebPane({
         applyMeta(meta);
       }
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      if (seq === streamSeqRef.current && message.includes('404')) {
-        markDead();
-      }
+      stopIfMissing(err); // Transient errors retry on the next metadata tick.
     }
-  }, [applyMeta, markDead, sessionId]);
+  }, [applyMeta, sessionId, stopIfMissing]);
 
   const stopped = live === 'failed' || live === 'dead';
 
@@ -348,18 +367,11 @@ export default function SandboxWebPane({
           setStatus('请在此画面操作');
           setError(null);
         }
-      } catch (err) {
-        if (!cancelled && seq === streamSeqRef.current) {
-          const message = err instanceof Error ? err.message : String(err);
-          if (message.includes('404')) {
-            markDead();
-          } else if (!streamingRef.current) {
-            // Frames own the picture while they stream, as in refreshShot. A polled window has
-            // no stream to say it dropped: it drops when screenshots keep failing and none has
-            // landed for STREAM_RETRY_MS, not on one failing while the page navigates.
-            if (Date.now() - pictureAtRef.current >= STREAM_RETRY_MS) {
-              losePicture();
-            }
+      } catch {
+        if (!cancelled && seq === streamSeqRef.current && !streamingRef.current) {
+          // A polled window drops only after STREAM_RETRY_MS without a screenshot.
+          if (Date.now() - pictureAtRef.current >= STREAM_RETRY_MS) {
+            losePicture();
           }
         }
       }
@@ -389,7 +401,7 @@ export default function SandboxWebPane({
         objectUrlRef.current = null;
       }
     };
-  }, [losePicture, markDead, refreshMeta, refreshShot, stopped]);
+  }, [losePicture, refreshMeta, refreshShot, stopped]);
 
   useEffect(() => {
     if (stopped) {
@@ -427,8 +439,10 @@ export default function SandboxWebPane({
           },
           abort.signal,
         );
-      } catch {
-        /* fall back to polling below */
+      } catch (err) {
+        if (stopIfMissing(err)) {
+          return;
+        }
       }
       if (abort.signal.aborted || seq !== streamSeqRef.current) {
         return;
@@ -454,7 +468,7 @@ export default function SandboxWebPane({
       window.clearTimeout(retry);
       streamingRef.current = false;
     };
-  }, [losePicture, sessionId, showPicture, stopStreaming, stopped]);
+  }, [losePicture, sessionId, showPicture, stopIfMissing, stopStreaming, stopped]);
 
   // Connecting / reconnecting never hang: no picture by the deadline → 画面没连上 + 重试.
   useEffect(() => {

@@ -565,7 +565,7 @@ describe('ResultPanel T-RESULT-OPEN-IN-PANE', () => {
   });
 
   it('T5: saying 打开 https://example.com opens 网页 via sandbox_browser_open', async () => {
-    const originalId = 'sbox_aaaaaaaaaaaaaaaaaaaaaaaa';
+    const originalId = 'sbox_expired_shortcut';
     mockOpenBrowser.mockResolvedValue({
       session_id: originalId,
       url: 'https://example.com/',
@@ -603,7 +603,7 @@ describe('ResultPanel T-RESULT-OPEN-IN-PANE', () => {
     reopened.unmount();
     const replacementId = 'sbox_bbbbbbbbbbbbbbbbbbbbbbbb';
     const replacement = { session_id: replacementId, url: 'https://example.com/' };
-    const gone = new Error('pico 404: gone');
+    const gone = new PicoHttpError('找不到该隔离会话', 0, 404);
     (getPicoSandboxSession as jest.Mock).mockImplementation((id) =>
       id === originalId ? Promise.reject(gone) : Promise.resolve(replacement),
     );
@@ -1248,6 +1248,23 @@ describe('ResultPanel sandbox web pane', () => {
       jest.mocked(getPicoSandboxScreenshot).mockResolvedValue(new Blob());
     });
 
+    it('keeps the closed page across a turn with no page and switches to a new session', async () => {
+      const expired = { ...oldDesk, session_id: 'sbox_expired_previous_turn' };
+      const { rerender } = render(panel([]));
+      expect(screen.getByTestId('sandbox-empty')).toBeVisible();
+      jest
+        .mocked(getPicoSandboxSession)
+        .mockRejectedValueOnce(new PicoHttpError('找不到该隔离会话', 0, 404));
+      rerender(panel([], ledger(expired)));
+      expect(await screen.findByText('沙箱已关闭')).toBeVisible();
+      rerender(panel([]));
+      expect(screen.getByText('沙箱已关闭')).toBeVisible();
+      rerender(panel([], ledger(newDesk)));
+      const viewport = await screen.findByTestId('sandbox-web-viewport');
+      expect(viewport).toHaveAttribute('data-session-id', newId);
+      expect(streamIds()).toEqual([expired.session_id, newId]);
+    });
+
     it.each(['shortcut', 'ledger'])(
       'switches from a closed %s desk to a new ledger desk',
       async (source) => {
@@ -1352,8 +1369,9 @@ describe('ResultPanel sandbox web pane', () => {
   });
 
   it('U3: a dead session is honest copy + reopen, not spinner + login', async () => {
-    (getPicoSandboxScreenshot as jest.Mock).mockRejectedValue(new Error('pico 404: gone'));
-    (getPicoSandboxSession as jest.Mock).mockRejectedValue(new Error('pico 404: gone'));
+    const gone = new PicoHttpError('找不到该隔离会话', 0, 404);
+    jest.mocked(getPicoSandboxScreenshot).mockRejectedValue(gone);
+    jest.mocked(getPicoSandboxSession).mockRejectedValue(gone);
     render(
       <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
         <ResultPanel
@@ -1366,7 +1384,7 @@ describe('ResultPanel sandbox web pane', () => {
               seq: 1,
               type: 'sandbox.session',
               payload: {
-                session_id: 'sbox_aaaaaaaaaaaaaaaaaaaaaaaa',
+                session_id: 'sbox_expired_ledger',
                 url: 'https://example.com/',
                 title: 'Example Domain',
                 human_copy: '这是你的隔离浏览器，可以直接在画面里操作',

@@ -522,8 +522,7 @@ export async function getPicoSandboxScreenshot(sessionId: string): Promise<Blob>
     { credentials: 'include', headers: authHeaders(), cache: 'no-store' },
   );
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`pico ${res.status}: ${text.slice(0, 200)}`);
+    throw new PicoHttpError(`pico ${res.status}`, 0, res.status);
   }
   return res.blob();
 }
@@ -554,7 +553,7 @@ export async function streamPicoSandbox(
     },
   );
   if (!res.ok || !res.body) {
-    throw new Error(`pico ${res.status}`);
+    throw new PicoHttpError(`pico ${res.status}`, 0, res.status);
   }
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let buf = '';

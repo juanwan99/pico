@@ -3,6 +3,7 @@ import {
   getPicoSandboxScreenshot,
   getPicoSandboxSession,
   holdPicoSandboxSession,
+  PicoHttpError,
   postPicoSandboxInput,
   streamPicoSandbox,
   type PicoSandboxFrame,
@@ -10,6 +11,7 @@ import {
 import SandboxWebPane from '../SandboxWebPane';
 
 jest.mock('~/data-provider/pico/api', () => ({
+  PicoHttpError: jest.requireActual('~/data-provider/pico/api').PicoHttpError,
   destroyPicoSandboxSession: jest.fn(),
   focusPicoSandboxWindow: jest.fn(),
   getPicoSandboxScreenshot: jest.fn(),
@@ -423,12 +425,35 @@ describe('SandboxWebPane connection states', () => {
     expect(screen.queryByTestId('sandbox-web-error')).not.toBeInTheDocument();
   });
 
+  it.each(['live', 'failed'])(
+    'a late screenshot 404 ends the same session even after it reached %s',
+    async (state) => {
+      let rejectShot!: (err: Error) => void;
+      shot.mockImplementationOnce(
+        () => new Promise((_resolve, reject) => { rejectShot = reject; }),
+      );
+      if (state === 'live') {
+        shot.mockResolvedValue(png());
+      }
+      render(<SandboxWebPane sessionId={`sbox_late_${state}`} kind="browser" />);
+      await advance(state === 'live' ? 400 : 15_000);
+      expect(pane()).toHaveAttribute('data-live', state);
+      const shots = shot.mock.calls.length;
+      await act(async () => rejectShot(new PicoHttpError('找不到该隔离会话', 0, 404)));
+      expect(pane()).toHaveAttribute('data-live', 'dead');
+      await advance(5_000);
+      expect(shot).toHaveBeenCalledTimes(shots);
+      expect(meta).toHaveBeenCalledTimes(shots);
+      expect(streams[0].signal.aborted).toBe(true);
+    },
+  );
+
   it('404 still means the sandbox is closed: 沙箱已关闭 + 重新打开', async () => {
     const onReopen = jest.fn();
-    shot.mockRejectedValue(new Error('pico 404: sandbox.session_not_found'));
+    shot.mockRejectedValue(new PicoHttpError('找不到该隔离会话', 0, 404));
     render(
       <SandboxWebPane
-        sessionId="sbox_s"
+        sessionId="sbox_closed"
         kind="browser"
         initialUrl="https://example.com/"
         onReopen={onReopen}
@@ -515,10 +540,10 @@ describe('SandboxWebPane connection states', () => {
     expect(viewportSrc()).toBe('data:image/jpeg;base64,B1');
 
     await act(async () => {
-      goneA(new Error('pico 404: sandbox.session_not_found'));
+      goneA(new PicoHttpError('找不到该隔离会话', 0, 404));
       await jest.advanceTimersByTimeAsync(0);
     });
-    await endStream(streams[0], new Error('old stream stopped'));
+    await endStream(streams[0], new PicoHttpError('找不到该隔离会话', 0, 404));
     expect(pane()).toHaveAttribute('data-live', 'live');
     expect(screen.queryByTestId('sandbox-reconnecting')).not.toBeInTheDocument();
     expect(viewportSrc()).toBe('data:image/jpeg;base64,B1');
