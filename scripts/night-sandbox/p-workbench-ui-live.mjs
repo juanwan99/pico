@@ -647,25 +647,21 @@ async function workbench(page, base, out, token, errors, readHistory) {
     async reset(row) {
       assert.ok(current);
       const original = await baseline(page);
-      // A may have artifacts which auto-open its own rail. B is our plain-text chat.
-      if (before.history === 'empty') {
-        row.step = 'copy';
-        await menu(current).click();
-        await page.getByRole('menuitem').first().waitFor();
-        row.menu = 'copy-menu.png';
-        await capture(row.menu);
-        const response = await clickedResponse(page, 'POST', /^\/api\/convos\/duplicate$/, () =>
-          page.getByRole('menuitem', { name: '复制', exact: true }).click());
-        const { conversation, messages } = await response.json();
-        const id = conversation.conversationId;
-        assert.ok(id && id !== current);
-        created.add(id);
-        await page.waitForURL(base + '/c/' + id);
-        await checkRenderedMessages(page, original.ids, messages);
-        await byId(id).locator('[aria-current="page"]').waitFor();
-      } else {
-        await openOther(page, base, items, statusFor);
-      }
+      // A is a copy of our plain-text chat: history rows may auto-open their own rail late (#1733).
+      row.step = 'copy';
+      await menu(current).click();
+      await page.getByRole('menuitem').first().waitFor();
+      row.menu = 'copy-menu.png';
+      await capture(row.menu);
+      const response = await clickedResponse(page, 'POST', /^\/api\/convos\/duplicate$/, () =>
+        page.getByRole('menuitem', { name: '复制', exact: true }).click());
+      const { conversation, messages } = await response.json();
+      const id = conversation.conversationId;
+      assert.ok(id && id !== current);
+      created.add(id);
+      await page.waitForURL(base + '/c/' + id);
+      await checkRenderedMessages(page, original.ids, messages);
+      await byId(id).locator('[aria-current="page"]').waitFor();
       row.step = 'open';
       await page.locator('.message-render').first().waitFor();
       if (await panel.isVisible()) await page.getByTestId('result-panel-close').click();
