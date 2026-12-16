@@ -36,6 +36,18 @@ describe('Pico proxy routes', () => {
     delete global.__PICO_USER;
   });
 
+  it('forwards draft attachment removal under the signed-in membership', async () => {
+    const path = '/v1/files/file-123/draft?conversation_id=pending_first';
+    await request(app).delete('/api/pico' + path);
+    expect(global.fetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:18765' + path,
+      expect.objectContaining({
+        method: 'DELETE',
+        headers: expect.objectContaining({ 'X-Pico-Membership-Id': 'member-123' }),
+      }),
+    );
+  });
+
   it('sends edu membership as joint school:member header', async () => {
     global.__PICO_USER = {
       id: 'mongo-user',

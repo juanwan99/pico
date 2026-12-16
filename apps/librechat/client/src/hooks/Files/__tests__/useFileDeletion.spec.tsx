@@ -6,13 +6,16 @@ import FileRow from '~/components/Chat/Input/Files/FileRow';
 import useFileDeletion from '../useFileDeletion';
 
 const mockMutateAsync = jest.fn();
+const mockDetach = jest.fn();
+const mockToast = jest.fn();
+jest.mock('~/data-provider/pico/api', () => ({ detachDraftFile: (draft: unknown) => mockDetach(draft) }));
 
 jest.mock('~/data-provider', () => ({
   useDeleteFilesMutation: () => ({ mutateAsync: mockMutateAsync }),
 }));
 
 jest.mock('@librechat/client', () => ({
-  useToastContext: () => ({ showToast: jest.fn() }),
+  useToastContext: () => ({ showToast: mockToast }),
 }));
 
 jest.mock('~/hooks', () => ({
@@ -93,6 +96,34 @@ describe('useFileDeletion', () => {
       jest.advanceTimersByTime(3000);
     });
   };
+
+  it('waits for Pico to detach the selected original before removing its chip', async () => {
+    const picoDraft = { conversationId: 'pending_first', artifactId: 'original-id' };
+    const files = new Map([
+      ['temp', { ...makeFile('lc-id'), temp_file_id: 'temp', picoDraft }],
+      ['keep', makeFile('keep')],
+    ]);
+    const setFiles = jest.fn();
+    const loading = jest.fn();
+    render(<FileRow files={files} setFiles={setFiles} setFilesLoading={loading} />);
+    const failure = new Error('offline');
+    mockDetach.mockRejectedValueOnce(failure);
+    const report = jest.spyOn(console, 'error').mockImplementation(() => {});
+    await act(async () => screen.getByTestId('del-lc-id').click());
+    expect(mockDetach).toHaveBeenCalledWith(picoDraft);
+    expect(mockToast).toHaveBeenCalledWith(expect.objectContaining({ status: 'error' }));
+    expect(report).toHaveBeenCalledWith(failure);
+    expect(setFiles).not.toHaveBeenCalled();
+
+    let finish!: () => void;
+    mockDetach.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    act(() => screen.getByTestId('del-lc-id').click());
+    expect(loading).toHaveBeenLastCalledWith(true);
+    expect(setFiles).not.toHaveBeenCalled();
+    await act(async () => finish());
+    expect([...setFiles.mock.calls[0][0](files).keys()]).toEqual(['keep']);
+    expect(loading).toHaveBeenLastCalledWith(false);
+  });
 
   it('sends the unlink request when removing the last file from an agent panel', () => {
     render(<ConditionalPanel initial={[makeFile('only-file')]} />);

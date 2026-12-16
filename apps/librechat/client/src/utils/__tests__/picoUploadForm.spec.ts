@@ -257,6 +257,25 @@ describe('Pico upload form behavior in useFileHandling', () => {
     expect(toolForm.get('message_file')).toBeNull();
   });
 
+  it('keeps the pending attachment identity on the completed upload chip', () => {
+    jest.useFakeTimers();
+    try {
+      renderHook(() => useFileHandling());
+      const picoDraft = { conversationId: 'pending_first', artifactId: 'original-id' };
+      act(() => {
+        capturedMutationOpts.onSuccess?.(
+          { file_id: 'lc-id', temp_file_id: 'temp', picoDraft }, new FormData(),
+        );
+        jest.runOnlyPendingTimers();
+      });
+      expect(mockUpdateFileById).toHaveBeenLastCalledWith(
+        'temp', expect.objectContaining({ progress: 1, file_id: 'lc-id', picoDraft }), false,
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('updates chip progress in onSuccess for agent message_file uploads and short-circuits non-message agent uploads', () => {
     mockConversation = { conversationId: 'convo-1', endpoint: EModelEndpoint.agents };
     renderHook(() =>

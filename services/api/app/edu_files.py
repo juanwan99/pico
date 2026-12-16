@@ -22,8 +22,8 @@ from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import Principal, require_any_scope
-from app.db import UPLOAD_TASK_PREFIX, ArtifactRow, TaskRow, new_id, session_factory
+from app.auth import Principal, require_any_scope, require_scope
+from app.db import UPLOAD_TASK_PREFIX, ArtifactRow, TaskRow, get_session, new_id, session_factory
 from app.office_extract import extract_office
 
 router = APIRouter(tags=["edu-files"])
@@ -886,6 +886,35 @@ async def post_edu_file(
         folder_id=folder_id,
     )
     return _payload(file_id, extract)
+
+
+@router.delete("/v1/files/{file_id}/draft")
+async def detach_draft_file(
+    file_id: str,
+    conversation_id: str,
+    principal: Principal = Depends(require_scope("ai:run")),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, bool]:
+    """Unlink one pending paperclip without deleting the teacher's original."""
+    result = await session.execute(
+        update(TaskRow)
+        .where(
+            TaskRow.school_id == principal.school_id,
+            TaskRow.membership_id == principal.membership_id,
+            TaskRow.conversation_id == conversation_id,
+            TaskRow.conversation_id.startswith("pending_", autoescape=True),
+            TaskRow.title.startswith(UPLOAD_TASK_PREFIX),
+            TaskRow.artifacts.any(ArtifactRow.id == file_id),
+        )
+        .values(conversation_id=None)
+    )
+    if not result.rowcount:
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "file.not_found", "message": "草稿中没有这份文件"},
+        )
+    await session.commit()
+    return {"ok": True}
 
 
 @router.get("/v1/files/{file_id}")

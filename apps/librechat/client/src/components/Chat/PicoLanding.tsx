@@ -61,6 +61,7 @@ export default function Landing({
   const [localFilesLoading, setLocalFilesLoading] = useState(false);
   const files = chatCtx?.files ?? localFiles;
   const setFiles = chatCtx?.setFiles ?? setLocalFiles;
+  const filesLoading = chatCtx?.filesLoading ?? localFilesLoading;
   const setFilesLoading = chatCtx?.setFilesLoading ?? setLocalFilesLoading;
   const attach = useComposerAttachInput({
     conversation: chatCtx?.conversation ?? null,
@@ -106,13 +107,13 @@ export default function Landing({
 
   const sendTask = useCallback(() => {
     const value = text.trim();
-    if (!value) {
+    if (!value || filesLoading) {
       return;
     }
     // Single submit path — no DOM bridge to hidden ChatForm
     submitMessage({ text: value });
     syncForm('');
-  }, [text, submitMessage, syncForm]);
+  }, [text, filesLoading, submitMessage, syncForm]);
 
   const handlePaste = useCallback(
     (e: React.ClipboardEvent<HTMLTextAreaElement> | ClipboardEvent) => {
@@ -268,7 +269,7 @@ export default function Landing({
                     : 'text-[color:var(--pico-ink-3)]',
                 )}
                 aria-label="发送"
-                disabled={!text.trim()}
+                disabled={!text.trim() || filesLoading}
                 onClick={() => sendTask()}
               >
                 <PicoIcon name="arrow-up" />

@@ -234,7 +234,17 @@ export const useAutoSave = ({
         saveComposerText(conversationId);
         clearAllDrafts(currentConversationId);
       } else if (currentConversationId && !enteringContinue) {
-        saveText(currentConversationId);
+        // A normal send consumed this draft. Navigation can close SSE before
+        // its final event, so retire the submitted copy on entry to the stream.
+        if (
+          isSubmitting && !draftId && currentConversationId === _conversationId &&
+          submission?.conversation?.conversationId === currentConversationId &&
+          submission.userMessage?.files?.length && !submission.isRegenerate && !submission.isEdited
+        ) {
+          clearAllDrafts(currentConversationId);
+        } else {
+          saveText(currentConversationId);
+        }
       }
     } catch (error) {
       console.error(error);
@@ -255,6 +265,8 @@ export const useAutoSave = ({
     conversationId,
     sameOwner,
     onPending,
+    isSubmitting,
+    submission,
     keepingDraft,
     usePending,
     _conversationId,

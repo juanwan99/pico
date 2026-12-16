@@ -15,9 +15,11 @@ jest.mock('~/utils', () => ({
   cn: (...classes: Array<string | false | null | undefined>) => classes.filter(Boolean).join(' '),
 }));
 
+let mockFilesLoading = false;
+const mockSubmit = jest.fn();
 jest.mock('~/hooks/Messages/useSubmitMessage', () => ({
   __esModule: true,
-  default: () => ({ submitMessage: jest.fn() }),
+  default: () => ({ submitMessage: mockSubmit }),
 }));
 
 const mockHandleFiles = jest.fn();
@@ -51,6 +53,7 @@ jest.mock('~/Providers', () => ({
   }),
   useOptionalChatContext: () => ({
     setConversation: jest.fn(),
+    filesLoading: mockFilesLoading,
   }),
 }));
 
@@ -90,7 +93,22 @@ describe('Landing composer chrome', () => {
   beforeEach(() => {
     sessionStorage.removeItem('pico:composerMaterials');
     mockHandleFiles.mockReset();
+    mockFilesLoading = false;
     usePointsMeter.mockReturnValue({ turnForMessage: () => null });
+  });
+
+  it('keeps the first send and Enter waiting while a file removal is in flight', () => {
+    mockFilesLoading = true;
+    const view = render(<Landing centerFormOnLanding />);
+    const input = screen.getByTestId('text-input');
+    fireEvent.change(input, { target: { value: '只读留下的文件' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(mockSubmit).not.toHaveBeenCalled();
+    expect(screen.getByTestId('send-button')).toBeDisabled();
+    mockFilesLoading = false;
+    view.rerender(<Landing centerFormOnLanding />);
+    fireEvent.click(screen.getByTestId('send-button'));
+    expect(mockSubmit).toHaveBeenCalledWith({ text: '只读留下的文件' });
   });
 
   it('U1: idle composer is one input + plus, no 调用技能与指令 second layer', () => {

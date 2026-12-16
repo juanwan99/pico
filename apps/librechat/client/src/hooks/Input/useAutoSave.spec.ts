@@ -41,6 +41,7 @@ import store from '~/store';
 import { ContinueDraftContext, useAutoSave } from './useAutoSave';
 
 let mockStreamStatus: { data?: { active: boolean }; isFetching: boolean };
+let mockSubmittedFiles: { file_id: string }[] | undefined;
 let mockResumeId: string | undefined;
 let mockRunEnd: { conversationId: string } | null;
 const mockGetMessages = jest.fn();
@@ -57,10 +58,14 @@ beforeEach(() => {
   mockStreamStatus = { isFetching: true };
   mockRunEnd = null;
   mockResumeId = undefined;
+  mockSubmittedFiles = undefined;
   (useRecoilValue as jest.Mock).mockImplementation((atom) => {
     if (atom === 'runEnd') return mockRunEnd;
     if (atom === 'submission' && mockResumeId) {
       return { conversation: { conversationId: mockResumeId }, resumeStreamId: mockResumeId };
+    }
+    if (atom === 'submission' && mockSubmittedFiles) {
+      return { conversation: { conversationId: 'chat-a' }, userMessage: { files: mockSubmittedFiles } };
     }
     if (atom === store.saveDrafts) return true;
     return undefined;
@@ -443,6 +448,24 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + pending)).toBeNull();
     reopened.show('chat-a', true);
     expect(reopened.current()).toEqual(['']);
+  });
+
+  it('does not restore a consumed attachment on return before the ordinary send ends', () => {
+    const tab = openTab('chat-a');
+    tab.type('发给甲', uploads[0]);
+    expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'chat-a')).toBe('["alpha"]');
+    mockSubmittedFiles = [uploads[0]];
+    tab.show('chat-a', true);
+    expect(tab.current()).toEqual(['']);
+    mockSubmittedFiles = undefined;
+    tab.show('chat-a', false);
+    tab.show('chat-b', false);
+    tab.show('chat-a', false);
+    mockResumeId = 'chat-a';
+    tab.show('chat-a', true);
+    expect(tab.current()).toEqual(['']);
+    tab.finish();
+    expect(tab.current()).toEqual(['']);
   });
 
   it('keeps the current draft when attaching to a running stream with no scoped draft', () => {

@@ -194,7 +194,7 @@ def test_post_markdown_is_workspace_readable(client: TestClient, tmp_path, monke
     asyncio.run(_check())
 
 
-def _workspace_bytes(conversation_id: str) -> dict[str, bytes]:
+def _workspace_bytes(conversation_id: str, pending_id: str | None = None) -> dict[str, bytes]:
     import asyncio
 
     from app.auth import Principal
@@ -213,7 +213,7 @@ def _workspace_bytes(conversation_id: str) -> dict[str, bytes]:
 
     async def _go() -> tuple[dict[str, bytes], list[dict]]:
         async with session_factory()() as session:
-            rows = await uploads_for_conversation(session, principal, conversation_id)
+            rows = await uploads_for_conversation(session, principal, conversation_id, pending_id)
             return dict(await workspace_files_from_rows(session, rows)), rows
 
     files, rows = asyncio.run(_go())
@@ -884,6 +884,46 @@ def test_new_chat_pdf_is_claimed_by_its_draft_id(client: TestClient) -> None:
     assert "把相关页截图上传" not in injected
     assert "没抽出正文" not in injected
     clear_conversation_images(cid)
+
+
+@pytest.mark.parametrize("bridge_first", [True, False])
+def test_removed_paperclip_stays_out_of_first_workspace(client: TestClient, bridge_first) -> None:
+    pending = "pending_first"
+    owner = {"authorization": f"Bearer {_token()}"}
+    ids = []
+    for raw in (b"remove", b"keep"):
+        upload = client.post(
+            "/v1/files",
+            headers={**owner, "X-Conversation-Id": pending},
+            json={"filename": "same.txt", "content_b64": base64.b64encode(raw).decode()},
+        )
+        assert upload.status_code == 200, upload.text
+        ids.append(upload.json()["id"])
+
+    def detach(index, headers=owner, cid=pending):
+        return client.delete(
+            f"/v1/files/{ids[index]}/draft", headers=headers, params={"conversation_id": cid},
+        )
+
+    other = issue_test_token(
+        school_id="school-a", membership_id="m-other", scopes=["ai:run"], settings=get_settings(),
+    )
+    assert detach(1, {"authorization": f"Bearer {other}"}).status_code == 404
+    assert detach(1, cid="pending_other").status_code == 404
+    removed = detach(0)
+    assert removed.status_code == 200, removed.text
+    assert client.get(f"/v1/files/{ids[0]}", headers=owner).status_code == 200
+    if bridge_first:
+        bound = client.post(
+            "/v1/tasks/rebind-conversation", headers=owner,
+            json={"from_conversation_id": pending, "to_conversation_id": "chat-a"},
+        )
+        assert bound.json()["updated"] == 1
+    files, rows = _workspace_bytes("chat-a", pending)
+    assert files == {"same.txt": b"keep"}
+    assert rows["same.txt"]["id"] == ids[1]
+    assert detach(1, cid="chat-a").status_code == 404
+    assert _workspace_bytes("chat-a")[0] == files
 
 
 def test_pending_draft_paperclip_is_claimed(client: TestClient) -> None:

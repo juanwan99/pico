@@ -3,6 +3,7 @@
  * Must send LibreChat JWT (same as other API clients).
  */
 import { getTokenHeader, request } from 'librechat-data-provider';
+import type { ExtendedFile } from '~/common';
 import { splitSseEvents } from '~/utils/picoSse';
 import { teacherSafe } from '~/utils/picoTeacherText';
 
@@ -333,6 +334,13 @@ export async function createPicoWorkspace(name: string, note = '') {
 
 export async function deletePicoWorkspace(id: string) {
   return picoFetch<{ ok: boolean }>(`/v1/workspaces/${id}`, { method: 'DELETE' });
+}
+
+export async function detachDraftFile({ artifactId, conversationId }: NonNullable<ExtendedFile['picoDraft']>) {
+  const query = new URLSearchParams({ conversation_id: conversationId });
+  return picoFetch<{ ok: boolean }>(`/v1/files/${encodeURIComponent(artifactId)}/draft?${query}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function rebindConversation(fromId: string, toId: string) {

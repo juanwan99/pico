@@ -252,6 +252,24 @@ describe('processAgentFileUpload', () => {
     );
   });
 
+  test('returns the exact pending ledger attachment alongside the LibreChat file', async () => {
+    setupStoredFileUpload();
+    const req = makeReq({ mimetype: 'text/plain', body: { conversationId: 'pending_first' } });
+    req.file.originalname = 'same.txt';
+    ingestOfficeToPico.mockResolvedValueOnce({ id: 'original-id' });
+    await processAgentFileUpload({
+      req, res: mockRes,
+      metadata: {
+        conversationId: 'pending_first', file_id: 'file-uuid-123', temp_file_id: 'temporary',
+        message_file: true, isTemporary: true,
+      },
+    });
+    expect(mockRes.json).toHaveBeenCalledWith(expect.objectContaining({
+      file_id: 'created-file-id',
+      picoDraft: { conversationId: 'pending_first', artifactId: 'original-id' },
+    }));
+  });
+
   describe('OCR strategy selection', () => {
     test.each([
       ['PDF', PDF_MIME],
