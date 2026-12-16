@@ -91,6 +91,35 @@ describe('ResultPanel sandbox HTTP responses (#1746)', () => {
     ).toEqual([next, next + '/screenshot', next + '/stream?ack=1']);
   });
 
+  it('stops the reopened pane when the previous mount receives a late 404', async () => {
+    const id = 'sbox_remount_pending';
+    let expire!: () => void;
+    const pending = new Promise<typeof missing>((resolve) => {
+      expire = () => resolve(missing);
+    });
+    let first = true;
+    request.mockImplementation(async (url: string) => {
+      if (first && url.endsWith(id)) return pending;
+      if (url.includes('/stream')) return new Promise(() => undefined);
+      return live;
+    });
+    const original = render(panel(id));
+    original.unmount();
+    first = false;
+    render(panel(id));
+    await advance(0);
+    expect(screen.getByTestId('sandbox-web-viewport')).toBeVisible();
+    const streams = request.mock.calls.filter(([url]) => url.includes('/stream'));
+    expect(streams[1][1].signal.aborted).toBe(false);
+    const count = request.mock.calls.length;
+    await act(async () => expire());
+    await advance(5_000);
+    expect(request).toHaveBeenCalledTimes(count);
+    expect(streams[1][1].signal.aborted).toBe(true);
+    expect(screen.getByText('沙箱已关闭')).toBeVisible();
+    expect(screen.getByTestId('sandbox-reopen')).toBeEnabled();
+  });
+
   it.each(['503', 'offline'])('keeps polling and retries the stream after %s', async (failure) => {
     request.mockImplementation(async () => {
       if (failure === 'offline') throw new TypeError('Failed to fetch');

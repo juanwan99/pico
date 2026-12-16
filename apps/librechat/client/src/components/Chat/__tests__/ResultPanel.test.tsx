@@ -1265,6 +1265,21 @@ describe('ResultPanel sandbox web pane', () => {
       expect(streamIds()).toEqual([expired.session_id, newId]);
     });
 
+    it('retains an expired session present on first mount until the conversation changes', async () => {
+      const expired = { ...oldDesk, session_id: 'sbox_expired_first_mount' };
+      jest
+        .mocked(getPicoSandboxSession)
+        .mockRejectedValueOnce(new PicoHttpError('找不到该隔离会话', 0, 404));
+      const { rerender } = render(panel([], ledger(expired)));
+      expect(await screen.findByText('沙箱已关闭')).toBeVisible();
+      rerender(panel([]));
+      expect(screen.getByText('沙箱已关闭')).toBeVisible();
+      expect(screen.getByTestId('sandbox-reopen')).toBeEnabled();
+      expect(streamIds()).toEqual([expired.session_id]);
+      rerender(panel([], [], 'another-conversation'));
+      expect(await screen.findByTestId('sandbox-empty')).toBeVisible();
+    });
+
     it.each(['shortcut', 'ledger'])(
       'switches from a closed %s desk to a new ledger desk',
       async (source) => {

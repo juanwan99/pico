@@ -411,7 +411,7 @@ export default function ResultPanel({
     const previous = previousConversation.current;
     previousConversation.current = { routeId: conversationId, ledgerId: ledgerConversationId };
     // The created event supplies the saved ID before /c/new navigates to it.
-    if (previous && (previous.routeId === conversationId || previous.ledgerId === ledgerConversationId)) {
+    if (!previous || previous.routeId === conversationId || previous.ledgerId === ledgerConversationId) {
       return;
     }
     setLocalSandbox(null);
@@ -1394,7 +1394,7 @@ export default function ResultPanel({
                 aiBusy={aiBusy}
                 onTakeOver={onTakeOver}
                 handBack={
-                  !aiBusy && ledgerSandbox?.sessionId === sandboxSession.sessionId
+                  !aiBusy && runSandboxId === sandboxSession.sessionId
                     ? handBack
                     : null
                 }

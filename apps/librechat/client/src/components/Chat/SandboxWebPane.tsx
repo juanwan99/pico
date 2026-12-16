@@ -15,7 +15,7 @@
  * STREAM_RETRY_MS of failing screenshots. Typing goes on while reconnecting; 交还 AI and
  *「让 AI 接着做」stay while reconnecting or failed.
  */
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import {
   destroyPicoSandboxSession,
@@ -93,6 +93,7 @@ const REOPEN_BUTTON_CLASS =
 
 // The rail can remount with the same ledger event. Only a 404 retires its session ID.
 const missingSessions = new Set<string>();
+const sessionExpiry = new EventTarget();
 
 type PaneLive = 'connecting' | 'live' | 'reconnecting' | 'failed' | 'dead';
 type PanePoint = { x: number; y: number };
@@ -176,8 +177,6 @@ export default function SandboxWebPane({
   const imgRef = useRef<HTMLImageElement>(null);
   const liveRef = useRef(live);
   liveRef.current = live;
-  const sessionIdRef = useRef(sessionId);
-  sessionIdRef.current = sessionId;
   /**
    * Number of the current stream build (new session, 重试, failed, dead each start a new one);
    * frames, screenshots and errors carrying an older number are dropped.
@@ -259,17 +258,20 @@ export default function SandboxWebPane({
     setChromeOpen(false);
   }, [setPane]);
 
-  // A 404 applies to the session, even if the stream timed out while the request was in flight.
+  // A request from an earlier mount can return after the teacher reopens the same pane.
+  useLayoutEffect(() => {
+    sessionExpiry.addEventListener(sessionId, markDead);
+    return () => sessionExpiry.removeEventListener(sessionId, markDead);
+  }, [markDead, sessionId]);
+
   const stopIfMissing = useCallback((err: unknown) => {
     if (!(err instanceof Error && 'status' in err && err.status === 404)) {
       return false;
     }
     missingSessions.add(sessionId);
-    if (sessionId === sessionIdRef.current) {
-      markDead();
-    }
+    sessionExpiry.dispatchEvent(new Event(sessionId));
     return true;
-  }, [markDead, sessionId]);
+  }, [sessionId]);
 
   /** Gave up on this stream build: everything still in flight is dropped until 重试. */
   const markFailed = useCallback(() => {
