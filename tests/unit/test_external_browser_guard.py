@@ -726,9 +726,8 @@ async def test_gate_focus_moves_during_watch(monkeypatch, change):
     assert not page.actions and page.internal_depth == 0
 
 
-@pytest.mark.parametrize("url", ["http://intranet.test/form#step", "http://intranet.test/new"])
-@pytest.mark.parametrize("via", ["history", "navigate", "back"])
-async def test_gate_target_survives_history_change(monkeypatch, url, via):
+@pytest.fixture
+async def clicked_child(monkeypatch):
     ext, _, _, page = base._make_ext()
     child = base.FakePage()
     page.elements["f1e2"] = page.elements["e2"]
@@ -753,6 +752,39 @@ async def test_gate_target_survives_history_change(monkeypatch, url, via):
     await ext.snapshot()
     page.frames.append(child.main_frame)
     await ext.click_ref("f1e2")
+    return ext, page, child
+
+
+@pytest.mark.parametrize("notify", [False, True])
+async def test_main_ref_after_child_changes_origin(clicked_child, notify):
+    ext, page, child = clicked_child
+    child.url = "https://other.test/frame"
+    if notify:
+        page.emit("framenavigated", child.main_frame)
+    await ext.click_ref("e2")
+    assert ext.state == "acting"
+    assert page.actions == [("click", "f1e2"), ("click", "e2")]
+
+    with pytest.raises(ToolError) as err:
+        await ext.click_ref("f1e2")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert "other.test" in err.value.message
+    assert len(page.actions) == 2
+
+
+async def test_main_ref_after_child_still_checks_main_redirect(clicked_child):
+    ext, page, _ = clicked_child
+    page.click_hooks["e2"] = lambda: page.goto("https://other.test/next")
+    with pytest.raises(ToolError) as err:
+        await ext.click_ref("e2")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert "other.test" in err.value.message
+
+
+@pytest.mark.parametrize("url", ["http://intranet.test/form#step", "http://intranet.test/new"])
+@pytest.mark.parametrize("via", ["history", "navigate", "back"])
+async def test_gate_target_survives_history_change(clicked_child, url, via):
+    ext, page, child = clicked_child
     if via == "history":
         await page.goto(url)
     elif via == "navigate":

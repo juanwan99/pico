@@ -4,6 +4,7 @@
 STATUS: ACTIVE
 ISSUE: juanwan99/pico#1682 #1691
 MODULE: services/sandbox_worker/external_browser.py
+external_browser_session.py
 external_browser_guard.py
 PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 ```
@@ -112,6 +113,7 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 - 操作 iframe 本身或帧内元素时，按浏览器报告的实际文档来源重核。即使 URL 同站，沙箱帧的来源不透明时也要交人。不读 iframe 的 `src` 作为授权依据。未授权立即切 `waiting_human` 抛 `sandbox.human_required`；无法确认来源时 fail-closed 停下交人。
 - 读完页面事件计数器后，在派发按键前通过 Playwright 的 `content_frame()` 沿焦点逐层核验实际导航地址，在焦点所在帧内检查控件风险。授权跨源访问仍须检查高风险动作。来源未授权或无法读取焦点时切 `waiting_human`，不派发按键。`type_ref(..., submit=True)` 在输入后、派发回车前重新检查目标表单。
 - 授控期间监听主帧与当前操作目标帧的导航，跳入未授权来源时中断在途等待并交人。主帧改变哈希或通过历史记录在同一文档内跳转时保留目标帧跟踪。目标帧脱离时停止跟踪，除主动换页导致的脱离外，交老师确认。其他子帧独立导航或脱离不触发交人。动作派发前（含读完页面事件计数器后）重核控制态与受控页来源，动作和等待完成时再次核验来源。
+- 每次按快照编号操作时，按本次控件重新确定目标帧。两次操作之间，若主帧未导航，前一次操作的子帧自行换站不阻断主页面控件。再次操作该子帧时，仍须核验其当前来源。
 - 同源跳转与同源 iframe 不因来源交人。`srcdoc` 和 `about:blank` 以浏览器报告的实际继承来源为准，来源不透明时交人。
 
 ### 6.2 截图密码遮罩（`screenshot_png()`）
@@ -141,3 +143,10 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 `external_browser.page_changed`。步 2c 按 §3.2 仅保留弹窗类型与通用提示，按 §6.1 在焦点来源
 无法确认时切入 `waiting_human` 并报 `sandbox.human_required`。两份步 2b 回归测试已同步这些合同断言。
 `test_external_browser_guard.py` 和 `test_external_browser_cdp.py` 另覆盖派发期间的焦点、来源和授控变化。
+
+## 8. 已知边界
+
+- 按钮通过 `showPicker()` 打开的文件框无法与该按钮建立点击关联，适配层会交人并拒绝传输字节。
+- 选择器返回文件框后，适配层核验来源和关联，但不会再次判定该文件框的高风险语义。
+- 截图遮罩未计入捏合缩放造成的视觉视口变化，缩放后遮罩可能偏离密码框。
+- `_pws` 在同一会话内跨页累积已见的密码值，后续页面中的相同文本也会被遮住。

@@ -1347,6 +1347,35 @@ async def test_cdp_image_name_blocks_high_risk_button(controlled_browser, action
     assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
 
 
+@pytest.mark.parametrize("redirect_main", [False, True])
+async def test_cdp_main_ref_after_child_changes_origin(controlled_browser, redirect_main):
+    ext = controlled_browser
+    page = ext._page
+    with _fake_site() as other:
+        await page.set_content(f"""
+            <button onclick="window.hits = (window.hits || 0) + 1">普通按钮</button>
+            <a href="{other}/page2">下一页</a>
+            <iframe src="/frame"></iframe>""")
+        child = page.frames[1]
+        snap = await ext.snapshot()
+        await ext.click_ref(_ref_for(snap, "button", "帧按钮"))
+        assert await child.evaluate("window._clicked") == 1
+        if redirect_main:
+            with pytest.raises(ToolError) as err:
+                await ext.click_ref(_ref_for(snap, "link", "下一页"))
+            assert page.url == f"{other}/page2"
+        else:
+            await child.goto(f"{other}/frame")
+            await ext.click_ref(_ref_for(snap, "button", "普通按钮"))
+            assert ext.state == "acting" and await page.evaluate("window.hits") == 1
+            ref = _ref_for(await ext.snapshot(), "button", "帧按钮")
+            with pytest.raises(ToolError) as err:
+                await ext.click_ref(ref)
+            assert not await child.evaluate("window._clicked")
+        assert err.value.code == HUMAN_REQUIRED_CODE and other in err.value.message
+        assert ext.state == "waiting_human"
+
+
 @pytest.mark.parametrize("action", ["click", "key"])
 async def test_cdp_target_frame_redirect_after_action(controlled_browser, action):
     ext = controlled_browser
