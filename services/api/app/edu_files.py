@@ -8,7 +8,6 @@ import binascii
 import json
 import logging
 from collections.abc import Iterable
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +19,7 @@ from pico_orchestrator.meili_kb import (
     project_material_artifact,
 )
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import Principal, require_any_scope
@@ -35,8 +34,7 @@ KIND_EXCERPT = "edu_excerpt"
 TEXT_KINDS = frozenset({"md", "txt", "json", "csv", "tsv", "html", "htm"})
 RESERVED_CONVO = frozenset({"new", "search"})
 # Cabinet-only landing for uploads that must not ride into any turn (legacy
-# OLE that never converted). Not None/"" so the unbound-burst fallback and the
-# per-conversation ledger view both skip it; still owned by the membership.
+# OLE that never converted). Still owned by the membership.
 CABINET_ONLY_CONVO = "cabinet:unattached"
 EDU_READ_PREFIX = "edu-read ·"
 PIXEL_KINDS = frozenset({"png", "jpg", "jpeg", "webp", "gif"})
@@ -53,8 +51,6 @@ _MAX_UPLOAD_INJECT = 8
 _MAX_UPLOAD_EXCERPT = 32_000
 _MAX_UPLOAD_BLOCK = 80_000
 _MAX_EXTRACT_TEXT = 100_000
-_UNBOUND_UPLOAD_WINDOW = timedelta(minutes=3)
-_UNBOUND_CLUSTER = timedelta(seconds=90)
 _FILE_PART_TYPES = frozenset({"file", "input_file", "document"})
 # Meili runs its tasks one at a time: queue background projections so each delete / upsert
 # only waits on its own task and they hold one worker thread, not the shared pool (pico#1406 review).
@@ -387,115 +383,47 @@ async def uploads_for_conversation(
     session: AsyncSession,
     principal: Principal,
     conversation_id: str,
+    pending_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Paperclip /v1/files rows for this conversation. Not generated deliverables.
-
-    LibreChat /c/new used to omit X-Conversation-Id (reserved ``new``). Uploads now
-    bind to ``pending_*`` when the client mints a draft id. Empty rows still use the
-    latest unbound burst (3 min window, 90 s cluster) as a leftover fallback.
-    """
+    """Read only this conversation's paperclips, claiming an explicit first-turn draft."""
     cid = str(conversation_id or "").strip()
     if not cid or cid in RESERVED_CONVO:
         return []
-    cutoff = datetime.now(UTC).replace(tzinfo=None) - _UNBOUND_UPLOAD_WINDOW
     owned = (
         TaskRow.school_id == principal.school_id,
         TaskRow.membership_id == principal.membership_id,
     )
-    mobile = (
-        select(TaskRow.id)
-        .where(*owned, TaskRow.conversation_id == cid, TaskRow.source == "mobile")
-        .correlate(None)
-        .exists()
-    )
+    sources = (await session.execute(
+        select(TaskRow.source).where(*owned, TaskRow.conversation_id == cid).distinct()
+    )).scalars().all()
+    paperclip = TaskRow.title.startswith(EDU_READ_PREFIX)
+    if not sources and pending_id and pending_id.startswith("pending_") and pending_id != cid:
+        # If the bridge already rebound the upload, read it at its current owner below.
+        await session.execute(
+            update(TaskRow)
+            .where(*owned, paperclip, TaskRow.conversation_id == pending_id)
+            .values(conversation_id=cid)
+        )
+        await session.commit()
     uploads = (
-        select(ArtifactRow, TaskRow.conversation_id, mobile.label("is_mobile"))
+        select(ArtifactRow)
         .join(TaskRow, ArtifactRow.task_id == TaskRow.id)
         .where(
             *owned,
-            TaskRow.title.startswith(EDU_READ_PREFIX),
+            paperclip,
+            TaskRow.conversation_id == cid,
             ArtifactRow.kind.notin_((KIND_EXCERPT, "kb_text")),
-            or_(
-                TaskRow.conversation_id == cid,
-                and_(
-                    ~mobile,
-                    ArtifactRow.created_at >= cutoff,
-                    or_(
-                        TaskRow.conversation_id.startswith("pending_", autoescape=True),
-                        TaskRow.conversation_id.is_(None),
-                        TaskRow.conversation_id == "",
-                    ),
-                ),
-            ),
         )
     )
-    src_rows = (
-        await session.execute(
-            uploads.order_by(ArtifactRow.created_at.desc(), ArtifactRow.id.desc())
-            .limit(_MAX_UPLOAD_INJECT * 3)
-        )
-    ).all()
-    bound: list[ArtifactRow] = []
-    pending: list[tuple[str, ArtifactRow]] = []
-    unbound: list[ArtifactRow] = []
-    bindings = {src.task_id: binding for src, binding, _ in src_rows}
-    for src, binding, _ in src_rows:
-        convo = str(binding or "").strip()
-        if convo == cid:
-            bound.append(src)
-        elif convo.startswith("pending_"):
-            pending.append((convo, src))
-        elif not convo:
-            unbound.append(src)
-
-    def _newest_cluster(rows: list[ArtifactRow]) -> list[ArtifactRow]:
-        newest_at = max((row.created_at for row in rows if row.created_at), default=None)
-        if newest_at is None:
-            return []
-        return [
-            row
-            for row in rows
-            if row.created_at is not None and newest_at - row.created_at <= _UNBOUND_CLUSTER
-        ]
-
-    if bound:
-        candidates = bound
-    elif pending:
-        dated = [(key, row) for key, row in pending if row.created_at is not None]
-        if not dated:
-            candidates = []
-        else:
-            draft_key, _newest = max(dated, key=lambda item: item[1].created_at)
-            candidates = [row for key, row in pending if key == draft_key]
-    else:
-        candidates = _newest_cluster(unbound)
-    picked = candidates[:_MAX_UPLOAD_INJECT]
-    if picked and not bound:
-        matches = [
-            and_(
-                TaskRow.id == src.task_id,
-                or_(
-                    TaskRow.conversation_id.is_not_distinct_from(bindings[src.task_id]),
-                    TaskRow.conversation_id == cid,
-                ),
-            )
-            for src in picked
-        ]
-        claimed = await session.scalars(
-            update(TaskRow)
-            .where(or_(*matches))
-            .values(conversation_id=cid)
-            .returning(TaskRow.id)
-            .execution_options(synchronize_session=False)
-        )
-        claimed_ids = set(claimed)
-        await session.commit()
-        picked = [src for src in picked if src.task_id in claimed_ids]
+    picked = (await session.execute(
+        uploads.order_by(ArtifactRow.created_at.desc(), ArtifactRow.id.desc())
+        .limit(_MAX_UPLOAD_INJECT)
+    )).scalars().all()
     if not picked:
         return []
     # Mobile keeps its original names as older photos leave the turn's window.
     titles = [(src.id, src.title) for src in picked]
-    if src_rows[0].is_mobile:
+    if "mobile" in sources:
         titles = (
             await session.execute(
                 uploads.with_only_columns(ArtifactRow.id, ArtifactRow.title)

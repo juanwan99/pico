@@ -1417,6 +1417,36 @@ describe('continue across ledger updates (#1607)', () => {
     expect(result.current.events).toEqual([]);
   });
 
+  it('publishes live events even when each fetch takes longer than a poll', async () => {
+    const question = {
+      ...pause, type: 'ui.prompt.begin', payload: { text: '请选择', options: ['甲', '乙'] },
+    };
+    mockedListRuns.mockResolvedValue({ runs: [{ ...run, status: 'running' }] });
+    mockedListEvents.mockImplementation(() =>
+      new Promise((resolve) => setTimeout(() => resolve({ events: [question] }), 3000)),
+    );
+    const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
+    await waitFor(() => expect(mockedListEvents).toHaveBeenCalled());
+    await act(async () => { jest.advanceTimersByTime(2000); });
+    expect(mockedListEvents.mock.calls.length).toBeGreaterThan(1);
+    await act(async () => { jest.advanceTimersByTime(1100); });
+    expect(result.current.events).toEqual([question]);
+    expect(result.current.statusLabel).toBe('在等你选');
+  });
+
+  it('ignores a slow live response after a newer one has been applied', async () => {
+    mockedListRuns.mockResolvedValue({ runs: [{ ...run, status: 'running' }] });
+    let finish!: () => void;
+    mockedListEvents.mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve({ events: [] });
+    }));
+    const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
+    await waitFor(() => expect(mockedListEvents).toHaveBeenCalled());
+    await act(async () => result.current.refresh());
+    await act(async () => finish());
+    expect(result.current.events).toEqual([pause]);
+  });
+
   it('confirms terminal events afresh and ignores late live events from the same run', async () => {
     mockedListRuns.mockResolvedValue({ runs: [{ ...run, status: 'running' }] });
     mockedListEvents.mockResolvedValue({ events: [] });

@@ -1,5 +1,6 @@
 import { createContext, useContext, useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useToastContext } from '@librechat/client';
+import { useWatch } from 'react-hook-form';
 import debounce from 'lodash/debounce';
 import { SetterOrUpdater, useRecoilValue } from 'recoil';
 import { LocalStorageKeys, Constants } from 'librechat-data-provider';
@@ -37,7 +38,8 @@ export const useAutoSave = ({
   setFiles: SetterOrUpdater<Map<string, ExtendedFile>>;
 }) => {
   // setting for auto-save
-  const { getValues, setValue } = useChatFormContext();
+  const { control, getValues, setValue } = useChatFormContext();
+  const empty = useWatch({ control, name: 'text' }) === '';
   const { getMessages } = useChatContext();
   const { showToast } = useToastContext();
   const toast = useRef(showToast);
@@ -47,12 +49,13 @@ export const useAutoSave = ({
   const saveDrafts = useRecoilValue<boolean>(store.saveDrafts);
   // A navigation can change the conversation before the old stream flag clears.
   // Only the new-chat cache can identify the destination of a first submission.
+  const previousChat = useRef(_conversationId);
   const pendingOwner = useRef<string | null | undefined>(null);
   const sameOwner =
     pendingOwner.current === _conversationId ||
     (pendingOwner.current === Constants.NEW_CONVO &&
       getMessagesConversationId(getMessages(Constants.NEW_CONVO) ?? []) === _conversationId);
-  const usePending = isSubmitting && !keepingDraft && (!pendingOwner.current || sameOwner);
+  const usePending = isSubmitting && (!pendingOwner.current || sameOwner);
   // localStorage is shared across tabs. Never read an unowned PENDING draft.
   const owner = _conversationId === Constants.NEW_CONVO ? peekPendingConvoId() : _conversationId;
   const conversationId = draftId ?? (usePending && owner
@@ -60,59 +63,61 @@ export const useAutoSave = ({
     : _conversationId);
 
   useEffect(() => {
+    if (!saveDrafts && previousChat.current !== _conversationId && !sameOwner) {
+      setValue('text', '');
+      setFiles(new Map());
+    }
+    previousChat.current = _conversationId;
     if (!isSubmitting) {
       pendingOwner.current = null;
-    } else if (usePending || keepingDraft) {
+    } else if (usePending) {
       pendingOwner.current = _conversationId;
     }
     if (continueDraft && (!isSubmitting || !keepingDraft)) {
       continueDraft.current = null;
     }
-  }, [continueDraft, isSubmitting, keepingDraft, usePending, _conversationId]);
+  }, [
+    continueDraft, isSubmitting, keepingDraft, usePending, _conversationId,
+    saveDrafts, sameOwner, setFiles, setValue,
+  ]);
 
   const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
-  const fileIds = useMemo(() => Array.from(files.keys()), [files]);
   const { data: fileList } = useGetFiles<TFile[]>();
+  // History and the running stream can both arrive before the files query on reload.
+  const [restoringIds, setRestoringIds] = useState<string[]>([]);
+  const fileIds = useMemo(() => [...restoringIds, ...files.keys()], [restoringIds, files]);
 
-  const restoreFiles = useCallback(
-    (id: string) => {
-      const filesDraft = JSON.parse(
-        (localStorage.getItem(`${LocalStorageKeys.FILES_DRAFT}${id}`) ?? '') || '[]',
-      ) as string[];
+  useEffect(() => {
+    if (!saveDrafts || currentConversationId !== conversationId || !fileList || !restoringIds.length) {
+      return;
+    }
+    // Retrieve files stored in localStorage from files in fileList and set them to `setFiles`
+    // If a file is found with `temp_file_id`, use `temp_file_id` as a key in `setFiles`
+    restoringIds.forEach((fileId) => {
+      const fileData = fileList.find((f) => f.file_id === fileId);
+      const tempFileData = fileList.find((f) => f.temp_file_id === fileId);
+      const { fileToRecover, fileIdToRecover } = fileData
+        ? { fileToRecover: fileData, fileIdToRecover: fileId }
+        : {
+            fileToRecover: tempFileData,
+            fileIdToRecover: (tempFileData?.temp_file_id ?? '') || fileId,
+          };
 
-      if (filesDraft.length === 0) {
-        setFiles(new Map());
-        return;
-      }
-
-      // Retrieve files stored in localStorage from files in fileList and set them to `setFiles`
-      // If a file is found with `temp_file_id`, use `temp_file_id` as a key in `setFiles`
-      filesDraft.forEach((fileId) => {
-        const fileData = fileList?.find((f) => f.file_id === fileId);
-        const tempFileData = fileList?.find((f) => f.temp_file_id === fileId);
-        const { fileToRecover, fileIdToRecover } = fileData
-          ? { fileToRecover: fileData, fileIdToRecover: fileId }
-          : {
-              fileToRecover: tempFileData,
-              fileIdToRecover: (tempFileData?.temp_file_id ?? '') || fileId,
-            };
-
-        if (fileToRecover) {
-          setFiles((currentFiles) => {
-            const updatedFiles = new Map(currentFiles);
-            updatedFiles.set(fileIdToRecover, {
-              ...fileToRecover,
-              progress: 1,
-              attached: true,
-              size: fileToRecover.bytes,
-            });
-            return updatedFiles;
+      if (fileToRecover) {
+        setFiles((currentFiles) => {
+          const updatedFiles = new Map(currentFiles);
+          updatedFiles.set(fileIdToRecover, {
+            ...fileToRecover,
+            progress: 1,
+            attached: true,
+            size: fileToRecover.bytes,
           });
-        }
-      });
-    },
-    [fileList, setFiles],
-  );
+          return updatedFiles;
+        });
+      }
+    });
+    setRestoringIds([]);
+  }, [saveDrafts, currentConversationId, conversationId, fileList, restoringIds, setFiles]);
 
   const restoreText = useCallback(
     (id: string) => {
@@ -188,6 +193,15 @@ export const useAutoSave = ({
     };
   }, [conversationId, saveDrafts, textAreaRef]);
 
+  const saveComposerText = useCallback((id: string) => {
+    const value = getValues('text');
+    if (value.length === 1) {
+      localStorage.setItem(LocalStorageKeys.TEXT_DRAFT + id, encodeBase64(value));
+    } else {
+      setDraft({ id, value });
+    }
+  }, [getValues]);
+
   useEffect(() => {
     // This useEffect is responsible for saving the current conversation's draft and
     // restoring the new conversation's draft when switching between conversations.
@@ -201,15 +215,18 @@ export const useAutoSave = ({
       return;
     }
 
+    // On continue seed the same scoped draft that a resumed stream will read.
+    const enteringContinue =
+      keepingDraft && usePending && !draftId && currentConversationId === _conversationId;
     // When the first turn gets its id or a stream ends, keep the live composer
     // (including any programmatic reset) only for the same conversation.
     const keepComposer = sameOwner && !draftId &&
       currentConversationId?.startsWith(`${Constants.PENDING_CONVO}:`);
     try {
       if (keepComposer) {
-        setDraft({ id: conversationId, value: textAreaRef?.current?.value });
+        saveComposerText(conversationId);
         clearAllDrafts(currentConversationId);
-      } else if (currentConversationId) {
+      } else if (currentConversationId && !enteringContinue) {
         saveText(currentConversationId);
       }
     } catch (error) {
@@ -218,19 +235,23 @@ export const useAutoSave = ({
     }
 
     // An outgoing save failure must not leave that draft in the destination chat.
-    if (!keepComposer) {
+    if (!keepComposer && !enteringContinue) {
       setFiles(new Map());
       restoreText(conversationId);
-      restoreFiles(conversationId);
+      setRestoringIds(JSON.parse(
+        localStorage.getItem(LocalStorageKeys.FILES_DRAFT + conversationId) || '[]',
+      ));
     }
     setCurrentConversationId(conversationId);
   }, [
     currentConversationId,
     conversationId,
     sameOwner,
+    keepingDraft,
+    usePending,
+    _conversationId,
     draftId,
-    restoreFiles,
-    textAreaRef,
+    saveComposerText,
     restoreText,
     saveDrafts,
     saveText,
@@ -253,14 +274,11 @@ export const useAutoSave = ({
     }
 
     try {
-      // submitMessage resets the form and SSE clears saved drafts on completion.
       if (keepingDraft && !draftId) {
-        const value = getValues('text');
-        if (value.length === 1) {
-          localStorage.setItem(LocalStorageKeys.TEXT_DRAFT + conversationId, encodeBase64(value));
-        } else {
-          setDraft({ id: conversationId, value });
-        }
+        saveComposerText(conversationId);
+      } else if (usePending && !draftId && empty && textAreaRef?.current?.value === '') {
+        // Queue/steer resets the form without a DOM input event.
+        setDraft({ id: conversationId, value: '' });
       }
       if (fileIds.length === 0) {
         localStorage.removeItem(`${LocalStorageKeys.FILES_DRAFT}${conversationId}`);
@@ -279,6 +297,6 @@ export const useAutoSave = ({
     }
   }, [
     conversationId, saveDrafts, currentConversationId, fileIds,
-    keepingDraft, draftId, getValues, isSubmitting,
+    keepingDraft, draftId, isSubmitting, empty, usePending, textAreaRef, saveComposerText,
   ]);
 };

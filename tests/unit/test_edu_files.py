@@ -823,8 +823,8 @@ def test_scan_pdf_paperclip_pages_go_to_vision(client: TestClient) -> None:
     clear_conversation_images(cid)
 
 
-def test_unbound_new_chat_paperclip_is_claimed(client: TestClient) -> None:
-    """LibreChat /c/new omits X-Conversation-Id; first send must still see the file."""
+def test_new_chat_pdf_is_claimed_by_its_draft_id(client: TestClient) -> None:
+    """The first send explicitly identifies the pending upload from /c/new."""
     import asyncio
 
     import pytest
@@ -845,7 +845,7 @@ def test_unbound_new_chat_paperclip_is_claimed(client: TestClient) -> None:
     token = _token()
     res = client.post(
         "/v1/files",
-        headers={"authorization": f"Bearer {token}"},
+        headers={"authorization": f"Bearer {token}", "X-Conversation-Id": "pending_scan"},
         json={
             "filename": "地理答案扫描.pdf",
             "content_b64": base64.b64encode(raw).decode("ascii"),
@@ -868,7 +868,7 @@ def test_unbound_new_chat_paperclip_is_claimed(client: TestClient) -> None:
     async def _claim() -> list:
         factory = session_factory()
         async with factory() as session:
-            items = await uploads_for_conversation(session, principal, cid)
+            items = await uploads_for_conversation(session, principal, cid, "pending_scan")
             await ensure_paperclip_pdf_pages(session, principal, cid, items)
             other = await uploads_for_conversation(session, principal, "convo-other-tab")
         return items, other
@@ -921,15 +921,17 @@ def test_pending_draft_paperclip_is_claimed(client: TestClient) -> None:
     async def _claim() -> list:
         factory = session_factory()
         async with factory() as session:
-            return await uploads_for_conversation(session, principal, "convo-after-new")
+            assert not await uploads_for_conversation(session, principal, "another-chat")
+            return await uploads_for_conversation(session, principal, "convo-after-new", pending)
 
     items = asyncio.run(_claim())
     assert items
     assert items[0]["title"] == "本轮草稿.pdf"
 
 
-def test_stale_unbound_paperclip_is_not_stolen(client: TestClient) -> None:
-    """A leftover /c/new upload from 10 minutes ago must not ride into this chat."""
+@pytest.mark.parametrize("minutes", [0, 10])
+def test_unbound_paperclip_is_not_stolen(client: TestClient, minutes: int) -> None:
+    """A recent upload without a draft ID does not belong to any chat."""
     import asyncio
     from datetime import UTC, datetime, timedelta
 
@@ -950,7 +952,7 @@ def test_stale_unbound_paperclip_is_not_stolen(client: TestClient) -> None:
     leftover_id = leftover.json()["id"]
     fresh = client.post(
         "/v1/files",
-        headers={"authorization": f"Bearer {token}"},
+        headers={"authorization": f"Bearer {token}", "X-Conversation-Id": "pending_fresh"},
         json={
             "filename": "地理答案本轮.md",
             "content_b64": base64.b64encode("本轮正文 PICO860-FRESH\n".encode()).decode("ascii"),
@@ -972,9 +974,12 @@ def test_stale_unbound_paperclip_is_not_stolen(client: TestClient) -> None:
         async with factory() as session:
             row = await session.get(ArtifactRow, leftover_id)
             assert row is not None
-            row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)
+            row.created_at = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=minutes)
             await session.commit()
-            return await uploads_for_conversation(session, principal, "convo-fresh-turn")
+            assert not await uploads_for_conversation(session, principal, "another-chat")
+            return await uploads_for_conversation(
+                session, principal, "convo-fresh-turn", "pending_fresh"
+            )
 
     items = asyncio.run(_age_and_claim())
     titles = [str(row.get("title") or "") for row in items]

@@ -688,13 +688,13 @@ export function usePicoTaskLedger(
   const cancelRequestRunIdRef = useRef<string | null>(null);
   const cancelErrorRunIdRef = useRef<string | null>(null);
   const quietRef = useRef({ key: '', at: 0 });
-  const eventsStateRef = useRef<{ status: EventsLoadStatus }>({ status: 'idle' });
+  const eventsStateRef = useRef({ status: 'idle' as EventsLoadStatus, sent: 0, applied: 0 });
   runRef.current = run;
   taskRef.current = task;
 
   const refresh = useCallback(() => setTick((n) => n + 1), []);
   const beginEventPhase = useCallback((status: 'idle' | 'loading') => {
-    eventsStateRef.current = { status };
+    eventsStateRef.current = { status, sent: 0, applied: 0 };
     setEventsStatus(status);
     setEventsError(null);
   }, []);
@@ -1030,22 +1030,24 @@ export function usePicoTaskLedger(
         } else if (isActiveRun(previousRun) !== isActiveRun(nextRun)) {
           beginEventPhase('loading');
         }
-        // Even within a single phase, only the newest overlapping poll
-        // can publish events or report a failure.
-        const phase = { status: eventsStateRef.current.status };
-        eventsStateRef.current = phase;
+        // A slower-than-poll request is still useful until a later result lands.
+        const phase = eventsStateRef.current;
+        const request = ++phase.sent;
+        const superseded = () => phase !== eventsStateRef.current || request <= phase.applied;
         try {
           const eventsRes = await listPicoRunEvents(nextRun.id);
-          if (phase !== eventsStateRef.current) {
+          if (superseded()) {
             return;
           }
           const currentEvents = eventsRes.events.filter((event) => event.run_id === nextRun.id);
+          phase.applied = request;
           setEvents(currentEvents);
           phase.status = 'loaded';
           setEventsStatus('loaded');
           setEventsError(null);
         } catch (error) {
-          if (phase === eventsStateRef.current) {
+          if (!superseded()) {
+            phase.applied = request;
             reportEventsError(error);
           }
         }

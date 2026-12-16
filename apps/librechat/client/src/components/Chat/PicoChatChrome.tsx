@@ -167,7 +167,7 @@ export function PicoChatTaskBar({
   const needsReply = reply === null;
   const [syncFailedRun, setSyncFailedRun] = useState<string | null>(null);
   const [replyRetry, setReplyRetry] = useState(0);
-  const mobile = isMobile(ledger.task);
+  const mobile = Boolean(isMobile(ledger.task));
   const sync = useRef<{ id: string; retry: number; pending: Promise<unknown> }>();
   // Desktop saves can lag terminal events. The bridge skips already imported tasks,
   // so a successful refresh with no matching mobile reply needs no further prompts.
@@ -176,24 +176,23 @@ export function PicoChatTaskBar({
     if (!needsReply || !continueRunId) {
       return;
     }
-    if (!mobile) {
-      void refetchMessages({ cancelRefetch: false });
-      return;
-    }
-    if (sync.current?.id !== continueRunId || sync.current.retry !== replyRetry) {
-      sync.current = {
-        id: continueRunId,
-        retry: replyRetry,
-        pending: syncPicoTaskConversations(getPicoModelMode()),
-      };
-    }
     let cancelled = false;
     const refresh = async () => {
-      await sync.current!.pending;
-      if (cancelled) {
-        return;
+      if (mobile) {
+        if (sync.current?.id !== continueRunId || sync.current.retry !== replyRetry) {
+          sync.current = {
+            id: continueRunId,
+            retry: replyRetry,
+            pending: syncPicoTaskConversations(getPicoModelMode()),
+          };
+        }
+        await sync.current.pending;
+        if (cancelled) {
+          return;
+        }
       }
-      const result = await refetchMessages({ cancelRefetch: false });
+      // A cached chat may still be fetching history from before the import.
+      const result = await refetchMessages({ cancelRefetch: mobile });
       if (result.isError) {
         throw result.error;
       }
@@ -266,7 +265,9 @@ export function PicoChatTaskBar({
       {needsReply && (!mobile || syncFailedRun === continueRunId) && (
         <div className="flex items-center justify-between gap-2 px-4 py-1.5 text-xs">
           {syncFailedRun === continueRunId ? (
-            <span role="alert" className="text-red-700">手机任务同步失败，请重试</span>
+            <span role="alert" className="text-red-700">
+              {mobile ? '手机任务' : '回复'}同步失败，请重试
+            </span>
           ) : (
             <span>还没同步到这次回复</span>
           )}

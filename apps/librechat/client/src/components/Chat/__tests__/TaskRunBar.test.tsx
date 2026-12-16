@@ -1,6 +1,7 @@
 import { TextDecoder, TextEncoder } from 'util';
 import { useRef, useState } from 'react';
 import { v5 as uuidv5 } from 'uuid';
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { Constants, LocalStorageKeys } from 'librechat-data-provider';
 import { ContinueDraftContext, useAutoSave } from '~/hooks/Input/useAutoSave';
 import { clearAllDrafts, getDraft } from '~/utils/drafts';
@@ -67,6 +68,7 @@ jest.mock('~/Providers', () => ({
     conversation: { conversationId: mockConversationId },
   }),
   useChatFormContext: () => ({
+    control: jest.requireActual('react-hook-form').useForm({ defaultValues: { text: '' } }).control,
     getValues: mockGetValues,
     setValue: mockSetValue,
   }),
@@ -456,6 +458,53 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     expect(screen.queryByTestId('task-continue-button')).not.toBeInTheDocument();
   });
 
+  it('reads fresh history after import even if a cached mobile chat is refetching', async () => {
+    const client = new QueryClient();
+    const queryKey = ['history', 'convo-1'];
+    client.setQueryData(queryKey, messages);
+    let finish!: () => void;
+    const queryFn = jest.fn()
+      .mockReturnValueOnce(new Promise((resolve) => { finish = () => resolve(messages); }))
+      .mockResolvedValue([...messages, mobileReply]);
+    const observer = new QueryObserver(client, { queryKey, queryFn });
+    const old = observer.refetch();
+    const props = {
+      ...base, ledger: ledger({ task: mobileTask, run: mobileRun }),
+      refetchMessages: observer.refetch, latestMessageId: mobileReply.messageId,
+    };
+    const view = render(<PicoChatTaskBar {...props} />);
+    await act(async () => { await Promise.resolve(); });
+    await act(async () => { finish(); await old; });
+    const history = client.getQueryData<typeof messages>(queryKey);
+    view.rerender(<PicoChatTaskBar {...props} messages={history} />);
+    client.clear();
+    expect(queryFn).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId('task-continue-button')).toBeInTheDocument();
+  });
+
+  it('shows desktop history errors on automatic refresh and manual retry', async () => {
+    const error = new Error('history offline');
+    const report = jest.spyOn(console, 'error').mockImplementation(() => {});
+    const refetchMessages = jest.fn()
+      .mockResolvedValueOnce({ isError: true, error })
+      .mockRejectedValueOnce(error)
+      .mockResolvedValue({ isError: false });
+    const props = { ...base, ledger: ledger(), messages: [], refetchMessages };
+    try {
+      await act(async () => { render(<PicoChatTaskBar {...props} />); });
+      expect(screen.getByRole('alert')).toHaveTextContent('同步失败');
+      expect(screen.queryByText('还没同步到这次回复')).not.toBeInTheDocument();
+      await act(async () => { fireEvent.click(screen.getByTestId('task-reply-retry')); });
+      expect(screen.getByRole('alert')).toHaveTextContent('同步失败');
+      expect(report).toHaveBeenCalledTimes(2);
+      await act(async () => { fireEvent.click(screen.getByTestId('task-reply-retry')); });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(screen.getByText('还没同步到这次回复')).toBeInTheDocument();
+    } finally {
+      report.mockRestore();
+    }
+  });
+
   it('does not prompt another sync when the bridge skipped a previously imported task', async () => {
     const retry = { ...mobileRun, id: 'second-retry' };
     const current = ledger({ task: mobileTask, run: retry });
@@ -516,7 +565,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
   });
 
   it('keeps a desktop history retry after the terminal polls end', () => {
-    const refetchMessages = jest.fn();
+    const refetchMessages = jest.fn().mockResolvedValue({ isError: false });
     render(<PicoChatTaskBar {...base} ledger={ledger()} messages={[]} refetchMessages={refetchMessages} />);
     fireEvent.click(screen.getByTestId('task-reply-retry'));
     expect(refetchMessages).toHaveBeenCalledTimes(2);
@@ -561,7 +610,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
   );
 
   it('rechecks a missing reply once per terminal event fetch and stops when persisted', () => {
-    const refetchMessages = jest.fn();
+    const refetchMessages = jest.fn().mockResolvedValue({ isError: false });
     const current = ledger();
     const missing = { ...base, messages: messages.slice(0, 1), refetchMessages };
     const { rerender } = render(<PicoChatTaskBar {...missing} ledger={current} />);
@@ -602,7 +651,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
   });
 
   it('refreshes an undated SSE tail when another tab pauses a new run', async () => {
-    const refetchMessages = jest.fn();
+    const refetchMessages = jest.fn().mockResolvedValue({ isError: false });
     const stale = [messages[0], { ...branchTail, createdAt: undefined }];
     const props = { ...base, messages: stale, refetchMessages };
     const { rerender } = render(<PicoChatTaskBar {...props} ledger={ledger()} />);
@@ -854,7 +903,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     ];
     render(
       <PicoChatTaskBar
-        refetchMessages={jest.fn()}
+        refetchMessages={base.refetchMessages}
         isSubmitting={false}
         ledger={ledger()}
         waitingAsk={false}

@@ -26,6 +26,7 @@ jest.mock('~/utils', () => ({
 }));
 
 import React from 'react';
+import { useForm } from 'react-hook-form';
 import { TextDecoder, TextEncoder } from 'util';
 import { renderHook, act } from '@testing-library/react';
 import { useRecoilValue } from 'recoil';
@@ -51,7 +52,9 @@ beforeEach(() => {
     if (atom === store.saveDrafts) return true;
     return undefined;
   });
-  (useChatFormContext as jest.Mock).mockReturnValue({ setValue: mockSetValue });
+  (useChatFormContext as jest.Mock).mockImplementation(function useTestForm() {
+    return { ...useForm({ defaultValues: { text: '' } }), setValue: mockSetValue };
+  });
   (useGetFiles as jest.Mock).mockReturnValue({ data: [] });
   mockGetDraft.mockReturnValue('');
 });
@@ -300,18 +303,19 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
 
   function openTab(id: string) {
     const continued = { current: null as string | null };
-    const textAreaRef = makeTextAreaRef();
-    const textarea = textAreaRef.current!;
+    const textAreaRef = { current: document.createElement('textarea') };
+    const textarea = textAreaRef.current;
     const form = {
       setValue: (_: string, value: string) => { textarea.value = value; },
       getValues: () => textarea.value,
     };
     const tab = renderHook(
       ({ conversationId, isSubmitting }) => {
-        (useChatFormContext as jest.Mock).mockReturnValue(form);
+        const methods = useForm({ defaultValues: { text: '' } });
+        (useChatFormContext as jest.Mock).mockReturnValue({ ...methods, ...form });
         const [files, setFiles] = React.useState(new Map());
         useAutoSave({ conversationId, isSubmitting, textAreaRef, files, setFiles });
-        return { files, setFiles };
+        return { files, setFiles, reset: methods.reset, setValue: methods.setValue };
       },
       {
         initialProps: { conversationId: id, isSubmitting: false },
@@ -330,9 +334,81 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       },
       show: (conversationId: string, isSubmitting: boolean) =>
         tab.rerender({ conversationId, isSubmitting }),
+      unmount: tab.unmount,
+      queue: (text: string) => {
+        textarea.value = text;
+        act(() => tab.result.current.setValue('text', text));
+        textarea.dispatchEvent(new Event('input'));
+        act(() => jest.advanceTimersByTime(30));
+        expect(drafts.getDraft(`${Constants.PENDING_CONVO}:${id}`)).toBe(text);
+        act(() => {
+          drafts.clearAllDrafts(Constants.PENDING_CONVO);
+          textarea.value = '';
+          tab.result.current.reset();
+        });
+      },
       current: () => [textarea.value, ...tab.result.current.files.keys()],
     };
   }
+
+  it('isolates the live composer even with autosave disabled', () => {
+    (useRecoilValue as jest.Mock).mockReturnValue(false);
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.show(Constants.NEW_CONVO, true);
+    tab.type('未发的草稿', uploads[0]);
+    tab.show('chat-b', true);
+    expect(tab.current()).toEqual(['']);
+    tab.show('chat-b', false);
+    expect(tab.current()).toEqual(['']);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it('keeps the same composer when the first submission gets its ID with autosave off', () => {
+    (useRecoilValue as jest.Mock).mockReturnValue(false);
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.show(Constants.NEW_CONVO, true);
+    tab.type('下一条', uploads[0]);
+    mockGetMessages.mockReturnValue([{ conversationId: 'chat-a' }]);
+    tab.show('chat-a', true);
+    tab.show('chat-a', false);
+    expect(tab.current()).toEqual(['下一条', 'alpha']);
+    expect(localStorage.length).toBe(0);
+  });
+
+  it.each([true, false])('restores continue on reload and completion (cached files=%s)', (cached) => {
+    const first = openTab('chat-a');
+    first.type('留给下一轮', uploads[0]);
+    first.continue();
+    first.unmount();
+    if (!cached) (useGetFiles as jest.Mock).mockReturnValue({ data: undefined });
+    const resumed = openTab('chat-a');
+    resumed.show('chat-a', true);
+    if (!cached) {
+      (useGetFiles as jest.Mock).mockReturnValue({ data: uploads });
+      resumed.show('chat-a', true);
+    }
+    expect(resumed.current()).toEqual(['留给下一轮', 'alpha']);
+    drafts.clearAllDrafts('chat-a');
+    resumed.show('chat-a', false);
+    expect(resumed.current()).toEqual(['留给下一轮', 'alpha']);
+    expect(drafts.getDraft('chat-a')).toBe('留给下一轮');
+    expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'chat-a')).toBe('["alpha"]');
+  });
+
+  it('does not restore an autosaved queue item on reconnect after a form reset', () => {
+    jest.useFakeTimers();
+    try {
+      const first = openTab('chat-a');
+      first.show('chat-a', true);
+      first.queue('已经排队');
+      first.unmount();
+      const resumed = openTab('chat-a');
+      resumed.show('chat-a', true);
+      expect(resumed.current()).toEqual(['']);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   it('keeps drafts in their own tabs during concurrent continues and SSE cleanup', () => {
     const first = openTab('chat-a');
