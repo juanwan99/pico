@@ -978,14 +978,19 @@ async def test_workspace_answer_may_cite_last_chat_delivery(monkeypatch, named_g
     assert not [c for c in emit.call_args_list if c.args[0] == "run.resume"]
 
 
-async def test_workspace_recap_of_same_name_diagram_reads_ledger(monkeypatch, named_gate):
+@pytest.mark.parametrize("answer,drawn", [
+    ("上轮已生成「结构图.png」，本轮已生成「结构图.png」。", ("prior", "run")),
+    # Only a recap: the earlier chat delivery is the file it names.
+    ("上轮已生成「结构图.png」。", ("prior",)),
+])
+async def test_workspace_recap_of_diagram_reads_ledger(monkeypatch, named_gate, answer, drawn):
     from app.artifact_store import LedgerArtifactStore
     from app.db import ArtifactRow, RunRow, TaskRow
     from pico_orchestrator.true_pi import runner
 
     monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
     monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
-    turn = _turn("上轮已生成「结构图.png」，本轮已生成「结构图.png」。")
+    turn = _turn(answer)
     turn.insert(2, {"type": "tool_execution_start", "toolName": "write"})
     transport = FakeTransport(scripted=turn, assistant_text="", bash_outputs=[json.dumps(_report())])
     transport.runner = SimpleNamespace(key="recap-workspace")
@@ -994,8 +999,9 @@ async def test_workspace_recap_of_same_name_diagram_reads_ledger(monkeypatch, na
                             conversation_id="chat"))
         for rid in ("prior", "run"):
             session.add(RunRow(id=rid, task_id="task"))
-            session.add(ArtifactRow(task_id="task", run_id=rid, title="结构图.png",
-                                    kind="png", inline="body", byte_size=4))
+            if rid in drawn:
+                session.add(ArtifactRow(task_id="task", run_id=rid, title="结构图.png",
+                                        kind="png", inline="body", byte_size=4))
     emit = AsyncMock()
     result = await run_true_pi_agent(
         prompt="再画一张", principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,

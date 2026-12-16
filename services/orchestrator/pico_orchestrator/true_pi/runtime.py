@@ -2585,7 +2585,6 @@ async def _self_check_now(
             for name, _body in fenced:
                 artifact_titles.setdefault(name, "")
     prior_clause = any(part.prior and part.delivered for part in delivery_clauses(answer))
-    recap = not workspace and prior_clause
     source = cites_source(answer)
     input_titles: set[str] = set()
     if prior_clause or source:
@@ -2600,8 +2599,8 @@ async def _self_check_now(
                 run = await session.get(RunRow, rid)
                 if run is not None:
                     prior = await prior_user_artifacts(session, run)
-                    if recap:
-                        had = count_user_artifacts(prior) > 0
+                    if prior_clause:
+                        had = had or count_user_artifacts(prior) > 0
                     prior_titles |= {title for _, title, _ in prior}
                     if source:
                         # Uploads are inputs only: a source, never a delivery.

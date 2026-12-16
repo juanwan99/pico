@@ -310,8 +310,8 @@ def self_check_facts(
     """
     text = (answer or "").strip()
     files = [f for f in report.get("files") or [] if isinstance(f, Mapping)]
-    names = {str(n) for n in report.get("names") or []}
-    names.update(artifact_titles)
+    box_names = {str(n) for n in report.get("names") or []}
+    names = box_names | set(artifact_titles)
     others = {str(n) for n in report.get("others") or []}
     delivered = {str(f.get("name") or "") for f in files} | set(artifact_titles)
     previous = (names - delivered) | set(prior_titles)
@@ -364,7 +364,7 @@ def self_check_facts(
             name = os.path.basename(m.group(1) or m.group(2))
             if _is_source(part, m):
                 # A quoted source may be an earlier file or upload; an outputs/ path must be there.
-                allowed = names if m.group(1) else names | previous | set(input_titles)
+                allowed = box_names if m.group(1) else names | previous | set(input_titles)
             else:
                 allowed = available
             # A quoted name may also be an input, an outputs/ path cannot.

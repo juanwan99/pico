@@ -701,3 +701,8 @@ def test_turn_claim_may_cite_an_existing_input() -> None:
     assert self_check_facts(claimed, report, had_files_before=True) == [
         "回答提到的 旧版.txt 在 outputs 里没有。"
     ]
+    # A file this turn put in the chat ledger is not in outputs/.
+    gateway = "本轮已根据 outputs/a.txt 生成 2 份文件：「d.txt」「e.txt」。"
+    assert self_check_facts(gateway, report, had_files_before=True, artifact_titles={"a.txt"}) == [
+        "回答提到的 a.txt 在 outputs 里没有。"
+    ]
