@@ -59,7 +59,6 @@ from app.auth import (
 from app.channel_rates import require_rate
 from app.db import RunRow, TaskRow, append_event, new_id, session_factory
 from app.delivery_gate import mark_turn_writers
-from app.edu_sidebar_pi import EDU_SIDEBAR_PI
 from app.settings import Settings, get_settings
 
 router = APIRouter(tags=["openai-compat"])
@@ -1547,8 +1546,6 @@ async def _run_and_collect(
                 ),
             },
         )
-    # This task owns the run and its tool callbacks. Lesson boxes are separate.
-    EDU_SIDEBAR_PI.set(edu_sidebar and not box_turn)
     result = await run_agent_runtime(
         use_pi_agent=settings.pico_pi_agent_runtime,
         pi_agent_canary_principals=settings.pi_agent_canary_principal_set,
@@ -3013,18 +3010,9 @@ async def chat_completions(
             elif event_type == "tool.result":
                 if edu_sidebar:
                     from pico_orchestrator.workbench_progress import (
-                        _result_dict,
                         sidebar_progress_delta,
-                        tool_result_failed,
                     )
 
-                    # Hosted Pi's ok means the gateway returned, even for a failed fetch.
-                    if (
-                        not box_turn
-                        and payload.get("tool") == "web_fetch"
-                        and tool_result_failed(_result_dict(payload.get("result")))
-                    ):
-                        payload = {**payload, "ok": False}
                     text = sidebar_progress_delta(event_type, payload)
                     if text:
                         await q.put(_sidebar_step(text, box_turn=box_turn))
@@ -3044,8 +3032,6 @@ async def chat_completions(
                 return bool(run and (run.cancel_requested or run.status == "cancelled"))
 
         async def run() -> None:
-            # Streaming starts after the request hook has reset its context.
-            EDU_SIDEBAR_PI.set(edu_sidebar and not box_turn)
             runtime_task: asyncio.Task[Any] | None = None
             true_pi_selected = False
             result = None

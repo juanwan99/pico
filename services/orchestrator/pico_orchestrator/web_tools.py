@@ -613,21 +613,17 @@ async def _fetch_once(client: httpx.AsyncClient, url: str) -> httpx.Response:
 
 
 async def web_fetch_handler(principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
-    sidebar_pi = False
     try:
         from app.channel_rates import require_rate
 
         require_rate(kind="search", model="web_fetch")
     except ImportError:
         pass
-    else:
-        from app.edu_sidebar_pi import EDU_SIDEBAR_PI
-
-        sidebar_pi = EDU_SIDEBAR_PI.get()
     raw_url = args.get("url")
     if not isinstance(raw_url, str) or not raw_url.strip():
         raise ToolError("tool.invalid_arguments", "url 必须是非空字符串")
     current = raw_url.strip()
+    last_error: ToolError | None = None
     try:
         async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT, trust_env=False) as client:
             for _hop in range(_MAX_REDIRECTS + 1):
@@ -719,6 +715,7 @@ async def web_fetch_handler(principal: Principal, args: dict[str, Any]) -> dict[
                 return result
             raise ToolError("web.denied", "重定向次数过多")
     except ToolError as exc:
+        last_error = exc
         host = ""
         try:
             host = parse_public_http_url(current).host
@@ -735,17 +732,7 @@ async def web_fetch_handler(principal: Principal, args: dict[str, Any]) -> dict[
             },
             ok=False,
         )
-        if sidebar_pi and exc.code in {"web.fetch_failed", "web.denied"}:
-            # Both Pi runtimes emit search.sources from the returned tool result.
-            return {
-                "retrieved": False,
-                "honest_miss": True,
-                "sources": [],
-                "message": exc.message,
-                "error": exc.message,
-                "code": exc.code,
-            }
-        raise exc from None
+        raise last_error from None
 
 
 def _clean_web_sources(hits: list[dict[str, Any]]) -> list[dict[str, str]]:

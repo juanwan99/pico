@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
-from app import db, openai_compat
+from app import channel_rates, db, openai_compat
 from app.auth import issue_test_token
 from app.settings import get_settings
+from fastapi.responses import JSONResponse
 from pico_orchestrator import pi_runtime, provider, runtime, web_tools
 from pico_orchestrator.gateway import ToolError
 from pico_orchestrator.run_types import RunResult
@@ -20,7 +22,7 @@ from pico_orchestrator.tools_builtin import build_default_gateway
 from pico_orchestrator.true_pi.client import RpcEvent
 from pico_orchestrator.true_pi.events import EventMapState, map_event
 from pico_orchestrator.true_pi.tool_server import ToolServer
-from sqlalchemy import event
+from sqlalchemy import event, select
 
 
 @pytest.fixture
@@ -265,6 +267,7 @@ async def test_disconnect_after_fetch_cancels_without_receipt(reads, monkeypatch
 @pytest.fixture(
     params=[
         pytest.param((httpx.Response(404), "页面返回 HTTP 404，无法读取正文。"), id="404"),
+        pytest.param((httpx.ReadTimeout("timeout"), "页面读取超时"), id="timeout"),
         pytest.param(
             (
                 httpx.Response(200, headers={"content-type": "application/pdf"}, content=b"%PDF"),
@@ -289,15 +292,13 @@ def failed_page(request, monkeypatch):
         dns.side_effect = socket.gaierror()
     monkeypatch.setattr(socket, "getaddrinfo", dns)
     fetch = AsyncMock(return_value=response)
+    if isinstance(response, httpx.ReadTimeout):
+        fetch.side_effect = response
     monkeypatch.setattr(web_tools, "_fetch_once", fetch)
     return {"url": "https://example.org/page"}, message, fetch
 
 
-@pytest.mark.parametrize("stream", [False, True])
-@pytest.mark.parametrize("hosted", [False, True])
-async def test_fetch_failure_receipt(reads, monkeypatch, failed_page, hosted, stream):
-    args, message, fetch = failed_page
-
+def _tool_turn(monkeypatch, hosted, tool, args, answer):
     async def true_pi(*, principal, run_id, emit, **kwargs):
         server = ToolServer(principal=principal, gateway=build_default_gateway(), run_id=run_id)
         base = await server.start()
@@ -306,18 +307,18 @@ async def test_fetch_failure_receipt(reads, monkeypatch, failed_page, hosted, st
                 response = await client.post(
                     f"{base}/v1/tool",
                     headers={"Authorization": f"Bearer {server.token}"},
-                    json={"tool": "web_fetch", "arguments": args},
+                    json={"tool": tool, "arguments": args},
                 )
         finally:
             await server.stop()
         body = response.json()
         result = body["result"] if body["ok"] else body
         await map_event(
-            RpcEvent({"type": "tool_execution_end", "toolName": "web_fetch", "result": result}),
+            RpcEvent({"type": "tool_execution_end", "toolName": tool, "result": result}),
             emit=emit,
             state=EventMapState(),
         )
-        return RunResult(status="succeeded", final_text="未读到页面")
+        return RunResult(status="succeeded", final_text=answer)
 
     if hosted:
         monkeypatch.setenv("PICO_HOSTED_LOOP", "1")
@@ -328,17 +329,44 @@ async def test_fetch_failure_receipt(reads, monkeypatch, failed_page, hosted, st
         cfg = provider.ProviderConfig("deepseek", "test", "", "gpt-test")
         monkeypatch.setattr(pi_runtime, "resolve_provider", lambda: cfg)
         monkeypatch.setattr(pi_runtime, "_llm_client", lambda _: None)
-        fn = SimpleNamespace(name="web_fetch", arguments=json.dumps(args))
-        call = SimpleNamespace(id="fetch-1", function=fn)
+        fn = SimpleNamespace(name=tool, arguments=json.dumps(args))
+        call = SimpleNamespace(id="call-1", function=fn)
         messages = [
             SimpleNamespace(content="", tool_calls=[call]),
-            SimpleNamespace(content="未读到页面", tool_calls=[]),
+            SimpleNamespace(content=answer, tool_calls=[]),
         ]
         answers = [SimpleNamespace(choices=[SimpleNamespace(message=m)]) for m in messages]
         monkeypatch.setattr(pi_runtime, "call_once", AsyncMock(side_effect=answers))
     else:
         monkeypatch.setattr(runtime, "run_agent_runtime", true_pi)
 
+
+async def _assert_failure_events(tool, message, hosted, stream):
+    async with db.session_factory()() as session:
+        rows = (await session.scalars(select(db.EventRow).order_by(db.EventRow.seq))).all()
+    (result,) = [row for row in rows if row.type == "tool.result"]
+    assert result.payload["tool"] == tool
+    if stream:
+        (checkpoint,) = [row.payload for row in rows if row.type == "run.checkpoint"]
+        assert checkpoint["tool"] == tool
+        assert checkpoint["summary"] == ""
+    assert result.payload["ok"] is False
+    error = json.loads(result.payload["result"])
+    assert error["error"] == message
+    (source,) = [row for row in rows if row.type == "search.sources"]
+    assert source.seq > result.seq
+    if hosted:
+        assert source.payload["call_id"] == result.payload["call_id"] == "call-1"
+    for key, value in _sources(tool, message=message).items():
+        assert source.payload[key] == value
+    return error["code"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("hosted", [False, True])
+async def test_fetch_failure_receipt(reads, monkeypatch, failed_page, hosted, stream):
+    args, message, fetch = failed_page
+    _tool_turn(monkeypatch, hosted, "web_fetch", args, "未读到页面")
     reply = await _chat(stream=stream)
     frames = await _frames(reply) if stream else []
     hits = (frames[-1] if stream else reply)["pico_web_search"]
@@ -351,6 +379,50 @@ async def test_fetch_failure_receipt(reads, monkeypatch, failed_page, hosted, st
         content = "".join(frame["choices"][0]["delta"].get("content", "") for frame in frames)
         assert "读页未完成" in content
         assert "已读页" not in content
+    await _assert_failure_events("web_fetch", message, hosted, stream)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("hosted", [False, True])
+@pytest.mark.parametrize(
+    "tool,args",
+    [("web_search", {"query": "校历"}), ("web_fetch", {"url": "https://example.org/page"})],
+)
+async def test_unpriced_search_receipt(reads, monkeypatch, hosted, stream, tool, args):
+    card = channel_rates.load_rate_card()
+    priced = tuple(row for row in card.channels if row.kind != "search")
+    monkeypatch.setattr(channel_rates, "_CARD", replace(card, channels=priced))
+    _tool_turn(monkeypatch, hosted, tool, args, "没有查到")
+    reply = await _chat(stream=stream)
+    hits = ((await _frames(reply))[-1] if stream else reply)["pico_web_search"]
+    message = "这一档暂时用不了，请告诉学校管理员。"
+    assert hits["retrieved"] is False and hits["honest_miss"] is True
+    assert hits["sources"] == [] and hits["message"] == message
+    code = await _assert_failure_events(tool, message, hosted, stream)
+    assert code == "channel.unpriced"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_hosted_empty_after_fetch_failure(reads, monkeypatch, failed_page, stream):
+    args, message, _ = failed_page
+    _tool_turn(monkeypatch, True, "web_fetch", args, "")
+    reply = await _chat(stream=stream)
+    if stream:
+        frames = await _frames(reply)
+        assert [f["pico_error"]["code"] for f in frames if "pico_error" in f] == ["empty_output"]
+        assert "pico_web_search" not in frames[-1]
+    else:
+        assert isinstance(reply, JSONResponse), reply
+        assert reply.status_code == 502
+        assert json.loads(reply.body)["error"]["code"] == "empty_output"
+    assert not reads
+    await _assert_failure_events("web_fetch", message, True, stream)
+
+
+async def test_hosted_kb_failure_is_not_web(reads, monkeypatch):
+    _tool_turn(monkeypatch, True, "kb_search", {"query": ""}, "没有查到")
+    assert "pico_web_search" not in await _chat()
+    await _assert_failure_events("kb_search", "query must be a non-empty string", True, False)
 
 
 @pytest.mark.parametrize("entry", ["workbench.chat", "sidebar.lesson-chat"])
