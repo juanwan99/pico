@@ -11,7 +11,7 @@ import {
   acquireAccount, checkRoute, cleanReport, deepLinks, deleteCreated, hasRawKey,
   inputBlocked, matchesStyles, runChecks, styles, historyState, isReplyStream, newChatId, trackSubmission,
   checkRemoval, messagesReplaced, streamed, successfulSubmission, uploadName,
-  checkStyles, openChat, otherId, waitForRoute, watchPopups,
+  checkStyles, openChat, openOther, prepareCleanup, projects, waitForRoute, watchPopups, watchReply,
 } from './p-workbench-ui-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-ui-live.mjs', import.meta.url));
@@ -142,9 +142,9 @@ test('delete only created conversations, try both even when one fails', async ()
     deleted.push(id);
     return { ok: () => id !== 'bad', json: () => ({ conversationIds: [id] }) };
   } };
-  await deleteCreated(request, 'https://example.invalid', 'fake', new Set());
+  await deleteCreated(request, 'https://example.invalid', {}, new Set());
   assert.deepEqual(deleted, []);
-  await assert.rejects(deleteCreated(request, 'https://example.invalid', 'fake', new Set(['bad', 'copy'])));
+  await assert.rejects(deleteCreated(request, 'https://example.invalid', {}, new Set(['bad', 'copy'])));
   assert.deepEqual(deleted, ['bad', 'copy']);
 });
 
@@ -283,11 +283,11 @@ test('timeout stops only this task and waits for the final save before deletion'
       return json({ conversationIds: ['created'] });
     },
   };
-  await deleteCreated(request, base, 'fake', new Set(['created']));
+  await deleteCreated(request, base, {}, new Set(['created']));
   assert.deepEqual(calls, ['status', 'stop', 'status', 'status', 'delete']);
   calls.length = 0;
   request.get = () => ({ ok: () => false });
-  await assert.rejects(deleteCreated(request, base, 'fake', new Set(['created'])));
+  await assert.rejects(deleteCreated(request, base, {}, new Set(['created'])));
   assert.deepEqual(calls, []);
 });
 
@@ -329,14 +329,6 @@ for (const state of ['preserved', 'lost on render', 'missing from response']) {
     else await assert.rejects(switched, assert.AssertionError);
   });
 }
-
-test('first other row may still be generating, skip it and the current menu', async t => {
-  const page = await localPage(t, ['current', '', 'ready'].map(id =>
-    '<div data-testid="convo-item">' + (id
-      ? '<button data-testid="convo-menu-trigger" id="conversation-menu-' + id + '"></button>'
-      : '<svg class="animate-spin"></svg>') + '</div>').join(''));
-  assert.equal(await otherId(page.getByTestId('convo-item'), 'current'), 'ready');
-});
 
 test('files rail can render before navigation commits', async () => {
   let url = base + '/more/files';
@@ -393,4 +385,125 @@ test('transient menu and upload/delete toast keys survive dismissal and fail che
   assert.deepEqual(report.checks[0].rawPopupKeys, ['com_ui_duplicate', 'com_ui_upload_delay', 'com_ui_deleted']);
   assert.equal(report.checks[0].status, 'FAIL');
   assert.equal(report.exitCode, 1);
+});
+
+test('partial reply followed by either kind of aborted final fails', () => {
+  const delta = { event: 'on_message_delta', data: { delta: { content: { type: 'text', text: '鼠' } } } };
+  for (const flag of [{ aborted: true }, { responseMessage: { unfinished: true } }]) {
+    assert.ok(!streamed([delta, { final: true, ...flag }], true, '鼠'));
+  }
+});
+
+test('reply must render while submitting, including when all deltas share one frame', async t => {
+  const page = await localPage(t, '<div class="agent-turn"></div>');
+  for (const live of [true, false]) {
+    const watch = await watchReply(page);
+    await page.evaluate(() => {
+      document.body.insertAdjacentHTML('beforeend', '<button data-testid="stop-generation-button">停止</button>');
+    });
+    await page.evaluate(live => {
+      document.querySelector('.agent-turn').innerHTML =
+        '<div class="message-content submitting">' + (live ? '鼠、牛' : '') + '</div>';
+    }, live);
+    await page.evaluate(() => {
+      document.querySelector('button').remove();
+      document.querySelector('.agent-turn').innerHTML = '<div class="message-content">鼠、牛</div>';
+    });
+    assert.equal(await watch.evaluate(value => value.read()), live);
+    await watch.evaluate(value => value.close());
+  }
+});
+
+test('cleanup waits for browser refresh and uses the new authorization throughout', async () => {
+  const page = new EventEmitter();
+  const sent = [];
+  const capture = ({ headers }, body) => {
+    sent.push(headers.authorization);
+    return json(body);
+  };
+  page.request = {
+    get: (_, opts) => capture(opts, { active: false }),
+    delete: (_, opts) => capture(opts, { conversationIds: ['created'] }),
+  };
+  const cleanup = prepareCleanup(page, base, 'initial', new Set(['created']));
+  const request = { method: () => 'POST', url: () => base + '/api/auth/refresh' };
+  page.emit('request', request);
+  const done = cleanup();
+  page.emit('response', {
+    request: () => request, ok: () => true, text: async () => JSON.stringify({ token: 'renewed' }),
+  });
+  await done;
+  assert.deepEqual(sent, ['Bearer renewed', 'Bearer renewed']);
+  assert.equal(page.listenerCount('response'), 0);
+});
+
+test('generating conversations are clickable even when no other menu exists', async t => {
+  const page = await localPage(t, `
+    <div class="message-render" id="old"></div>
+    <div data-testid="convo-item"><div aria-current="page"><span data-testid="convo-title">当前</span></div>
+      <button data-testid="convo-menu-trigger" id="conversation-menu-old"></button></div>
+    <div data-testid="convo-item"><span data-testid="convo-title">生成中</span><svg class="animate-spin"></svg></div>`);
+  await page.route('**/api/messages/live', route => route.fulfill({ json: [{ messageId: 'u' }] }));
+  await page.route('**/api/agents/chat/status/live', route => route.fulfill({
+    json: { active: true, resumeState: { responseMessageId: 'pending' } },
+  }));
+  await page.evaluate(() => {
+    document.querySelectorAll('[data-testid=convo-title]')[1].onclick = async () => {
+      history.pushState({}, '', '/c/live');
+      await fetch('/api/messages/live');
+      await fetch('/api/agents/chat/status/live');
+      document.querySelector('.message-render').outerHTML =
+        '<div class="message-render" id="u"></div><div class="message-render" id="pending"></div>';
+    };
+  });
+  await openOther(page, base, page.getByTestId('convo-item'));
+  assert.equal(page.url(), base + '/c/live');
+});
+
+test('switching out rejects messages from a third conversation even at the correct URL', async t => {
+  const page = await localPage(t, '<div class="message-render" id="old"></div>');
+  await page.route('**/api/messages/target', route => route.fulfill({ json: [{ messageId: 'right' }] }));
+  const click = () => page.evaluate(async () => {
+    history.pushState({}, '', '/c/target');
+    await fetch('/api/messages/target');
+    document.querySelector('.message-render').id = 'third';
+  });
+  await assert.rejects(openChat(page, base, 'target', click), assert.AssertionError);
+});
+
+test('empty project view requires successful empty page query, not sidebar data', async t => {
+  const page = await localPage(t, '<button aria-label="全部项目">全部项目</button><main data-testid="projects-view"></main>');
+  let result;
+  await page.route('**/api/projects?*', route => route.fulfill(
+    route.request().url().includes('limit=') ? { json: { projects: [] } } : result));
+  await page.evaluate(() => {
+    document.querySelector('button').onclick = async () => {
+      const url = '/api/projects?sortBy=lastConversationAt&sortDirection=desc';
+      await fetch(url + '&limit=25');
+      await fetch(url);
+      document.querySelector('main').innerHTML = '<p>还没有项目</p>';
+    };
+  });
+  for (result of [{ json: { projects: [] } }, { status: 500, json: {} }, { json: { projects: [{ name: '已有' }] } }]) {
+    await page.evaluate(() => document.querySelector('main').replaceChildren());
+    const row = {};
+    if (result.json.projects?.length === 0) {
+      await projects(page, row);
+      assert.equal(row.projects, 'empty');
+    } else {
+      await assert.rejects(projects(page, row), assert.AssertionError);
+    }
+  }
+});
+
+test('transient generation controls expose title, aria-label and text, but hidden labels do not count', async t => {
+  const page = await localPage(t, '<button hidden title="com_hidden">隐藏</button>');
+  const copy = {};
+  await watchPopups(page, copy);
+  await page.evaluate(() => document.body.insertAdjacentHTML('beforeend',
+    '<button data-testid="stop-generation-button" title="com_ui_stop">停止</button>'));
+  await page.evaluate(() => document.body.lastChild.setAttribute('aria-label', 'com_nav_stop_generating'));
+  await page.evaluate(() => document.body.lastChild.textContent = 'com_ui_generating');
+  await page.evaluate(() => document.body.lastChild.remove());
+  assert.deepEqual(copy.rawPopupKeys.sort(), ['com_nav_stop_generating', 'com_ui_generating', 'com_ui_stop']);
 });

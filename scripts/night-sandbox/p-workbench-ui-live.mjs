@@ -8,6 +8,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
+import { createAuthSync } from './p-1464-open-url-live.mjs';
 import { sanitizeHar } from '../pico_deep_eval_browser_lib.mjs';
 import {
   ROOT, eduPassword, ensureDir, gotoRetry, loadPlaywright, loginWithEdu, messageInput, observeSse, shot, writeJson,
@@ -110,15 +111,24 @@ export async function watchPopups(page, copy) {
   const observe = source => {
     const keys = new RegExp(source, 'gi');
     const seen = new Set();
-    new MutationObserver(() => {
-      for (const popup of document.querySelectorAll('[role="menu"], .toast-root')) {
-        if (!popup.checkVisibility()) continue;
-        for (const key of popup.innerText.match(keys) ?? []) {
-          if (!seen.has(key)) window.recordPopupKey(key);
-          seen.add(key);
-        }
+    const scan = () => {
+      if (!document.body) return;
+      const text = [document.body.innerText];
+      for (const el of document.querySelectorAll('[title], [aria-label], :placeholder-shown')) {
+        if (!el.checkVisibility({ visibilityProperty: true })) continue;
+        text.push(el.getAttribute('title'), el.getAttribute('aria-label'));
+        if (el.matches(':placeholder-shown')) text.push(el.placeholder);
       }
-    }).observe(document, { childList: true, characterData: true, subtree: true });
+      for (const key of text.join('\n').match(keys) ?? []) {
+        if (!seen.has(key)) window.recordPopupKey(key);
+        seen.add(key);
+      }
+    };
+    new MutationObserver(scan).observe(document, {
+      childList: true, characterData: true, subtree: true,
+      attributeFilter: ['title', 'aria-label', 'placeholder', 'hidden', 'class', 'style'],
+    });
+    scan();
   };
   await page.addInitScript(observe, rawKey.source);
   await page.evaluate(observe, rawKey.source);
@@ -201,8 +211,21 @@ export async function runChecks(actions, capture, cleanup, errors = []) {
   return report;
 }
 
-export async function deleteCreated(request, base, token, ids) {
-  const headers = { authorization: 'Bearer ' + token };
+export function prepareCleanup(page, base, token, ids) {
+  const initial = 'Bearer ' + token;
+  const headers = { authorization: initial };
+  const auth = createAuthSync(page, base, headers);
+  return async () => {
+    try {
+      if (ids.size) await auth.refreshHeaders(initial);
+      await deleteCreated(page.request, base, headers, ids);
+    } finally {
+      auth.dispose();
+    }
+  };
+}
+
+export async function deleteCreated(request, base, headers, ids) {
   const get = async url => {
     const response = await request.get(base + url, { headers });
     assert.ok(response.ok());
@@ -305,13 +328,23 @@ async function composer(page, row, capture) {
   assert.ok(inputBlocked(message, row.submissions));
 }
 
-async function projects(page, row, capture) {
-  await page.locator('button[aria-label="全部项目"]').click();
+export async function projects(page, row, capture) {
+  // ProjectsSection uses the same endpoint with limit=25. ProjectsView omits limit.
+  const [response] = await Promise.all([
+    page.waitForResponse(res => {
+      const { pathname, searchParams } = new URL(res.url());
+      return res.request().method() === 'GET' && pathname === '/api/projects' &&
+        searchParams.get('sortBy') === 'lastConversationAt' && !searchParams.has('limit');
+    }),
+    page.locator('button[aria-label="全部项目"]').click(),
+  ]);
+  assert.ok(response.ok());
   const list = page.getByTestId('projects-view');
   const open = list.getByRole('button', { name: /^打开项目 / }).first();
   const empty = list.getByText('还没有项目', { exact: true });
   await open.or(empty).waitFor();
   if (await empty.isVisible()) {
+    assert.deepEqual((await response.json()).projects, []);
     row.projects = 'empty';
     return;
   }
@@ -395,9 +428,28 @@ export async function successfulSubmission(page, click, created) {
   }
 }
 
-export function streamed(events, sawStop, answer) {
+export function watchReply(page) {
+  return page.evaluateHandle(() => {
+    let sawStop = false, sawText = false;
+    const observer = new MutationObserver(() => {
+      sawStop ||= !!document.querySelector('[data-testid="stop-generation-button"]')
+        ?.checkVisibility({ visibilityProperty: true });
+      // TextPart marks a live reply as submitting. All deltas may paint in one frame.
+      sawText ||= Array.from(document.querySelectorAll('.agent-turn .message-content.submitting'))
+        .some(el => el.checkVisibility({ visibilityProperty: true }) && el.innerText.trim());
+      if (sawStop && sawText) observer.disconnect();
+    });
+    observer.observe(document.body, {
+      childList: true, subtree: true, characterData: true, attributeFilter: ['class'],
+    });
+    return { read: () => sawStop && sawText, close: () => observer.disconnect() };
+  });
+}
+
+export function streamed(events, sawLiveReply, answer) {
   const end = events.findIndex(event => event.final === true);
-  return sawStop && !!answer.trim() && end > 0 &&
+  return sawLiveReply && !!answer.trim() && end > 0 &&
+    events[end].aborted !== true && events[end].responseMessage?.unfinished !== true &&
     events.slice(0, end).some(event => event.event === 'on_message_delta' &&
       [event.data?.delta?.content].flat().some(part => part?.type === 'text' && part.text));
 }
@@ -410,35 +462,64 @@ export function messagesReplaced(previous, ids = Array.from(
 
 const messageIds = page => page.locator('.message-render').evaluateAll(nodes => nodes.map(n => n.id));
 
+async function checkRenderedMessages(page, previous, messages, statuses, id) {
+  await page.waitForFunction(messagesReplaced, previous);
+  const rendered = await messageIds(page);
+  const target = new Set(messages.map(message => message.messageId));
+  // useResumeOnLoad can render a live turn that isn't in the saved list yet.
+  const status = statuses?.get(id);
+  if (status?.ok()) {
+    const { active, resumeState } = await status.json();
+    if (active && resumeState) {
+      target.add(resumeState.userMessage?.messageId);
+      target.add(resumeState.responseMessageId);
+    }
+  }
+  assert.ok(rendered.length && rendered.every(messageId => target.has(messageId)));
+}
+
 async function baseline(page) {
   await page.locator('.user-turn').filter({ hasText: prompt }).first().waitFor();
   return { ids: await messageIds(page), answers: await page.locator('.agent-turn .message-content').allInnerTexts() };
 }
 
-export async function otherId(items, current) {
-  const menu = items.locator(
-    '[data-testid="convo-menu-trigger"]:not([id="conversation-menu-' + current + '"])',
-  ).first();
-  return (await menu.getAttribute('id')).slice('conversation-menu-'.length);
+export async function openOther(page, base, items) {
+  const title = items.filter({ hasNot: page.locator('[aria-current="page"]') })
+    .getByTestId('convo-title').first();
+  await openChat(page, base, null, () => title.click());
 }
 
 export async function openChat(page, base, id, click, original) {
   const previous = await messageIds(page);
-  const [request] = await Promise.all([
-    page.waitForRequest(req => req.method() === 'GET' && req.url() === base + '/api/messages/' + id),
-    click(),
-  ]);
-  const response = await request.response();
-  assert.ok(response?.ok());
-  const messages = await response.json();
-  await page.waitForURL(base + '/c/' + id);
-  // React Query reconciles the warm cache after the body arrives.
-  await page.evaluate(() => new Promise(resolve =>
-    requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  await page.waitForFunction(messagesReplaced, previous);
-  if (original) {
-    assert.ok(original.ids.every(id => messages.some(message => message.messageId === id)));
-    assert.deepEqual(await baseline(page), original);
+  const from = page.url();
+  const statuses = new Map();
+  const prefix = base + '/api/agents/chat/status/';
+  const remember = res => {
+    if (res.url().startsWith(prefix)) statuses.set(res.url().slice(prefix.length), res);
+  };
+  page.on('response', remember);
+  try {
+    // A generating row has no menu ID. Match the click's request to the new route.
+    const navigation = page.waitForURL(url => url.origin === base && url.href !== from &&
+      (id ? url.pathname === '/c/' + id : /^\/c\/[^/]+$/.test(url.pathname)))
+      .then(() => new URL(page.url()).pathname.slice(3));
+    const [request, targetId] = await Promise.all([
+      page.waitForRequest(async req => {
+        if (req.method() !== 'GET' || !req.url().startsWith(base + '/api/messages/')) return false;
+        return req.url() === base + '/api/messages/' + await navigation;
+      }),
+      navigation, click(),
+    ]);
+    const response = await request.response();
+    assert.ok(response?.ok());
+    const messages = await response.json();
+    // React Query reconciles the warm cache after the body arrives.
+    await page.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await checkRenderedMessages(page, previous, messages, statuses, targetId);
+    if (original) assert.deepEqual(await baseline(page), original);
+  } finally {
+    page.off('response', remember);
   }
 }
 
@@ -464,8 +545,8 @@ async function workbench(page, base, out, token, errors) {
   const toggle = page.getByTestId('result-panel-toggle');
   const reply = page.locator('.agent-turn .message-content').filter({ hasText: /\S/ }).last();
   let before, current;
-  const switchTo = (id, original) => openChat(page, base, id,
-    () => byId(id).getByTestId('convo-title').click(), original);
+  const returnToCurrent = original => openChat(page, base, current,
+    () => byId(current).getByTestId('convo-title').click(), original);
 
   const actions = {
     async home() {
@@ -502,18 +583,9 @@ async function workbench(page, base, out, token, errors) {
       await page.getByTestId('new-chat-button').click();
       await page.locator(homeInput).fill(prompt);
       const monitor = await observeSse(page, base);
-      let stop;
+      let live;
       try {
-        // Start before clicking: a short reply can finish before Playwright reads the POST body.
-        stop = await page.evaluateHandle(() => {
-          let seen = false;
-          const observer = new MutationObserver(() => {
-            seen = !!document.querySelector('[data-testid="stop-generation-button"]')?.checkVisibility();
-            if (seen) observer.disconnect();
-          });
-          observer.observe(document.body, { childList: true, subtree: true });
-          return { read: () => seen, close: () => observer.disconnect() };
-        });
+        live = await watchReply(page);
         current = await successfulSubmission(page, () => page.getByTestId('send-button').click(), created);
         row.step = 'stream';
         await page.waitForURL(base + '/c/' + current);
@@ -523,9 +595,9 @@ async function workbench(page, base, out, token, errors) {
         await page.getByTestId('task-stop-button').waitFor({ state: 'hidden' });
         await page.getByTestId('task-run-bar').getByText(/^已完成/).waitFor();
         const events = await monitor.events((url, type) => isReplyStream(url, type, current));
-        assert.ok(streamed(events, await stop.evaluate(value => value.read()), await reply.innerText()));
+        assert.ok(streamed(events, await live.evaluate(value => value.read()), await reply.innerText()));
       } finally {
-        await Promise.all([monitor.close(), stop?.evaluate(value => value.close())]);
+        await Promise.all([monitor.close(), live?.evaluate(value => value.close())]);
       }
     },
     chatHeader: () => page.getByTestId('chat-header-column').waitFor(),
@@ -539,8 +611,8 @@ async function workbench(page, base, out, token, errors) {
         return;
       }
       const original = await baseline(page);
-      await switchTo(await otherId(items, current));
-      await switchTo(current, original);
+      await openOther(page, base, items);
+      await returnToCurrent(original);
     },
     async reset(row) {
       assert.ok(current);
@@ -554,15 +626,15 @@ async function workbench(page, base, out, token, errors) {
         await capture(row.menu);
         const response = await clickedResponse(page, 'POST', /^\/api\/convos\/duplicate$/, () =>
           page.getByRole('menuitem', { name: '复制', exact: true }).click());
-        const { conversation } = await response.json();
+        const { conversation, messages } = await response.json();
         const id = conversation.conversationId;
         assert.ok(id && id !== current);
         created.add(id);
         await page.waitForURL(base + '/c/' + id);
-        await page.waitForFunction(messagesReplaced, original.ids);
+        await checkRenderedMessages(page, original.ids, messages);
         await byId(id).locator('[aria-current="page"]').waitFor();
       } else {
-        await switchTo(await otherId(items, current));
+        await openOther(page, base, items);
       }
       row.step = 'open';
       await page.locator('.message-render').first().waitFor();
@@ -572,7 +644,7 @@ async function workbench(page, base, out, token, errors) {
       row.expanded = 'expanded.png';
       await capture(row.expanded);
       row.step = 'reset';
-      await switchTo(current, original);
+      await returnToCurrent(original);
       await toggle.waitFor();
       assert.ok(!await panel.isVisible());
     },
@@ -582,8 +654,7 @@ async function workbench(page, base, out, token, errors) {
       Object.assign(row, copy);
     },
   };
-  return runChecks(actions, capture,
-    () => deleteCreated(page.request, base, token, created), errors);
+  return runChecks(actions, capture, prepareCleanup(page, base, token, created), errors);
 }
 
 async function main() {
