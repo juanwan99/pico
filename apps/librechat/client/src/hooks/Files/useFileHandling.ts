@@ -17,7 +17,7 @@ import type { EModelEndpoint, TEndpointsConfig, TError } from 'librechat-data-pr
 import type { TConversation } from 'librechat-data-provider';
 import type { ExtendedFile, FileSetter } from '~/common';
 import { logger, validateFiles, cachePreview, getCachedPreview, removePreviewEntry } from '~/utils';
-import { applyPicoUploadForm, shouldShortCircuitAgentUpload } from '~/utils/picoUploadForm';
+import { picoFileHandling } from '~/hooks/Pico/picoFileHandling';
 import { useGetFileConfig, useUploadFileMutation } from '~/data-provider';
 import useLocalize, { TranslationKeys } from '~/hooks/useLocalize';
 import { useDelayedUploadToast } from './useDelayedUploadToast';
@@ -45,7 +45,11 @@ export type FileHandlingState = {
 
 const noop = () => {};
 
-const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: FileHandlingState) => {
+const useFileHandlingCore = (
+  params: UseFileHandling | undefined,
+  fileState: FileHandlingState,
+  upload?: typeof picoFileHandling,
+) => {
   const localize = useLocalize();
   const queryClient = useQueryClient();
   const { showToast } = useToastContext();
@@ -120,7 +124,7 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
     {
       onSuccess: (data, formData) => {
         clearUploadTimer(data.temp_file_id);
-        if (shouldShortCircuitAgentUpload(agent_id, formData)) {
+        if (upload ? upload.shouldShortCircuitAgentUpload(agent_id, formData) : agent_id) {
           queryClient.refetchQueries([QueryKeys.agent, agent_id]);
           return;
         }
@@ -225,7 +229,7 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
       }
     }
 
-    applyPicoUploadForm(formData, {
+    upload?.applyUploadForm(formData, {
       isConversationUpload,
       conversationId: conversation?.conversationId,
       isTemporary,
@@ -234,6 +238,9 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
     });
 
     if (!isAssistantsEndpoint(endpointType ?? endpoint)) {
+      if (!upload && !agent_id) {
+        formData.append('message_file', 'true');
+      }
       const tool_resource = extendedFile.tool_resource;
       if (tool_resource != null) {
         formData.append('tool_resource', tool_resource);
@@ -333,7 +340,7 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
         const initialExtendedFile: ExtendedFile = {
           file_id,
           file: originalFile,
-          filename: originalFile.name,
+          ...upload?.initialFile(originalFile),
           type: originalFile.type,
           preview: initialPreview,
           progress: 0.1, // Show as processing
@@ -486,17 +493,12 @@ const useFileHandlingCore = (params: UseFileHandling | undefined, fileState: Fil
 export const useFileHandlingNoChatContext = (
   params: UseFileHandling | undefined,
   fileState: FileHandlingState,
-) => useFileHandlingCore(params, fileState);
+) => useFileHandlingCore(params, fileState, picoFileHandling);
 
-const useFileHandling = (params?: UseFileHandling) => {
-  const { files, setFiles, setFilesLoading, conversation } = useChatContext();
+export const usePicoFileHandling = (params?: UseFileHandling) =>
+  useFileHandlingNoChatContext(params, useChatContext());
 
-  return useFileHandlingCore(params, {
-    files,
-    setFiles,
-    conversation,
-    setFilesLoading,
-  });
-};
+export const useFileHandling = (params?: UseFileHandling) =>
+  useFileHandlingCore(params, useChatContext());
 
 export default useFileHandling;
