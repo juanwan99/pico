@@ -43,7 +43,8 @@ import { useAutoSave } from './useAutoSave';
 let mockStreamStatus: { data?: { active: boolean }; isFetching: boolean };
 let mockSubmittedFiles: { file_id: string }[] | undefined;
 let mockResumeId: string | undefined;
-let mockRunEnd: { conversationId: string } | null;
+let mockRequestId: string | undefined;
+let mockRunEnd: { conversationId: string; outcome?: string } | null;
 const mockGetMessages = jest.fn();
 const mockSetValue = jest.fn();
 const mockGetDraft = getDraft as jest.Mock;
@@ -57,6 +58,7 @@ const makeTextAreaRef = (value = '') =>
 beforeEach(() => {
   mockStreamStatus = { isFetching: true };
   mockRunEnd = null;
+  mockRequestId = undefined;
   mockResumeId = undefined;
   mockSubmittedFiles = undefined;
   (useRecoilValue as jest.Mock).mockImplementation((atom) => {
@@ -67,6 +69,7 @@ beforeEach(() => {
     if (atom === 'submission' && mockSubmittedFiles) {
       return { conversation: { conversationId: 'chat-a' }, userMessage: { files: mockSubmittedFiles } };
     }
+    if (atom === 'submission' && mockRequestId) return { clientRequestId: mockRequestId };
     if (atom === store.saveDrafts) return true;
     return undefined;
   });
@@ -312,6 +315,7 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
   beforeEach(() => {
     Object.assign(global, { TextEncoder, TextDecoder });
     mockGetMessages.mockReset();
+    mockRequestId = 'request-a';
     sessionStorage.setItem('pico:pendingConvo', 'pending_first');
     mockGetDraft.mockImplementation(drafts.getDraft);
     mockSetDraft.mockImplementation(drafts.setDraft);
@@ -379,6 +383,94 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       current: () => textarea.value,
     };
   }
+
+  it.each(['', '留给下一条'])('respects the SSE early abort draft (next=%s)', (next) => {
+    const tab = openTab('chat-a');
+    const question = '这条提问还没收到回复';
+    tab.type(question);
+    tab.send();
+    if (next) tab.type(next);
+    drafts.clearAllDrafts('chat-a');
+    drafts.setDraft({ id: 'chat-a', value: question });
+    mockRunEnd = { conversationId: 'chat-a', outcome: 'aborted' };
+    tab.show('chat-a', false);
+    expect(tab.current()).toBe(next || question);
+    expect(drafts.getDraft('chat-a')).toBe(next || question);
+  });
+
+  it('does not carry a submitted first draft through a reload of /c/new into B', () => {
+    jest.useFakeTimers();
+    try {
+      const first = openTab(Constants.NEW_CONVO);
+      first.send();
+      first.type('只属于甲的下一条');
+      act(() => jest.advanceTimersByTime(30));
+      first.unmount();
+
+      mockRequestId = undefined;
+      const second = openTab(Constants.NEW_CONVO);
+      expect(second.current()).toBe('');
+      mockRequestId = 'request-b';
+      second.send();
+      mockGetMessages.mockReturnValue([{ conversationId: 'chat-b' }]);
+      second.show('chat-b', false);
+      expect(second.current()).toBe('');
+      expect(drafts.getDraft('chat-b')).toBe('');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('does not move A into a new first submission on the same /c/new page', () => {
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.send();
+    tab.type('只属于甲的下一条');
+    mockRequestId = undefined;
+    tab.show(Constants.NEW_CONVO, false);
+    expect(tab.current()).toBe('');
+    mockRequestId = 'request-b';
+    tab.send();
+    mockGetMessages.mockReturnValue([{ conversationId: 'chat-b' }]);
+    tab.show('chat-b', false);
+    expect(drafts.getDraft('chat-b')).toBe('');
+  });
+
+  it('does not persist a slash typed during an ordinary send on completion', () => {
+    const tab = openTab('chat-a');
+    tab.send();
+    tab.type('/');
+    tab.finish();
+    expect(drafts.getDraft('chat-a')).toBe('');
+  });
+
+  it('keeps a protected single character when navigating away from a continued run', () => {
+    const tab = openTab('chat-a');
+    tab.type('问');
+    tab.continue();
+    tab.show('chat-b', false);
+    tab.show('chat-a', false);
+    expect(tab.current()).toBe('问');
+  });
+
+  it('drops a lone slash when switching idle conversations', () => {
+    const tab = openTab('chat-a');
+    tab.type('/');
+    tab.show('chat-b', false);
+    tab.show('chat-a', false);
+    expect(tab.current()).toBe('');
+  });
+
+  it('preserves a single character across continue and reconnect', () => {
+    const tab = openTab('chat-a');
+    tab.type('问');
+    tab.continue();
+    tab.unmount();
+    const resumed = openTab('chat-a');
+    resumed.show('chat-a', true);
+    resumed.finish();
+    expect(resumed.current()).toBe('问');
+    expect(drafts.getDraft('chat-a')).toBe('问');
+  });
 
   it('restores continue text on reload and completion', () => {
     const first = openTab('chat-a');

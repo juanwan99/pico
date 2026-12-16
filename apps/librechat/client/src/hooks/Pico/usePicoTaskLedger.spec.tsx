@@ -143,6 +143,13 @@ describe('workbench Chinese progress (T-AGENT-FACE-V1)', () => {
     ).toBe('在等你选');
   });
 
+  it('switches from waiting to cloud running while the local stream is still open', () => {
+    expect(computeRunStatusLabel(null, true, [])).toBe('等待回复');
+    expect(computeRunStatusLabel({ id: 'r2', task_id: 't1', status: 'running' }, true, [])).toBe(
+      '云端运行中（关闭页面不中断）',
+    );
+  });
+
   it('labels an active run parked on ask_user, not 云端继续中', () => {
     const events = [
       {

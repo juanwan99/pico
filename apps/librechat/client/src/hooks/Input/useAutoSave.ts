@@ -7,7 +7,6 @@ import { LocalStorageKeys, Constants } from 'librechat-data-provider';
 import type { TFile } from 'librechat-data-provider';
 import type { ExtendedFile } from '~/common';
 import { encodeBase64, getDraft, isAskAnswerDraftId, setDraft } from '~/utils';
-import { peekPendingConvoId } from '~/utils/picoPendingConvo';
 import { getMessagesConversationId } from '~/hooks/Chat/cache';
 import { useChatContext, useChatFormContext } from '~/Providers';
 import { useGetFiles, useStreamStatus } from '~/data-provider';
@@ -40,6 +39,7 @@ export const useAutoSave = ({
   const { getMessages, index } = useChatContext();
   const { showToast } = useToastContext();
   const saveDrafts = useRecoilValue<boolean>(store.saveDrafts);
+  const submission = useRecoilValue(store.submissionByIndex(index));
   const runEnd = useRecoilValue(store.runEndByIndex(index));
   // Observe the status fetched by useResumeOnLoad without starting a second request.
   const status = useStreamStatus(_conversationId ?? undefined, false);
@@ -49,7 +49,8 @@ export const useAutoSave = ({
     pendingOwner.current === _conversationId ||
     (pendingOwner.current === Constants.NEW_CONVO &&
       getMessagesConversationId(getMessages(Constants.NEW_CONVO) ?? []) === _conversationId);
-  const owner = _conversationId === Constants.NEW_CONVO ? peekPendingConvoId() : _conversationId;
+  // A reload of /c/new has no submission and cannot reopen the previous first turn.
+  const owner = _conversationId === Constants.NEW_CONVO ? submission?.clientRequestId : _conversationId;
   const pendingId = owner ? `${Constants.PENDING_CONVO}:${owner}` : null;
   // Navigation drops isSubmitting too. Only a run-end event settles a live stream.
   // On return, open the scoped draft first, then migrate it if the job ended offline.
@@ -129,18 +130,28 @@ export const useAutoSave = ({
     // submitMessage resets the form on a regular send. Continue restores its
     // text and useQueueDrain calls ask directly. Only move what is still typed.
     const entering = isSubmitting && textId === pendingId && currentTextId === _conversationId;
-    const leaving = !draftId && (onPending || sameOwner) &&
-      currentTextId?.startsWith(`${Constants.PENDING_CONVO}:`);
+    const wasPending = currentTextId?.startsWith(`${Constants.PENDING_CONVO}:`);
+    // Only the same submission or its confirmed real id can receive the draft.
+    const leaving = !draftId && wasPending &&
+      (onPending || (sameOwner && _conversationId !== Constants.NEW_CONVO));
     try {
       if (currentTextId) {
-        const value = entering || leaving ? getValues('text') : textAreaRef?.current?.value;
-        const id = entering || leaving ? textId : currentTextId;
-        if (value?.length === 1) {
+        const moving = entering || leaving;
+        const value = moving ? getValues('text') : textAreaRef?.current?.value;
+        const id = moving ? textId : currentTextId;
+        if (leaving && !value && runEnd?.conversationId === textId) {
+          // SSE clears the draft at completion, then restores the question on early abort.
+          setValue('text', getDraft(textId) ?? '');
+        } else if (
+          value?.length === 1 &&
+          (entering || (wasPending && getDraft(currentTextId) === value))
+        ) {
+          // Carry only a character already staged when continue or queue drain started.
           localStorage.setItem(LocalStorageKeys.TEXT_DRAFT + id, encodeBase64(value));
         } else {
           setDraft({ id, value });
         }
-        if (entering || leaving) {
+        if (moving) {
           localStorage.removeItem(LocalStorageKeys.TEXT_DRAFT + currentTextId);
         }
       }
@@ -154,7 +165,7 @@ export const useAutoSave = ({
     setCurrentTextId(textId);
   }, [
     textId, currentTextId, _conversationId, isSubmitting, pendingId, draftId,
-    onPending, sameOwner, getValues, setValue, textAreaRef, saveDrafts, showToast,
+    onPending, sameOwner, runEnd, getValues, setValue, textAreaRef, saveDrafts, showToast,
   ]);
 
   // Queue/steer resets the form without a DOM input event.

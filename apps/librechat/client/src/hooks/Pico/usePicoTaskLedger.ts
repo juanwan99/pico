@@ -628,6 +628,11 @@ export function computeRunStatusLabel(
   if (liveAskEvent(events) && (isActiveRun(run) || isSubmitting)) {
     return '在等你选';
   }
+  if (isActiveRun(run)) {
+    const runtime = runtimeHint(events);
+    // Durable default: ledger is source of truth after reload / tab close.
+    return runtime ? `云端运行中 · ${runtime}` : '云端运行中（关闭页面不中断）';
+  }
   if (isSubmitting) {
     return '等待回复';
   }
@@ -636,11 +641,6 @@ export function computeRunStatusLabel(
       return '已完成';
     }
     return null;
-  }
-  if (isActiveRun(run)) {
-    const runtime = runtimeHint(events);
-    // Durable default: ledger is source of truth after reload / tab close.
-    return runtime ? `云端运行中 · ${runtime}` : '云端运行中（关闭页面不中断）';
   }
   return run.status;
 }

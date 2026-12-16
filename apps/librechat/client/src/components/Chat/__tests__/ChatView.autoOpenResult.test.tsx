@@ -2,7 +2,9 @@ import { render, screen } from '@testing-library/react';
 import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
 import type { PicoArtifact, PicoRunEvent } from '~/data-provider/pico/api';
+import { ensurePendingConvoId, peekPendingConvoId } from '~/utils/picoPendingConvo';
 
+let mockSubmission: { clientRequestId: string; conversation: { conversationId: null } } | null;
 let mockRouteConvoId: string | undefined = Constants.NEW_CONVO;
 let mockChatConvoId: string | undefined;
 let mockMessages: TMessage[] = [];
@@ -17,7 +19,8 @@ jest.mock('react-router-dom', () => ({
 }));
 
 jest.mock('recoil', () => ({
-  useRecoilValue: (key: string) => key === 'isSubmittingFamily' && mockSubmitting,
+  useRecoilValue: (key: string) =>
+    key === 'submissionByIndex' ? mockSubmission : key === 'isSubmittingFamily' && mockSubmitting,
 }));
 
 jest.mock('react-hook-form', () => ({
@@ -157,6 +160,8 @@ describe('ChatView auto-open result panel (#1495)', () => {
     mockMessages = [];
     mockLedgerEvents = [];
     mockLedgerArtifacts = [];
+    sessionStorage.clear();
+    mockSubmission = null;
     mockCompact = false;
     mockSubmitting = false;
     Object.defineProperty(window, 'matchMedia', {
@@ -167,6 +172,32 @@ describe('ChatView auto-open result panel (#1495)', () => {
         removeEventListener: jest.fn(),
       })),
     });
+  });
+
+  it('retires a submitted pending id before reloading /c/new without an assigned id', () => {
+    sessionStorage.setItem('pico:pendingConvo', 'pending_first');
+    mockSubmission = { clientRequestId: 'request-a', conversation: { conversationId: null } };
+    mockSubmitting = true;
+    mockMessages = [{ ...userTurn, conversationId: null }];
+    const view = render(<ChatView />);
+    view.unmount();
+    expect(ensurePendingConvoId()).not.toBe('pending_first');
+    expect(sessionStorage.getItem('pico:rebindTo')).toBeNull();
+  });
+
+  it('rebinds only the id of the submitted first turn when its real id arrives', () => {
+    sessionStorage.setItem('pico:pendingConvo', 'pending_first');
+    mockSubmission = { clientRequestId: 'request-a', conversation: { conversationId: null } };
+    mockSubmitting = true;
+    mockMessages = [{ ...userTurn, conversationId: null }];
+    const view = render(<ChatView />);
+    sessionStorage.setItem('pico:pendingConvo', 'pending_next');
+    mockMessages = [userTurn];
+    mockChatConvoId = userTurn.conversationId!;
+    view.rerender(<ChatView index={0} />);
+    expect(sessionStorage.getItem('pico:rebindFrom')).toBe('pending_first');
+    expect(sessionStorage.getItem('pico:rebindTo')).toBe(userTurn.conversationId);
+    expect(peekPendingConvoId()).toBe('pending_next');
   });
 
   it.each([true, false])('isolates text with autosave off (ChatForm remount=%s)', (remount) => {

@@ -188,7 +188,10 @@ function TaskRunBar({
         </>
       ) : canCancel ? (
         <>
-          <RunLoadingIndicator className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]" />
+          <RunLoadingIndicator
+            label={completedLabel ? undefined : statusLabel ?? undefined}
+            className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]"
+          />
           <button
             type="button"
             data-testid="task-stop-button"

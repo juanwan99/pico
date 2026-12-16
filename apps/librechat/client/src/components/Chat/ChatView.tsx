@@ -30,7 +30,7 @@ import Header from './Header';
 import { cn } from '~/utils';
 import store from '~/store';
 import { getMessagesConversationId } from '~/hooks/Chat/cache';
-import { markPendingRebind } from '~/utils/picoPendingConvo';
+import { discardPendingConvo, markPendingRebind, peekPendingConvoId } from '~/utils/picoPendingConvo';
 import { usePicoChatViewState } from '~/hooks/Pico/usePicoChatViewState';
 import { PicoRunStepsContext } from '~/hooks/Pico/PicoRunStepsContext';
 import { PointsMeterProvider } from '~/hooks/Pico/usePointsMeter';
@@ -88,6 +88,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
   const liveId = chatHelpers.conversation?.conversationId ?? Constants.NEW_CONVO;
   const saveDrafts = useRecoilValue(store.saveDrafts);
   const previousChat = useRef(liveId);
+  const firstTurn = useRef<{ requestId: string; pending: string | null } | null>(null);
 
   // ChatForm can unmount while sidebar navigation clears the /c/new cache.
   // Only a created event in that cache links the old composer to a new id.
@@ -95,8 +96,17 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
     const previous = previousChat.current;
     previousChat.current = liveId;
     const assigned = getMessagesConversationId(chatHelpers.getMessages(Constants.NEW_CONVO) ?? []);
-    if (rootSubmission && !rootSubmission.conversation?.conversationId && assigned === liveId) {
-      markPendingRebind(liveId);
+    // Reserve the draft id for this accepted submission, even before its created event.
+    const requestId = !rootSubmission?.conversation?.conversationId
+      ? rootSubmission?.clientRequestId
+      : undefined;
+    if (requestId && firstTurn.current?.requestId !== requestId) {
+      firstTurn.current = { requestId, pending: peekPendingConvoId() };
+      discardPendingConvo();
+    }
+    if (requestId && firstTurn.current?.pending && assigned === liveId) {
+      markPendingRebind(liveId, firstTurn.current.pending);
+      firstTurn.current.pending = null;
     }
     if (saveDrafts || previous === liveId ||
         (previous === Constants.NEW_CONVO && assigned === liveId)) {

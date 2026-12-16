@@ -101,6 +101,27 @@ describe('TaskRunBar parked ask', () => {
     expect(screen.getByTestId('task-stop-button')).toBeInTheDocument();
   });
 
+  it('shows the cloud status when the continued run replaces the previous pause', () => {
+    const pause = '先停在这里 · 到了单次时长上限';
+    const running = '云端运行中（关闭页面不中断）';
+    const onContinue = jest.fn();
+    const view = render(
+      <TaskRunBar
+        isSubmitting={false}
+        completedLabel={pause}
+        statusLabel={pause}
+        canContinue
+        onContinue={onContinue}
+      />,
+    );
+    fireEvent.click(screen.getByTestId('task-continue-button'));
+    expect(onContinue).toHaveBeenCalledTimes(1);
+    view.rerender(<TaskRunBar isSubmitting canCancel completedLabel={pause} statusLabel={pause} />);
+    expect(screen.getByRole('status')).toHaveTextContent('等待回复');
+    view.rerender(<TaskRunBar isSubmitting canCancel statusLabel={running} />);
+    expect(screen.getByRole('status')).toHaveTextContent(running);
+  });
+
   it('still spins 等待回复 when the model is actually generating', () => {
     render(<TaskRunBar isSubmitting canCancel />);
     expect(screen.getByRole('status')).toHaveTextContent('等待回复');

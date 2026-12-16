@@ -35,16 +35,14 @@ export function discardPendingConvo(): void {
   sessionStorage.removeItem(KEY);
 }
 
-export function markPendingRebind(realId: string): void {
-  const pending = peekPendingConvoId();
+export function markPendingRebind(realId: string, pending: string): void {
   const to = String(realId || '').trim();
-  if (!pending || !to || pending === to || to === 'new') {
+  if (!to || pending === to || to === 'new') {
     return;
   }
   try {
     sessionStorage.setItem('pico:rebindFrom', pending);
     sessionStorage.setItem('pico:rebindTo', to);
-    discardPendingConvo();
   } catch {
     /* ignore */
   }
