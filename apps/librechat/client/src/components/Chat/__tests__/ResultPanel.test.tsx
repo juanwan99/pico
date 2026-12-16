@@ -1228,12 +1228,14 @@ describe('ResultPanel sandbox web pane', () => {
       messages: TMessage[],
       runEvents: PicoRunEvent[] = [],
       routeId = shortcut.conversationId,
+      currentRun?: PicoRun,
     ) => (
       <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
         <ResultPanel
           conversationId={routeId}
           messages={messages}
           runEvents={runEvents}
+          run={currentRun}
         />
       </MemoryRouter>
     );
@@ -1278,6 +1280,56 @@ describe('ResultPanel sandbox web pane', () => {
       expect(streamIds()).toEqual([expired.session_id]);
       rerender(panel([], [], 'another-conversation'));
       expect(await screen.findByTestId('sandbox-empty')).toBeVisible();
+    });
+
+    it.each(['empty', 'previous'])(
+      'opens a new same-host URL after expiry when the next run has %s events',
+      async (events) => {
+        const expired = { ...oldDesk, session_id: `sbox_expired_host_${events}` };
+        const oldEvents = ledger(expired);
+        const url = 'https://example.com/next';
+        const opened = { ...newDesk, url };
+        const next = { ...shortcut, messageId: `same-host-${events}`, text: `打开 ${url}` };
+        jest.mocked(openPicoSandboxBrowser).mockResolvedValue(opened);
+        jest
+          .mocked(getPicoSandboxSession)
+          .mockRejectedValueOnce(new PicoHttpError('找不到该隔离会话', 0, 404))
+          .mockResolvedValue(opened);
+        const { rerender } = render(panel([shortcut], oldEvents, shortcut.conversationId, run()));
+        expect(await screen.findByText('沙箱已关闭')).toBeVisible();
+        expect(openPicoSandboxBrowser).not.toHaveBeenCalled();
+
+        // The message can arrive before the ledger switches runs.
+        const messages = [shortcut, next];
+        rerender(panel(messages, oldEvents, shortcut.conversationId, run()));
+        const nextRun = { ...run(), id: 'run-2' };
+        const nextEvents = events === 'empty' ? [] : oldEvents;
+        rerender(panel(messages, nextEvents, shortcut.conversationId, nextRun));
+        expect(openPicoSandboxBrowser).toHaveBeenCalledWith(url);
+        const viewport = await screen.findByTestId('sandbox-web-viewport');
+        expect(viewport).toHaveAttribute('data-session-id', newId);
+        rerender(panel(messages, [], shortcut.conversationId, nextRun));
+        expect(openPicoSandboxBrowser).toHaveBeenCalledTimes(1);
+        expect(streamIds()).toEqual([expired.session_id, newId]);
+      },
+    );
+
+    it('opens the same URL again for a new message after the previous shortcut expired', async () => {
+      const expired = { ...oldDesk, session_id: 'sbox_expired_same_url' };
+      const first = { ...shortcut, messageId: 'same-url-first' };
+      const next = { ...shortcut, messageId: 'same-url-next' };
+      jest.mocked(openPicoSandboxBrowser).mockResolvedValueOnce(expired);
+      jest
+        .mocked(getPicoSandboxSession)
+        .mockRejectedValueOnce(new PicoHttpError('找不到该隔离会话', 0, 404));
+      const { rerender } = render(panel([first]));
+      expect(await screen.findByText('沙箱已关闭')).toBeVisible();
+      rerender(panel([first]));
+      expect(openPicoSandboxBrowser).toHaveBeenCalledTimes(1);
+      rerender(panel([first, next]));
+      expect(openPicoSandboxBrowser).toHaveBeenCalledTimes(2);
+      const viewport = await screen.findByTestId('sandbox-web-viewport');
+      expect(viewport).toHaveAttribute('data-session-id', oldId);
     });
 
     it.each(['shortcut', 'ledger'])(

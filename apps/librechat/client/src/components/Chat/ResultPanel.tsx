@@ -392,9 +392,8 @@ export default function ResultPanel({
   }, [runSandbox]);
   const runSandboxId = runSandbox?.sessionId;
   const lastRunSandboxIdRef = useRef<string>();
-  const ledgerSandbox = runSandbox || lastRunSandbox;
   const officeBox = useMemo(() => collectPicoOfficeContentBox(runEvents), [runEvents]);
-  const sandboxSession = localSandbox || ledgerSandbox;
+  const sandboxSession = localSandbox || runSandbox || lastRunSandbox;
   const openedOfficeRef = useRef<string | null>(null);
   const ledgerConversationId = resolveLedgerConversationId(
     conversationId,
@@ -575,7 +574,7 @@ export default function ResultPanel({
     if (attempt && autoWebsiteAttemptRef.current === attempt) {
       return;
     }
-    if (!url || openedWebsiteRef.current === url) {
+    if (!url || (!message && openedWebsiteRef.current === url)) {
       if (url && sandboxSession) {
         setView('web');
       }
@@ -651,6 +650,9 @@ export default function ResultPanel({
     await openArtifact(match);
   };
 
+  // The ledger switches runs before their events arrive. Keep the previous page
+  // on screen, but only this run's session can satisfy a new shortcut.
+  const currentRunSandbox = run && runEvents?.[0]?.run_id !== run.id ? null : runSandbox;
   useEffect(() => {
     const office = latestUserOpenOfficeIntent(messages);
     const site = latestUserOpenWebsiteIntent(messages);
@@ -676,12 +678,12 @@ export default function ResultPanel({
     const userMessage = site
       ? messages?.slice().reverse().find((message) => message?.isCreatedByUser)
       : undefined;
-    if (ledgerSandbox) {
+    if (currentRunSandbox) {
       if (site) {
         let already = false;
         try {
           const host = new URL(site).hostname.replace(/^www\./i, '').toLowerCase();
-          already = String(ledgerSandbox.url || '').toLowerCase().includes(host);
+          already = String(currentRunSandbox.url || '').toLowerCase().includes(host);
         } catch {
           already = false;
         }
@@ -702,7 +704,7 @@ export default function ResultPanel({
     );
     // Intent is derived from the latest user turn; reopen when the file lands.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [messages, ledgerSandbox, artifacts, run?.status]);
+  }, [messages, currentRunSandbox, artifacts, run?.status]);
 
   const readArtifactBlob = async (artifact: ArtifactItem, download: boolean): Promise<Blob> => {
     // Binary artifacts always fetch bytes from the content API (bytes-safe).
