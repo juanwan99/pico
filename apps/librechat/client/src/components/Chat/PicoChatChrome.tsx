@@ -1,9 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
+import { useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { QueryKeys } from 'librechat-data-provider';
 import { mobileReplyId } from '../../../../api/server/services/picoTaskConversationId';
 import type { TMessage } from 'librechat-data-provider';
 import { PicoIcon } from '~/components/ui/pico-icons';
 import { pauseCodeForRun, type PicoLedgerState } from '~/hooks/Pico/usePicoTaskLedger';
-import { syncPicoTaskConversations } from '~/data-provider/pico/api';
+import { PicoHttpError, syncPicoTaskConversations } from '~/data-provider/pico/api';
 import { getPicoModelMode } from '~/utils/picoModelPref';
 import { useSubmitMessage } from '~/hooks';
 import { useChatContext, useChatFormContext } from '~/Providers';
@@ -18,6 +20,24 @@ type TaskRunBarProps = ComponentProps<typeof TaskRunBar>;
 
 function isMobile(task: PicoLedgerState['task']) {
   return task && 'source' in task && task.source === 'mobile';
+}
+
+// The bridge imports all mobile conversations, including on a partially failed sync.
+async function syncMobileConversations(queryClient: QueryClient) {
+  let created = 0;
+  try {
+    ({ created } = await syncPicoTaskConversations(getPicoModelMode()));
+  } catch (error) {
+    if (error instanceof PicoHttpError) {
+      created = error.created;
+    }
+    throw error;
+  } finally {
+    if (created > 0) {
+      await queryClient.cancelQueries([QueryKeys.allConversations]);
+      await queryClient.invalidateQueries([QueryKeys.allConversations]);
+    }
+  }
 }
 
 // undefined means there is no unique target. null means the reply may still be saving.
@@ -60,8 +80,13 @@ function persistedReply(
 function TaskRunBarWithContinue({
   ledger,
   setSendFailed,
+  onSubmitted,
   ...props
-}: TaskRunBarProps & { ledger: PicoLedgerState; setSendFailed: (failed: boolean) => void }) {
+}: TaskRunBarProps & {
+  ledger: PicoLedgerState;
+  setSendFailed: (failed: boolean) => void;
+  onSubmitted: (replyId: string) => void;
+}) {
   const { submitMessage } = useSubmitMessage();
   const form = useChatFormContext();
   const { conversation, getMessages, latestMessageId } = useChatContext();
@@ -124,6 +149,7 @@ function TaskRunBarWithContinue({
         setSendFailed(true);
         return;
       }
+      onSubmitted(reply.messageId);
       if (draft) {
         form.setValue('text', draft, { shouldDirty: true });
       }
@@ -159,6 +185,7 @@ export function PicoChatTaskBar({
     error: unknown;
   }>;
 }) {
+  const queryClient = useQueryClient();
   const continueRunId = !canCancelTask && ledger.continueKind ? ledger.run?.id : null;
   const reply = continueRunId ? persistedReply(ledger, messages) : undefined;
   const needsReply = reply === null;
@@ -181,7 +208,7 @@ export function PicoChatTaskBar({
           sync.current = {
             id: continueRunId,
             retry: replyRetry,
-            pending: syncPicoTaskConversations(getPicoModelMode()),
+            pending: syncMobileConversations(queryClient),
           };
         }
         await sync.current.pending;
@@ -207,8 +234,14 @@ export function PicoChatTaskBar({
       }
     });
     return () => { cancelled = true; };
-  }, [needsReply, continueRunId, mobile, desktopEvents, replyRetry, refetchMessages, waitingForHistory]);
+  }, [needsReply, continueRunId, mobile, desktopEvents, replyRetry, refetchMessages, waitingForHistory, queryClient]);
 
+  const [continuedReplyId, setContinuedReplyId] = useState<string | null>(null);
+  useEffect(() => {
+    if (!isSubmitting) {
+      setContinuedReplyId(null);
+    }
+  }, [isSubmitting]);
   const [sendFailed, setSendFailed] = useState(false);
   useEffect(() => {
     setSendFailed(false);
@@ -228,6 +261,12 @@ export function PicoChatTaskBar({
       : null;
   const taskRunBarProps: TaskRunBarProps = {
     isSubmitting,
+    continuing: Boolean(
+      continuedReplyId && messages?.some((message) =>
+        message.isCreatedByUser && message.parentMessageId === continuedReplyId &&
+        message.messageId === ledger.run?.request_message_id,
+      ),
+    ),
     model: ledger.run?.model,
     statusLabel: ledger.statusLabel,
     completedLabel,
@@ -253,6 +292,7 @@ export function PicoChatTaskBar({
           {...taskRunBarProps}
           ledger={ledger}
           setSendFailed={setSendFailed}
+          onSubmitted={setContinuedReplyId}
         />
       ) : (
         <TaskRunBar {...taskRunBarProps} />

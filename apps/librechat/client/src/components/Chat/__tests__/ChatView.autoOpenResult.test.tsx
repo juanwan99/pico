@@ -1,4 +1,5 @@
 import { fireEvent, render, screen } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
@@ -175,7 +176,11 @@ function renderChat(id: string = Constants.NEW_CONVO) {
       <Link to="/c/new">首页</Link>
       <Link to={'/c/' + otherId}>会话 B</Link>
       <Routes>
-        <Route path="/c/:conversationId" element={<ChatView />} />
+        <Route path="/c/:conversationId" element={
+          <QueryClientProvider client={new QueryClient()}>
+            <ChatView />
+          </QueryClientProvider>
+        } />
       </Routes>
     </MemoryRouter>,
   );

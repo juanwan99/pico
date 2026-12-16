@@ -2,7 +2,8 @@ import { TextDecoder, TextEncoder } from 'util';
 import { useState } from 'react';
 import { v5 as uuidv5 } from 'uuid';
 import { QueryClient, QueryObserver } from '@tanstack/react-query';
-import { Constants } from 'librechat-data-provider';
+import { Constants, QueryKeys } from 'librechat-data-provider';
+import { PicoHttpError } from '~/data-provider/pico/api';
 import { useAutoSave } from '~/hooks/Input/useAutoSave';
 import { clearAllDrafts, getDraft } from '~/utils/drafts';
 import type { ExtendedFile } from '~/common';
@@ -12,7 +13,13 @@ import TaskRunBar from '../TaskRunBar';
 import { PicoChatTaskBar } from '../PicoChatChrome';
 
 const mockSync = jest.fn();
+const mockQueryClient = new QueryClient();
+jest.mock('@tanstack/react-query', () => ({
+  ...jest.requireActual('@tanstack/react-query'),
+  useQueryClient: () => mockQueryClient,
+}));
 jest.mock('~/data-provider/pico/api', () => ({
+  PicoHttpError: jest.requireActual('~/data-provider/pico/api').PicoHttpError,
   syncPicoTaskConversations: (model: string) => mockSync(model),
 }));
 jest.mock('~/utils/picoModelPref', () => ({ getPicoModelMode: () => 'pico' }));
@@ -118,8 +125,13 @@ describe('TaskRunBar parked ask', () => {
     expect(onContinue).toHaveBeenCalledTimes(1);
     view.rerender(<TaskRunBar isSubmitting canCancel completedLabel={pause} statusLabel={pause} />);
     expect(screen.getByRole('status')).toHaveTextContent('等待回复');
-    view.rerender(<TaskRunBar isSubmitting canCancel statusLabel={running} />);
+    view.rerender(<TaskRunBar isSubmitting canCancel continuing statusLabel={running} />);
     expect(screen.getByRole('status')).toHaveTextContent(running);
+  });
+
+  it('keeps waiting for an ordinary submission after the ledger reports running', () => {
+    render(<TaskRunBar isSubmitting canCancel statusLabel="云端运行中（关闭页面不中断）" />);
+    expect(screen.getByRole('status')).toHaveTextContent('等待回复');
   });
 
   it('still spins 等待回复 when the model is actually generating', () => {
@@ -436,6 +448,61 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     parentMessageId: uuidv5(`${pausedRun.id}:user`, uuidv5.URL),
   };
 
+  it('shows cloud status only for the run submitted by the continue button', async () => {
+    const view = render(<PicoChatTaskBar {...base} ledger={ledger()} />);
+    await act(async () => { fireEvent.click(screen.getByTestId('task-continue-button')); });
+    const followUp = {
+      ...messages[0], messageId: 'continue', parentMessageId: branchTail.messageId, text: '继续',
+    };
+    const running = (id: string) => ledger({
+      run: { ...pausedRun, status: 'running', id: 'run-' + id, request_message_id: id },
+      continueKind: null,
+      statusLabel: '云端运行中（关闭页面不中断）',
+    });
+    const sending = { ...base, isSubmitting: true, canCancelTask: true, messages: [...messages, followUp] };
+    view.rerender(<PicoChatTaskBar {...sending} ledger={running('other')} />);
+    expect(screen.getByRole('status')).toHaveTextContent('等待回复');
+    view.rerender(<PicoChatTaskBar {...sending} ledger={running(followUp.messageId)} />);
+    expect(screen.getByRole('status')).toHaveTextContent('云端运行中');
+    view.rerender(<PicoChatTaskBar {...base} ledger={ledger()} />);
+    const ordinary = { ...followUp, messageId: 'ordinary' };
+    view.rerender(<PicoChatTaskBar {...sending} messages={[...messages, ordinary]}
+      ledger={running(ordinary.messageId)} />);
+    expect(screen.getByRole('status')).toHaveTextContent('等待回复');
+  });
+
+  it.each(['success', 'partial', 'unchanged'])(
+    'refreshes the sidebar for conversations imported by the task bar (%s)',
+    async (outcome) => {
+      const key = [QueryKeys.allConversations, { isArchived: false }];
+      mockQueryClient.setQueryData(key, { pages: [], pageParams: [] });
+      const cancel = jest.spyOn(mockQueryClient, 'cancelQueries');
+      const invalidate = jest.spyOn(mockQueryClient, 'invalidateQueries');
+      if (outcome === 'partial') {
+        jest.spyOn(console, 'error').mockImplementation(() => {});
+        mockSync.mockRejectedValueOnce(new PicoHttpError('partial', 1));
+      } else {
+        mockSync.mockResolvedValueOnce({ created: outcome === 'success' ? 2 : 0 });
+      }
+      const props = { ...base, ledger: ledger({ task: mobileTask, run: mobileRun }) };
+      const view = render(<PicoChatTaskBar {...props} historyLoading />);
+      await act(async () => { view.rerender(<PicoChatTaskBar {...props} historyLoading={false} />); });
+      expect(mockSync).toHaveBeenCalledTimes(1);
+      if (outcome === 'partial') {
+        expect(screen.getByRole('alert')).toHaveTextContent('手机任务同步失败');
+      }
+      if (outcome === 'unchanged') {
+        expect(cancel).not.toHaveBeenCalled();
+        expect(invalidate).not.toHaveBeenCalled();
+      } else {
+        expect(cancel).toHaveBeenCalledWith([QueryKeys.allConversations]);
+        expect(invalidate).toHaveBeenCalledTimes(1);
+        expect(mockQueryClient.getQueryState(key)?.isInvalidated).toBe(true);
+      }
+      mockQueryClient.clear();
+    },
+  );
+
   it('matches the latest mobile run even when both replies were imported after it ended', async () => {
     const current = ledger({ task: mobileTask, run: mobileRun });
     const first = { ...branchTail, messageId: uuidv5('older:assistant', uuidv5.URL) };
@@ -580,7 +647,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     const error = new Error('refresh failed');
     const report = jest.spyOn(console, 'error').mockImplementation(() => {});
     let finish!: () => void;
-    mockSync.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+    mockSync.mockReturnValueOnce(new Promise((resolve) => { finish = () => resolve({ created: 0 }); }));
     const refetchMessages = jest.fn().mockResolvedValue({ isError: false });
     if (mode === 'result') {
       refetchMessages.mockResolvedValueOnce({ isError: true, error });
