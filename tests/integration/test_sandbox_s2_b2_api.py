@@ -151,6 +151,7 @@ def test_b2_view_and_cross_account_and_loopback(client) -> None:
 
     meta = client.get(f"/v1/sandbox/sessions/{session_id}", headers=owner)
     assert meta.status_code == 200, meta.text
+    assert meta.headers["cache-control"] == "no-store"
     body = meta.json()
     assert body["session_id"] == session_id
     assert "example.com" in body["url"]
@@ -161,6 +162,7 @@ def test_b2_view_and_cross_account_and_loopback(client) -> None:
         client.get(f"/v1/sandbox/sessions/{session_id}", headers=outsider).status_code
         == 403
     )
+    assert body["alive"] is True
 
     typed = client.post(
         f"/v1/sandbox/sessions/{session_id}/input",
@@ -209,6 +211,33 @@ def test_b2_view_and_cross_account_and_loopback(client) -> None:
         assert extra.get("workspace_id") or extra.get("session_id") or extra.get(
             "artifact_id"
         )
+
+
+def test_missing_session_only_changes_metadata_response(client) -> None:
+    owner = _headers(client, "member-a")
+    session_id = "sbox_missingmissingmissing"
+    path = f"/v1/sandbox/sessions/{session_id}"
+    for suffix in ("/view", "/screenshot", "/stream"):
+        assert client.get(path + suffix, headers=owner).status_code == 404
+    assert client.post(path + "/input", headers=owner, json={"key": "Tab"}).status_code == 404
+    meta = client.get(path, headers=owner)
+    assert meta.status_code == 200
+    assert meta.headers["cache-control"] == "no-store"
+    assert meta.json() == {"session_id": session_id, "alive": False}
+
+
+@pytest.mark.parametrize("status", [400, 502])
+def test_session_meta_sidecar_errors_are_not_expiry(client, monkeypatch, status) -> None:
+    from pico_orchestrator.gateway import ToolError
+
+    async def sidecar_error(*args, **kwargs):
+        if status == 400:
+            raise ToolError("sandbox.unavailable", "隔离沙箱暂不可用")
+        return None
+
+    monkeypatch.setattr("pico_orchestrator.sandbox_sidecar.sidecar_json", sidecar_error)
+    response = client.get("/v1/sandbox/sessions/sbox_test", headers=_headers(client, "member-a"))
+    assert response.status_code == status
 
 
 def test_teacher_post_opens_same_sandbox_browser_handler(client) -> None:

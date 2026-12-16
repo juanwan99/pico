@@ -10,7 +10,7 @@
  * 接管 stops the task and holds the page (the AI's hands are refused) until 交还 AI.
  * Hand back (#1238): the AI's turn ended on this page →「让 AI 接着做」(the caller's node).
  * States (#1596): connecting → live; a drop → reconnecting (over the last frame); no picture by
- * the deadline → failed + 重试 (rebuilds only the stream); 404 → dead. Each stream build gets a
+ * the deadline → failed + 重试 (checks the same session again); expiry → dead. Each stream build gets a
  * number, and answers carrying an older number are dropped. A polled window drops only after
  * STREAM_RETRY_MS of failing screenshots. Typing goes on while reconnecting; 交还 AI and
  *「让 AI 接着做」stay while reconnecting or failed.
@@ -91,7 +91,7 @@ const VIEWPORT_H = 800;
 const REOPEN_BUTTON_CLASS =
   'rounded-lg bg-[#1a1a1a] px-3.5 py-1.5 text-[13px] font-medium text-white';
 
-// The rail can remount with the same ledger event. Only a 404 retires its session ID.
+// The rail can remount with the same ledger event. Remember expired IDs across mounts.
 const missingSessions = new Set<string>();
 const sessionExpiry = new EventTarget();
 
@@ -183,6 +183,7 @@ export default function SandboxWebPane({
    */
   const streamSeqRef = useRef(0);
   const streamingRef = useRef(false);
+  const connectionRef = useRef<AbortController | null>(null);
   /** Screenshot requests are numbered as sent; one that lands only counts if it is newer. */
   const shotSeqRef = useRef(0);
   const shotLandedRef = useRef(0);
@@ -252,6 +253,7 @@ export default function SandboxWebPane({
 
   const markDead = useCallback(() => {
     streamSeqRef.current += 1;
+    connectionRef.current?.abort();
     setPane('dead');
     setStatus('已关');
     setError(null);
@@ -264,14 +266,18 @@ export default function SandboxWebPane({
     return () => sessionExpiry.removeEventListener(sessionId, markDead);
   }, [markDead, sessionId]);
 
+  const expireSession = useCallback(() => {
+    missingSessions.add(sessionId);
+    sessionExpiry.dispatchEvent(new Event(sessionId));
+  }, [sessionId]);
+
   const stopIfMissing = useCallback((err: unknown) => {
     if (!(err instanceof Error && 'status' in err && err.status === 404)) {
       return false;
     }
-    missingSessions.add(sessionId);
-    sessionExpiry.dispatchEvent(new Event(sessionId));
+    expireSession();
     return true;
-  }, [sessionId]);
+  }, [expireSession]);
 
   /** Gave up on this stream build: everything still in flight is dropped until 重试. */
   const markFailed = useCallback(() => {
@@ -314,14 +320,15 @@ export default function SandboxWebPane({
 
   /** Resolves true only when this screenshot is the one now on screen. */
   const refreshShot = useCallback(async (): Promise<boolean> => {
-    if (liveRef.current === 'dead') {
+    const signal = connectionRef.current?.signal;
+    if (!signal || signal.aborted) {
       return false;
     }
     const seq = streamSeqRef.current;
     const n = ++shotSeqRef.current;
     let blob: Blob;
     try {
-      blob = await getPicoSandboxScreenshot(sessionId);
+      blob = await getPicoSandboxScreenshot(sessionId, signal);
     } catch (err) {
       if (stopIfMissing(err) || n < shotLandedRef.current) {
         return false;
@@ -342,35 +349,42 @@ export default function SandboxWebPane({
     return true;
   }, [sessionId, showPicture, stopIfMissing]);
 
-  const refreshMeta = useCallback(async () => {
-    const seq = streamSeqRef.current;
-    try {
-      const meta = await getPicoSandboxSession(sessionId);
-      if (seq === streamSeqRef.current) {
-        applyMeta(meta);
-      }
-    } catch (err) {
-      stopIfMissing(err); // Transient errors retry on the next metadata tick.
-    }
-  }, [applyMeta, sessionId, stopIfMissing]);
-
   const stopped = live === 'failed' || live === 'dead';
 
   useEffect(() => {
     if (stopped) {
       return;
     }
-    let cancelled = false;
+    const abort = new AbortController();
+    connectionRef.current = abort;
+    const { signal } = abort;
+    let retry = 0;
+    let interval = 0;
+    const refreshMeta = async () => {
+      let meta;
+      try {
+        meta = await getPicoSandboxSession(sessionId, signal);
+      } catch (err) {
+        stopIfMissing(err); // Transient errors retry on the next metadata tick.
+        return false;
+      }
+      if (meta.alive === false) {
+        expireSession();
+      } else if (!signal.aborted) {
+        applyMeta(meta);
+      }
+      return meta.alive;
+    };
     const tick = async () => {
       const seq = streamSeqRef.current;
       try {
         const landed = await refreshShot();
-        if (landed && !cancelled && seq === streamSeqRef.current) {
+        if (landed && !signal.aborted && seq === streamSeqRef.current) {
           setStatus('请在此画面操作');
           setError(null);
         }
       } catch {
-        if (!cancelled && seq === streamSeqRef.current && !streamingRef.current) {
+        if (!signal.aborted && seq === streamSeqRef.current && !streamingRef.current) {
           // A polled window drops only after STREAM_RETRY_MS without a screenshot.
           if (Date.now() - pictureAtRef.current >= STREAM_RETRY_MS) {
             losePicture();
@@ -378,39 +392,20 @@ export default function SandboxWebPane({
         }
       }
     };
-    void tick();
-    void refreshMeta();
     let ticks = 0;
-    const id = window.setInterval(() => {
-      if (cancelled || liveRef.current === 'dead') {
+    const poll = () => {
+      if (signal.aborted) {
         return;
       }
       ticks += 1;
-      if (streamingRef.current) {
-        if (ticks % META_EVERY_TICKS === 0) {
-          void refreshMeta();
-        }
-        return;
+      if (!streamingRef.current) {
+        void tick();
       }
-      void tick();
-      void refreshMeta();
-    }, POLL_MS);
-    return () => {
-      cancelled = true;
-      window.clearInterval(id);
-      if (objectUrlRef.current) {
-        URL.revokeObjectURL(objectUrlRef.current);
-        objectUrlRef.current = null;
+      if (!streamingRef.current || ticks % META_EVERY_TICKS === 0) {
+        void refreshMeta();
       }
     };
-  }, [losePicture, refreshMeta, refreshShot, stopped]);
 
-  useEffect(() => {
-    if (stopped) {
-      return;
-    }
-    const abort = new AbortController();
-    let retry = 0;
     const run = async () => {
       const seq = streamSeqRef.current;
       try {
@@ -425,7 +420,7 @@ export default function SandboxWebPane({
               const decoded = new Image();
               decoded.src = src;
               await decoded.decode();
-              if (abort.signal.aborted || seq !== streamSeqRef.current) {
+              if (signal.aborted || seq !== streamSeqRef.current) {
                 return;
               }
               if (!streamingRef.current) {
@@ -439,14 +434,14 @@ export default function SandboxWebPane({
               stopStreaming();
             }
           },
-          abort.signal,
+          signal,
         );
       } catch (err) {
         if (stopIfMissing(err)) {
           return;
         }
       }
-      if (abort.signal.aborted || seq !== streamSeqRef.current) {
+      if (signal.aborted || seq !== streamSeqRef.current) {
         return;
       }
       // Only a stream that was drawing the picture takes it down; PNG polling answers for itself.
@@ -463,14 +458,33 @@ export default function SandboxWebPane({
         }
       }, STREAM_RETRY_MS);
     };
-    void run();
+    // A restored ledger ID may already be gone. Only metadata can tell us without a 404.
+    const connect = async () => {
+      const alive = await refreshMeta();
+      if (signal.aborted) {
+        return;
+      }
+      if (!alive) {
+        retry = window.setTimeout(connect, POLL_MS);
+        return;
+      }
+      void tick();
+      void run();
+      interval = window.setInterval(poll, POLL_MS);
+    };
+    void connect();
     return () => {
       streamSeqRef.current += 1;
       abort.abort();
+      window.clearInterval(interval);
       window.clearTimeout(retry);
       streamingRef.current = false;
+      if (objectUrlRef.current) {
+        URL.revokeObjectURL(objectUrlRef.current);
+        objectUrlRef.current = null;
+      }
     };
-  }, [losePicture, sessionId, showPicture, stopIfMissing, stopStreaming, stopped]);
+  }, [applyMeta, expireSession, losePicture, refreshShot, sessionId, showPicture, stopIfMissing, stopStreaming, stopped]);
 
   // Connecting / reconnecting never hang: no picture by the deadline → 画面没连上 + 重试.
   useEffect(() => {

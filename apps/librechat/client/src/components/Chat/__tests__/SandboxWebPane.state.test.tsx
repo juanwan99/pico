@@ -73,7 +73,7 @@ describe('SandboxWebPane connection states', () => {
         }),
     );
     shot.mockImplementation(never);
-    meta.mockResolvedValue({ url: 'https://example.com/' });
+    meta.mockResolvedValue({ alive: true, url: 'https://example.com/' });
     (postPicoSandboxInput as jest.Mock).mockReset().mockResolvedValue({});
     Object.defineProperty(Image.prototype, 'decode', {
       configurable: true,
@@ -368,7 +368,7 @@ describe('SandboxWebPane connection states', () => {
       .mockReset()
       .mockRejectedValueOnce(new Error('pico 500: boom'))
       .mockResolvedValueOnce({ human_hold: false, ai_acting: false });
-    meta.mockResolvedValue({ url: 'https://example.com/', human_hold: true, ai_acting: false });
+    meta.mockResolvedValue({ alive: true, url: 'https://example.com/', human_hold: true, ai_acting: false });
     shot.mockRejectedValue(new Error('pico 503: unavailable'));
     render(<SandboxWebPane sessionId="sbox_s" kind="browser" />);
     await advance(0);
@@ -398,7 +398,7 @@ describe('SandboxWebPane connection states', () => {
 
   it('idle page: 让 AI 接着做 stays while reconnecting, and typing keeps going into the page', async () => {
     const node = <div data-testid="hand-back-node" />;
-    meta.mockResolvedValue({ url: 'https://example.com/', human_hold: false, ai_acting: false });
+    meta.mockResolvedValue({ alive: true, url: 'https://example.com/', human_hold: false, ai_acting: false });
     shot.mockRejectedValue(new Error('pico 503: unavailable'));
     render(<SandboxWebPane sessionId="sbox_s" kind="browser" handBack={node} />);
     await advance(0);
@@ -524,13 +524,14 @@ describe('SandboxWebPane connection states', () => {
       goneA = reject;
     });
     gone.catch(() => undefined);
-    meta.mockImplementation((id: string) =>
-      id === 'sbox_a' ? gone : Promise.resolve({ url: 'https://example.com/b' }),
+    meta.mockResolvedValueOnce({ alive: true }).mockImplementation((id: string) =>
+      id === 'sbox_a' ? gone : Promise.resolve({ alive: true, url: 'https://example.com/b' }),
     );
     shot.mockImplementation((id: string) => (id === 'sbox_a' ? gone : never()));
     const { rerender } = render(<SandboxWebPane sessionId="sbox_a" kind="browser" />);
     await advance(0);
     await frame(streams[0], 'A1');
+    await advance(2_000); // Leave a metadata refresh for A in flight.
     rerender(<SandboxWebPane sessionId="sbox_b" kind="browser" />);
     await advance(0);
     expect(streams.map((s) => s.sessionId)).toEqual(['sbox_a', 'sbox_b']);

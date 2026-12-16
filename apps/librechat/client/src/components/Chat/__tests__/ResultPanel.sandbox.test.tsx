@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import ResultPanel from '../ResultPanel';
 
@@ -30,7 +30,8 @@ const missing = {
   text: async () =>
     JSON.stringify({ detail: { code: 'sandbox.session_not_found', message: '找不到该隔离会话' } }),
 };
-const live = { ok: true, json: async () => ({}), blob: async () => new Blob() };
+const live = { ok: true, json: async () => ({ alive: true }), blob: async () => new Blob() };
+const expired = { ok: true, json: async () => ({ alive: false }) };
 
 describe('ResultPanel sandbox HTTP responses (#1746)', () => {
   const originalFetch = global.fetch;
@@ -46,6 +47,63 @@ describe('ResultPanel sandbox HTTP responses (#1746)', () => {
   afterEach(() => {
     jest.useRealTimers();
     global.fetch = originalFetch;
+  });
+
+  it('checks a recycled history session once without requesting either missing picture', async () => {
+    const id = 'sbox_history_expired';
+    const base = `/api/pico/v1/sandbox/sessions/${id}`;
+    const pending = Promise.withResolvers<typeof expired>();
+    request.mockImplementation(async (url: string) => url === base ? pending.promise : missing);
+    const first = render(panel(id));
+    await advance(2_000);
+    expect(request.mock.calls.map(([url]) => url)).toEqual([base]);
+    expect(request.mock.calls[0][1].cache).toBe('no-store');
+    await act(async () => pending.resolve(expired));
+    expect(screen.getByText('沙箱已关闭')).toBeVisible();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    first.unmount();
+    render(panel(id));
+    await advance(16_000);
+    expect(screen.getByTestId('sandbox-reopen')).toBeEnabled();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it('checks again before fetching pictures on 重试', async () => {
+    const id = 'sbox_retry_expired';
+    request.mockImplementation(async (url: string) =>
+      url.endsWith(id) ? live : new Promise(() => undefined),
+    );
+    render(panel(id));
+    await advance(0);
+    await advance(15_000);
+    request.mockClear().mockResolvedValue(expired);
+    fireEvent.click(screen.getByTestId('sandbox-retry'));
+    await advance(0);
+    expect(request.mock.calls.map(([url]) => url)).toEqual([`/api/pico/v1/sandbox/sessions/${id}`]);
+    expect(screen.getByText('沙箱已关闭')).toBeVisible();
+  });
+
+  it('aborts pending pictures and metadata when polling reports expiry', async () => {
+    const id = 'sbox_poll_expired';
+    let reads = 0;
+    request.mockImplementation(async (url: string) => {
+      if (url.endsWith(id)) {
+        reads++;
+        if (reads === 1) return live;
+        if (reads === 3) return expired;
+      }
+      return new Promise(() => undefined);
+    });
+    render(panel(id));
+    await advance(0);
+    await advance(800);
+    expect(screen.getByText('沙箱已关闭')).toBeVisible();
+    for (const [, init] of request.mock.calls) {
+      expect(init.signal.aborted).toBe(true);
+    }
+    const count = request.mock.calls.length;
+    await advance(16_000);
+    expect(request).toHaveBeenCalledTimes(count);
   });
 
   it.each([
@@ -65,8 +123,10 @@ describe('ResultPanel sandbox HTTP responses (#1746)', () => {
     expect(screen.getByTestId('sandbox-web-pane')).toHaveAttribute('data-live', 'dead');
     expect(screen.getByText('沙箱已关闭')).toBeVisible();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    const stream = request.mock.calls.find(([url]) => url.includes('/stream'));
-    expect(stream?.[1].signal.aborted).toBe(true);
+    if (name === 'metadata') expect(request).toHaveBeenCalledTimes(1);
+    for (const [, init] of request.mock.calls) {
+      expect(init.signal.aborted).toBe(true);
+    }
     const count = request.mock.calls.length;
     await advance(16_000);
     expect(request).toHaveBeenCalledTimes(count);
@@ -110,12 +170,13 @@ describe('ResultPanel sandbox HTTP responses (#1746)', () => {
     await advance(0);
     expect(screen.getByTestId('sandbox-web-viewport')).toBeVisible();
     const streams = request.mock.calls.filter(([url]) => url.includes('/stream'));
-    expect(streams[1][1].signal.aborted).toBe(false);
+    expect(streams).toHaveLength(1);
+    expect(streams[0][1].signal.aborted).toBe(false);
     const count = request.mock.calls.length;
     await act(async () => expire());
     await advance(5_000);
     expect(request).toHaveBeenCalledTimes(count);
-    expect(streams[1][1].signal.aborted).toBe(true);
+    expect(streams[0][1].signal.aborted).toBe(true);
     expect(screen.getByText('沙箱已关闭')).toBeVisible();
     expect(screen.getByTestId('sandbox-reopen')).toBeEnabled();
   });
@@ -128,6 +189,7 @@ describe('ResultPanel sandbox HTTP responses (#1746)', () => {
     render(panel(`sbox_temporary_${failure}`));
     await advance(0);
     expect(screen.getByTestId('sandbox-web-pane')).toHaveAttribute('data-live', 'connecting');
+    expect(request).toHaveBeenCalledTimes(1);
     request
       .mockClear()
       .mockImplementation(async (url: string) =>

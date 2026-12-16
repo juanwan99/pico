@@ -510,16 +510,17 @@ export async function openPicoSandboxDocument(body: {
   return openPicoSandboxSession({ kind: body.kind || inferred, ...body });
 }
 
-export async function getPicoSandboxSession(sessionId: string) {
-  return picoFetch<PicoSandboxSessionMeta>(
+export async function getPicoSandboxSession(sessionId: string, signal: AbortSignal) {
+  return picoFetch<PicoSandboxSessionMeta & { alive: boolean }>(
     `/v1/sandbox/sessions/${encodeURIComponent(sessionId)}`,
+    { cache: 'no-store', signal },
   );
 }
 
-export async function getPicoSandboxScreenshot(sessionId: string): Promise<Blob> {
+export async function getPicoSandboxScreenshot(sessionId: string, signal: AbortSignal): Promise<Blob> {
   const res = await fetch(
     `/api/pico/v1/sandbox/sessions/${encodeURIComponent(sessionId)}/screenshot`,
-    { credentials: 'include', headers: authHeaders(), cache: 'no-store' },
+    { credentials: 'include', headers: authHeaders(), cache: 'no-store', signal },
   );
   if (!res.ok) {
     throw new PicoHttpError(`pico ${res.status}`, 0, res.status);

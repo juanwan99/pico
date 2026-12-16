@@ -988,19 +988,19 @@ async def sandbox_session_meta(
             },
         )
     except ToolError as exc:
-        if exc.code == "sandbox.forbidden":
-            status = 403
-        elif exc.code == "sandbox.session_not_found":
-            status = 404
-        else:
-            status = 400
+        if exc.code == "sandbox.session_not_found":
+            return JSONResponse(
+                content={"session_id": session_id, "alive": False},
+                headers={"Cache-Control": "no-store"},
+            )
+        status = 403 if exc.code == "sandbox.forbidden" else 400
         raise HTTPException(
             status_code=status, detail={"code": exc.code, "message": exc.message}
         ) from exc
     if not isinstance(meta, dict):
         raise HTTPException(status_code=502, detail={"code": "sandbox.unavailable"})
     return JSONResponse(
-        content=_sandbox_public_meta(session_id, meta),
+        content={**_sandbox_public_meta(session_id, meta), "alive": True},
         headers={"Cache-Control": "no-store"},
     )
 
