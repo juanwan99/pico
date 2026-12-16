@@ -30,7 +30,7 @@ DATE: 2026-09-02
 
 ## B · 现网 / 产品
 
-11. **用法 = Grok。第一需求 = 长任务高质量跑完（业主 2026-09-28 · #1090）。** 禁问句/材料特判、禁词表监工、禁自研压缩器/记忆 OS。只接 Pi 官方 compact。能力并列，禁焊死路径。**产品主线是办公**（Word/Excel/HTML/PPT）；写代码是仆人，不是编程产品。专用办公动词是捷径，不是天花板。天花板 = 隔离工作区真跑 python-docx / openpyxl / python-pptx + 文档 skill 工艺 + 上游 Pi 内建工具。成熟文档 skill 可常驻。加一个万能 exec 而旧协议照旧 = 不算进步。**「不要 bash」「宿主 `--no-builtin-tools` 永在」SUPERSEDED（A：箱内打开 read/write/edit/bash）。** 宿主 shell 仍禁。不自研自制 jail。写办公走隔离工作区；`sandbox_office_lib` 仍是现网写路（#952 已从网关拆除 generate_* / inspect）。
+11. **用法 = Grok。第一需求 = 长任务高质量跑完（业主 2026-09-28 · #1090）。** 禁问句/材料特判、禁词表监工、禁自研压缩器/记忆 OS。只接 Pi 官方 compact。能力并列，禁焊死路径。**产品主线是办公**（Word/Excel/HTML/PPT）；写代码是仆人，不是编程产品。专用办公动词是捷径，不是天花板。天花板 = 隔离工作区真跑 python-docx / openpyxl / python-pptx + 文档 skill 工艺 + 上游 Pi 内建工具。成熟文档 skill 可常驻。加一个万能 exec 而旧协议照旧 = 不算进步。**「不要 bash」「宿主 `--no-builtin-tools` 永在」SUPERSEDED（A：箱内打开 read/write/edit/bash）。** 宿主 shell 仍禁。不自研自制 jail。写办公走隔离工作区；`sandbox_office_lib` 仍是现网写路（#952 已从网关拆除办公文档生成器 `generate_docx/pptx/xlsx_document` / inspect；生成网页 / 生图 / 结构图常驻，不在此列）。
 12. **CLAIM-WB-DEGREE-WEB 业主 2026-08-26 已签 YES** @ tip `dcb47c00…`（#449/#316 OWNER DECISION）。工程仍禁改口/再代签。记忆 OS 仍挂起；人视角薄层（名+最近文件）#733/#736 已部。
 13. **`juanwan99/oneflow` 不当真源**（已 Archive）。
 14. **改 Python 工具说明 ≠ Pi 看见。** 真路径：`pico-gateway-tools.ts` + `SYSTEM.md`。
