@@ -259,16 +259,17 @@ export function PicoChatTaskBar({
       ledger.statusLabel.startsWith('已停止'))
       ? ledger.statusLabel
       : null;
+  const continuing = Boolean(
+    continuedReplyId && messages?.some((message) =>
+      message.isCreatedByUser && message.parentMessageId === continuedReplyId &&
+      message.messageId === ledger.run?.request_message_id,
+    ),
+  );
   const taskRunBarProps: TaskRunBarProps = {
     isSubmitting,
-    continuing: Boolean(
-      continuedReplyId && messages?.some((message) =>
-        message.isCreatedByUser && message.parentMessageId === continuedReplyId &&
-        message.messageId === ledger.run?.request_message_id,
-      ),
-    ),
+    continuing,
     model: ledger.run?.model,
-    statusLabel: ledger.statusLabel,
+    statusLabel: continuing ? ledger.cloudStatusLabel : ledger.statusLabel,
     completedLabel,
     canCancel: canCancelTask,
     cancelling: ledger.cancelling,

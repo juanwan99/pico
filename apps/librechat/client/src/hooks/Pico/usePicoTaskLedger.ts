@@ -36,6 +36,8 @@ export type PicoLedgerState = {
   events: PicoRunEvent[];
   artifacts: PicoArtifact[];
   statusLabel: string | null;
+  /** Ledger label ignoring the local stream; only the 继续生成 task bar shows it. */
+  cloudStatusLabel: string | null;
   continueKind: ContinueKind;
   eventsStatus: EventsLoadStatus;
   eventsError: string | null;
@@ -628,11 +630,6 @@ export function computeRunStatusLabel(
   if (liveAskEvent(events) && (isActiveRun(run) || isSubmitting)) {
     return '在等你选';
   }
-  if (isActiveRun(run)) {
-    const runtime = runtimeHint(events);
-    // Durable default: ledger is source of truth after reload / tab close.
-    return runtime ? `云端运行中 · ${runtime}` : '云端运行中（关闭页面不中断）';
-  }
   if (isSubmitting) {
     return '等待回复';
   }
@@ -641,6 +638,11 @@ export function computeRunStatusLabel(
       return '已完成';
     }
     return null;
+  }
+  if (isActiveRun(run)) {
+    const runtime = runtimeHint(events);
+    // Durable default: ledger is source of truth after reload / tab close.
+    return runtime ? `云端运行中 · ${runtime}` : '云端运行中（关闭页面不中断）';
   }
   return run.status;
 }
@@ -1121,6 +1123,7 @@ export function usePicoTaskLedger(
     events,
     artifacts,
     statusLabel: computeRunStatusLabel(run, isSubmitting, artifacts, events, { eventsStatus }),
+    cloudStatusLabel: computeRunStatusLabel(run, false, artifacts, events, { eventsStatus }),
     continueKind: eventsStatus === 'loaded' ? continueKindForRun(run, events) : null,
     eventsStatus,
     eventsError,

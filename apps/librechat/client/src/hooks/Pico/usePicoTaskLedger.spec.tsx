@@ -143,11 +143,11 @@ describe('workbench Chinese progress (T-AGENT-FACE-V1)', () => {
     ).toBe('在等你选');
   });
 
-  it('switches from waiting to cloud running while the local stream is still open', () => {
+  it('keeps 等待回复 while the local stream is open and shows cloud running after it closes', () => {
+    const running = { id: 'r2', task_id: 't1', status: 'running' } as const;
     expect(computeRunStatusLabel(null, true, [])).toBe('等待回复');
-    expect(computeRunStatusLabel({ id: 'r2', task_id: 't1', status: 'running' }, true, [])).toBe(
-      '云端运行中（关闭页面不中断）',
-    );
+    expect(computeRunStatusLabel(running, true, [])).toBe('等待回复');
+    expect(computeRunStatusLabel(running, false, [])).toBe('云端运行中（关闭页面不中断）');
   });
 
   it('labels an active run parked on ask_user, not 云端继续中', () => {
@@ -524,7 +524,7 @@ describe('usePicoTaskLedger', () => {
         });
       }
       await waitFor(() => expect(result.current.run?.id).toBe('run-delayed'));
-      expect(result.current.statusLabel).toBe('云端运行中（关闭页面不中断）');
+      expect(result.current.statusLabel).toBe('等待回复');
     } finally {
       unmount();
       jest.useRealTimers();
@@ -559,7 +559,7 @@ describe('usePicoTaskLedger', () => {
 
     try {
       await waitFor(() => expect(result.current.run?.status).toBe('running'));
-      expect(result.current.statusLabel).toBe('云端运行中（关闭页面不中断）');
+      expect(result.current.statusLabel).toBe('等待回复');
 
       await act(async () => {
         jest.advanceTimersByTime(2000);
@@ -806,7 +806,7 @@ describe('usePicoTaskLedger', () => {
 
     expect(mockedRetryRun).toHaveBeenCalledWith('run-failed');
     expect(result.current.run).toMatchObject({ id: 'run-retry', status: 'queued' });
-    expect(result.current.statusLabel).toBe('云端运行中（关闭页面不中断）');
+    expect(result.current.statusLabel).toBe('等待回复');
     unmount();
   });
 

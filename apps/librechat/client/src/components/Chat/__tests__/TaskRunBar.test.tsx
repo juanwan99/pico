@@ -334,6 +334,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     events: [],
     artifacts: [],
     statusLabel: '先停在这里 · 到了单次时长上限',
+    cloudStatusLabel: '先停在这里 · 到了单次时长上限',
     continueKind: 'pause',
     eventsStatus: 'loaded',
     eventsError: null,
@@ -457,7 +458,8 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     const running = (id: string) => ledger({
       run: { ...pausedRun, status: 'running', id: 'run-' + id, request_message_id: id },
       continueKind: null,
-      statusLabel: '云端运行中（关闭页面不中断）',
+      statusLabel: '等待回复',
+      cloudStatusLabel: '云端运行中（关闭页面不中断）',
     });
     const sending = { ...base, isSubmitting: true, canCancelTask: true, messages: [...messages, followUp] };
     view.rerender(<PicoChatTaskBar {...sending} ledger={running('other')} />);
