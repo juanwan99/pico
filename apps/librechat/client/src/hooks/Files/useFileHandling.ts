@@ -501,5 +501,4 @@ export const usePicoFileHandling = (params?: UseFileHandling) =>
 export const useFileHandling = (params?: UseFileHandling) =>
   useFileHandlingCore(params, useChatContext());
 
-// The paste/drop router still imports the default hook.
-export default usePicoFileHandling;
+export default useFileHandling;
