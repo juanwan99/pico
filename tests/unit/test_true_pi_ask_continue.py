@@ -6,7 +6,6 @@ import asyncio
 import json
 from types import SimpleNamespace
 
-import httpx
 import pytest
 from pico_orchestrator import ask_user
 from pico_orchestrator.run_types import RunCaps
@@ -16,6 +15,7 @@ from pico_orchestrator.true_pi.events import EventMapState
 from pico_orchestrator.true_pi.tool_server import ToolServer
 from pico_orchestrator.workbench_progress import sidebar_progress_delta
 from test_openai_compat_rail_trial import rail_client as api_client_fixture
+from test_true_pi_spend_cap import _post_tool
 
 api_client = api_client_fixture
 
@@ -91,47 +91,42 @@ def harness(monkeypatch, tmp_path):
 
             await event({"type": "agent_start"})
             srv = servers[self.run_id]
-            async with httpx.AsyncClient(trust_env=False) as client:
-                for i, question in enumerate(self.questions):
-                    args = {"question": question, "options": self.options}
-                    await event(
-                        {
-                            "type": "tool_execution_start",
-                            "toolName": "ask_user",
-                            "toolCallId": str(i),
-                            "args": args,
-                        }
-                    )
-                    response = await client.post(
-                        srv.base_url + "/v1/tool",
-                        json={
-                            "tool": "ask_user",
-                            "arguments": args,
+            for i, question in enumerate(self.questions):
+                args = {"question": question, "options": self.options}
+                await event(
+                    {
+                        "type": "tool_execution_start",
+                        "toolName": "ask_user",
+                        "toolCallId": str(i),
+                        "args": args,
+                    }
+                )
+                # Use the shared loopback POST so client initialization cannot consume
+                # the fake Pi turn's wall budget before the question reaches the server.
+                status, body = await asyncio.wait_for(
+                    _post_tool(srv.port, srv.token, "", tool="ask_user", args=args), timeout=5
+                )
+                self.replies.append((status, body))
+                await event(
+                    {
+                        "type": "tool_execution_end",
+                        "toolName": "ask_user",
+                        "toolCallId": str(i),
+                        "result": {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": json.dumps(
+                                        body.get("result", body),
+                                        ensure_ascii=False,
+                                    ),
+                                }
+                            ],
+                            "details": body.get("result", body),
                         },
-                        headers={"Authorization": f"Bearer {srv.token}"},
-                    )
-                    self.replies.append(response)
-                    body = response.json()
-                    await event(
-                        {
-                            "type": "tool_execution_end",
-                            "toolName": "ask_user",
-                            "toolCallId": str(i),
-                            "result": {
-                                "content": [
-                                    {
-                                        "type": "text",
-                                        "text": json.dumps(
-                                            body.get("result", body),
-                                            ensure_ascii=False,
-                                        ),
-                                    }
-                                ],
-                                "details": body.get("result", body),
-                            },
-                            "isError": response.status_code != 200,
-                        }
-                    )
+                        "isError": status != 200,
+                    }
+                )
             if self.stop_after_ask:
                 self.stopped = True
             if self.stream:
@@ -197,18 +192,22 @@ def harness(monkeypatch, tmp_path):
     return run
 
 
-async def test_timeout_continues_through_pi_and_appends_host_notice(harness):
-    result, events, server, pi = await harness()
+@pytest.mark.parametrize("stream", [False, True])
+async def test_timeout_continues_through_pi_and_appends_host_notice(harness, stream):
+    result, events, server, pi = await harness(stream=stream)
+    assert not [p for k, p in events if k == "run.stop_evidence"]
     assert result.status == "succeeded"
-    assert pi.replies[0].status_code == 200
-    assert pi.replies[0].json()["result"] == {
+    assert pi.replies[0][0] == 200, pi.replies[0][1]
+    assert pi.replies[0][1]["result"] == {
         "answered": False,
         "pending": True,
         "question": QUESTION,
         "note": NOTE,
     }
     assert server.unanswered_asks == [QUESTION]
-    assert result.final_text.endswith(notice(QUESTION))
+    assert result.final_text == "排版已完成。\n\n" + notice(QUESTION)
+    assert wire_text(events) == result.final_text
+    assert ask_user.pending(pi.run_id) is None
     assert [p["text"] for k, p in events if k == "message.delta"] == [result.final_text]
     assert any(k == "ui.prompt.end" and p["text"] == "没等到回答，先往下做了" for k, p in events)
     row = next(p for k, p in events if k == "tool.result")
@@ -219,7 +218,7 @@ async def test_timeout_continues_through_pi_and_appends_host_notice(harness):
 async def test_answered_run_has_no_notice(harness):
     result, _, server, pi = await harness(answer=True)
     assert result.status == "succeeded"
-    assert pi.replies[0].json()["result"]["answer"] == "A3"
+    assert pi.replies[0][1]["result"]["answer"] == "A3"
     assert server.unanswered_asks == []
     assert result.final_text == "排版已完成。"
 
@@ -247,7 +246,7 @@ async def test_stop_after_timeout_is_cancelled_without_notice(harness):
 
 async def test_invalid_options_are_errors_not_unanswered(harness):
     result, _, server, pi = await harness(options=["A4"])
-    assert pi.replies[0].json()["result"] == {
+    assert pi.replies[0][1]["result"] == {
         "ok": False,
         "error": "need at least two options",
     }
