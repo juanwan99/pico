@@ -132,6 +132,7 @@ if [[ "$1" == ps ]]; then
   exit "$BACKUP_TEST_PS_RC"
 fi
 if [[ "$1" == inspect ]]; then echo fixture-image; exit 0; fi
+if [[ "$*" == *"mongorestore --archive --gzip --quiet"* ]]; then exit 0; fi
 if [[ "$*" == *'quick_check='* ]]; then echo 'quick_check=ok runs=1'; exit 0; fi
 if [[ "$*" == *'countDocuments'* ]]; then echo 'conversations=1 messages=1'; exit 0; fi
 if [[ "$*" == *'ping:1'* ]]; then echo 1; exit 0; fi
@@ -648,51 +649,65 @@ def test_watch_with_unavailable_work(tmp_path):
     assert (tmp_path / "alert.log").is_file()
 
 
-@pytest.mark.parametrize("failure", ["open", "flush"])
+@pytest.mark.parametrize("failure", ["open", "flush", "full_disk"])
 def test_local_unwritable_status_alerts_before_rotation(tmp_path, failure):
     status = tmp_path / "logs/pico-backup-local-status.json"
     status.parent.mkdir()
+    log_path = status.parent / "pico-backup.log"
     if failure == "open":
         status.mkdir()
     else:
         status.symlink_to("/dev/full")
+    if failure == "full_disk":
+        log_path.symlink_to("/dev/full")
     local = tmp_path / "pico-backup-local"
     for day in range(1, 4):
         (local / _stamp(day)).mkdir(parents=True)
         (local / _stamp(day) / "COMPLETE").write_text(_stamp(day))
     result = _run_backup(tmp_path, command="run-local", stamp=_stamp(4))
-    log = (tmp_path / "logs/pico-backup.log").read_text()
-    assert result.returncode == 1, log
+    assert result.returncode == 1, result.stderr
+    assert f"cannot write OK to {status}" in (tmp_path / "alert.log").read_text()
     assert sorted(p.parent.name for p in local.glob("*/COMPLETE")) == [
         _stamp(day) for day in range(1, 5)
     ]
-    assert str(status) in (tmp_path / "alert.log").read_text()
-    assert f"cannot write FAIL to {status}" in log
-    assert f"FAIL cannot write OK to {status}" in log
-    assert f" OK {_stamp(4)}" not in log
+    if failure != "full_disk":
+        log = log_path.read_text()
+        assert f"cannot write FAIL to {status}" in log
+        assert f"FAIL cannot write OK to {status}" in log
+        assert f" OK {_stamp(4)}" not in log
     _assert_local_only(tmp_path)
 
 
 @pytest.mark.parametrize("step", ["", "mongorestore"])
-def test_local_drill_full_status_disk_still_alerts(tmp_path, step):
+@pytest.mark.parametrize("full_log", [False, True])
+def test_local_drill_full_status_disk_still_alerts(tmp_path, step, full_log):
     assert _run_backup(tmp_path, command="run-local", stamp=_stamp(1)).returncode == 0
     status = tmp_path / "logs/pico-backup-local-drill-status.json"
     status.symlink_to("/dev/full")
+    log_path = status.parent / "pico-backup.log"
+    if full_log:
+        log_path.unlink()
+        log_path.symlink_to("/dev/full")
     result = _run_backup(tmp_path, step, command="drill-local")
-    log = (tmp_path / "logs/pico-backup.log").read_text()
-    assert result.returncode == 1, log
-    assert "DRILL_OK" not in log
-    assert f"cannot write FAIL to {status}" in log
+    assert result.returncode == 1, result.stderr
+    if not full_log:
+        log = log_path.read_text()
+        assert "DRILL_OK" not in log
+        assert f"cannot write FAIL to {status}" in log
     assert (step or f"cannot write OK to {status}") in (tmp_path / "alert.log").read_text()
     _assert_local_only(tmp_path)
 
 
-def test_stale_watch_full_status_disk_still_alerts(tmp_path):
+@pytest.mark.parametrize("full", ["status", "log", "both"])
+def test_stale_watch_full_disk_still_alerts(tmp_path, full):
     status = tmp_path / "logs/pico-backup-local-status.json"
     status.parent.mkdir()
-    status.symlink_to("/dev/full")
+    if full != "log":
+        status.symlink_to("/dev/full")
+    if full != "status":
+        (status.parent / "pico-backup.log").symlink_to("/dev/full")
     result = _run_backup(tmp_path, command="watch", status_path=status)
-    assert result.returncode == 1, (tmp_path / "logs/pico-backup.log").read_text()
+    assert result.returncode != 0, result.stderr
     assert "pico-backup-local.timer" in (tmp_path / "alert.log").read_text()
 
 

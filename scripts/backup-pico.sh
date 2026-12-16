@@ -47,7 +47,9 @@ PART_MB="${PICO_BACKUP_PART_MB:-128}"
 umask 077
 mkdir -p "$LOG_DIR"
 
-log() { printf '%s %s\n' "$(date -Iseconds)" "$*" >&2; }
+# Report log write errors on exit so set -e cannot interrupt status updates or alerts.
+log_rc=0
+log() { printf '%s %s\n' "$(date -Iseconds)" "$*" >&2 || log_rc=$?; }
 
 write_status() {
   python3 - "$STATUS_JSON" "$1" "${2:-}" <<'PY'
@@ -307,7 +309,7 @@ drill_alert() {
 drill_fail() {
   if [[ "$CORRUPT" == flipped ]]; then
     log "CORRUPT_CAUGHT $1"  # the flipped byte was stopped: what --corrupt is meant to prove
-    exit 0
+    exit "$log_rc"
   fi
   if [[ "$CORRUPT" == armed ]]; then
     log "CORRUPT_PROBE_ERROR $1"  # failed before the flip: proves nothing, status untouched
@@ -472,3 +474,4 @@ case "${1:-}" in
   watch) exec >>"$LOG_DIR/pico-backup.log" 2>&1; cmd_watch ;;
   *) echo "usage: $0 run|run-local|drill [--corrupt]|drill-local [--corrupt]|watch" >&2; exit 2 ;;
 esac
+exit "$log_rc"
