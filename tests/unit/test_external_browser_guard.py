@@ -800,6 +800,31 @@ async def test_main_action_after_child_switch(clicked_child, action):
     assert ext.state == "acting"
 
 
+@pytest.mark.parametrize("action", ["key", "click"])
+@pytest.mark.parametrize("event", ["framedetached", "framenavigated"])
+async def test_failed_dispatch_keeps_child_target(clicked_child, monkeypatch, action, event):
+    ext, page, child = clicked_child
+    page.active_info = page.elements["e2"]
+    evaluate = page.evaluate
+
+    async def push_state(script, arg=None):
+        if "__picoExtWatch" in script and arg == 1:
+            await page.goto("http://intranet.test/next")
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", push_state)
+    with pytest.raises(ToolError) as err:
+        await (ext.press_key("Enter") if action == "key" else ext.click_ref("e2"))
+    assert err.value.code == "external_browser.page_changed"
+    assert page.actions == [("click", "f1e2")] and page.internal_depth == 0
+    await ext.snapshot()
+    assert ext.state == "acting"
+    if event == "framenavigated":
+        child.url = "https://other.test/frame"
+    page.emit(event, child.main_frame)
+    assert ext.state == "waiting_human"
+
+
 @pytest.mark.parametrize("reread", [False, True])
 @pytest.mark.parametrize("url", ["http://intranet.test/form#step", "http://intranet.test/new"])
 @pytest.mark.parametrize("via", ["history", "navigate", "back"])

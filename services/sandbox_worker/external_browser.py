@@ -119,6 +119,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
             if info["tag"] != "IFRAME":
                 return info
             frame = await self._child_frame(frame.evaluate_handle(_FOCUS_JS))
+            self._target = (frame, self._nav[page])
     async def _control(self, loc, epoch, page, *, activate=True):
         try:
             raw = await loc.evaluate(_EL_JS, timeout=5_000)
@@ -132,19 +133,22 @@ class ExternalBrowserPage(ExternalBrowserSession):
             raise self._wait_human(step)
         return raw
     async def _run(self, coro: Any, page: Any = None, err: str = "", sec: Any = None,
-                   *, key="", control=None, opening=None) -> Any:
+                   *, key="", control=None, opening=None, frame=None) -> Any:
         epoch, started = self._interrupt, False
         async def dispatch():
             nonlocal started
             if page and opening is None:
                 await self._verify_stamp(page, False, start=True)
+                # A stale action must leave the previous frame and its navigation count intact.
+                if frame is not None:
+                    self._target = None if frame is page.main_frame else (frame, self._nav[page])
             if opening is None and self._target and epoch is self._interrupt:
                 await self._check_navigation(self._target)
             self._dispatch_gate(epoch, page, opening=opening)
             if key:
                 try:
                     info = (await control.evaluate(_EL_JS, timeout=2_000) if control else
-                            await asyncio.wait_for(self._active_info(page.main_frame), 2.0))
+                            await asyncio.wait_for(self._active_info(frame), 2.0))
                 except ToolError:
                     raise
                 except Exception as exc:
@@ -189,18 +193,18 @@ class ExternalBrowserPage(ExternalBrowserSession):
             values = [*self._pws, *self._typed, *(sec or ())]
             d = _b._mask_action_values(str(exc), values + [" ".join(v.split()) for v in values])
             raise _eb("action_failed", f"{err}：{d}" if err else d) from None
-    async def _prepare_ref(self, ref: str) -> tuple[Any, Any, dict[str, Any]]:
+    async def _prepare_ref(self, ref: str) -> tuple[Any, Any, dict[str, Any], Any]:
         page, token = self._guard(True), (ref or "").strip()
         await self._verify_stamp(page, True)
         if not _b.REF_RE.fullmatch(token):
             raise ToolError("tool.invalid_arguments", "ref 必须是快照里的编号，例如 e8")
         loc = page.locator(f"aria-ref={token}")
         raw = await self._control(loc, self._interrupt, page, activate=False)
+        frame = page.main_frame
         if raw.get("tag") == "IFRAME" or token.startswith("f"):
-            await self._child_frame(loc.element_handle(timeout=5_000), raw.get("tag") != "IFRAME")
-        else:
-            self._target = None
-        return page, loc, raw
+            frame = await self._child_frame(
+                loc.element_handle(timeout=5_000), raw.get("tag") != "IFRAME")
+        return page, loc, raw, frame
     async def _sel(self, loc: Any, val: Any) -> None:
         vals = [str(v) for v in (val if isinstance(val, list) else [val])]
         try:
@@ -244,19 +248,19 @@ class ExternalBrowserPage(ExternalBrowserSession):
             raise _eb("action_failed", "这个标签页没有上一页")
         self._stamp = None
     async def click_ref(self, ref: str, *, double: bool = False) -> None:
-        page, loc, info = await self._prepare_ref(ref)
+        page, loc, info, frame = await self._prepare_ref(ref)
         if step := high_risk_control(info):
             raise self._wait_human(step)
         click = loc.dblclick if double else loc.click
-        await self._run(click(timeout=5_000), page, "点不到元素", control=loc)
+        await self._run(click(timeout=5_000), page, "点不到元素", control=loc, frame=frame)
     async def hover_ref(self, ref: str) -> None:
-        page, loc, _ = await self._prepare_ref(ref)
-        await self._run(loc.hover(timeout=5_000), page, "移不到元素上")
+        page, loc, _, frame = await self._prepare_ref(ref)
+        await self._run(loc.hover(timeout=5_000), page, "移不到元素上", frame=frame)
     async def select_ref(self, ref: str, values: list[str]) -> None:
-        page, loc, _ = await self._prepare_ref(ref)
-        await self._run(self._sel(loc, values), page, "下拉框选项选不进去")
+        page, loc, _, frame = await self._prepare_ref(ref)
+        await self._run(self._sel(loc, values), page, "下拉框选项选不进去", frame=frame)
     async def type_ref(self, ref: str, text: str, *, submit: bool, slowly: bool = False) -> None:
-        page, loc, info = await self._prepare_ref(ref)
+        page, loc, info, frame = await self._prepare_ref(ref)
         if submit and (step := high_risk_submit(info)):
             raise self._wait_human(step)
         t = loc.locator(_b.EDIT_HOST_XPATH) if info.get("inside_editable") else loc
@@ -274,7 +278,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
                 self._dispatch_gate(epoch, page, {"frame_url": origin})
                 await page.keyboard.type(char)
         op = type_chars() if slowly else t.fill(text, timeout=5_000)
-        await self._run(op, page, "无法输入文字", [text])
+        await self._run(op, page, "无法输入文字", [text], frame=frame)
         if submit:
             await self._run(t.press("Enter", timeout=5_000), page, "无法输入文字", [text],
                             key="Enter", control=t)
@@ -286,7 +290,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
         for idx, f in enumerate(fields):
             ref, val = str(f.get("ref") or "").strip(), f.get("value")
             try:
-                page, loc, info = await self._prepare_ref(ref)
+                page, loc, info, frame = await self._prepare_ref(ref)
                 tag, kind, role = (str(info.get(k) or "").lower() for k in ("tag", "type", "role"))
                 if tag == "input" and kind == "file":
                     raise self._wait_human("上传文件")
@@ -302,7 +306,8 @@ class ExternalBrowserPage(ExternalBrowserSession):
                     txt = "" if val is None else str(val)
                     (self._pws if kind == "password" else self._typed).append(txt)
                     coro, sec = loc.fill(txt, timeout=5_000), [txt]
-                await self._run(coro, page, "填写失败", sec, control=loc if chk else None)
+                await self._run(coro, page, "填写失败", sec,
+                                control=loc if chk else None, frame=frame)
                 done.append(ref)
             except ToolError as exc:
                 msg = f"第 {idx + 1} 格（{ref}）停止，前 {len(done)} 格已完成：{exc.message}"
@@ -313,8 +318,8 @@ class ExternalBrowserPage(ExternalBrowserSession):
         if not token or len(token) > 32:
             raise ToolError("tool.invalid_arguments", "key 必须是按键名，例如 Enter / Tab")
         await self._verify_stamp(page, False)
-        self._target = None
-        await self._run(page.keyboard.press(token), page, "按键失败", key=token)
+        await self._run(page.keyboard.press(token), page, "按键失败",
+                        key=token, frame=page.main_frame)
     async def wait_for(self, *, text: str = "", text_gone: str = "", seconds: float = 0.0) -> None:
         page, sec = self._guard(True), max(0.0, min(float(seconds or 0.0), _b.WAIT_MAX_S))
         ms = int((sec or _b.WAIT_MAX_S) * 1000)
@@ -329,7 +334,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
         if not self.allow_upload:
             raise self._wait_human("上传本地文件")
         payload = _g.upload_payload(files)
-        page, loc, info = await self._prepare_ref(ref)
+        page, loc, info, frame = await self._prepare_ref(ref)
         if step := high_risk_control(info):
             raise self._wait_human(step)
         tag = str(info.get("tag") or "").upper()
@@ -338,7 +343,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
         is_input = tag == "INPUT" and kind == "file"
         if is_input:
             op = loc.set_input_files(payload, timeout=5_000)
-            await self._run(op, page, "传不上文件", control=loc)
+            await self._run(op, page, "传不上文件", control=loc, frame=frame)
             return
         if tag not in {"BUTTON", "A"} and role not in {"button", "link"}:
             raise _eb("action_failed", "传不上：这个元素不是文件框，也不是选文件按钮")
@@ -364,7 +369,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
             finally:
                 await binding.evaluate("b => b.abort()")
                 await binding.dispose()
-        chooser = await self._run(_pick(), page, "选文件失败", control=loc)
+        chooser = await self._run(_pick(), page, "选文件失败", control=loc, frame=frame)
         await self._run(chooser.set_files(payload, timeout=5_000), page, "传不上文件")
 
     async def page_file(self, files: list[tuple[str, str, bytes]]) -> dict[str, Any]:

@@ -165,7 +165,6 @@ class ExternalBrowserSession:
             self._dispatch_gate(epoch, page)
             raise self._wait_human("无法确认子框架来源") from exc
         self._dispatch_gate(epoch, page, {"frame_url": url})
-        self._target = (frame, self._nav[page])
         return frame
 
     def authorize_origin(self, origin: str) -> str:
