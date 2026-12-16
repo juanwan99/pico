@@ -29,7 +29,7 @@ describe('SandboxWebPane drag', () => {
     (getPicoSandboxScreenshot as jest.Mock).mockResolvedValue(
       new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
     );
-    (getPicoSandboxSession as jest.Mock).mockResolvedValue({ url: 'https://example.com/' });
+    (getPicoSandboxSession as jest.Mock).mockResolvedValue({ alive: true, url: 'https://example.com/' });
     (streamPicoSandbox as jest.Mock).mockReturnValue(new Promise(() => undefined));
     (postPicoSandboxInput as jest.Mock).mockReset().mockResolvedValue({});
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: () => 'blob:p' });

@@ -105,7 +105,7 @@ jest.mock('~/utils', () => ({
   removePreviewEntry: jest.fn(),
 }));
 
-import useFileHandling from '~/hooks/Files/useFileHandling';
+import { usePicoFileHandling } from '~/hooks/Files/useFileHandling';
 import { applyPicoUploadForm, shouldShortCircuitAgentUpload } from '~/utils/picoUploadForm';
 
 describe('picoUploadForm helpers', () => {
@@ -168,7 +168,7 @@ describe('picoUploadForm helpers', () => {
   });
 });
 
-describe('Pico upload form behavior in useFileHandling', () => {
+describe('Pico upload form behavior in usePicoFileHandling', () => {
   beforeEach(() => {
     jest.clearAllMocks();
     sessionStorage.clear();
@@ -183,7 +183,7 @@ describe('Pico upload form behavior in useFileHandling', () => {
       endpoint: 'openAI',
     };
 
-    const { result } = renderHook(() => useFileHandling());
+    const { result } = renderHook(() => usePicoFileHandling());
     // Must not pre-populate sessionStorage before an actual upload
     expect(sessionStorage.getItem('pico:pendingConvo')).toBeNull();
 
@@ -214,7 +214,7 @@ describe('Pico upload form behavior in useFileHandling', () => {
       endpoint: 'openAI',
     };
 
-    const { result } = renderHook(() => useFileHandling());
+    const { result } = renderHook(() => usePicoFileHandling());
     await act(async () => {
       await result.current.handleFiles([new File(['tmp'], 'tmp.txt', { type: 'text/plain' })]);
     });
@@ -233,7 +233,7 @@ describe('Pico upload form behavior in useFileHandling', () => {
     };
 
     const { result } = renderHook(() =>
-      useFileHandling({
+      usePicoFileHandling({
         endpointOverride: EModelEndpoint.agents,
         additionalMetadata: { agent_id: 'agent-123' },
       }),
@@ -260,7 +260,7 @@ describe('Pico upload form behavior in useFileHandling', () => {
   it('updates chip progress in onSuccess for agent message_file uploads and short-circuits non-message agent uploads', () => {
     mockConversation = { conversationId: 'convo-1', endpoint: EModelEndpoint.agents };
     renderHook(() =>
-      useFileHandling({
+      usePicoFileHandling({
         endpointOverride: EModelEndpoint.agents,
         additionalMetadata: { agent_id: 'agent-123' },
       }),
@@ -294,7 +294,7 @@ describe('Pico upload form behavior in useFileHandling', () => {
     jest.useFakeTimers();
     try {
       mockConversation = { conversationId: Constants.NEW_CONVO, endpoint: 'openAI' };
-      renderHook(() => useFileHandling());
+      renderHook(() => usePicoFileHandling());
 
       const body = new FormData();
       body.append('file_id', 'failed-file-id');

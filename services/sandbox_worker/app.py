@@ -217,10 +217,9 @@ async def get_session(
 ) -> dict[str, Any]:
     _require_token(x_pico_sandbox_token)
     try:
-        sess = RUNTIME.require_owner(
+        return await RUNTIME.session_meta(
             session_id, school_id=school_id, membership_id=membership_id
         )
-        return await RUNTIME.pane_meta(sess)
     except ToolError as exc:
         raise _tool_http(exc) from exc
 
