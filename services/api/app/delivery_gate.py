@@ -66,7 +66,7 @@ def turn_can_write() -> bool:
     return _turn_writers_visible.get() is not False
 
 
-async def _prior_user_artifact_count(session: Any, run: Any) -> int:
+async def prior_user_artifacts(session: Any, run: Any) -> list[tuple[str, str, int]]:
     """User files already on this chat (other runs/tasks), not this run."""
     from sqlalchemy import select as sql_select
 
@@ -74,7 +74,7 @@ async def _prior_user_artifact_count(session: Any, run: Any) -> int:
 
     task = await session.get(TaskRow, run.task_id)
     if task is None:
-        return 0
+        return []
     cid = str(getattr(task, "conversation_id", "") or "").strip()
     stmt = (
         sql_select(ArtifactRow.kind, ArtifactRow.title, ArtifactRow.byte_size)
@@ -89,8 +89,7 @@ async def _prior_user_artifact_count(session: Any, run: Any) -> int:
         stmt = stmt.where(TaskRow.conversation_id == cid)
     else:
         stmt = stmt.where(ArtifactRow.task_id == task.id)
-    rows = list((await session.execute(stmt)).all())
-    return count_user_artifacts(list(rows))
+    return list((await session.execute(stmt)).all())
 
 
 def _office_shell_failure(art_list: list[tuple[Any, ...]]) -> str | None:
@@ -172,7 +171,7 @@ async def apply_delivery_gate(
     user_art_count = count_user_artifacts(
         [(kind, title, byte_size) for kind, title, byte_size, _inline, _enc in art_list]
     )
-    prior_artifact_count = await _prior_user_artifact_count(session, run)
+    prior_artifact_count = count_user_artifacts(await prior_user_artifacts(session, run))
     plan_skipped = await plan_execution_skipped(session, run_id)
     delivery_model = await first_delivery_model(session, run_id)
     required_outputs = (

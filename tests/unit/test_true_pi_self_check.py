@@ -152,15 +152,23 @@ def test_counts_against_the_files() -> None:
     assert self_check_facts("5 份家长通知已生成，在一个文档里。", one, had_files_before=False) == []
 
 
-def test_copy_count_combines_outputs_and_named_ledger_files_by_title() -> None:
+def test_copy_count_combines_all_outputs_and_ledger_files_by_title() -> None:
     report = _report([{"name": name, "ext": ".png"} for name in ("a.png", "b.png")])
     facts = self_check_facts(
-        "已交付 4 份文件，见 `a.png`、`c.png`。",
+        "已交付 5 份文件，见 `a.png`、`c.png`。",
         report,
         had_files_before=False,
         artifact_titles={"a.png", "c.png", "unmentioned.png"},
     )
-    assert facts == ["这一轮有 3 个新文件，回答说 4 份。"]
+    assert facts == ["这一轮有 4 个新文件，回答说 5 份。"]
+
+
+def test_recap_cannot_borrow_a_new_workspace_title():
+    report = _report([{"name": "new.txt"}], names=["old.txt", "new.txt"])
+    answer = "上轮已生成一份，见「new.txt」。本轮已生成一份，见「new.txt」。"
+    assert self_check_facts(answer, report, had_files_before=True) == [
+        "回答提到的 new.txt 不在此前交付的文件里。"
+    ]
 
 
 def test_prompt_is_facts_only_and_failure_fits_user_errors() -> None:
@@ -495,6 +503,13 @@ async def test_box_tool_ran_still_checks_a_data_answer(monkeypatch) -> None:
     "参考了 3 份统计公报，生成 data.xlsx 和 summary.docx",
     "来源 3 份，已生成 `data.xlsx` 和 `summary.docx`。",
     "读取了 3 份文件，附上 2 份文件。",
+    "本次未附上 3 份原始公报。",
+    "没有附上三份原始材料。",
+    "目前无法附上 3 份原始材料。",
+    "本次不再附上 3 份原始材料。",
+    "已生成三份原始材料的摘要。",
+    "已生成 2 份不同的教案。",
+    "已生成一份汇总。",
     "3 份统计公报的汇总已生成，另附说明",
     "已生成 3 份统计公报的汇总，见 data.xlsx 和 summary.docx",
     "附上三份公报的汇总，详见 data.xlsx 和 summary.docx。",
@@ -504,6 +519,7 @@ async def test_box_tool_ran_still_checks_a_data_answer(monkeypatch) -> None:
     "交了 3 份材料的汇总给明天的参会老师。",
     "已生成 3 份统计公报的汇总用于明天的教研。",
     "已生成 3 份统计公报的汇总用作明天的教研材料。",
+    "附上 3 份原始公报后，我再核对。",
 ])
 def test_source_copies_are_not_a_delivery_count(text):
     report = _report([
@@ -516,6 +532,9 @@ def test_source_copies_are_not_a_delivery_count(text):
 @pytest.mark.parametrize("text", [
     "已生成 3 份文档：a.docx、b.docx、c.docx",
     "本次共生成 3 份文档：a.docx、b.docx",
+    "已生成 3 份不同的教案。",
+    "3 份不同的教案已生成。",
+    "已生成 3 份独立的文件，未附上 2 份材料。",
     "交了 3 份文件。", "附上三份表格。", "3 份文档已生成。",
     "3 份文档均已生成完毕",
     "3 份文档均已生成完成。",
@@ -525,6 +544,8 @@ def test_source_copies_are_not_a_delivery_count(text):
     "交了 3 份文件给明天的参会老师。",
     "已生成 3 份文档用于明天的教研。",
     "已生成 3 份文档用作明天的教研材料。",
+    "已生成 3 份文档后，我又核对了一遍。",
+    "生成了 3 份文档后，我又核对了一遍。",
 ])
 def test_real_delivery_copy_mismatch_still_fails(text):
     report = _report([{"name": n, "ext": ".docx", "chars": 300}
@@ -598,3 +619,90 @@ def test_review_r3_bare_verb_without_completion_or_gong_is_not_copy_claim(text, 
         assert answer_claims_files(text) is True
     else:
         assert facts == []
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("已导出如下三份文件。", [3]),
+    ("已为您生成，共计三份。", [3]),
+    ("已生成 3 份教案，另附上 4 份说明。", [3, 4]),
+    ("已生成 2 份教案，另附上 1 份说明。", []),
+    ("未单独附上 4 份原件，另附上 3 份简报。", [3]),
+    ("本次没有另外附上三份原始公报。", []),
+    ("未改动原件并已生成 3 份副本。", [3]),
+    ("3 份独立的汇总表均已生成。", [3]),
+    ("3 份统计公报的对比表已生成。", []),
+    ("已生成 3 份不同的材料的对比表。", []),
+    ("附上 3 份教案，是否需要我再做一版？", [3]),
+    ("请确认是否需要生成 3 份教案？", []),
+    ("已生成 3 份完整的教案", [3]),
+    ("已生成 3 份不同版本的教案", [3]),
+    ("三份详细的报告均已导出。", [3]),
+    ("已生成 3 份原始材料的对比表。", []),
+    ("已按您的要求在不改变原意的前提下生成 3 份教案", [3]),
+    ("已在没有改动原稿的情况下导出三份文件。", [3]),
+    ("已生成教案，共 3 份", [3]),
+    ("已为您导出文件，合计三份。", [3]),
+    ("未生成教案，共 3 份。", []),
+    ("已生成共三份材料的汇总。", []),
+    ("本次未按您的要求附上 3 份原件。", []),
+    ("已生成两份文件，是否还需要我附上三份原件", []),
+    ("已生成 3 份教案，是否还需要我附上 4 份原件？", [3]),
+    ("已生成 2 份文件，是否还需要我附上 3 份原始公报？", []),
+    ("要不要再附上三份原件？已生成四份文件。", [4]),
+    ("已生成三份文件，需要我再附上四份原件吗？", [3]),
+    ("本轮按您上次提出的要求已生成 3 份教案", [3]),
+    ("根据您此前提供的材料已导出 3 份文件。", [3]),
+    ("上次已提交的材料我已生成 3 份报告", [3]),
+    ("已生成 3 份带答案的练习卷", [3]),
+    ("已生成 3 份精简的教案", [3]),
+    ("已生成 3 份全新的教案", [3]),
+    ("已生成三份完整的汇总表。", [3]),
+    ("三份含图表的报告已导出。", [3]),
+    ("已生成 3 份成绩单的汇总表和分析报告", []),
+    ("已导出三份试卷的答案。", []),
+    ("三份讲义的封面已生成。", []),
+    ("三份问卷的对比结果已生成。", []),
+    ("已生成三份反馈的整理结果。", []),
+    ("本次未能按您的要求附上 3 份原始公报", []),
+    ("没能根据您给的格式附上三份原件，另附上四份简报。", [4]),
+    ("已生成 2 份报告，共 3 份原始公报均未附上", []),
+    ("已生成 2 份报告，共 3 份原始公报均未提供", []),
+    ("已导出三份报告，合计四份原件没有单独交付。", [3]),
+    ("已生成 2 份报告，您还需要我附上 3 份原始公报，以便核对吗？", []),
+    ("已按您的需要生成三份报告，您还要我附上四份原件，以便核对吗？", [3]),
+    ("附上三份报告，需要我再附上四份原件，方便比对吗？", [3]),
+    ("已生成两份。如需附上三份公报，请告诉我。", []),
+    ("请附上 3 份原始公报，我再核对。", []),
+    ("麻烦您附上三份原件，我再核对", []),
+    ("本次无需附上 3 份原始公报。", []),
+    ("已生成 3 份教案，无须另附上 4 份原件。", [3]),
+    ("请查收：附上 3 份教案。", [3]),
+])
+def test_review_copy_claims(text, expected):
+    facts = self_check_facts(
+        text, _report(), had_files_before=False, artifact_titles={"a.txt", "b.txt"},
+    )
+    assert facts == [f"这一轮有 2 个新文件，回答说 {n} 份。" for n in expected]
+    if expected:
+        assert answer_claims_files(text)
+
+
+def test_turn_claim_may_cite_an_existing_input() -> None:
+    # A file cited as the source of this turn's work is not this turn's output.
+    report = _report([{"name": n, "ext": ".txt"} for n in ("d.txt", "e.txt")],
+                     names=["旧版.txt", "d.txt", "e.txt"])
+    text = "本轮已根据「旧版.txt」生成 2 份文件：「d.txt」「e.txt」。"
+    assert self_check_facts(text, report, had_files_before=True) == []
+    # Unmarked turn in the sidebar: the source is last turn's delivery.
+    sidebar = _report([{"name": n, "ext": ".txt"} for n in ("d.txt", "e.txt")])
+    unmarked = "已根据「旧版.txt」生成 2 份文件：「d.txt」「e.txt」。"
+    assert self_check_facts(unmarked, sidebar, had_files_before=True, prior_titles={"旧版.txt"}) == []
+    claimed = "本轮已生成「旧版.txt」和「d.txt」。"
+    assert self_check_facts(claimed, report, had_files_before=True) == [
+        "回答提到的 旧版.txt 在 outputs 里没有。"
+    ]
+    # A file this turn put in the chat ledger is not in outputs/.
+    gateway = "本轮已根据 outputs/a.txt 生成 2 份文件：「d.txt」「e.txt」。"
+    assert self_check_facts(gateway, report, had_files_before=True, artifact_titles={"a.txt"}) == [
+        "回答提到的 a.txt 在 outputs 里没有。"
+    ]
