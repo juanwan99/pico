@@ -139,9 +139,6 @@ class ExternalBrowserPage(ExternalBrowserSession):
             nonlocal started
             if page and opening is None:
                 await self._verify_stamp(page, False, start=True)
-                # A stale action must leave the previous frame and its navigation count intact.
-                if frame is not None:
-                    self._target = None if frame is page.main_frame else (frame, self._nav[page])
             if opening is None and self._target and epoch is self._interrupt:
                 await self._check_navigation(self._target)
             self._dispatch_gate(epoch, page, opening=opening)
@@ -162,8 +159,13 @@ class ExternalBrowserPage(ExternalBrowserSession):
                         raise self._wait_human(step)
             elif control:
                 await self._control(control, epoch, page)
-            started, self._navigating = True, opening is not None
+            started = True
             return await coro
+        # Navigation events must see this action's target as soon as it is in flight.
+        previous = self._target
+        if frame is not None:
+            self._target = None if frame is page.main_frame else (frame, self._nav[page])
+        self._navigating = opening is not None
         op, wake = asyncio.create_task(dispatch()), asyncio.create_task(epoch.wait())
         self._inflight.add(op)
         try:
@@ -177,12 +179,15 @@ class ExternalBrowserPage(ExternalBrowserSession):
             op.cancel()
             if not started:
                 coro.close()
+                if (frame is not None and page is self._page and self.state == "acting"
+                        and epoch is self._interrupt):
+                    self._target = previous
             self._navigating = False
             if page and opening is None and not page.is_closed():
                 await self._try(page.evaluate(_WATCH_JS, -1), 1.0, 0)
         try:
             op.done() and not op.cancelled() and op.exception()
-            if (opening is None and self._target and self.state == "acting"
+            if (started and opening is None and self._target and self.state == "acting"
                     and epoch is self._interrupt):
                 await self._check_navigation(self._target)
             self._dispatch_gate(epoch, page)

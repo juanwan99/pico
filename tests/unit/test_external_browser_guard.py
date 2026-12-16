@@ -800,6 +800,70 @@ async def test_main_action_after_child_switch(clicked_child, action):
     assert ext.state == "acting"
 
 
+@pytest.mark.parametrize("action", ["navigate", "back"])
+async def test_old_child_changes_at_main_navigation_start(clicked_child, action):
+    ext, page, child = clicked_child
+
+    def change_child():
+        child.url = "https://other.test/frame"
+        page.emit("framenavigated", child.main_frame)
+
+    asyncio.get_running_loop().call_soon(change_child)
+    if action == "navigate":
+        await ext.navigate("http://intranet.test/new")
+        assert page.url == "http://intranet.test/new"
+    else:
+        await ext.navigate_back()
+        assert page.url == "http://intranet.test/prev"
+    assert ext.state == "acting"
+
+
+@pytest.mark.parametrize("action", ["key", "click"])
+@pytest.mark.parametrize("event", ["framenavigated", "framedetached"])
+async def test_old_child_changes_during_main_stamp(clicked_child, monkeypatch, action, event):
+    ext, page, child = clicked_child
+    page.active_info = page.elements["e2"]
+    evaluate = page.evaluate
+
+    async def change_child(script, arg=None):
+        if "__picoExtWatch" in script and arg == 1:
+            if event == "framenavigated":
+                child.url = "https://other.test/frame"
+            page.emit(event, child.main_frame)
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", change_child)
+    await (ext.press_key("Enter") if action == "key" else ext.click_ref("e2"))
+    expected = ("key", "Enter") if action == "key" else ("click", "e2")
+    assert page.actions == [("click", "f1e2"), expected]
+    assert ext.state == "acting" and page.internal_depth == 0
+
+
+@pytest.mark.parametrize("action", ["key", "click"])
+async def test_main_edit_after_child_switch_requires_reread(clicked_child, monkeypatch, action):
+    ext, page, child = clicked_child
+    child.url = "https://other.test/frame"
+    page.emit("framenavigated", child.main_frame)
+    page.active_info = page.elements["e2"]
+    evaluate = page.evaluate
+
+    async def edit(script, arg=None):
+        if "__picoExtWatch" in script and arg == 1:
+            await page.locator("aria-ref=e1").fill("老师的修改")
+        return await evaluate(script, arg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(page, "evaluate", edit)
+        with pytest.raises(ToolError) as err:
+            await (ext.press_key("Enter") if action == "key" else ext.click_ref("e2"))
+    assert err.value.code == "external_browser.page_changed"
+    assert page.actions == [("click", "f1e2"), ("fill", "e1", "老师的修改")]
+    assert ext.state == "acting" and page.internal_depth == 0
+    await ext.snapshot()
+    await ext.click_ref("e2")
+    assert page.actions[-1] == ("click", "e2")
+
+
 @pytest.mark.parametrize("action", ["key", "click"])
 @pytest.mark.parametrize("event", ["framedetached", "framenavigated"])
 async def test_failed_dispatch_keeps_child_target(clicked_child, monkeypatch, action, event):

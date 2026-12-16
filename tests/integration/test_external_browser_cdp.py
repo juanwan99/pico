@@ -1506,6 +1506,46 @@ async def test_cdp_main_action_after_child_switch(controlled_browser, action):
         assert ext.state == "acting"
 
 
+@pytest.mark.parametrize("edit", [False, True])
+async def test_cdp_child_switch_during_main_action(controlled_browser, monkeypatch, edit):
+    ext = controlled_browser
+    page = ext._page
+    with _fake_site() as other:
+        await page.set_content("""
+            <input><button onclick="window.hits = (window.hits || 0) + 1">普通按钮</button>
+            <iframe src="/frame"></iframe>""")
+        child = page.frames[1]
+        snap = await ext.snapshot()
+        await ext.click_ref(_ref_for(snap, "button", "帧按钮"))
+        await page.locator("button").focus()
+        if edit:
+            await child.goto(f"{other}/frame")
+        evaluate = page.evaluate
+
+        async def change(script, arg=None):
+            if "__picoExtWatch" in script and arg == 1:
+                if edit:
+                    await page.locator("input").fill("老师的修改")
+                else:
+                    await child.goto(f"{other}/frame")
+            return await evaluate(script, arg)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(page, "evaluate", change)
+            if edit:
+                with pytest.raises(ToolError) as err:
+                    await ext.click_ref(_ref_for(snap, "button", "普通按钮"))
+                assert err.value.code == "external_browser.page_changed"
+                assert not await evaluate("window.hits")
+            else:
+                await ext.press_key("Enter")
+        if edit:
+            await ext.click_ref(_ref_for(await ext.snapshot(), "button", "普通按钮"))
+        assert ext.state == "acting" and await evaluate("window.hits") == 1
+        assert not await child.evaluate("window._clicked")
+        assert await evaluate("window.__picoExtWatch.internal") == 0
+
+
 @pytest.mark.parametrize("action", ["key", "other_frame"])
 async def test_cdp_failed_dispatch_keeps_child_target(controlled_browser, monkeypatch, action):
     ext = controlled_browser
