@@ -133,6 +133,22 @@ esac
 [[ "$BACKUP_TEST_FAIL_STEP" != sha256sum ]] || exit 1
 command -p sha256sum "$@"
 """,
+        "timeout": """
+if [[ "$1" == 90m && "$2 $3 $4" == "docker exec pico-drill-meili" &&
+      "$BACKUP_TEST_FAIL_STEP" == meili-deadline ]]; then
+  exit 124
+fi
+command -p timeout "$@"
+""",
+        "wget": """
+echo "wget $*" >>"$BACKUP_TEST_EVENTS"
+if [[ "$BACKUP_TEST_FAIL_STEP" == meili-retry && ! -e "$PICO_BACKUP_WORK/probed" ]]; then
+  touch "$PICO_BACKUP_WORK/probed"
+  exit 1
+fi
+echo available
+""",
+        "sleep": 'echo "sleep $*" >>"$BACKUP_TEST_EVENTS"\n',
         "docker": """
 set -eu
 printf '%s\n' "$*" >>"$BACKUP_TEST_DOCKER_LOG"
@@ -160,7 +176,7 @@ if [[ "$*" == *"mongorestore --archive --gzip --quiet"* ]]; then exit 0; fi
 if [[ "$*" == *'quick_check='* ]]; then echo 'quick_check=ok runs=1'; exit 0; fi
 if [[ "$*" == *'countDocuments'* ]]; then echo 'conversations=1 messages=1'; exit 0; fi
 if [[ "$*" == *'ping:1'* ]]; then echo 1; exit 0; fi
-if [[ "$*" == *'/health'* ]]; then echo available; exit 0; fi
+if [[ "$*" == *'/health'* ]]; then shift 2; exec "$@"; fi
 if [[ "$*" == *'/stats'* ]]; then echo '{"indexes":{"fixture":{"numberOfDocuments":1}}}'; exit 0; fi
 if [[ "$1" == run ]]; then
   for arg; do
@@ -489,10 +505,21 @@ def test_drill_unresolved_device_fails_before_restore(tmp_path, step):
     )
 
 
-def test_drill_meili_import_waits_up_to_90_minutes():
-    drill = _fn(SCRIPT.read_text(), "cmd_drill")
-    wait = drill[drill.index("--import-dump") : drill.index("meili import did not come up")]
-    assert "seq 1 1800" in wait and "sleep 3" in wait
+def test_drill_meili_import_deadline_includes_health_checks(tmp_path):
+    result = _run_backup(tmp_path, "meili-deadline", command="drill")
+    assert result.returncode == 1
+    status = json.loads((tmp_path / "drill-status.json").read_text())
+    assert status["state"] == "FAIL" and status["detail"] == "meili import did not come up"
+    assert status["detail"] in (tmp_path / "alert.log").read_text()
+    assert "/stats" not in (tmp_path / "docker.log").read_text()
+
+
+def test_drill_meili_retries_bounded_health_check(tmp_path):
+    result = _run_backup(tmp_path, "meili-retry", command="drill")
+    assert result.returncode == 0, (tmp_path / "logs/pico-backup.log").read_text()
+    events = (tmp_path / "events.log").read_text().splitlines()
+    probe = "wget -T 5 -qO- http://127.0.0.1:7700/health"
+    assert [e for e in events if e.startswith(("wget ", "sleep "))] == [probe, "sleep 3", probe]
 
 
 @pytest.mark.parametrize("names_after_download", ["pico-pico-api-27\n", ""])
