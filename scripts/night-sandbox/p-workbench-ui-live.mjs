@@ -6,6 +6,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import { sanitizeHar } from '../pico_deep_eval_browser_lib.mjs';
 import {
@@ -49,14 +50,38 @@ export function checkRoute(expected, actual, visible) {
   return visible && actual === (expected === '/more/files' ? '/c/new' : expected);
 }
 
-// style/pico-workbench.css:2–3 imports tokens then upstream style.css:3 (@tailwind utilities).
-// AssistantPage.tsx:144,126 applies these equal-specificity utilities over the token defaults.
-const badge = '.pico-card .pico-icon-medallion.size-12';
+// style/pico-workbench.css, after style.css:3 utilities on the light landing page.
+const composerSelector = 'html:not(.dark) .pico-wb-composer';
 export const styles = [
-  { selector: badge, property: 'width', value: '48px' }, // size-12 vs pico-tokens.css:398
-  { selector: badge, property: 'height', value: '48px' }, // size-12 vs pico-tokens.css:399
-  { selector: '.pico-panel svg.pico-icon', property: 'color', value: 'rgb(90, 93, 107)' }, // ink-2 vs :373
+  // :51 over flex-1
+  { selector: '.pico-wb-stage > .pico-wb-landing-fill', property: 'flexBasis', value: 'auto' },
+  // :59 over border-[color:var(--pico-line)]
+  { selector: composerSelector, property: 'borderTopColor', value: 'rgba(66, 133, 244, 0.16)' },
+  // :67 over :40 and placeholder:text-*
+  { selector: composerSelector + ' textarea', pseudo: '::placeholder', property: 'color', value: 'rgb(154, 154, 154)' },
 ];
+
+export async function checkStyles(page, row) {
+  const result = await page.evaluate(rules => {
+    const css = Array.from(document.styleSheets)
+      .filter(sheet => !sheet.href || new URL(sheet.href).origin === location.origin)
+      .flatMap(sheet => Array.from(sheet.cssRules));
+    // style.css:2650 and pico-workbench.css:206 have identical specificity.
+    // Check source order too: !important can mask a misplaced composer rule.
+    const matches = (rule, selector) => rule.selectorText?.split(', ').includes(selector);
+    const progress = rule => matches(rule, '.progress-text-wrapper');
+    const upstream = css.findIndex(rule => progress(rule) && rule.style.lineHeight);
+    const ordered = rules.map(({ selector, pseudo = '', property }) =>
+      upstream >= 0 && css.findLastIndex(rule => matches(rule, selector + pseudo) &&
+        rule.style[property]) > upstream);
+    const computed = rules.map(({ selector, pseudo, property }) =>
+      getComputedStyle(document.querySelector(selector), pseudo)[property]);
+    return { computed, ordered, progress: css.findLast(progress)?.style.fontSize };
+  }, styles);
+  Object.assign(row, result);
+  assert.ok(matchesStyles(row.computed) && row.ordered.every(Boolean));
+  assert.equal(row.progress, '0.875em');
+}
 
 export function matchesStyles(values) {
   return styles.every(({ value }, i) => values[i] === value);
@@ -72,8 +97,31 @@ export function historyState(count, loading) {
   return count ? 'existing' : 'empty';
 }
 
+const rawKey = /\bcom_[a-z0-9_]+/i;
 export function hasRawKey(text) {
-  return /\bcom_[a-z0-9_]+/i.test(text);
+  return rawKey.test(text);
+}
+
+export async function watchPopups(page, copy) {
+  copy.rawPopupKeys = [];
+  await page.exposeFunction('recordPopupKey', key => {
+    if (!copy.rawPopupKeys.includes(key)) copy.rawPopupKeys.push(key);
+  });
+  const observe = source => {
+    const keys = new RegExp(source, 'gi');
+    const seen = new Set();
+    new MutationObserver(() => {
+      for (const popup of document.querySelectorAll('[role="menu"], .toast-root')) {
+        if (!popup.checkVisibility()) continue;
+        for (const key of popup.innerText.match(keys) ?? []) {
+          if (!seen.has(key)) window.recordPopupKey(key);
+          seen.add(key);
+        }
+      }
+    }).observe(document, { childList: true, characterData: true, subtree: true });
+  };
+  await page.addInitScript(observe, rawKey.source);
+  await page.evaluate(observe, rawKey.source);
 }
 
 // Linux abstract sockets release on process exit, including an interrupted run.
@@ -147,17 +195,43 @@ export async function runChecks(actions, capture, cleanup, errors = []) {
     checks[0].status = 'FAIL';
   }
   for (const row of checks) {
-    if (row.rawKeyScreens?.length) row.status = 'FAIL';
+    if (row.rawKeyScreens?.length || row.rawPopupKeys?.length) row.status = 'FAIL';
   }
   report.exitCode = report.cleanup === 'PASS' && checks.every(row => row.status === 'PASS') ? 0 : 1;
   return report;
 }
 
 export async function deleteCreated(request, base, token, ids) {
+  const headers = { authorization: 'Bearer ' + token };
+  const get = async url => {
+    const response = await request.get(base + url, { headers });
+    assert.ok(response.ok());
+    return response.json();
+  };
   const results = await Promise.allSettled([...ids].map(async conversationId => {
     assert.ok(conversationId && conversationId !== 'new');
+    // Cancel at the task, not /chat/abort: that route can select a different
+    // active chat and marks the job inactive before BaseClient finishes saving.
+    const signal = AbortSignal.timeout(120000);
+    let cancelled = false;
+    for (;;) {
+      const { active } = await get('/api/agents/chat/status/' + conversationId);
+      if (active === false) break;
+      assert.equal(active, true);
+      if (!cancelled) {
+        const { tasks } = await get('/api/pico/v1/tasks?conversation_id=' + conversationId);
+        for (const task of tasks) {
+          assert.equal(task.conversation_id, conversationId);
+          const url = base + '/api/pico/v1/tasks/' + task.id + '/cancel-active';
+          const stop = await request.post(url, { headers });
+          assert.ok(stop.ok());
+          cancelled = true;
+        }
+      }
+      await delay(250, undefined, { signal });
+    }
     const response = await request.delete(base + '/api/convos', {
-      headers: { authorization: 'Bearer ' + token },
+      headers,
       data: { arg: { conversationId } },
     });
     assert.ok(response.ok());
@@ -250,6 +324,17 @@ async function projects(page, row, capture) {
   await page.getByRole('heading', { name: title, exact: true, level: 1 }).waitFor();
 }
 
+export async function waitForRoute(page, base, link) {
+  const landmark = page.locator(link.selector);
+  await landmark.or(page.getByTestId('login-button')).first().waitFor();
+  if (link.path === '/more/files' && await landmark.isVisible()) {
+    await page.waitForURL(base + '/c/new');
+    await landmark.waitFor();
+  }
+  const url = new URL(page.url());
+  assert.ok(url.origin === base && checkRoute(link.path, url.pathname, await landmark.isVisible()));
+}
+
 async function routes(page, base, row, capture) {
   row.links = [];
   for (const link of deepLinks()) {
@@ -257,15 +342,10 @@ async function routes(page, base, row, capture) {
       item.path = link.path;
       item.step = 'navigate';
       await gotoRetry(page, base + link.path);
-      const landmark = page.locator(link.selector);
-      await landmark.or(page.getByTestId('login-button')).first().waitFor();
-      const url = new URL(page.url());
-      assert.ok(url.origin === base && checkRoute(link.path, url.pathname, await landmark.isVisible()));
-      if (link.path === '/assistants') {
+      await waitForRoute(page, base, link);
+      if (link.path === '/c/new') {
         item.step = 'style';
-        item.computed = await page.evaluate(rules => rules.map(({ selector, property }) =>
-          getComputedStyle(document.querySelector(selector))[property]), styles);
-        assert.ok(matchesStyles(item.computed));
+        await checkStyles(page, item);
       }
     }, capture);
     row.links.push(result);
@@ -315,9 +395,9 @@ export async function successfulSubmission(page, click, created) {
   }
 }
 
-export function streamed(events, partial, answer) {
+export function streamed(events, sawStop, answer) {
   const end = events.findIndex(event => event.final === true);
-  return !!partial && partial !== answer && answer.startsWith(partial) && end > 0 &&
+  return sawStop && !!answer.trim() && end > 0 &&
     events.slice(0, end).some(event => event.event === 'on_message_delta' &&
       [event.data?.delta?.content].flat().some(part => part?.type === 'text' && part.text));
 }
@@ -328,9 +408,45 @@ export function messagesReplaced(previous, ids = Array.from(
   return ids.length > 0 && ids.every(id => id && !previous.includes(id));
 }
 
+const messageIds = page => page.locator('.message-render').evaluateAll(nodes => nodes.map(n => n.id));
+
+async function baseline(page) {
+  await page.locator('.user-turn').filter({ hasText: prompt }).first().waitFor();
+  return { ids: await messageIds(page), answers: await page.locator('.agent-turn .message-content').allInnerTexts() };
+}
+
+export async function otherId(items, current) {
+  const menu = items.locator(
+    '[data-testid="convo-menu-trigger"]:not([id="conversation-menu-' + current + '"])',
+  ).first();
+  return (await menu.getAttribute('id')).slice('conversation-menu-'.length);
+}
+
+export async function openChat(page, base, id, click, original) {
+  const previous = await messageIds(page);
+  const [request] = await Promise.all([
+    page.waitForRequest(req => req.method() === 'GET' && req.url() === base + '/api/messages/' + id),
+    click(),
+  ]);
+  const response = await request.response();
+  assert.ok(response?.ok());
+  const messages = await response.json();
+  await page.waitForURL(base + '/c/' + id);
+  // React Query reconciles the warm cache after the body arrives.
+  await page.evaluate(() => new Promise(resolve =>
+    requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.waitForFunction(messagesReplaced, previous);
+  if (original) {
+    assert.ok(original.ids.every(id => messages.some(message => message.messageId === id)));
+    assert.deepEqual(await baseline(page), original);
+  }
+}
+
 async function workbench(page, base, out, token, errors) {
   const created = new Set();
   const rawKeys = [];
+  const copy = { rawKeyScreens: rawKeys };
+  await watchPopups(page, copy);
   const capture = async filename => {
     const text = await page.evaluate(() => [
       document.body.innerText,
@@ -348,26 +464,8 @@ async function workbench(page, base, out, token, errors) {
   const toggle = page.getByTestId('result-panel-toggle');
   const reply = page.locator('.agent-turn .message-content').filter({ hasText: /\S/ }).last();
   let before, current;
-  const messageIds = () => page.locator('.message-render').evaluateAll(nodes => nodes.map(n => n.id));
-  async function baseline() {
-    await page.locator('.user-turn').filter({ hasText: prompt }).first().waitFor();
-    return { ids: await messageIds(), answers: await page.locator('.agent-turn .message-content').allInnerTexts() };
-  }
-  const openChat = async id => {
-    const previous = await messageIds();
-    await byId(id).getByTestId('convo-title').click();
-    await page.waitForURL(base + '/c/' + id);
-    await page.waitForFunction(messagesReplaced, previous);
-  };
-  async function openOther() {
-    const other = items.filter({ hasNot: menu(current) }).first();
-    const id = await other.getByTestId('convo-menu-trigger').getAttribute('id');
-    await openChat(id.slice('conversation-menu-'.length));
-  }
-  async function verifyReturn(original) {
-    await openChat(current);
-    assert.deepEqual(await baseline(), original);
-  }
+  const switchTo = (id, original) => openChat(page, base, id,
+    () => byId(id).getByTestId('convo-title').click(), original);
 
   const actions = {
     async home() {
@@ -404,19 +502,17 @@ async function workbench(page, base, out, token, errors) {
       await page.getByTestId('new-chat-button').click();
       await page.locator(homeInput).fill(prompt);
       const monitor = await observeSse(page, base);
-      let first;
+      let stop;
       try {
         // Start before clicking: a short reply can finish before Playwright reads the POST body.
-        first = await page.evaluateHandle(() => {
-          let partial = '';
+        stop = await page.evaluateHandle(() => {
+          let seen = false;
           const observer = new MutationObserver(() => {
-            const stop = document.querySelector('[data-testid="stop-generation-button"]');
-            const text = document.querySelector('.agent-turn .message-content');
-            if (stop?.checkVisibility() && text?.checkVisibility()) partial = text.innerText.trim();
-            if (partial) observer.disconnect();
+            seen = !!document.querySelector('[data-testid="stop-generation-button"]')?.checkVisibility();
+            if (seen) observer.disconnect();
           });
-          observer.observe(document.body, { childList: true, characterData: true, subtree: true });
-          return { read: () => partial, close: () => observer.disconnect() };
+          observer.observe(document.body, { childList: true, subtree: true });
+          return { read: () => seen, close: () => observer.disconnect() };
         });
         current = await successfulSubmission(page, () => page.getByTestId('send-button').click(), created);
         row.step = 'stream';
@@ -427,9 +523,9 @@ async function workbench(page, base, out, token, errors) {
         await page.getByTestId('task-stop-button').waitFor({ state: 'hidden' });
         await page.getByTestId('task-run-bar').getByText(/^已完成/).waitFor();
         const events = await monitor.events((url, type) => isReplyStream(url, type, current));
-        assert.ok(streamed(events, await first.evaluate(value => value.read()), (await reply.innerText()).trim()));
+        assert.ok(streamed(events, await stop.evaluate(value => value.read()), await reply.innerText()));
       } finally {
-        await Promise.all([monitor.close(), first?.evaluate(value => value.close())]);
+        await Promise.all([monitor.close(), stop?.evaluate(value => value.close())]);
       }
     },
     chatHeader: () => page.getByTestId('chat-header-column').waitFor(),
@@ -442,17 +538,20 @@ async function workbench(page, base, out, token, errors) {
         assert.equal(await items.count(), 1);
         return;
       }
-      const original = await baseline();
-      await openOther();
-      await verifyReturn(original);
+      const original = await baseline(page);
+      await switchTo(await otherId(items, current));
+      await switchTo(current, original);
     },
     async reset(row) {
       assert.ok(current);
-      const original = await baseline();
+      const original = await baseline(page);
       // A may have artifacts which auto-open its own rail. B is our plain-text chat.
       if (before.history === 'empty') {
         row.step = 'copy';
         await menu(current).click();
+        await page.getByRole('menuitem').first().waitFor();
+        row.menu = 'copy-menu.png';
+        await capture(row.menu);
         const response = await clickedResponse(page, 'POST', /^\/api\/convos\/duplicate$/, () =>
           page.getByRole('menuitem', { name: '复制', exact: true }).click());
         const { conversation } = await response.json();
@@ -463,7 +562,7 @@ async function workbench(page, base, out, token, errors) {
         await page.waitForFunction(messagesReplaced, original.ids);
         await byId(id).locator('[aria-current="page"]').waitFor();
       } else {
-        await openOther();
+        await switchTo(await otherId(items, current));
       }
       row.step = 'open';
       await page.locator('.message-render').first().waitFor();
@@ -473,14 +572,14 @@ async function workbench(page, base, out, token, errors) {
       row.expanded = 'expanded.png';
       await capture(row.expanded);
       row.step = 'reset';
-      await verifyReturn(original);
+      await switchTo(current, original);
       await toggle.waitFor();
       assert.ok(!await panel.isVisible());
     },
     projects: row => projects(page, row, capture),
     routes: row => routes(page, base, row, capture),
     async copy(row) {
-      row.rawKeyScreens = rawKeys;
+      Object.assign(row, copy);
     },
   };
   return runChecks(actions, capture,

@@ -110,11 +110,11 @@ key 只显示 sha256 的前 8 位。进程重启后清零（`since` 是起点）
 node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1
 ```
 
-脚本从 Edu 登录到 `/c/new`，检查首页与聊天页头、输入和附件、短消息流、左栏、结果区重置、项目、深链与样式、国际化文案。全程记录页面异常和控制台错误，目前没有豁免项。上传不进 Pico 账本的纯文本 .log，移除时核对文件 ID 和删除结果。只发一条短消息，核对 SSE 文本增量、结束事件和输入区停止按钮可见时的部分回复。未分组历史为空时先核对空列表，再用左栏「复制」得到第二条会话。项目只读。结束时用 `DELETE /api/convos` 逐个删除本次新建的会话并核对返回的 ID。
+脚本从 Edu 登录到 `/c/new`，检查首页与聊天页头、输入和附件、短消息流、左栏、结果区重置、项目、深链与样式、国际化文案。全程记录页面异常和控制台错误，目前没有豁免项。上传不进 Pico 账本的纯文本 .log，移除时核对文件 ID 和删除结果。只发一条短消息，分别核对 SSE 文本增量和结束事件、界面回复、停止按钮出现和消失。左栏选有菜单的另一条会话，切回时等消息刷新并渲染后再核对。未分组历史为空时先核对空列表，再用左栏「复制」得到第二条会话。项目只读。清理时查询本次新建会话的生成状态，仍在生成就用任务的 `cancel-active` 停止。等生成结束后用 `DELETE /api/convos` 删除并核对返回的 ID。
 
-默认在 `.gpt-out/workbench-ui-live/` 写入 `REPORT.json` 和 PNG，可用 `--out <目录>` 指定本次目录。报告按项列出 PASS / FAIL、截图名、失败步骤及各深链结果。单项失败继续检查，八项全过且清理成功返回 0，失败返回 1。不开 HAR，不输出原始浏览器报错。
+默认在 `.gpt-out/workbench-ui-live/` 写入 `REPORT.json` 和 PNG，可用 `--out <目录>` 指定本次目录。报告按项列出 PASS / FAIL、截图名、失败步骤及各深链结果。复制菜单展开时另存截图，菜单和短暂提示中出现的裸键记录在第八项的 `rawPopupKeys`。单项失败继续检查，八项全过且清理成功返回 0，失败返回 1。不开 HAR，不输出原始浏览器报错。
 
-深链读自 `client/src/routes/index.tsx` 及其展开的 `picoRoutes.tsx`（相对 `apps/librechat/`）。`/more/files` 应回到首页并打开文件侧栏，跳到登录页算失败。#1688 已将 Pico 覆盖移至 `client/src/style/pico-workbench.css`，其第 3 行导入上游 `style.css`。脚本在浅色助理页核对图标宽、高和颜色。第 2 行的基础样式与第 3 行生成的工具类优先级相同，交换导入顺序会改变这三项。离线单测运行 `node --test scripts/night-sandbox/p-workbench-ui-live.test.mjs`。
+深链读自 `client/src/routes/index.tsx` 及其展开的 `picoRoutes.tsx`（相对 `apps/librechat/`）。`/more/files` 应回到首页并打开文件侧栏，跳到登录页算失败。#1688 已将 Pico 覆盖移至 `client/src/style/pico-workbench.css`，其第 3 行导入上游 `style.css`。脚本在浅色首页核对主区域的伸缩基准、输入区边框色和占位文字颜色，并检查浏览器加载的规则顺序。进度行字号在上游和 Pico 使用同一个选择器，后声明的 Pico 值应为 `0.875em`。离线单测运行 `node --test scripts/night-sandbox/p-workbench-ui-live.test.mjs`。
 
 ## 沙箱实时画面（pico#1446）
 

@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
+import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { loadPlaywright } from './lib.mjs';
 import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
 import {
   acquireAccount, checkRoute, cleanReport, deepLinks, deleteCreated, hasRawKey,
   inputBlocked, matchesStyles, runChecks, styles, historyState, isReplyStream, newChatId, trackSubmission,
   checkRemoval, messagesReplaced, streamed, successfulSubmission, uploadName,
+  checkStyles, openChat, otherId, waitForRoute, watchPopups,
 } from './p-workbench-ui-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-ui-live.mjs', import.meta.url));
@@ -49,7 +52,7 @@ test('same teacher excluded, other teachers independent, release allows rerun', 
 test('routes come from both router files, exclude login, admin and unresolved params', () => {
   const paths = deepLinks().map(link => link.path);
   assert.ok(new Set(paths).size >= 9);
-  for (const path of ['/c/new', '/projects', '/search', '/capability', '/workspaces']) {
+  for (const path of ['/c/new', '/assistants', '/projects', '/search', '/capability', '/workspaces']) {
     assert.ok(paths.includes(path));
   }
   assert.ok(paths.every(path => !/login|admin|:/.test(path)));
@@ -133,7 +136,7 @@ test('late console and page errors count against home, cleanup failure fails run
 
 test('delete only created conversations, try both even when one fails', async () => {
   const deleted = [];
-  const request = { async delete(url, { data }) {
+  const request = { get: () => json({ active: false }), async delete(url, { data }) {
     assert.equal(url, 'https://example.invalid/api/convos');
     const id = data.arg.conversationId;
     deleted.push(id);
@@ -208,27 +211,23 @@ test('retry after disconnect and SERVER_NOT_READY records only our successful cr
   assert.equal(page.listenerCount('request'), 0);
 });
 
-test('stream requires text delta then final and visible incremental reply while stopping is possible', () => {
-  const delta = { event: 'on_message_delta', data: { delta: { content: [{ type: 'text', text: '鼠' }] } } };
+test('one frame can contain the entire reply, but text, final and stop are all required', () => {
+  const delta = text => ({ event: 'on_message_delta', data: { delta: { content: [{ type: 'text', text }] } } });
   const final = { final: true };
   const answer = '鼠、牛';
-  assert.ok(streamed([delta, final], '鼠', answer));
-  for (const events of [[delta], [final], [final, delta], [{ event: 'on_message_delta' }, final]]) {
-    assert.ok(!streamed(events, '鼠', answer));
+  const events = [delta('鼠'), delta('、牛'), final];
+  assert.ok(streamed(events, true, answer));
+  for (const bad of [[delta('鼠')], [final], [final, delta('鼠')], [delta(''), final]]) {
+    assert.ok(!streamed(bad, true, answer));
   }
-  for (const first of ['', answer, '旧消息']) assert.ok(!streamed([delta, final], first, answer));
+  assert.ok(!streamed(events, false, answer));
+  assert.ok(!streamed(events, true, ''));
 });
 
 test('new URL with old, mixed or blank messages does not count as a switch', () => {
   const before = ['user', 'answer'];
   for (const ids of [before, [], [''], ['other', 'answer']]) assert.ok(!messagesReplaced(before, ids));
   assert.ok(messagesReplaced(before, ['other']));
-});
-
-test('assistant detail and link use the Pico utilities which win by import order', () => {
-  assert.ok(deepLinks().some(link => link.path === '/assistants'));
-  assert.ok(matchesStyles(['48px', '48px', 'rgb(90, 93, 107)']));
-  assert.ok(!matchesStyles(['40px', '40px', 'rgb(26, 27, 34)']));
 });
 
 test('chat header runs independently of stream failure and belongs to home', async () => {
@@ -257,4 +256,141 @@ test('different teachers cannot overwrite the same output even under a path alia
   } finally {
     first.close();
   }
+});
+
+const json = body => ({ ok: () => true, json: async () => body });
+const base = 'https://example.invalid';
+
+test('timeout stops only this task and waits for the final save before deletion', async () => {
+  const calls = [];
+  const active = [true, true, false];
+  const request = {
+    get(url) {
+      if (url === base + '/api/agents/chat/status/created') {
+        calls.push('status');
+        return json({ active: active.shift() });
+      }
+      assert.equal(url, base + '/api/pico/v1/tasks?conversation_id=created');
+      return json({ tasks: [{ id: 'job', conversation_id: 'created' }] });
+    },
+    post(url) {
+      assert.equal(url, base + '/api/pico/v1/tasks/job/cancel-active');
+      calls.push('stop');
+      return json({ cancelled: 1 });
+    },
+    delete() {
+      calls.push('delete');
+      return json({ conversationIds: ['created'] });
+    },
+  };
+  await deleteCreated(request, base, 'fake', new Set(['created']));
+  assert.deepEqual(calls, ['status', 'stop', 'status', 'status', 'delete']);
+  calls.length = 0;
+  request.get = () => ({ ok: () => false });
+  await assert.rejects(deleteCreated(request, base, 'fake', new Set(['created'])));
+  assert.deepEqual(calls, []);
+});
+
+let browser;
+test.after(async () => (await browser)?.close());
+
+async function localPage(t, body, path = '/c/old') {
+  browser ??= loadPlaywright().chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+  });
+  const page = await (await browser).newPage();
+  t.after(() => page.close());
+  await page.route('**/*', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body }));
+  await page.goto(base + path);
+  return page;
+}
+
+for (const state of ['preserved', 'lost on render', 'missing from response']) {
+  test('switch back after warm cache and target GET: ' + state, async t => {
+    const page = await localPage(t, '<div class="message-render" id="old"></div>');
+    const original = { ids: ['u', 'a'], answers: ['好'] };
+    const messages = [{ messageId: 'u' }, { messageId: 'a', text: '好' }];
+    if (state === 'missing from response') messages.pop();
+    await page.route('**/api/messages/*', route => route.fulfill({
+      json: route.request().url().endsWith('/created') ? messages : [],
+    }));
+    const click = () => page.evaluate(state => {
+      history.pushState({}, '', '/c/created');
+      document.body.innerHTML = '<div class="message-render user-turn" id="u">请按顺序写出十二生肖，用顿号分隔，只写名称。</div>' +
+        '<div class="message-render agent-turn" id="a"><div class="message-content">好</div></div>';
+      fetch('/api/messages/old').then(() => fetch('/api/messages/created')).then(r => r.json()).then(() => {
+        if (state === 'lost on render') {
+          requestAnimationFrame(() => document.querySelector('.message-content').textContent = '');
+        }
+      });
+    }, state);
+    const switched = openChat(page, base, 'created', click, original);
+    if (state === 'preserved') await switched;
+    else await assert.rejects(switched, assert.AssertionError);
+  });
+}
+
+test('first other row may still be generating, skip it and the current menu', async t => {
+  const page = await localPage(t, ['current', '', 'ready'].map(id =>
+    '<div data-testid="convo-item">' + (id
+      ? '<button data-testid="convo-menu-trigger" id="conversation-menu-' + id + '"></button>'
+      : '<svg class="animate-spin"></svg>') + '</div>').join(''));
+  assert.equal(await otherId(page.getByTestId('convo-item'), 'current'), 'ready');
+});
+
+test('files rail can render before navigation commits', async () => {
+  let url = base + '/more/files';
+  const rail = { or: () => rail, first: () => rail, waitFor() {}, isVisible: () => true };
+  const page = {
+    locator: () => rail, getByTestId: () => rail, url: () => url,
+    async waitForURL(target) { url = target; },
+  };
+  await waitForRoute(page, base, deepLinks().find(item => item.path === '/more/files'));
+  assert.equal(url, base + '/c/new');
+});
+
+test('upstream assistant utilities alone cannot certify Pico overrides', () => {
+  assert.ok(!matchesStyles(['48px', '48px', 'rgb(90, 93, 107)']));
+});
+
+test('Pico overrides must survive and follow upstream rules on the landing page', async t => {
+  const page = await localPage(t, `<div class="pico-wb-stage"><div class="pico-wb-landing-fill flex-1">
+    <div class="pico-wb-composer"><textarea id="pico-wb-home-input" placeholder="输入"></textarea></div>
+    </div></div>`, '/c/new');
+  const read = file => readFileSync(new URL('../../apps/librechat/client/src/' + file, import.meta.url), 'utf8');
+  const pico = read('style/pico-workbench.css').replace(/^@import.*$/gm, '');
+  const upstream = read('style.css');
+  // The client build combines .tool-status-text and .progress-text-wrapper.
+  const require = createRequire(new URL('../../apps/librechat/client/package.json', import.meta.url));
+  const minified = require('lightningcss').transform({
+    filename: 'style.css', code: Buffer.from(upstream + pico), minify: true,
+  });
+  // Moving only the homepage rules also violates the import order.
+  const split = pico.indexOf('.progress-text-wrapper');
+  for (const [css, expected] of [
+    [upstream + pico, true], [minified.code.toString(), true], [upstream, false], [pico + upstream, false],
+    [pico.slice(0, split) + upstream + pico.slice(split), false],
+  ]) {
+    const tag = await page.addStyleTag({ content: css });
+    const row = {};
+    if (expected) await checkStyles(page, row);
+    else await assert.rejects(checkStyles(page, row), assert.AssertionError);
+    await tag.evaluate(node => node.remove());
+  }
+});
+
+test('transient menu and upload/delete toast keys survive dismissal and fail check eight', async t => {
+  const page = await localPage(t, '<main>工作台</main>');
+  const copy = {};
+  await watchPopups(page, copy);
+  for (const html of ['<div role="menu"><span role="menuitem">com_ui_duplicate</span></div>',
+    '<div class="toast-root">com_ui_upload_delay</div>', '<div class="toast-root">com_ui_deleted</div>']) {
+    await page.evaluate(html => document.body.insertAdjacentHTML('beforeend', html), html);
+    await page.evaluate(() => document.body.lastChild.remove());
+  }
+  assert.equal(await page.locator('body').innerText(), '工作台');
+  const report = await runChecks({ copy: row => Object.assign(row, copy) }, () => {});
+  assert.deepEqual(report.checks[0].rawPopupKeys, ['com_ui_duplicate', 'com_ui_upload_delay', 'com_ui_deleted']);
+  assert.equal(report.checks[0].status, 'FAIL');
+  assert.equal(report.exitCode, 1);
 });
