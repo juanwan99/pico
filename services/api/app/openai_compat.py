@@ -17,10 +17,6 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pico_orchestrator import upstream
 from pico_orchestrator.edu_sidebar import (
     SIDEBAR_PROPOSE_HINT,
-    SIDEBAR_WEB_SYSTEM,
-    asked_from_sidebar_prompt,
-    honest_miss_json,
-    inject_web_hits,
     is_json_only_propose,
     shape_web_hits,
     sidebar_box,
@@ -87,7 +83,6 @@ class ChatCompletionRequest(BaseModel):
     max_tokens: int | None = None
     user: str | None = None  # LibreChat may pass conversation id
     metadata: dict[str, Any] | None = None
-    web_search: bool = False
     pico_plan: bool = False
     tools: list[Any] | None = None
     allowed_tools: list[str] | None = None
@@ -2211,7 +2206,6 @@ async def chat_completions(
     # Routing does not guess min_artifacts / force_agent from the prompt.
     chat_only = _sidebar_chat_only(edu_sidebar=edu_sidebar, json_only=json_only)
     sidebar_system = client_system or None
-    sidebar_web_hits: dict[str, Any] | None = None
     if chat_only:
         skill_snapshot = None
         delivery_plan = None
@@ -2239,46 +2233,6 @@ async def chat_completions(
                 if sidebar_system
                 else SIDEBAR_PROPOSE_HINT
             )
-        if body.web_search is True:
-            from pico_orchestrator.web_tools import web_search_handler
-
-            query = asked_from_sidebar_prompt(prompt)
-            if not query:
-                raw_hits = {
-                    "retrieved": False,
-                    "honest_miss": True,
-                    "message": "未检索：没有可搜的问句",
-                    "sources": [],
-                }
-            else:
-                try:
-                    from pico_orchestrator.usage_hook import (
-                        bind_usage_context,
-                        reset_usage_context,
-                    )
-
-                    _search_tok = bind_usage_context(
-                        school_id=principal.school_id,
-                        membership_id=principal.membership_id,
-                        bill_to=_bill_to_for_turn(principal),
-                        scopes=principal.scopes,
-                    )
-                    try:
-                        raw_hits = await web_search_handler(
-                            principal, {"query": query}
-                        )
-                    finally:
-                        reset_usage_context(_search_tok)
-                except Exception:  # noqa: BLE001
-                    raw_hits = {
-                        "retrieved": False,
-                        "honest_miss": True,
-                        "message": "未检索：网搜这会儿用不了",
-                        "sources": [],
-                    }
-            sidebar_web_hits = shape_web_hits(raw_hits)
-            prompt = inject_web_hits(prompt, sidebar_web_hits)
-            sidebar_system = sidebar_system + "\n" + SIDEBAR_WEB_SYSTEM
     else:
         skill_snapshot, delivery_plan = _resolve_skill_for_prompt(
             prompt,
@@ -2424,9 +2378,27 @@ async def chat_completions(
                 )
         return "timeout" if is_wall_timeout_code(code, result.error) else code
 
+    async def _sidebar_web_receipt(run_id: str) -> dict[str, Any]:
+        if not edu_sidebar or box_turn:
+            return {}
+        from pico_orchestrator.web_tools import collect_web_hits
+        from sqlalchemy import select
+
+        from app.db import EventRow
+
+        async with session_factory()() as session:
+            rows = await session.scalars(
+                select(EventRow.payload_json)
+                .where(EventRow.run_id == run_id, EventRow.type == "search.sources")
+                .order_by(EventRow.seq)
+            )
+            hits = collect_web_hits([json.loads(raw) for raw in rows])
+        return {"pico_web_search": shape_web_hits(hits)} if hits else {}
+
     # Direct Kimi (or DeepSeek) for non-agent models — real HTTPS API, not mock
     if not body.stream:
         replay_key: str | None = None
+        web_receipt: dict[str, Any] = {}
 
         def _reply(
             text: str, finish: str | None, usage_blob: Any, mutations: Any
@@ -2447,8 +2419,7 @@ async def chat_completions(
             usage = _compat_usage_payload(prompt, text, usage_blob)
             if usage:
                 payload["usage"] = usage
-            if sidebar_web_hits is not None:
-                payload["pico_web_search"] = sidebar_web_hits
+            payload.update(web_receipt)
             envelope = _mutations_envelope(page_affordances, mutations)
             if envelope:
                 payload.update(envelope)
@@ -2490,7 +2461,6 @@ async def chat_completions(
             # last answer. Header-only json_only (exam grading) re-runs on purpose.
             if (
                 is_json_only_propose(raw_prompt_with_skill)
-                and sidebar_web_hits is None
                 and not turn_images
                 and not native_files
             ):
@@ -2530,8 +2500,6 @@ async def chat_completions(
             direct_finish: dict[str, Any] = {}
 
             async def _direct_text() -> str:
-                if json_only and sidebar_web_hits and sidebar_web_hits.get("honest_miss"):
-                    return honest_miss_json(sidebar_web_hits)
                 parts: list[str] = []
                 with upstream.caller_scope(
                     conversation_id=conversation_id, run_id=run_id, membership_id=principal.membership_id
@@ -2654,6 +2622,7 @@ async def chat_completions(
                     run_code=result.code,
                     machine_code=machine_code,
                 )
+            web_receipt = await _sidebar_web_receipt(run_id)
         return _reply(
             text,
             None,
@@ -3317,6 +3286,7 @@ async def chat_completions(
         native_usage: dict[str, int] | None = None
         native_mutations: list[dict[str, Any]] | None = None
         native_finish = "stop"
+        web_receipt: dict[str, Any] = {}
         last_wire = time.monotonic()
         client_disconnected = False
         try:
@@ -3453,6 +3423,8 @@ async def chat_completions(
                                 {"content": f"\n\n{prefix}{msg}"},
                                 extra=failure_extra,
                             )
+                    elif result.status == "succeeded":
+                        web_receipt = await _sidebar_web_receipt(run_id)
                     break
         except (asyncio.CancelledError, GeneratorExit):
             client_disconnected = True
@@ -3515,7 +3487,7 @@ async def chat_completions(
             {},
             finish=native_finish,
             usage=native_usage,
-            extra=_mutations_envelope(page_affordances, native_mutations),
+            extra=web_receipt | (_mutations_envelope(page_affordances, native_mutations) or {}),
         )
         yield b"data: [DONE]\n\n"
 

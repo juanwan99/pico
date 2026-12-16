@@ -13,14 +13,10 @@ sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 from pico_orchestrator.edu_agent_tools import EDU_AGENT_TOOLS
 from pico_orchestrator.edu_sidebar import (
     EDU_SIDEBAR_DEFAULT_TOOLS,
-    HONEST_MISS_SUMMARY,
     JSON_ONLY_OUTPUT,
     SIDEBAR_PROPOSE_HINT,
     SIDEBAR_WORKBENCH_HINT,
-    asked_from_sidebar_prompt,
     edu_sidebar_tool_ceiling,
-    honest_miss_json,
-    inject_web_hits,
     is_json_only_propose,
     shape_web_hits,
     sidebar_chat_only,
@@ -75,18 +71,11 @@ def test_sidebar_json_is_chat_only_not_a_word_list_gate() -> None:
     assert is_json_only_propose(body) is True
 
 
-def test_sidebar_web_hits_inject_and_honest_miss() -> None:
-    asked = json.dumps({"asked": "今天几号", "output": JSON_ONLY_OUTPUT}, ensure_ascii=False)
-    assert asked_from_sidebar_prompt(asked) == "今天几号"
-    miss = shape_web_hits({"retrieved": False, "honest_miss": True, "sources": [], "message": "未检索到可用来源"})
+def test_sidebar_web_hits_and_honest_miss() -> None:
+    miss = shape_web_hits({"retrieved": False, "sources": [], "message": "未检索到可用来源"})
     assert miss["retrieved"] is False
     assert miss["honest_miss"] is True
-    injected = json.loads(inject_web_hits(asked, miss))
-    assert injected["webHits"]["honest_miss"] is True
-    dumped = json.loads(honest_miss_json(miss))
-    assert dumped["mutations"] == []
-    assert "没查到" in dumped["summary"] or "未检索" in dumped["summary"]
-    assert HONEST_MISS_SUMMARY
+    assert miss["message"] == "未检索到可用来源"
     hit = shape_web_hits(
         {
             "retrieved": True,
