@@ -148,15 +148,20 @@ export async function login(page, base, email, password) {
   return { already: false };
 }
 
-export async function loginWithEdu(page, base, { eduBase, school, loginName }) {
+export function eduPassword({ school, loginName }) {
   if (!school) throw new Error('--edu-school is required with --edu-login.');
-  if (school !== 'dd792255-de1c-4c6e-a750-5b15c7a213c1' || !loginName.startsWith('drill.')) {
-    throw new Error('Use a drill.* teacher from 建校演练校 for the edu latency test.');
+  if (school !== 'dd792255-de1c-4c6e-a750-5b15c7a213c1' || !loginName?.startsWith('drill.')) {
+    throw new Error('Use a drill.* teacher from 建校演练校.');
   }
   const key = `ACCEPT_PASSWORD_${loginName.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
   const password = process.env[key] || process.env.EDU_ACCEPT_PASSWORD || process.env.EDU_SMOKE_PASSWORD;
   if (!password) throw new Error(`Set ${key}, EDU_ACCEPT_PASSWORD or EDU_SMOKE_PASSWORD.`);
 
+  return password;
+}
+
+export async function loginWithEdu(page, base, { eduBase, school, loginName }) {
+  const password = eduPassword({ school, loginName });
   const loginResponse = await fetch(new URL('/api/v1/auth/login', eduBase), {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json' },

@@ -102,6 +102,20 @@ key 只显示 sha256 的前 8 位。进程重启后清零（`since` 是起点）
 
 另外还测重试的等待时间（2 s、6 s、`Retry-After`）、阅卷和托管循环及 llm-pass 的重试预算，以及切换至 Responses 模型时走正确的 API。
 
+## 工作台登录态浏览器检查（pico#1733）
+
+在仓库根目录用 Linux、Node 22 和已安装 Chromium 的 Playwright 运行。只用建校演练校现有的专用测试老师。以 `drill.t701` 为例，登录按顺序读取环境变量 `ACCEPT_PASSWORD_DRILL_T701`、`EDU_ACCEPT_PASSWORD`、`EDU_SMOKE_PASSWORD`，缺口令在启动浏览器前退出。口令不写进命令、仓库或报告。请固定在同一台机器运行，同一账号的第二个进程会被拒绝，跨机器无法互斥。
+
+```bash
+node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1
+```
+
+脚本从 Edu 登录到 `/c/new`，检查首页与聊天页头、输入和附件、短消息流、左栏、结果区重置、项目、深链与样式、国际化文案。全程记录页面异常和控制台错误，目前没有豁免项。只发一条短消息。未分组历史为空时先核对空列表，再用左栏「复制」得到第二条会话。项目只读。结束时用 `DELETE /api/convos` 逐个删除本次新建的会话并核对返回的 ID。
+
+默认在 `.gpt-out/workbench-ui-live/` 写入 `REPORT.json` 和 PNG，可用 `--out <目录>` 指定本次目录。报告按项列出 PASS / FAIL、截图名、失败步骤及各深链结果。单项失败继续检查，八项全过且清理成功返回 0，失败返回 1。不开 HAR，不输出原始浏览器报错。
+
+深链读自 `client/src/routes/index.tsx` 及其展开的 `picoRoutes.tsx`（相对 `apps/librechat/`）。`/more/files` 应回到首页并打开文件侧栏，跳到登录页算失败。#1688 已将 Pico 覆盖移至 `client/src/style/pico-workbench.css`，其第 3 行导入上游 `style.css`。脚本在浅色首页核对五个计算样式。离线单测运行 `node --test scripts/night-sandbox/p-workbench-ui-live.test.mjs`。
+
 ## 沙箱实时画面（pico#1446）
 
 Playwright 1.63.0 通过 Chromium CDP 取 JPEG。DPR 大于 1 的会话使用 Chromium 原生虚拟显示器，标签页随当前沙箱的 DPR 切换显示器，关桌时移除。用一次 `Emulation.setDeviceMetricsOverride` 提交 CSS 尺寸和 DPR。同一标签调整 CSS 尺寸或 DPR 时沿用 CDP 投屏，Chromium 捕获新的合成画面。换标签时才重新挂捕获。标签页尺寸适配失败时记录原因，画面回到现有 PNG 轮询。worker 丢弃时间戳早于最近一次改尺寸的帧，再按 Chromium 的 float32 取整核对 CDP metadata 与 JPEG 像素尺寸（不留容差），然后按 CSS 尺寸发帧；同一视口代次内重复画面才丢，每代首帧必送。Chromium 用 `--disable-lcd-text` 绘制灰阶文字，减轻 JPEG 色度采样带来的字体边缘模糊。[CDP Emulation](https://chromedevtools.github.io/devtools-protocol/tot/Emulation/) · [Chromium 投屏和截图源码](https://chromium.googlesource.com/chromium/src/+/refs/tags/153.0.8010.12/content/browser/devtools/protocol/page_handler.cc)
