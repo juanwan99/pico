@@ -25,6 +25,7 @@ describe('SandboxWebPane takeover', () => {
       new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' }),
     );
     (getPicoSandboxSession as jest.Mock).mockResolvedValue({
+      alive: true,
       url: 'https://example.com/',
       human_hold: false,
       ai_acting: true,
@@ -50,7 +51,7 @@ describe('SandboxWebPane takeover', () => {
       .mockResolvedValueOnce({ human_hold: false, ai_acting: false });
     render(<SandboxWebPane sessionId="sbox_t" kind="browser" aiBusy onTakeOver={onTakeOver} />);
     const takeOver = await screen.findByTestId('sandbox-takeover');
-    (getPicoSandboxSession as jest.Mock).mockResolvedValue({ human_hold: true, ai_acting: false });
+    (getPicoSandboxSession as jest.Mock).mockResolvedValue({ alive: true, human_hold: true, ai_acting: false });
     await act(async () => {
       fireEvent.click(takeOver);
     });
@@ -58,7 +59,7 @@ describe('SandboxWebPane takeover', () => {
     expect(holdPicoSandboxSession).toHaveBeenCalledWith('sbox_t', true);
     expect(screen.getByTestId('sandbox-takeover-bar')).toHaveTextContent('你在操作');
 
-    (getPicoSandboxSession as jest.Mock).mockResolvedValue({ human_hold: false, ai_acting: false });
+    (getPicoSandboxSession as jest.Mock).mockResolvedValue({ alive: true, human_hold: false, ai_acting: false });
     await act(async () => {
       fireEvent.click(screen.getByTestId('sandbox-handback'));
     });
@@ -69,14 +70,14 @@ describe('SandboxWebPane takeover', () => {
 
   it('#1238: the hand-back node shows on an idle page, not while held or while the AI works', async () => {
     const node = <div data-testid="hand-back-node" />;
-    (getPicoSandboxSession as jest.Mock).mockResolvedValue({ human_hold: false, ai_acting: true });
+    (getPicoSandboxSession as jest.Mock).mockResolvedValue({ alive: true, human_hold: false, ai_acting: true });
     const { rerender } = render(<SandboxWebPane sessionId="sbox_t" kind="browser" handBack={node} />);
     expect(await screen.findByTestId('hand-back-node')).toBeInTheDocument();
     rerender(<SandboxWebPane sessionId="sbox_t" kind="browser" aiBusy handBack={node} />);
     expect(screen.queryByTestId('hand-back-node')).not.toBeInTheDocument();
     expect(screen.getByTestId('sandbox-takeover-bar')).toBeInTheDocument();
 
-    (getPicoSandboxSession as jest.Mock).mockResolvedValue({ human_hold: true, ai_acting: false });
+    (getPicoSandboxSession as jest.Mock).mockResolvedValue({ alive: true, human_hold: true, ai_acting: false });
     rerender(<SandboxWebPane sessionId="sbox_x" kind="browser" handBack={node} />);
     expect(await screen.findByTestId('sandbox-handback')).toBeInTheDocument();
     expect(screen.queryByTestId('hand-back-node')).not.toBeInTheDocument();
