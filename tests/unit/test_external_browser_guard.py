@@ -889,6 +889,65 @@ async def test_failed_dispatch_keeps_child_target(clicked_child, monkeypatch, ac
     assert ext.state == "waiting_human"
 
 
+@pytest.mark.parametrize("action", ["key", "click"])
+async def test_failed_main_action_rechecks_child_after_history_change(
+        clicked_child, monkeypatch, action):
+    ext, page, child = clicked_child
+    page.active_info = page.elements["e2"]
+    evaluate = page.evaluate
+
+    async def switch(script, arg=None):
+        if "__picoExtWatch" in script and arg == 1:
+            await page.goto("http://intranet.test/next")
+            child.url = "https://other.test/frame"
+            page.emit("framenavigated", child.main_frame)
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", switch)
+    with pytest.raises(ToolError) as err:
+        await (ext.press_key("Enter") if action == "key" else ext.click_ref("e2"))
+    assert err.value.code == HUMAN_REQUIRED_CODE and "other.test" in err.value.message
+    assert ext.state == "waiting_human"
+    assert page.actions == [("click", "f1e2")] and page.internal_depth == 0
+    await ext.snapshot()
+    with pytest.raises(ToolError) as blocked:
+        await ext.click_ref("e2")
+    assert blocked.value.code == "external_browser.waiting_human"
+    assert page.actions == [("click", "f1e2")]
+
+
+@pytest.mark.parametrize("action", ["key", "click"])
+async def test_failed_main_action_drops_detached_child_target(clicked_child, monkeypatch, action):
+    from playwright.async_api import Error
+
+    ext, page, child = clicked_child
+    page.active_info = page.elements["e2"]
+    evaluate = page.evaluate
+
+    async def gone(script):
+        raise Error("frame detached")
+
+    async def edit(script, arg=None):
+        if "__picoExtWatch" in script and arg == 1:
+            await page.locator("aria-ref=e1").fill("老师的修改")
+            child.main_frame.detached = True
+            monkeypatch.setattr(child.main_frame, "evaluate", gone)
+            page.frames.remove(child.main_frame)
+            page.emit("framedetached", child.main_frame)
+        return await evaluate(script, arg)
+
+    monkeypatch.setattr(page, "evaluate", edit)
+    with pytest.raises(ToolError) as err:
+        await (ext.press_key("Enter") if action == "key" else ext.click_ref("e2"))
+    assert err.value.code == HUMAN_REQUIRED_CODE and "脱离" in err.value.message
+    assert ext.state == "waiting_human" and page.internal_depth == 0
+    assert page.actions == [("click", "f1e2"), ("fill", "e1", "老师的修改")]
+    ext.resume_after_human()
+    await ext.snapshot()
+    await ext.wait_for(seconds=0)
+    assert ext.state == "acting"
+
+
 @pytest.mark.parametrize("reread", [False, True])
 @pytest.mark.parametrize("url", ["http://intranet.test/form#step", "http://intranet.test/new"])
 @pytest.mark.parametrize("via", ["history", "navigate", "back"])

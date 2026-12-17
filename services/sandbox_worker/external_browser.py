@@ -162,7 +162,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
             started = True
             return await coro
         # Navigation events must see this action's target as soon as it is in flight.
-        previous = self._target
+        previous, recheck = self._target, False
         if frame is not None:
             self._target = None if frame is page.main_frame else (frame, self._nav[page])
         self._navigating = opening is not None
@@ -181,14 +181,18 @@ class ExternalBrowserPage(ExternalBrowserSession):
                 coro.close()
                 if (frame is not None and page is self._page and self.state == "acting"
                         and epoch is self._interrupt):
+                    # Events for the restored target were not tracked while this one held it.
                     self._target = previous
+                    if previous and previous[0].is_detached():
+                        self._detached(previous[0])
+                    recheck = bool(previous) and previous[1] != self._nav[page]
             self._navigating = False
             if page and opening is None and not page.is_closed():
                 await self._try(page.evaluate(_WATCH_JS, -1), 1.0, 0)
         try:
             op.done() and not op.cancelled() and op.exception()
-            if (started and opening is None and self._target and self.state == "acting"
-                    and epoch is self._interrupt):
+            if ((started or recheck) and opening is None and self._target
+                    and self.state == "acting" and epoch is self._interrupt):
                 await self._check_navigation(self._target)
             self._dispatch_gate(epoch, page)
             return op.result()

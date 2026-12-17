@@ -1579,6 +1579,83 @@ async def test_cdp_failed_dispatch_keeps_child_target(controlled_browser, monkey
     assert ext.state == "waiting_human"
 
 
+@pytest.mark.parametrize("action", ["key", "click"])
+async def test_cdp_failed_main_action_rechecks_child_after_push_state(
+        controlled_browser, monkeypatch, action):
+    ext = controlled_browser
+    page = ext._page
+    with _fake_site() as other:
+        await page.set_content("""
+            <button onclick="window.hit = true">普通按钮</button>
+            <iframe src="/frame"></iframe>""")
+        child = page.frames[1]
+        snap = await ext.snapshot()
+        await ext.click_ref(_ref_for(snap, "button", "帧按钮"))
+        await page.locator("button").focus()
+        evaluate = page.evaluate
+
+        async def switch(script, arg=None):
+            if "__picoExtWatch" in script and arg == 1:
+                await evaluate("history.pushState({}, '', '/next')")
+                await child.goto(f"{other}/frame")
+            return await evaluate(script, arg)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(page, "evaluate", switch)
+            with pytest.raises(ToolError) as err:
+                if action == "key":
+                    await ext.press_key("Enter")
+                else:
+                    await ext.click_ref(_ref_for(snap, "button", "普通按钮"))
+        assert err.value.code == HUMAN_REQUIRED_CODE and other in err.value.message
+        assert ext.state == "waiting_human" and not await page.evaluate("window.hit")
+        assert await page.evaluate("window.__picoExtWatch.internal") == 0
+        await ext.snapshot()
+        with pytest.raises(ToolError) as blocked:
+            await ext.press_key("Enter")
+        assert blocked.value.code == "external_browser.waiting_human"
+        assert not await page.evaluate("window.hit")
+
+
+@pytest.mark.parametrize("action", ["key", "click"])
+async def test_cdp_failed_main_action_drops_detached_child_target(
+        controlled_browser, monkeypatch, action):
+    ext = controlled_browser
+    page = ext._page
+    await page.set_content("""
+        <input><button onclick="window.hit = true">普通按钮</button>
+        <iframe src="/frame"></iframe>""")
+    snap = await ext.snapshot()
+    await ext.click_ref(_ref_for(snap, "button", "帧按钮"))
+    await page.locator("button").focus()
+    evaluate = page.evaluate
+
+    async def edit(script, arg=None):
+        if "__picoExtWatch" in script and arg == 1:
+            await evaluate("""() => {
+                const box = document.querySelector('input');
+                box.value = '老师的修改';
+                box.dispatchEvent(new Event('input', { bubbles: true }));
+                document.querySelector('iframe').remove();
+            }""")
+        return await evaluate(script, arg)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(page, "evaluate", edit)
+        with pytest.raises(ToolError) as err:
+            if action == "key":
+                await ext.press_key("Enter")
+            else:
+                await ext.click_ref(_ref_for(snap, "button", "普通按钮"))
+    assert err.value.code == HUMAN_REQUIRED_CODE and "脱离" in err.value.message
+    assert ext.state == "waiting_human" and not await page.evaluate("window.hit")
+    assert await page.evaluate("window.__picoExtWatch.internal") == 0
+    ext.resume_after_human()
+    await ext.snapshot()
+    await ext.wait_for(seconds=0)
+    assert ext.state == "acting"
+
+
 @pytest.mark.parametrize("reread", [False, True])
 async def test_cdp_gate_target_survives_push_state(controlled_browser, reread):
     ext = controlled_browser

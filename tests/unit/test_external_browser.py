@@ -102,10 +102,14 @@ class FakeKeyboard:
 class FakeFrame:
     def __init__(self, page: FakePage) -> None:
         self.page = page
+        self.detached = False
 
     @property
     def url(self) -> str:
         return self.page.url
+
+    def is_detached(self) -> bool:
+        return self.detached
 
     async def evaluate(self, script: str, arg: Any = None) -> Any:
         return await self.page.evaluate(script, arg)
