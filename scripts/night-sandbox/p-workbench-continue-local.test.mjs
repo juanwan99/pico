@@ -1,21 +1,41 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { checkBar, checkContinuation, checkFiles } from './p-workbench-continue-local.mjs';
+import { checkBar, checkContinuation, checkFiles, localApiEnv } from './p-workbench-continue-local.mjs';
+
+test('临时栈覆盖已有执行器、旧运行时和模型提供方', () => {
+  const env = localApiEnv({
+    PICO_RUNNER_URL: 'http://127.0.0.1:18791', PICO_HOSTED_LOOP: '1', PICO_MODEL_PROVIDER: 'kimi',
+  }, 12345);
+  assert.equal(env.PICO_RUNNER_URL, '');
+  assert.equal(env.PICO_HOSTED_LOOP, '0');
+  assert.equal(env.PICO_MODEL_PROVIDER, 'deepseek');
+  assert.equal(env.DEEPSEEK_BASE_URL, 'http://127.0.0.1:12345/openai/v1');
+});
 
 const pause = '先停在这里 · 到了单次时长上限 · 2 个可下载文件';
 const actions = ['继续生成', '重新运行'];
+test('普通生成时只能停止任务，不能同时继续生成', () => {
+  const text = '等待回复 云端继续中';
+  checkBar('starting', text, ['停止任务']);
+  assert.throws(() => checkBar('starting', text, ['停止任务', '继续生成']));
+});
+for (const button of actions) {
+  test(`暂停时「${button}」可见但禁用也要失败`, () => {
+    assert.throws(() => checkBar('paused', pause, actions, [button]));
+  });
+}
 test('暂停、运行、完成、主动停止各用自己的任务条', () => {
-  checkBar('paused', pause, actions);
+  checkBar('paused', pause, actions, []);
   checkBar('running', '云端运行中（关闭页面不中断）', ['停止任务']);
   checkBar('done', '已完成 3s · 2 个可下载文件', ['再跑一次']);
   checkBar('stopped', '已停止', []);
 });
 test('漏按钮、主次倒置、原因错误或误报成功都要失败', () => {
   for (const buttons of [['重新运行'], ['继续生成'], [...actions].reverse()]) {
-    assert.throws(() => checkBar('paused', pause, buttons));
+    assert.throws(() => checkBar('paused', pause, buttons, []));
   }
   for (const label of ['已完成', '先停在这里 · 到了单次花费上限']) {
-    assert.throws(() => checkBar('paused', label, actions));
+    assert.throws(() => checkBar('paused', label, actions, []));
   }
 });
 test('运行中、正常完成和已停止都不能继续生成', () => {

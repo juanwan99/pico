@@ -26,12 +26,22 @@ const reminder = '出发前请再核对人数和天气。';
 const host = '127.0.0.1';
 const base = port => 'http://' + host + ':' + port;
 
-export function checkBar(state, text, buttons) {
+export function localApiEnv(env, modelPort) {
+  return {
+    ...env,
+    PICO_RUNNER_URL: '', PICO_HOSTED_LOOP: '0', PICO_MODEL_PROVIDER: 'deepseek',
+    DEEPSEEK_API_KEY: 'local-model', DEEPSEEK_MODEL: 'deepseek-flash',
+    DEEPSEEK_BASE_URL: base(modelPort) + '/openai/v1',
+  };
+}
+
+export function checkBar(state, text, buttons, disabled) {
   if (state === 'paused') {
     assert.ok(text.includes(wall) && !text.includes('已完成'), text);
     assert.deepEqual(buttons, ['继续生成', '重新运行']);
-  } else if (state === 'running') {
-    assert.match(text, /云端运行中/);
+    assert.deepEqual(disabled, [], '暂停时主次按钮都应可点');
+  } else if (state === 'starting' || state === 'running') {
+    assert.match(text, state === 'starting' ? /云端继续中/ : /云端运行中/);
     assert.deepEqual(buttons, ['停止任务']);
   } else if (state === 'done') {
     assert.match(text, /已完成/);
@@ -202,16 +212,14 @@ async function main() {
       PICO_ENV: 'development', PICO_EDU_MODE: 'fake', PICO_OPENAI_PROXY_KEY: key(),
       PICO_ALLOWED_MODELS: 'pico-fast,pico-deep,pico-agent',
     };
-    const apiEnv = {
+    const apiEnv = localApiEnv({
       ...env, PYTHONPATH: ['services', 'services/api', 'services/orchestrator']
         .map(dir => path.join(ROOT, dir)).join(path.delimiter),
       PICO_DATABASE_URL: 'sqlite+aiosqlite:///' + dbPath,
       PICO_API_PORT: String(apiPort), PICO_API_BACKEND_PORT: String(apiPort),
       PICO_RUN_DURABLE_MAX_SECONDS: '35', PICO_RUN_MAX_SECONDS: '35',
       PICO_TRUE_PI_DEFAULT: '1', PICO_TRUE_PI_BIN: process.env.PICO_TRUE_PI_BIN || 'pi',
-      DEEPSEEK_API_KEY: 'local-model', DEEPSEEK_MODEL: 'deepseek-flash',
-      DEEPSEEK_BASE_URL: base(model.server.address().port) + '/openai/v1',
-    };
+    }, model.server.address().port);
     const api = startService(python, ['-m', 'uvicorn', 'app.main:app', '--host', host, '--port',
       String(apiPort)], ROOT, apiEnv, path.join(tmp, 'api.log'), children);
     const email = 'teacher@example.com', password = key();
@@ -242,17 +250,18 @@ async function main() {
       );
       await bar.getByTestId('task-stop-button').waitFor();
       await bar.getByTestId('task-process-hint').filter({ hasText: '云端继续中' }).waitFor();
+      await verifyBar('starting');
       assert.equal(ledger(db, conversation)[0]?.status, 'running', conversation);
       return conversation;
     };
-    const verifyBar = async state => {
+    const verifyBar = async (state, disabled) => {
       const buttons = await bar.getByRole('button').allInnerTexts();
-      checkBar(state, await bar.innerText(), buttons.map(label => label.trim()));
+      checkBar(state, await bar.innerText(), buttons.map(label => label.trim()), disabled);
     };
     const paused = async () => {
       await bar.getByText(wall, { exact: false }).waitFor();
       await bar.getByTestId('task-continue-button').waitFor();
-      await verifyBar('paused');
+      await verifyBar('paused', await bar.getByRole('button', { disabled: true }).allInnerTexts());
       const [primary, secondary] = await bar.getByRole('button').evaluateAll(buttons =>
         buttons.map(b => getComputedStyle(b).backgroundColor));
       assert.notEqual(primary, 'rgba(0, 0, 0, 0)', '继续生成应为实心主按钮');
