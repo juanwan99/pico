@@ -107,21 +107,29 @@ export async function directories(page, base, capture) {
 
 const unassigned = '/api/convos?projectId=unassigned';
 
-export async function doubleEmpty(page, base) {
-  const folders = url => url.origin === base && url.pathname === '/api/projects' && url.searchParams.has('limit');
+export function emptyAndUnmountChecks(page, base) {
   let cachedAt;
-  await page.route(folders, route => route.fulfill({ json: { projects: [], nextCursor: null } }));
-  await page.route(base + unassigned, route => {
-    cachedAt = performance.now();
-    return route.fulfill({ json: { conversations: [], nextCursor: null } });
-  });
-  const readHistory = watchHistory(page, base);
-  const [response] = await Promise.all([
-    page.waitForResponse(res => folders(new URL(res.url())) && res.request().method() === 'GET'),
-    page.reload(),
-  ]);
-  assert.deepEqual((await response.json()).projects, []);
-  const conversations = await readHistory();
+  async function doubleEmpty() {
+    await page.getByTestId('new-chat-button').click();
+    await sidebar(page).waitFor();
+    const folders = url => url.origin === base && url.pathname === '/api/projects' && url.searchParams.has('limit');
+    await page.route(folders, route => route.fulfill({ json: { projects: [], nextCursor: null } }));
+    await page.route(base + unassigned, route => {
+      cachedAt = performance.now();
+      return route.fulfill({ json: { conversations: [], nextCursor: null } });
+    });
+    const readHistory = watchHistory(page, base);
+    const [response] = await Promise.all([
+      page.waitForResponse(res => folders(new URL(res.url())) && res.request().method() === 'GET'),
+      page.reload(),
+    ]);
+    assert.deepEqual((await response.json()).projects, []);
+    await checkEmptyLists(page, await readHistory());
+  }
+  return { doubleEmpty, unmount: () => unmount(page, base, cachedAt) };
+}
+
+async function checkEmptyLists(page, conversations) {
   const rail = sidebar(page);
   const create = button(rail, '新建项目').filter({ hasText: '新建项目' });
   const list = rail.locator('.ReactVirtualized__List');
@@ -149,7 +157,6 @@ export async function doubleEmpty(page, base) {
     await loading.isVisible(), conversations), 'empty');
   await toggle('未分组', list, false);
   await toggle('未分组', list, true);
-  return cachedAt;
 }
 
 const syncPath = '/api/pico/task-conversations/sync';
@@ -270,19 +277,13 @@ async function checkSidebar(page, base, out, token, errors, interception) {
   const ids = new Set();
   const run = randomUUID();
   const pair = ['Z-' + run, 'A-' + run]; // oldest first, opposite to name order
-  let cachedAt;
   const capture = filename => shot(page, path.join(out, filename), { allowSmall: true });
   return runSidebarChecks({
     projectControls: row => projectControls(page, base, ids, pair, row, capture),
     syncFailure: () => syncFailure(page, base, errors, pair),
     projects: row => projects(page, row, capture),
     directories: () => directories(page, base, capture),
-    async doubleEmpty() {
-      await page.getByTestId('new-chat-button').click();
-      await sidebar(page).waitFor();
-      cachedAt = await doubleEmpty(page, base);
-    },
-    unmount: () => unmount(page, base, cachedAt),
+    ...emptyAndUnmountChecks(page, base),
   }, capture, prepareCleanupWith(page, base, token, ids, deleteProjects), errors);
 }
 

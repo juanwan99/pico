@@ -7,7 +7,7 @@ import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
 import { loadPlaywright } from './lib.mjs';
 import { prepareCleanupWith, runChecks } from './p-workbench-ui-live.mjs';
 import {
-  checkRows, createdProjectId, createProjects, deleteProjects, directories, doubleEmpty,
+  checkRows, createdProjectId, createProjects, deleteProjects, directories, emptyAndUnmountChecks,
   prepareSidebar, projectRows, runSidebarChecks, syncFailure, unmount,
 } from './p-workbench-sidebar-live.mjs';
 
@@ -129,9 +129,11 @@ test('two round trips show the active directory and reject a wrong school URL', 
   await assert.rejects(directories(page, base, () => {}));
 });
 
-test('both empty endpoints must be exercised, CTA opens and both sections toggle', async t => {
-  const page = await localPage(t, `<div data-testid="sidebar-task-history">
+async function emptyPage(t, extra = '') {
+  const page = await localPage(t, `<button data-testid="new-chat-button">新会话</button>
+    <div data-testid="sidebar-task-history">
     <button aria-expanded="false" onclick="toggle(this,create)">项目夹</button>
+    ${extra}
     <button aria-label="新建项目"></button>
     <button hidden id="create" onclick="dialog.showModal()">新建项目</button>
     <button aria-expanded="true" onclick="toggle(this,list)">未分组</button>
@@ -142,11 +144,42 @@ test('both empty endpoints must be exercised, CTA opens and both sections toggle
       if (sessionStorage.test) {
         fetch('/api/projects?sortBy=lastConversationAt&sortDirection=desc&limit=25');
         fetch('/api/convos?projectId=unassigned');
+        const rail = document.querySelector('[data-testid="sidebar-task-history"]');
+        const post = () => fetch('${sync}', { method: 'POST' });
+        addEventListener('focus', post);
+        addEventListener('popstate', () => {
+          if (location.pathname !== '/c/new') {
+            rail.remove();
+            document.body.insertAdjacentHTML('beforeend', '<h1>已离开</h1>');
+          } else {
+            document.body.append(rail);
+            post();
+          }
+        });
       }
     </script>`);
+  await prepareSidebar(page, base);
   await page.evaluate(() => sessionStorage.test = 'run');
-  await doubleEmpty(page, base);
+  return page;
+}
+
+test('both empty endpoints must be exercised, CTA opens and both sections toggle', async t => {
+  const page = await emptyPage(t);
+  const checks = emptyAndUnmountChecks(page, base);
+  await checks.doubleEmpty();
   assert.equal(await page.getByRole('dialog').isVisible(), false);
+  await checks.unmount();
+});
+
+test('an unexpected search box fails doubleEmpty alone when the unassigned cache is fresh', async t => {
+  const page = await emptyPage(t, '<input aria-label="搜索项目">');
+  const report = await runSidebarChecks(emptyAndUnmountChecks(page, base),
+    () => page.screenshot(), () => {}, []);
+  assert.equal(report.checks[0].error, 'assertion');
+  assert.deepEqual(report.checks.map(row => [row.name, row.status]), [
+    ['doubleEmpty', 'FAIL'], ['unmount', 'PASS'],
+  ]);
+  assert.equal(report.exitCode, 1);
 });
 
 const pair = ['Z-run', 'A-run'];
