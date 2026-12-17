@@ -25,21 +25,14 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
   const unexpected = [];
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, base);
-    if (url.pathname === '/api/endpoints') {
-      return response.end(JSON.stringify(fault === 'disabled' ? { openAI: {} } : { agents: {} }));
-    }
-    if (url.pathname === '/api/agents') {
-      if (fault === 'auto-removed') {
-        files.delete(uploaded[0]);
-        deleted.push(uploaded[0]);
-      }
-      return response.end(JSON.stringify({ data: fault === 'no-agent' ? [] : [{ id: 'agent-1' }] }));
-    }
     if (url.pathname === '/api/files') {
       let body = '';
       for await (const chunk of request) body += chunk;
       response.setHeader('content-type', 'application/json');
-      if (request.method === 'GET') return response.end(JSON.stringify([...files.values()]));
+      if (request.method === 'GET') {
+        if (fault === 'auto-removed' && files.delete(uploaded[0])) deleted.push(uploaded[0]);
+        return response.end(JSON.stringify([...files.values()]));
+      }
       if (request.method === 'DELETE') {
         for (const { file_id } of JSON.parse(body).files) {
           deleted.push(file_id);
@@ -155,18 +148,14 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
               return;
             }
             const form = new FormData();
-            const agent = new URLSearchParams(location.search).get('agent_id');
-            form.append('endpoint', agent ? 'agents' : 'openAI');
-            if (agent && fault !== 'agent-missing') {
-              form.append('agent_id', fault === 'agent-wrong' ? 'other' : agent);
-            }
+            form.append('endpoint', 'openAI');
             form.append('file_id', crypto.randomUUID());
             form.append('file', file);
             if (temporary) form.append('isTemporary', 'true');
             if ((!temporary && fault !== 'missing') || (temporary && fault === 'temporary')) {
               form.append('conversationId', fault === 'different' ? 'pending_' + count : 'pending_same');
             }
-            if (fault !== (agent ? 'agent-flag' : 'flag')) form.append('message_file', 'true');
+            if (fault !== 'flag') form.append('message_file', 'true');
             count++;
             const xhr = new XMLHttpRequest();
             xhr.open('POST', '/api/files');
@@ -191,7 +180,7 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
 test('real multipart posts, temporary chat, switch, reload and cleanup', async t => {
   const { report, uploaded } = await exercise(t, '', null);
   assert.equal(report.exitCode, 0, JSON.stringify(report));
-  assert.equal(uploaded.length, 4);
+  assert.equal(uploaded.length, 3);
 });
 
 test('a file already removed on navigation stays removed', async t => {
@@ -201,7 +190,6 @@ test('a file already removed on navigation stays removed', async t => {
 
 for (const [fault, check] of [
   ['missing', 'uploads'], ['different', 'uploads'], ['temporary', 'uploads'],
-  ['agent-missing', 'agent'], ['agent-wrong', 'agent'], ['agent-flag', 'agent'],
   ['empty-row', 'empty'], ['lost', 'uploads'],
   ['flag', 'uploads'], ['reset', 'plan'], ['leak', 'plan'], ['preference', 'mode'],
   ['false-success', 'rejected'], ['paste', 'empty'], ['materials', 'empty'], ['attachment', 'empty'],
@@ -215,21 +203,10 @@ for (const [fault, check] of [
   });
 }
 
-for (const fault of ['disabled', 'no-agent']) {
-  test(fault + ' explicitly reports missing agent coverage', async t => {
-    const { report, uploaded } = await exercise(t, fault);
-    assert.equal(uploaded.length, 3);
-    const agent = report.checks.find(row => row.name === 'agent');
-    assert.equal(agent.status, 'FAIL');
-    assert.equal(agent.step, '未覆盖');
-    assert.equal(report.exitCode, 1);
-  });
-}
-
 for (const fault of ['delete', 'retained']) {
   test(fault + ' fails cleanup after all removals and restores the mode', async t => {
     const { report, uploaded } = await exercise(t, fault);
-    assert.equal(uploaded.length, 4);
+    assert.equal(uploaded.length, 3);
     assert.ok(report.checks.every(row => row.status === 'PASS'));
     assert.equal(report.exitCode, 1);
   });

@@ -162,19 +162,6 @@ export async function checkComposer(page, base, capture, errors, token) {
       assert.equal(temporary.get('isTemporary'), 'true');
       assert.equal(temporary.has('conversationId'), false);
     },
-    async agent(row) {
-      row.step = '未覆盖';
-      const endpoints = await get(base + '/api/endpoints');
-      assert.ok(endpoints.agents);
-      const { data } = await get(base + '/api/agents?limit=1');
-      const id = data[0]?.id;
-      assert.ok(id);
-      await page.goto(base + '/c/new?agent_id=' + encodeURIComponent(id));
-      await home.waitFor();
-      row.step = 'agent_id';
-      const form = await upload(page, filesUrl, 'agent.log', uploads);
-      assert.deepEqual(form.getAll('agent_id'), [id]);
-    },
   }, capture, async () => {
     try {
       if (!uploads.size) return;

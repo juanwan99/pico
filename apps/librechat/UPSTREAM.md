@@ -82,7 +82,7 @@ Scope paths checked against `19be8f60`:
   4. `onSuccess` needs `formData.get('message_file') === 'true'` to keep agent message attachments updating chip progress, and `initialExtendedFile` needs `filename: originalFile.name` immediately.
 
 - **#1728 mock initialization** — `e2e/setup/authenticate.ts` uses the registration link and field IDs across locales. Under `e2e/specs/mock/`, `helpers.ts` supplies a first message whose checked text falls beyond Pico's 36-character title snippet. `pico-ux-plus-attach.spec.ts` and `pico-ux-visual-chat.spec.ts` send it from `/c/new` and wait for the chat form input to finish mounting. The visual chat suite starts with the sidebar collapsed because its bookmark filter shares the header's test ID.
-- **#1728 live check** — `scripts/night-sandbox/p-workbench-composer-live.mjs` and `scripts/night-sandbox/p-workbench-composer-live.test.mjs` at repository root cover the composer and multipart uploads. The agent check opens an accessible agent by ID and reports missing coverage if unavailable. Cleanup matches submitted `file_id` values to `temp_file_id` in `GET /api/files` and verifies removal there. See `AGENTS.md` and `scripts/acceptance-daily.txt` for the manual and nightly commands.
+- **#1728 live check** — `scripts/night-sandbox/p-workbench-composer-live.mjs` and `scripts/night-sandbox/p-workbench-composer-live.test.mjs` at repository root cover the composer and multipart uploads. Production has no agents, so agent uploads stay covered by the mock browser suites and unit tests. Cleanup matches submitted `file_id` values to `temp_file_id` in `GET /api/files` and verifies removal there. See `AGENTS.md` and `scripts/acceptance-daily.txt` for the manual and nightly commands.
 
 ### 7. 同步源锁（#1670 / #1728）
 
