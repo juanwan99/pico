@@ -3,6 +3,7 @@
  * LibreChat default is "New Chat"; Pico also used 「新对话」.
  */
 import { Constants, dataService } from 'librechat-data-provider';
+import { PROJECT_CONTEXT_HEAD, PROJECT_CONTEXT_TAIL } from './picoSubmitPrompt';
 
 const UNNAMED = new Set(['', 'New Chat', '新对话']);
 
@@ -13,9 +14,13 @@ export function isUnnamedConvoTitle(title?: string | null): boolean {
 export const hasRealConvoTitle = (title?: string | null): title is string =>
   !isUnnamedConvoTitle(title);
 
+// The whole project block (its lines follow the marker), not just the marker.
+const PROJECT_CONTEXT = new RegExp(`${PROJECT_CONTEXT_HEAD}[\\s\\S]*?${PROJECT_CONTEXT_TAIL}`, 'g');
+
 /** Strip Pico injected 【…】 markers so the sidebar title is the teacher's words. */
 export function titleFromFirstMessage(text: string, maxLen = 36): string {
   const cleaned = (text || '')
+    .replace(PROJECT_CONTEXT, ' ')
     .replace(/【[^】]+】/g, ' ')
     .replace(/请严格按该专家的方法工作。/g, ' ')
     .replace(/\s+/g, ' ')
