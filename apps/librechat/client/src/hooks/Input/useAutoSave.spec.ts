@@ -330,17 +330,19 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       setValue: (_: string, value: string) => { textarea.value = value; },
       getValues: () => textarea.value,
     };
+    const initialProps: { conversationId: string; isSubmitting: boolean; draftId?: string } = {
+      conversationId: id,
+      isSubmitting: false,
+    };
     const tab = renderHook(
-      ({ conversationId, isSubmitting }) => {
+      (props) => {
         const methods = useForm({ defaultValues: { text: '' } });
         (useChatFormContext as jest.Mock).mockReturnValue({ ...methods, ...form });
         const [files, setFiles] = React.useState(new Map());
-        useAutoSave({ conversationId, isSubmitting, textAreaRef, files, setFiles });
+        useAutoSave({ ...props, textAreaRef, files, setFiles });
         return { files, setFiles, reset: methods.reset, setValue: methods.setValue };
       },
-      {
-        initialProps: { conversationId: id, isSubmitting: false },
-      },
+      { initialProps },
     );
     return {
       type: (text: string, file?: typeof uploads[number]) => {
@@ -354,8 +356,9 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       continue: () => {
         tab.rerender({ conversationId: id, isSubmitting: true });
       },
-      show: (conversationId: string, isSubmitting: boolean) =>
-        tab.rerender({ conversationId, isSubmitting }),
+      show: (conversationId: string, isSubmitting: boolean, draftId?: string) =>
+        tab.rerender({ conversationId, isSubmitting, draftId }),
+      fileIds: () => Array.from(tab.result.current.files.keys()),
       finish: () => {
         mockRunEnd = { conversationId: id };
         drafts.clearAllDrafts(id);
@@ -577,6 +580,83 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       expect(drafts.getDraft(pending)).toBe('');
     },
   );
+
+  it.each([false, true])(
+    'keeps B’s files and restores the unfinished first turn’s files on return (submitting=%s)',
+    (submitting) => {
+      const tab = openTab('chat-b');
+      tab.type('', uploads[1]);
+      tab.show(Constants.NEW_CONVO, true);
+      tab.type('', uploads[0]);
+      tab.show('chat-b', submitting);
+      expect(tab.fileIds()).toEqual(['beta']);
+      if (submitting) tab.show('chat-b', false);
+      expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'chat-b')).toBe('["beta"]');
+      tab.show(Constants.NEW_CONVO, true);
+      expect(tab.fileIds()).toEqual(['alpha']);
+    },
+  );
+
+  it.each([false, true])(
+    'moves the first turn’s files to its confirmed id (id received while submitting=%s)',
+    (submitting) => {
+      const tab = openTab(Constants.NEW_CONVO);
+      tab.send();
+      tab.type('', uploads[0]);
+      const pending = `${LocalStorageKeys.FILES_DRAFT}${Constants.PENDING_CONVO}:request-a`;
+      expect(localStorage.getItem(pending)).toBe('["alpha"]');
+      mockGetMessages.mockReturnValue([{ conversationId: 'chat-a' }]);
+      if (submitting) {
+        tab.show('chat-a', true);
+        expect(tab.fileIds()).toEqual(['alpha']);
+      }
+      tab.show('chat-a', false);
+      expect(tab.fileIds()).toEqual(['alpha']);
+      expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'chat-a')).toBe('["alpha"]');
+      expect(localStorage.getItem(pending)).toBeNull();
+    },
+  );
+
+  it('keeps two unfinished first turns’ files separate on /c/new', () => {
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.send();
+    tab.type('', uploads[0]);
+    mockRequestId = 'request-b';
+    tab.show(Constants.NEW_CONVO, true);
+    expect(tab.fileIds()).toEqual([]);
+    tab.type('', uploads[1]);
+    mockRequestId = 'request-a';
+    tab.show(Constants.NEW_CONVO, true);
+    expect(tab.fileIds()).toEqual(['alpha']);
+    mockRequestId = 'request-b';
+    tab.show(Constants.NEW_CONVO, true);
+    expect(tab.fileIds()).toEqual(['beta']);
+  });
+
+  it('keeps existing files when leaving a first turn without pending files', () => {
+    const tab = openTab('chat-a');
+    tab.type('', uploads[0]);
+    tab.show('chat-b', false);
+    tab.type('', uploads[1]);
+    tab.show(Constants.NEW_CONVO, true);
+    expect(tab.fileIds()).toEqual([]);
+    tab.show('chat-a', false);
+    expect(tab.fileIds()).toEqual(['alpha']);
+    tab.show('chat-b', false);
+    expect(tab.fileIds()).toEqual(['beta']);
+  });
+
+  it('does not move pending files into the temporary ask-answer draft', () => {
+    const tab = openTab('chat-a');
+    tab.send();
+    tab.type('', uploads[0]);
+    const answer = getAskAnswerDraftId('action-1');
+    tab.show('chat-a', true, answer);
+    expect(tab.fileIds()).toEqual([]);
+    expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + answer)).toBeNull();
+    tab.show('chat-a', true);
+    expect(tab.fileIds()).toEqual(['alpha']);
+  });
 
   it('keeps the current draft when attaching to a running stream with no scoped draft', () => {
     drafts.setDraft({ id: 'chat-a', value: '保留原稿' });

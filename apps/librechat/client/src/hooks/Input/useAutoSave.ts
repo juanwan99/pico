@@ -74,8 +74,9 @@ export const useAutoSave = ({
     }
   }, [isSubmitting, sameOwner, usePending, _conversationId]);
 
-  // Files keep LibreChat's original keys and transitions, independent of the text draft.
-  const conversationId = draftId ?? (isSubmitting ? Constants.PENDING_CONVO : _conversationId);
+  // Share the pending owner while submitting, but keep file restoration independent of text.
+  const conversationId =
+    draftId ?? (isSubmitting && usePending && pendingId ? pendingId : _conversationId);
 
   const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
   const fileIds = useMemo(() => Array.from(files.keys()), [files]);
@@ -227,8 +228,6 @@ export const useAutoSave = ({
     };
   }, [textId, saveDrafts, textAreaRef]);
 
-  const prevConversationIdRef = useRef<string | null>(null);
-
   useEffect(() => {
     if (!saveDrafts || conversationId == null || conversationId === '') {
       return;
@@ -241,26 +240,27 @@ export const useAutoSave = ({
     setFiles(new Map());
 
     try {
-      // Check for transition from PENDING_CONVO to a valid conversationId.
+      // A first turn can receive its real id before or at the end of submission.
+      const wasPending = currentConversationId?.startsWith(`${Constants.PENDING_CONVO}:`);
       // An ask-answer key is excluded: it is a temporary overlay, not the
       // pending draft's destination — migrating would delete the very draft
       // the answer-phase swap-back is supposed to restore.
       if (
-        prevConversationIdRef.current === Constants.PENDING_CONVO &&
-        conversationId !== Constants.PENDING_CONVO &&
+        wasPending &&
+        sameOwner &&
+        _conversationId !== Constants.NEW_CONVO &&
         !isAskAnswerDraftId(conversationId) &&
         conversationId.length > 3
       ) {
-        const pendingFileDraft = localStorage.getItem(
-          `${LocalStorageKeys.FILES_DRAFT}${Constants.PENDING_CONVO}`,
-        );
+        const pendingKey = `${LocalStorageKeys.FILES_DRAFT}${currentConversationId}`;
+        const pendingFileDraft = localStorage.getItem(pendingKey);
 
         if (pendingFileDraft) {
           localStorage.setItem(
             `${LocalStorageKeys.FILES_DRAFT}${conversationId}`,
             pendingFileDraft,
           );
-          localStorage.removeItem(`${LocalStorageKeys.FILES_DRAFT}${Constants.PENDING_CONVO}`);
+          localStorage.removeItem(pendingKey);
           const filesDraft = JSON.parse(pendingFileDraft || '[]') as string[];
           if (filesDraft.length > 0) {
             restoreFiles(conversationId);
@@ -272,11 +272,12 @@ export const useAutoSave = ({
       console.error(e);
     }
 
-    prevConversationIdRef.current = conversationId;
     setCurrentConversationId(conversationId);
   }, [
     currentConversationId,
     conversationId,
+    _conversationId,
+    sameOwner,
     restoreFiles,
     saveDrafts,
     setFiles,
