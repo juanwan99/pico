@@ -16,6 +16,9 @@ cp "$root/scripts/edu-accept-lock.sh" "$tmp/repo/scripts/"
 git init -q "$tmp/repo"
 cd "$tmp/repo"
 echo live >apps/librechat/client/src/probe
+touch apps/librechat/client/{package.json,postcss.config.cjs,tailwind.config.cjs,vite.config.ts}
+app=$tmp/rootfs/c0ffee/app
+mkdir -p "$app/node_modules/sse.js" "$app/client/node_modules/"{postcss,.vite-temp}
 fail=0
 check() {
   if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi
@@ -59,13 +62,18 @@ cat >"$tmp/bin/timeout" <<'SH'
 echo "$*" >>"$HOME/limits"
 exec /usr/bin/timeout "$@"
 SH
+cat >"$tmp/bin/findmnt" <<'SH'
+#!/usr/bin/env bash
+[[ $* == "-rn -t overlay -o TARGET" ]] || exit 9
+echo "$HOME/rootfs/beefc0ffee"
+[[ -n ${STOPPED:-} ]] || echo "$HOME/rootfs/c0ffee"
+SH
 cat >"$tmp/bin/docker" <<'SH'
 #!/usr/bin/env bash
 set -eu
-if [[ $1 == exec ]]; then
-  [[ -z ${UNAVAILABLE:-} || $* != *"$UNAVAILABLE"* ]] || exit 1
-  mkdir -p "$HOME/modules/${!#}"
-  tar -cf - -C "$HOME/modules" "${!#}"
+if [[ $1 == inspect ]]; then
+  [[ $* == "inspect -f {{.Id}} pico-librechat-1" && -z ${UNAVAILABLE:-} ]] || exit 1
+  echo c0ffee
   exit
 fi
 [[ $1 == run ]] || exit 9
@@ -77,8 +85,12 @@ for arg; do
     NODE_OPTIONS=*) options=${arg#NODE_OPTIONS=} ;;
     type=bind,src=*,dst=/acc/src,readonly) tree=${arg#*src=}; tree=${tree%%,*} ;;
     type=bind,src=*,dst=/out) out=${arg#*src=}; out=${out%%,*} ;;
+    type=bind,src=*,dst=/acc/src/apps/librechat/node_modules,readonly) modules=${arg#*src=} ;;
+    type=bind,src=*,dst=/acc/src/apps/librechat/client/node_modules,readonly) client=${arg#*src=} ;;
   esac
 done
+# 只读挂载点须已在源码树里，docker 不能在只读的 /acc/src 下建目录。
+[[ -d $tree/apps/librechat/node_modules && -d $tree/apps/librechat/client/node_modules ]]
 [[ $(cat "$tree/apps/librechat/client/src/probe") == live ]]
 [[ "$ACCEPT_PASSWORD_DRILL_T701" == offline=secret && "$EDU_SMOKE_PASSWORD" == offlinepassword= ]]
 if [[ $* == *startup.mjs* ]]; then
@@ -98,14 +110,19 @@ case "$*" in
           opts.executablePath !== "/usr/local/bin/chromium") process.exit(1);
     ' ;;
   *p-workbench-css-cascade.mjs*)
-    [[ -d $tree/apps/librechat/node_modules/postcss ]]
+    # Vite 写临时配置的内存盘挂在只读依赖目录里，挂载点须已在镜像中。
+    [[ -d ${client%%,*}/postcss && -d ${client%%,*}/.vite-temp ]]
+    [[ $* == *"type=tmpfs,dst=/acc/src/apps/librechat/client/node_modules/.vite-temp,tmpfs-mode=1777"* ]]
+    for file in package.json postcss.config.cjs tailwind.config.cjs vite.config.ts; do
+      [[ -f $tree/apps/librechat/client/$file ]]
+    done
     if [[ -n ${DIAG:-} ]]; then
       echo "FAIL Expected .progress-text-wrapper before md:text-sm $EDU_SMOKE_PASSWORD /login?ticket=private-ticket" >&2
       echo "Missing .pico-wb-sidebar { font-size:14px }" >&2
       exit 1
     fi ;;
   *p-workbench-ui-live.mjs*)
-    [[ -d $tree/apps/librechat/node_modules/sse.js ]] ;;
+    [[ -d ${modules%%,*}/sse.js ]] ;;
   *p-workbench-i18n.mjs*)
     if [[ -n ${DIAG:-} ]]; then
       echo "Error: FAIL browser=fr stored=en-US expected=en-US" >&2
@@ -226,26 +243,21 @@ reset_run
 run 'egress · #1 · node proxy.mjs' 0
 check 'Chromium 通过宿主出口代理，保留镜像执行路径' 'grep -q "^PASS egress" "$report"'
 reset_run
-UNAVAILABLE=pico-librechat-1 run "$sample" 1
-check '容器停机，依赖项没跑到，独立项照跑，汇总并放锁' '
-  [[ -f $report && $(wc -l <"$tmp/calls") == 1 && ! -f $tmp/notes ]] &&
-  grep -q "^没跑到 p-workbench-css-cascade" "$report" &&
-  grep -q "^没跑到 p-workbench-ui-live" "$report" &&
-  grep -q "^PASS p-workbench-i18n " "$report" &&
-  tail -1 "$report" | grep -q "1/3 FAIL" && flock -n "$PICO_EDU_ACCEPT_LOCK" true'
+UNAVAILABLE=1 run "$sample" 1
+check '没有 LibreChat 容器，各项记没跑到、不开容器、不留言、放锁' '
+  [[ -f $report && ! -e $tmp/calls && ! -f $tmp/notes ]] &&
+  [[ $(grep -c "^没跑到 p-workbench-.* · 取不到 LibreChat 容器目录$" "$report") == 3 ]] &&
+  tail -1 "$report" | grep -q "0/3 FAIL" && flock -n "$PICO_EDU_ACCEPT_LOCK" true'
 reset_run
-UNAVAILABLE=postcss run "$sample" 1
-check '只有 PostCSS 获取失败时 SSE 仍可用' '
-  [[ -f $report ]] && grep -q "^PASS p-workbench-ui-live" "$report" && tail -1 "$report" | grep -q "2/3 FAIL"'
+STOPPED=1 run "$sample" 1
+check '容器根目录不在挂载表（已停），同样记没跑到' '
+  [[ ! -e $tmp/calls && $(grep -c "^没跑到 .*取不到 LibreChat 容器目录$" "$report") == 3 ]]'
 reset_run
-css=$(grep '^p-workbench-css-cascade ' "$manifest" | sed 's/ --base-url [^ ]*//')
-run "$css" 0
-check 'CSS 使用默认现网地址也会带上 PostCSS，依赖不传给入口' '
-  grep -q "^PASS p-workbench-css-cascade " "$report" && grep -q "exec node scripts/night-sandbox/p-workbench-css-cascade.mjs$" "$tmp/calls"'
-reset_run
-UNAVAILABLE=sse.js run "other · #105 · node other.mjs · sse.js\n$ok" 1
-check '新入口按清单取包，取不到只影响该项' '
-  grep -q "^没跑到 other .*依赖 sse.js 获取失败" "$report" && grep -q "^PASS alpha" "$report"'
+run "$sample" 0
+check '每项只读挂上容器两层依赖目录，客户端配置随源码解出' '
+  [[ $(grep -c "^PASS p-workbench-" "$report") == 3 ]] &&
+  [[ $(grep -cF "type=bind,src=$app/node_modules,dst=/acc/src/apps/librechat/node_modules,readonly" "$tmp/calls") == 3 ]] &&
+  [[ $(grep -cF "type=bind,src=$app/client/node_modules,dst=/acc/src/apps/librechat/client/node_modules,readonly" "$tmp/calls") == 3 ]]'
 startup='image · #106 · node startup.mjs'
 for code in 125 126 127; do
   reset_run

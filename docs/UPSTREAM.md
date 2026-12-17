@@ -118,7 +118,9 @@ node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia
 
 默认在 `.gpt-out/workbench-ui-live/` 写入 `REPORT.json` 和 PNG，可用 `--out <目录>` 指定本次目录。报告按项列出 PASS / FAIL、截图名、失败步骤及各深链结果。复制菜单展开时另存截图，菜单、短暂提示及生成期间可见控件的正文、标题和无障碍标签中出现的裸键记录在第八项的 `rawPopupKeys`。单项失败继续检查，八项全过且清理成功返回 0，失败返回 1。不开 HAR，不输出原始浏览器报错。
 
-深链读自 `client/src/routes/index.tsx` 及其展开的 `picoRoutes.tsx`（相对 `apps/librechat/`）。`/more/files` 应回到首页并打开文件侧栏，跳到登录页算失败。#1688 已将 Pico 覆盖移至 `client/src/style/pico-workbench.css`，其第 3 行导入上游 `style.css`。脚本在浅色首页核对主区域的伸缩基准、输入区边框色和占位文字颜色，并检查浏览器加载的规则顺序。进度行字号在上游和 Pico 使用同一个选择器，后声明的 Pico 值应为 `0.875em`。离线单测运行 `node --test scripts/night-sandbox/p-workbench-ui-live.test.mjs`。
+深链读自 `client/src/routes/index.tsx` 及其展开的 `picoRoutes.tsx`（相对 `apps/librechat/`）。`/more/files` 应回到首页并打开文件侧栏，跳到登录页算失败。脚本在浅色首页核对主区域的伸缩基准、输入区边框色和占位文字颜色，并检查浏览器加载的规则顺序。进度行字号在上游和 Pico 使用同一个选择器，后声明的 Pico 值应为 `0.875em`。离线单测运行 `node --test scripts/night-sandbox/p-workbench-ui-live.test.mjs`。
+
+#1688 的样式入口是 `main.jsx` 引入的 `client/src/style/pico-workbench.css`。它先导入 `./pico-tokens.css`，再导入上游 `../style.css`，最后写入 Pico 覆盖规则。`node scripts/night-sandbox/p-workbench-css-cascade.mjs` 匿名读取 `/login` 引用的主样式表，检查 `.progress-text-wrapper` 在 `md:text-sm` 之前。计数只涵盖 `pico-workbench.css` 及其导入的 Pico 文件（当前为 `pico-tokens.css`），排除上游 `style.css` 和它生成的工具类。按客户端 PostCSS 和 Lightning CSS 处理后的非空样式规则计数，包含媒体查询内的规则，选择器合并或拆分后按实际规则块计。每条声明分别计数，同一属性的静态回退和变量声明各计一条。
 
 ## 沙箱实时画面（pico#1446）
 
