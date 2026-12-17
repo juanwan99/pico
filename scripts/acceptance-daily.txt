@@ -5,3 +5,5 @@ p-workbench-i18n · #1689 · node scripts/night-sandbox/p-workbench-i18n.mjs --b
 p-workbench-i18n-live · #1689 · node scripts/night-sandbox/p-workbench-i18n-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
 p-workbench-ui-live · #1728/#1733 · node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out · sse.js
 p-workbench-sidebar-live · #1685 · node scripts/night-sandbox/p-workbench-sidebar-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
+p-workbench-stop-live · #1627 · node scripts/night-sandbox/p-workbench-stop-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out · sse.js
+p-workbench-ledger-status-live · #1762 · node scripts/night-sandbox/p-workbench-ledger-status-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
