@@ -17,11 +17,6 @@ jest.mock('~/Providers', () => ({
   useChatContext: () => ({ getMessages: mockGetMessages, index: 0 }),
 }));
 
-jest.mock('@tanstack/react-query', () => ({
-  ...jest.requireActual('@tanstack/react-query'),
-  useQueryClient: () => mockQueryClient,
-}));
-
 jest.mock('~/data-provider', () => ({
   useGetFiles: jest.fn(),
   useStreamStatus: () => mockStreamStatus,
@@ -40,8 +35,7 @@ import { useForm } from 'react-hook-form';
 import { TextDecoder, TextEncoder } from 'util';
 import { renderHook, act } from '@testing-library/react';
 import { useRecoilValue } from 'recoil';
-import { QueryClient } from '@tanstack/react-query';
-import { Constants, EndpointURLs, LocalStorageKeys, MutationKeys, request } from 'librechat-data-provider';
+import { Constants, EndpointURLs, LocalStorageKeys, request } from 'librechat-data-provider';
 import { markStreamStartFailedMetadata } from '~/utils/messages';
 import useFileDeletion from '~/hooks/Files/useFileDeletion';
 import useUpdateFiles from '~/hooks/Files/useUpdateFiles';
@@ -51,7 +45,6 @@ import { encodeBase64, getAskAnswerDraftId, getDraft, setDraft } from '~/utils';
 import store from '~/store';
 import { useAutoSave } from './useAutoSave';
 
-const mockQueryClient = new QueryClient();
 let mockStreamStatus: {
   data?: { active: boolean };
   isFetching: boolean;
@@ -342,29 +335,9 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     (useGetFiles as jest.Mock).mockReturnValue({ data: uploads });
   });
   afterEach(() => {
-    mockQueryClient.clear();
     localStorage.clear();
     sessionStorage.clear();
   });
-
-  function startUpload(id: string) {
-    const variables = new FormData();
-    variables.append('file_id', id);
-    let resolve!: () => void;
-    const upload = new Promise<void>((done) => {
-      resolve = done;
-    });
-    const mutation = mockQueryClient.getMutationCache().build(mockQueryClient, {
-      mutationKey: [MutationKeys.fileUpload],
-      variables,
-      mutationFn: () => upload,
-    });
-    const finished = mutation.execute();
-    return () => {
-      resolve();
-      return finished;
-    };
-  }
 
   function openTab(id: string) {
     const textAreaRef = { current: document.createElement('textarea') };
@@ -383,9 +356,9 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
         (useChatFormContext as jest.Mock).mockReturnValue({ ...methods, ...form });
         const [files, setFiles] = React.useState(new Map());
         useAutoSave({ ...props, textAreaRef, files, setFiles });
-        const { addFile, updateFileById, deleteFileById } = useUpdateFiles(setFiles);
+        const { updateFileById, deleteFileById } = useUpdateFiles(setFiles);
         return {
-          files, setFiles, addFile, updateFileById, deleteFileById,
+          files, setFiles, updateFileById, deleteFileById,
           reset: methods.reset, setValue: methods.setValue,
         };
       },
@@ -405,8 +378,6 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       },
       show: (conversationId: string, isSubmitting: boolean, draftId?: string) =>
         tab.rerender({ conversationId, isSubmitting, draftId }),
-      addFile: (file: typeof uploads[number]) =>
-        act(() => tab.result.current.addFile({ ...file, size: file.bytes, progress: 1 })),
       deleteFile: (id: string, mutateAsync: jest.Mock) => {
         const deletion = renderHook(() => useFileDeletion({ mutateAsync }));
         act(() => deletion.result.current.deleteFile({
@@ -662,7 +633,7 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
   const pendingFiles = LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO;
   const filesA = LocalStorageKeys.FILES_DRAFT + 'chat-a';
 
-  async function leaveFirstTurn(file = uploads[0], lateReply = true, second?: typeof uploads[number]) {
+  async function leaveFirstTurn(lateReply = true) {
     localStorage.setItem(LocalStorageKeys.FILES_DRAFT + 'chat-b', '["beta"]');
     const tab = openTab(Constants.NEW_CONVO);
     tab.send();
@@ -676,8 +647,7 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     const started = request.post(`${EndpointURLs.agents}/agents`, {
       clientRequestId: mockRequestId,
     });
-    tab.type('', file);
-    if (second) tab.addFile(second);
+    tab.type('', uploads[0]);
     if (!lateReply) await started;
     mockRequestId = undefined;
     mockGetMessages.mockReturnValue([]);
@@ -699,7 +669,7 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
   it.each([false, true])(
     'restores A by its stream id after sidebar navigation clears submission (late reply=%s)',
     async (lateReply) => {
-      const sidebar = await leaveFirstTurn(uploads[0], lateReply);
+      const sidebar = await leaveFirstTurn(lateReply);
       reconnectA(sidebar);
       expect(sidebar.fileIds()).toEqual(['alpha']);
       expect(localStorage.getItem(pendingFiles + ':request-a')).toBeNull();
@@ -714,7 +684,7 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
   it.each([false, true])(
     'stores A under its confirmed pending key before returning or reloading (late reply=%s)',
     async (lateReply) => {
-      const sidebar = await leaveFirstTurn(uploads[0], lateReply);
+      const sidebar = await leaveFirstTurn(lateReply);
       sidebar.unmount();
       expect(localStorage.getItem(pendingFiles + ':request-a')).toBeNull();
       expect(localStorage.getItem(pendingFiles + ':chat-a')).toBe('["alpha"]');
@@ -792,49 +762,9 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     expect(localStorage.getItem(pendingFiles + ':chat-a')).toBeNull();
   });
 
-  it.each([false, true])(
-    'keeps insertion order when the first of two uploads arrives late (ended=%s)',
-    async (ended) => {
-      const complete = startUpload('temp-a');
-      const tab = await leaveFirstTurn({ file_id: 'temp-a', bytes: 1 }, true, uploads[1]);
-      reconnectA(tab);
-      if (ended) tab.finish('chat-a');
-      const key = ended ? filesA : pendingFiles + ':chat-a';
-      expect(tab.fileIds()).toEqual(['beta']);
-      expect(localStorage.getItem(key)).toBe('["temp-a","beta"]');
-      await complete();
-      (useGetFiles as jest.Mock).mockReturnValue({
-        data: [uploads[1], { ...uploads[0], temp_file_id: 'temp-a' }],
-      });
-      tab.show('chat-a', !ended);
-      expect(tab.fileIds()).toEqual(['temp-a', 'beta']);
-      expect(tab.file('temp-a')).toMatchObject({ file_id: 'alpha', attached: true });
-      if (!ended) tab.finish('chat-a');
-      expect(localStorage.getItem(filesA)).toBe('["temp-a","beta"]');
-    },
-  );
-
-  it.each([false, true])(
-    'checks the pending draft against the initial file list on reload (expired=%s)',
-    async (expired) => {
-      const sidebar = await leaveFirstTurn();
-      sidebar.unmount();
-      (useGetFiles as jest.Mock).mockReturnValue({ isLoading: true });
-      const tab = openTab('chat-a');
-      mockStreamStatus = idleStatus;
-      tab.show('chat-a', false);
-      expect(localStorage.getItem(filesA)).toBe('["alpha"]');
-      (useGetFiles as jest.Mock).mockReturnValue({ data: expired ? [] : uploads });
-      tab.show('chat-a', false);
-      expect(tab.fileIds()).toEqual(expired ? [] : ['alpha']);
-      expect(localStorage.getItem(filesA)).toBe(expired ? null : '["alpha"]');
-    },
-  );
-
   it.each(['chat-a', getAskAnswerDraftId('action-1'), Constants.PENDING_CONVO + ':chat-a'])(
-    'drops expired ids when restoring %s even during another upload',
-    async (id) => {
-      const complete = startUpload('other');
+    'drops expired ids when restoring %s',
+    (id) => {
       const key = LocalStorageKeys.FILES_DRAFT + id;
       localStorage.setItem(key, '["expired","alpha"]');
       const tab = openTab('chat-b');
@@ -842,7 +772,6 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       expect(tab.fileIds()).toEqual(['alpha']);
       tab.removeFile('alpha');
       expect(localStorage.getItem(key)).toBeNull();
-      await complete();
     },
   );
 
@@ -876,48 +805,6 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     sidebar.finish('chat-a');
     expect(localStorage.getItem(filesA)).toBe('["alpha"]');
     expect(localStorage.getItem(pendingFiles + ':chat-a')).toBeNull();
-  });
-
-  it.each([false, true])(
-    'recovers a late upload from the file cache after reconnect (ended=%s)',
-    async (ended) => {
-      const uploading = { file_id: 'temp-a', bytes: 1, progress: 0.3 };
-      const complete = startUpload('temp-a');
-      const sidebar = await leaveFirstTurn(uploading);
-      reconnectA(sidebar);
-      if (ended) sidebar.finish('chat-a');
-      expect(localStorage.getItem(ended ? filesA : pendingFiles + ':chat-a')).toBe('["temp-a"]');
-      await complete();
-      (useGetFiles as jest.Mock).mockReturnValue({
-        data: [{ ...uploads[0], temp_file_id: 'temp-a' }, uploads[1]],
-      });
-      sidebar.show('chat-a', !ended);
-      expect(sidebar.file('temp-a')).toMatchObject({ file_id: 'alpha', attached: true });
-      if (!ended) sidebar.finish('chat-a');
-      expect(localStorage.getItem(filesA)).toBe('["temp-a"]');
-      sidebar.show('chat-b', false);
-      expect(sidebar.fileIds()).toEqual(['beta']);
-    },
-  );
-
-  it('restores only the missing upload after the other file was removed', async () => {
-    const complete = startUpload('temp-a');
-    const sidebar = await leaveFirstTurn({ file_id: 'temp-a', bytes: 1 });
-    reconnectA(sidebar);
-    sidebar.type('', uploads[0]);
-    expect(JSON.parse(localStorage.getItem(pendingFiles + ':chat-a')!)).toEqual(
-      expect.arrayContaining(['temp-a', 'alpha']),
-    );
-    sidebar.removeFile('alpha');
-    await complete();
-    (useGetFiles as jest.Mock).mockReturnValue({
-      data: [...uploads, { file_id: 'gamma', temp_file_id: 'temp-a', bytes: 1 }],
-    });
-    sidebar.show('chat-a', true);
-    expect(sidebar.fileIds()).toEqual(['temp-a']);
-    sidebar.removeFile('temp-a');
-    sidebar.finish('chat-a');
-    expect(localStorage.getItem(filesA)).toBeNull();
   });
 
   it('keeps the live upload through assignment and restores the completed file at run end', () => {

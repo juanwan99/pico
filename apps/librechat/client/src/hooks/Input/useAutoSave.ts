@@ -1,11 +1,10 @@
-import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
 import axios from 'axios';
 import { useToastContext } from '@librechat/client';
 import { useWatch } from 'react-hook-form';
 import debounce from 'lodash/debounce';
 import { SetterOrUpdater, useRecoilValue } from 'recoil';
-import { useQueryClient } from '@tanstack/react-query';
-import { LocalStorageKeys, Constants, EndpointURLs, MutationKeys } from 'librechat-data-provider';
+import { LocalStorageKeys, Constants, EndpointURLs } from 'librechat-data-provider';
 import type { TFile } from 'librechat-data-provider';
 import type { ExtendedFile } from '~/common';
 import { encodeBase64, getDraft, isAskAnswerDraftId, setDraft } from '~/utils';
@@ -26,11 +25,6 @@ function moveFileDraft(from: string, to: string) {
   } catch (error) {
     console.error(error);
   }
-}
-
-function draftFileIds(order: string[], files: Map<string, ExtendedFile>, waiting?: Set<string>) {
-  const ids = new Set([...order, ...files.keys()]);
-  return [...ids].filter((id) => files.has(id) || waiting?.has(id));
 }
 
 export const useAutoSave = ({
@@ -131,47 +125,47 @@ export const useAutoSave = ({
     };
   }, [saveDrafts, _conversationId, owner, pendingId]);
 
-  const queryClient = useQueryClient();
-  const deferred = useRef<{ order: string[]; waiting: Set<string> }>();
-  const { data: fileList, isLoading: filesLoading } = useGetFiles<TFile[]>();
+  const fileIds = useMemo(() => Array.from(files.keys()), [files]);
+  const { data: fileList } = useGetFiles<TFile[]>();
 
   const restoreFiles = useCallback(
     (id: string) => {
-      const retry = deferred.current;
-      const order: string[] = retry?.order ?? JSON.parse(
-        localStorage.getItem(LocalStorageKeys.FILES_DRAFT + id) || '[]',
-      );
-      const waiting = new Set<string>();
-      const restored = new Map<string, ExtendedFile>();
-      // Only a pending draft can wait for the initial list or its own in-flight uploads.
-      const fromPending = retry != null || id === pendingId || (onPendingFiles && id === _conversationId);
-      for (const fileId of retry?.waiting ?? order) {
-        const file = fileList?.find((f) => f.file_id === fileId) ??
-          fileList?.find((f) => f.temp_file_id === fileId);
-        if (file) {
-          restored.set(fileId, { ...file, progress: 1, attached: true, size: file.bytes });
-        } else if (
-          fromPending &&
-          (filesLoading ||
-            queryClient.isMutating({
-              mutationKey: [MutationKeys.fileUpload],
-              predicate: ({ state }) => state.variables.get('file_id') === fileId,
-            }))
-        ) {
-          waiting.add(fileId);
+      const filesDraft = JSON.parse(
+        (localStorage.getItem(`${LocalStorageKeys.FILES_DRAFT}${id}`) ?? '') || '[]',
+      ) as string[];
+
+      if (filesDraft.length === 0) {
+        setFiles(new Map());
+        return;
+      }
+
+      // Retrieve files stored in localStorage from files in fileList and set them to `setFiles`
+      // If a file is found with `temp_file_id`, use `temp_file_id` as a key in `setFiles`
+      filesDraft.forEach((fileId) => {
+        const fileData = fileList?.find((f) => f.file_id === fileId);
+        const tempFileData = fileList?.find((f) => f.temp_file_id === fileId);
+        const { fileToRecover, fileIdToRecover } = fileData
+          ? { fileToRecover: fileData, fileIdToRecover: fileId }
+          : {
+              fileToRecover: tempFileData,
+              fileIdToRecover: (tempFileData?.temp_file_id ?? '') || fileId,
+            };
+
+        if (fileToRecover) {
+          setFiles((currentFiles) => {
+            const updatedFiles = new Map(currentFiles);
+            updatedFiles.set(fileIdToRecover, {
+              ...fileToRecover,
+              progress: 1,
+              attached: true,
+              size: fileToRecover.bytes,
+            });
+            return updatedFiles;
+          });
         }
-      }
-      deferred.current = waiting.size ? { order, waiting } : undefined;
-      if (!retry) {
-        setFiles(restored);
-      } else if (waiting.size < retry.waiting.size) {
-        setFiles((current) => {
-          const next = new Map([...current, ...restored]);
-          return new Map(draftFileIds(order, next).map((key) => [key, next.get(key)!]));
-        });
-      }
+      });
     },
-    [fileList, filesLoading, setFiles, pendingId, onPendingFiles, _conversationId, queryClient],
+    [fileList, setFiles],
   );
 
   useEffect(() => {
@@ -284,7 +278,6 @@ export const useAutoSave = ({
       return;
     }
     if (conversationId === currentConversationId) {
-      if (deferred.current) restoreFiles(conversationId);
       return;
     }
 
@@ -295,12 +288,11 @@ export const useAutoSave = ({
       moveFileDraft(pendingId, conversationId);
     }
 
-    deferred.current = undefined;
+    setFiles(new Map());
     try {
       restoreFiles(conversationId);
     } catch (e) {
       console.error(e);
-      setFiles(new Map());
     }
   }, [
     currentConversationId,
@@ -328,9 +320,6 @@ export const useAutoSave = ({
       return;
     }
 
-    // Keep each pending upload in its original slot, including across run end.
-    const pending = deferred.current;
-    const fileIds = pending ? draftFileIds(pending.order, files, pending.waiting) : [...files.keys()];
     if (fileIds.length === 0) {
       localStorage.removeItem(`${LocalStorageKeys.FILES_DRAFT}${conversationId}`);
     } else {
@@ -339,5 +328,5 @@ export const useAutoSave = ({
         JSON.stringify(fileIds),
       );
     }
-  }, [files, conversationId, saveDrafts, currentConversationId]);
+  }, [files, conversationId, saveDrafts, currentConversationId, fileIds]);
 };
