@@ -330,17 +330,19 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       setValue: (_: string, value: string) => { textarea.value = value; },
       getValues: () => textarea.value,
     };
+    const initialProps: { conversationId: string; isSubmitting: boolean; draftId?: string } = {
+      conversationId: id,
+      isSubmitting: false,
+    };
     const tab = renderHook(
-      ({ conversationId, isSubmitting }) => {
+      ({ conversationId, isSubmitting, draftId }) => {
         const methods = useForm({ defaultValues: { text: '' } });
         (useChatFormContext as jest.Mock).mockReturnValue({ ...methods, ...form });
         const [files, setFiles] = React.useState(new Map());
-        useAutoSave({ conversationId, isSubmitting, textAreaRef, files, setFiles });
+        useAutoSave({ conversationId, isSubmitting, draftId, textAreaRef, files, setFiles });
         return { files, setFiles, reset: methods.reset, setValue: methods.setValue };
       },
-      {
-        initialProps: { conversationId: id, isSubmitting: false },
-      },
+      { initialProps },
     );
     return {
       type: (text: string, file?: typeof uploads[number]) => {
@@ -354,8 +356,8 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       continue: () => {
         tab.rerender({ conversationId: id, isSubmitting: true });
       },
-      show: (conversationId: string, isSubmitting: boolean) =>
-        tab.rerender({ conversationId, isSubmitting }),
+      show: (conversationId: string, isSubmitting: boolean, draftId?: string) =>
+        tab.rerender({ conversationId, isSubmitting, draftId }),
       finish: () => {
         mockRunEnd = { conversationId: id };
         drafts.clearAllDrafts(id);
@@ -381,8 +383,99 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
         tab.rerender({ conversationId: id, isSubmitting: true });
       },
       current: () => textarea.value,
+      fileIds: () => Array.from(tab.result.current.files.keys()),
     };
   }
+
+  const fileKey = (id: string) => LocalStorageKeys.FILES_DRAFT + id;
+  const pendingFiles = fileKey(`${Constants.PENDING_CONVO}:request-a`);
+
+  it.each([false, true])('keeps first-turn files apart from B (still submitting=%s)', (busy) => {
+    localStorage.setItem(fileKey('chat-b'), JSON.stringify(['beta']));
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.send();
+    tab.type('', uploads[0]);
+    tab.show('chat-b', busy);
+    expect(tab.fileIds()).toEqual(['beta']);
+    tab.show('chat-b', false);
+    expect(localStorage.getItem(fileKey('chat-b'))).toBe(JSON.stringify(['beta']));
+    tab.show(Constants.NEW_CONVO, false);
+    expect(tab.fileIds()).toEqual(['alpha']);
+    tab.show(Constants.NEW_CONVO, true);
+    expect(tab.fileIds()).toEqual(['alpha']);
+    expect(localStorage.getItem(pendingFiles)).toBe(JSON.stringify(['alpha']));
+  });
+
+  it('restores files alone when returning to a running chat before reconnect', () => {
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.send();
+    tab.type('', uploads[0]);
+    mockGetMessages.mockReturnValue([{ conversationId: 'chat-a' }]);
+    tab.show('chat-a', true);
+    tab.show('chat-b', false);
+    expect(tab.fileIds()).toEqual([]);
+    tab.show('chat-a', false);
+    expect(tab.fileIds()).toEqual(['alpha']);
+    tab.show('chat-a', true);
+    expect(tab.fileIds()).toEqual(['alpha']);
+  });
+
+  it.each([false, true])('moves files to the confirmed first chat (assigned mid-run=%s)', (busy) => {
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.send();
+    tab.type('', uploads[0]);
+    mockGetMessages.mockReturnValue([{ conversationId: 'chat-a' }]);
+    if (busy) tab.show('chat-a', true);
+    mockRunEnd = { conversationId: 'chat-a' };
+    tab.show('chat-a', false);
+    expect(tab.fileIds()).toEqual(['alpha']);
+    expect(localStorage.getItem(fileKey('chat-a'))).toBe(JSON.stringify(['alpha']));
+    expect(localStorage.getItem(pendingFiles)).toBeNull();
+    tab.type('', uploads[1]);
+    tab.show('chat-b', false);
+    tab.show('chat-a', false);
+    expect(tab.fileIds()).toEqual(['beta']);
+  });
+
+  it('keeps two running first turns separate on /c/new', () => {
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.send();
+    tab.type('', uploads[0]);
+    mockRequestId = 'request-b';
+    tab.send();
+    expect(tab.fileIds()).toEqual([]);
+    tab.type('', uploads[1]);
+    mockRequestId = 'request-a';
+    tab.show(Constants.NEW_CONVO, true);
+    expect(tab.fileIds()).toEqual(['alpha']);
+    expect(localStorage.getItem(fileKey(`${Constants.PENDING_CONVO}:request-b`))).toBe(
+      JSON.stringify(['beta']),
+    );
+  });
+
+  it('keeps existing attachments when the first turn has no pending files', () => {
+    localStorage.setItem(fileKey('chat-b'), JSON.stringify(['alpha', 'beta']));
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.send();
+    tab.show('chat-b', false);
+    expect(tab.fileIds()).toEqual(['alpha', 'beta']);
+    tab.show(Constants.NEW_CONVO, true);
+    expect(tab.fileIds()).toEqual([]);
+    expect(localStorage.getItem(fileKey('chat-b'))).toBe(JSON.stringify(['alpha', 'beta']));
+  });
+
+  it('swaps ask-answer files without moving the pending attachments', () => {
+    const askId = getAskAnswerDraftId('action-1');
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.send();
+    tab.type('', uploads[0]);
+    tab.show(Constants.NEW_CONVO, true, askId);
+    expect(tab.fileIds()).toEqual([]);
+    tab.type('', uploads[1]);
+    tab.show(Constants.NEW_CONVO, true);
+    expect(tab.fileIds()).toEqual(['alpha']);
+    expect(localStorage.getItem(fileKey(askId))).toBe(JSON.stringify(['beta']));
+  });
 
   it.each(['', '留给下一条'])('respects the SSE early abort draft (next=%s)', (next) => {
     const tab = openTab('chat-a');

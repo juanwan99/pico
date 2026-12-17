@@ -6,7 +6,7 @@ import { SetterOrUpdater, useRecoilValue } from 'recoil';
 import { LocalStorageKeys, Constants } from 'librechat-data-provider';
 import type { TFile } from 'librechat-data-provider';
 import type { ExtendedFile } from '~/common';
-import { encodeBase64, getDraft, isAskAnswerDraftId, setDraft } from '~/utils';
+import { encodeBase64, getDraft, setDraft } from '~/utils';
 import { getMessagesConversationId } from '~/hooks/Chat/cache';
 import { useChatContext, useChatFormContext } from '~/Providers';
 import { useGetFiles, useStreamStatus } from '~/data-provider';
@@ -54,17 +54,26 @@ export const useAutoSave = ({
   const pendingId = owner ? `${Constants.PENDING_CONVO}:${owner}` : null;
   // Navigation drops isSubmitting too. Only a run-end event settles a live stream.
   // On return, open the scoped draft first, then migrate it if the job ended offline.
-  const onPending = pendingId != null && currentTextId === pendingId;
   const ended = sameOwner
     ? runEnd?.conversationId === _conversationId
     : !status.isFetching && status.data?.active === false;
-  const reopenPending = saveDrafts && !isSubmitting && pendingId != null && !onPending &&
-    currentTextId !== _conversationId &&
-    localStorage.getItem(LocalStorageKeys.TEXT_DRAFT + pendingId) != null;
-  const usePending = isSubmitting
-    ? !pendingOwner.current || sameOwner
-    : (onPending && !ended) || reopenPending;
-  const textId = draftId ?? (usePending && pendingId ? pendingId : _conversationId);
+  // Files and text can each be the only saved part of a draft.
+  const draftTransition = (currentId: string | null, prefix: LocalStorageKeys) => {
+    const onPending = pendingId != null && currentId === pendingId;
+    const reopenPending = saveDrafts && !isSubmitting && pendingId != null && !onPending &&
+      currentId !== _conversationId && localStorage.getItem(prefix + pendingId) != null;
+    const usePending = isSubmitting
+      ? !pendingOwner.current || sameOwner
+      : (onPending && !ended) || reopenPending;
+    const id = draftId ?? (usePending && pendingId ? pendingId : _conversationId);
+    const wasPending = currentId?.startsWith(`${Constants.PENDING_CONVO}:`);
+    // Only the same submission or its confirmed real id can receive the draft.
+    const leaving = !draftId && wasPending &&
+      (onPending || (sameOwner && _conversationId !== Constants.NEW_CONVO));
+    return { id, usePending, activePendingId: onPending ? currentId : null, wasPending, leaving };
+  };
+  const { id: textId, usePending, activePendingId, wasPending, leaving } =
+    draftTransition(currentTextId, LocalStorageKeys.TEXT_DRAFT);
 
   useEffect(() => {
     if (!isSubmitting && (!sameOwner || !usePending)) {
@@ -74,10 +83,9 @@ export const useAutoSave = ({
     }
   }, [isSubmitting, sameOwner, usePending, _conversationId]);
 
-  // Files keep LibreChat's original keys and transitions, independent of the text draft.
-  const conversationId = draftId ?? (isSubmitting ? Constants.PENDING_CONVO : _conversationId);
-
   const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
+  const { id: conversationId, leaving: moveFiles } =
+    draftTransition(currentConversationId, LocalStorageKeys.FILES_DRAFT);
   const fileIds = useMemo(() => Array.from(files.keys()), [files]);
   const { data: fileList } = useGetFiles<TFile[]>();
 
@@ -130,10 +138,6 @@ export const useAutoSave = ({
     // submitMessage resets the form on a regular send. Continue restores its
     // text and useQueueDrain calls ask directly. Only move what is still typed.
     const entering = isSubmitting && textId === pendingId && currentTextId === _conversationId;
-    const wasPending = currentTextId?.startsWith(`${Constants.PENDING_CONVO}:`);
-    // Only the same submission or its confirmed real id can receive the draft.
-    const leaving = !draftId && wasPending &&
-      (onPending || (sameOwner && _conversationId !== Constants.NEW_CONVO));
     try {
       if (currentTextId) {
         const moving = entering || leaving;
@@ -164,16 +168,16 @@ export const useAutoSave = ({
     }
     setCurrentTextId(textId);
   }, [
-    textId, currentTextId, _conversationId, isSubmitting, pendingId, draftId,
-    onPending, sameOwner, runEnd, getValues, setValue, textAreaRef, saveDrafts, showToast,
+    textId, currentTextId, _conversationId, isSubmitting, pendingId, wasPending,
+    leaving, runEnd, getValues, setValue, textAreaRef, saveDrafts, showToast,
   ]);
 
   // Queue/steer resets the form without a DOM input event.
   useEffect(() => {
-    if (saveDrafts && onPending && !draftId && empty && textAreaRef?.current?.value === '') {
-      setDraft({ id: currentTextId, value: '' });
+    if (saveDrafts && activePendingId && !draftId && empty && textAreaRef?.current?.value === '') {
+      setDraft({ id: activePendingId, value: '' });
     }
-  }, [saveDrafts, onPending, currentTextId, draftId, empty, textAreaRef]);
+  }, [saveDrafts, activePendingId, draftId, empty, textAreaRef]);
 
   useEffect(() => {
     // This useEffect is responsible for setting up and cleaning up the auto-save functionality
@@ -227,8 +231,6 @@ export const useAutoSave = ({
     };
   }, [textId, saveDrafts, textAreaRef]);
 
-  const prevConversationIdRef = useRef<string | null>(null);
-
   useEffect(() => {
     if (!saveDrafts || conversationId == null || conversationId === '') {
       return;
@@ -241,30 +243,12 @@ export const useAutoSave = ({
     setFiles(new Map());
 
     try {
-      // Check for transition from PENDING_CONVO to a valid conversationId.
-      // An ask-answer key is excluded: it is a temporary overlay, not the
-      // pending draft's destination — migrating would delete the very draft
-      // the answer-phase swap-back is supposed to restore.
-      if (
-        prevConversationIdRef.current === Constants.PENDING_CONVO &&
-        conversationId !== Constants.PENDING_CONVO &&
-        !isAskAnswerDraftId(conversationId) &&
-        conversationId.length > 3
-      ) {
-        const pendingFileDraft = localStorage.getItem(
-          `${LocalStorageKeys.FILES_DRAFT}${Constants.PENDING_CONVO}`,
-        );
-
+      if (moveFiles && conversationId !== Constants.NEW_CONVO) {
+        const pendingKey = LocalStorageKeys.FILES_DRAFT + currentConversationId;
+        const pendingFileDraft = localStorage.getItem(pendingKey);
         if (pendingFileDraft) {
-          localStorage.setItem(
-            `${LocalStorageKeys.FILES_DRAFT}${conversationId}`,
-            pendingFileDraft,
-          );
-          localStorage.removeItem(`${LocalStorageKeys.FILES_DRAFT}${Constants.PENDING_CONVO}`);
-          const filesDraft = JSON.parse(pendingFileDraft || '[]') as string[];
-          if (filesDraft.length > 0) {
-            restoreFiles(conversationId);
-          }
+          localStorage.setItem(LocalStorageKeys.FILES_DRAFT + conversationId, pendingFileDraft);
+          localStorage.removeItem(pendingKey);
         }
       }
       restoreFiles(conversationId);
@@ -272,11 +256,11 @@ export const useAutoSave = ({
       console.error(e);
     }
 
-    prevConversationIdRef.current = conversationId;
     setCurrentConversationId(conversationId);
   }, [
     currentConversationId,
     conversationId,
+    moveFiles,
     restoreFiles,
     saveDrafts,
     setFiles,
