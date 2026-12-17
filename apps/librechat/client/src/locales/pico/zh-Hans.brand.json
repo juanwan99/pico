@@ -92,6 +92,7 @@
   "com_ui_artifacts": "产物",
   "com_ui_back": "返回",
   "com_ui_basic_auth_header": "Basic 认证头",
+  "com_ui_bulk_delete_error": "$t(com_ui_share_delete_error)",
   "com_ui_chat_history": "任务",
   "com_ui_chats": "任务",
   "com_ui_conversations": "任务",
