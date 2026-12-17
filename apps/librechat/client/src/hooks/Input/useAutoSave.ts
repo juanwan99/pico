@@ -93,7 +93,7 @@ export const useAutoSave = ({
   const wasPending = currentConversationId?.startsWith(`${Constants.PENDING_CONVO}:`);
   const onPendingFiles = wasPending && (currentConversationId === pendingId ||
     (sameOwner && _conversationId !== Constants.NEW_CONVO));
-  const reopenFiles = saveDrafts && !isSubmitting && pendingId && !onPendingFiles &&
+  const reopenFiles = saveDrafts && pendingId && !onPendingFiles &&
     currentConversationId !== _conversationId &&
     localStorage.getItem(LocalStorageKeys.FILES_DRAFT + pendingId) != null;
   // On return the old idle status is still visible while messages revalidate.
@@ -280,6 +280,10 @@ export const useAutoSave = ({
     if (conversationId === currentConversationId) {
       return;
     }
+    // On reload, claiming the saved key before the first list arrives would save an empty map.
+    if (reopenFiles && conversationId === pendingId && fileList === undefined) {
+      return;
+    }
 
     setCurrentConversationId(conversationId);
     if (onPendingFiles && currentConversationId && pendingId && !isAskAnswerDraftId(conversationId)) {
@@ -298,6 +302,8 @@ export const useAutoSave = ({
     currentConversationId,
     conversationId,
     onPendingFiles,
+    reopenFiles,
+    fileList,
     pendingId,
     isSubmitting,
     restoreFiles,

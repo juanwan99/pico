@@ -696,6 +696,35 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     },
   );
 
+  it.each([
+    { reconnectFirst: false, expired: false },
+    { reconnectFirst: true, expired: false },
+    { reconnectFirst: false, expired: true },
+  ])(
+    'restores completed files on reload (reconnectFirst=$reconnectFirst, expired=$expired)',
+    ({ reconnectFirst, expired }) => {
+      const first = openTab(Constants.NEW_CONVO);
+      first.send();
+      mockGetMessages.mockReturnValue([{ conversationId: 'chat-a' }]);
+      first.show('chat-a', true);
+      first.type('', uploads[0]);
+      first.unmount();
+
+      mockRequestId = undefined;
+      (useGetFiles as jest.Mock).mockReturnValue({ isLoading: true });
+      const tab = openTab('chat-a');
+      if (reconnectFirst) reconnectA(tab);
+      (useGetFiles as jest.Mock).mockReturnValue({ data: expired ? [] : uploads });
+      tab.show('chat-a', reconnectFirst);
+      if (!reconnectFirst) reconnectA(tab);
+      expect(tab.fileIds()).toEqual(expired ? [] : ['alpha']);
+      if (!expired) expect(tab.file('alpha')).toMatchObject({ attached: true });
+      tab.finish();
+      expect(localStorage.getItem(pendingFiles + ':chat-a')).toBeNull();
+      expect(localStorage.getItem(filesA)).toBe(expired ? null : '["alpha"]');
+    },
+  );
+
   it.each([false, true])(
     'restores A after it finished while B was open (cached status=%s)',
     async (cached) => {
