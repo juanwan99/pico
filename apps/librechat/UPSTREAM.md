@@ -81,6 +81,16 @@ Scope paths checked against `19be8f60`:
   3. `message_file='true'` depends on per-file `tool_resource == null` (even when `agent_id` is present) and must be omitted when `tool_resource` is set; `additionalMetadata` cannot vary per file or suppress upstream `if (!agent_id)`.
   4. `onSuccess` needs `formData.get('message_file') === 'true'` to keep agent message attachments updating chip progress, and `initialExtendedFile` needs `filename: originalFile.name` immediately.
 
+- **#1728 mock initialization** — `e2e/setup/authenticate.ts` uses the registration link and field IDs across locales. Under `e2e/specs/mock/`, `helpers.ts` targets `text-input` and uses `db.ts` to seed an empty, named conversation with a mock model for the post-send checks in `pico-ux-plus-attach.spec.ts` and `pico-ux-visual-chat.spec.ts`. This keeps the first message distinct from the generated title. The visual chat suite starts with the sidebar collapsed because its bookmark filter shares the header's test ID.
+- **#1728 live check** — `scripts/night-sandbox/p-workbench-composer-live.mjs` and `scripts/night-sandbox/p-workbench-composer-live.test.mjs` at repository root cover the composer and multipart uploads. See `AGENTS.md` and `scripts/acceptance-daily.txt` for the manual and nightly commands.
+
+### 7. 同步源锁（#1670 / #1728）
+
+换基时同步核对以下源码断言。组件路径相对 `client/src/components/`。
+
+- `tests/integration/test_ux_ctx_viewport.py` 的 `test_history_and_chrome_source_locks` 和 `test_nav_layout_type_and_school_docs` 锁定 `Chat/Input/ChatForm.tsx` 的 `PicoComposerToolbar` 接线、无 `sm:px-2`，以及 `Chat/Input/ComposerPlusMenu.tsx` 的 `composer-plus`。两处均无「默认权限」。同时核对 `Chat/Landing.tsx` 转发到 `PicoLanding.tsx`、首页工具栏与资料面板、`Chat/ComposerMaterials.tsx` 的学校材料和存档条布局，以及侧栏、会话菜单、`Chat/ChatView.tsx` 成品条和 `Chat/ResultPanel.tsx` 已移除的入口。
+- `tests/integration/test_ux_sandbox_chrome.py` 的 `test_source_locks_composer_and_dead_chrome` 锁定同一 `ChatForm.tsx` 工具栏和 `ComposerPlusMenu.tsx` 加号、`Chat/Landing.tsx` 转发与 `PicoLanding.tsx` 加号、首页与中文词条无「调用技能与指令」。同时核对 `Chat/ChatView.tsx` 的 `MainDeliveryStrip`、`Chat/ResultPanel.tsx` 菜单及旧入口移除、`Chat/SandboxWebPane.tsx` 的关闭、重开和中文输入事件。
+
 ---
 
 ## Batch 1a-③a: Home, Header & ChatView (`#1683`, Refs `#1669`)

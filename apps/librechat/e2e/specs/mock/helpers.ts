@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { getE2EUser } from '../../setup/user';
+import { seedConversations } from './db';
 import { expect } from '@playwright/test';
 import type { Page, Response } from '@playwright/test';
 
@@ -90,9 +93,20 @@ export function mockReply(page: Page) {
   return messagesView(page).getByText(new RegExp(MOCK_REPLY_TEXT, 'i'));
 }
 
+// An unnamed chat copies the first message into the header and sidebar.
+// Give single-turn fixtures their own title before typing into the empty composer.
+export async function openEmptyMockChat(page: Page) {
+  const conversationId = randomUUID();
+  const { label: endpoint, model } = MOCK_ENDPOINTS[0];
+  await seedConversations(getE2EUser().email, [
+    { conversationId, title: 'Mock chat', updatedAt: new Date(), endpoint, model },
+  ]);
+  await page.goto('/c/' + conversationId);
+}
+
 /** Type a message, send it, and wait for the streamed `/api/agents` response. */
 export async function sendMessage(page: Page, text: string): Promise<Response> {
-  const input = page.getByRole('textbox', { name: 'Message input' });
+  const input = page.getByTestId('text-input');
   await input.click();
   await input.fill(text);
   const [response] = await Promise.all([
