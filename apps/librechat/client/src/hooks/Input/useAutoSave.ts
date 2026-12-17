@@ -225,6 +225,7 @@ export const useAutoSave = ({
     };
   }, [textId, saveDrafts, textAreaRef]);
 
+  const movingFiles = enteringFiles || leavingFiles;
   useEffect(() => {
     if (!saveDrafts || !conversationId) return;
 
@@ -232,29 +233,7 @@ export const useAutoSave = ({
     const previousKey = fileKey.current;
     if (currentConversationId !== conversationId) {
       fileKey.current = LocalStorageKeys.FILES_DRAFT + conversationId;
-      setCurrentConversationId(conversationId);
-      if (!enteringFiles && !leavingFiles) {
-        setFiles(new Map());
-        draft.clear();
-        try {
-          const saved: string[] = JSON.parse(localStorage.getItem(fileKey.current) ?? '[]');
-          for (const id of saved) draft.set(id, false);
-        } catch (error) {
-          console.error(error);
-        }
-        return;
-      }
-
-      // Migrated uploads are draft references. Keep unfinished entries live for
-      // updateFileById, which still addresses them by their temporary id.
-      setFiles((current) => {
-        const migrated = new Map(current);
-        for (const [id, file] of current) {
-          if (file.progress < 1 || file.attached) continue;
-          migrated.set(id, { ...file, attached: true });
-        }
-        return migrated;
-      });
+      if (!movingFiles) return;
     }
 
     // Queue drain sends its own attachments. A regular send already cleared the map.
@@ -268,7 +247,38 @@ export const useAutoSave = ({
       localStorage.setItem(fileKey.current, JSON.stringify([...draft.keys()]));
     }
     if (previousKey !== fileKey.current) localStorage.removeItem(previousKey);
-  }, [currentConversationId, conversationId, enteringFiles, leavingFiles, files, saveDrafts, setFiles]);
+  }, [currentConversationId, conversationId, movingFiles, files, saveDrafts]);
+
+  // Recoil can publish a new files map before React commits the local draft id.
+  // Only a key change should reset or migrate the composer.
+  useEffect(() => {
+    if (!saveDrafts || !conversationId || currentConversationId === conversationId) return;
+
+    setCurrentConversationId(conversationId);
+    if (!movingFiles) {
+      setFiles(new Map());
+      const draft = draftFileIds.current;
+      draft.clear();
+      try {
+        const saved: string[] = JSON.parse(localStorage.getItem(fileKey.current) ?? '[]');
+        for (const id of saved) draft.set(id, false);
+      } catch (error) {
+        console.error(error);
+      }
+      return;
+    }
+
+    // Upload success supplies filepath before the delayed progress and ID update.
+    // Keep the temporary key so updateFileById can finish the same entry.
+    setFiles((current) => {
+      const migrated = new Map(current);
+      for (const [id, file] of current) {
+        if (file.attached || (file.progress < 1 && !file.filepath)) continue;
+        migrated.set(id, { ...file, attached: true });
+      }
+      return migrated;
+    });
+  }, [currentConversationId, conversationId, movingFiles, saveDrafts, setFiles]);
 
   useEffect(() => {
     if (!saveDrafts || !conversationId || currentConversationId !== conversationId || !fileList) {

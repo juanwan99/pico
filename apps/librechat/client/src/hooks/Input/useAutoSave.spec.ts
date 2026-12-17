@@ -34,12 +34,13 @@ import axios from 'axios';
 import { useForm } from 'react-hook-form';
 import { TextDecoder, TextEncoder } from 'util';
 import { renderHook, act } from '@testing-library/react';
-import { useRecoilValue } from 'recoil';
+import { RecoilRoot, useRecoilState, useRecoilValue } from 'recoil';
 import { Constants, EndpointURLs, LocalStorageKeys, request } from 'librechat-data-provider';
 import { useChatFormContext } from '~/Providers';
 import { useGetFiles } from '~/data-provider';
 import { encodeBase64, getAskAnswerDraftId, getDraft, setDraft } from '~/utils';
 import store from '~/store';
+import families from '~/store/families';
 import useFileDeletion from '~/hooks/Files/useFileDeletion';
 import useUpdateFiles from '~/hooks/Files/useUpdateFiles';
 import { useAutoSave } from './useAutoSave';
@@ -403,6 +404,23 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
   const pendingFiles = fileKey(`${Constants.PENDING_CONVO}:request-a`);
   const pendingA = fileKey(`${Constants.PENDING_CONVO}:chat-a`);
 
+  it('opens and switches existing chats with the composer’s Recoil files atom', () => {
+    localStorage.setItem(fileKey('chat-a'), JSON.stringify(['alpha']));
+    const tab = renderHook(
+      (conversationId: string) => {
+        const [files, setFiles] = useRecoilState(families.filesByIndex(0));
+        useAutoSave({ conversationId, files, setFiles });
+        return Array.from(files.keys());
+      },
+      { initialProps: 'chat-a', wrapper: RecoilRoot },
+    );
+    expect(tab.result.current).toEqual(['alpha']);
+    tab.rerender('chat-b');
+    expect(tab.result.current).toEqual([]);
+    tab.rerender('chat-a');
+    expect(tab.result.current).toEqual(['alpha']);
+  });
+
   function startFirstTurn(clientRequestId: string, conversationId: string) {
     const adapter = jest.replaceProperty(axios.defaults, 'adapter', async (config) => ({
       config, status: 200, statusText: 'OK', headers: {},
@@ -499,23 +517,30 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     expect(localStorage.getItem(pendingA)).toBeNull();
   });
 
-  it.each([false, true])(
-    'removes a migrated upload without deleting the file (completed before assignment=%s)',
-    async (early) => {
+  it.each(['before assignment', 'before finish', 'after finish'])(
+    'removes a migrated upload without deleting the file (progress reaches 1 %s)',
+    async (completion) => {
       const tab = openTab(Constants.NEW_CONVO);
       tab.send();
       const started = startFirstTurn('request-a', 'chat-a');
       act(() => tab.addFile({ file_id: 'tmp', size: 1, progress: 0.4 }));
       const complete = () =>
         act(() => tab.updateFileById('tmp', { file_id: 'alpha', temp_file_id: 'tmp', progress: 1 }));
-      if (early) complete();
+      if (completion === 'before assignment') complete();
       await started;
       mockGetMessages.mockReturnValue([{ conversationId: 'chat-a' }]);
       tab.show('chat-a', true);
-      if (!early) complete();
+      if (completion === 'before finish') complete();
+      if (completion === 'after finish') {
+        // The upload succeeds 300 ms before useFileHandling applies its final ID.
+        const uploaded = { ...uploads[0], temp_file_id: 'tmp', filepath: '/uploads/alpha' };
+        (useGetFiles as jest.Mock).mockReturnValue({ data: [uploaded] });
+        act(() => tab.updateFileById('tmp', { progress: 0.9, filepath: uploaded.filepath }));
+      }
       mockRunEnd = { conversationId: 'chat-a' };
       drafts.clearAllDrafts('chat-a');
       tab.show('chat-a', false);
+      if (completion === 'after finish') complete();
       expect(tab.file('tmp')).toMatchObject({ file_id: 'alpha', progress: 1 });
       const mutateAsync = jest.fn();
       const removal = renderHook(() => useFileDeletion({ mutateAsync }));
