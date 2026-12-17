@@ -6,7 +6,7 @@ import test from 'node:test';
 import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
 import {
   cleanStop, connectionCopy, devNote, errorFree, errorStream, faults, injectedDiagnostic, quotedButtons, sameTurn,
-  startFailureCopy, startReply,
+  savedStop, startFailureCopy, startReply,
 } from './p-workbench-stop-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-stop-live.mjs', import.meta.url));
@@ -54,7 +54,7 @@ test('selectors, labels and the backend error frame match the source', () => {
 
 test('a saved or final reply with an error flag or error part is not error free', () => {
   for (const [message, expected] of [[{ content: [{ type: 'text', text: '好' }] }, true], [{ error: true }, false],
-    [{ content: [{ type: 'error', error: 'terminated' }] }, false]]) {
+    [{ content: [{ type: 'error', error: 'terminated' }] }, false], [undefined, false], [null, false]]) {
     assert.equal(errorFree(message), expected);
   }
 });
@@ -64,8 +64,17 @@ test('a clean stop needs an error-free final and no error event', () => {
   const final = { final: true, responseMessage: { content: [{ type: 'text', text: '计划' }] } };
   const broken = { final: true, responseMessage: { content: [{ type: 'error', error: 'terminated' }] } };
   for (const [events, expected] of [[[delta, final], true], [[delta], false], [[broken], false],
-    [[{ error: 'terminated' }, final], false]]) {
+    [[{ error: 'terminated' }, final], false], [[{ final: true, responseMessage: null }], false]]) {
     assert.equal(cleanStop(events), expected);
+  }
+});
+
+test('a reload must read back the stopped reply, error free', () => {
+  const ask = { isCreatedByUser: true, content: [{ type: 'text', text: '春游通知' }] };
+  const reply = { isCreatedByUser: false, content: [{ type: 'text', text: '计划' }] };
+  for (const [messages, expected] of [[[ask, reply], true], [[ask], false], [[], false],
+    [[ask, { ...reply, error: true }], false]]) {
+    assert.equal(savedStop(messages), expected);
   }
 });
 

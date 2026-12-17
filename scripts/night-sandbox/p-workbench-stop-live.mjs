@@ -23,8 +23,11 @@ export const faults = {
   forbiddenStart: { start: 403, logged: 'status of 403', copy: startFailureCopy },
 };
 
-export const errorFree = message => message?.error !== true &&
-  ![message?.content].flat().some(part => part?.type === 'error');
+export const errorFree = message => !!message && message.error !== true &&
+  ![message.content].flat().some(part => part?.type === 'error');
+// 刷新读回的这轮：停下的助手回复要存下来，且全程没有错误消息。
+export const savedStop = messages => messages.some(message => message.isCreatedByUser === false) &&
+  messages.every(errorFree);
 
 export function cleanStop(events) {
   const final = events.find(event => event.final === true);
@@ -154,7 +157,7 @@ async function stopChecks(page, base, out, token, errors) {
       assert.ok(response.ok());
       const messages = await response.json();
       row.saved = messages.length;
-      assert.ok(messages.length > 0 && messages.every(errorFree));
+      assert.ok(savedStop(messages));
       await page.locator('.user-turn').first().waitFor();
       await bar.getByText(/^已停止/).waitFor();
       await clean();
