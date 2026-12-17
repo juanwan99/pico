@@ -46,17 +46,22 @@
 
 ## 每日整跑清单
 
-界面卡的现网浏览器检查按「检查名 · 归属卡号 · 命令」在 `scripts/acceptance-daily.txt` 登记一行，登记了就算「每日整跑会重跑」。需要从 LibreChat 容器取包时，在命令后另加「 · 包名」。只做匿名只读检查或使用建校演练校专用账号。ECS 每晚对现网执行，结果在 `/data/ops/pico-acceptance/<时间>-daily/summary.txt`。
+界面卡的现网浏览器检查按「检查名 · 归属卡号 · 命令」在 `scripts/acceptance-daily.txt` 登记一行，登记了就算「每日整跑会重跑」。整跑把现网 LibreChat 容器的 `node_modules`、`client/node_modules` 只读挂到 `apps/librechat/` 下同名位置，客户端配置文件按现网版本随源码解出，检查用到 LibreChat 的包不另登记。只做匿名只读检查或使用建校演练校专用账号。ECS 每晚对现网执行，结果在 `/data/ops/pico-acceptance/<时间>-daily/summary.txt`。
 
 工作台匿名只读 CSS 级联顺序与静态回退验收（#1726）：`node scripts/night-sandbox/p-workbench-css-cascade.mjs --base-url https://pico.aivia.asia`
 
 工作台登录态手动验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
+
+工作台左栏手动验收（#1685，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-sidebar-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。
+工作台回复正文文件链接验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-body-file-link-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
 工作台暂停后继续生成、手机换端与停止验收（#1607）运行 `node scripts/night-sandbox/p-workbench-continue-local.mjs`。需 Node 22.18+、仓内 Python 依赖、Pi（版本见 services/true_pi_bridge/README.md，命令在 PATH 或设 PICO_TRUE_PI_BIN）、Playwright Chromium，先在 apps/librechat 跑 `npm run frontend`。脚本自起本地临时栈，模型流由本地提供，截图和成品对账写入 `.gpt-out/workbench-continue-local/`。纯函数检查运行 `node --test scripts/night-sandbox/p-workbench-continue-local.test.mjs`。
 
 工作台匿名只读语言回退验收（#1689）运行 `node scripts/night-sandbox/p-workbench-i18n.mjs --base-url https://pico.aivia.asia`
 
 工作台登录态语言切换验收（#1689，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-i18n-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
+
+工作台停止任务不出红框、断流 / 网络错误 / 403 气泡原文验收（#1627，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-stop-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
 工作台发送守卫验收（#1686：项目上下文滤敏感字段、过期项目不串写、未知 JSON 报错人话化，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-submit-guard-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 

@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from pico_orchestrator import ask_user
 from pico_orchestrator.delivery_policy import (
     DELIVERY_BASIS_KEY,
     collapse_named_outputs,
@@ -44,6 +45,7 @@ from pico_orchestrator.tools_builtin import build_default_gateway
 from pico_orchestrator.true_pi import steer as teacher_steer
 from pico_orchestrator.true_pi.client import (
     FakeTransport,
+    ResponseTimeout,
     SubprocessTransport,
     TruePiClientError,
     TruePiRpcClient,
@@ -504,7 +506,9 @@ class _FailoverGate:
         self._held.clear()
 
     async def emit(self, kind: str, payload: dict[str, Any]) -> None:
-        if self.live or kind in _PASS_KINDS:
+        if self.live or kind in _PASS_KINDS or (
+            kind == "ui.prompt.end" and (payload.get("late") or payload.get("pending"))
+        ):
             await self._emit(kind, payload)
             return
         self._held.append((kind, payload))
@@ -1283,7 +1287,9 @@ async def _run_true_pi_once(
         async def _record_steer(said: str, *, late: bool = False) -> None:
             nonlocal required_outputs, workspace_snapshotted
             added: list[str] = []
-            if turn_can_write() and named_outputs(said):
+            choice = said if isinstance(said, ask_user.LateAnswer) else None
+            teacher_text = choice.answer if choice else said
+            if turn_can_write() and named_outputs(teacher_text):
                 await _load_existing_inputs()
                 if ws_on and not workspace_snapshotted:
                     from pico_orchestrator.true_pi.self_check import (
@@ -1300,7 +1306,7 @@ async def _run_true_pi_once(
                     workspace_files_before.update(others)
                     existing_files.update(others)
                     workspace_snapshotted = True
-                steered_req = named_outputs(said, existing_files)
+                steered_req = named_outputs(teacher_text, existing_files)
                 merged_req = collapse_named_outputs([*required_outputs, *steered_req])
                 added = [name for name in merged_req if name not in required_outputs]
                 if merged_req != required_outputs:
@@ -1308,6 +1314,10 @@ async def _run_true_pi_once(
                     delivery_model["required_outputs"] = list(required_outputs)
             state.event_kinds.append("run.steer")
             payload: dict[str, Any] = {"text": said[:500], **tag}
+            if choice:
+                payload["ask_event_id"] = choice.event_id
+                # The display text is capped and cannot recover the teacher's answer.
+                payload["answer"] = choice.answer
             if late:
                 payload["late"] = True
             if added:
@@ -1325,7 +1335,36 @@ async def _run_true_pi_once(
                 # Wait for the old client's last steer ack before taking its remaining input.
                 async with failover_gate.turn.lock:
                     carried = failover_gate.turn.take_pending()
-            live = teacher_steer.register(live_key, client)
+            if caps.outputs_since > 0 and continuation is None:
+                factory = _ledger_session_factory(artifact_store)
+                if factory is not None:
+                    unanswered_asks.extend(
+                        await ask_user.restore_after_restart(rid, factory, emit, carried)
+                    )
+            live = teacher_steer.register(live_key, client) or teacher_steer.LiveTurn(client)
+
+            async def _send_late(begin: Any, answer: str) -> None:
+                # The route holds live.lock from reading events through this end.
+                text = ask_user.LateAnswer(begin, answer)
+                live.pending.append(text)
+                if live.open:
+                    try:
+                        await client.steer(text)
+                    except ResponseTimeout as exc:
+                        # Pi may still be executing tools. Leave it pending until
+                        # message_start or the existing end-of-turn drain.
+                        logger.warning("true_pi late answer ack lost run_id=%s: %s", rid, exc)
+                    except Exception as exc:
+                        if live.seen(text):
+                            raise
+                        # message_start already consumed this choice before the RPC failed.
+                        logger.warning("true_pi late answer injected before RPC error: %s", exc)
+                # Only the latest question can be answered, even if Pi repeated the text.
+                if unanswered_asks and unanswered_asks[-1] == begin.payload["text"]:
+                    unanswered_asks.pop()
+                await emit("ui.prompt.end", ask_user.late_receipt(answer))
+
+            ask_user.register_late_sink(rid, _send_late, lock=live.lock)
             if failover_gate is not None:
                 failover_gate.turn = live
         if queued:
@@ -1375,12 +1414,18 @@ async def _run_true_pi_once(
             turn_no=int(getattr(caps, "turn_no", 0) or 0),
         )
 
+        async def _carry_prompt(pending: list[str]) -> None:
+            for text in pending:
+                if isinstance(text, ask_user.LateAnswer):
+                    # Restart replay needs proof of injection, even for follow-up prompts.
+                    carried.append(text)
+                else:
+                    await _record_steer(text, late=True)
+
         if continuation is not None:
-            full_prompt = continuation.prompt_text
-            for text in continuation.pending:
-                await _record_steer(text, late=True)
-            full_prompt = "\n\n".join([full_prompt, *continuation.pending])
-        if carried:
+            full_prompt = "\n\n".join([continuation.prompt_text, *continuation.pending])
+            await _carry_prompt(continuation.pending)
+        elif carried:
             full_prompt = "\n\n".join([full_prompt, *carried])
 
         # Spend cap (#1104 IN3, #1581): model usage so far + metered non-llm tool rows.
@@ -1531,12 +1576,16 @@ async def _run_true_pi_once(
                         msg = event.raw.get("message")
                         if isinstance(msg, dict) and msg.get("role") == "user":
                             said = _text_from_message(msg)
-                            if carried and said == full_prompt.strip():
+                            if carried and said == prompt_text.strip():
                                 for text in carried:
                                     await _record_steer(text, late=True)
                                 carried.clear()
-                            elif live.seen(said):
-                                await _record_steer(said)
+                            else:
+                                for text in live.pending:
+                                    if text == said:
+                                        live.seen(text)
+                                        await _record_steer(text)
+                                        break
                     if event.type == "tool_execution_start":
                         ran_tools.add(str(event.raw.get("toolName") or event.raw.get("tool") or ""))
                     # Leftovers of an aborted turn (dropped below until agent_start) open nothing.
@@ -1968,29 +2017,6 @@ async def _run_true_pi_once(
         early = await _drive_with_resume(full_prompt, list(getattr(caps, "images", None) or []))
         if early is not None:
             return early
-        # pico#1318: a message steered in as Pi was ending never got a turn of its
-        # own. Pi still holds it queued; clear that and say it as the next prompt.
-        while (
-            live is not None
-            and live.pending
-            and state.settled
-            and not state.provider_error
-            and not await is_cancelled()
-            and not (spend_tripped or await _spend_exceeded())
-        ):
-            said = live.take_pending()
-            with suppress(TruePiClientError):
-                await client.clear_queue()
-            state.settled = False
-            state.awaiting_start = True
-            if hasattr(transport, "plan_agent_ends"):
-                transport.plan_agent_ends = 0
-                transport.plan_first_held_at = None
-            for text in said:
-                await _record_steer(text, late=True)
-            early = await _drive_with_resume("\n\n".join(said), [])
-            if early is not None:
-                return early
         # pico#1334 ②: before landing, while the box is alive (the runner will
         # not read outputs/ under a running box), check the answer against what
         # is really there. Facts → one more round; still off → fail on them.
@@ -2014,6 +2040,52 @@ async def _run_true_pi_once(
                 and ran_tools <= set(allowed)
             )
 
+        check_facts: list[str] | None = None
+
+        async def _check_outputs() -> list[str]:
+            return await _self_check_now(
+                client, state, ws_before, rid, prompt,
+                artifact_store=artifact_store, principal=principal,
+                required_outputs=required_outputs,
+                workspace=ws_on,
+                standalone_before_ids=standalone_before_ids,
+            )
+
+        # pico#1318: a steer that missed agent_end becomes the next prompt.
+        async def _drain_steers() -> RunResult | _WorkspaceUpgrade | None:
+            nonlocal check_facts
+            while live is not None:
+                async with live.lock:
+                    if (
+                        not live.pending
+                        or not state.settled
+                        or state.provider_error
+                        or await is_cancelled()
+                        or spend_tripped or await _spend_exceeded()
+                    ):
+                        return None
+                    said = live.take_pending()
+                with suppress(TruePiClientError):
+                    await client.clear_queue()
+                state.settled = False
+                state.awaiting_start = True
+                if hasattr(transport, "plan_agent_ends"):
+                    transport.plan_agent_ends = 0
+                    transport.plan_first_held_at = None
+                await _carry_prompt(said)
+                early = await _drive_with_resume("\n\n".join(said), [])
+                if early is not None:
+                    return early
+                # If the answer arrived during the delivery check, its facts
+                # are about the previous output, not the adjusted one.
+                if check_facts is not None:
+                    check_facts = await _check_outputs() if await _turn_healthy() else None
+            return None
+
+        early = await _drain_steers()
+        if early is not None:
+            return early
+
         plan_execution_skipped = (
             bool(getattr(transport, "plan_stayed", False))
             or (plan_decision_emitted is False)
@@ -2023,7 +2095,6 @@ async def _run_true_pi_once(
             await emit("run.plan", {"approved": False, **tag})
             plan_decision_emitted = False
 
-        check_facts: list[str] = []
         if (
             not plan_execution_skipped
             and (
@@ -2044,13 +2115,10 @@ async def _run_true_pi_once(
             and await _turn_healthy()
             and not (spend_tripped or await _spend_exceeded())
         ):
-            check_facts = await _self_check_now(
-                client, state, ws_before, rid, prompt,
-                artifact_store=artifact_store, principal=principal,
-                required_outputs=required_outputs,
-                workspace=ws_on,
-                standalone_before_ids=standalone_before_ids,
-            )
+            check_facts = await _check_outputs()
+            early = await _drain_steers()
+            if early is not None:
+                return early
             already_checked = bool(continuation is not None and continuation.self_check_used)
             if check_facts and not already_checked:
                 factory = _ledger_session_factory(artifact_store)
@@ -2083,13 +2151,14 @@ async def _run_true_pi_once(
                         early.self_check_used = True
                     return early
                 if state.step != steps_before and await _turn_healthy():
-                    check_facts = await _self_check_now(
-                        client, state, ws_before, rid, prompt,
-                        artifact_store=artifact_store, principal=principal,
-                        required_outputs=required_outputs,
-                        workspace=ws_on,
-                        standalone_before_ids=standalone_before_ids,
-                    )
+                    check_facts = await _check_outputs()
+        # A self-check can itself drive Pi. Drain before closing the answer
+        # window, with no await between the empty check and unregistering.
+        early = await _drain_steers()
+        if early is not None:
+            return early
+        if live is not None:
+            ask_user.unregister_late_sink(rid)
         if state.visual_output:
             logger.info(
                 "true_pi look run_id=%s steered=%s reads=%s",
@@ -2365,6 +2434,8 @@ async def _run_true_pi_once(
         from pico_orchestrator.llm_file_pass import forget_turn_files
 
         forget_turn_files(rid)
+        if live is not None:
+            ask_user.unregister_late_sink(rid)
         teacher_steer.unregister(live_key, live)
         stop.set()
         watcher.cancel()

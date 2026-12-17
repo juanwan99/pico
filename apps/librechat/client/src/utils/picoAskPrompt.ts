@@ -2,21 +2,35 @@ import type { PicoRun, PicoRunEvent } from '~/data-provider/pico/api';
 
 const ACTIVE_RUN = new Set(['queued', 'preparing', 'running']);
 
-/** Last unanswered ui.prompt.begin that actually has choices. */
-export function liveAskEvent(events: PicoRunEvent[] | null | undefined): PicoRunEvent | null {
-  let last: PicoRunEvent | null = null;
-  for (const event of events || []) {
-    if (event.type === 'ui.prompt.begin') {
-      // A later chrome-only begin (no options) must not hide the real pick.
-      if (askOptionLabels(event.payload).length >= 2) {
-        last = event;
-      }
-    }
+/** Only a timeout leaves the latest multiple-choice prompt answerable. */
+function openAsk(events: PicoRunEvent[] | null | undefined) {
+  let late = false;
+  if (!events) {
+    return null;
+  }
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const event = events[i];
     if (event.type === 'ui.prompt.end') {
-      last = null;
+      if (event.payload?.pending !== true) {
+        return null;
+      }
+      late = true;
+    }
+    if (event.type === 'ui.prompt.begin' && askOptionLabels(event.payload).length >= 2) {
+      return { event, late };
     }
   }
-  return last;
+  return null;
+}
+
+export function liveAskEvent(events: PicoRunEvent[] | null | undefined): PicoRunEvent | null {
+  const ask = openAsk(events);
+  return ask && !ask.late ? ask.event : null;
+}
+
+export function lateAskEvent(events: PicoRunEvent[] | null | undefined): PicoRunEvent | null {
+  const ask = openAsk(events);
+  return ask?.late ? ask.event : null;
 }
 
 export function askOptionLabels(payload: Record<string, unknown> | undefined): string[] {
@@ -41,22 +55,20 @@ export function askQuestionText(payload: Record<string, unknown> | undefined): s
 export function liveAskForRun(
   run: PicoRun | null | undefined,
   events: PicoRunEvent[] | null | undefined,
-): { question: string; options: string[]; eventId: string } | null {
+): { question: string; options: string[]; eventId: string; late?: boolean } | null {
   if (!run?.id || !ACTIVE_RUN.has(String(run.status || ''))) {
     return null;
   }
-  const live = liveAskEvent(events);
-  if (!live) {
+  const ask = openAsk(events);
+  if (!ask) {
     return null;
   }
-  const options = askOptionLabels(live.payload);
-  if (options.length < 2) {
-    return null;
-  }
+  const { event, late } = ask;
   return {
-    question: askQuestionText(live.payload),
-    options,
-    eventId: String(live.id || `seq-${live.seq}`),
+    question: askQuestionText(event.payload),
+    options: askOptionLabels(event.payload),
+    eventId: String(event.id || `seq-${event.seq}`),
+    ...(late && { late }),
   };
 }
 
