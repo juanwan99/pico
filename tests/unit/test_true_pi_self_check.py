@@ -149,7 +149,11 @@ def test_counts_against_the_files() -> None:
     ]
     # Five notices in one document is a choice, not a miss.
     one = _report([{"name": "通知.docx", "ext": ".docx", "chars": 900}])
-    assert self_check_facts("5 份家长通知已生成，在一个文档里。", one, had_files_before=False) == []
+    answer = "5 份家长通知已生成，在一个文档里。"
+    assert self_check_facts(answer, one, had_files_before=False) == []
+    assert self_check_facts(
+        answer, _report(), had_files_before=False, artifact_titles=one["names"],
+    ) == []
 
 
 def test_copy_count_combines_all_outputs_and_ledger_files_by_title() -> None:
@@ -527,6 +531,9 @@ def test_source_copies_are_not_a_delivery_count(text):
         {"name": "summary.docx", "ext": ".docx", "chars": 300},
     ])
     assert self_check_facts(text, report, had_files_before=False) == []
+    assert self_check_facts(
+        text, _report(), had_files_before=False, artifact_titles=report["names"],
+    ) == []
 
 
 @pytest.mark.parametrize("text", [
@@ -550,9 +557,11 @@ def test_source_copies_are_not_a_delivery_count(text):
 def test_real_delivery_copy_mismatch_still_fails(text):
     report = _report([{"name": n, "ext": ".docx", "chars": 300}
                       for n in ("a.docx", "b.docx")])
-    assert self_check_facts(text, report, had_files_before=False) == [
-        "这一轮有 2 个新文件，回答说 3 份。"
-    ]
+    expected = ["这一轮有 2 个新文件，回答说 3 份。"]
+    assert self_check_facts(text, report, had_files_before=False) == expected
+    assert self_check_facts(
+        text, _report(), had_files_before=False, artifact_titles=report["names"],
+    ) == expected
 
 
 def test_source_count_does_not_become_postposed_delivery_claim():

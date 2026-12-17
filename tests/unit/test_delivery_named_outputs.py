@@ -768,6 +768,40 @@ async def test_runtime_copy_claims_preserve_success_or_one_failed_correction(mon
         assert "这一轮有 2 个新文件，回答说 3 份" in result.error
 
 
+async def test_bare_docx_claim_counts_only_current_run_ledger_files(named_gate):
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import RunRow, TaskRow
+    from pico_orchestrator.document_generators import build_docx_document
+
+    principal = _Principal()
+    async with named_gate.begin() as session:
+        session.add(TaskRow(
+            school_id=principal.school_id, membership_id=principal.membership_id,
+            runs=[RunRow(id="prior"), RunRow(id="run")],
+        ))
+    prior = LedgerArtifactStore(named_gate, run_id="prior")
+    store = LedgerArtifactStore(named_gate, run_id="run")
+    for ledger, title in ((prior, "c.docx"), (store, "a.docx"), (store, "b.docx")):
+        content = build_docx_document(
+            title=title, marker=title, body="本报告汇总各班本学期的出勤情况和课后活动参与情况。",
+        )
+        await ledger.write(principal, title=title, content=content, kind="docx")
+
+    answer = "已生成 3 份文档：a.docx、b.docx、c.docx"
+    peer = FakeTransport(scripted=_turn(answer), scripted_after_prompt=[_turn(answer)])
+    emit = AsyncMock()
+    result = await run_true_pi_agent(
+        prompt="交 a.docx 和 b.docx", principal=principal, emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=store, run_id="run", transport=peer, caps=RunCaps(max_seconds=5),
+    )
+    resumes = [c.args[1] for c in emit.call_args_list if c.args[0] == "run.resume"]
+    assert [p["reason"] for p in resumes] == ["self_check"]
+    assert resumes[0]["facts"] == ["这一轮有 2 个新文件，回答说 3 份。"]
+    assert sum(c["type"] == "prompt" for c in peer.sent) == 2
+    assert result.status == "failed" and result.code == "delivery.self_check"
+    assert "这一轮有 2 个新文件，回答说 3 份" in result.error
+
+
 @pytest.mark.parametrize("answer,overstated", [
     ("已生成 3 份：`a.txt`、`b.txt`、`c.txt`。", True),
     ("已生成 3 份：a.txt、b.txt、c.txt。", True),
