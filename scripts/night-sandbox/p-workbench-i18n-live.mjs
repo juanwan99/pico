@@ -22,10 +22,13 @@ export async function checkLanguages(page, capture, errors) {
   const home = page.locator('#pico-wb-home-input');
   await home.waitFor();
   const preference = () => page.evaluate(() => ({
-    locale: JSON.parse(localStorage.getItem('lang')),
+    stored: localStorage.getItem('lang'),
     lang: document.documentElement.lang,
   }));
+  const languageCookie = async () =>
+    (await page.context().cookies(page.url())).find(cookie => cookie.name === 'lang');
   const initial = await preference();
+  const initialCookie = await languageCookie();
   const copy = {};
   await watchPopups(page, copy);
 
@@ -50,7 +53,7 @@ export async function checkLanguages(page, capture, errors) {
       row.step = 'reload';
       await page.reload();
       await home.waitFor();
-      assert.deepEqual(await preference(), { locale: 'en-US', lang: 'en' });
+      assert.deepEqual(await preference(), { stored: JSON.stringify('en-US'), lang: 'en' });
       await checkHome(row, en);
     },
     async chinese(row) {
@@ -64,17 +67,13 @@ export async function checkLanguages(page, capture, errors) {
       await checkHome(row, zh);
     },
   }, capture, async () => {
-    // Reload closes any dialog left open by a failed check.
+    // A session can expire on reload. Restore both preferences even on /login.
+    await page.evaluate(stored => localStorage.setItem('lang', stored), initial.stored);
+    await page.context().addCookies([initialCookie]);
     await page.reload();
-    await home.waitFor();
-    if ((await preference()).locale !== initial.locale) {
-      await selectLanguage(page, initial.locale);
-      await page.reload();
-      await home.waitFor();
-    }
+    await page.waitForFunction(lang => document.documentElement.lang === lang, initial.lang);
     assert.deepEqual(await preference(), initial);
-    const cookies = await page.context().cookies(page.url());
-    assert.equal(cookies.find(cookie => cookie.name === 'lang')?.value, initial.locale);
+    assert.equal((await languageCookie())?.value, initialCookie.value);
   }, errors);
 }
 

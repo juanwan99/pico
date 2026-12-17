@@ -69,6 +69,14 @@ async function exercise(t, change = '', initial = 'fr-FR') {
         };
       </script>`,
   }));
+  await page.route('**/login', route => route.fulfill({
+    contentType: 'text/html',
+    body: `<main>Login</main><script>
+      const locale = JSON.parse(localStorage.lang);
+      observe('login', locale, document.cookie);
+      document.documentElement.lang = locale.slice(0, 2);
+    </script>`,
+  }));
   await page.goto('https://workbench.example/c/new');
   const report = await checkLanguages(page, async () => {});
   const stored = await page.evaluate(() => [JSON.parse(localStorage.lang), document.cookie]);
@@ -80,10 +88,26 @@ test('chooses English in settings, reloads, switches back, then restores the pre
   assert.equal(report.exitCode, 0, JSON.stringify(report));
   assert.deepEqual(report.checks.map(row => row.status), ['PASS', 'PASS']);
   assert.deepEqual(visits.filter(([kind]) => kind === 'select'), [
-    ['select', 'en-US'], ['select', 'zh-Hans'], ['select', 'fr-FR'],
+    ['select', 'en-US'], ['select', 'zh-Hans'],
   ]);
   assert.ok(visits.some(([kind, value, reload]) => kind === 'visit' && value === 'en-US' && reload));
   assert.deepEqual(stored, ['fr-FR', 'lang=fr-FR']);
+});
+
+test('expired login on English reload fails the check but restores both preferences before reload', async t => {
+  const { visits, report, stored } = await exercise(t, `
+    if (reload && saved === 'en-US') {
+      document.querySelector('#pico-wb-home-input').remove();
+      location.replace('/login');
+    }
+  `);
+  assert.equal(report.checks[0].status, 'FAIL');
+  assert.equal(report.exitCode, 1);
+  assert.deepEqual(stored, ['fr-FR', 'lang=fr-FR']);
+  assert.deepEqual(visits.filter(([kind]) => kind === 'login'), [
+    ['login', 'en-US', 'lang=en-US'], ['login', 'fr-FR', 'lang=fr-FR'],
+  ]);
+  assert.equal(report.cleanup, 'PASS');
 });
 
 test('a Chinese start ends in Chinese', async t => {
