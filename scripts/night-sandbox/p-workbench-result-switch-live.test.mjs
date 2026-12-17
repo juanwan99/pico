@@ -1,0 +1,165 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
+import { loadPlaywright } from './lib.mjs';
+import { checkSwitches, deliveryRun } from './p-workbench-result-switch-live.mjs';
+
+const summary = { id: 'summary', title: '回复摘要', kind: 'doc' };
+const file = { id: 'file', title: '通知.txt', kind: 'text', run_id: 'run-a' };
+
+test('A needs a file, B must have none, including after a bookkeeping entry', () => {
+  assert.equal(deliveryRun([summary, file], true), 'run-a');
+  for (const empty of [[], [summary]]) {
+    assert.equal(deliveryRun(empty, false), undefined);
+    assert.throws(() => deliveryRun(empty, true));
+  }
+  assert.throws(() => deliveryRun([summary, file], false));
+});
+
+test('rejects other schools and non-drill teachers before login', () => {
+  const script = fileURLToPath(new URL('./p-workbench-result-switch-live.mjs', import.meta.url));
+  for (const [login, school] of [['teacher', DRILL_SCHOOL_ID], ['drill.t701', 'other']]) {
+    const result = spawnSync(process.execPath, [script, '--base-url', 'https://invalid.example',
+      '--edu-login', login, '--edu-school', school], { encoding: 'utf8', env: {} });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /演练校/);
+  }
+});
+
+const base = 'https://workbench.test';
+let browser;
+test.after(async () => (await browser)?.close());
+
+// Exercise the actual clicks, network waits and MutationObserver without an Edu account.
+async function exercise(t, fault) {
+  browser ??= loadPlaywright().chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+  });
+  const page = await (await browser).newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(2000);
+  const deleted = [];
+  const ok = value => ({ ok: () => true, json: async () => value });
+  t.mock.method(page.request, 'post', async () => ({ ...ok(), text: async () => '{"token":"new"}' }));
+  t.mock.method(page.request, 'get', async () => ok({ active: false }));
+  t.mock.method(page.request, 'delete', async (_, { data }) => {
+    deleted.push(data.arg.conversationId);
+    return ok({ conversationIds: [data.arg.conversationId] });
+  });
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    const id = url.pathname.split('/').pop();
+    if (id === 'new') return route.fulfill({ contentType: 'text/html', body: '<main></main>' });
+    if (id === 'chat') return route.fulfill({ json: route.request().postDataJSON().created });
+    if (id === 'artifacts') return route.fulfill({ json: {
+      artifacts: url.searchParams.get('conversation_id') === 'a' ? [file] : [summary],
+    } });
+    if (id === 'events') return route.fulfill({ json: { events: [] } });
+    return route.fulfill({ json: [{ messageId: id }] });
+  });
+  await page.goto(base + '/c/new');
+  await page.evaluate(fault => {
+    const main = document.querySelector('main');
+    const panel = '<aside data-testid="result-panel">结果区</aside>';
+    const toggle = '<button data-testid="result-panel-toggle">展开</button>';
+    const render = id => {
+      main.innerHTML = '<div data-testid="task-run-bar"><span>已完成</span></div>' +
+        '<div class="agent-turn"><div class="message-render message-content" id="' + id +
+        '">收到</div></div>' + (id === 'a' ? '<button data-testid="main-delivery-toggle">成品</button>' : '') +
+        (fault === 'auto' && id === 'a' ? panel : toggle);
+      const button = main.querySelector('[data-testid=result-panel-toggle]');
+      if (button) button.onclick = async () => {
+        button.outerHTML = panel;
+        if (id !== 'a') return;
+        await new Promise(resolve => setTimeout(resolve, 350));
+        await fetch('/api/pico/v1/artifacts?conversation_id=a');
+        const run = fault === 'otherRun' ? 'run-b' : 'run-a';
+        await fetch('/api/pico/v1/runs/' + run + '/events');
+        if (fault === 'lost') main.querySelector('aside').outerHTML = toggle;
+      };
+    };
+    function flash() {
+      main.insertAdjacentHTML('beforeend', '<section>' + panel + '</section>');
+      main.lastChild.remove();
+    }
+    const home = () => {
+      history.pushState({}, '', '/c/new');
+      main.innerHTML = '<textarea id="pico-wb-home-input"></textarea><button>发送</button>';
+      if (fault === 'homeFlash' && document.getElementById('conversation-menu-a')) flash();
+      main.querySelector('button').onclick = async () => {
+        const id = document.getElementById('conversation-menu-b') ? 'a' : 'b';
+        await fetch('/api/agents/chat', { method: 'POST', body: JSON.stringify({
+          clientRequestId: id, created: { conversationId: id },
+        }) });
+        history.pushState({}, '', '/c/' + id);
+        render(id);
+        if (fault === 'unexpectedFile') {
+          main.insertAdjacentHTML('beforeend', '<button data-testid="main-delivery-toggle">成品</button>');
+        }
+        if (id === 'a') main.querySelector('[data-testid=result-panel-toggle]')?.replaceWith(
+          document.createRange().createContextualFragment(panel));
+        const item = document.createElement('div');
+        item.dataset.testid = 'convo-item';
+        item.innerHTML = '<button id="conversation-menu-' + id + '"></button>' +
+          '<button data-testid="convo-title">同名</button>';
+        item.lastChild.onclick = async () => {
+          const viaHome = location.pathname === '/c/new';
+          history.pushState({}, '', '/c/' + id);
+          if (fault === 'retained' && id === 'b' && !viaHome) {
+            // The URL changed but the old panel survived a paint with no DOM mutation.
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          }
+          main.innerHTML = '';
+          if (fault === 'flash' && id === 'b') flash();
+          await fetch('/api/messages/' + id);
+          await fetch('/api/pico/v1/artifacts?conversation_id=' + id);
+          render(id);
+          if (id === 'b' && fault === (viaHome ? 'via' : 'direct')) {
+            main.insertAdjacentHTML('beforeend', panel);
+          }
+        };
+        document.querySelector('nav').append(item);
+      };
+    };
+    document.body.insertAdjacentHTML('beforeend',
+      '<button data-testid="new-chat-button">新对话</button><nav data-testid="sidebar-task-history"></nav>');
+    document.querySelector('[data-testid=new-chat-button]').onclick = home;
+    home();
+  }, fault);
+  const report = await checkSwitches(page, base, 'token', async () => {});
+  assert.equal(report.cleanup, 'PASS');
+  assert.deepEqual(deleted.sort(), fault === 'unexpectedFile' ? ['b'] : ['a', 'b']);
+  return report;
+}
+
+test('all five checks pass for a clean switch and an observed ledger refresh', async t => {
+  const report = await exercise(t);
+  assert.equal(report.checks.length, 5);
+  assert.equal(report.exitCode, 0, JSON.stringify(report));
+});
+
+test('if B produced a file, stop setup and clean up just B', async t => {
+  const report = await exercise(t, 'unexpectedFile');
+  assert.equal(report.exitCode, 1);
+  assert.equal(report.checks[0].step, 'createB');
+});
+
+for (const [fault, name] of [
+  ['direct', 'direct'], ['via', 'viaHome'], ['auto', 'noAutoOpen'],
+  ['lost', 'manual'], ['otherRun', 'manual'],
+  ['flash', 'noFlash'], ['homeFlash', 'noFlash'], ['retained', 'noFlash'],
+]) {
+  test(fault + ' fails the named check and still deletes both chats', async t => {
+    const report = await exercise(t, fault);
+    assert.equal(report.exitCode, 1);
+    assert.equal(report.checks.find(row => row.name === name).status, 'FAIL');
+    if (name === 'manual') {
+      assert.equal(report.checks.find(row => row.name === name).step, 'refresh');
+    }
+    if (name === 'noFlash') {
+      assert.deepEqual(report.checks.filter(row => row.status === 'FAIL').map(row => row.name), [name]);
+    }
+  });
+}

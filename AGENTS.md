@@ -45,6 +45,7 @@
 - 吞错：`catch_guard.py` 挡新改行里的空 except / 不记原因就 return·continue；确有理由行尾写 `# swallow-ok: <原因>`。
 
 工作台登录态手动验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
+工作台结果区会话切换验收（同上，仅建校演练校，结束后删除本次会话）：`node scripts/night-sandbox/p-workbench-result-switch-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
 ## E2E 过门登记（`ap-check` 机读，格式固定，每条独占一行）
 
