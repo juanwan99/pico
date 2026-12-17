@@ -130,9 +130,9 @@ describe('labelForLatestRun', () => {
   });
 
   it.each([
-    ['先停在这里', 'amber-wash', 'amber'],
-    ['已完成', 'mint-wash', 'mint-dark'],
-  ])('renders the %s history badge in its own colors', (ledgerStatus, bg, fg) => {
+    ['先停在这里', 'bg-[color:var(--pico-amber-wash)]', 'text-[color:var(--pico-amber)]'],
+    ['已完成', 'bg-[color:var(--pico-mint-wash)]', 'text-[color:var(--pico-mint-dark)]'],
+  ])('renders the %s history badge in its own colors', (ledgerStatus, bgClass, fgClass) => {
     render(
       createElement(ConvoLink, {
         ledgerStatus,
@@ -145,10 +145,7 @@ describe('labelForLatestRun', () => {
         children: null,
       }),
     );
-    expect(screen.getByTestId('convo-ledger-status')).toHaveClass(
-      `bg-[color:var(--pico-${bg})]`,
-      `text-[color:var(--pico-${fg})]`,
-    );
+    expect(screen.getByTestId('convo-ledger-status')).toHaveClass(bgClass, fgClass);
   });
 
   it('maps ledger run status to teacher-facing labels', () => {
