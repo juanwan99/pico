@@ -2,5 +2,5 @@
 # 镜像内仓库根目录执行，截图和报告写 /out。无需额外依赖时省略最后一项。
 p-workbench-css-cascade · #1726 · node scripts/night-sandbox/p-workbench-css-cascade.mjs --base-url https://pico.aivia.asia · postcss
 p-workbench-i18n · #1689 · node scripts/night-sandbox/p-workbench-i18n.mjs --base-url https://pico.aivia.asia
-p-workbench-i18n-live · #1689 · node scripts/night-sandbox/p-workbench-i18n-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out · sse.js
+p-workbench-i18n-live · #1689 · node scripts/night-sandbox/p-workbench-i18n-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
 p-workbench-ui-live · #1728/#1733 · node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out · sse.js
