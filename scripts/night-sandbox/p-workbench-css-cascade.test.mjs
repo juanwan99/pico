@@ -2,26 +2,40 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { checkCascade, picoRules } from './p-workbench-css-cascade.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-css-cascade.mjs', import.meta.url));
-const font = 'PingFang SC,Hiragino Sans GB,Source Han Sans SC,Noto Sans SC,Microsoft YaHei,Heiti SC,system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,Cantarell,Noto Sans,sans-serif';
-const fragment = `
-  .tool-status-text,.progress-text-wrapper{font-size:.9rem;line-height:1.125rem}
-  .pico-wb-sidebar{font-family:${font};font-size:14px;font-size:var(--pico-fs-sidebar);font-weight:400;font-weight:var(--pico-fw)}
-  .pico-wb-landing{font-family:${font};background:radial-gradient(900px 420px at 50% -8%,rgba(66,133,244,.1),transparent 62%),#f5f4fa}
-  html:not(.dark) .pico-wb-composer textarea{font-size:16px!important;font-weight:400!important;line-height:1.55!important}
-  html.dark .pico-wb-stage{background:#f5f4fa!important}
-  html.dark .pico-shell-bg{background:#f5f4fa}
-  .pico-result-panel{font-family:${font}}
-  .pico-wb-secondary{font-family:${font}}
-  html.dark .pico-app,html.dark .pico-app .pico-shell-bg,html.dark .pico-app .pico-wb-stage,html.dark .pico-app .bg-presentation{background-color:#f5f4fa!important}
-`;
-const progress = '.progress-text-wrapper{font-size:.875em}';
-const small = '@media (min-width:768px){.md\\:text-sm{font-size:.875rem}}';
-const css = fragment + progress + small;
+const client = new URL('../../apps/librechat/client/', import.meta.url);
+const require = createRequire(new URL('package.json', client));
+const postcss = require('postcss');
+const vite = require('vite');
+
+// Build the real CSS entry in memory. Independently build it without the upstream
+// import to enumerate deletion cases even if the checker overlooks a Pico file.
+const cwd = process.cwd();
+process.chdir(fileURLToPath(client));
+const { build: { cssTarget } } = await vite.resolveConfig({}, 'build');
+async function buildCss(plugins) {
+  const { output } = await vite.build({
+    configFile: false, publicDir: false, logLevel: 'error', plugins,
+    build: { cssTarget, write: false, rolldownOptions: { input: 'src/style/pico-workbench.css' } },
+  });
+  return output.find(asset => asset.fileName.endsWith('.css')).source;
+}
+const css = await buildCss([]);
+const pico = postcss.parse(await buildCss([{
+  name: 'omit-upstream', enforce: 'pre',
+  transform(code) { return code.replace("@import '../style.css';", ''); },
+}]));
+process.chdir(cwd);
+const rules = [];
+pico.walkRules(rule => { rules.push(rule); });
+let declarations = 0;
+pico.walkDecls(() => { declarations++; });
 
 async function run(t, body, status = 200) {
   const server = createServer((req, res) => {
@@ -44,25 +58,31 @@ async function run(t, body, status = 200) {
   return promisify(execFile)(process.execPath, [script, '--base-url', base]);
 }
 
-test('reads all 13 static declarations from the main stylesheet linked by /login', async t => {
+test('reads the full client CSS build linked by /login', async t => {
   const { stdout } = await run(t, css);
-  assert.match(stdout, /PASS.*13\/13/);
+  const totals = `${rules.length}/${rules.length} rules · ${declarations}/${declarations} declarations`;
+  assert.match(stdout, new RegExp('^PASS .*' + totals));
 });
 
-for (const [form, upstream] of [
-  ['grouped', fragment],
-  ['standalone', fragment.replace('.tool-status-text,', '')],
-]) {
+for (const form of ['grouped', 'standalone']) {
   test(`earlier ${form} upstream rule cannot hide reversed Pico and md:text-sm order`, async t => {
-    await assert.rejects(run(t, upstream + small + progress), {
-      code: 1, stderr: /progress-text-wrapper.*md:text-sm/,
-    });
+    const progress = rules.find(rule => rule.selector === '.progress-text-wrapper').toString();
+    const reversed = css.replace(progress, '') + progress;
+    const body = form === 'grouped' ? reversed : reversed.replace('.tool-status-text,', '');
+    await assert.rejects(run(t, body), { code: 1, stderr: /progress-text-wrapper.*md:text-sm/ });
   });
 }
 
 test('a variable and another selector cannot replace a missing sidebar fallback', async t => {
-  const missing = css.replace('font-size:14px;', '') + '.other{font-size:14px}';
-  await assert.rejects(run(t, missing), { code: 1, stderr: /\.pico-wb-sidebar.*font-size:14px/ });
+  const missing = css.replace(/(\.pico-wb-sidebar\{font-family:[^}]*?)font-size:14px;/, '$1');
+  await assert.rejects(run(t, missing + '.other{font-size:14px}'), {
+    code: 1, stderr: /\.pico-wb-sidebar.*font-size:14px/,
+  });
+});
+
+test('losing a single non-fallback declaration fails even when the rule remains', async t => {
+  const missing = css.replace('.pico-wb-composer{min-height:0;', '.pico-wb-composer{');
+  await assert.rejects(run(t, missing), { code: 1, stderr: /\.pico-wb-composer.*min-height:0/ });
 });
 
 test('empty CSS reports both missing rules and missing declarations', async t => {
@@ -73,4 +93,19 @@ test('empty CSS reports both missing rules and missing declarations', async t =>
 
 test('a failed CSS request cannot pass even with a valid response body', async t => {
   await assert.rejects(run(t, css, 404), { code: 1, stderr: /CSS.*404/ });
+});
+
+test('removing each normalized Pico rule individually names the missing selector', async () => {
+  const expected = await picoRules();
+  assert.equal(expected.length, rules.length);
+  for (const rule of rules) {
+    const missing = css.replace(rule.toString(), '');
+    assert.notEqual(missing, css, rule.selector);
+    assert.throws(() => checkCascade(missing, expected),
+      error => error.message.includes(rule.selector), rule.selector);
+  }
+});
+
+test('an empty source cannot certify a full build', async () => {
+  await assert.rejects(picoRules('/* empty */'), /No Pico rules/);
 });
