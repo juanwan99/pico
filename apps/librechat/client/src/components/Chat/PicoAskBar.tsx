@@ -16,9 +16,9 @@ export default function PicoAskBar({
 }) {
   const ask = liveAskForRun(run, events);
   const askIdentity = run?.id && ask?.eventId ? `${run.id}:${ask.eventId}` : null;
-  const [busy, setBusy] = useState<{ identity: string; option: string } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const busyOption = busy && busy.identity === askIdentity ? busy.option : null;
+  const [pickState, setPickState] = useState<{ identity: string; option: string | null } | null>(null);
+  const current = pickState?.identity === askIdentity ? pickState : null;
+  const busyOption = current?.option;
   if (!ask || !run?.id || !askIdentity) {
     return null;
   }
@@ -27,11 +27,9 @@ export default function PicoAskBar({
     if (busyOption) {
       return;
     }
-    setError(null);
-    setBusy({ identity: askIdentity, option: label });
-    void answerPicoAsk(run.id, label).catch(() => {
-      setBusy((current) => (current?.identity === askIdentity ? null : current));
-      setError('没送出去，再点一次');
+    setPickState({ identity: askIdentity, option: label });
+    void answerPicoAsk(run.id, label, ask.eventId).catch(() => {
+      setPickState((pick) => (pick?.identity === askIdentity ? { ...pick, option: null } : pick));
     });
   };
 
@@ -42,12 +40,16 @@ export default function PicoAskBar({
       role="group"
       aria-label={ask.question}
     >
-      <p className="text-[11px] font-semibold tracking-wide text-[#3b6fd9]">需要你选一项</p>
+      <p className="text-[11px] font-semibold tracking-wide text-[#3b6fd9]">
+        {ask.late ? '之前问过你，现在也可以回答' : '需要你选一项'}
+      </p>
       <p className="mt-1 text-[15px] font-semibold leading-snug text-[#1a3a7a] dark:text-text-primary">
         {ask.question}
       </p>
       <p className="mt-1 text-[12px] text-[#6b6b6b] dark:text-text-secondary">
-        点一项继续，选好了才会接着做。
+        {ask.late
+          ? 'AI 没等到回答，先按自己的判断往下做了；现在选，会把你的答案送过去让它调整。'
+          : '点一项继续，选好了才会接着做。'}
       </p>
       <div className="mt-3 flex flex-col gap-2" role="listbox" aria-label="选项">
         {ask.options.map((label) => {
@@ -85,9 +87,9 @@ export default function PicoAskBar({
           已选「{busyOption}」· 继续中…
         </p>
       ) : null}
-      {error ? (
+      {current?.option === null ? (
         <p className="mt-2 text-[12px] font-medium text-[#9a3b3b]" data-testid="pico-ask-error">
-          {error}
+          没送出去，再点一次
         </p>
       ) : null}
     </div>
