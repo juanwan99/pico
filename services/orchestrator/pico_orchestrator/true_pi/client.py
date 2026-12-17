@@ -261,6 +261,10 @@ class TruePiClientError(RuntimeError):
     """RPC / process failure (never silent success)."""
 
 
+class ResponseTimeout(TruePiClientError):
+    """No RPC response by the deadline. Pi may still process the command."""
+
+
 @dataclass
 class RpcEvent:
     raw: dict[str, Any]
@@ -354,7 +358,7 @@ class FakeTransport(TruePiTransport):
         try:
             raw = await asyncio.wait_for(self._resp_q.get(), timeout=timeout)
         except TimeoutError as exc:
-            raise TruePiClientError(f"timeout waiting for response {command_type}") from exc
+            raise ResponseTimeout(f"timeout waiting for response {command_type}") from exc
         if raw.get("command") != command_type:
             raise TruePiClientError(f"unexpected response {raw.get('command')} for {command_type}")
         if req_id is not None and raw.get("id") != req_id:
@@ -697,10 +701,12 @@ class SubprocessTransport(TruePiTransport):
                 try:
                     raw = await asyncio.wait_for(self._resp_q.get(), timeout=remaining)
                 except TimeoutError as exc:
-                    raise TruePiClientError(
+                    raise ResponseTimeout(
                         f"timeout waiting for response {command_type}"
                     ) from exc
                 if raw.get("_eof"):
+                    # EOF applies to every outstanding RPC, regardless of request ID.
+                    pending.append(raw)
                     raise TruePiClientError(
                         f"process ended before response {command_type}; "
                         f"stderr_tail={self._stderr_tail[-5:]}"
@@ -714,7 +720,7 @@ class SubprocessTransport(TruePiTransport):
                         await self._resp_q.put(p)
                     return raw
                 pending.append(raw)
-            raise TruePiClientError(f"timeout waiting for response {command_type}")
+            raise ResponseTimeout(f"timeout waiting for response {command_type}")
         except Exception:
             for p in pending:
                 await self._resp_q.put(p)
