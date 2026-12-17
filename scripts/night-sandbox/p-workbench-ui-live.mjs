@@ -232,13 +232,18 @@ export async function runChecks(actions, capture, cleanup, errors = []) {
 }
 
 export function prepareCleanup(page, base, token, ids) {
+  return prepareCleanupWith(page, base, token, ids, deleteCreated);
+}
+
+// Share the existing cleanup session with checks that create projects instead of chats.
+export function prepareCleanupWith(page, base, token, ids, remove) {
   const initial = 'Bearer ' + token;
   const headers = { authorization: initial };
   const auth = createAuthSync(page, base, headers);
   return async () => {
     try {
       if (ids.size) await auth.refreshHeaders(initial);
-      await deleteCreated(page.request, base, headers, ids);
+      await remove(page.request, base, headers, ids);
     } finally {
       auth.dispose();
     }

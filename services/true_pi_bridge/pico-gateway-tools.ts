@@ -248,6 +248,20 @@ function jumpEndsTurn(pi: ExtensionAPI) {
 export default function (pi: ExtensionAPI) {
   lazyPageHands(pi);
   const jumpEnds = jumpEndsTurn(pi);
+  // Pi's sequential mode blocks the whole batch. Only the next question
+  // needs to wait before starting its HTTP request.
+  let askReady = Promise.resolve();
+  async function askGateway(args: Record<string, unknown>, signal?: AbortSignal) {
+    const previous = askReady;
+    const { promise, resolve } = Promise.withResolvers<void>();
+    askReady = promise;
+    await previous;
+    try {
+      return await callGateway("ask_user", args, signal);
+    } finally {
+      resolve();
+    }
+  }
   // Pi terminates only if EVERY finalized result in the assistant's batch
   // terminates. Keep fast siblings in execute() until workspace entry is known;
   // Pi still owns parallel execution, result persistence and the agent loop.
@@ -313,7 +327,9 @@ export default function (pi: ExtensionAPI) {
       async execute(toolCallId, params, signal) {
         const batch = workspaceBatch?.calls.has(toolCallId) ? workspaceBatch : undefined;
         const args = (params || {}) as Record<string, unknown>;
-        const out = await callGateway(name, args, signal);
+        const out = name === "ask_user"
+          ? await askGateway(args, signal)
+          : await callGateway(name, args, signal);
         if (name === "enter_workspace" && batch) {
           batch.entries.delete(toolCallId);
           if (out.ok || !batch.entries.size) batch.settle(out.ok);
