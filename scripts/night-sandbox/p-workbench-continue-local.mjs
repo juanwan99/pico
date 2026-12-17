@@ -43,7 +43,7 @@ export function checkBar(state, text, buttons) {
   }
 }
 
-export function checkContinuation(first, active, done, history) {
+export function checkContinuation(first, active, done, history, artifactId) {
   assert.notEqual(active.id, first.id);
   assert.equal(active.conversation_id, first.conversation_id);
   assert.equal(active.prompt, '继续');
@@ -52,6 +52,15 @@ export function checkContinuation(first, active, done, history) {
   assert.equal(done.status, 'succeeded');
   assert.ok(history.some(m => m.role === 'user' && JSON.stringify(m.content).includes(first.prompt)),
     '续跑请求中没有原来的提问');
+  const write = history.filter(m => m.role === 'assistant').flatMap(m => m.tool_calls ?? [])
+    .find(call => call.function.name === 'workspace_write_file');
+  assert.ok(write, '续跑请求中没有首轮写文件的调用');
+  const result = history.find(m => m.role === 'tool' && m.tool_call_id === write.id);
+  assert.ok(result, '续跑请求中没有首轮写文件的结果');
+  const saved = JSON.parse(result.content);
+  assert.ok(!saved.error, '首轮写文件失败');
+  assert.equal(saved.run_id, first.id);
+  assert.equal(saved.artifact_id, artifactId);
 }
 
 // Read all versions, before the result panel collapses files of the same name.
@@ -196,7 +205,8 @@ async function main() {
     const apiEnv = {
       ...env, PYTHONPATH: ['services', 'services/api', 'services/orchestrator']
         .map(dir => path.join(ROOT, dir)).join(path.delimiter),
-      PICO_DATABASE_URL: 'sqlite+aiosqlite:///' + dbPath, PICO_API_PORT: String(apiPort),
+      PICO_DATABASE_URL: 'sqlite+aiosqlite:///' + dbPath,
+      PICO_API_PORT: String(apiPort), PICO_API_BACKEND_PORT: String(apiPort),
       PICO_RUN_DURABLE_MAX_SECONDS: '35', PICO_RUN_MAX_SECONDS: '35',
       PICO_TRUE_PI_DEFAULT: '1', PICO_TRUE_PI_BIN: process.env.PICO_TRUE_PI_BIN || 'pi',
       DEEPSEEK_API_KEY: 'local-model', DEEPSEEK_MODEL: 'deepseek-flash',
@@ -257,7 +267,8 @@ async function main() {
     const [first] = ledger(db, id);
     assert.equal(first.code, 'wall.stop');
     const before = files(db, id);
-    assert.ok(before.some(a => a.title === '清单.txt' && a.byte_size > 0), '缺少原成品');
+    const original = before.find(a => a.title === '清单.txt' && a.byte_size > 0);
+    assert.ok(original, '缺少原成品');
     await page.getByTestId('main-delivery-toggle').click();
     await page.getByTestId('main-delivery-item').getByText('清单.txt', { exact: true }).waitFor();
     await snap('03-paused');
@@ -275,7 +286,7 @@ async function main() {
     await page.locator('.agent-turn').getByText(reminder, { exact: true }).waitFor();
     const runs = ledger(db, id);
     assert.equal(runs.length, 2);
-    checkContinuation(first, active, runs[0], model.history);
+    checkContinuation(first, active, runs[0], model.history, original.id);
     const after = files(db, id);
     checkFiles(before, after);
     writeJson(path.join(out, 'continuation.json'), { first, active, done: runs[0], before, after });
@@ -305,8 +316,14 @@ async function main() {
     await snap('09-stopped');
     console.log('PASS', step);
   } catch (error) {
-    console.error('FAIL', step, '临时服务日志', tmp);
-    if (page) await snap('failed');
+    console.error('FAIL', step, '临时服务日志', tmp, error);
+    if (page) {
+      try {
+        await snap('failed');
+      } catch (screenshotError) {
+        console.error('失败画面截图未保存', screenshotError);
+      }
+    }
     throw error;
   } finally {
     model.finish();

@@ -27,16 +27,38 @@ test('运行中、正常完成和已停止都不能继续生成', () => {
 const first = { id: 'a', conversation_id: 'chat', prompt: '整理材料', status: 'succeeded' };
 const next = { id: 'b', conversation_id: 'chat', prompt: '继续', status: 'running' };
 const done = { ...next, status: 'succeeded' };
+const question = { role: 'user', content: first.prompt };
+const write = {
+  role: 'assistant', tool_calls: [{ id: 'write', function: { name: 'workspace_write_file' } }],
+};
+const saved = { run_id: first.id, artifact_id: 'file-1' };
+const result = { role: 'tool', tool_call_id: 'write', content: JSON.stringify(saved) };
+
+test('续跑必须带回首轮写文件的成功结果及对应成品', () => {
+  const verify = history => checkContinuation(first, next, done, history, saved.artifact_id);
+  verify([question, write, result]);
+  assert.throws(() => verify([]));
+  assert.throws(() => verify([question]));
+  assert.throws(() => verify([question, write]));
+  assert.throws(() => verify([question, write, { ...result, tool_call_id: 'read' }]));
+  for (const change of [{ error: '写入失败' }, { artifact_id: 'file-2' }, { run_id: 'other' }]) {
+    assert.throws(() => verify([question, write, {
+      ...result, content: JSON.stringify({ ...saved, ...change }),
+    }]));
+  }
+});
+
 test('同一会话新运行必须以「继续」起跑并由同一轮完成', () => {
-  const history = [{ role: 'user', content: first.prompt }];
-  checkContinuation(first, next, done, history);
-  assert.throws(() => checkContinuation(first, next, done, []));
+  const history = [question, write, result];
+  const verify = (active, final) => checkContinuation(first, active, final, history, saved.artifact_id);
+  verify(next, done);
+  assert.throws(() => checkContinuation(first, next, done, [write, result], saved.artifact_id));
   for (const change of [{ id: 'a' }, { conversation_id: 'other' }, { prompt: first.prompt },
     { status: 'queued' }]) {
-    assert.throws(() => checkContinuation(first, { ...next, ...change }, { ...done, ...change }, history));
+    assert.throws(() => verify({ ...next, ...change }, { ...done, ...change }));
   }
-  assert.throws(() => checkContinuation(first, next, { ...done, id: 'c' }, history));
-  assert.throws(() => checkContinuation(first, next, { ...done, status: 'failed' }, history));
+  assert.throws(() => verify(next, { ...done, id: 'c' }));
+  assert.throws(() => verify(next, { ...done, status: 'failed' }));
 });
 
 const files = [
