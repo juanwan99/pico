@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import axios from 'axios';
 import { useToastContext } from '@librechat/client';
 import { useWatch } from 'react-hook-form';
@@ -78,9 +78,10 @@ export const useAutoSave = ({
     // Only the same submission or its confirmed real id can receive the draft.
     const leaving = !draftId && wasPending &&
       (onPending || (sameOwner && _conversationId !== Constants.NEW_CONVO));
-    return { id, usePending, activePendingId: onPending ? currentId : null, wasPending, leaving };
+    const entering = isSubmitting && id === pendingId && currentId === _conversationId;
+    return { id, usePending, activePendingId: onPending ? currentId : null, wasPending, entering, leaving };
   };
-  const { id: textId, usePending, activePendingId, wasPending, leaving } =
+  const { id: textId, usePending, activePendingId, wasPending, entering, leaving } =
     draftTransition(currentTextId, LocalStorageKeys.TEXT_DRAFT);
 
   useEffect(() => {
@@ -92,9 +93,10 @@ export const useAutoSave = ({
   }, [isSubmitting, sameOwner, usePending, _conversationId]);
 
   const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
-  const { id: conversationId, leaving: moveFiles } =
+  const { id: conversationId, entering: enteringFiles, leaving: leavingFiles } =
     draftTransition(currentConversationId, LocalStorageKeys.FILES_DRAFT);
-  const fileIds = useMemo(() => Array.from(files.keys()), [files]);
+  // Keep draft order while uploads finish. Once visible, a missing id means removal.
+  const draftFileIds = useRef(new Map<string, boolean>());
   const { data: fileList } = useGetFiles<TFile[]>();
   const fileKey = useRef('');
 
@@ -120,47 +122,6 @@ export const useAutoSave = ({
     return () => axios.interceptors.response.eject(handler);
   }, [saveDrafts, _conversationId, pendingId, owner]);
 
-  const restoreFiles = useCallback(
-    (id: string) => {
-      const filesDraft = JSON.parse(
-        (localStorage.getItem(`${LocalStorageKeys.FILES_DRAFT}${id}`) ?? '') || '[]',
-      ) as string[];
-
-      if (filesDraft.length === 0) {
-        setFiles(new Map());
-        return;
-      }
-
-      // Retrieve files stored in localStorage from files in fileList and set them to `setFiles`
-      // If a file is found with `temp_file_id`, use `temp_file_id` as a key in `setFiles`
-      filesDraft.forEach((fileId) => {
-        const fileData = fileList?.find((f) => f.file_id === fileId);
-        const tempFileData = fileList?.find((f) => f.temp_file_id === fileId);
-        const { fileToRecover, fileIdToRecover } = fileData
-          ? { fileToRecover: fileData, fileIdToRecover: fileId }
-          : {
-              fileToRecover: tempFileData,
-              fileIdToRecover: (tempFileData?.temp_file_id ?? '') || fileId,
-            };
-
-        if (fileToRecover) {
-          setFiles((currentFiles) => {
-            const updatedFiles = new Map(currentFiles);
-            updatedFiles.set(fileIdToRecover, {
-              ...fileToRecover,
-              progress: 1,
-              attached: true,
-              size: fileToRecover.bytes,
-            });
-            return updatedFiles;
-          });
-        }
-      });
-    },
-    [fileList, setFiles],
-  );
-
-
   useEffect(() => {
     if (!saveDrafts || !textId || textId === currentTextId) {
       return;
@@ -168,7 +129,6 @@ export const useAutoSave = ({
 
     // submitMessage resets the form on a regular send. Continue restores its
     // text and useQueueDrain calls ask directly. Only move what is still typed.
-    const entering = isSubmitting && textId === pendingId && currentTextId === _conversationId;
     try {
       if (currentTextId) {
         const moving = entering || leaving;
@@ -199,7 +159,7 @@ export const useAutoSave = ({
     }
     setCurrentTextId(textId);
   }, [
-    textId, currentTextId, _conversationId, isSubmitting, pendingId, wasPending,
+    textId, currentTextId, entering, wasPending,
     leaving, runEnd, getValues, setValue, textAreaRef, saveDrafts, showToast,
   ]);
 
@@ -263,62 +223,57 @@ export const useAutoSave = ({
   }, [textId, saveDrafts, textAreaRef]);
 
   useEffect(() => {
-    if (!saveDrafts || conversationId == null || conversationId === '') {
-      return;
-    }
-    if (conversationId === currentConversationId) {
-      return;
-    }
+    if (!saveDrafts || !conversationId) return;
 
-    const nextKey = LocalStorageKeys.FILES_DRAFT + conversationId;
-    try {
-      if (moveFiles && conversationId !== Constants.NEW_CONVO && files.size > 0) {
-        // An upload in progress only exists in the live map, keyed by its temporary id.
-        moveFileDraft(fileKey.current, nextKey);
-      } else {
+    const draft = draftFileIds.current;
+    const previousKey = fileKey.current;
+    if (currentConversationId !== conversationId) {
+      fileKey.current = LocalStorageKeys.FILES_DRAFT + conversationId;
+      setCurrentConversationId(conversationId);
+      if (!enteringFiles && !leavingFiles) {
         setFiles(new Map());
-        if (fileList == null && localStorage.getItem(nextKey)) {
-          setCurrentConversationId(null);
-          return;
+        draft.clear();
+        try {
+          const saved: string[] = JSON.parse(localStorage.getItem(fileKey.current) ?? '[]');
+          for (const id of saved) draft.set(id, false);
+        } catch (error) {
+          console.error(error);
         }
-        restoreFiles(conversationId);
+        return;
       }
-    } catch (e) {
-      console.error(e);
     }
 
-    fileKey.current = nextKey;
-    setCurrentConversationId(conversationId);
-  }, [
-    currentConversationId,
-    conversationId,
-    moveFiles,
-    files.size,
-    fileList,
-    restoreFiles,
-    saveDrafts,
-    setFiles,
-  ]);
-
-  useEffect(() => {
-    // This useEffect is responsible for saving or removing the current conversation's file drafts
-    // in localStorage whenever the file attachments change.
-    // It ensures that the file drafts are kept up-to-date and can be restored
-    // when the conversation is revisited.
-
-    if (
-      !saveDrafts ||
-      conversationId == null ||
-      conversationId === '' ||
-      currentConversationId !== conversationId
-    ) {
-      return;
+    // Queue drain sends its own attachments. A regular send already cleared the map.
+    for (const id of files.keys()) draft.set(id, true);
+    for (const [id, wasVisible] of draft) {
+      if (wasVisible && !files.has(id)) draft.delete(id);
     }
-
-    if (fileIds.length === 0) {
+    if (draft.size === 0) {
       localStorage.removeItem(fileKey.current);
     } else {
-      localStorage.setItem(fileKey.current, JSON.stringify(fileIds));
+      localStorage.setItem(fileKey.current, JSON.stringify([...draft.keys()]));
     }
-  }, [files, conversationId, saveDrafts, currentConversationId, fileIds]);
+    if (previousKey !== fileKey.current) localStorage.removeItem(previousKey);
+  }, [currentConversationId, conversationId, enteringFiles, leavingFiles, files, saveDrafts, setFiles]);
+
+  useEffect(() => {
+    if (!saveDrafts || !conversationId || currentConversationId !== conversationId || !fileList) {
+      return;
+    }
+
+    // An upload can finish after we return to this chat, even with a populated file list.
+    const restored = new Map<string, ExtendedFile>();
+    for (const id of draftFileIds.current.keys()) {
+      const live = files.get(id);
+      if (live) {
+        restored.set(id, live);
+      } else {
+        const file = fileList.find((f) => f.file_id === id || f.temp_file_id === id);
+        if (file) restored.set(id, { ...file, progress: 1, attached: true, size: file.bytes });
+      }
+    }
+    if (restored.size > files.size) {
+      setFiles((current) => new Map([...restored, ...current]));
+    }
+  }, [files, conversationId, saveDrafts, currentConversationId, fileList, setFiles]);
 };
