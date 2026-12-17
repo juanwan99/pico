@@ -39,7 +39,6 @@ async function exercise(t, fault) {
   });
   const page = await (await browser).newPage();
   t.after(() => page.close());
-  page.setDefaultTimeout(2000);
   const deleted = [];
   const ok = value => ({ ok: () => true, json: async () => value });
   t.mock.method(page.request, 'post', async () => ({ ...ok(), text: async () => '{"token":"new"}' }));
@@ -107,9 +106,16 @@ async function exercise(t, fault) {
           if (id === 'a') visitsToA++;
           const viaHome = location.pathname === '/c/new';
           history.pushState({}, '', '/c/' + id);
-          if (fault === 'retained' && id === 'b' && !viaHome) {
-            // The URL changed but the old panel survived a paint with no DOM mutation.
-            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          if ((fault === 'retained' || fault === 'mixed') && id === 'b' && !viaHome) {
+            // The router can paint all of A at B's URL before committing B.
+            const paint = () => new Promise(resolve =>
+              requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            await paint();
+            if (fault === 'mixed') {
+              // Both replies say “收到”. Only the message ID changes, not the panel node.
+              main.querySelector('.message-render').id = id;
+              await paint();
+            }
           }
           main.innerHTML = '';
           if (fault === 'flash' && id === 'b') flash();
@@ -176,6 +182,11 @@ test('all five checks pass for a clean switch and an observed ledger refresh', a
   assert.equal(report.exitCode, 0, JSON.stringify(report));
 });
 
+test('a frame retaining both A messages and panel at B’s URL is not a flash', async t => {
+  const report = await exercise(t, 'retained');
+  assert.equal(report.exitCode, 0, JSON.stringify(report));
+});
+
 test('manual expansion still gets a refresh when the screenshot outlasts polling', async t => {
   const report = await exercise(t, 'slowCapture');
   assert.equal(report.exitCode, 0, JSON.stringify(report));
@@ -192,7 +203,7 @@ for (const [fault, name] of [
   ['lateFlash', 'noFlash'], ['lateAuto', 'noAutoOpen'],
   ['lostOnArtifacts', 'manual'], ['failedArtifacts', 'manual'],
   ['lost', 'manual'], ['otherRun', 'manual'],
-  ['flash', 'noFlash'], ['homeFlash', 'noFlash'], ['retained', 'noFlash'],
+  ['flash', 'noFlash'], ['homeFlash', 'noFlash'], ['mixed', 'noFlash'],
 ]) {
   test(fault + ' fails the named check and still deletes both chats', async t => {
     const report = await exercise(t, fault);
@@ -204,6 +215,7 @@ for (const [fault, name] of [
       if (fault !== 'otherRun') assert.equal(check.error, 'assertion');
     }
     if (name === 'noFlash') {
+      if (fault === 'mixed') assert.equal(check.step, 'A→B');
       assert.deepEqual(report.checks.filter(row => row.status === 'FAIL').map(row => row.name), [name]);
     }
   });

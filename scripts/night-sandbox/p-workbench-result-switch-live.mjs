@@ -62,13 +62,19 @@ async function observeSwitch(page, observations, name, navigate) {
     const selector = '[data-testid="result-panel"]';
     const from = location.pathname;
     let seen = false;
-    // A retained panel can survive a route change without any DOM mutation.
+    // The URL can lead the whole view. Keep sampling until the old panel
+    // unmounts, including frames with no child-list mutation.
     const outgoing = document.querySelector(selector);
+    const alongside = new Set();
     let frame;
     const watchOutgoing = () => {
       if (!outgoing?.isConnected) return;
-      if (location.pathname !== from) seen = true;
-      else frame = requestAnimationFrame(watchOutgoing);
+      if (location.pathname !== from) {
+        for (const message of document.querySelectorAll('.message-render')) {
+          alongside.add(message.id);
+        }
+      }
+      frame = requestAnimationFrame(watchOutgoing);
     };
     watchOutgoing();
     const observer = new MutationObserver(records => {
@@ -83,7 +89,9 @@ async function observeSwitch(page, observations, name, navigate) {
     return () => {
       cancelAnimationFrame(frame);
       observer.disconnect();
-      return seen;
+      // openChat verifies the rendered message IDs against the destination.
+      return seen || Array.from(document.querySelectorAll('.message-render'))
+        .some(message => alongside.has(message.id));
     };
   });
   try {
