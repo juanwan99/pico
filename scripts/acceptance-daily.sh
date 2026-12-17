@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # pico#1765 · 同 edu-core scripts/acceptance-daily.sh，失败由用户单元发信。
 set -euo pipefail
-deadline=${ACCEPT_DEADLINE:-$(( $(date +%s) + 50 * 60 ))}
+start=$(date +%s)
+# 服务只在北京 22:00–06:00 启动。22 点后开跑，窗口在次日结束。
+read -r day hour <<<"$(TZ=Asia/Shanghai date -d "@$start" '+%F %-H')"
+if (( hour >= 22 )); then day="$day tomorrow"; fi
+dawn=$(TZ=Asia/Shanghai date -d "$day 06:00" +%s)
+deadline=${ACCEPT_DEADLINE:-$((start + 50 * 60))}
+if (( deadline > dawn )); then deadline=$dawn; fi
+stop=$((deadline + 240))
+if (( stop > dawn )); then stop=$dawn; fi
 root=$(cd "$(dirname "$0")/.." && pwd)
 edu=$HOME/edu-core
 out=$ACCEPT_OUT_ROOT/$(date +%Y%m%d-%H%M%S)-daily
@@ -22,6 +30,7 @@ lock_timeout() {
 exec 9>>"${PICO_DEPLOY_LOCK:-/tmp/pico-prod-update.lock}"
 flock -w "$(left)" 9 || lock_timeout
 exec 9>&-
+(( $(left) > 0 )) || lock_timeout
 mkdir -p "$HOME/.edu-core"
 # 发版共用函数按整分钟等。只在取锁时把阻塞等待缩到整跑剩余秒数，仍由它持有 fd 7。
 flock() {
@@ -45,13 +54,23 @@ fi
 # 同 edu-core scripts/acceptance.sh 的镜像标签。检查在 /acc/src 下，直接用 /acc/node_modules。
 acc=$edu/tests/acceptance
 tag=$(cat "$edu/deploy/acceptance/Dockerfile" "$acc/package.json" "$acc/package-lock.json" | sha256sum | cut -c1-12)
-# ECS 的 npm ci 在 LibreChat 镜像内做。从持锁期间正在服务的容器取 SSE 和 CSS 解析依赖。
+# 同 e2e-smoke.sh --prod。宿主代理只在回环地址，Playwright 的 proxy 同时覆盖
+# Chromium 和登录态检查清理会话用的 page.request。仅在整跑容器预加载。
+cat >"$tree/proxy.cjs" <<'JS'
+const { chromium } = require('playwright-core');
+const launch = chromium.launch.bind(chromium);
+chromium.launch = options => launch({ ...options, proxy: { server: 'http://127.0.0.1:7893' } });
+JS
+
+# ECS 的 npm ci 在 LibreChat 镜像内做。每项只从持锁期间的容器取自己用的包。
 modules=$tree/apps/librechat/node_modules
 mkdir -p "$modules"
-docker exec -w /app/node_modules pico-librechat-1 sh -ec '
-  deps=$(node -p "Object.keys(require(\"./postcss/package.json\").dependencies).join(\" \")")
-  tar -cf - sse.js postcss $deps
-' | tar -x -C "$modules"
+copy_module() {
+  timeout "$2" docker exec -w /app/node_modules pico-librechat-1 sh -ec '
+    deps=$(node -p "Object.keys(require(\"./$1/package.json\").dependencies ?? {}).join(\" \")")
+    tar -cf - "$1" $deps
+  ' sh "$1" | tar -x -C "$modules"
+}
 
 # 同 edu-core 的 env_val，只读演练号登录会用到的键。docker -e 只传键名。
 passwords=()
@@ -67,32 +86,58 @@ while IFS= read -r line || [[ -n $line ]]; do
   esac
 done <"$edu/.env"
 
+# 只保留检查报出的失败行和多行 CSS 缺项，不落原始 stderr、调用栈或网址参数。
+failure_summary() {
+  python3 -c '
+import os, re, sys
+secrets = [v for k, v in os.environ.items() if "PASSWORD" in k and v]
+for line in sys.stdin:
+    if line.startswith(("FAIL ", "Error: FAIL ", "Missing ")):
+        for secret in secrets:
+            line = line.replace(secret, "[REDACTED]")
+        print(re.sub(r"\?\S+", "?[REDACTED]", line), end="")
+'
+}
+
 passed=0
 total=0
 red=""
 while read -r name sep cards sep cmd; do
   total=$((total + 1))
+  module=
+  case "$cmd" in
+    *"/p-workbench-css-cascade.mjs "*) module=postcss ;;
+    *"/p-workbench-ui-live.mjs "*) module=sse.js ;;
+  esac
   remaining=$(left)
-  if (( remaining == 0 )); then
+  if [[ -n $module ]] && (( remaining > 0 )) && ! copy_module "$module" "$remaining"; then
+    record "没跑到 $name · $cards · LibreChat 依赖 $module 获取失败"
+    continue
+  fi
+  now=$(date +%s)
+  if (( now >= deadline )); then
     record "没跑到 $name · $cards · 过了整跑截止"
     continue
   fi
   # 同 edu-core lib/deadline.mjs，单项 20 分钟，最晚截止后 4 分钟停。
-  limit=$((remaining + 240))
+  limit=$((stop - now))
   if (( limit > 1200 )); then limit=1200; fi
   mkdir -p "$out/$name"
   rc=0
   timeout "$limit" docker run --init --rm --log-driver none --cpus 2 --memory 2g --shm-size=512m \
+    --network host -e NODE_OPTIONS=--require=/acc/src/proxy.cjs \
     --user "$(id -u):$(id -g)" -e HOME=/tmp -w /acc/src \
     --mount "type=bind,src=$tree,dst=/acc/src,readonly" \
     --mount "type=bind,src=$out/$name,dst=/out" \
     -e PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/local/bin/chromium "${passwords[@]}" \
-    "edu-core-acceptance:$tag" nice -n 10 sh -c "exec $cmd" >/dev/null 2>&1 || rc=$?
+    "edu-core-acceptance:$tag" nice -n 10 sh -c "exec $cmd" 2>&1 >/dev/null |
+    failure_summary >"$out/$name/failure.txt" || rc=$?
   if (( rc == 0 )); then
+    rm "$out/$name/failure.txt"
     find "$out/$name" -name '*.png' -type f -delete
     passed=$((passed + 1))
     record "PASS $name · $cards"
-  elif (( rc == 124 && remaining + 240 <= 1200 )); then
+  elif (( rc == 124 && stop - now <= 1200 )); then
     record "没跑到 $name · $cards · 宽限到时"
   else
     record "FAIL $name · $cards · exit $rc"

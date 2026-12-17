@@ -24,7 +24,7 @@ check() {
 # edu-core 镜像只有 /acc/node_modules/playwright-core。
 mkdir -p "$tmp/acc/src/scripts/night-sandbox" "$tmp/acc/node_modules/playwright-core"
 cp "$root/scripts/night-sandbox/lib.mjs" "$tmp/acc/src/scripts/night-sandbox/"
-echo 'exports.chromium = {}' >"$tmp/acc/node_modules/playwright-core/index.js"
+echo 'exports.chromium = { launch: options => options }' >"$tmp/acc/node_modules/playwright-core/index.js"
 check '仅 playwright-core 可加载' 'node --input-type=module -e "import { loadPlaywright } from \"$tmp/acc/src/scripts/night-sandbox/lib.mjs\"; if (!loadPlaywright().chromium) process.exit(1)"'
 
 cat >"$tmp/bin/curl" <<'SH'
@@ -46,6 +46,14 @@ cat >"$tmp/bin/date" <<'SH'
 #!/usr/bin/env bash
 if [[ $1 == +%s ]]; then cat "$HOME/now"; else exec /bin/date "$@"; fi
 SH
+cat >"$tmp/bin/flock" <<'SH'
+#!/usr/bin/env bash
+if [[ $1 == -w ]]; then
+  echo "$2 $3" >>"$HOME/waits"
+  if [[ -n ${LOCK_AT:-} ]]; then echo "$LOCK_AT" >"$HOME/now"; fi
+fi
+exec /usr/bin/flock "$@"
+SH
 cat >"$tmp/bin/timeout" <<'SH'
 #!/usr/bin/env bash
 echo "$*" >>"$HOME/limits"
@@ -54,13 +62,18 @@ SH
 cat >"$tmp/bin/docker" <<'SH'
 #!/usr/bin/env bash
 set -eu
-if [[ $1 == exec ]]; then tar -cf - --files-from /dev/null; exit; fi
+if [[ $1 == exec ]]; then
+  [[ -z ${UNAVAILABLE:-} || $* != *"$UNAVAILABLE"* ]] || exit 1
+  tar -cf - --files-from /dev/null
+  exit
+fi
 [[ $1 == run ]] || exit 9
 echo "$*" >>"$HOME/calls"
 flock -n "$PICO_DEPLOY_LOCK" true
 if flock -n "$PICO_EDU_ACCEPT_LOCK" true; then exit 8; fi
 for arg; do
   case $arg in
+    NODE_OPTIONS=*) options=${arg#NODE_OPTIONS=} ;;
     type=bind,src=*,dst=/acc/src,readonly) tree=${arg#*src=}; tree=${tree%%,*} ;;
     type=bind,src=*,dst=/out) out=${arg#*src=}; out=${out%%,*} ;;
   esac
@@ -71,13 +84,34 @@ echo "$ACCEPT_PASSWORD_DRILL_T701"
 echo "原始报错 $ACCEPT_PASSWORD_DRILL_T701" >&2
 touch "$out/shot.png"
 case "$*" in
+  *proxy.mjs*)
+    [[ $* == *"--network host"* ]]
+    NODE_PATH="$HOME/acc/node_modules" NODE_OPTIONS="${options//\/acc\/src/$tree}" node -e '
+      const { chromium } = require("playwright-core");
+      const opts = chromium.launch({executablePath: "/usr/local/bin/chromium"});
+      if (opts.proxy?.server !== "http://127.0.0.1:7893" ||
+          opts.executablePath !== "/usr/local/bin/chromium") process.exit(1);
+    ' ;;
+  *p-workbench-css-cascade.mjs*)
+    if [[ -n ${DIAG:-} ]]; then
+      echo "FAIL Expected .progress-text-wrapper before md:text-sm $EDU_SMOKE_PASSWORD /login?ticket=private-ticket" >&2
+      echo "Missing .pico-wb-sidebar { font-size:14px }" >&2
+      exit 1
+    fi ;;
+  *p-workbench-i18n.mjs*)
+    if [[ -n ${DIAG:-} ]]; then
+      echo "Error: FAIL browser=fr stored=en-US expected=en-US" >&2
+      echo "    [cause]: Error: /login?ticket=private-ticket" >&2
+      exit 1
+    fi ;;
   *bad.mjs*) exit 1 ;;
   *during.mjs*)
     echo checking >"$HOME/checking"
     read -r -t 5 message <"$HOME/deploying"
     [[ $message == *"waiting up to"* && ! -e $HOME/switched ]] ;;
-  *late.mjs*) echo 4000 >"$HOME/now" ;;
-  *unfinished.mjs*) echo 1340 >"$HOME/now"; exit 124 ;;
+  *late.mjs*) echo "$(( $(cat "$HOME/now") + 3000 ))" >"$HOME/now" ;;
+  *unfinished.mjs*) echo "$(( $(cat "$HOME/now") + 340 ))" >"$HOME/now"; exit 124 ;;
+  *dawn.mjs*) echo "$DAWN" >"$HOME/now"; exit 124 ;;
   *cap.mjs*) exit 124 ;;
 esac
 SH
@@ -87,8 +121,17 @@ timer=$root/deploy/systemd/pico-acceptance.timer
 check '08:00 起排、白天不补跑' 'grep -Fxq "OnCalendar=*-*-* 08:00:00" "$timer" && grep -Fxq Persistent=false "$timer"'
 check '服务失败发信、限时低优先级' 'grep -Fxq OnFailure=edu-backup-onfailure@%n.service "$service" && grep -Fxq Nice=10 "$service" && grep -Fxq TimeoutStartSec=3300 "$service"'
 cp "$root/scripts/acceptance-daily.sh" scripts/
+midnight=$(TZ=Asia/Shanghai date -d '2026-12-17 00:00' +%s)
+export DAWN=$((midnight + 6 * 3600))
+manifest=$root/scripts/acceptance-daily.txt
+while read -r name sep cards sep runtime entry args; do
+  [[ -n $name && $name != '#'* ]] || continue
+  check "登记入口存在 $name" '[[ -f $root/$entry ]]'
+done <"$manifest"
+# 依赖故障和诊断用这三条真实命令，后续登记新检查不改变这组的分母。
+sample=$(awk '$1 ~ /^p-workbench-(css-cascade|i18n|ui-live)$/' "$manifest")
 run() {
-  rm -f "$tmp/notes" "$tmp/calls" "$tmp/limits"
+  rm -f "$tmp/waits" "$tmp/notes" "$tmp/calls" "$tmp/limits"
   printf '%b' "$1" >scripts/acceptance-daily.txt
   echo live >apps/librechat/client/src/probe
   git add apps scripts
@@ -96,13 +139,13 @@ run() {
   export REV
   echo changing >apps/librechat/client/src/probe
   echo '# 部署树已换版' >scripts/acceptance-daily.txt
-  echo 1000 >"$tmp/now"
+  echo "${START:-$midnight}" >"$tmp/now"
   rc=0
   /usr/bin/timeout 10 bash scripts/acceptance-daily.sh >"$tmp/log" 2>&1 || rc=$?
   out=$(echo "$ACCEPT_OUT_ROOT"/20*-daily)
   report=$out/summary.txt
   if [[ $rc != "$2" ]]; then echo "FAIL want=$2 got=$rc"; cat "$tmp/log"; fail=1; fi
-  check '日志、参数、结果和留言无口令' '[[ -f $report ]] && ! grep -rEq "offline=secret|offlinepassword" "$tmp/log" "$ACCEPT_OUT_ROOT" "$tmp/calls" "$tmp/notes" "$tmp/limits" 2>/dev/null'
+  check '日志、参数、结果和留言无口令' '[[ -f $report ]] && ! grep -rEq "offline=secret|offlinepassword|private-ticket" "$tmp/log" "$ACCEPT_OUT_ROOT" "$tmp/calls" "$tmp/notes" "$tmp/limits" 2>/dev/null'
 }
 reset_run() { rm -rf "$ACCEPT_OUT_ROOT"; }
 ok='alpha · #100 · node ok.mjs'
@@ -146,7 +189,7 @@ reset_run
 run "first · #1 · node late.mjs\n$ok" 1
 check '宽限内完成照记，后面的没跑到' 'grep -q "^PASS first" "$report" && grep -q "^没跑到 alpha" "$report" && [[ $(wc -l <"$tmp/calls") == 1 ]]'
 reset_run
-ACCEPT_DEADLINE=1100 run "first · #1 · node unfinished.mjs\n$ok" 1
+ACCEPT_DEADLINE=$((midnight + 100)) run "first · #1 · node unfinished.mjs\n$ok" 1
 check '宽限仍未完记没跑到' 'grep -q "340 docker run" "$tmp/limits" && [[ $(grep -c "^没跑到" "$report") == 2 && $(wc -l <"$tmp/calls") == 1 ]]'
 reset_run
 run "first · #1 · node cap.mjs\n$ok" 1
@@ -156,8 +199,42 @@ for lock in "$PICO_DEPLOY_LOCK" "$PICO_EDU_ACCEPT_LOCK"; do
   exec 8>>"$lock"
   flock 8
   start=$SECONDS
-  ACCEPT_DEADLINE=1001 run "$ok" 6
+  ACCEPT_DEADLINE=$((midnight + 1)) run "$ok" 6
   check "排队到截止不跑，记一行 $lock" '[[ $SECONDS -gt $start && ! -e $tmp/calls && $(wc -l <"$report") == 1 ]] && grep -q 截止 "$report"'
   exec 8>&-
 done
+reset_run
+run 'egress · #1 · node proxy.mjs' 0
+check 'Chromium 通过宿主出口代理，保留镜像执行路径' 'grep -q "^PASS egress" "$report"'
+reset_run
+UNAVAILABLE=pico-librechat-1 run "$sample" 1
+check '容器停机，依赖项没跑到，独立项照跑，汇总并放锁' '
+  [[ -f $report && $(wc -l <"$tmp/calls") == 1 && ! -f $tmp/notes ]] &&
+  grep -q "^没跑到 p-workbench-css-cascade" "$report" &&
+  grep -q "^没跑到 p-workbench-ui-live" "$report" &&
+  grep -q "^PASS p-workbench-i18n " "$report" &&
+  tail -1 "$report" | grep -q "1/3 FAIL" && flock -n "$PICO_EDU_ACCEPT_LOCK" true'
+reset_run
+UNAVAILABLE=postcss run "$sample" 1
+check '只有 PostCSS 获取失败时 SSE 仍可用' '
+  [[ -f $report ]] && grep -q "^PASS p-workbench-ui-live" "$report" && tail -1 "$report" | grep -q "2/3 FAIL"'
+reset_run
+START=$((DAWN - 600)) LOCK_AT=$((DAWN + 300)) run "$ok" 6
+check '北京 05:50 排队，最晚等到 06:00，06:05 拿锁不开检查' '
+  grep -qx "600 9" "$tmp/waits" && [[ ! -f $tmp/calls ]] && grep -q 截止 "$report"'
+reset_run
+START=$((DAWN - 600)) run "first · #1 · node dawn.mjs\n$ok" 1
+check '北京 06:00 同时截断宽限和后续检查' '
+  grep -q "^600 docker run" "$tmp/limits" && [[ $(grep -c "^没跑到" "$report") == 2 && $(wc -l <"$tmp/calls") == 1 ]]'
+reset_run
+START=$((midnight - 7200)) run "$ok" 0
+check '北京 22:00 开跑仍有 50 分钟预算' 'grep -qx "3000 9" "$tmp/waits" && grep -q "^PASS alpha" "$report"'
+reset_run
+DIAG=1 run "$sample" 1
+check '保留 CSS 规则和匿名语言用例的脱敏摘要，留言无详情' '
+  grep -rFq "Expected .progress-text-wrapper" "$out/p-workbench-css-cascade" &&
+  grep -rFq "Missing .pico-wb-sidebar" "$out/p-workbench-css-cascade" &&
+  grep -rFq "browser=fr stored=en-US expected=en-US" "$out/p-workbench-i18n" &&
+  ! grep -Eq "原始报错|progress-text|browser=|Missing" "$tmp/notes" "$tmp/log" &&
+  [[ $(grep -c "^issue comment" "$tmp/notes") == 1 ]]'
 [[ $fail == 0 ]] && echo 'acceptance-daily test PASS' || exit 1
