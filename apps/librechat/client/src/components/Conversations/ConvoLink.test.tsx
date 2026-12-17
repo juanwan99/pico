@@ -41,6 +41,31 @@ describe('ConvoLink ledger status badge', () => {
     expect(screen.queryByTestId('convo-ledger-status')).not.toBeInTheDocument();
   });
 
+  it('paints 先停在这里 amber, never the 已完成 mint (#1762)', () => {
+    render(
+      <ConvoLink
+        isActiveConvo={false}
+        isPopoverActive={false}
+        title="备课"
+        ledgerStatus="先停在这里"
+        onRename={() => undefined}
+        isSmallScreen={false}
+        localize={(key) => key}
+      >
+        <span aria-hidden />
+      </ConvoLink>,
+    );
+    const badge = screen.getByTestId('convo-ledger-status');
+    expect(badge).toHaveTextContent(/^先停在这里$/);
+    expect(badge).toHaveClass(
+      'bg-[color:var(--pico-amber-wash)]',
+      'text-[color:var(--pico-amber)]',
+    );
+    // 逐个断言：not.toHaveClass 传多个类名时只要缺一个就算过。
+    expect(badge).not.toHaveClass('bg-[color:var(--pico-mint-wash)]');
+    expect(badge).not.toHaveClass('text-[color:var(--pico-mint-dark)]');
+  });
+
   it('gives the title full width on two lines and stacks the status under it', () => {
     render(
       <ConvoLink
