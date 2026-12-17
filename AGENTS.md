@@ -46,7 +46,7 @@
 
 ## 每日整跑清单
 
-界面卡的现网浏览器检查按「检查名 · 归属卡号 · 命令」在 `scripts/acceptance-daily.txt` 登记一行，登记了就算「每日整跑会重跑」。需要从 LibreChat 容器取包时，在命令后另加「 · 包名」。只做匿名只读检查或使用建校演练校专用账号。ECS 每晚对现网执行，结果在 `/data/ops/pico-acceptance/<时间>-daily/summary.txt`。
+界面卡的现网浏览器检查按「检查名 · 归属卡号 · 命令」在 `scripts/acceptance-daily.txt` 登记一行，登记了就算「每日整跑会重跑」。整跑把现网 LibreChat 容器的 `node_modules`、`client/node_modules` 只读挂到 `apps/librechat/` 下同名位置，客户端配置文件按现网版本随源码解出，检查用到 LibreChat 的包不另登记。只做匿名只读检查或使用建校演练校专用账号。ECS 每晚对现网执行，结果在 `/data/ops/pico-acceptance/<时间>-daily/summary.txt`。
 
 工作台匿名只读 CSS 级联顺序与静态回退验收（#1726）：`node scripts/night-sandbox/p-workbench-css-cascade.mjs --base-url https://pico.aivia.asia`
 
