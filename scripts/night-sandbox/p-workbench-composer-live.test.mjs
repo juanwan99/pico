@@ -21,27 +21,44 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
   page.on('pageerror', () => errors.push('pageerror'));
   const uploaded = [];
   const deleted = [];
+  const files = new Map([['file-old', { file_id: 'file-old', temp_file_id: 'old', filepath: '/old' }]]);
   const unexpected = [];
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, base);
+    if (url.pathname === '/api/endpoints') {
+      return response.end(JSON.stringify(fault === 'disabled' ? { openAI: {} } : { agents: {} }));
+    }
+    if (url.pathname === '/api/agents') {
+      if (fault === 'auto-removed') {
+        files.delete(uploaded[0]);
+        deleted.push(uploaded[0]);
+      }
+      return response.end(JSON.stringify({ data: fault === 'no-agent' ? [] : [{ id: 'agent-1' }] }));
+    }
     if (url.pathname === '/api/files') {
       let body = '';
       for await (const chunk of request) body += chunk;
       response.setHeader('content-type', 'application/json');
+      if (request.method === 'GET') return response.end(JSON.stringify([...files.values()]));
       if (request.method === 'DELETE') {
-        deleted.push(...JSON.parse(body).files.map(file => file.file_id));
+        for (const { file_id } of JSON.parse(body).files) {
+          deleted.push(file_id);
+          if (fault !== 'retained') files.delete(file_id);
+        }
         return response.end(JSON.stringify({
           message: fault === 'delete' ? 'Nothing provided to delete' : 'Files deleted successfully',
         }));
       }
-      if (fault === 'network' && uploaded.length === 1) return response.destroy();
+      const form = await new Response(body, { headers: request.headers }).formData();
+      if (fault === 'network' && form.get('file').name === 'second.log') return response.destroy();
       const id = 'file-' + (uploaded.length + 1);
       uploaded.push(id);
       const file = {
-        file_id: id, filepath: '/uploads/' + id,
-        message: fault === 'assistant' ? 'File uploaded and processed successfully'
-          : 'Agent file uploaded and processed successfully',
+        file_id: id, temp_file_id: form.get('file_id'), filepath: '/uploads/' + id,
+        message: 'Agent file uploaded and processed successfully',
       };
+      files.set(id, file);
+      if (fault === 'lost' && uploaded.length === 2) return response.destroy();
       if (uploaded.length === 2) return response.end(JSON.stringify(file));
       response.setHeader('content-type', 'text/event-stream');
       return response.end('event:data\nid:1\ndata:' + JSON.stringify(file) + '\n\n');
@@ -65,7 +82,10 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
         <button data-testid="new-chat-button" onclick="newChat()">New</button>
         <main></main>
         <div data-testid="pico-wb-home-composer">
-          <textarea id="pico-wb-home-input" data-testid="text-input"></textarea>
+          ${fault === 'empty-row' ? '<div class="mx-2 mt-2 flex flex-wrap gap-2"><div></div></div>' : ''}
+          <div data-testid="composer-one-row">
+            <textarea id="pico-wb-home-input" data-testid="text-input"></textarea>
+          </div>
           <button data-testid="composer-plan-toggle" aria-pressed="false">Plan</button>
           <button data-testid="composer-plus-mode-pico-fast">Fast</button>
           <button data-testid="composer-plus-mode-pico-deep">Deep</button>
@@ -135,13 +155,18 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
               return;
             }
             const form = new FormData();
-            form.append('endpoint', 'openAI');
+            const agent = new URLSearchParams(location.search).get('agent_id');
+            form.append('endpoint', agent ? 'agents' : 'openAI');
+            if (agent && fault !== 'agent-missing') {
+              form.append('agent_id', fault === 'agent-wrong' ? 'other' : agent);
+            }
+            form.append('file_id', crypto.randomUUID());
             form.append('file', file);
             if (temporary) form.append('isTemporary', 'true');
             if ((!temporary && fault !== 'missing') || (temporary && fault === 'temporary')) {
               form.append('conversationId', fault === 'different' ? 'pending_' + count : 'pending_same');
             }
-            if (fault !== 'flag') form.append('message_file', 'true');
+            if (fault !== (agent ? 'agent-flag' : 'flag')) form.append('message_file', 'true');
             count++;
             const xhr = new XMLHttpRequest();
             xhr.open('POST', '/api/files');
@@ -154,23 +179,31 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
   t.after(() => server.close());
   const base = 'http://127.0.0.1:' + server.address().port;
   await page.goto(base + '/c/new');
-  const report = await checkComposer(page, base, async () => {}, errors);
+  const report = await checkComposer(page, base, async () => {}, errors, 'test-token');
   assert.deepEqual(unexpected, []);
   assert.deepEqual(deleted.sort(), uploaded.sort());
   assert.equal(await page.evaluate(() => localStorage.getItem('pico:modelMode')), initial);
-  assert.equal(report.cleanup, fault === 'delete' ? 'FAIL' : 'PASS', JSON.stringify(report));
+  assert.ok(files.has('file-old'));
+  assert.equal(report.cleanup, ['delete', 'retained'].includes(fault) ? 'FAIL' : 'PASS', JSON.stringify(report));
   return { report, uploaded };
 }
 
 test('real multipart posts, temporary chat, switch, reload and cleanup', async t => {
   const { report, uploaded } = await exercise(t, '', null);
   assert.equal(report.exitCode, 0, JSON.stringify(report));
-  assert.equal(uploaded.length, 3);
+  assert.equal(uploaded.length, 4);
+});
+
+test('a file already removed on navigation stays removed', async t => {
+  const { report } = await exercise(t, 'auto-removed');
+  assert.equal(report.exitCode, 0, JSON.stringify(report));
 });
 
 for (const [fault, check] of [
   ['missing', 'uploads'], ['different', 'uploads'], ['temporary', 'uploads'],
-  ['assistant', 'uploads'], ['flag', 'uploads'], ['reset', 'plan'], ['leak', 'plan'], ['preference', 'mode'],
+  ['agent-missing', 'agent'], ['agent-wrong', 'agent'], ['agent-flag', 'agent'],
+  ['empty-row', 'empty'], ['lost', 'uploads'],
+  ['flag', 'uploads'], ['reset', 'plan'], ['leak', 'plan'], ['preference', 'mode'],
   ['false-success', 'rejected'], ['paste', 'empty'], ['materials', 'empty'], ['attachment', 'empty'],
   ['error', 'empty'], ['network', 'uploads'],
 ]) {
@@ -182,9 +215,22 @@ for (const [fault, check] of [
   });
 }
 
-test('failed deletion fails the run after all three removals and restores the mode', async t => {
-  const { report, uploaded } = await exercise(t, 'delete');
-  assert.equal(uploaded.length, 3);
-  assert.ok(report.checks.every(row => row.status === 'PASS'));
-  assert.equal(report.exitCode, 1);
-});
+for (const fault of ['disabled', 'no-agent']) {
+  test(fault + ' explicitly reports missing agent coverage', async t => {
+    const { report, uploaded } = await exercise(t, fault);
+    assert.equal(uploaded.length, 3);
+    const agent = report.checks.find(row => row.name === 'agent');
+    assert.equal(agent.status, 'FAIL');
+    assert.equal(agent.step, '未覆盖');
+    assert.equal(report.exitCode, 1);
+  });
+}
+
+for (const fault of ['delete', 'retained']) {
+  test(fault + ' fails cleanup after all removals and restores the mode', async t => {
+    const { report, uploaded } = await exercise(t, fault);
+    assert.equal(uploaded.length, 4);
+    assert.ok(report.checks.every(row => row.status === 'PASS'));
+    assert.equal(report.exitCode, 1);
+  });
+}

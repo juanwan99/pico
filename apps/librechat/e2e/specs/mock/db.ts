@@ -50,8 +50,6 @@ export async function withMongo<T>(fn: (db: Db) => Promise<T>): Promise<T> {
 export interface SeedConvo {
   conversationId: string;
   title: string;
-  endpoint?: string;
-  model?: string;
   /** Drives the sidebar date group ("Today", "Previous 7 days", ...). */
   updatedAt: Date;
 }
@@ -67,8 +65,7 @@ export async function seedConversations(userEmail: string, convos: SeedConvo[]):
       conversationId: convo.conversationId,
       title: convo.title,
       user: userId,
-      endpoint: convo.endpoint ?? 'openAI',
-      model: convo.model,
+      endpoint: 'openAI',
       isArchived: false,
       createdAt: convo.updatedAt,
       updatedAt: convo.updatedAt,

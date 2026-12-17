@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { NEW_CHAT_PATH, openEmptyMockChat, sendMessage } from './helpers';
+import { FIRST_TURN_PROMPT, NEW_CHAT_PATH, sendMessage } from './helpers';
 
 const FRAME_DIR = path.resolve(__dirname, '../../../../../docs/evidence/pack-ux-plus-attach/after');
 
@@ -80,8 +80,9 @@ test.describe('T-UX-PLUS-ATTACH', () => {
   });
 
   test('P1-chat plus still opens the file chooser after a turn', async ({ page }) => {
-    await openEmptyMockChat(page);
-    await sendMessage(page, '只回一句：你好');
+    await page.goto(NEW_CHAT_PATH);
+    await sendMessage(page, FIRST_TURN_PROMPT);
+    await page.locator('form [data-testid="text-input"][placeholder]').waitFor();
     await expect(page.getByText('只回一句：你好')).toBeVisible({ timeout: 30000 });
     const plus = page.getByTestId('composer-plus');
     await expect(plus).toBeVisible();

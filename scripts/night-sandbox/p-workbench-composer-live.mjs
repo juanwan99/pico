@@ -22,16 +22,14 @@ async function upload(page, url, name, uploads) {
     pick(page, name, 'Pico'),
   ]);
   assert.ok((await request.response())?.ok());
-  // The host exposes openAI. POST /api/files routes non-assistants to
-  // processAgentFileUpload, which identifies its own success response.
-  const file = await uploadedFile(uploads.get(request));
-  assert.equal(file.message, 'Agent file uploaded and processed successfully');
+  const entry = uploads.get(request);
+  const { form } = entry;
+  entry.fileId = (await uploadedFile(entry.response)).file_id;
+  assert.ok(entry.fileId);
+  assert.deepEqual(form.getAll('message_file'), ['true']);
   const chip = page.getByTestId('composer-attached-file').filter({ hasText: name });
   await chip.waitFor();
   await chip.locator('.spinner').waitFor({ state: 'hidden' });
-  const headers = { 'content-type': request.headers()['content-type'] };
-  const form = await new Response(request.postDataBuffer(), { headers }).formData();
-  assert.deepEqual(form.getAll('message_file'), ['true']);
   return form;
 }
 
@@ -41,11 +39,8 @@ async function uploadedFile(response) {
     : response.json();
 }
 
-// Use the server's file id even if the chip or the request assertions failed.
-async function removeUpload(page, [request, response]) {
-  const { file_id, filepath, source, embedded } = await uploadedFile(response);
+async function removeUpload(page, url, authorization, { file_id, filepath, source, embedded }) {
   assert.ok(file_id && filepath);
-  const url = request.url();
   const [removed] = await Promise.all([
     page.waitForResponse(res => res.url() === url && res.request().method() === 'DELETE' &&
       res.request().postDataJSON().files[0].file_id === file_id),
@@ -55,13 +50,13 @@ async function removeUpload(page, [request, response]) {
         headers: { 'content-type': 'application/json', authorization },
         body: JSON.stringify({ files: [file] }),
       });
-    }, { url, authorization: request.headers().authorization,
+    }, { url, authorization,
       file: { file_id, filepath, source, embedded } }),
   ]);
   await checkRemoval(file_id, removed);
 }
 
-export async function checkComposer(page, base, capture, errors = []) {
+export async function checkComposer(page, base, capture, errors, token) {
   const home = page.locator('#pico-wb-home-input');
   await home.waitFor();
   const stored = () => page.evaluate(() => localStorage.getItem('pico:modelMode'));
@@ -72,26 +67,39 @@ export async function checkComposer(page, base, capture, errors = []) {
   const statusFor = watchStatuses(page, base);
   const filesUrl = base + '/api/files';
   const uploads = new Map();
-  // Chromium omits file parts without interception and may discard the SSE
-  // body when the client closes the stream. Keep the original server reply.
+  const authorization = 'Bearer ' + token;
+  const get = async url => {
+    const response = await page.request.get(url, { headers: { authorization } });
+    assert.ok(response.ok());
+    return response.json();
+  };
+  // LibreChat stores the browser's file_id as temp_file_id. Track the request
+  // before sending, even if the connection drops after the server saves it.
   await page.route(filesUrl, async route => {
     const request = route.request();
-    if (request.method() !== 'POST') return route.fallback();
-    let response;
+    if (request.method() !== 'POST') return route.continue();
+    const headers = { 'content-type': request.headers()['content-type'] };
+    const form = await new Response(request.postDataBuffer(), { headers }).formData();
+    if (!form.get('file_id')) return route.abort();
+    const entry = { form };
+    uploads.set(request, entry);
+    // Send each POST once. Let the waiting upload fail on a broken response.
     try {
-      response = await route.fetch();
+      entry.response = await route.fetch();
     } catch {
-      // Fail the waiting request without printing Playwright's authorization headers.
       return route.abort();
     }
-    if (response.ok()) uploads.set(request, response);
-    await route.fulfill({ response });
+    await route.fulfill({ response: entry.response });
   });
 
   return runChecks({
     async empty(row) {
       assert.equal(await page.getByTestId('composer-materials-panel').count(), 0);
       assert.equal(await page.getByTestId('composer-attached-file').count(), 0);
+      // FileFormChat mounts the FileRow wrapper immediately before the composer.
+      const composer = page.getByTestId('pico-wb-home-composer');
+      const rowWithFiles = composer.locator(':scope > div + [data-testid="composer-one-row"]');
+      assert.equal(await rowWithFiles.count(), 0);
       row.step = 'paste';
       await home.focus();
       await home.evaluate(input => input.dispatchEvent(new ClipboardEvent('paste', {
@@ -136,7 +144,7 @@ export async function checkComposer(page, base, capture, errors = []) {
       assert.equal(await pressed(plan), 'false');
     },
     async uploads(row) {
-      row.step = 'agent';
+      row.step = 'first';
       await page.goto(base + '/c/new');
       await home.waitFor();
       const first = await upload(page, filesUrl, uploadName, uploads);
@@ -154,9 +162,33 @@ export async function checkComposer(page, base, capture, errors = []) {
       assert.equal(temporary.get('isTemporary'), 'true');
       assert.equal(temporary.has('conversationId'), false);
     },
+    async agent(row) {
+      row.step = '未覆盖';
+      const endpoints = await get(base + '/api/endpoints');
+      assert.ok(endpoints.agents);
+      const { data } = await get(base + '/api/agents?limit=1');
+      const id = data[0]?.id;
+      assert.ok(id);
+      await page.goto(base + '/c/new?agent_id=' + encodeURIComponent(id));
+      await home.waitFor();
+      row.step = 'agent_id';
+      const form = await upload(page, filesUrl, 'agent.log', uploads);
+      assert.deepEqual(form.getAll('agent_id'), [id]);
+    },
   }, capture, async () => {
     try {
-      const results = await Promise.allSettled(Array.from(uploads, entry => removeUpload(page, entry)));
+      if (!uploads.size) return;
+      // A navigation can already have removed some chips and their files.
+      const entries = [...uploads.values()];
+      const tempIds = new Set(entries.map(({ form }) => form.get('file_id')));
+      const ids = new Set(entries.map(entry => entry.fileId).filter(Boolean));
+      const ours = file => ids.has(file.file_id) || tempIds.has(file.temp_file_id);
+      const files = (await get(filesUrl)).filter(ours);
+      for (const file of files) ids.add(file.file_id);
+      const results = await Promise.allSettled(files.map(file =>
+        removeUpload(page, filesUrl, authorization, file)));
+      // The DELETE route can return success even when storage deletion failed.
+      assert.ok(!(await get(filesUrl)).some(ours));
       assert.ok(results.every(result => result.status === 'fulfilled'));
     } finally {
       await page.evaluate(value => {
@@ -170,5 +202,5 @@ export async function checkComposer(page, base, capture, errors = []) {
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   runLive(page => page.context().setDefaultTimeout(120_000), (page, base, out, token, errors) =>
-    checkComposer(page, base, filename => shot(page, path.join(out, filename), { allowSmall: true }), errors));
+    checkComposer(page, base, filename => shot(page, path.join(out, filename), { allowSmall: true }), errors, token));
 }

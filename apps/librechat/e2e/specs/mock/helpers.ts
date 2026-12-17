@@ -1,6 +1,3 @@
-import { randomUUID } from 'node:crypto';
-import { getE2EUser } from '../../setup/user';
-import { seedConversations } from './db';
 import { expect } from '@playwright/test';
 import type { Page, Response } from '@playwright/test';
 
@@ -93,16 +90,9 @@ export function mockReply(page: Page) {
   return messagesView(page).getByText(new RegExp(MOCK_REPLY_TEXT, 'i'));
 }
 
-// An unnamed chat copies the first message into the header and sidebar.
-// Give single-turn fixtures their own title before typing into the empty composer.
-export async function openEmptyMockChat(page: Page) {
-  const conversationId = randomUUID();
-  const { label: endpoint, model } = MOCK_ENDPOINTS[0];
-  await seedConversations(getE2EUser().email, [
-    { conversationId, title: 'Mock chat', updatedAt: new Date(), endpoint, model },
-  ]);
-  await page.goto('/c/' + conversationId);
-}
+// Keep the text checked in the bubble beyond Pico's 36-character title snippet.
+export const FIRST_TURN_PROMPT =
+  '今天要和同学们练习课堂上的礼貌问候，请按照下面的要求示范一次最简短的日常问候。只回一句：你好';
 
 /** Type a message, send it, and wait for the streamed `/api/agents` response. */
 export async function sendMessage(page: Page, text: string): Promise<Response> {
