@@ -19,6 +19,7 @@ export function loadPlaywright() {
     path.join(ROOT, 'apps', 'librechat', 'node_modules', 'playwright'),
     path.join(process.env.HOME || '', '.npm-global', 'lib', 'node_modules', 'playwright'),
     'playwright',
+    'playwright-core', // edu-core 的验收镜像只装 core，Chromium 由镜像提供。
   ];
   for (const c of candidates) {
     try {
