@@ -1,8 +1,10 @@
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
 import type { PicoArtifact } from '~/data-provider/pico/api';
-import { detectArtifactTypeFromFile, isCodeOnlyArtifact, languageForFilename } from '~/utils/artifacts';
-import { normalizeLanguage } from '~/utils/languages';
 import { stashPendingPreviewId } from '~/utils/picoOpenInPane';
+
+// A script launched by its interpreter is a command, not a path. Spaces alone
+// are normal in directory names, including the first one (`C++ 入门/`).
+const SCRIPT_RUNNER = /^(?:python3?|node|deno|bun|tsx|bash|sh|zsh|ruby|perl|php|Rscript)\s/;
 
 function findArtifact(text: string, byFilename: ReadonlyMap<string, PicoArtifact>) {
   const name = text.trim();
@@ -17,21 +19,11 @@ function findArtifact(text: string, byFilename: ReadonlyMap<string, PicoArtifact
   // 只检查目录部分，避免把命令或说明当作路径，文件名本身可以含空格和标点。
   const segments = name.split(/[\\/]/);
   const filename = segments.pop()!;
-  // An interpreter followed by its script is a command. A space alone is
-  // normal in a directory name, including the first directory.
-  const runner = /^(\S+)\s/.exec(segments[0])?.[1];
-  if (runner && isCodeOnlyArtifact(detectArtifactTypeFromFile({ filename }))) {
-    const language = languageForFilename(filename);
-    const alias = normalizeLanguage(runner);
-    if (runner === language || (alias && alias === normalizeLanguage(language))) {
-      return null;
-    }
-  }
   const invalidPath = segments.some(
     (part, i) =>
       (i > 0 && !part) ||
       byFilename.has(part.toLowerCase()) ||
-      (i === 0 && /^(?:请查看|已生成)\s|：/.test(part)) ||
+      (i === 0 && (SCRIPT_RUNNER.test(part) || /^(?:请查看|已生成)\s|：/.test(part))) ||
       // A preceding filename can be absent from this conversation.
       /[^.]\.[a-z][a-z0-9]*$/i.test(part),
   );

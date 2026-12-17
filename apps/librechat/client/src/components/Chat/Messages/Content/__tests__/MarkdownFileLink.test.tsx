@@ -194,6 +194,8 @@ describe('Markdown file links (#1612)', () => {
     ['Lesson plans/课表.xlsx', '课表.xlsx'],
     ['Lesson Plans/单元教案.docx', '单元教案.docx'],
     ['Unit 1/一、二年级/课表.xlsx', '课表.xlsx'],
+    ['C++ 入门/hello.cpp', 'hello.cpp'],
+    ['C 语言/hello.c', 'hello.c'],
     ['/workspace/outputs/期中考试通知.docx', '期中考试通知.docx'],
     ['一、二年级课表.xlsx', '一、二年级课表.xlsx'],
     ['outputs/一、二年级课表.XLSX', '一、二年级课表.xlsx'],
@@ -314,6 +316,7 @@ describe('Markdown file links (#1612)', () => {
     ['python', 'grade_stats.py'],
     ['bash', 'run.sh'],
     ['node', 'generate.js'],
+    ['sh', 'run.sh'],
   ])('keeps %s script invocations selectable as ordinary code', (runner, filename) => {
     const command = runner + ' scripts/' + filename;
     renderMarkdown(
