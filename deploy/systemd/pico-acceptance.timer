@@ -1,0 +1,12 @@
+# ECS 安装命令见同目录 pico-acceptance.service 文件头。
+[Unit]
+Description=Pico daily acceptance at 08:00 host time
+
+[Timer]
+# 本机 08:00（北京 00:00），错过不补跑。edu-core 10:30 才起排。
+OnCalendar=*-*-* 08:00:00
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target
