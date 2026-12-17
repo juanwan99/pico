@@ -24,22 +24,18 @@ const narrowWidth = 900;
 const fileButton = 'button[data-testid="pico-artifact-file-link"]';
 const createPrompt = `请实际制作并交付两个简短的 Word 文件，分别是 ${lesson}（写一句分数教学目标）和${practice}（写一道分数练习题）。每份正文至少 30 字。回复中请写「已做好 **${lesson}** 和 \`${practice}\`」，再用粗体写一个未制作的文件名、用行内代码写一个代码片段作对照。`;
 
+// The runner delivers from /workspace/outputs/. Keep all directories below that root.
+function outputPath(value) {
+  return value.trim().toLowerCase().replaceAll('\\', '/').replace(/^(?:\/workspace\/)?outputs\//, '');
+}
+
 export function checkButtons(nodes, byFilename) {
   return nodes.filter(node => node.button).map(({ text }) => {
-    const label = text.trim();
-    const name = normalizeArtifactLinkName(label);
-    assert.ok(byFilename.has(name));
-    if (label.toLowerCase() !== name) {
-      // Match PicoArtifactLinkContext's path rules without rejecting spaces inside directories.
-      const dirs = label.split(/[\\/]/).slice(0, -1);
-      assert.doesNotMatch(label, /[\r\n]|\s[\\/]|[\\/]\s/);
-      assert.doesNotMatch(dirs[0],
-        /^(?:请查看|已生成|python3?|node|deno|bun|tsx|bash|sh|zsh|ruby|perl|php|Rscript)\s|：/);
-      for (const [index, dir] of dirs.entries()) {
-        assert.ok(dir || index === 0);
-        assert.ok(!byFilename.has(dir.toLowerCase()));
-        assert.doesNotMatch(dir, /[^.]\.[a-z][a-z0-9]*$/i);
-      }
+    const name = normalizeArtifactLinkName(text);
+    const file = byFilename.get(name);
+    assert.ok(file);
+    if (text.trim().toLowerCase() !== name) {
+      assert.equal(outputPath(text), outputPath(file.user_label || file.title));
     }
     return name;
   });

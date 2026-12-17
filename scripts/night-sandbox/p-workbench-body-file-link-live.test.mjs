@@ -14,18 +14,33 @@ const files = conversationFiles([], [
   { id: 'summary', title: '回复摘要', kind: 'doc' },
 ]).byFilename;
 
-test('match filenames and paths with spaces, punctuation and both path separators', () => {
+test('match a delivered filename or its relative or absolute output path', () => {
   assert.deepEqual(checkButtons([
     button(' 单元教案.DOCX '),
-    button('outputs/Unit 1/单元教案.docx'),
-    button('outputs\\一、二年级\\课堂练习.Docx'),
-    button('lesson plans/单元教案.docx'),
+    button('outputs/单元教案.docx'),
     button('/workspace/outputs/课堂练习.docx'),
     plain('旧版教案.docx'), plain('print()'),
-  ], files), ['单元教案.docx', '单元教案.docx', '课堂练习.docx', '单元教案.docx', '课堂练习.docx']);
+  ], files), ['单元教案.docx', '单元教案.docx', '课堂练习.docx']);
+});
+
+test('match directories with spaces or punctuation only for the delivered path', () => {
+  const nested = conversationFiles([], [
+    { id: 'lesson', title: 'Unit 1/单元教案.docx' },
+    { id: 'practice', user_label: '一、二年级/课堂练习.docx' },
+    { id: 'sheet', title: 'lesson plans/课表.xlsx' },
+  ]).byFilename;
+  assert.deepEqual(checkButtons([
+    button('outputs/Unit 1/单元教案.docx'),
+    button('outputs\\一、二年级\\课堂练习.Docx'),
+    button('lesson plans/课表.xlsx'),
+    button('课表.xlsx'),
+  ], nested), ['单元教案.docx', '课堂练习.docx', '课表.xlsx', '课表.xlsx']);
+  assert.throws(() => checkButtons([button('outputs/Unit 2/单元教案.docx')], nested),
+    assert.AssertionError);
 });
 
 for (const text of [
+  '已保存到 outputs/单元教案.docx', 'open outputs/单元教案.docx',
   '已生成 outputs/单元教案.docx', '请查看 outputs\\课堂练习.docx', '文档：outputs/单元教案.docx',
   'python outputs/单元教案.docx', 'sh scripts/课堂练习.docx',
   '课堂练习.docx/单元教案.docx', '旧版.docx / 单元教案.docx',
@@ -81,6 +96,8 @@ test('code toolbar controls are ignored but wrapped bold and inline code are che
     '<span role="button"><code>print()</code></span>',
     '<button>已生成 <strong>outputs/单元教案.docx</strong></button>',
     '<span role="button">python <code>outputs/课堂练习.docx</code></span>',
+    '<button data-testid="pico-artifact-file-link">已保存到 outputs/单元教案.docx</button>',
+    '<button>open <code>outputs/单元教案.docx</code></button>',
   ]) {
     await render(extra);
     const nodes = await readBody(page);
