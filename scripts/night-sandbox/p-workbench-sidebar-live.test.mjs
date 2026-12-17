@@ -1,0 +1,192 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import test from 'node:test';
+import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
+import { loadPlaywright } from './lib.mjs';
+import { prepareCleanupWith, runChecks } from './p-workbench-ui-live.mjs';
+import {
+  checkRows, createdProjectId, deleteProjects, directories, doubleEmpty, projectRows, syncFailure, unmount,
+} from './p-workbench-sidebar-live.mjs';
+
+const script = new URL('./p-workbench-sidebar-live.mjs', import.meta.url);
+const base = 'https://example.invalid';
+const cli = (args, env = {}) => spawnSync(process.execPath, [fileURLToPath(script), ...args], {
+  encoding: 'utf8', env,
+});
+
+test('live entry uses drill-only options and never prints the password', () => {
+  const help = cli(['--help']);
+  assert.equal(help.status, 0);
+  assert.match(help.stdout, /--base-url.*--edu-login.*--edu-school.*--out/);
+  const args = (login, school) => ['--base-url', base, '--edu-login', login, '--edu-school', school];
+  const missing = cli(args('drill.t701', DRILL_SCHOOL_ID));
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /ACCEPT_PASSWORD_DRILL_T701/);
+  for (const bad of [args('teacher', DRILL_SCHOOL_ID), args('drill.t701', 'other')]) {
+    const result = cli(bad, { EDU_ACCEPT_PASSWORD: 'private-value' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /演练校/);
+    assert.doesNotMatch(result.stdout + result.stderr, /private-value/);
+  }
+});
+
+test('daily and manual entries use the same drill command', () => {
+  const read = file => readFileSync(new URL(file, import.meta.url), 'utf8');
+  const daily = read('../acceptance-daily.txt').split('\n');
+  const commands = daily.filter(line => line.startsWith('p-workbench-sidebar-live · '));
+  assert.equal(commands.length, 1);
+  const [name, card, command] = commands[0].split(' · ');
+  assert.equal(card, '#1685');
+  assert.equal(command, daily.find(line => line.startsWith('p-workbench-ui-live · '))
+    .split(' · ')[2].replace('p-workbench-ui-live', name));
+  assert.ok(read('../../AGENTS.md').includes(command.replace(' --out /out', '')));
+});
+
+test('cleanup uses only matching creation receipts and tries both deletes after failure', async () => {
+  const ids = new Set();
+  const add = (status, name, _id) => ids.add(createdProjectId('mine', status, { name, _id }));
+  assert.throws(() => add(200, 'mine', 'from-list'));
+  assert.throws(() => add(201, 'old', 'existing'));
+  assert.throws(() => add(201, 'mine', undefined));
+  const deleted = [];
+  const request = { async delete(url) {
+    deleted.push(url);
+    return { ok: () => !url.endsWith('/first'), json: () => ({ deletedCount: 1 }) };
+  } };
+  await deleteProjects(request, base, {}, ids);
+  assert.deepEqual(deleted, []);
+  add(201, 'mine', 'first');
+  add(201, 'mine', 'second');
+  await assert.rejects(deleteProjects(request, base, {}, ids));
+  assert.deepEqual(deleted, ['first', 'second'].map(id => base + '/api/projects/' + id));
+  request.delete = async () => ({ ok: () => true, json: () => ({ deletedCount: 0 }) });
+  await assert.rejects(deleteProjects(request, base, {}, ids));
+});
+
+test('project ordering checks both fixtures, single hit and the entire empty result', () => {
+  const pair = ['Z-run', 'A-run'];
+  checkRows(['old', 'Z-run', 'A-run'], pair, pair);
+  checkRows(['A-run', 'old', 'Z-run'], pair, pair.toReversed());
+  for (const rows of [[], ['Z-run'], pair.toReversed(), [...pair, 'Z-run']]) {
+    assert.throws(() => checkRows(rows, pair, pair));
+  }
+  checkRows(['Z-run'], pair, ['Z-run']);
+  checkRows([], pair, []);
+  assert.throws(() => checkRows(['old', 'Z-run'], pair, ['Z-run']));
+  assert.throws(() => checkRows(['old'], pair, []));
+});
+
+let browser;
+test.after(async () => (await browser)?.close());
+async function localPage(t, html) {
+  browser ??= loadPlaywright().chromium.launch({
+    executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
+  });
+  const page = await (await browser).newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(3000);
+  await page.route('**/*', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body: html }));
+  await page.goto(base + '/c/new');
+  return page;
+}
+
+test('cleanup shares refreshed browser auth even if only one create succeeded', async t => {
+  const page = await localPage(t, '<main></main>');
+  const calls = [];
+  const request = { delete: async (url, { headers }) => {
+    calls.push([url, headers.authorization]);
+    return { ok: () => true, json: () => ({ deletedCount: 1 }) };
+  } };
+  const ids = new Set();
+  const cleanup = prepareCleanupWith(page, base, 'initial', ids, deleteProjects);
+  await page.route('**/api/auth/refresh', route => route.fulfill({ json: { token: 'current' } }));
+  await page.evaluate(() => fetch('/api/auth/refresh', { method: 'POST' }).then(r => r.json()));
+  t.mock.method(page.request, 'delete', request.delete);
+  const report = await runChecks({ projects() { ids.add('one'); throw Error('second failed'); } },
+    () => {}, cleanup);
+  assert.equal(report.exitCode, 1);
+  assert.equal(report.cleanup, 'PASS');
+  assert.deepEqual(calls, [[base + '/api/projects/one', 'Bearer current']]);
+});
+
+test('two round trips show the active directory and reject a wrong school URL', async t => {
+  const page = await localPage(t, `
+    <button data-testid="nav-files" onclick="rail.innerHTML=files.innerHTML">我的文件</button>
+    <button data-testid="nav-school" onclick="rail.innerHTML=school.innerHTML">学校材料</button>
+    <div id="rail"></div>
+    <template id="files"><div data-testid="sidebar-files-directory"><div data-testid="my-files-tree">
+      <button data-testid="my-files-root">我的文件</button></div></div></template>
+    <template id="school"><div data-testid="sidebar-school-directory"><div data-testid="school-files-directory">
+      <p>还没有有权的场</p></div></div></template>`);
+  const states = [];
+  await directories(page, base, async () => states.push(await page.locator('#rail').innerText()));
+  assert.deepEqual(states, ['我的文件', '还没有有权的场', '我的文件', '还没有有权的场']);
+  await page.getByTestId('nav-school').evaluate(el =>
+    el.addEventListener('click', () => history.pushState({}, '', '/search')));
+  await assert.rejects(directories(page, base, () => {}));
+});
+
+test('both empty endpoints must be exercised, CTA opens and both sections toggle', async t => {
+  const page = await localPage(t, `<div data-testid="sidebar-task-history">
+    <button aria-expanded="false" onclick="toggle(this,create)">项目夹</button>
+    <button aria-label="新建项目"></button>
+    <button hidden id="create" onclick="dialog.showModal()">新建项目</button>
+    <button aria-expanded="true" onclick="toggle(this,list)">未分组</button>
+    <div id="list" style="height:100px" class="ReactVirtualized__List"></div></div>
+    <dialog id="dialog"><label>项目名称<input></label></dialog>
+    <script>
+      function toggle(button, body) { body.hidden = !body.hidden; button.ariaExpanded = String(!body.hidden); }
+      if (sessionStorage.test) {
+        fetch('/api/projects?sortBy=lastConversationAt&sortDirection=desc&limit=25');
+        fetch('/api/convos?projectId=unassigned');
+      }
+    </script>`);
+  await page.evaluate(() => sessionStorage.test = 'run');
+  await doubleEmpty(page, base);
+  assert.equal(await page.getByRole('dialog').isVisible(), false);
+});
+
+for (const extra of ['none', 'other console', 'rejection', 'prevented rejection', 'late error']) {
+  test('focus 500 and delayed response after unmount, ' + extra, async t => {
+    const page = await localPage(t, `<div data-testid="sidebar-task-history">
+      <button>项目夹</button><button>未分组</button></div>
+      <script>
+        addEventListener('focus', async () => {
+          const r = await fetch('/api/pico/task-conversations/sync', {method:'POST'});
+          const result = await r.json();
+          if (!r.ok) {
+            console.error('Pico task conversation sync failed', new Error(result.message));
+            if (window.extra === 'other console') console.error('another error');
+            if (window.extra === 'prevented rejection') {
+              addEventListener('unhandledrejection', event => event.preventDefault());
+            }
+            if (window.extra.includes('rejection')) Promise.reject(Error('rejected'));
+          } else {
+            window.finished = document.querySelector('[data-testid=sidebar-task-history]') === null;
+            if (window.extra === 'late error') console.error('late error');
+          }
+        });
+        addEventListener('popstate', () => document.body.innerHTML = '<h1>已离开</h1>');
+      </script>`);
+    await page.evaluate(value => window.extra = value, extra);
+    const errors = [];
+    page.on('console', msg => { if (msg.type() === 'error') errors.push('console'); });
+    page.on('pageerror', () => errors.push('pageerror'));
+    const report = await runChecks({
+      failure: () => syncFailure(page, base, errors),
+      unmount: () => unmount(page, base),
+    }, () => page.screenshot(), undefined, errors);
+    assert.equal(await page.evaluate(() => window.finished), true);
+    assert.equal(report.exitCode, extra === 'none' ? 0 : 1);
+  });
+}
+
+test('a project menu also has aria-expanded but does not count as a filter hit', async t => {
+  const page = await localPage(t, `<ul><li><div>
+    <button aria-expanded="false" aria-label="项目名"><span>项目名</span></button>
+    <div><button aria-expanded="false" aria-haspopup="menu" aria-label="更多选项"></button></div>
+  </div></li></ul>`);
+  assert.deepEqual(await projectRows(page).allInnerTexts(), ['项目名']);
+});
