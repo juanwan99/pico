@@ -241,6 +241,8 @@ async function main() {
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
     });
     const page = await browser.newPage({ viewport: { width: 1440, height: 960 }, locale: 'zh-CN' });
+    // Edu SSO to the first session refresh can take ~50 s from an overseas runner; same as p-workbench-i18n.
+    page.setDefaultTimeout(120_000);
     stage = 'login';
     const token = await loginWithEdu(page, base, edu);
     stage = 'checks';
