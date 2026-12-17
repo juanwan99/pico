@@ -48,6 +48,16 @@ function declarations(rule) {
     .map(node => node.prop + ':' + node.value + (node.important ? '!important' : ''));
 }
 
+function missingDeclarations(actual, expected) {
+  let start = 0;
+  return expected.filter(property => {
+    const position = actual.indexOf(property, start);
+    if (position < 0) return true;
+    start = position + 1;
+    return false;
+  });
+}
+
 function scope(rule) {
   const parents = [];
   for (let node = rule.parent; node.type === 'atrule'; node = node.parent) {
@@ -74,20 +84,23 @@ export function checkCascade(css, expected) {
     const properties = declarations(rule);
     count += properties.length;
     const context = scope(rule);
-    const index = rules.findIndex((actual, i) => i >= next &&
-      actual.selector === rule.selector && scope(actual) === context);
-    if (index < 0) {
+    // A partial match can explain missing declarations, but must not consume a rule.
+    let missing = properties;
+    for (let i = next; i < rules.length; i++) {
+      const actual = rules[i];
+      if (actual.selector !== rule.selector || scope(actual) !== context) continue;
+      const absent = missingDeclarations(declarations(actual), properties);
+      if (absent.length < missing.length) missing = absent;
+      if (!absent.length) {
+        next = i + 1;
+        break;
+      }
+    }
+    if (missing.length === properties.length) {
       const label = [context, rule.selector].filter(Boolean).join(' ');
       errors.push(`Missing or misplaced ${label} { ${properties.join('; ')} }`);
-      continue;
-    }
-    next = index + 1;
-    const actual = declarations(rules[index]);
-    let start = 0;
-    for (const property of properties) {
-      const position = actual.indexOf(property, start);
-      if (position < 0) errors.push(`Missing ${rule.selector} { ${property} }`);
-      else start = position + 1;
+    } else {
+      for (const property of missing) errors.push(`Missing ${rule.selector} { ${property} }`);
     }
   }
   if (errors.length) throw new Error(errors.join('\n'));

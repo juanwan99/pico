@@ -95,14 +95,19 @@ test('a failed CSS request cannot pass even with a valid response body', async t
   await assert.rejects(run(t, css, 404), { code: 1, stderr: /CSS.*404/ });
 });
 
-test('removing each normalized Pico rule individually names the missing selector', async () => {
+test('a same-scope upstream :root before the Pico tokens cannot mask a complete match', async () => {
+  const expected = await picoRules();
+  assert.doesNotThrow(() => checkCascade(':root{color:inherit}' + css, expected));
+});
+
+test('removing each normalized Pico rule reports only the missing selector', async () => {
   const expected = await picoRules();
   assert.equal(expected.length, rules.length);
   for (const rule of rules) {
     const missing = css.replace(rule.toString(), '');
     assert.notEqual(missing, css, rule.selector);
     assert.throws(() => checkCascade(missing, expected),
-      error => error.message.includes(rule.selector), rule.selector);
+      error => error.message.split('\n').every(line => line.includes(rule.selector)), rule.selector);
   }
 });
 
