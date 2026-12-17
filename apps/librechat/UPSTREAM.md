@@ -13,7 +13,7 @@ This ledger records every Pico modification to upstream LibreChat files, the cal
 ## Batch 1a-①: Composer & Input (`#1670`, Refs `#1669`)
 
 Scope paths checked against `19be8f60`:
-`client/src/components/Chat/Input/`, `client/src/hooks/Input/`, `client/src/hooks/Files/`, `client/src/utils/files.ts`, `client/src/utils/index.ts`.
+`client/src/components/Chat/Input/`, `client/src/hooks/Input/`, `client/src/hooks/Files/`, `client/src/hooks/useNewConvo.ts`, `client/src/utils/files.ts`, `client/src/utils/index.ts`.
 
 ### 1. Upstream files retaining Pico call sites
 
@@ -21,6 +21,9 @@ Scope paths checked against `19be8f60`:
 | --- | --- | --- | --- |
 | `client/src/components/Chat/Input/ChatForm.tsx` | Calls `usePicoComposer(...)`, renders `<PicoComposerToolbar>` slot, keeps one-row composer layout (`data-testid="composer-one-row"`), removes `BadgeRow` / `AudioRecorder` / `TokenUsage` (see config audit below), forwards `conversation?.pico_plan` and `stableSetConversation` in `ChatFormWrapper`. | `client/src/hooks/Pico/usePicoComposer.ts`, `client/src/components/Chat/Input/ComposerPlusMenu.tsx` | `client/src/components/Chat/Input/ChatForm.tsx` (check `packages/chat` split during 1b) |
 | `client/src/hooks/Input/useTextarea.ts` | Replaces inline `handlePaste` + document capture listener with single `usePicoPaste(...)` call. | `client/src/hooks/Pico/usePicoPaste.ts` | `client/src/hooks/Input/useTextarea.ts` |
+| `client/src/hooks/Input/useAutoSave.ts` | Scopes pending text to the conversation or first request and uses stream status and run completion to restore drafts across navigation (#1713). | In place | `client/src/hooks/Input/useAutoSave.ts` — reconcile text ownership with upstream’s per-pane `getPendingDraftId(index)` and keep file drafts separate. |
+| `client/src/hooks/Input/useAutoSave.spec.ts` | Covers continue, queue reset, reconnect, simultaneous tabs and first-turn draft handoff (#1713). | `client/src/hooks/Input/useAutoSave.ts` | `client/src/hooks/Input/useAutoSave.spec.ts` — retain these cases alongside upstream’s side-by-side pending draft tests. |
+| `client/src/hooks/useNewConvo.ts` | Calls `discardPendingConvo()` when a new conversation clears attachments (#1713). | `client/src/utils/picoPendingConvo.ts` | `client/src/hooks/useNewConvo.ts` — keep the reset in `createNewConvo` before `setFiles(new Map())`. |
 | `client/src/hooks/Files/useFileHandling.ts` | `useFileHandlingCore` accepts the Pico adapter for upload metadata, initial filenames and agent progress. The default `useFileHandling` keeps upstream behavior. `useFileHandlingNoChatContext` and `usePicoFileHandling` opt in (#1728). | `client/src/hooks/Pico/picoFileHandling.ts`, `client/src/utils/picoUploadForm.ts`, `client/src/utils/picoPendingConvo.ts` | `client/src/hooks/Files/useFileHandling.ts` |
 | `client/src/hooks/Files/useFileUploadRouter.ts` | Calls `usePicoFileHandling()` for paste, drag-and-drop and modal uploads (#1728). | `client/src/hooks/Pico/picoFileHandling.ts` | `client/src/hooks/Files/useFileUploadRouter.ts` |
 | `client/src/hooks/Files/useDragHelpers.ts` | Replaces `options.length === 0 / 1` branch with `resolveUploadRoute(item.files, options)` (unchanged in 1a-①; already a thin call site). | `client/src/utils/picoUploadRoute.ts` | `client/src/hooks/Files/useDragHelpers.ts` |
@@ -227,7 +230,7 @@ Batch coverage: 21/21 upstream files (4 style/build entry + 17 routing/Auth/Endp
 Scope paths checked against `19be8f60`:
 `client/src/hooks/Messages/`, `client/src/hooks/SSE/`, `client/src/components/Chat/Messages/`, `client/src/components/Messages/`, `client/src/components/Chat/PaneChatDock.tsx`, `client/src/hooks/Endpoint/Icons.tsx`, `client/src/hooks/Endpoint/UnknownIcon.tsx`.
 
-Batch coverage: 24/24 unique upstream files, missing 0 (6 upstream tests restored to `0/0`; 4 primary source files collapsed; 14 thin call sites retained in place). Note: the `#1686` summary says 23 upstream files, but its table enumerates 10 + 14 thin call sites = 24 distinct files (`git diff --numstat 19be8f60 6994de56` at card snapshot = `+579/-307`); all 24 are covered below.
+Batch coverage: 24/24 unique upstream files, missing 0 (6 upstream tests restored to `0/0`; 4 primary source files collapsed; 14 thin call sites retained in place). Note: the `#1686` summary says 23 upstream files, but its table enumerates 10 + 14 thin call sites = 24 distinct files (`git diff --numstat 19be8f60 6994de56` at card snapshot = `+579/-307`); all 24 are covered below. The two later #1612 entries are additional to that snapshot.
 
 ### 1. Upstream files retaining Pico call sites
 
@@ -242,6 +245,8 @@ Batch coverage: 24/24 unique upstream files, missing 0 (6 upstream tests restore
 
 | Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
 | --- | --- | --- | --- |
+| `client/src/Providers/index.ts` | Re-exports the artifact link context, provider and hook (#1612). | `client/src/Providers/PicoArtifactLinkContext.tsx` | `client/src/Providers/index.ts` — retain the context export. |
+| `client/src/components/Chat/Messages/Content/MarkdownComponents.tsx` | Makes matching filenames in assistant inline code and bold text open the latest file in the result panel. Disables artifact links inside anchors (#1612). | `client/src/Providers/PicoArtifactLinkContext.tsx`, `client/src/components/ui/pico-icons` | `client/src/components/Chat/Messages/Content/MarkdownComponents.tsx` — retain the assistant code and strong renderers and the anchor boundary. |
 | `client/src/components/Chat/Messages/HoverButtons.tsx` | Keeps copy + user-edit buttons on normal messages and the error-message retry branch (`error === true` → `regenerateEnabled` regenerate button); removes voice, fork, feedback, normal-message regenerate and continue controls (`+4/-113`). | — (in place) | Moved/removed in v0.8.9 — re-apply slim button set and keep the error-message regenerate retry branch. |
 | `client/src/components/Chat/Messages/Content/ContentParts.tsx` | Renders `PicoThinkingChain` (`collectThinkText`), skips `THINK` parts in the product column, and shows the chain for the latest turn (`+20/-4`). | `client/src/components/Chat/Messages/PicoThinkingChain.tsx`, `client/src/utils/picoThinking.ts` | Moved/removed in v0.8.9 — re-apply thinking-chain slot and THINK filtering. |
 | `client/src/components/Chat/Messages/Content/MessageContent.tsx` | Filters user-visible text through `stripPicoControlMarkers` (`isCreatedByUser` only) before rendering Markdown/MarkdownLite/plain text, so Pico ledger/workspace control markers never show in user bubbles. | `client/src/utils/picoControlMarkers.ts` | Moved/removed in v0.8.9 — re-apply user-message control-marker filtering in the replacement renderer. |
@@ -284,7 +289,7 @@ Batch coverage: 24/24 unique upstream files, missing 0 (6 upstream tests restore
 Scope paths checked against `19be8f60`:
 `api/`, `packages/`, `e2e/specs/mock/conversation-management.spec.ts`, `.env.example`, `package.json`, `client/package.json`.
 
-Batch coverage: 31/31 upstream files (11 `api/` + 16 `packages/` + 4 root/E2E). Runtime behavior unchanged.
+Including the two endpoint files from #1747, this section covers 33 upstream files (11 `api/` + 18 `packages/` + 4 root/E2E).
 
 ### 1. Upstream files restored to `19be8f60` verbatim (`0/0` diff)
 
@@ -312,6 +317,8 @@ Batch coverage: 31/31 upstream files (11 `api/` + 16 `packages/` + 4 root/E2E). 
 | `api/server/utils/fallback.js` | Expands static-asset extension list to document/archive/media suffixes so stale attachment URLs 404 instead of returning SPA `index.html`. | — (in place) | `api/server/utils/fallback.js` — preserve the extended 404 extension list. |
 | `packages/api/src/utils/env.ts` | Imports `picoMembershipFields` / `replacePicoMembershipPlaceholder` and re-exports `picoMembershipFromUser` for compatibility; `createSafeUser` keeps validated `eduId`/`eduSchoolId`, `processSingleValue` resolves `{{PICO_MEMBERSHIP_ID}}` (`+18/-4`). | `packages/api/src/utils/picoMembership.ts` | `packages/api/src/utils/env.ts` — keep the re-export and safe-user/placeholder hooks. |
 | `packages/api/src/endpoints/openai/llm.ts` | Strips `pico_plan` from constructor options and forwards it only through `modelKwargs` when `true` (`+11/-1`). | — (in place) | `packages/api/src/endpoints/openai/llm.ts` — keep `pico_plan` as extra-body model kwarg. |
+| `packages/api/src/endpoints/config/endpoints.ts` | Copies the effective boolean `titleConvo` into each request’s endpoint entries so `shouldFetchTitle` can skip disabled title generation (#1747). | In place, consumed by `client/src/hooks/SSE/useEventHandlers.ts` | `packages/api/src/endpoints/config/endpoints.ts` — preserve `endpoints.all` precedence over custom or built-in settings before `orderEndpointsConfig`. |
+| `packages/api/src/endpoints/config/endpoints.spec.ts` | Tests `titleConvo` precedence, omission, custom endpoints and isolation across requests (#1747). | `packages/api/src/endpoints/config/endpoints.ts` | `packages/api/src/endpoints/config/endpoints.spec.ts` — retain the cases in the `getEndpointsConfig` suite. |
 | `packages/api/src/utils/files.ts` | Adds Chinese Pico ledger error phrases to `USER_FACING_UPLOAD_ERRORS` (`+4/-0`). | `api/server/services/Files/picoOfficeIngest.js` (message producer) | `packages/api/src/utils/files.ts` — keep Pico ledger error phrases user-facing. |
 | `packages/data-provider/src/createPayload.ts` | Imports `picoSkillMarker` from `./picoSkillMarker` and prepends the marker to string payload text (`+5/-0`); 19-line helper moved out. | `packages/data-provider/src/picoSkillMarker.ts` | `packages/data-provider/src/createPayload.ts` — keep the marker import and prepend call. |
 | `packages/data-provider/src/config.ts` | Adds `'pico'` to `visionModels` (`+1/-0`). | — (in place) | `packages/data-provider/src/config.ts` — keep `pico` recognized as vision model. |

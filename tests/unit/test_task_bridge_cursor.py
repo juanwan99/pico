@@ -135,6 +135,8 @@ def test_tasks_pagination_same_timestamp_and_cursor_isolation(client):
     asyncio.run(seed())
     p1 = client.get("/v1/tasks", params={"limit": 2}, headers=owner).json()
     assert [t["id"] for t in p1["tasks"]] == ["t-c", "t-b"] and p1["has_more"] is True
+    assert all(t["latest_run"] is None for t in p1["tasks"])
+    assert client.get("/v1/tasks", headers=_headers(member="teacher-c")).json()["tasks"] == []
     assert p1["next_before"] == "t-b"
     p2 = client.get("/v1/tasks", params={"limit": 2, "before": p1["next_before"]}, headers=owner).json()
     assert [t["id"] for t in p2["tasks"]] == ["t-a"] and p2["has_more"] is False
@@ -155,11 +157,23 @@ def test_tasks_pagination_same_timestamp_and_cursor_isolation(client):
     asyncio.run(check_legacy())
 
 
-@pytest.mark.parametrize("count", [1, 60])
-def test_task_summaries_batch_failure_codes_from_status_events(client, count):
+@pytest.mark.parametrize("count", [1, 95])
+def test_task_summaries_batch_codes_from_status_events(client, count):
+    mixed = {
+        "paused": ("succeeded", "wall.stop"),
+        "done": ("succeeded", None),
+        "active": ("running", None),
+        "stopped": ("cancelled", None),
+    }
+
     async def seed():
         async with session_factory()() as s:
             s.add(_task("no-run", source="mobile"))
+            for tid, (status, _) in mixed.items():
+                s.add_all([
+                    _task(tid, source="mobile"),
+                    RunRow(id=f"run-{tid}", task_id=tid, status=status),
+                ])
             for i in range(count):
                 s.add_all([
                     _task(f"task-{i}", source="mobile", conversation_id="cuts"),
@@ -172,6 +186,14 @@ def test_task_summaries_batch_failure_codes_from_status_events(client, count):
                 RunRow(id="school-run", task_id="school-b", status="failed"),
             ])
             await s.commit()
+            await append_event(s, "run-done", "run.status", {
+                "status": "succeeded", "code": "spend.stop",
+            })
+            for tid, (status, code) in mixed.items():
+                payload = {"status": status}
+                if code:
+                    payload["code"] = code
+                await append_event(s, f"run-{tid}", "run.status", payload)
             for i in range(count):
                 await append_event(s, f"run-{i}", "run.status", {"status": "running"})
                 await append_event(s, f"run-{i}", "run.status", {
@@ -197,7 +219,8 @@ def test_task_summaries_batch_failure_codes_from_status_events(client, count):
         event.remove(db._engine.sync_engine, "before_cursor_execute", capture)
     assert response.status_code == 200
     rows = response.json()["tasks"]
-    assert {t["id"] for t in rows} == {"no-run", *(f"task-{i}" for i in range(count))}
+    assert len([sql for sql in statements if "FROM events" in sql]) == 1
+    assert {t["id"] for t in rows} == {"no-run", *mixed, *(f"task-{i}" for i in range(count))}
     for task in rows:
         summary = task["latest_run"]
         if task["id"] == "no-run":
@@ -207,10 +230,11 @@ def test_task_summaries_batch_failure_codes_from_status_events(client, count):
             "id", "status", "cancel_requested", "model", "error", "user_message",
             "created_at", "started_at", "ended_at", "code",
         }
-        assert summary["code"] == "output.truncated"
+        assert (summary["status"], summary["code"]) == mixed.get(
+            task["id"], ("failed", "output.truncated")
+        )
         assert "半截正文" not in json.dumps(summary, ensure_ascii=False)
         assert "私有问题" not in json.dumps(summary, ensure_ascii=False)
-    assert len([sql for sql in statements if "FROM events" in sql]) == 1
     for headers, tid, code in (
         (_headers(member="teacher-b"), "other", "true_pi.stream_closed"),
         (_headers(school="school-b"), "school-b", "true_pi.stream_closed"),
@@ -224,6 +248,7 @@ def test_task_summaries_batch_failure_codes_from_status_events(client, count):
 
 @pytest.mark.parametrize("status,code", [
     ("failed", None), ("failed", "true_pi.stream_closed"), ("succeeded", None),
+    ("succeeded", "wall.stop"), ("succeeded", "spend.stop"), ("succeeded", "output.truncated"),
 ])
 def test_task_summary_code_uses_latest_run_not_old_retry_or_error_text(client, status, code):
     async def seed():
@@ -239,7 +264,9 @@ def test_task_summary_code_uses_latest_run_not_old_retry_or_error_text(client, s
                 "status": "failed", "code": "output.truncated",
             })
             if code:
+                await append_event(s, "new", "run.status", {"status": "running"})
                 await append_event(s, "new", "run.status", {"status": status, "code": code})
+                await append_event(s, "new", "message.final", {"text": "正文"})
 
     asyncio.run(seed())
     summary = client.get("/v1/tasks", headers=_headers()).json()["tasks"][0]["latest_run"]

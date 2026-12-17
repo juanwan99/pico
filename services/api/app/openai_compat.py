@@ -2496,6 +2496,8 @@ async def chat_completions(
         if use_direct:
             from pico_orchestrator.provider import stream_chat
 
+            from app.run_service import _track_inflight
+
             direct_usage: dict[str, Any] = {}
             direct_finish: dict[str, Any] = {}
 
@@ -2563,6 +2565,7 @@ async def chat_completions(
             # the scope only needs to wrap this call, not the later await.
             with personal_provider_scope(personal_cfg):
                 work = asyncio.create_task(_direct_reply())
+            _track_inflight(work)
             if replay_key is not None:
                 json_only_replay.track(replay_key, work)
             if await _client_gone_first(request, work, run_id, keep=replay_key is not None):
