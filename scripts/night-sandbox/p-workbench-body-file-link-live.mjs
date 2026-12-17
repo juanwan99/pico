@@ -33,7 +33,7 @@ const many = Array.from({ length: 60 }, (_, i) =>
 // Every name must be a button within one ledger poll (LIVE_POLL_MS = 2000 in usePicoTaskLedger),
 // counted from the later of the two rewritten responses, so network time is excluded.
 const RENDER_LIMIT_MS = 2000;
-const createPrompt = `请实际制作并交付两个简短的 Word 文件，分别是 ${lesson}（写一句分数教学目标）和${practice}（写一道分数练习题）。每份正文至少 30 字。回复中请写「已做好 **${lesson}** 和 \`${practice}\`」，再用粗体写一个未制作的文件名、用行内代码写一个代码片段作对照。`;
+const createPrompt = `请实际制作并交付两个简短的 Word 文件，分别是 ${lesson}（写一句分数教学目标）和${practice}（写一道分数练习题）。每份正文至少 30 字。回复中请写「已做好 **${lesson}** 和 \`${practice}\`」（文件名不要加链接），再用粗体写一个未制作的文件名、用行内代码写一个代码片段作对照。`;
 
 // The runner delivers from /workspace/outputs/. Keep all directories below that root.
 function outputPath(value) {
