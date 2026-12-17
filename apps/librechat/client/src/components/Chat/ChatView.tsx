@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo } from 'react';
+import { memo, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import { useRecoilValue } from 'recoil';
 import { useForm } from 'react-hook-form';
 import { Spinner } from '@librechat/client';
@@ -29,9 +29,12 @@ import { PicoChatResultRail, PicoChatTaskBar } from './PicoChatChrome';
 import Header from './Header';
 import { cn } from '~/utils';
 import store from '~/store';
+import { getMessagesConversationId } from '~/hooks/Chat/cache';
+import { discardPendingConvo, markPendingRebind, peekPendingConvoId } from '~/utils/picoPendingConvo';
 import { usePicoChatViewState } from '~/hooks/Pico/usePicoChatViewState';
 import { PicoRunStepsContext } from '~/hooks/Pico/PicoRunStepsContext';
 import { PointsMeterProvider } from '~/hooks/Pico/usePointsMeter';
+import { PicoArtifactLinkProvider } from '~/Providers/PicoArtifactLinkContext';
 
 function LoadingSpinner() {
   return (
@@ -58,7 +61,9 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
 
   const {
     data: messagesTree = null,
+    refetch: refetchMessages,
     isLoading,
+    isFetched,
     isFetching,
   } = useGetMessagesByConvoId(
     conversationId ?? '',
@@ -81,6 +86,35 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
 
   const chatHelpers = useChatHelpers(index, conversationId);
   const addedChatHelpers = useAddedResponse();
+  const liveId = chatHelpers.conversation?.conversationId ?? Constants.NEW_CONVO;
+  const saveDrafts = useRecoilValue(store.saveDrafts);
+  const previousChat = useRef(liveId);
+  const firstTurn = useRef<{ requestId: string; pending: string | null } | null>(null);
+
+  // ChatForm can unmount while sidebar navigation clears the /c/new cache.
+  // Only a created event in that cache links the old composer to a new id.
+  useLayoutEffect(() => {
+    const previous = previousChat.current;
+    previousChat.current = liveId;
+    const assigned = getMessagesConversationId(chatHelpers.getMessages(Constants.NEW_CONVO) ?? []);
+    // Reserve the draft id for this accepted submission, even before its created event.
+    const requestId = !rootSubmission?.conversation?.conversationId
+      ? rootSubmission?.clientRequestId
+      : undefined;
+    if (requestId && firstTurn.current?.requestId !== requestId) {
+      firstTurn.current = { requestId, pending: peekPendingConvoId() };
+      discardPendingConvo();
+    }
+    if (requestId && firstTurn.current?.pending && assigned === liveId) {
+      markPendingRebind(liveId, firstTurn.current.pending);
+      firstTurn.current.pending = null;
+    }
+    if (saveDrafts || previous === liveId ||
+        (previous === Constants.NEW_CONVO && assigned === liveId)) {
+      return;
+    }
+    methods.setValue('text', '');
+  }, [rootSubmission, liveId, saveDrafts, methods, chatHelpers.getMessages]);
 
   useAdaptiveSSE(rootSubmission, chatHelpers, false, index);
 
@@ -116,6 +150,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
     messagesTree,
     chatHelpers,
   });
+  const openResultPanel = useCallback(() => setResultOpen(true), [setResultOpen]);
 
   let content: JSX.Element | null | undefined;
   const isNavigating = (!messagesTree || messagesTree.length === 0) && conversationId != null;
@@ -166,6 +201,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
             conversationId={conversationId}
           >
           <PicoRunStepsContext.Provider value={runSteps}>
+          <PicoArtifactLinkProvider byFilename={ledger.byFilename} onOpenResultPanel={openResultPanel}>
           <Presentation>
             <div className="relative flex h-full w-full flex-col">
               <div className="flex min-h-0 flex-1 flex-row">
@@ -186,6 +222,10 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                         waitingAsk={waitingAsk}
                         canCancelTask={canCancelTask}
                         cancellableRunId={cancellableRunId}
+                        latestMessageId={chatHelpers.latestMessageId}
+                        messages={flatMessages}
+                        historyLoading={!isFetched}
+                        refetchMessages={refetchMessages}
                       />
                     </>
                   )}
@@ -204,7 +244,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                         runId={ledger.run?.id}
                         runEvents={ledger.events}
                         messages={flatMessages}
-                        onOpenResultPanel={() => setResultOpen(true)}
+                        onOpenResultPanel={openResultPanel}
                       />
                     ) : null}
                   </div>
@@ -234,12 +274,13 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                   waitingAsk={waitingAsk}
                   canCancelTask={canCancelTask}
                   cancellableRunId={cancellableRunId}
-                  onOpen={() => setResultOpen(true)}
+                  onOpen={openResultPanel}
                   onClose={() => setResultOpen(false)}
                 />
               </div>
             </div>
           </Presentation>
+          </PicoArtifactLinkProvider>
           </PicoRunStepsContext.Provider>
           </PointsMeterProvider>
         </AddedChatContext.Provider>

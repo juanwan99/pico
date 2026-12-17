@@ -1,9 +1,11 @@
 """#1506 B1-2b: regular isolated-stack runs; hidden truth never enters uploads."""
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -109,6 +111,28 @@ def _snapshot(client, conv, out, n, ops=None):
             else: old.unlink()
     shutil.copytree(turn, out / 'artifacts', dirs_exist_ok=True)
     return workspace['files']
+
+
+def _collect_state_bill(rid, bill, client, errors):
+    from pico_deep_eval_adapters import pico_data
+
+    bill.update(edu_driver.unchecked('隔离栈无 Edu 实扣'))
+    if 'pico_events' in bill:
+        return
+    source = ('import asyncio, json, sys\n'
+              "sys.path[:0] = ['services/api', 'services/orchestrator', 'services']\n"
+              + inspect.getsource(pico_data)
+              + "\nrequest = {'action': sys.argv[1], 'run_id': sys.argv[2]}\n"
+              "print(json.dumps(asyncio.run(pico_data(request, 'deep-eval'))))")
+    try:
+        raw = subprocess.check_output([
+            'docker', 'exec', f'ruler-{client.stack}-api', 'python', '-c', source,
+            'usage_events', rid,
+        ], text=True, timeout=stack._remaining(client.checker_deadline, 30))
+        bill['pico_events'] = json.loads(raw)['events']
+    except Exception as exc:  # noqa: BLE001 — evidence failures must not abort dispatch
+        errors.append(f'{rid}:pico:{type(exc).__name__}')
+
 
 def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
              mem_reader=cli.read_mem_available_mb, min_mem_mb=8192, ops=None, wait_fn=None,
@@ -225,7 +249,11 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
                 (out / 'artifacts').mkdir(exist_ok=True); (out / 'artifacts' / name).write_bytes(data)
             for rid, record in records.items():
                 if case['id'] != 'FB_CONC': bills[rid] = client.billing(rid, status=record['run']['status'])
-                if edu_driver.billing_violation(record, bills[rid]['points'], bills[rid]['points']):
+                bill = bills.get(rid)
+                if special.requires_state_raw(case, record):
+                    _collect_state_bill(rid, bill, client, e.setdefault('billing_errors', []))
+                elif isinstance(bill, dict) and edu_driver.billing_violation(
+                        record, bill.get('points'), 'unchecked'):
                     e['billing_overcharges'] = 1
             if special.supported(case):
                 special.finish(case, out, e, bills)
@@ -236,7 +264,9 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
             e['ended_at'] = clock().isoformat(); e['window_overlap'] = cli.is_window_overlap(clock(), meta)
             grade['ok'] = bool(grade['ok'] and special.accepts(case, e['status']) and not e.get('crashes')
                                and not e.get('compaction_failed') and not e.get('window_overlap')
-                               and not e.get('billing_overcharges'))
+                               and not e.get('billing_overcharges')
+                               and not e.get('reconciliation_error')
+                               and not e.get('stop_evidence_failed'))
             for name, value in [('evidence', e), ('billing', bills), ('grade', grade)]: _json(out / f'{name}.json', value)
             client.monitor.client.close()
             release.cancel(); release.join()

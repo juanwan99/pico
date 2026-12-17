@@ -55,11 +55,12 @@ const canonicalDigest = (table: object) => {
 };
 
 // SHA-256 of canonical `key\0value\n` rows for the pre-migration active tables
-// (everything in the old zh-Hans/en tables except the 28/10 dead Pico-only keys).
+// (everything in the old zh-Hans/en tables except the 28/10 dead Pico-only keys),
+// plus 19 shared-component strings (#1743) and two shared-link deletion messages (#1689).
 const PRE_MIGRATION_ZH_ACTIVE_DIGEST =
-  '8352dbd570e2efce45f880f27e8a387afd14f26f8c29ddd27c48953d6365f05a';
+  'd8225bfbcf72819b0969d535c42c7516d5c885f2ef5c8e173338c6320e92ac97';
 const PRE_MIGRATION_EN_ACTIVE_DIGEST =
-  '0d79e5aa089a98685b0319ad53456e566544aac252a592fe51415bfe93ad28e6';
+  '940f9562ed8f4b7f90650b6217fedcc6dbd4931fddd6665f85f151073788df2f';
 
 describe('Pico i18n overlay', () => {
   afterEach(() => {
@@ -70,11 +71,11 @@ describe('Pico i18n overlay', () => {
 
   it('merges overlay layers with brand priority over upstream and backfill', () => {
     expect(Object.keys(upstreamZh).length).toBe(1390);
-    expect(Object.keys(zhBackfill).length).toBe(702);
-    expect(Object.keys(zhBrand).length).toBe(124);
-    expect(Object.keys(enOverride).length).toBe(4);
-    expect(Object.keys(picoTranslationZhHans).length).toBe(2095);
-    expect(Object.keys(picoTranslationEn).length).toBe(2094);
+    expect(Object.keys(zhBackfill).length).toBe(721);
+    expect(Object.keys(zhBrand).length).toBe(126);
+    expect(Object.keys(enOverride).length).toBe(25);
+    expect(Object.keys(picoTranslationZhHans).length).toBe(2116);
+    expect(Object.keys(picoTranslationEn).length).toBe(2115);
 
     for (const key of Object.keys(zhBackfill)) {
       expect((upstreamZh as Record<string, string>)[key]).toBeUndefined();
@@ -107,6 +108,22 @@ describe('Pico i18n overlay', () => {
         (enOverride as Record<string, string>)[key],
       );
     }
+  });
+
+  it.each([
+    ['en', upstreamEn.com_ui_share_delete_error],
+    ['zh-Hans', upstreamZh.com_ui_share_delete_error],
+  ])('localizes a failed shared-link deletion in %s', async (locale, message) => {
+    await changeLanguageSafely(locale);
+    expect(i18n.t('com_ui_bulk_delete_error')).toBe(message);
+  });
+
+  it.each([
+    ['en', 'No valid shared links to delete'],
+    ['zh-Hans', '没有可删除的有效分享链接'],
+  ])('localizes deletion of a shared link with an empty shareId in %s', async (locale, message) => {
+    await changeLanguageSafely(locale);
+    expect(i18n.t('com_ui_no_valid_items')).toBe(message);
   });
 
   it('matches pre-migration translations for every active key', () => {

@@ -1,20 +1,28 @@
 import { fireEvent, render, screen } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { Constants } from 'librechat-data-provider';
 import type { TMessage } from 'librechat-data-provider';
 import type { PicoArtifact, PicoRun, PicoRunEvent } from '~/data-provider/pico/api';
+import { ensurePendingConvoId, peekPendingConvoId } from '~/utils/picoPendingConvo';
+import { conversationFiles } from '~/utils/picoLatestArtifacts';
+import { peekPendingPreviewId } from '~/utils/picoOpenInPane';
 
+const mockArtifactLinkCallbacks: Array<(id: string) => void> = [];
 let mockChatConvoId: string | undefined;
 let mockMessages: TMessage[] = [];
 let mockLedgerEvents: PicoRunEvent[] = [];
 let mockLedgerArtifacts: PicoArtifact[] = [];
+let mockByFilename = conversationFiles([]).byFilename;
 let mockRun: PicoRun | null = null;
 let mockSubmission: {
-  conversation: { conversationId: string };
+  conversation: { conversationId: string | null };
   clientRequestId?: string;
   resumeStreamId?: string;
 } | null;
 let mockCompact = false;
+let mockSubmitting = false;
+const mockSetValue = jest.fn();
 
 const mockPanelRender = jest.fn();
 
@@ -26,11 +34,11 @@ jest.mock('~/utils', () => ({ cn: jest.requireActual('~/utils/cn').default }));
 
 jest.mock('recoil', () => ({
   useRecoilValue: (key: string) =>
-    key === 'submissionByIndex' ? mockSubmission : key === 'isSubmittingFamily' && !!mockSubmission,
+    key === 'submissionByIndex' ? mockSubmission : key === 'isSubmittingFamily' && mockSubmitting,
 }));
 
 jest.mock('react-hook-form', () => ({
-  useForm: () => ({}),
+  useForm: () => ({ setValue: mockSetValue }),
 }));
 
 jest.mock('~/store', () => ({
@@ -48,9 +56,10 @@ jest.mock('~/hooks', () => ({
   useAdaptiveSSE: () => undefined,
   useQueueDrain: () => undefined,
   useLocalize: () => (key: string) => key,
-  useChatHelpers: () => ({
+  useChatHelpers: (_index: number, routeId: string) => ({
     conversation: mockChatConvoId ? { conversationId: mockChatConvoId } : null,
-    getMessages: () => mockMessages,
+    getMessages: (id?: string) =>
+      id === 'new' && routeId !== 'new' ? [] : mockMessages,
   }),
 }));
 
@@ -76,6 +85,7 @@ jest.mock('~/hooks/Pico/usePicoTaskLedger', () => ({
     run: mockRun,
     events: mockLedgerEvents,
     artifacts: mockLedgerArtifacts,
+    byFilename: mockByFilename,
     statusLabel: null,
     processHint: null,
     loading: false,
@@ -113,7 +123,15 @@ jest.mock('../Landing', () => ({
 }));
 jest.mock('../Messages/MessagesView', () => ({
   __esModule: true,
-  default: () => <div data-testid="messages-stub" />,
+  default: function Reply() {
+    const { usePicoArtifactLinkContext } = jest.requireActual('~/Providers/PicoArtifactLinkContext');
+    const context = usePicoArtifactLinkContext();
+    mockArtifactLinkCallbacks.push(context?.openArtifact);
+    const file = context?.findArtifact('课表.xlsx');
+    return file ? (
+      <button onClick={() => context?.openArtifact(file.id)}>课表.xlsx</button>
+    ) : <div data-testid="messages-stub" />;
+  },
 }));
 jest.mock('../Input/ChatForm', () => ({
   __esModule: true,
@@ -163,7 +181,7 @@ const userTurn = {
 const otherId = '11111111-2222-4333-8444-555555555555';
 
 function renderChat(id: string = Constants.NEW_CONVO) {
-  render(
+  return render(
     <MemoryRouter
       initialEntries={['/c/' + id]}
       future={{ v7_startTransition: true, v7_relativeSplatPath: true }}
@@ -171,7 +189,11 @@ function renderChat(id: string = Constants.NEW_CONVO) {
       <Link to="/c/new">首页</Link>
       <Link to={'/c/' + otherId}>会话 B</Link>
       <Routes>
-        <Route path="/c/:conversationId" element={<ChatView />} />
+        <Route path="/c/:conversationId" element={
+          <QueryClientProvider client={new QueryClient()}>
+            <ChatView />
+          </QueryClientProvider>
+        } />
       </Routes>
     </MemoryRouter>,
   );
@@ -183,6 +205,9 @@ describe('ChatView auto-open result panel (#1495)', () => {
     mockMessages = [];
     mockLedgerEvents = [];
     mockLedgerArtifacts = [];
+    mockByFilename = conversationFiles([]).byFilename;
+    sessionStorage.clear();
+    mockSubmitting = false;
     mockRun = null;
     mockSubmission = null;
     mockCompact = false;
@@ -194,6 +219,64 @@ describe('ChatView auto-open result panel (#1495)', () => {
         removeEventListener: jest.fn(),
       })),
     });
+  });
+
+  it('retires a submitted pending id before reloading /c/new without an assigned id', () => {
+    sessionStorage.setItem('pico:pendingConvo', 'pending_first');
+    mockSubmission = { clientRequestId: 'request-a', conversation: { conversationId: null } };
+    mockSubmitting = true;
+    mockMessages = [{ ...userTurn, conversationId: null }];
+    renderChat().unmount();
+    expect(ensurePendingConvoId()).not.toBe('pending_first');
+    expect(sessionStorage.getItem('pico:rebindTo')).toBeNull();
+  });
+
+  it('rebinds only the id of the submitted first turn when its real id arrives', () => {
+    sessionStorage.setItem('pico:pendingConvo', 'pending_first');
+    mockSubmission = { clientRequestId: 'request-a', conversation: { conversationId: null } };
+    mockSubmitting = true;
+    mockMessages = [{ ...userTurn, conversationId: null }];
+    renderChat();
+    sessionStorage.setItem('pico:pendingConvo', 'pending_next');
+    mockMessages = [userTurn];
+    mockChatConvoId = userTurn.conversationId!;
+    fireEvent.click(screen.getByText('首页'));
+    expect(sessionStorage.getItem('pico:rebindFrom')).toBe('pending_first');
+    expect(sessionStorage.getItem('pico:rebindTo')).toBe(userTurn.conversationId);
+    expect(peekPendingConvoId()).toBe('pending_next');
+  });
+
+  it.each([true, false])('isolates text with autosave off (ChatForm remount=%s)', (remount) => {
+    mockChatConvoId = Constants.NEW_CONVO;
+    mockMessages = [{ ...userTurn, conversationId: null }];
+    mockSubmitting = true;
+    renderChat();
+    expect(screen.getByTestId('chatform-stub')).toBeInTheDocument();
+    mockSetValue('text', '甲的草稿');
+
+    // Sidebar navigation empties the new-chat cache before the destination arrives.
+    if (remount) {
+      mockMessages = [];
+      mockSubmitting = false;
+      fireEvent.click(screen.getByText('首页'));
+      expect(screen.queryByTestId('chatform-stub')).not.toBeInTheDocument();
+    }
+    mockChatConvoId = otherId;
+    mockMessages = [{ ...userTurn, conversationId: otherId }];
+    fireEvent.click(screen.getByText('会话 B'));
+    expect(screen.getByTestId('chatform-stub')).toBeInTheDocument();
+    expect(mockSetValue).toHaveBeenLastCalledWith('text', '');
+  });
+
+  it('keeps the composer when the new-chat cache confirms its own assigned id', () => {
+    mockChatConvoId = Constants.NEW_CONVO;
+    mockSubmitting = true;
+    mockMessages = [{ ...userTurn, conversationId: null }];
+    renderChat();
+    mockMessages = [userTurn];
+    mockChatConvoId = userTurn.conversationId!;
+    fireEvent.click(screen.getByText('首页'));
+    expect(mockSetValue).not.toHaveBeenCalled();
   });
 
   it.each([false, true])('unmounts the result panel on A → B (via landing: %s)', (viaLanding) => {
@@ -233,12 +316,14 @@ describe('ChatView auto-open result panel (#1495)', () => {
 
     // ask() creates a fresh request for both manual and queue-drained turns.
     mockSubmission = { conversation, clientRequestId: 'follow-up' };
+    mockSubmitting = true;
     mockMessages = [...mockMessages, { ...mockMessages[0], messageId: 'u2', text: '继续整理' }];
     update();
     expect(screen.queryByTestId('result-panel-stub')).not.toBeInTheDocument();
     // A fast response can end the stream before the next ledger poll.
     if (kind === 'browser') {
       mockSubmission = null;
+      mockSubmitting = false;
       update();
       mockLedgerEvents = [sandboxEvent];
     } else {
@@ -262,6 +347,7 @@ describe('ChatView auto-open result panel (#1495)', () => {
     mockRun = { id: 'old', task_id: 'task-1', status: 'running' };
     fireEvent.click(screen.getByText('会话 B'));
     mockSubmission = { conversation: { conversationId: otherId }, resumeStreamId: otherId };
+    mockSubmitting = true;
     fireEvent.click(screen.getByText('会话 B'));
     mockRun = { id: sandboxEvent.run_id, task_id: 'task-2', status: 'succeeded' };
     mockLedgerEvents = [sandboxEvent];
@@ -345,5 +431,34 @@ describe('ChatView auto-open result panel (#1495)', () => {
 
     renderChat(mockChatConvoId);
     expect(screen.queryByTestId('result-panel-stub')).not.toBeInTheDocument();
+  });
+
+  it('opens a closed compact result panel with the latest file ID from the reply', () => {
+    mockCompact = true;
+    mockChatConvoId = firstId;
+    mockMessages = [userTurn];
+    const files = conversationFiles(
+      ['v3', 'v2', 'v1'].map((id) => ({ id, title: '课表.xlsx', kind: 'xlsx' })),
+    );
+    mockLedgerArtifacts = files.artifacts;
+    mockByFilename = files.byFilename;
+    renderChat(firstId);
+    expect(screen.queryByTestId('result-panel-stub')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '课表.xlsx' }));
+    expect(peekPendingPreviewId()).toBe('v3');
+    expect(screen.getByTestId('result-panel-stub')).toBeInTheDocument();
+  });
+
+  it('keeps the artifact link open callback stable across ChatView renders', () => {
+    mockChatConvoId = otherId;
+    mockMessages = [{ ...userTurn, conversationId: otherId }];
+    mockArtifactLinkCallbacks.length = 0;
+    renderChat(otherId);
+    const first = mockArtifactLinkCallbacks.at(-1);
+    expect(first).toEqual(expect.any(Function));
+    mockArtifactLinkCallbacks.length = 0;
+    mockSubmitting = true;
+    fireEvent.click(screen.getByText('会话 B'));
+    expect(mockArtifactLinkCallbacks.at(-1)).toBe(first);
   });
 });

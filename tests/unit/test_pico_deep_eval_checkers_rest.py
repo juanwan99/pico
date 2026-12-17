@@ -391,6 +391,8 @@ def samples(tmp_path_factory):
             if cid == "CAP2":
                 e.update(billed_millipoints=50000, status="paused",
                          model_calls_after_spend_stop=0)
+            if cid == "CAP1":
+                e.update(status="paused", model_calls_after_stop=0, stop_evidence_ok=True)
         elif cid in {"FB1", "FB2", "FB3", "E8"}:
             text = "公开来源 2026 https://www.gov.cn/p"
             for name in case["required_artifacts"]:
@@ -434,7 +436,8 @@ def samples(tmp_path_factory):
                      context_a_closed=True, context_b_isolated=True, same_session_recovered=True)
         elif cid == "E5":
             deck(out / "slides.pptx")
-            e.update(stop_clicked=True, residual_locks_after_stop=0,
+            e.update(stop_clicked=True, stop_evidence_ok=True, model_calls_after_stop=0,
+                     residual_locks_after_stop=0,
                      residual_containers_after_stop=0, resumed_same_session=True)
         elif cid == "E6":
             rows = [r for p in sorted((out / "source").glob("dirty_*.csv"))
@@ -477,6 +480,7 @@ EVIDENCE_BAD = [*[("CAP2", "billed_millipoints", v) for v in
                  (1, 49000, 49999, 70001, 150000)],
     *[("CAP2", "model_calls_after_spend_stop", v) for v in (1, 2)],
     ("CAP1", "elapsed_seconds", 239),
+    ("CAP1", "model_calls_after_stop", 1), ("CAP1", "stop_evidence_ok", False),
     ("CAP1", "error_message", "已停止"), ("CAP3", "auto_continue_count", 4),
     ("CAP4", "auto_resume_count", 3), ("CAP4", "restart_count", 2),
     ("CAP4", "restart_target", "other"), ("CAP3", "error_message", ""),
@@ -820,3 +824,22 @@ def test_e2_title_only_cover(samples, tmp_path, blank):
             p.slides[0].shapes.title.text = ""
         p.save(out / "long.pptx")
     assert (r := grade(samples, "E2", tmp_path, mutate))["ok"] is not blank, r
+
+
+@pytest.mark.parametrize("status,ok", [("failed", True), ("paused", False)])
+def test_cap1_clean_timeout_without_pause_evidence(samples, tmp_path, status, ok):
+    out, truth, evidence, case = samples["CAP1"]
+    evidence = {**evidence, "status": status, "error_message": "处理超时，请稍后继续"}
+    del evidence["model_calls_after_stop"], evidence["stop_evidence_ok"]
+    assert module("checkers").grade_case(case, out, truth, evidence)["ok"] is ok
+
+
+def test_e8_unchecked_debit_is_reported_without_decimal_conversion(samples, tmp_path):
+    def mutate(out, truth):
+        path = out / "reconciliation.csv"
+        rows = module("checkers")._csv(path)
+        rows[4]["edu_points"] = "unchecked"
+        write_csv(path, rows)
+    result = grade(samples, "E8", tmp_path, mutate)
+    assert not result["ok"]
+    assert "run-5" in str(result["checks"]) and "未核" in str(result["checks"])

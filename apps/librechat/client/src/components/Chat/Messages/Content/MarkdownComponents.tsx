@@ -7,6 +7,8 @@ import CodeBlock from '~/components/Messages/Content/CodeBlock';
 import useHasAccess from '~/hooks/Roles/useHasAccess';
 import { useFileDownload } from '~/data-provider';
 import { useCodeBlockContext } from '~/Providers';
+import { PicoArtifactLinkContext, usePicoArtifactLinkContext } from '~/Providers/PicoArtifactLinkContext';
+import { PicoIcon } from '~/components/ui/pico-icons';
 import { handleDoubleClick, triggerDownload } from '~/utils';
 import { useLocalize } from '~/hooks';
 import store from '~/store';
@@ -27,54 +29,119 @@ const isSingleLineCode = (children: React.ReactNode): boolean => {
   return false;
 };
 
-export const code: React.ElementType = memo(function MarkdownCode({
-  className,
-  children,
-}: TCodeProps) {
-  const canRunCode = useHasAccess({
-    permissionType: PermissionTypes.RUN_CODE,
-    permission: Permissions.USE,
+const singleText = (children: React.ReactNode): string | null => {
+  if (typeof children === 'string') {
+    return children;
+  }
+  if (Array.isArray(children) && children.every((child) => typeof child === 'string')) {
+    return children.join('');
+  }
+  return null;
+};
+
+function ArtifactFileLink({ text, onOpen }: { text: string; onOpen: () => void }) {
+  return (
+    <button
+      type="button"
+      data-testid="pico-artifact-file-link"
+      title="在结果区打开"
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        onOpen();
+      }}
+      className="inline-flex max-w-full items-center gap-1 rounded-md border border-[color:var(--pico-line)] bg-[color:var(--pico-surface-2)] px-1.5 py-0.5 align-baseline font-medium text-[color:var(--pico-accent-dark)] hover:border-[color:var(--pico-accent)]"
+    >
+      <span className="truncate">{text}</span>
+      <PicoIcon name="arrow" size="sm" className="shrink-0" />
+    </button>
+  );
+}
+
+const createMarkdownCode = (linkArtifacts: boolean) =>
+  memo(function MarkdownCode({ className, children }: TCodeProps) {
+    const canRunCode = useHasAccess({
+      permissionType: PermissionTypes.RUN_CODE,
+      permission: Permissions.USE,
+    });
+    const match = /language-(\w+)/.exec(className ?? '');
+    const lang = match && match[1];
+    const isMath = lang === 'math';
+    const isMermaid = lang === 'mermaid';
+    const isSingleLine = isSingleLineCode(children);
+    const artifactLink = usePicoArtifactLinkContext();
+
+    const { getNextIndex, resetCounter } = useCodeBlockContext();
+    const blockIndex = useRef(getNextIndex(isMath || isMermaid || isSingleLine)).current;
+
+    useEffect(() => {
+      resetCounter();
+    }, [children, resetCounter]);
+
+    if (isMath) {
+      return <>{children}</>;
+    } else if (isMermaid) {
+      const content = typeof children === 'string' ? children : String(children);
+      return (
+        <MermaidErrorBoundary code={content}>
+          <Mermaid id={`mermaid-${blockIndex}`}>{content}</Mermaid>
+        </MermaidErrorBoundary>
+      );
+    } else if (isSingleLine) {
+      const text = singleText(children);
+      const artifact =
+        linkArtifacts && !lang && text?.trim() ? artifactLink?.findArtifact(text) : null;
+      if (artifact && text) {
+        return (
+          <ArtifactFileLink
+            text={text.trim()}
+            onOpen={() => artifactLink?.openArtifact(artifact.id)}
+          />
+        );
+      }
+      return (
+        <code onDoubleClick={handleDoubleClick} className={className}>
+          {children}
+        </code>
+      );
+    } else {
+      return (
+        <CodeBlock
+          lang={lang ?? 'text'}
+          codeChildren={children}
+          blockIndex={blockIndex}
+          allowExecution={canRunCode}
+        />
+      );
+    }
   });
-  const match = /language-(\w+)/.exec(className ?? '');
-  const lang = match && match[1];
-  const isMath = lang === 'math';
-  const isMermaid = lang === 'mermaid';
-  const isSingleLine = isSingleLineCode(children);
 
-  const { getNextIndex, resetCounter } = useCodeBlockContext();
-  const blockIndex = useRef(getNextIndex(isMath || isMermaid || isSingleLine)).current;
+export const code = createMarkdownCode(false);
+code.displayName = 'MarkdownCode';
 
-  useEffect(() => {
-    resetCounter();
-  }, [children, resetCounter]);
+/** AI reply markdown only: inline code matching a conversation file becomes openable. */
+export const codeWithArtifactLinks = createMarkdownCode(true);
+codeWithArtifactLinks.displayName = 'MarkdownCodeWithArtifactLinks';
 
-  if (isMath) {
-    return <>{children}</>;
-  } else if (isMermaid) {
-    const content = typeof children === 'string' ? children : String(children);
+type TStrongProps = {
+  children: React.ReactNode;
+};
+
+export const strong: React.ElementType = memo(function MarkdownStrong({ children }: TStrongProps) {
+  const artifactLink = usePicoArtifactLinkContext();
+  const text = singleText(children);
+  const artifact = text?.trim() ? artifactLink?.findArtifact(text) : null;
+  if (artifact && text) {
     return (
-      <MermaidErrorBoundary code={content}>
-        <Mermaid id={`mermaid-${blockIndex}`}>{content}</Mermaid>
-      </MermaidErrorBoundary>
-    );
-  } else if (isSingleLine) {
-    return (
-      <code onDoubleClick={handleDoubleClick} className={className}>
-        {children}
-      </code>
-    );
-  } else {
-    return (
-      <CodeBlock
-        lang={lang ?? 'text'}
-        codeChildren={children}
-        blockIndex={blockIndex}
-        allowExecution={canRunCode}
+      <ArtifactFileLink
+        text={text.trim()}
+        onOpen={() => artifactLink?.openArtifact(artifact.id)}
       />
     );
   }
+  return <strong>{children}</strong>;
 });
-code.displayName = 'MarkdownCode';
+strong.displayName = 'MarkdownStrong';
 
 export const codeNoExecution: React.ElementType = memo(function MarkdownCodeNoExecution({
   className,
@@ -130,10 +197,13 @@ export const a: React.ElementType = memo(function MarkdownAnchor({ href, childre
   const { refetch: downloadFile } = useFileDownload(user?.id ?? '', file_id, { direct: false });
   const props: { target?: string; onClick?: React.MouseEventHandler } = { target: '_blank' };
 
+  const label = (
+    <PicoArtifactLinkContext.Provider value={null}>{children}</PicoArtifactLinkContext.Provider>
+  );
   if (!file_id || !filename) {
     return (
       <a href={href} {...props}>
-        {children}
+        {label}
       </a>
     );
   }
@@ -170,7 +240,7 @@ export const a: React.ElementType = memo(function MarkdownAnchor({ href, childre
       }
       {...props}
     >
-      {children}
+      {label}
     </a>
   );
 });

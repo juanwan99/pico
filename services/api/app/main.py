@@ -988,19 +988,19 @@ async def sandbox_session_meta(
             },
         )
     except ToolError as exc:
-        if exc.code == "sandbox.forbidden":
-            status = 403
-        elif exc.code == "sandbox.session_not_found":
-            status = 404
-        else:
-            status = 400
+        status = {"sandbox.forbidden": 403, "sandbox.session_not_found": 404}.get(exc.code, 400)
+        if status == 404 and session_id != "current":
+            return JSONResponse(
+                content={"session_id": session_id, "alive": False},
+                headers={"Cache-Control": "no-store"},
+            )
         raise HTTPException(
             status_code=status, detail={"code": exc.code, "message": exc.message}
         ) from exc
     if not isinstance(meta, dict):
         raise HTTPException(status_code=502, detail={"code": "sandbox.unavailable"})
     return JSONResponse(
-        content=_sandbox_public_meta(session_id, meta),
+        content={**_sandbox_public_meta(session_id, meta), "alive": True},
         headers={"Cache-Control": "no-store"},
     )
 
@@ -1672,6 +1672,8 @@ def _run_dict(r) -> dict:
     return {
         "id": r.id,
         "task_id": r.task_id,
+        "request_message_id": r.request_message_id,
+        "created_at": r.created_at.isoformat(),
         "status": r.status,
         "model": r.model,
         "prompt": r.prompt,
@@ -1796,14 +1798,18 @@ async def tasks(
         ) from None
     latest = await run_service.latest_runs_for_tasks(session, [t.id for t in rows])
     failed_run_ids = [run.id for run in latest.values() if run.status == "failed"]
+    succeeded_run_ids = [run.id for run in latest.values() if run.status == "succeeded"]
     codes = {}
-    if failed_run_ids:
+    if failed_run_ids or succeeded_run_ids:
         status_codes = await session.execute(
             select(EventRow.run_id, func.json_extract(EventRow.payload_json, "$.code"))
             .where(
-                EventRow.run_id.in_(failed_run_ids),
+                EventRow.run_id.in_(failed_run_ids + succeeded_run_ids),
                 EventRow.type == "run.status",
-                func.json_extract(EventRow.payload_json, "$.status") == "failed",
+                or_(
+                    EventRow.run_id.in_(succeeded_run_ids),
+                    func.json_extract(EventRow.payload_json, "$.status") == "failed",
+                ),
             )
             .order_by(EventRow.seq.desc())
         )
@@ -1829,6 +1835,7 @@ async def tasks(
                 "model": run.model,
                 "error": run.error,
                 "user_message": user_msg,
+                "created_at": run.created_at.isoformat(),
                 "started_at": run.started_at.isoformat() if run.started_at else None,
                 "ended_at": run.ended_at.isoformat() if run.ended_at else None,
             }
@@ -2292,6 +2299,7 @@ async def cancel_task_active_runs(
 
 
 class AskAnswerBody(BaseModel):
+    event_id: str | None = None
     answer: str = Field(min_length=1, max_length=400)
 
 
@@ -2302,17 +2310,49 @@ async def answer_ask_user(
     principal: Principal = Depends(require_scope("ai:run")),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    from pico_orchestrator.ask_user import answer as resolve_ask
-    from pico_orchestrator.ask_user import pending as pending_ask
+    from pico_orchestrator import ask_user
 
     run = await run_service.get_run_for_principal(session, run_id, principal)
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
-    if not pending_ask(run_id):
+    if run.status in ("succeeded", "failed", "cancelled"):
+        raise HTTPException(status_code=409, detail="任务已结束，请在对话里直接说")
+    answer = body.answer.strip()
+    if not answer:
         raise HTTPException(status_code=409, detail="no pending question")
-    if not resolve_ask(run_id, body.answer):
+
+    def answer_waiting() -> dict:
+        if not ask_user.answer(run_id, answer):
+            raise HTTPException(status_code=409, detail="这问已经答过了")
+        return {"ok": True, "run_id": run_id}
+
+    async def current_question():
+        events = await run_service.list_events(session, run_id)
+        for begin, end in ask_user.questions(events):
+            if body.event_id is not None and body.event_id != begin.id:
+                raise HTTPException(status_code=409, detail="这问已经答过了")
+            if end is not None and end.get("pending") is not True:
+                raise HTTPException(status_code=409, detail="这问已经答过了")
+            return begin, end
         raise HTTPException(status_code=409, detail="no pending question")
-    return {"ok": True, "run_id": run_id}
+
+    waiting = ask_user.pending(run_id)
+    if waiting is not None:
+        # Older mobile clients submit only the answer.
+        if body.event_id is None:
+            return answer_waiting()
+        # Never hold the receipt lock across a live lookup. If the wait expires
+        # during the read, join the timeout writer below and recheck the same ID.
+        _, end = await current_question()
+        if waiting is ask_user.pending(run_id) and end is None:
+            return answer_waiting()
+
+    async with ask_user.late_sink(run_id) as send:
+        begin, end = await current_question()
+        if ask_user.pending(run_id) is None and end and send is not None:
+            await send(begin, answer)
+            return {"ok": True, "run_id": run_id, "late": True}
+    raise HTTPException(status_code=409, detail="no pending question")
 
 
 @app.post("/v1/runs/{run_id}/retry")

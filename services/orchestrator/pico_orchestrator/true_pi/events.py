@@ -392,11 +392,7 @@ async def map_event(
                     )
                     or (not sources),
                     "sources": sources if isinstance(sources, list) else [],
-                    "message": (
-                        str(result.get("message") or "")
-                        if isinstance(result, dict)
-                        else ""
-                    ),
+                    "message": str(result.get("message") or err_text),
                     **tag,
                 },
             )

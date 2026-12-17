@@ -17,8 +17,10 @@ from pico_orchestrator.true_pi.config import ALLOWED_GATEWAY_TOOLS
 
 # Always-on: teacher-said verbs. Do not add a scheduler / tool_search.
 # Office ceiling is sandbox_office_lib (full Python in the pico-office
-# container). generate_*/inspect/edit/render and the parse-only
-# sandbox_workspace_exec are unregistered (not EXTENDED aliases).
+# container). The office spec generators (generate_docx/pptx/xlsx_document),
+# inspect/edit/render and the parse-only sandbox_workspace_exec are
+# unregistered (#952, not EXTENDED aliases). generate_html_document,
+# generate_image and generate_diagram below stay always-on.
 # sandbox_browser_open / sandbox_document_open are pane doors, not a PDF kernel.
 CORE_VISIBLE_TOOLS: tuple[str, ...] = (
     "workspace_list_files",

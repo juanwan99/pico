@@ -3,6 +3,7 @@
  * Must send LibreChat JWT (same as other API clients).
  */
 import { getTokenHeader, request } from 'librechat-data-provider';
+import { PAUSE_REASON_BY_CODE } from '~/hooks/Pico/usePicoTaskLedger';
 import { splitSseEvents } from '~/utils/picoSse';
 import { teacherSafe } from '~/utils/picoTeacherText';
 
@@ -34,6 +35,7 @@ export type PicoPersonalFolder = {
 export type PicoTaskLatestRun = {
   id: string;
   status: string;
+  code?: string | null;
   cancel_requested?: boolean;
   model?: string | null;
   error?: string | null;
@@ -66,9 +68,14 @@ export function labelForLatestRun(run?: PicoTaskLatestRun | null): string | null
     case 'running':
       return '仍在处理…';
     case 'succeeded':
-      return '已完成';
     case 'failed':
-      return '失败';
+      if (run.cancel_requested) {
+        return run.status === 'succeeded' ? '已停止' : '失败';
+      }
+      if (run.code && Object.prototype.hasOwnProperty.call(PAUSE_REASON_BY_CODE, run.code)) {
+        return '先停在这里';
+      }
+      return run.status === 'succeeded' ? '已完成' : '失败';
     case 'cancelled':
       return '已停止';
     default:
@@ -296,10 +303,10 @@ export async function retryPicoRun(runId: string) {
   });
 }
 
-export async function answerPicoAsk(runId: string, answer: string) {
+export async function answerPicoAsk(runId: string, answer: string, eventId: string) {
   return picoFetch<{ ok: boolean; run_id: string }>(`/v1/runs/${runId}/ask-answer`, {
     method: 'POST',
-    body: JSON.stringify({ answer }),
+    body: JSON.stringify({ answer, event_id: eventId }),
   });
 }
 
@@ -510,20 +517,20 @@ export async function openPicoSandboxDocument(body: {
   return openPicoSandboxSession({ kind: body.kind || inferred, ...body });
 }
 
-export async function getPicoSandboxSession(sessionId: string) {
-  return picoFetch<PicoSandboxSessionMeta>(
+export async function getPicoSandboxSession(sessionId: string, signal: AbortSignal) {
+  return picoFetch<PicoSandboxSessionMeta & { alive: boolean }>(
     `/v1/sandbox/sessions/${encodeURIComponent(sessionId)}`,
+    { cache: 'no-store', signal },
   );
 }
 
-export async function getPicoSandboxScreenshot(sessionId: string): Promise<Blob> {
+export async function getPicoSandboxScreenshot(sessionId: string, signal: AbortSignal): Promise<Blob> {
   const res = await fetch(
     `/api/pico/v1/sandbox/sessions/${encodeURIComponent(sessionId)}/screenshot`,
-    { credentials: 'include', headers: authHeaders(), cache: 'no-store' },
+    { credentials: 'include', headers: authHeaders(), cache: 'no-store', signal },
   );
   if (!res.ok) {
-    const text = await res.text().catch(() => '');
-    throw new Error(`pico ${res.status}: ${text.slice(0, 200)}`);
+    throw new PicoHttpError(`pico ${res.status}`, 0, res.status);
   }
   return res.blob();
 }
@@ -554,7 +561,7 @@ export async function streamPicoSandbox(
     },
   );
   if (!res.ok || !res.body) {
-    throw new Error(`pico ${res.status}`);
+    throw new PicoHttpError(`pico ${res.status}`, 0, res.status);
   }
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let buf = '';
