@@ -1,4 +1,8 @@
+import { createElement } from 'react';
+import { render, screen } from '@testing-library/react';
 import { getTokenHeader } from 'librechat-data-provider';
+import ConvoLink from '~/components/Conversations/ConvoLink';
+import { buildConversationStatusMap } from '~/hooks/Pico/usePicoConversationStatusMap';
 import {
   getPicoArtifactContent,
   picoAuthedGet,
@@ -18,6 +22,8 @@ import {
 jest.mock('librechat-data-provider', () => ({
   getTokenHeader: jest.fn(),
 }));
+
+jest.mock('~/utils', () => ({ cn: jest.requireActual('~/utils/cn').default }));
 
 const mockGetTokenHeader = getTokenHeader as jest.MockedFunction<typeof getTokenHeader>;
 
@@ -82,6 +88,66 @@ describe('getPicoArtifactContent', () => {
 });
 
 describe('labelForLatestRun', () => {
+  it.each(['wall.stop', 'spend.stop', 'output.truncated'])('marks %s as paused', (code) => {
+    expect(labelForLatestRun({ id: '1', status: 'succeeded', code })).toBe('先停在这里');
+    expect(labelForLatestRun({ id: '1', status: 'failed', code })).toBe('先停在这里');
+  });
+
+  it.each([
+    ['succeeded', '已停止'],
+    ['failed', '失败'],
+    ['cancelled', '已停止'],
+    ['running', '停止中'],
+  ])('ignores pause codes after a stop request (%s)', (status, label) => {
+    expect(
+      labelForLatestRun({ id: '1', status, code: 'output.truncated', cancel_requested: true }),
+    ).toBe(label);
+  });
+
+  it('keeps the latest status per conversation in a mixed list', () => {
+    const rows: [string, string, string | null][] = [
+      ['paused', 'succeeded', 'wall.stop'],
+      ['done', 'succeeded', null],
+      ['truncated', 'failed', 'output.truncated'],
+      ['failed', 'failed', 'true_pi.stream_closed'],
+      ['active', 'running', null],
+      ['stopped', 'cancelled', null],
+    ];
+    const tasks = rows.map(([id, status, code]) => ({
+      id,
+      title: id,
+      conversation_id: id,
+      latest_run: { id, status, code },
+    }));
+    expect(buildConversationStatusMap(tasks)).toEqual({
+      paused: '先停在这里',
+      truncated: '先停在这里',
+      done: '已完成',
+      failed: '失败',
+      active: '仍在处理…',
+      stopped: '已停止',
+    });
+  });
+
+  it.each([
+    ['先停在这里', 'bg-[color:var(--pico-amber-wash)]', 'text-[color:var(--pico-amber)]'],
+    ['已完成', 'bg-[color:var(--pico-mint-wash)]', 'text-[color:var(--pico-mint-dark)]'],
+  ])('renders the %s history badge in its own colors', (ledgerStatus, bgClass, fgClass) => {
+    render(
+      createElement(ConvoLink, {
+        ledgerStatus,
+        title: '备课',
+        isActiveConvo: false,
+        isPopoverActive: false,
+        onRename: jest.fn(),
+        isSmallScreen: false,
+        localize: (key) => key,
+        children: null,
+      }),
+    );
+    expect(screen.getByTestId('convo-ledger-status')).toHaveClass(bgClass, fgClass);
+  });
+
   it('maps ledger run status to teacher-facing labels', () => {
     expect(labelForLatestRun(null)).toBeNull();
     expect(labelForLatestRun({ id: '1', status: 'running' })).toBe('仍在处理…');
@@ -91,6 +157,7 @@ describe('labelForLatestRun', () => {
     expect(labelForLatestRun({ id: '1', status: 'cancelled' })).toBe('已停止');
     expect(labelForLatestRun({ id: '1', status: 'failed' })).toBe('失败');
     expect(labelForLatestRun({ id: '1', status: 'succeeded' })).toBe('已完成');
+    expect(labelForLatestRun({ id: '1', status: 'succeeded', code: 'other' })).toBe('已完成');
   });
 });
 
