@@ -29,11 +29,12 @@ jest.mock('~/utils', () => ({
 }));
 
 import React from 'react';
+import axios from 'axios';
 import { useForm } from 'react-hook-form';
 import { TextDecoder, TextEncoder } from 'util';
 import { renderHook, act } from '@testing-library/react';
 import { useRecoilValue } from 'recoil';
-import { Constants, LocalStorageKeys } from 'librechat-data-provider';
+import { Constants, EndpointURLs, LocalStorageKeys, request } from 'librechat-data-provider';
 import { useChatFormContext } from '~/Providers';
 import { useGetFiles } from '~/data-provider';
 import { encodeBase64, getAskAnswerDraftId, getDraft, setDraft } from '~/utils';
@@ -384,26 +385,102 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       },
       current: () => textarea.value,
       fileIds: () => Array.from(tab.result.current.files.keys()),
+      file: (key: string) => tab.result.current.files.get(key),
     };
   }
 
   const fileKey = (id: string) => LocalStorageKeys.FILES_DRAFT + id;
   const pendingFiles = fileKey(`${Constants.PENDING_CONVO}:request-a`);
 
-  it.each([false, true])('keeps first-turn files apart from B (still submitting=%s)', (busy) => {
+  function startFirstTurn(clientRequestId: string, conversationId: string) {
+    const adapter = jest.replaceProperty(axios.defaults, 'adapter', async (config) => ({
+      config, status: 200, statusText: 'OK', headers: {},
+      data: { conversationId, streamId: conversationId, status: 'started' },
+    }));
+    const started = request.post(`${EndpointURLs.agents}/agents`, { clientRequestId });
+    adapter.restore();
+    return started;
+  }
+
+  it.each([false, true])('keeps first-turn files apart from B (still submitting=%s)', async (busy) => {
     localStorage.setItem(fileKey('chat-b'), JSON.stringify(['beta']));
     const tab = openTab(Constants.NEW_CONVO);
     tab.send();
+    const started = startFirstTurn('request-a', 'chat-a');
     tab.type('', uploads[0]);
+    mockRequestId = undefined;
+    mockGetMessages.mockReturnValue([]);
     tab.show('chat-b', busy);
     expect(tab.fileIds()).toEqual(['beta']);
     tab.show('chat-b', false);
+    await started;
     expect(localStorage.getItem(fileKey('chat-b'))).toBe(JSON.stringify(['beta']));
-    tab.show(Constants.NEW_CONVO, false);
+    tab.show('chat-a', false);
     expect(tab.fileIds()).toEqual(['alpha']);
-    tab.show(Constants.NEW_CONVO, true);
+    mockResumeId = 'chat-a';
+    tab.show('chat-a', true);
     expect(tab.fileIds()).toEqual(['alpha']);
-    expect(localStorage.getItem(pendingFiles)).toBe(JSON.stringify(['alpha']));
+    expect(localStorage.getItem(pendingFiles)).toBeNull();
+  });
+
+  it('saves later file edits under the returned id before the composer switches', async () => {
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.send();
+    await startFirstTurn('request-a', 'chat-a');
+    tab.type('', uploads[0]);
+    tab.unmount();
+    mockRequestId = undefined;
+    expect(openTab('chat-a').fileIds()).toEqual(['alpha']);
+    expect(localStorage.getItem(pendingFiles)).toBeNull();
+  });
+
+  it('only binds a first-turn response to its own request after both tabs close', async () => {
+    const first = openTab(Constants.NEW_CONVO);
+    first.send();
+    first.type('', uploads[0]);
+    mockRequestId = 'request-b';
+    const second = openTab(Constants.NEW_CONVO);
+    second.send();
+    second.type('', uploads[1]);
+    const b = startFirstTurn('request-b', 'chat-b');
+    const a = startFirstTurn('request-a', 'chat-a');
+    first.unmount();
+    second.unmount();
+    mockRequestId = undefined;
+    await Promise.all([b, a]);
+    expect(openTab('chat-a').fileIds()).toEqual(['alpha']);
+    expect(openTab('chat-b').fileIds()).toEqual(['beta']);
+  });
+
+  it('keeps the in-flight upload entry when the first turn receives its id', async () => {
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.send();
+    const started = startFirstTurn('request-a', 'chat-a');
+    const uploading = { file_id: 'tmp', bytes: 3, progress: 0.4 };
+    tab.type('', uploading);
+    await started;
+    mockGetMessages.mockReturnValue([{ conversationId: 'chat-a' }]);
+    tab.show('chat-a', true);
+    expect(tab.file('tmp')).toBe(uploading);
+    mockRunEnd = { conversationId: 'chat-a' };
+    tab.show('chat-a', false);
+    expect(tab.file('tmp')).toBe(uploading);
+    expect(localStorage.getItem(fileKey('chat-a'))).toBe(JSON.stringify(['tmp']));
+  });
+
+  it('waits for the file list on reload before writing the running draft', () => {
+    const key = fileKey(`${Constants.PENDING_CONVO}:chat-a`);
+    localStorage.setItem(key, JSON.stringify(['alpha']));
+    mockRequestId = undefined;
+    (useGetFiles as jest.Mock).mockReturnValue({ data: undefined });
+    const tab = openTab('chat-a');
+    mockResumeId = 'chat-a';
+    tab.show('chat-a', true);
+    expect(localStorage.getItem(key)).toBe(JSON.stringify(['alpha']));
+    (useGetFiles as jest.Mock).mockReturnValue({ data: uploads });
+    tab.show('chat-a', true);
+    expect(tab.fileIds()).toEqual(['alpha']);
+    expect(localStorage.getItem(key)).toBe(JSON.stringify(['alpha']));
   });
 
   it('restores files alone when returning to a running chat before reconnect', () => {

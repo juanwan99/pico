@@ -1,9 +1,10 @@
-import { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
+import axios from 'axios';
 import { useToastContext } from '@librechat/client';
 import { useWatch } from 'react-hook-form';
 import debounce from 'lodash/debounce';
 import { SetterOrUpdater, useRecoilValue } from 'recoil';
-import { LocalStorageKeys, Constants } from 'librechat-data-provider';
+import { LocalStorageKeys, Constants, EndpointURLs } from 'librechat-data-provider';
 import type { TFile } from 'librechat-data-provider';
 import type { ExtendedFile } from '~/common';
 import { encodeBase64, getDraft, setDraft } from '~/utils';
@@ -11,6 +12,13 @@ import { getMessagesConversationId } from '~/hooks/Chat/cache';
 import { useChatContext, useChatFormContext } from '~/Providers';
 import { useGetFiles, useStreamStatus } from '~/data-provider';
 import store from '~/store';
+
+function moveFileDraft(from: string, to: string) {
+  const draft = localStorage.getItem(from);
+  if (!draft || from === to) return;
+  localStorage.setItem(to, draft);
+  localStorage.removeItem(from);
+}
 
 export const useAutoSave = ({
   isSubmitting,
@@ -88,6 +96,29 @@ export const useAutoSave = ({
     draftTransition(currentConversationId, LocalStorageKeys.FILES_DRAFT);
   const fileIds = useMemo(() => Array.from(files.keys()), [files]);
   const { data: fileList } = useGetFiles<TFile[]>();
+  const fileKey = useRef('');
+
+  // The first POST can finish after navigation cleared the submission and /c/new cache.
+  // Axios captures its response callbacks at dispatch, before the composer can unmount.
+  useLayoutEffect(() => {
+    if (!saveDrafts || _conversationId !== Constants.NEW_CONVO || !pendingId) return;
+    const from = LocalStorageKeys.FILES_DRAFT + pendingId;
+    const handler = axios.interceptors.response.use((response) => {
+      const { config, data } = response;
+      if (config.method !== 'post' || !config.url?.startsWith(`${EndpointURLs.agents}/`) ||
+          !data?.streamId || !data.conversationId) return response;
+      try {
+        if (JSON.parse(config.data).clientRequestId !== owner) return response;
+        const to = `${LocalStorageKeys.FILES_DRAFT}${Constants.PENDING_CONVO}:${data.conversationId}`;
+        moveFileDraft(from, to);
+        if (fileKey.current === from) fileKey.current = to;
+      } catch (error) {
+        console.error(error);
+      }
+      return response;
+    });
+    return () => axios.interceptors.response.eject(handler);
+  }, [saveDrafts, _conversationId, pendingId, owner]);
 
   const restoreFiles = useCallback(
     (id: string) => {
@@ -239,28 +270,31 @@ export const useAutoSave = ({
       return;
     }
 
-    // clear attachment files when switching conversation
-    setFiles(new Map());
-
+    const nextKey = LocalStorageKeys.FILES_DRAFT + conversationId;
     try {
-      if (moveFiles && conversationId !== Constants.NEW_CONVO) {
-        const pendingKey = LocalStorageKeys.FILES_DRAFT + currentConversationId;
-        const pendingFileDraft = localStorage.getItem(pendingKey);
-        if (pendingFileDraft) {
-          localStorage.setItem(LocalStorageKeys.FILES_DRAFT + conversationId, pendingFileDraft);
-          localStorage.removeItem(pendingKey);
+      if (moveFiles && conversationId !== Constants.NEW_CONVO && files.size > 0) {
+        // An upload in progress only exists in the live map, keyed by its temporary id.
+        moveFileDraft(fileKey.current, nextKey);
+      } else {
+        setFiles(new Map());
+        if (fileList == null && localStorage.getItem(nextKey)) {
+          setCurrentConversationId(null);
+          return;
         }
+        restoreFiles(conversationId);
       }
-      restoreFiles(conversationId);
     } catch (e) {
       console.error(e);
     }
 
+    fileKey.current = nextKey;
     setCurrentConversationId(conversationId);
   }, [
     currentConversationId,
     conversationId,
     moveFiles,
+    files.size,
+    fileList,
     restoreFiles,
     saveDrafts,
     setFiles,
@@ -282,12 +316,9 @@ export const useAutoSave = ({
     }
 
     if (fileIds.length === 0) {
-      localStorage.removeItem(`${LocalStorageKeys.FILES_DRAFT}${conversationId}`);
+      localStorage.removeItem(fileKey.current);
     } else {
-      localStorage.setItem(
-        `${LocalStorageKeys.FILES_DRAFT}${conversationId}`,
-        JSON.stringify(fileIds),
-      );
+      localStorage.setItem(fileKey.current, JSON.stringify(fileIds));
     }
   }, [files, conversationId, saveDrafts, currentConversationId, fileIds]);
 };
