@@ -8,4 +8,3 @@ p-workbench-sidebar-live · #1685 · node scripts/night-sandbox/p-workbench-side
 p-workbench-stop-live · #1627 · node scripts/night-sandbox/p-workbench-stop-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
 p-workbench-ledger-status-live · #1762 · node scripts/night-sandbox/p-workbench-ledger-status-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
 p-workbench-submit-guard-live · #1686 · node scripts/night-sandbox/p-workbench-submit-guard-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
-p-workbench-result-switch-live · #1727 · node scripts/night-sandbox/p-workbench-result-switch-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
