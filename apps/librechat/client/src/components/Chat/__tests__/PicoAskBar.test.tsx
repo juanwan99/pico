@@ -63,6 +63,40 @@ describe('PicoAskBar main column', () => {
     expect(screen.queryByTestId('pico-ask-busy')).not.toBeInTheDocument();
   });
 
+  it('keeps the latest choices after timeout and removes them on late delivery', async () => {
+    const question = event({ text: '用 A4 还是 A3 排版？', options: ['A4', 'A3'] });
+    const events = [
+      question,
+      { ...question, id: 'timeout', seq: 2, type: 'ui.prompt.end', payload: { pending: true } },
+      { ...question, id: 'resume', seq: 3, type: 'run.resume', payload: {} },
+    ];
+    mockAnswerPicoAsk.mockRejectedValueOnce(new Error('network'));
+    const { rerender } = render(<PicoAskBar run={run()} events={events} />);
+    expect(screen.getByText('之前问过你，现在也可以回答')).toBeInTheDocument();
+    expect(screen.getByText('用 A4 还是 A3 排版？')).toBeInTheDocument();
+    expect(
+      screen.getByText('AI 没等到回答，先按自己的判断往下做了；现在选，会把你的答案送过去让它调整。'),
+    ).toBeInTheDocument();
+    const choice = screen.getByRole('button', { name: 'A3' });
+    fireEvent.click(choice);
+    expect(await screen.findByText('没送出去，再点一次')).toBeInTheDocument();
+    fireEvent.click(choice);
+    expect(mockAnswerPicoAsk).toHaveBeenLastCalledWith('run-1', 'A3');
+    expect(choice).toBeDisabled();
+    const end = { ...events[1], id: 'sent', seq: 4, payload: { late: true, answer: 'A3' } };
+    rerender(<PicoAskBar run={run()} events={[...events, end]} />);
+    expect(screen.queryByTestId('pico-ask-main')).not.toBeInTheDocument();
+  });
+
+  it('hides on an empty ledger and on a finished run with an outstanding question', () => {
+    const { rerender } = render(<PicoAskBar run={run()} events={[]} />);
+    expect(screen.queryByTestId('pico-ask-main')).not.toBeInTheDocument();
+    const question = event({ text: '排版？', options: ['A4', 'A3'] });
+    const end = { ...question, id: 'end', seq: 2, type: 'ui.prompt.end', payload: { pending: true } };
+    rerender(<PicoAskBar run={run('succeeded')} events={[question, end]} />);
+    expect(screen.queryByTestId('pico-ask-main')).not.toBeInTheDocument();
+  });
+
   it('hides when the prompt already ended', () => {
     render(
       <PicoAskBar

@@ -2309,17 +2309,38 @@ async def answer_ask_user(
     principal: Principal = Depends(require_scope("ai:run")),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    from pico_orchestrator.ask_user import answer as resolve_ask
-    from pico_orchestrator.ask_user import pending as pending_ask
+    from pico_orchestrator import ask_user
 
     run = await run_service.get_run_for_principal(session, run_id, principal)
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
-    if not pending_ask(run_id):
+    if run.status in ("succeeded", "failed", "cancelled"):
+        raise HTTPException(status_code=409, detail="任务已结束，请在对话里直接说")
+    answer = body.answer.strip()
+    if not answer:
         raise HTTPException(status_code=409, detail="no pending question")
-    if not resolve_ask(run_id, body.answer):
-        raise HTTPException(status_code=409, detail="no pending question")
-    return {"ok": True, "run_id": run_id}
+    if ask_user.pending(run_id):
+        if not ask_user.answer(run_id, answer):
+            raise HTTPException(status_code=409, detail="这问已经答过了")
+        return {"ok": True, "run_id": run_id}
+
+    async with ask_user.late_sink(run_id) as send:
+        closed = False
+        pending = False
+        for event in reversed(await run_service.list_events(session, run_id)):
+            if event.type == "ui.prompt.end":
+                if event.payload.get("pending") is True:
+                    pending = True
+                else:
+                    closed = True
+            elif event.type == "ui.prompt.begin" and event.payload.get("options"):
+                if closed:
+                    raise HTTPException(status_code=409, detail="这问已经答过了")
+                if pending and send is not None:
+                    await send(event.payload["text"], answer)
+                    return {"ok": True, "run_id": run_id, "late": True}
+                break
+    raise HTTPException(status_code=409, detail="no pending question")
 
 
 @app.post("/v1/runs/{run_id}/retry")

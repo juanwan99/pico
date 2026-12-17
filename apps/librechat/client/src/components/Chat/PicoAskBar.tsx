@@ -42,12 +42,16 @@ export default function PicoAskBar({
       role="group"
       aria-label={ask.question}
     >
-      <p className="text-[11px] font-semibold tracking-wide text-[#3b6fd9]">需要你选一项</p>
+      <p className="text-[11px] font-semibold tracking-wide text-[#3b6fd9]">
+        {ask.late ? '之前问过你，现在也可以回答' : '需要你选一项'}
+      </p>
       <p className="mt-1 text-[15px] font-semibold leading-snug text-[#1a3a7a] dark:text-text-primary">
         {ask.question}
       </p>
       <p className="mt-1 text-[12px] text-[#6b6b6b] dark:text-text-secondary">
-        点一项继续，选好了才会接着做。
+        {ask.late
+          ? 'AI 没等到回答，先按自己的判断往下做了；现在选，会把你的答案送过去让它调整。'
+          : '点一项继续，选好了才会接着做。'}
       </p>
       <div className="mt-3 flex flex-col gap-2" role="listbox" aria-label="选项">
         {ask.options.map((label) => {

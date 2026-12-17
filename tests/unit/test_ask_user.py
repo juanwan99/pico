@@ -125,7 +125,10 @@ async def test_park_timeout_reports_unanswered_without_choosing() -> None:
     kinds = [item[0] for item in events]
     assert "ui.prompt.begin" in kinds
     assert events[-1][0] == "ui.prompt.end"
-    assert events[-1][1]["text"] == "没等到回答，先往下做了"
+    assert events[-1][1]["waiting"] is False
+    assert events[-1][1]["pending"] is True
+    assert events[-1][1]["text"] == "先按自己的判断往下做了，仍可回答"
+    assert "老师稍后如果回答，会作为一条插话送到你这里，到时按老师的答案调整。" in out["note"]
     assert pending("run-to") is None
 
 
@@ -246,3 +249,34 @@ async def test_cancel_drops_pending() -> None:
     except asyncio.CancelledError:
         pass
     assert pending("run-cancel") is None
+
+
+async def test_next_ask_cannot_precede_the_previous_late_receipt() -> None:
+    from pico_orchestrator import ask_user
+
+    rid = "two-questions"
+    order = []
+    started = asyncio.Event()
+
+    async def deliver(question, choice):
+        order.append("ui.prompt.end")
+
+    async def emit(kind, payload):
+        order.append(kind)
+        if kind == "ui.prompt.begin":
+            assert answer(rid, "横版")
+
+    async def next_ask():
+        started.set()
+        return await park(rid, "方向？", ["横版", "竖版"], emit, timeout=1)
+
+    ask_user.register_late_sink(rid, deliver, lock=asyncio.Lock())
+    try:
+        async with ask_user.late_sink(rid) as send:
+            task = asyncio.create_task(next_ask())
+            await started.wait()
+            await send("纸张？", "A3")
+        assert (await task)["answer"] == "横版"
+        assert order == ["ui.prompt.end", "ui.prompt.begin", "ui.prompt.end"]
+    finally:
+        ask_user.unregister_late_sink(rid)
