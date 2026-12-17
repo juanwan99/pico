@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import io
 import math
-from contextlib import suppress
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -117,123 +116,110 @@ def upload_payload(files: list[tuple[str, str, bytes]]) -> list[dict[str, Any]]:
     return payload
 
 
-PASSWORD_BOXES_JS = """() => {
-  const out = [];
-  const walk = (win, ox, oy) => {
-    let doc;
-    try { doc = win.document; } catch (_) { return; }
-    if (!doc || !doc.body) return;
-    for (const el of doc.querySelectorAll('input[type="password"]')) {
-      const st = win.getComputedStyle(el);
-      const r = el.getBoundingClientRect();
-      if (!r || r.width <= 0 || r.height <= 0) continue;
-      if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
-      out.push({ x: ox + r.left, y: oy + r.top, w: r.width, h: r.height });
-    }
-    for (const f of doc.querySelectorAll('iframe')) {
-      const r = f.getBoundingClientRect();
-      let sub;
-      try { sub = f.contentWindow; if (!sub || !sub.document) continue; } catch (_) { continue; }
-      walk(sub, ox + r.left + f.clientLeft, oy + r.top + f.clientTop);
-    }
-  };
-  walk(window, 0, 0);
-  return { boxes: out, dpr: Number(window.devicePixelRatio) || 1 };
+# A page-wide chooser event alone does not identify the initiating button.
+CHOOSER_JS = """button => {
+  const binding = new AbortController();
+  let click;
+  window.addEventListener('click', event => {
+    const path = event.composedPath();
+    if (event.isTrusted && path.includes(button)) click = event;
+    else if (click?.eventPhase && path[0].matches?.('input[type=file]')) binding.file = path[0];
+  }, {capture: true, signal: binding.signal});
+  return binding;
 }"""
 
+_DEEP_JS = """function* deep(root, selector) {
+  yield* root.querySelectorAll(selector);
+  for (const el of root.querySelectorAll('*'))
+    if (el.shadowRoot) yield* deep(el.shadowRoot, selector);
+}"""
+PASSWORD_VALUES_JS = """() => {
+  """ + _DEEP_JS + """
+  return [...deep(document,'input[type=password]')].map(el => el.value);
+}"""
+PASSWORD_BOXES_JS = """() => {
+  """ + _DEEP_JS + """
+  const out = []; const num = (s, k) => parseFloat(s[k]);
+  const walk = (doc, ox, oy, sx, sy) => {
+    for (const el of deep(doc,'input[type=password],iframe')) {
+      const st = doc.defaultView.getComputedStyle(el), r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (st.display==='none'||st.visibility==='hidden'||Number(st.opacity)===0) continue;
+      if (el.tagName === 'INPUT') {
+        out.push({x:ox+r.left*sx,y:oy+r.top*sy,w:r.width*sx,h:r.height*sy});
+        continue;
+      }
+      const sub = el.contentDocument;
+      if (!sub) continue; // Cross-origin documents are outside screenshot scope.
+      const bl = num(st, 'borderLeftWidth') + num(st, 'paddingLeft');
+      const bt = num(st, 'borderTopWidth') + num(st, 'paddingTop');
+      const z = st.boxSizing === 'border-box' ? 0 : 1;
+      const bw = num(st,'width')+z*(bl+num(st,'borderRightWidth')+num(st,'paddingRight'));
+      const bh = num(st,'height')+z*(bt+num(st,'borderBottomWidth')+num(st,'paddingBottom'));
+      const kx = r.width / bw, ky = r.height / bh;
+      if(!(kx>0&&ky>0&&Number.isFinite(kx)&&Number.isFinite(ky)))throw Error('bad scale');
+      walk(sub,ox+(r.left+bl*kx)*sx,oy+(r.top+bt*ky)*sy,sx*kx,sy*ky);
+    }
+  };
+  walk(document, 0, 0, 1, 1); return { boxes: out, dpr: window.devicePixelRatio };
+}"""
 
 def _finite_num(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-
 
 async def collect_password_boxes(page: Any) -> tuple[list[dict[str, float]], float]:
     try:
         raw = await page.evaluate(PASSWORD_BOXES_JS)
     except Exception as exc:
-        raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图") from exc
-    if not isinstance(raw, dict):
-        raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-    dpr = raw.get("dpr")
-    boxes = raw.get("boxes")
-    if not _finite_num(dpr) or float(dpr) <= 0 or not isinstance(boxes, list):
-        raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-    clean: list[dict[str, float]] = []
-    for box in boxes:
-        if not isinstance(box, dict):
-            raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-        vals = [box.get(k) for k in ("x", "y", "w", "h")]
-        if not all(_finite_num(v) for v in vals):
-            raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-        x, y, w, h = (float(v) for v in vals)
-        if w < 0 or h < 0:
-            raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-        if w > 0 and h > 0:
-            clean.append({"x": x, "y": y, "w": w, "h": h})
-    return clean, float(dpr)
+        raise ToolError(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图") from exc
+    if isinstance(raw, dict):
+        dpr, boxes = raw.get("dpr"), raw.get("boxes")
+        if _finite_num(dpr) and dpr > 0 and isinstance(boxes, list):
+            return [box for box in boxes if _visible_box(box)], float(dpr)
+    raise ToolError(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
 
+def _visible_box(box: Any) -> bool:
+    if (isinstance(box, dict) and all(_finite_num(box.get(k)) for k in ("x", "y", "w", "h"))
+            and box["w"] >= 0 and box["h"] >= 0):
+        return box["w"] > 0 and box["h"] > 0
+    raise ToolError(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
 
 async def capture_png(page: Any) -> bytes:
     """Capture viewport via CDP without Playwright's DOM caret/style injection."""
     try:
-        session = await page.context.new_cdp_session(page)
+        cdp = await page.context.new_cdp_session(page)
+        try:
+            res = await cdp.send("Page.captureScreenshot", {"format": "png", "fromSurface": True})
+        finally:
+            await cdp.detach()
+        png = base64.b64decode(res["data"], validate=True)
     except Exception as exc:
-        raise _eb(SCREENSHOT_FAILED, "未能建立截图通道") from exc
-    try:
-        result = await session.send(
-            "Page.captureScreenshot", {"format": "png", "fromSurface": True}
-        )
-    except Exception as exc:
-        raise _eb(SCREENSHOT_FAILED, "未能截取外部页面") from exc
-    finally:
-        with suppress(Exception):  # swallow-ok: detach failures only affect cleanup
-            await session.detach()
-    data = result.get("data") if isinstance(result, dict) else ""
-    if not isinstance(data, str) or not data:
-        raise _eb(SCREENSHOT_FAILED, "截图结果为空")
-    try:
-        png = base64.b64decode(data, validate=True)
-    except ValueError as exc:
-        raise _eb(SCREENSHOT_FAILED, "截图结果编码无效") from exc
+        raise ToolError(SCREENSHOT_FAILED, "未能截取外部页面") from exc
     if not png.startswith(PNG_MAGIC):
-        raise _eb(SCREENSHOT_FAILED, "截图不是合法 PNG")
+        raise ToolError(SCREENSHOT_FAILED, "截图不是合法 PNG")
     return png
-
 
 def mask_password_boxes(png: bytes, boxes: list[dict[str, Any]], dpr: float) -> bytes:
     """Draw opaque rectangles over password fields directly on returned PNG bytes."""
     if not isinstance(png, (bytes, bytearray)) or not bytes(png).startswith(PNG_MAGIC):
-        raise _eb(SCREENSHOT_FAILED, "截图不是合法 PNG")
+        raise ToolError(SCREENSHOT_FAILED, "截图不是合法 PNG")
     if not _finite_num(dpr) or float(dpr) <= 0:
-        raise _eb(SCREENSHOT_FAILED, "无法确认截图缩放比例")
+        raise ToolError(SCREENSHOT_FAILED, "无法确认截图缩放比例")
     try:
         with Image.open(io.BytesIO(bytes(png))) as opened:
-            opened.load()
-            mode = "RGBA" if "A" in opened.mode else "RGB"
-            image = opened if opened.mode in {"RGB", "RGBA"} else opened.convert(mode)
+            image = opened.convert("RGBA" if "A" in opened.mode else "RGB")
             draw = ImageDraw.Draw(image)
-            fill: Any = (0, 0, 0, 255) if image.mode == "RGBA" else (0, 0, 0)
-            width, height = image.size
-            if width <= 0 or height <= 0:
-                raise _eb(SCREENSHOT_FAILED, "截图尺寸无效")
             for box in boxes:
-                if not isinstance(box, dict):
-                    raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-                vals = [box.get(k) for k in ("x", "y", "w", "h")]
-                if not all(_finite_num(v) for v in vals):
-                    raise _eb(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
-                x, y, w, h = (float(v) for v in vals)
-                if w <= 0 or h <= 0:
+                if not _visible_box(box):
                     continue
-                x0 = max(0, math.floor(x * float(dpr)))
-                y0 = max(0, math.floor(y * float(dpr)))
-                x1 = min(width - 1, math.ceil((x + w) * float(dpr)) - 1)
-                y1 = min(height - 1, math.ceil((y + h) * float(dpr)) - 1)
-                if x1 >= x0 and y1 >= y0:
-                    draw.rectangle((x0, y0, x1, y1), fill=fill)
-            out = io.BytesIO()
-            image.save(out, format="PNG")
+                x, y, w, h = (box[k] for k in ("x", "y", "w", "h"))
+                # Pillow clips the rectangle to the viewport and includes both endpoints.
+                bounds = (math.floor(x * dpr), math.floor(y * dpr),
+                          math.ceil((x + w) * dpr) - 1, math.ceil((y + h) * dpr) - 1)
+                draw.rectangle(bounds, fill="black")
+            image.save(out := io.BytesIO(), format="PNG")
             return out.getvalue()
     except ToolError:
         raise
     except Exception as exc:
-        raise _eb(SCREENSHOT_FAILED, "密码遮罩处理失败，已拒绝截图") from exc
+        raise ToolError(SCREENSHOT_FAILED, "密码遮罩处理失败，已拒绝截图") from exc
