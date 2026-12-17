@@ -24,6 +24,36 @@ export function deliveryRun(artifacts, expectFile) {
 const painted = page => page.evaluate(() => new Promise(resolve =>
   requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
+// These are single-turn chats. usePicoTaskLedger selects the run and starts
+// its first events read before scheduling one immediate and two timed polls.
+// Count task reads: a newer tick can cancel a slow poll before /events.
+async function lastEvents(page, base, id, pause) {
+  const api = base + '/api/pico/v1';
+  const tasksUrl = api + '/tasks?conversation_id=' + id;
+  let artifactsRequested = false;
+  let polls;
+  const last = await page.waitForRequest(request => {
+    const url = request.url();
+    if (url === api + '/artifacts?conversation_id=' + id) artifactsRequested = true;
+    if (artifactsRequested && url.startsWith(api + '/runs/')) polls ??= 0;
+    return polls != null && url === tasksUrl && ++polls === 3;
+  });
+  if (pause) pause.lastPoll = true;
+  return page.waitForRequest(async request => {
+    if (!request.url().startsWith(api + '/runs/')) return false;
+    const response = await last.response();
+    assert.ok(response?.ok());
+    const { tasks } = await response.json();
+    return request.url() === api + '/runs/' + tasks[0].latest_run.id + '/events';
+  });
+}
+
+async function finishRead(request) {
+  const response = await request.response();
+  assert.ok(response?.ok());
+  assert.ok(Array.isArray((await response.json()).events));
+}
+
 async function observeSwitch(page, observations, name, navigate) {
   const monitor = await page.evaluateHandle(() => {
     const selector = '[data-testid="result-panel"]';
@@ -88,18 +118,20 @@ export async function checkSwitches(page, base, token, capture) {
     await home.waitFor();
     assert.equal(await panel.count(), 0);
   };
-  const select = async id => {
+  const select = async (id, pause) => {
     const item = page.getByTestId('sidebar-task-history').getByTestId('convo-item')
       .filter({ has: page.locator('[id="conversation-menu-' + id + '"]') });
-    const [response] = await Promise.all([
+    const [events, response] = await Promise.all([
+      lastEvents(page, base, id, pause),
       page.waitForResponse(base + '/api/pico/v1/artifacts?conversation_id=' + id),
       openChat(page, base, id, () => item.getByTestId('convo-title').click()),
     ]);
     assert.ok(response.ok());
     const runId = deliveryRun((await response.json()).artifacts, id === a);
+    if (!pause) await finishRead(events);
     await completed.waitFor();
     assert.equal(await delivered.count(), id === a ? 1 : 0);
-    return runId;
+    return pause ? events : runId;
   };
 
   return runChecks({
@@ -122,34 +154,53 @@ export async function checkSwitches(page, base, token, capture) {
       assert.equal(page.url(), base + '/c/' + b);
       run = await observeSwitch(page, observations, row.step, () => select(a));
     },
-    async manual(row) {
-      row.step = 'expand';
-      assert.ok(run);
-      assert.equal(page.url(), base + '/c/' + a);
-      await toggle.click();
-      await panel.waitFor();
-      row.step = 'refresh';
-      // usePicoTaskLedger ends each poll with the selected run's events.
-      const request = await page.waitForRequest(base + '/api/pico/v1/runs/' + run + '/events');
-      const response = await request.response();
-      assert.ok(response?.ok());
-      assert.ok(Array.isArray((await response.json()).events));
-      await painted(page);
-      assert.equal(page.url(), base + '/c/' + a);
-      assert.ok(await panel.isVisible());
-    },
     async viaHome(row) {
       row.step = 'A→首页→B';
       assert.equal(page.url(), base + '/c/' + a);
-      assert.ok(await panel.isVisible());
+      await toggle.click();
+      await panel.waitFor();
       await observeSwitch(page, observations, row.step, async () => {
         await landing();
         await select(b);
       });
     },
+    async manual(row) {
+      // Revisit A independently: noAutoOpen must observe the entire first
+      // visit, even when the screenshot takes longer than the polling tail.
+      assert.ok(run);
+      assert.equal(page.url(), base + '/c/' + b);
+      row.step = 'refresh';
+      const url = base + '/api/pico/v1/runs/' + run + '/events';
+      const pause = { lastPoll: false, release: Promise.withResolvers() };
+      let held;
+      const hold = async route => {
+        if (pause.lastPoll) {
+          held = route.request();
+          await pause.release.promise;
+        }
+        await route.fallback();
+      };
+      await page.route(url, hold);
+      try {
+        const pending = await observeSwitch(page, observations, 'B→A（手动）', () => select(a, pause));
+        assert.ok(held === pending);
+        row.step = 'expand';
+        await toggle.click();
+        await panel.waitFor();
+        row.step = 'refresh';
+        pause.release.resolve();
+        await finishRead(pending);
+        await painted(page);
+        assert.equal(page.url(), base + '/c/' + a);
+        assert.ok(await panel.isVisible());
+      } finally {
+        pause.release.resolve();
+        await page.unroute(url, hold);
+      }
+    },
     async noFlash(row) {
       row.observations = observations;
-      assert.equal(Object.keys(observations).length, 4);
+      assert.equal(Object.keys(observations).length, 5);
       for (const [name, seen] of Object.entries(observations)) {
         row.step = name;
         assert.equal(seen, false);

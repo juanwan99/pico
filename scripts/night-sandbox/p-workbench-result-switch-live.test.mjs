@@ -53,6 +53,9 @@ async function exercise(t, fault) {
     const id = url.pathname.split('/').pop();
     if (id === 'new') return route.fulfill({ contentType: 'text/html', body: '<main></main>' });
     if (id === 'chat') return route.fulfill({ json: route.request().postDataJSON().created });
+    if (id === 'tasks') return route.fulfill({ json: {
+      tasks: [{ latest_run: { id: 'run-' + url.searchParams.get('conversation_id') } }],
+    } });
     if (id === 'artifacts') return route.fulfill({ json: {
       artifacts: url.searchParams.get('conversation_id') === 'a' ? [file] : [summary],
     } });
@@ -70,20 +73,13 @@ async function exercise(t, fault) {
         '">收到</div></div>' + (id === 'a' ? '<button data-testid="main-delivery-toggle">成品</button>' : '') +
         (fault === 'auto' && id === 'a' ? panel : toggle);
       const button = main.querySelector('[data-testid=result-panel-toggle]');
-      if (button) button.onclick = async () => {
-        button.outerHTML = panel;
-        if (id !== 'a') return;
-        await new Promise(resolve => setTimeout(resolve, 350));
-        await fetch('/api/pico/v1/artifacts?conversation_id=a');
-        const run = fault === 'otherRun' ? 'run-b' : 'run-a';
-        await fetch('/api/pico/v1/runs/' + run + '/events');
-        if (fault === 'lost') main.querySelector('aside').outerHTML = toggle;
-      };
+      if (button) button.onclick = () => { button.outerHTML = panel; };
     };
     function flash() {
       main.insertAdjacentHTML('beforeend', '<section>' + panel + '</section>');
       main.lastChild.remove();
     }
+    let visitsToA = 0;
     const home = () => {
       history.pushState({}, '', '/c/new');
       main.innerHTML = '<textarea id="pico-wb-home-input"></textarea><button>发送</button>';
@@ -105,6 +101,7 @@ async function exercise(t, fault) {
         item.innerHTML = '<button id="conversation-menu-' + id + '"></button>' +
           '<button data-testid="convo-title">同名</button>';
         item.lastChild.onclick = async () => {
+          if (id === 'a') visitsToA++;
           const viaHome = location.pathname === '/c/new';
           history.pushState({}, '', '/c/' + id);
           if (fault === 'retained' && id === 'b' && !viaHome) {
@@ -113,9 +110,32 @@ async function exercise(t, fault) {
           }
           main.innerHTML = '';
           if (fault === 'flash' && id === 'b') flash();
-          await fetch('/api/messages/' + id);
-          await fetch('/api/pico/v1/artifacts?conversation_id=' + id);
+          const messages = fetch('/api/messages/' + id);
+          // The completed label can precede the end of loading. The last
+          // poll finishes independently of clicks and may outlast the label.
+          const read = async (last = false) => {
+            await fetch('/api/pico/v1/tasks?conversation_id=' + id);
+            await fetch('/api/pico/v1/artifacts?conversation_id=' + id);
+            const run = id === 'a' && visitsToA === 2 && last && fault === 'otherRun' ? 'b' : id;
+            await (await fetch('/api/pico/v1/runs/run-' + run + '/events')).json();
+          };
+          await read();
+          await messages;
           render(id);
+          await read();
+          // A superseded poll need not reach the events endpoint.
+          if (fault === 'lateFlash') await fetch('/api/pico/v1/tasks?conversation_id=' + id);
+          else await read();
+          await new Promise(resolve => setTimeout(resolve, 300));
+          await read(true);
+          if (location.pathname !== '/c/' + id) return;
+          if (fault === 'lateFlash' && id === 'b') flash();
+          if (fault === 'lateAuto' && id === 'a' && !main.querySelector('aside')) {
+            main.querySelector('[data-testid=result-panel-toggle]').outerHTML = panel;
+          }
+          if (fault === 'lost' && id === 'a' && main.querySelector('aside')) {
+            main.querySelector('aside').outerHTML = toggle;
+          }
           if (id === 'b' && fault === (viaHome ? 'via' : 'direct')) {
             main.insertAdjacentHTML('beforeend', panel);
           }
@@ -128,7 +148,12 @@ async function exercise(t, fault) {
     document.querySelector('[data-testid=new-chat-button]').onclick = home;
     home();
   }, fault);
-  const report = await checkSwitches(page, base, 'token', async () => {});
+  const report = await checkSwitches(page, base, 'token', async name => {
+    if (fault === 'slowCapture' && name === 'noAutoOpen.png') {
+      await page.waitForFunction(() => performance.getEntriesByType('resource').filter(
+        entry => entry.name.endsWith('/runs/run-a/events')).length >= 4);
+    }
+  });
   assert.equal(report.cleanup, 'PASS');
   assert.deepEqual(deleted.sort(), fault === 'unexpectedFile' ? ['b'] : ['a', 'b']);
   return report;
@@ -140,6 +165,11 @@ test('all five checks pass for a clean switch and an observed ledger refresh', a
   assert.equal(report.exitCode, 0, JSON.stringify(report));
 });
 
+test('manual expansion still gets a refresh when the screenshot outlasts polling', async t => {
+  const report = await exercise(t, 'slowCapture');
+  assert.equal(report.exitCode, 0, JSON.stringify(report));
+});
+
 test('if B produced a file, stop setup and clean up just B', async t => {
   const report = await exercise(t, 'unexpectedFile');
   assert.equal(report.exitCode, 1);
@@ -148,6 +178,7 @@ test('if B produced a file, stop setup and clean up just B', async t => {
 
 for (const [fault, name] of [
   ['direct', 'direct'], ['via', 'viaHome'], ['auto', 'noAutoOpen'],
+  ['lateFlash', 'noFlash'], ['lateAuto', 'noAutoOpen'],
   ['lost', 'manual'], ['otherRun', 'manual'],
   ['flash', 'noFlash'], ['homeFlash', 'noFlash'], ['retained', 'noFlash'],
 ]) {
