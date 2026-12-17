@@ -46,6 +46,8 @@
 
 工作台登录态手动验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
+工作台匿名只读语言回退验收（#1689）运行 `node scripts/night-sandbox/p-workbench-i18n.mjs --base-url https://pico.aivia.asia`
+
 ## E2E 过门登记（`ap-check` 机读，格式固定，每条独占一行）
 
 命中下列路径的 PR，回执附 `E2E: <命令> → <结果> @<环境>`；`prod-update` 末尾跑同一条冒烟，失败即部署失败（#1095）。
