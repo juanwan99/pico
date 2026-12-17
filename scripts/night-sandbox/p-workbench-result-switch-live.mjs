@@ -235,12 +235,13 @@ async function main() {
     'base-url': { type: 'string' },
     'edu-login': { type: 'string' },
     'edu-school': { type: 'string' },
+    out: { type: 'string', default: path.join(ROOT, '.gpt-out/workbench-result-switch-live') },
   } });
   const base = new URL(values['base-url']).origin;
   const edu = {
     eduBase: 'https://edu.weiyuji.cn', loginName: values['edu-login'], school: values['edu-school'],
   };
-  const out = path.join(ROOT, '.gpt-out/workbench-result-switch-live');
+  const out = values.out;
   let lock, browser;
   let stage = 'account';
   try {

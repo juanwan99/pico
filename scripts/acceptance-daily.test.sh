@@ -146,6 +146,7 @@ while read -r name sep cards sep runtime entry args; do
   [[ -n $name && $name != '#'* ]] || continue
   check "登记入口存在 $name" '[[ -f $root/$entry ]]'
 done <"$manifest"
+check '登演练号的检查都把截图和报告写 /out（整跑只读挂载仓库）' '! grep -v "^#" "$manifest" | grep -F -- --edu-login | grep -qvF -- "--out /out"'
 # 依赖故障和诊断用这三条真实命令，后续登记新检查不改变这组的分母。
 sample=$(awk '$1 ~ /^p-workbench-(css-cascade|i18n|ui-live)$/' "$manifest")
 run() {
