@@ -125,7 +125,10 @@ async def test_park_timeout_reports_unanswered_without_choosing() -> None:
     kinds = [item[0] for item in events]
     assert "ui.prompt.begin" in kinds
     assert events[-1][0] == "ui.prompt.end"
-    assert events[-1][1]["text"] == "没等到回答，先往下做了"
+    assert events[-1][1]["waiting"] is False
+    assert events[-1][1]["pending"] is True
+    assert events[-1][1]["text"] == "先按自己的判断往下做了，仍可回答"
+    assert "老师稍后如果回答，会作为一条插话送到你这里，到时按老师的答案调整。" in out["note"]
     assert pending("run-to") is None
 
 
@@ -246,3 +249,103 @@ async def test_cancel_drops_pending() -> None:
     except asyncio.CancelledError:
         pass
     assert pending("run-cancel") is None
+
+
+async def test_next_ask_cannot_precede_the_previous_late_receipt() -> None:
+    from pico_orchestrator import ask_user
+
+    rid = "two-questions"
+    order = []
+    started = asyncio.Event()
+
+    async def deliver(question, choice):
+        order.append("ui.prompt.end")
+
+    async def emit(kind, payload):
+        order.append(kind)
+        if kind == "ui.prompt.begin":
+            assert answer(rid, "横版")
+
+    async def next_ask():
+        started.set()
+        return await park(rid, "方向？", ["横版", "竖版"], emit, timeout=1)
+
+    ask_user.register_late_sink(rid, deliver, lock=asyncio.Lock())
+    try:
+        async with ask_user.late_sink(rid) as send:
+            task = asyncio.create_task(next_ask())
+            await started.wait()
+            await send("纸张？", "A3")
+        assert (await task)["answer"] == "横版"
+        assert order == ["ui.prompt.end", "ui.prompt.begin", "ui.prompt.end"]
+    finally:
+        ask_user.unregister_late_sink(rid)
+
+
+async def test_parallel_asks_park_in_order() -> None:
+    rid = "parallel"
+    events = []
+
+    async def emit(kind, payload):
+        events.append(payload["text"])
+
+    first = asyncio.create_task(park(rid, "纸张？", ["A3", "A4"], emit, timeout=0.02))
+    second = asyncio.create_task(park(rid, "方向？", ["横", "竖"], emit, timeout=1))
+    try:
+        assert (await first)["pending"]
+        await asyncio.sleep(0)
+        assert events == ["纸张？", "先按自己的判断往下做了，仍可回答", "方向？"]
+        assert answer(rid, "横")
+        assert (await second)["answer"] == "横"
+    finally:
+        second.cancel()
+        await asyncio.gather(second, return_exceptions=True)
+
+
+def test_two_asks_start_their_http_wait_separately(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    import pytest
+    from test_lazy_page_hands import _HOOKS, BRIDGE, _node_strips_types
+
+    if not _node_strips_types():
+        pytest.skip("needs node >= 22.18 (type stripping)")
+    hooks = tmp_path / "hooks.mjs"
+    hooks.write_text(_HOOKS)
+    script = tmp_path / "asks.mjs"
+    script.write_text("""
+import { register } from "node:module";
+import assert from "node:assert/strict";
+register(process.argv[2]);
+const bridge = await import(process.argv[3]);
+const tools = {};
+bridge.default({ on() {}, registerTool(t) { tools[t.name] = t; } });
+const starts = [];
+let now = 0;
+globalThis.fetch = async (_, init) => {
+  const {tool} = JSON.parse(init.body);
+  starts.push([tool, now]);
+  if (tool === "web_search") return Response.json({ok: true, result: {}});
+
+  await Promise.resolve();
+  now += 180;
+  return Response.json({ ok: true, result: { pending: true } });
+};
+// Pi 0.84.4 executeToolCalls chooses the execution mode for the whole batch.
+const calls = [tools.ask_user, tools.web_search, tools.ask_user];
+const execute = (tool, i) => tool.execute(String(i), {question: String(i), options: ["A","B"]});
+if (calls.some(t => t.executionMode === "sequential")) {
+  for (const [i, tool] of calls.entries()) await execute(tool, i);
+} else {
+  await Promise.all(calls.map(execute));
+}
+assert.deepEqual(starts.filter(([name]) => name === "web_search"), [["web_search", 0]]);
+assert.deepEqual(starts.filter(([name]) => name === "ask_user"), [["ask_user", 0], ["ask_user", 180]]);
+assert.notEqual(tools.web_search.executionMode, "sequential");
+""")
+    subprocess.run(
+        [shutil.which("node"), str(script), hooks.as_uri(), BRIDGE.as_uri()],
+        env={"PICO_TRUE_PI_TOOL_URL": "http://localhost", "PICO_TRUE_PI_TOOL_TOKEN": "test"},
+        check=True,
+    )
