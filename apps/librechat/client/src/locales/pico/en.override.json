@@ -1,5 +1,6 @@
 {
   "com_nav_stop_generating": "Stop screen output (cloud task may continue)",
+  "com_ui_bulk_delete_error": "$t(com_ui_share_delete_error)",
   "com_ui_cancel_dialog": "Cancel dialog",
   "com_ui_confirm_bulk_delete": "Are you sure you want to delete the selected items? This action cannot be undone.",
   "com_ui_data_table": "Data Table",

@@ -56,11 +56,11 @@ const canonicalDigest = (table: object) => {
 
 // SHA-256 of canonical `key\0value\n` rows for the pre-migration active tables
 // (everything in the old zh-Hans/en tables except the 28/10 dead Pico-only keys),
-// plus the 19 shared-component strings that upstream en lacked (#1743).
+// plus 19 shared-component strings (#1743) and the shared-link deletion error (#1689).
 const PRE_MIGRATION_ZH_ACTIVE_DIGEST =
-  'd23d12d5d34550fe5c102e798f17b4bc4691b885a3a76db5380228f92d1d6d17';
+  '0e6ed07350ae5c0f85e727a2c20e38fd809994a9593da0d5d54bb7b8fe5977d8';
 const PRE_MIGRATION_EN_ACTIVE_DIGEST =
-  '77e12947004d047e20493cb5d0d0d820c043b3396dc582096a4c20f0795ba387';
+  '43941d5847009f4935f6c4f9457a26289f9ae67cc4c4c721dd86a02e675a9ef0';
 
 describe('Pico i18n overlay', () => {
   afterEach(() => {
@@ -72,10 +72,10 @@ describe('Pico i18n overlay', () => {
   it('merges overlay layers with brand priority over upstream and backfill', () => {
     expect(Object.keys(upstreamZh).length).toBe(1390);
     expect(Object.keys(zhBackfill).length).toBe(721);
-    expect(Object.keys(zhBrand).length).toBe(124);
-    expect(Object.keys(enOverride).length).toBe(23);
-    expect(Object.keys(picoTranslationZhHans).length).toBe(2114);
-    expect(Object.keys(picoTranslationEn).length).toBe(2113);
+    expect(Object.keys(zhBrand).length).toBe(125);
+    expect(Object.keys(enOverride).length).toBe(24);
+    expect(Object.keys(picoTranslationZhHans).length).toBe(2115);
+    expect(Object.keys(picoTranslationEn).length).toBe(2114);
 
     for (const key of Object.keys(zhBackfill)) {
       expect((upstreamZh as Record<string, string>)[key]).toBeUndefined();
@@ -108,6 +108,14 @@ describe('Pico i18n overlay', () => {
         (enOverride as Record<string, string>)[key],
       );
     }
+  });
+
+  it.each([
+    ['en', upstreamEn.com_ui_share_delete_error],
+    ['zh-Hans', upstreamZh.com_ui_share_delete_error],
+  ])('localizes a failed shared-link deletion in %s', async (locale, message) => {
+    await changeLanguageSafely(locale);
+    expect(i18n.t('com_ui_bulk_delete_error')).toBe(message);
   });
 
   it('matches pre-migration translations for every active key', () => {
