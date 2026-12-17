@@ -199,25 +199,32 @@ class ToolServer:
 
     async def _await_cancellable(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-        name: str, args: dict[str, Any], coro: Awaitable[Any],
+        name: str, args: dict[str, Any], invoke: Callable[[asyncio.Task[None]], Awaitable[Any]],
     ) -> tuple[bool, Any]:
-        task = asyncio.create_task(coro)  # type: ignore[arg-type]
-        self._inflight.add(task)
         disc = asyncio.create_task(_wait_disconnect(reader))
+        task = asyncio.create_task(invoke(disc))  # type: ignore[arg-type]
+        self._inflight.add(task)
         stop = asyncio.create_task(self._closed_event.wait())
         try:
-            done, _ = await asyncio.wait({task, disc, stop}, return_when=asyncio.FIRST_COMPLETED)
+            # A disconnected ask finishes its own wait and records the pending
+            # choice before we drop the HTTP reply. Other tools stop immediately.
+            waiters = {task, stop} if name == "ask_user" else {task, disc, stop}
+            done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
             if task not in done or task.cancelled():
                 if not task.done():
                     task.cancel()
                     await asyncio.gather(task, return_exceptions=True)
-                if disc not in done:
+                if not disc.done():
                     code = self._closed_code or ("run.stopped" if stop in done else "tool.cancelled")
                     await self._reject_409(writer, name, args, code, "tool cancelled")
                 else:
                     self.invocations.append((name, args, False))
                 return False, None
-            return True, task.result()
+            result = task.result()
+            if name == "ask_user" and disc.done():
+                self.invocations.append((name, args, False))
+                return False, None
+            return True, result
         finally:
             if not task.done():
                 task.cancel()
@@ -350,15 +357,17 @@ class ToolServer:
         if name == "ask_user":
             from pico_orchestrator import ask_user
 
-            async def ask() -> dict[str, Any]:
+            async def ask(disc: asyncio.Task[None]) -> dict[str, Any]:
                 q = str(args.get("question") or "")
-                result = await ask_user.park(self.run_id, q, args.get("options"), self.emit)
+                result = await ask_user.park(
+                    self.run_id, q, args.get("options"), self.emit, disconnect=disc,
+                )
                 # A late answer can arrive as soon as this task yields to the HTTP handler.
                 if result.get("answered") is False and result.get("pending") is True:
                     self.unanswered_asks.append(result["question"])
                 return result
 
-            ok, parked = await self._await_cancellable(reader, writer, name, args, ask())
+            ok, parked = await self._await_cancellable(reader, writer, name, args, ask)
             if not ok:
                 return
             self.invocations.append((name, args, True))
@@ -376,7 +385,7 @@ class ToolServer:
         )
         try:
             ok, result = await self._await_cancellable(
-                reader, writer, name, args, self.gateway.invoke(self.principal, name, args)
+                reader, writer, name, args, lambda _: self.gateway.invoke(self.principal, name, args)
             )
             if not ok:
                 return

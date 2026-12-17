@@ -323,21 +323,25 @@ const tools = {};
 bridge.default({ on() {}, registerTool(t) { tools[t.name] = t; } });
 const starts = [];
 let now = 0;
-globalThis.fetch = async () => {
-  starts.push(now);
+globalThis.fetch = async (_, init) => {
+  const {tool} = JSON.parse(init.body);
+  starts.push([tool, now]);
+  if (tool === "web_search") return Response.json({ok: true, result: {}});
+
   await Promise.resolve();
   now += 180;
   return Response.json({ ok: true, result: { pending: true } });
 };
 // Pi 0.84.4 executeToolCalls chooses the execution mode for the whole batch.
-const calls = [tools.ask_user, tools.ask_user];
+const calls = [tools.ask_user, tools.web_search, tools.ask_user];
 const execute = (tool, i) => tool.execute(String(i), {question: String(i), options: ["A","B"]});
 if (calls.some(t => t.executionMode === "sequential")) {
   for (const [i, tool] of calls.entries()) await execute(tool, i);
 } else {
   await Promise.all(calls.map(execute));
 }
-assert.deepEqual(starts, [0, 180]);
+assert.deepEqual(starts.filter(([name]) => name === "web_search"), [["web_search", 0]]);
+assert.deepEqual(starts.filter(([name]) => name === "ask_user"), [["ask_user", 0], ["ask_user", 180]]);
 assert.notEqual(tools.web_search.executionMode, "sequential");
 """)
     subprocess.run(

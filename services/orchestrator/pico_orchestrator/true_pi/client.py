@@ -261,8 +261,8 @@ class TruePiClientError(RuntimeError):
     """RPC / process failure (never silent success)."""
 
 
-class SteerAckLost(TruePiClientError):
-    """The transport sent the steer but could not confirm its disposition."""
+class ResponseTimeout(TruePiClientError):
+    """No RPC response by the deadline. Pi may still process the command."""
 
 
 @dataclass
@@ -358,7 +358,7 @@ class FakeTransport(TruePiTransport):
         try:
             raw = await asyncio.wait_for(self._resp_q.get(), timeout=timeout)
         except TimeoutError as exc:
-            raise TruePiClientError(f"timeout waiting for response {command_type}") from exc
+            raise ResponseTimeout(f"timeout waiting for response {command_type}") from exc
         if raw.get("command") != command_type:
             raise TruePiClientError(f"unexpected response {raw.get('command')} for {command_type}")
         if req_id is not None and raw.get("id") != req_id:
@@ -701,10 +701,12 @@ class SubprocessTransport(TruePiTransport):
                 try:
                     raw = await asyncio.wait_for(self._resp_q.get(), timeout=remaining)
                 except TimeoutError as exc:
-                    raise TruePiClientError(
+                    raise ResponseTimeout(
                         f"timeout waiting for response {command_type}"
                     ) from exc
                 if raw.get("_eof"):
+                    # EOF applies to every outstanding RPC, regardless of request ID.
+                    pending.append(raw)
                     raise TruePiClientError(
                         f"process ended before response {command_type}; "
                         f"stderr_tail={self._stderr_tail[-5:]}"
@@ -718,7 +720,7 @@ class SubprocessTransport(TruePiTransport):
                         await self._resp_q.put(p)
                     return raw
                 pending.append(raw)
-            raise TruePiClientError(f"timeout waiting for response {command_type}")
+            raise ResponseTimeout(f"timeout waiting for response {command_type}")
         except Exception:
             for p in pending:
                 await self._resp_q.put(p)
@@ -809,10 +811,7 @@ class TruePiRpcClient:
         """Queue a message Pi delivers after the running tools, before its next model call."""
         rid = f"s-{uuid.uuid4().hex[:8]}"
         await self.transport.send({"id": rid, "type": "steer", "message": message})
-        try:
-            resp = await self.transport.wait_response("steer", req_id=rid, timeout=10.0)
-        except (TruePiClientError, OSError) as exc:
-            raise SteerAckLost(str(exc)) from exc
+        resp = await self.transport.wait_response("steer", req_id=rid, timeout=10.0)
         if not resp.get("success"):
             raise TruePiClientError(f"steer rejected: {resp}")
 

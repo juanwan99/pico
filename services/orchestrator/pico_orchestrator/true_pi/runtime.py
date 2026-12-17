@@ -45,7 +45,7 @@ from pico_orchestrator.tools_builtin import build_default_gateway
 from pico_orchestrator.true_pi import steer as teacher_steer
 from pico_orchestrator.true_pi.client import (
     FakeTransport,
-    SteerAckLost,
+    ResponseTimeout,
     SubprocessTransport,
     TruePiClientError,
     TruePiRpcClient,
@@ -1350,7 +1350,7 @@ async def _run_true_pi_once(
                 if live.open:
                     try:
                         await client.steer(text)
-                    except SteerAckLost as exc:
+                    except ResponseTimeout as exc:
                         # Pi may still be executing tools. Leave it pending until
                         # message_start or the existing end-of-turn drain.
                         logger.warning("true_pi late answer ack lost run_id=%s: %s", rid, exc)

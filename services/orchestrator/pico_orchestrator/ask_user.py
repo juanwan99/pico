@@ -185,6 +185,7 @@ async def park(
     *,
     timeout: float = ASK_TIMEOUT_SEC,
     require_answer: bool = False,
+    disconnect: asyncio.Task[None] | None = None,
 ) -> dict[str, Any]:
     q = (question or "").strip()[:_MAX_Q]
     opts = _clean_options(options)
@@ -193,11 +194,12 @@ async def park(
     if len(opts) < 2:
         return {"ok": False, "error": "need at least two options"}
     async with _PARK_LOCKS.setdefault(run_id, asyncio.Lock()):
-        return await _park(run_id, q, opts, emit, timeout, require_answer)
+        return await _park(run_id, q, opts, emit, timeout, require_answer, disconnect)
 
 
 async def _park(
     run_id: str, q: str, opts: list[str], emit: Any, timeout: float, require_answer: bool,
+    disconnect: asyncio.Task[None] | None,
 ) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[str] = loop.create_future()
@@ -218,41 +220,22 @@ async def _park(
                     "options": opts,
                 },
             )
-        chosen = await asyncio.wait_for(fut, timeout=timeout)
-        if emit is not None:
-            await emit(
-                "ui.prompt.end",
-                {
-                    "source": "true-pi",
-                    "waiting": False,
-                    "text": "已选",
-                    "answer": chosen,
-                },
-            )
-        return {"ok": True, "answer": chosen, "question": q}
-    except TimeoutError:
-        _QUESTIONS.pop(run_id, None)
-        async with late_sink(run_id):
+        # Neither the timer nor a tool disconnect should cancel the answer
+        # or interrupt a ledger write. Check the choice before yielding again.
+        waiters = {fut} if disconnect is None else {fut, disconnect}
+        await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+        if fut.done():
+            chosen = fut.result()
             if emit is not None:
-                await emit("ui.prompt.end", _waiting_ended(require_answer))
-        # Explicit plan approval still needs the teacher; a preference does not.
-        if require_answer:
-            return {"ok": False, "error": "timeout", "question": q}
-        return {
-            "answered": False,
-            "pending": True,
-            "question": q,
-            "note": (
-                "老师 3 分钟内没有回答。按最稳妥、事后最容易改的做法继续，不要再问同一个问题；"
-                "交付说明里写明这一处是你自己定的、按什么定的。"
-                "老师稍后如果回答，会作为一条插话送到你这里，到时按老师的答案调整。"
-            ),
-        }
+                await emit(
+                    "ui.prompt.end",
+                    {"source": "true-pi", "waiting": False, "text": "已选", "answer": chosen},
+                )
+            return {"ok": True, "answer": chosen, "question": q}
     except asyncio.CancelledError:
         from app.run_resume import shutting_down
 
-        # cancel() removes the future. A disconnected tool cancels the task
-        # directly, possibly before the API gets its shutdown signal.
+        # Only explicit cancellation closes the question on a running API.
         if emit is not None and run_id not in _PENDING and not shutting_down():
             await emit(
                 "ui.prompt.end",
@@ -262,3 +245,20 @@ async def _park(
     finally:
         _PENDING.pop(run_id, None)
         _QUESTIONS.pop(run_id, None)
+
+    async with late_sink(run_id):
+        if emit is not None:
+            await emit("ui.prompt.end", _waiting_ended(require_answer))
+    # Explicit plan approval still needs the teacher; a preference does not.
+    if require_answer:
+        return {"ok": False, "error": "timeout", "question": q}
+    return {
+        "answered": False,
+        "pending": True,
+        "question": q,
+        "note": (
+            "老师 3 分钟内没有回答。按最稳妥、事后最容易改的做法继续，不要再问同一个问题；"
+            "交付说明里写明这一处是你自己定的、按什么定的。"
+            "老师稍后如果回答，会作为一条插话送到你这里，到时按老师的答案调整。"
+        ),
+    }

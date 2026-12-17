@@ -1,6 +1,7 @@
 """#1606: deliver a choice after park has left, including across a restart."""
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 
 import pytest
@@ -11,7 +12,12 @@ from httpx import ASGITransport, AsyncClient
 from pico_orchestrator import ask_user
 from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi import steer
-from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent, TruePiClientError
+from pico_orchestrator.true_pi.client import (
+    FakeTransport,
+    RpcEvent,
+    SubprocessTransport,
+    TruePiClientError,
+)
 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 from pico_orchestrator.true_pi.tool_server import ToolServer
 from test_restart_resume import _add_run, _events, _no_wait, _principal, _spec
@@ -43,6 +49,13 @@ def emitter(db, rid):
             return await append_event(session, rid, kind, payload)
 
     return emit
+
+
+async def disconnected_ask(server, reader):
+    args = {"question": QUESTION, "options": ["A4", "A3"]}
+    body = json.dumps({"tool": "ask_user", "arguments": args}).encode()
+    await server._tool(reader, None, {"authorization": f"Bearer {server.token}"}, body)
+    assert server.invocations == [("ask_user", args, False)]
 
 
 async def timeout(db, rid, *, plan=False):
@@ -184,9 +197,8 @@ async def test_restart_resumes_with_last_question_from_events(db, monkeypatch, c
             if kind == "ui.prompt.begin":
                 reader.feed_eof()
 
-        parked = ask_user.park(rid, QUESTION, ["A4", "A3"], disconnect)
-        ok, _ = await server._await_cancellable(reader, None, "ask_user", {}, parked)
-        assert not ok
+        server.emit = disconnect
+        await disconnected_ask(server, reader)
     elif cut in ("crash", "plan", "shutdown", "cancel"):
         # A kill leaves only the begin. Shutdown cancels the parked tool.
         async def before_cut(kind, payload):
@@ -400,7 +412,7 @@ async def test_lost_ack_after_injection_closes_once(db, monkeypatch):
                 async with asyncio.timeout(2):
                     while not await _events(db, rid, "run.steer"):
                         await asyncio.sleep(0.01)
-                raise TruePiClientError("timeout waiting for response steer")
+                return await wait(kind, timeout=0)
             return ack
 
         monkeypatch.setattr(pi, "wait_response", lose_ack)
@@ -420,7 +432,7 @@ async def test_ack_lost_before_long_tool_finishes(db, monkeypatch, injected):
         async def lose_ack(kind, **kwargs):
             ack = await wait(kind, **kwargs)
             if kind == "steer":
-                raise TruePiClientError("timeout waiting for response steer")
+                return await wait(kind, timeout=0)
             return ack
 
         # Hold message_start until after the retry from another tab.
@@ -514,3 +526,117 @@ async def test_explicit_steer_rejection_allows_retry(db, monkeypatch):
         assert (await post(rid)).status_code == 200
     assert len(await _events(db, rid, "run.steer")) == 1
     assert len(pi.messages("prompt")) == 1
+
+
+@pytest.mark.parametrize("timer_first", [True, False])
+async def test_answer_and_timeout_ready_together(db, monkeypatch, timer_first):
+    _, rid = await _add_run(db, spec=None)
+    async with running(db, rid) as pi:
+        loop = asyncio.get_running_loop()
+        begin = loop.create_future()
+        lookup = asyncio.Event()
+        ready = asyncio.Event()
+        read = run_service.list_events
+        call_at = loop.call_at
+
+        def schedule(when, callback, *args, **kwargs):
+            if asyncio.current_task() is not task:
+                return call_at(when, callback, *args, **kwargs)
+            # Finish the query and fire the park timer in the same loop turn.
+            if not timer_first:
+                ready.set()
+            handle = loop.call_soon(callback, *args, **kwargs)
+            if timer_first:
+                ready.set()
+            return handle
+
+        async def emit(kind, payload):
+            row = await emitter(db, rid)(kind, payload)
+            if kind == "ui.prompt.begin":
+                begin.set_result(row.id)
+                await lookup.wait()
+                monkeypatch.setattr(loop, "call_at", schedule)
+
+        async def crossing(*args, **kwargs):
+            events = await read(*args, **kwargs)
+            lookup.set()
+            await ready.wait()
+            return events
+
+        monkeypatch.setattr(run_service, "list_events", crossing)
+        async with asyncio.timeout(3):
+            task = asyncio.create_task(ask_user.park(rid, QUESTION, ["A4", "A3"], emit))
+            response = await post(rid, event_id=await begin)
+            result = await task
+        assert response.status_code == 200, response.text
+        assert result == {"ok": True, "answer": "A3", "question": QUESTION}
+        [end] = await _events(db, rid, "ui.prompt.end")
+        assert end["answer"] == "A3"
+        assert not pi.messages("steer")
+
+
+@pytest.mark.parametrize("cut", ["waiting", "writing_end"])
+async def test_tool_disconnect_keeps_question_answerable_without_restart(db, monkeypatch, cut):
+    _, rid = await _add_run(db, spec=None)
+    async with running(db, rid) as pi:
+        reader = asyncio.StreamReader()
+
+        if cut == "writing_end":
+            from functools import partial
+
+            monkeypatch.setattr(ask_user, "park", partial(ask_user.park, timeout=0))
+
+        async def emit(kind, payload):
+            if cut == "writing_end" and kind == "ui.prompt.end":
+                reader.feed_eof()
+            await emitter(db, rid)(kind, payload)
+            if cut == "waiting" and kind == "ui.prompt.begin":
+                reader.feed_eof()
+
+        server = ToolServer(principal=_principal(), gateway=None, run_id=rid, emit=emit)
+        await disconnected_ask(server, reader)
+        assert ask_user.pending(rid) is None
+        [end] = await _events(db, rid, "ui.prompt.end")
+        assert end["pending"] and not end["waiting"]
+        assert server.unanswered_asks == [QUESTION]
+        response = await post(rid)
+        assert response.status_code == 200 and response.json()["late"]
+        assert pi.messages("steer") == [SAID]
+
+
+@pytest.mark.parametrize("other_waiter", [False, True])
+async def test_pi_exits_before_steer_injection(db, tmp_path, other_waiter):
+    _, rid = await _add_run(db, spec=None)
+    await timeout(db, rid)
+    peer = SubprocessTransport(session_dir=tmp_path, tool_url="", tool_token="", run_id=rid)
+
+    class ExitingPi(Pi):
+        async def send(self, command):
+            if command["type"] == "steer":
+                self.sent.append(command)
+                await self._event_q.put(None)
+                await peer._resp_q.put({"type": "response", "command": "", "_eof": True})
+            else:
+                await super().send(command)
+
+        async def wait_response(self, kind, **kwargs):
+            if kind == "steer":
+                if other_waiter:
+                    # The limit reminder also waits for a steer ack on this transport.
+                    with pytest.raises(TruePiClientError, match="process ended"):
+                        await peer.wait_response("steer", req_id="limit")
+                return await peer.wait_response(kind, req_id=kwargs["req_id"], timeout=1)
+            return await super().wait_response(kind, **kwargs)
+
+    pi = ExitingPi()
+    task = asyncio.create_task(drive(db, rid, pi, "排版"))
+    await asyncio.wait_for(pi.ready.wait(), 3)
+    try:
+        with pytest.raises(TruePiClientError, match="process ended before response steer"):
+            await post(rid)
+    finally:
+        result = await asyncio.wait_for(task, 5)
+    assert result.code == "true_pi.stream_closed"
+    assert not await _events(db, rid, "run.steer")
+    [end] = await _events(db, rid, "ui.prompt.end")
+    assert end["pending"]
