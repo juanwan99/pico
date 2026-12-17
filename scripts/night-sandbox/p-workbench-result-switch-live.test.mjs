@@ -56,6 +56,9 @@ async function exercise(t, fault) {
     if (id === 'tasks') return route.fulfill({ json: {
       tasks: [{ latest_run: { id: 'run-' + url.searchParams.get('conversation_id') } }],
     } });
+    if (id === 'artifacts' && route.request().headers()['x-fail-refresh']) {
+      return route.fulfill({ status: 500, json: {} });
+    }
     if (id === 'artifacts') return route.fulfill({ json: {
       artifacts: url.searchParams.get('conversation_id') === 'a' ? [file] : [summary],
     } });
@@ -115,8 +118,16 @@ async function exercise(t, fault) {
           // poll finishes independently of clicks and may outlast the label.
           const read = async (last = false) => {
             await fetch('/api/pico/v1/tasks?conversation_id=' + id);
-            await fetch('/api/pico/v1/artifacts?conversation_id=' + id);
-            const run = id === 'a' && visitsToA === 2 && last && fault === 'otherRun' ? 'b' : id;
+            const manualPoll = id === 'a' && visitsToA === 2 && last;
+            const artifacts = await fetch('/api/pico/v1/artifacts?conversation_id=' + id, {
+              headers: manualPoll && fault === 'failedArtifacts' ? { 'x-fail-refresh': '1' } : {},
+            });
+            await artifacts.json();
+            // usePicoTaskLedger publishes the files before requesting events.
+            if (manualPoll && fault === 'lostOnArtifacts' && main.querySelector('aside')) {
+              main.querySelector('aside').outerHTML = toggle;
+            }
+            const run = manualPoll && fault === 'otherRun' ? 'b' : id;
             await (await fetch('/api/pico/v1/runs/run-' + run + '/events')).json();
           };
           await read();
@@ -179,15 +190,18 @@ test('if B produced a file, stop setup and clean up just B', async t => {
 for (const [fault, name] of [
   ['direct', 'direct'], ['via', 'viaHome'], ['auto', 'noAutoOpen'],
   ['lateFlash', 'noFlash'], ['lateAuto', 'noAutoOpen'],
+  ['lostOnArtifacts', 'manual'], ['failedArtifacts', 'manual'],
   ['lost', 'manual'], ['otherRun', 'manual'],
   ['flash', 'noFlash'], ['homeFlash', 'noFlash'], ['retained', 'noFlash'],
 ]) {
   test(fault + ' fails the named check and still deletes both chats', async t => {
     const report = await exercise(t, fault);
     assert.equal(report.exitCode, 1);
-    assert.equal(report.checks.find(row => row.name === name).status, 'FAIL');
+    const check = report.checks.find(row => row.name === name);
+    assert.equal(check.status, 'FAIL');
     if (name === 'manual') {
-      assert.equal(report.checks.find(row => row.name === name).step, 'refresh');
+      assert.equal(check.step, 'refresh');
+      if (fault !== 'otherRun') assert.equal(check.error, 'assertion');
     }
     if (name === 'noFlash') {
       assert.deepEqual(report.checks.filter(row => row.status === 'FAIL').map(row => row.name), [name]);

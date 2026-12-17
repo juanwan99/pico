@@ -27,8 +27,7 @@ const painted = page => page.evaluate(() => new Promise(resolve =>
 // These are single-turn chats. usePicoTaskLedger selects the run and starts
 // its first events read before scheduling one immediate and two timed polls.
 // Count task reads: a newer tick can cancel a slow poll before /events.
-async function lastEvents(page, base, id, pause) {
-  const api = base + '/api/pico/v1';
+async function lastPoll(page, api, id, pause) {
   const tasksUrl = api + '/tasks?conversation_id=' + id;
   let artifactsRequested = false;
   let polls;
@@ -36,20 +35,24 @@ async function lastEvents(page, base, id, pause) {
     const url = request.url();
     if (url === api + '/artifacts?conversation_id=' + id) artifactsRequested = true;
     if (artifactsRequested && url.startsWith(api + '/runs/')) polls ??= 0;
-    return polls != null && url === tasksUrl && ++polls === 3;
+    if (polls == null || url !== tasksUrl || ++polls !== 3) return false;
+    // Mark the request synchronously, before Playwright dispatches its route.
+    if (pause) pause.request = request;
+    return true;
   });
-  if (pause) pause.lastPoll = true;
-  return page.waitForRequest(async request => {
+  if (pause) return last;
+  await finishRead(page, api, last);
+}
+
+async function finishRead(page, api, last) {
+  const events = await page.waitForRequest(async request => {
     if (!request.url().startsWith(api + '/runs/')) return false;
     const response = await last.response();
     assert.ok(response?.ok());
     const { tasks } = await response.json();
     return request.url() === api + '/runs/' + tasks[0].latest_run.id + '/events';
   });
-}
-
-async function finishRead(request) {
-  const response = await request.response();
+  const response = await events.response();
   assert.ok(response?.ok());
   assert.ok(Array.isArray((await response.json()).events));
 }
@@ -95,6 +98,7 @@ async function observeSwitch(page, observations, name, navigate) {
 }
 
 export async function checkSwitches(page, base, token, capture) {
+  const api = base + '/api/pico/v1';
   const created = new Set();
   const observations = {};
   const panel = page.getByTestId('result-panel');
@@ -121,17 +125,16 @@ export async function checkSwitches(page, base, token, capture) {
   const select = async (id, pause) => {
     const item = page.getByTestId('sidebar-task-history').getByTestId('convo-item')
       .filter({ has: page.locator('[id="conversation-menu-' + id + '"]') });
-    const [events, response] = await Promise.all([
-      lastEvents(page, base, id, pause),
-      page.waitForResponse(base + '/api/pico/v1/artifacts?conversation_id=' + id),
+    const [pending, response] = await Promise.all([
+      lastPoll(page, api, id, pause),
+      page.waitForResponse(api + '/artifacts?conversation_id=' + id),
       openChat(page, base, id, () => item.getByTestId('convo-title').click()),
     ]);
     assert.ok(response.ok());
     const runId = deliveryRun((await response.json()).artifacts, id === a);
-    if (!pause) await finishRead(events);
     await completed.waitFor();
     assert.equal(await delivered.count(), id === a ? 1 : 0);
-    return pause ? events : runId;
+    return pause ? pending : runId;
   };
 
   return runChecks({
@@ -170,11 +173,12 @@ export async function checkSwitches(page, base, token, capture) {
       assert.ok(run);
       assert.equal(page.url(), base + '/c/' + b);
       row.step = 'refresh';
-      const url = base + '/api/pico/v1/runs/' + run + '/events';
-      const pause = { lastPoll: false, release: Promise.withResolvers() };
+      // Files are published before /events. Hold the whole final poll.
+      const url = api + '/tasks?conversation_id=' + a;
+      const pause = { release: Promise.withResolvers() };
       let held;
       const hold = async route => {
-        if (pause.lastPoll) {
+        if (route.request() === pause.request) {
           held = route.request();
           await pause.release.promise;
         }
@@ -188,8 +192,15 @@ export async function checkSwitches(page, base, token, capture) {
         await toggle.click();
         await panel.waitFor();
         row.step = 'refresh';
+        const refresh = Promise.all([
+          page.waitForRequest(api + '/artifacts?conversation_id=' + a),
+          finishRead(page, api, pending),
+        ]);
         pause.release.resolve();
-        await finishRead(pending);
+        const [files] = await refresh;
+        const response = await files.response();
+        assert.ok(response?.ok());
+        assert.equal(deliveryRun((await response.json()).artifacts, true), run);
         await painted(page);
         assert.equal(page.url(), base + '/c/' + a);
         assert.ok(await panel.isVisible());
