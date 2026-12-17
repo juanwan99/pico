@@ -31,6 +31,8 @@ export async function checkLanguages(browser, base) {
         origins: stored ? [{ origin, localStorage: [{ name: 'lang', value }] }] : [],
       },
     });
+    // Loading the production bundle from a distant runner can take ~25 s.
+    page.setDefaultTimeout(120_000);
     try {
       const copy = {};
       await watchPopups(page, copy);
