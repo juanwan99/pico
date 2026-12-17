@@ -44,6 +44,8 @@
 - git SHA 不当 Docker build-arg（§15）；同机只能一个 prod-update（flock，§97）；生产容器不继承宿主代理（§96）。
 - 吞错：`catch_guard.py` 挡新改行里的空 except / 不记原因就 return·continue；确有理由行尾写 `# swallow-ok: <原因>`。
 
+工作台匿名只读 CSS 级联顺序与静态回退验收（#1726）：`node scripts/night-sandbox/p-workbench-css-cascade.mjs --base-url https://pico.aivia.asia`
+
 工作台登录态手动验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
 工作台回复正文文件链接验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-body-file-link-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
