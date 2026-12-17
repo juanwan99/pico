@@ -82,9 +82,24 @@ async function exercise(t, fault) {
       main.lastChild.remove();
     }
     let visitsToA = 0;
-    const home = () => {
-      history.pushState({}, '', '/c/new');
-      main.innerHTML = '<textarea id="pico-wb-home-input"></textarea><button>发送</button>';
+    const paint = () => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const home = async () => {
+      const composer = '<textarea id="pico-wb-home-input"></textarea><button>发送</button>';
+      const outgoing = main.querySelector('aside');
+      if (fault === 'retainedHome' && outgoing) {
+        // Keep the same panel node for one paint. Settle the URL afterwards
+        // so landing() checks the final state, independently of noFlash.
+        history.pushState({}, '', '/c/new?model=pico-fast');
+        for (const child of [...main.children]) if (child !== outgoing) child.remove();
+        main.insertAdjacentHTML('afterbegin', composer);
+        await paint();
+        outgoing.remove();
+        history.replaceState({}, '', '/c/new');
+      } else {
+        history.pushState({}, '', '/c/new');
+        main.innerHTML = composer;
+      }
       if (fault === 'homeFlash' && document.getElementById('conversation-menu-a')) flash();
       main.querySelector('button').onclick = async () => {
         const id = document.getElementById('conversation-menu-b') ? 'a' : 'b';
@@ -108,8 +123,6 @@ async function exercise(t, fault) {
           history.pushState({}, '', '/c/' + id);
           if ((fault === 'retained' || fault === 'mixed') && id === 'b' && !viaHome) {
             // The router can paint all of A at B's URL before committing B.
-            const paint = () => new Promise(resolve =>
-              requestAnimationFrame(() => requestAnimationFrame(resolve)));
             await paint();
             if (fault === 'mixed') {
               // Both replies say “收到”. Only the message ID changes, not the panel node.
@@ -203,7 +216,7 @@ for (const [fault, name] of [
   ['lateFlash', 'noFlash'], ['lateAuto', 'noAutoOpen'],
   ['lostOnArtifacts', 'manual'], ['failedArtifacts', 'manual'],
   ['lost', 'manual'], ['otherRun', 'manual'],
-  ['flash', 'noFlash'], ['homeFlash', 'noFlash'], ['mixed', 'noFlash'],
+  ['flash', 'noFlash'], ['homeFlash', 'noFlash'], ['retainedHome', 'noFlash'], ['mixed', 'noFlash'],
 ]) {
   test(fault + ' fails the named check and still deletes both chats', async t => {
     const report = await exercise(t, fault);
@@ -216,6 +229,7 @@ for (const [fault, name] of [
     }
     if (name === 'noFlash') {
       if (fault === 'mixed') assert.equal(check.step, 'A→B');
+      if (fault === 'retainedHome') assert.equal(check.step, 'A→首页→B');
       assert.deepEqual(report.checks.filter(row => row.status === 'FAIL').map(row => row.name), [name]);
     }
   });

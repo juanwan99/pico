@@ -69,6 +69,8 @@ async function observeSwitch(page, observations, name, navigate) {
     let frame;
     const watchOutgoing = () => {
       if (!outgoing?.isConnected) return;
+      // The landing page has no message IDs and can disappear before B renders.
+      if (document.getElementById('pico-wb-home-input')) seen = true;
       if (location.pathname !== from) {
         for (const message of document.querySelectorAll('.message-render')) {
           alongside.add(message.id);
