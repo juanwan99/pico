@@ -190,6 +190,8 @@ describe('Markdown file links (#1612)', () => {
   it.each([
     ['outputs/Unit 1/单元教案.docx', '单元教案.docx'],
     ['outputs/一、二年级/课表.xlsx', '课表.xlsx'],
+    ['lesson plans/课表.xlsx', '课表.xlsx'],
+    ['Lesson plans/课表.xlsx', '课表.xlsx'],
     ['Lesson Plans/单元教案.docx', '单元教案.docx'],
     ['Unit 1/一、二年级/课表.xlsx', '课表.xlsx'],
     ['/workspace/outputs/期中考试通知.docx', '期中考试通知.docx'],

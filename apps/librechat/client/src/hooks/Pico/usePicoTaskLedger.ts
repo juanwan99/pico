@@ -15,7 +15,7 @@ import {
   type PicoTask,
   type PicoTaskLatestRun,
 } from '~/data-provider/pico/api';
-import { artifactLinks, conversationFiles } from '~/utils/picoLatestArtifacts';
+import { conversationFiles, latestOriginals } from '~/utils/picoLatestArtifacts';
 import { liveAskEvent } from '~/utils/picoAskPrompt';
 import { workbenchToolResultLine, workbenchToolStepLine } from '~/utils/picoWorkbenchProgress';
 import { teacherSafe } from '~/utils/picoTeacherText';
@@ -1032,27 +1032,23 @@ export function usePicoTaskLedger(
           linkHistory.current = {
             key,
             request: Promise.all(past.map((task) => getPicoTask(task.id))).then((details) =>
-              details.flatMap((detail) => detail.artifacts),
+              details.flatMap((detail) => latestOriginals(detail.artifacts)),
             ),
           };
         }
         const history = past.length ? linkHistory.current : undefined;
         const cached = history?.files;
-        setFiles(({ byFilename }) =>
-          conversationFiles(merged.enriched, merged.convo, byFilename, cached),
-        );
+        const publishFiles = (files?: PicoArtifact[]) =>
+          setFiles(({ byFilename }) =>
+            conversationFiles(merged.enriched, merged.convo, byFilename, files),
+          );
+        publishFiles(cached);
         if (history && !cached) {
           void history.request
             .then((files) => {
               if (cancelled) return;
               history.files = files;
-              setFiles((current) => ({
-                ...current,
-                byFilename: artifactLinks(
-                  [...merged.convo, ...merged.enriched, ...files],
-                  current.byFilename,
-                ),
-              }));
+              publishFiles(files);
             })
             .catch((error) => {
               if (cancelled) return;

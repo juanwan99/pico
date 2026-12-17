@@ -19,9 +19,8 @@ function findArtifact(text: string, byFilename: ReadonlyMap<string, PicoArtifact
     (part, i) =>
       (i > 0 && !part) ||
       byFilename.has(part.toLowerCase()) ||
-      // A command or description can precede a relative path in the first
-      // segment. Nested folder names can contain spaces.
-      (i === 0 && /(?:^[a-z][\w.-]*\s+(?=\D)|\s+[a-z_][\w.-]*$|：)/.test(part)) ||
+      // Spaces alone do not distinguish a command from a folder name.
+      (i === 0 && /^(?:python3?|请查看)\s|：/.test(part)) ||
       // A preceding filename can be absent from this conversation.
       /[^.]\.[a-z][a-z0-9]*$/i.test(part),
   );

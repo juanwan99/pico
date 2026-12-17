@@ -77,6 +77,10 @@ export function normalizeArtifactLinkName(value: string): string {
   return base.trim().toLowerCase();
 }
 
+export function latestOriginals(items: PicoArtifact[]) {
+  return latestArtifactsByFilename(items.filter((item) => !isDerivedArtifact(item)));
+}
+
 export function conversationFiles(
   taskFiles: PicoArtifact[],
   conversation: PicoArtifact[] = [],
@@ -86,16 +90,22 @@ export function conversationFiles(
   // Keep the current task first for chips and counts. For reply links the
   // conversation endpoint orders revisions across tasks, including restores.
   const artifacts = latestArtifactsByFilename([...taskFiles, ...conversation]);
-  const byFilename = artifactLinks([...conversation, ...taskFiles, ...history], previous);
+  // Each task already orders its versions. Compare only its latest originals
+  // across tasks, since an older task may have been rerun more recently.
+  const extra = history.length
+    ? [...latestOriginals(taskFiles), ...history].sort((a, b) =>
+        (b.created_at ?? '').localeCompare(a.created_at ?? ''),
+      )
+    : taskFiles;
+  const byFilename = artifactLinks([...conversation, ...extra], previous);
   return { artifacts, byFilename };
 }
 
-export function artifactLinks(
+function artifactLinks(
   items: PicoArtifact[],
   previous?: ReadonlyMap<string, PicoArtifact>,
 ): ReadonlyMap<string, PicoArtifact> {
-  const originals = items.filter((item) => !isDerivedArtifact(item));
-  const links = latestArtifactsByFilename(originals).filter(
+  const links = latestOriginals(items).filter(
     (item) => item.kind !== 'plan' && item.id && displayName(item) && !isBookkeepingArtifact(item),
   );
   const key = (item: PicoArtifact) => normalizeArtifactLinkName(displayName(item));

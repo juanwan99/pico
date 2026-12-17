@@ -171,6 +171,48 @@ describe('usePicoTaskLedger — terminal artifacts refresh (#461 PR-A2)', () => 
     expect(mockedApi.getPicoTask.mock.calls.filter(([id]) => id === past.id)).toHaveLength(2);
   });
 
+  it.each([false, true])('links the rerun beyond 80 files after reload (v2 active=%s)', async (active) => {
+    const current = terminalTask();
+    const later = { ...current, id: 'later', created_at: '2026-08-10T00:00:00Z' };
+    const first = { ...current, id: 'first', created_at: '2026-08-09T00:00:00Z' };
+    const reports = Array.from({ length: 81 }, (_, i) => ({
+      id: 'report-' + i,
+      title: i + '评语.docx',
+      kind: 'docx',
+      created_at: '2026-08-11T01:00:00Z',
+    }));
+    const sheet = { title: '课表.xlsx', kind: 'xlsx' };
+    const v1 = { ...sheet, id: 'v1', created_at: first.created_at };
+    const v2 = { ...sheet, id: 'v2', created_at: later.created_at };
+    const v3 = { ...sheet, id: 'rerun', created_at: '2026-08-10T12:00:00Z' };
+    const tasks = [
+      { task: current, artifacts: reports },
+      { task: later, artifacts: [v2] },
+      { task: first, artifacts: [v3, v1] },
+    ];
+    mockedApi.listPicoTasks.mockResolvedValue({ tasks: tasks.map(({ task }) => task) });
+    mockedApi.listPicoTaskRuns.mockImplementation(async (id) => ({
+      runs: [{
+        ...terminalRun(),
+        task_id: id,
+        id: 'run-' + id,
+        status: active && id === later.id ? 'running' : 'succeeded',
+      }],
+    }));
+    mockedApi.listPicoConversationArtifacts.mockResolvedValue({ artifacts: reports.slice(0, 80) });
+    mockedApi.getPicoTask.mockImplementation(async (id) => tasks.find(({ task }) => task.id === id)!);
+
+    for (let i = 0; i < 2; i++) {
+      const { result, unmount } = renderHook(() => usePicoTaskLedger(convId, false));
+      await waitFor(() => expect(result.current.byFilename.size).toBe(82));
+      expect(result.current.byFilename.get(sheet.title)?.id).toBe(v3.id);
+      expect(result.current.artifacts).toEqual(active ? [v2, ...reports.slice(0, 80)] : reports);
+      await act(async () => result.current.refresh());
+      expect(result.current.byFilename.get(sheet.title)?.id).toBe(v3.id);
+      unmount();
+    }
+  });
+
   it('keeps conversation version order while tracking an older active task', async () => {
     const old = { id: 'v1', title: '教案.docx', kind: 'docx', run_id: runId };
     const notes = { id: 'notes', title: '笔记.md', kind: 'markdown' };
