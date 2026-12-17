@@ -230,7 +230,7 @@ Batch coverage: 21/21 upstream files (4 style/build entry + 17 routing/Auth/Endp
 Scope paths checked against `19be8f60`:
 `client/src/hooks/Messages/`, `client/src/hooks/SSE/`, `client/src/components/Chat/Messages/`, `client/src/components/Messages/`, `client/src/components/Chat/PaneChatDock.tsx`, `client/src/hooks/Endpoint/Icons.tsx`, `client/src/hooks/Endpoint/UnknownIcon.tsx`.
 
-Batch coverage: 24/24 unique upstream files, missing 0 (6 upstream tests restored to `0/0`; 4 primary source files collapsed; 14 thin call sites retained in place). Note: the `#1686` summary says 23 upstream files, but its table enumerates 10 + 14 thin call sites = 24 distinct files (`git diff --numstat 19be8f60 6994de56` at card snapshot = `+579/-307`); all 24 are covered below.
+Batch coverage: 24/24 unique upstream files, missing 0 (6 upstream tests restored to `0/0`; 4 primary source files collapsed; 14 thin call sites retained in place). Note: the `#1686` summary says 23 upstream files, but its table enumerates 10 + 14 thin call sites = 24 distinct files (`git diff --numstat 19be8f60 6994de56` at card snapshot = `+579/-307`); all 24 are covered below. The two later #1612 entries are additional to that snapshot.
 
 ### 1. Upstream files retaining Pico call sites
 
@@ -245,6 +245,8 @@ Batch coverage: 24/24 unique upstream files, missing 0 (6 upstream tests restore
 
 | Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
 | --- | --- | --- | --- |
+| `client/src/Providers/index.ts` | Re-exports the artifact link context, provider and hook (#1612). | `client/src/Providers/PicoArtifactLinkContext.tsx` | `client/src/Providers/index.ts` — retain the context export. |
+| `client/src/components/Chat/Messages/Content/MarkdownComponents.tsx` | Makes matching filenames in assistant inline code and bold text open the latest file in the result panel. Disables artifact links inside anchors (#1612). | `client/src/Providers/PicoArtifactLinkContext.tsx`, `client/src/components/ui/pico-icons` | `client/src/components/Chat/Messages/Content/MarkdownComponents.tsx` — retain the assistant code and strong renderers and the anchor boundary. |
 | `client/src/components/Chat/Messages/HoverButtons.tsx` | Keeps copy + user-edit buttons on normal messages and the error-message retry branch (`error === true` → `regenerateEnabled` regenerate button); removes voice, fork, feedback, normal-message regenerate and continue controls (`+4/-113`). | — (in place) | Moved/removed in v0.8.9 — re-apply slim button set and keep the error-message regenerate retry branch. |
 | `client/src/components/Chat/Messages/Content/ContentParts.tsx` | Renders `PicoThinkingChain` (`collectThinkText`), skips `THINK` parts in the product column, and shows the chain for the latest turn (`+20/-4`). | `client/src/components/Chat/Messages/PicoThinkingChain.tsx`, `client/src/utils/picoThinking.ts` | Moved/removed in v0.8.9 — re-apply thinking-chain slot and THINK filtering. |
 | `client/src/components/Chat/Messages/Content/MessageContent.tsx` | Filters user-visible text through `stripPicoControlMarkers` (`isCreatedByUser` only) before rendering Markdown/MarkdownLite/plain text, so Pico ledger/workspace control markers never show in user bubbles. | `client/src/utils/picoControlMarkers.ts` | Moved/removed in v0.8.9 — re-apply user-message control-marker filtering in the replacement renderer. |

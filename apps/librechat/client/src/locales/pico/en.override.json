@@ -16,6 +16,7 @@
   "com_ui_no_options": "No options available",
   "com_ui_no_search_results": "No search results found",
   "com_ui_no_selection": "No selection",
+  "com_ui_no_valid_items": "No valid shared links to delete",
   "com_ui_search_table": "Search table",
   "com_ui_search_table_description": "Type to filter results",
   "com_ui_selected_count": "{count} selected",
