@@ -1,0 +1,15 @@
+# ECS 用户单元，在 /opt/pico 执行
+#   cp deploy/systemd/pico-acceptance.{service,timer} ~/.config/systemd/user/ && systemctl --user daemon-reload \
+#   && systemctl --user enable --now pico-acceptance.timer
+[Unit]
+Description=Pico daily workbench browser checks against production
+OnFailure=edu-backup-onfailure@%n.service
+
+[Service]
+Type=oneshot
+Environment=ACCEPT_OUT_ROOT=/data/ops/pico-acceptance
+ExecCondition=/bin/bash -c 'hour=$(TZ=Asia/Shanghai date +%%-H); ((hour >= 22 || hour < 6))'
+ExecStart=/bin/bash /opt/pico/scripts/acceptance-daily.sh
+Nice=10
+# 含等锁 50 分钟，已开的检查再给 4 分钟，余下 1 分钟汇总、留言。
+TimeoutStartSec=3300
