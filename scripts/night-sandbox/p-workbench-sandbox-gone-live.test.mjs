@@ -56,7 +56,7 @@ function fixture(fault) {
     <div data-testid="task-run-bar"><button data-testid="task-stop-button" id="stopTask">停止任务</button></div>
     <button id="toggle" data-testid="result-panel-toggle">结果区</button>
     <aside hidden id="panel" data-testid="result-panel">
-      <button data-testid="result-panel-close" onclick="panel.hidden=true;toggle.hidden=false">收起</button>
+      <button id="closeRail" data-testid="result-panel-close">收起</button>
       <div id="pane" data-testid="sandbox-web-pane"><span data-testid="sandbox-empty">空</span></div>
     </aside>
     <script>
@@ -64,10 +64,22 @@ function fixture(fault) {
       const api = '/api/pico/v1/';
       const get = async path => (await fetch(api + path)).json();
       let run, session, url;
-      toggle.onclick = () => {
-        panel.hidden = false;
+      // The real rail unmounts on close. 'hide' only hides it; 'reopen' comes back
+      // by itself before the check can click the toggle.
+      const rail = document.getElementById('panel');
+      const pane = document.getElementById('pane');
+      const open = () => {
+        document.body.append(rail);
+        rail.hidden = false;
         toggle.hidden = true;
         if (fault === 'remount' && pane.dataset.live === 'dead') fetch(url);
+      };
+      toggle.onclick = open;
+      document.getElementById('closeRail').onclick = () => {
+        if (fault === 'hide') rail.hidden = true;
+        else rail.remove();
+        toggle.hidden = false;
+        if (fault === 'reopen') queueMicrotask(open);
       };
       stopTask.onclick = async () => {
         await fetch(api + 'runs/' + run.id + '/cancel', { method: 'POST' });
@@ -106,6 +118,7 @@ function fixture(fault) {
         img.dataset.sessionId = fault === 'old' ? 'sbox_previous' : session;
         pane.replaceChildren(img);
         img.src = URL.createObjectURL(await shot.blob());
+        const still = img.src;
         const draw = async response => {
           const frame = JSON.parse((await response.text()).slice(6));
           if (frame.jpeg) img.src = 'data:image/jpeg;base64,' + frame.jpeg;
@@ -118,6 +131,8 @@ function fixture(fault) {
             setTimeout(async () => {
               const second = await fetch(current + '/stream?ack=1');
               if (fault !== 'stale') await draw(second);
+              // 'blink': the next screenshot poll replaces the resumed frame as soon as it loads.
+              if (fault === 'blink') img.addEventListener('load', () => { img.src = still; }, { once: true });
             }, 90);
           }
         }, 90);
@@ -151,9 +166,19 @@ test('三路 404、已回收、换会话、续流、临时故障和停止均可�
   ]);
 });
 
+test('结果区收起后被台账自己重新打开，也算重挂一次', async t => {
+  const report = await exercise(t, 'reopen');
+  assert.equal(report.exitCode, 0, JSON.stringify(report));
+});
+
+test('续流第二帧一加载就被截图换掉，也算画出来过', async t => {
+  const report = await exercise(t, 'blink');
+  assert.equal(report.exitCode, 0, JSON.stringify(report));
+});
+
 const missing = ['metadata404', 'screenshot404', 'stream404'];
 for (const [fault, failures] of [
-  ['repeat', [...missing, 'recycled']], ['remount', missing], ['blank', missing],
+  ['repeat', [...missing, 'recycled']], ['remount', missing], ['hide', [...missing, 'recycled']], ['blank', missing],
   ['popup', missing], ['dialog', missing], ['stop', ['stop']], ['old', ['nextSession']],
   ['no-retry', ['live']], ['stale', ['live']], ['transient', ['unavailable', 'offline']],
   ['flash', ['unavailable', 'offline']], ['console', ['recycled']],

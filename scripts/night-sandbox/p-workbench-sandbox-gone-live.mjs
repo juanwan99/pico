@@ -177,14 +177,25 @@ export async function checkSandbox(page, base, capture, errors = []) {
   const pane = panel.getByTestId('sandbox-web-pane');
   const dead = pane.getByTestId('sandbox-dead-copy').and(page.getByText('沙箱已关闭', { exact: true }));
   const watch = await page.evaluateHandle(() => {
-    const state = { popup: false, closed: false };
+    const state = { popup: false, closed: false, unmounted: false };
     const observer = new MutationObserver(() => {
       const alerts = document.querySelectorAll('[role="alert"],[role="alertdialog"],[role="dialog"],.toast-root');
       if ([...alerts].some(el => el.checkVisibility({ visibilityProperty: true }))) state.popup = true;
       if (document.querySelector('[data-testid="sandbox-dead-copy"]')) state.closed = true;
+      if (!document.querySelector('[data-testid="result-panel"]')) state.unmounted = true;
     });
     observer.observe(document.body, { childList: true, subtree: true, attributes: true });
-    return { state, close: () => observer.disconnect() };
+    // A resumed frame shows only until the next screenshot poll; keep every one that loaded.
+    const loaded = new Set();
+    const onLoad = ({ target }) => {
+      if (target instanceof HTMLImageElement && target.dataset.testid === 'sandbox-web-viewport' &&
+          target.naturalWidth) loaded.add(target.dataset.sessionId + ' ' + target.src);
+    };
+    document.addEventListener('load', onLoad, true);
+    return {
+      state, loaded,
+      close: () => { observer.disconnect(); document.removeEventListener('load', onLoad, true); },
+    };
   });
   const start = async (row, failure) => {
     dialogs = 0;
@@ -215,8 +226,14 @@ export async function checkSandbox(page, base, capture, errors = []) {
     if (failure !== 'recycled') assert.equal(row.failure, 404);
     await quiet(row);
     row.step = 'remount';
+    await watch.evaluate(({ state }) => { state.unmounted = false; });
     await panel.getByTestId('result-panel-close').click();
-    await page.getByTestId('result-panel-toggle').click();
+    // A ledger read finishing after the click may reopen the rail for this run's
+    // session, so the toggle can vanish. Click it only if it is there, in one page
+    // turn, then require that the panel really left the page and came back.
+    await page.evaluate(() => document.querySelector('[data-testid="result-panel-toggle"]')?.click());
+    await panel.waitFor();
+    assert.equal(await watch.evaluate(({ state }) => state.unmounted), true);
     await quiet(row);
     if (failure === 'metadata' || failure === 'recycled') assert.deepEqual(row.requests, ['metadata']);
   };
@@ -224,18 +241,19 @@ export async function checkSandbox(page, base, capture, errors = []) {
     const id = await start(row, failure);
     row.step = 'picture';
     const image = pane.getByTestId('sandbox-web-viewport');
-    const waitImage = async src => {
-      await page.waitForFunction(({ id, src }) => {
+    const waitImage = async () => {
+      await page.waitForFunction(id => {
         const img = document.querySelector('[data-testid="sandbox-web-viewport"]');
         return img?.dataset.sessionId === id && img.complete && img.naturalWidth &&
-          (src ? img.src === src : img.src.startsWith('blob:'));
-      }, { id, src });
+          img.src.startsWith('blob:');
+      }, id);
       await image.waitFor();
     };
     if (row.name === 'live') {
       for (const [index, jpeg] of frames.frames.entries()) {
         row.step = index ? 'resumed-frame' : 'first-frame';
-        await waitImage('data:image/jpeg;base64,' + jpeg);
+        await page.waitForFunction(([watch, key]) => watch.loaded.has(key),
+          [watch, id + ' data:image/jpeg;base64,' + jpeg]);
       }
       assert.ok(row.requests.filter(item => item === 'stream').length >= 2);
     } else {
