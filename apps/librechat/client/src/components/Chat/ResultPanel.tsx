@@ -35,6 +35,8 @@ import {
   type OfficeOpenIntent,
   type ResultPaneView,
 } from '~/utils/picoOpenInPane';
+import { usePicoArtifactLinkContext } from '~/Providers/PicoArtifactLinkContext';
+import { detectArtifactTypeFromFile, isCodeOnlyArtifact } from '~/utils/artifacts';
 import { latestArtifactsByFilename } from '~/utils/picoLatestArtifacts';
 import { resolveLedgerConversationId } from '~/utils/picoLedgerConvo';
 import { GENERIC_RETRY, teacherSafe } from '~/utils/picoTeacherText';
@@ -175,8 +177,12 @@ function safeArtifactUrl(raw: string): string | null {
   }
 }
 
+function fileExtension(name: string) {
+  return name.match(/\.[^./\\]+$/)?.[0] ?? '';
+}
+
 function artifactGlyphKind(name: string, kind: string): ArtifactItem['kind'] {
-  const value = `${name} ${kind}`.toLowerCase();
+  const value = [fileExtension(name), kind].join(' ').toLowerCase();
   if (/(?:\.html?|html)/.test(value)) {
     return 'html';
   }
@@ -190,20 +196,14 @@ function inlineArtifactBlob(body: string, name?: string): Blob {
   return new Blob([body], { type: 'text/plain;charset=utf-8' });
 }
 
-function isHtmlArtifact(artifact: ArtifactItem): boolean {
-  return (
-    artifact.kind === 'html' ||
-    /\.html?$/i.test(artifact.name || '') ||
-    /html/i.test(artifact.kindLabel || '')
-  );
-}
-
-function isImageArtifact(artifact: ArtifactItem, blobType?: string): boolean {
-  return (
-    /\.(png|jpe?g|gif|webp)$/i.test(artifact.name || '') ||
-    /image/i.test(artifact.kindLabel || '') ||
-    /image\//i.test(blobType || '')
-  );
+function previewKind(artifact: ArtifactItem, blobType = '') {
+  if (isOfficeArtifact(artifact)) {
+    return 'office';
+  }
+  if (isCodeOnlyArtifact(detectArtifactTypeFromFile({ filename: artifact.name }))) {
+    return 'text';
+  }
+  return classifyArtifactPreview(fileExtension(artifact.name), artifact.kindLabel, blobType);
 }
 
 function isOfficeArtifact(artifact: ArtifactItem): boolean {
@@ -229,6 +229,37 @@ function formatSize(n?: number): string {
 export function formatRunTokenUsage(_run?: PicoRun | null): string | null {
   // Teacher face is TurnPointsFooter 积分. Never show token counts here.
   return null;
+}
+
+function picoArtifactItem(artifact: PicoArtifact): ArtifactItem {
+  const name =
+    artifact.user_label?.trim() || artifact.title?.trim() || UNNAMED_ARTIFACT;
+  const kindLabel = artifact.kind?.trim() || UNKNOWN_KIND;
+  const encoding = (artifact.content_encoding || 'utf8').toLowerCase();
+  // Binary (base64) must never be treated as UTF-8 text in the panel.
+  const body =
+    encoding === 'utf8' && typeof artifact.inline === 'string'
+      ? artifact.inline
+      : undefined;
+  const byteSize =
+    typeof artifact.byte_size === 'number' && artifact.byte_size >= 0
+      ? artifact.byte_size
+      : body !== undefined
+        ? inlineArtifactBlob(body, name).size
+        : undefined;
+  return {
+    id: artifact.id,
+    name,
+    kindLabel,
+    sizeLabel: formatSize(byteSize) || '—',
+    kind: artifactGlyphKind(name, kindLabel),
+    url: undefined as string | undefined,
+    body,
+    picoArtifact: true,
+    contentEncoding: encoding,
+    byteSize,
+    contentSha256: artifact.content_sha256,
+  };
 }
 
 function collectArtifacts(messages: TMessage[] | null | undefined): ArtifactItem[] {
@@ -359,8 +390,7 @@ export default function ResultPanel({
   const [previewImage, setPreviewImage] = useState<string | null>(null);
   const [previewPdf, setPreviewPdf] = useState<string | null>(null);
   const [previewOffice, setPreviewOffice] = useState<string | null>(null);
-  const [previewTitle, setPreviewTitle] = useState<string | null>(null);
-  const [previewArtifactId, setPreviewArtifactId] = useState<string | null>(null);
+  const [previewArtifact, setPreviewArtifact] = useState<ArtifactItem | null>(null);
   const [localSandbox, setLocalSandbox] = useState<{
     sessionId: string;
     url: string;
@@ -445,36 +475,7 @@ export default function ResultPanel({
           }
           return true;
         })
-        .map((artifact) => {
-          const name =
-            artifact.user_label?.trim() || artifact.title?.trim() || UNNAMED_ARTIFACT;
-          const kindLabel = artifact.kind?.trim() || UNKNOWN_KIND;
-          const encoding = (artifact.content_encoding || 'utf8').toLowerCase();
-          // Binary (base64) must never be treated as UTF-8 text in the panel.
-          const body =
-            encoding === 'utf8' && typeof artifact.inline === 'string'
-              ? artifact.inline
-              : undefined;
-          const byteSize =
-            typeof artifact.byte_size === 'number' && artifact.byte_size >= 0
-              ? artifact.byte_size
-              : body !== undefined
-                ? inlineArtifactBlob(body, name).size
-                : undefined;
-          return {
-            id: artifact.id,
-            name,
-            kindLabel,
-            sizeLabel: formatSize(byteSize) || '—',
-            kind: artifactGlyphKind(name, kindLabel),
-            url: undefined as string | undefined,
-            body,
-            picoArtifact: true,
-            contentEncoding: encoding,
-            byteSize,
-            contentSha256: artifact.content_sha256,
-          };
-        });
+        .map(picoArtifactItem);
       // Filename-first: real files before misc. Keep composer uploads even when
       // the ledger already has generated HTML — otherwise PDF「打开」disappears.
       const seen = new Set(mapped.map((item) => item.id));
@@ -508,7 +509,7 @@ export default function ResultPanel({
     paneZoom.reset();
     // Reset scale when the teacher opens a different file or site.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [previewArtifactId, sandboxSession?.sessionId]);
+  }, [previewArtifact?.id, sandboxSession?.sessionId]);
 
   useEffect(() => {
     const onViewportResize = () => {
@@ -553,8 +554,7 @@ export default function ResultPanel({
     setPreviewImage(null);
     setPreviewPdf(null);
     setPreviewOffice(null);
-    setPreviewTitle(null);
-    setPreviewArtifactId(null);
+    setPreviewArtifact(null);
   };
 
   const openWebsiteInPane = async (rawUrl: string, message?: TMessage) => {
@@ -732,10 +732,9 @@ export default function ResultPanel({
   };
 
   const applyBlobPreview = async (artifact: ArtifactItem, blob: Blob) => {
-    const kind = classifyArtifactPreview(artifact.name, artifact.kindLabel, blob.type);
-    setPreviewTitle(artifact.name || '产物预览');
-    setPreviewArtifactId(artifact.id);
-    if (kind === 'html' || isHtmlArtifact(artifact) || /text\/html/i.test(blob.type || '')) {
+    const kind = previewKind(artifact, blob.type);
+    setPreviewArtifact(artifact);
+    if (kind === 'html') {
       setPreviewHtml(await readBlobText(blob, artifact.body));
       setView('overview');
       return;
@@ -750,14 +749,14 @@ export default function ResultPanel({
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 120_000);
       return;
     }
-    if (kind === 'image' || isImageArtifact(artifact, blob.type)) {
+    if (kind === 'image') {
       const objectUrl = URL.createObjectURL(blob);
       setPreviewImage(objectUrl);
       setView('overview');
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000);
       return;
     }
-    if (kind === 'office' || isOfficeArtifact(artifact)) {
+    if (kind === 'office') {
       if (artifact.picoArtifact) {
         try {
           const htmlBlob = await getPicoArtifactContent(artifact.id, false, { preview: true });
@@ -822,8 +821,8 @@ export default function ResultPanel({
         await applyBlobPreview(artifact, await response.blob());
         return;
       }
-      const kind = classifyArtifactPreview(artifact.name, artifact.kindLabel);
-      if (artifact.picoArtifact && (kind === 'office' || isOfficeArtifact(artifact))) {
+      const kind = previewKind(artifact);
+      if (artifact.picoArtifact && kind === 'office') {
         await applyBlobPreview(artifact, new Blob());
         return;
       }
@@ -838,13 +837,24 @@ export default function ResultPanel({
     }
   };
 
+  const links = usePicoArtifactLinkContext();
   useEffect(() => {
     const consume = () => {
       const pending = peekPendingPreviewId();
       if (!pending) {
         return;
       }
-      const match = artifacts.find((item) => item.id === pending);
+      let match = artifacts.find((item) => item.id === pending);
+      // A same-name extraction or an older active task may own the visible chip.
+      // Reply links also address originals in the conversation by their exact ID.
+      if (!match && links) {
+        for (const file of links.byFilename.values()) {
+          if (file.id === pending) {
+            match = picoArtifactItem(file);
+            break;
+          }
+        }
+      }
       if (!match) {
         return;
       }
@@ -856,7 +866,7 @@ export default function ResultPanel({
     return () => window.removeEventListener(PICO_PENDING_PREVIEW_EVENT, consume);
     // Strip stashes an id then opens this panel; consume once the file list is ready.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [artifacts]);
+  }, [artifacts, links]);
 
   useEffect(() => {
     if (!officeBox?.artifactId) {
@@ -928,15 +938,8 @@ export default function ResultPanel({
     }
   };
 
-  const previewArtifact = previewArtifactId
-    ? artifacts.find((item) => item.id === previewArtifactId)
-    : undefined;
-  const officePreview =
-    previewHtml !== null &&
-    Boolean(
-      (previewArtifact && isOfficeArtifact(previewArtifact)) ||
-        /\.(docx?|pptx?|xlsx?|odt|odp|ods)$/i.test(previewTitle || ''),
-    );
+  const previewTitle = previewArtifact?.name || '产物预览';
+  const officePreview = previewHtml !== null && previewArtifact && isOfficeArtifact(previewArtifact);
 
   const showZoom = Boolean(previewHtml || previewImage);
 
