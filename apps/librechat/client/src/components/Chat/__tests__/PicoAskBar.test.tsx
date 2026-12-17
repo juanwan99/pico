@@ -63,6 +63,19 @@ describe('PicoAskBar main column', () => {
     expect(screen.queryByTestId('pico-ask-busy')).not.toBeInTheDocument();
   });
 
+  it('keeps a rejected old choice off the next question in the same run', async () => {
+    const old = event({ text: '纸张？', options: ['A4', 'A3'] });
+    const next = { ...event({ text: '方向？', options: ['横', '竖'] }), id: 'next', seq: 3 };
+    mockAnswerPicoAsk.mockRejectedValueOnce(new Error('409'));
+    const { rerender } = render(<PicoAskBar run={run()} events={[old]} />);
+    fireEvent.click(screen.getByRole('button', { name: 'A3' }));
+    expect(await screen.findByTestId('pico-ask-error')).toBeInTheDocument();
+    const end = { ...old, id: 'end', seq: 2, type: 'ui.prompt.end', payload: { answer: 'A4' } };
+    rerender(<PicoAskBar run={run()} events={[old, end, next]} />);
+    expect(screen.getByRole('button', { name: '横' })).toBeEnabled();
+    expect(screen.queryByTestId('pico-ask-error')).not.toBeInTheDocument();
+  });
+
   it('keeps the latest choices after timeout and removes them on late delivery', async () => {
     const question = event({ text: '用 A4 还是 A3 排版？', options: ['A4', 'A3'] });
     const events = [

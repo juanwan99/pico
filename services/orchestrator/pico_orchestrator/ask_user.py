@@ -73,27 +73,50 @@ def _waiting_ended(require_answer: bool) -> dict[str, Any]:
     }
 
 
+def late_receipt(answer: str | None) -> dict[str, Any]:
+    return {
+        "source": "true-pi",
+        "waiting": False,
+        "late": True,
+        "answer": answer,
+        "text": "已收到回答，正在按你的选择调整",
+    }
+
+
 async def restore_after_restart(
     run_id: str, factory: Any, emit: Any, carried: list[str],
-) -> None:
+) -> list[str]:
     from app.run_service import list_events
 
     from pico_orchestrator.true_pi.client import PLAN_NEXT_QUESTION
 
     async with factory() as session:
         events = await list_events(session, run_id)
+    injected = {
+        e.payload["ask_event_id"]: e.payload.get("answer")
+        for e in events if e.type == "run.steer" and "ask_event_id" in e.payload
+    }
     # A model switch may already be carrying an accepted answer in this process.
-    accounted = {e.payload.get("ask_event_id") for e in events if e.type == "run.steer"}
-    accounted.update(item.event_id for item in carried if isinstance(item, LateAnswer))
+    queued = {item.event_id for item in carried if isinstance(item, LateAnswer)}
     replay = []
+    unanswered = []
     for index, (begin, end) in enumerate(questions(events)):
+        if begin.id in injected:
+            # Injection can precede the RPC ack and thus the closing receipt.
+            if index == 0 and (end is None or end.get("pending")):
+                await emit("ui.prompt.end", late_receipt(injected[begin.id]))
+            continue
         if index == 0 and end is None:
             # Before require_answer was persisted, Pi used its fixed plan dialog.
             plan = begin.payload.get("require_answer", begin.payload["text"] == PLAN_NEXT_QUESTION)
-            await emit("ui.prompt.end", _waiting_ended(plan))
-        if end and end.get("late") and begin.id not in accounted:
+            end = _waiting_ended(plan)
+            await emit("ui.prompt.end", end)
+        if end and end.get("pending"):
+            unanswered.append(begin.payload["text"])
+        elif end and end.get("late") and begin.id not in queued:
             replay.append(LateAnswer(begin, end["answer"]))
     carried[:0] = reversed(replay)
+    return unanswered[::-1]
 
 
 def register_late_sink(run_id: str, fn: LateSink, *, lock: asyncio.Lock) -> None:
@@ -228,8 +251,9 @@ async def _park(
     except asyncio.CancelledError:
         from app.run_resume import shutting_down
 
-        # Shutdown interrupts the wait. Only a resumed run should reopen it.
-        if emit is not None and not shutting_down():
+        # cancel() removes the future. A disconnected tool cancels the task
+        # directly, possibly before the API gets its shutdown signal.
+        if emit is not None and run_id not in _PENDING and not shutting_down():
             await emit(
                 "ui.prompt.end",
                 {"source": "true-pi", "waiting": False, "text": "已取消"},

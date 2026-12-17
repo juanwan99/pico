@@ -13,6 +13,7 @@ from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi import steer
 from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent, TruePiClientError
 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
+from pico_orchestrator.true_pi.tool_server import ToolServer
 from test_restart_resume import _add_run, _events, _no_wait, _principal, _spec
 from test_restart_resume import db as resume_db
 
@@ -160,12 +161,33 @@ async def test_after_agent_end_next_prompt(db):
     assert event["late"] is True and event["text"] == SAID
 
 
-@pytest.mark.parametrize("cut", ["timeout", "shutdown", "crash", "plan", "cancel", "queued", "seen"])
+@pytest.mark.parametrize(
+    "cut",
+    [
+        "timeout", "shutdown", "crash", "plan", "cancel", "queued", "seen",
+        "disconnect", "injected", "unanswered", "repeated",
+    ],
+)
 async def test_restart_resumes_with_last_question_from_events(db, monkeypatch, cut):
     _, rid = await _add_run(db, spec=_spec())
     emit = emitter(db, rid)
+    if cut == "repeated":
+        await timeout(db, rid)
     await ask_user.park(rid, "旧问题", ["甲", "乙"], emit, timeout=0)
-    if cut in ("crash", "plan", "shutdown", "cancel"):
+    if cut in ("disconnect", "unanswered"):
+        # The proxy closes first. The old API has not received SIGTERM yet.
+        reader = asyncio.StreamReader()
+        server = ToolServer(principal=_principal(), gateway=None, run_id=rid)
+
+        async def disconnect(kind, payload):
+            await emit(kind, payload)
+            if kind == "ui.prompt.begin":
+                reader.feed_eof()
+
+        parked = ask_user.park(rid, QUESTION, ["A4", "A3"], disconnect)
+        ok, _ = await server._await_cancellable(reader, None, "ask_user", {}, parked)
+        assert not ok
+    elif cut in ("crash", "plan", "shutdown", "cancel"):
         # A kill leaves only the begin. Shutdown cancels the parked tool.
         async def before_cut(kind, payload):
             if kind == "ui.prompt.begin":
@@ -179,6 +201,23 @@ async def test_restart_resumes_with_last_question_from_events(db, monkeypatch, c
             await ask_user.park(rid, QUESTION, ["A4", "A3"], before_cut, require_answer=cut == "plan")
     else:
         await timeout(db, rid)
+        if cut == "injected":
+            async with running(db, rid, interrupt=True) as first:
+                wait = first.wait_response
+
+                async def cut_before_receipt(kind, **kwargs):
+                    ack = await wait(kind, **kwargs)
+                    if kind == "steer":
+                        async with asyncio.timeout(2):
+                            while not await _events(db, rid, "run.steer"):
+                                await asyncio.sleep(0.01)
+                        raise asyncio.CancelledError
+                    return ack
+
+                monkeypatch.setattr(first, "wait_response", cut_before_receipt)
+                with pytest.raises(asyncio.CancelledError):
+                    await post(rid)
+                assert (await _events(db, rid, "ui.prompt.end"))[-1]["pending"]
         if cut in ("queued", "seen"):
             async with running(db, rid, settled=cut == "queued", interrupt=cut == "queued"):
                 assert (await post(rid)).status_code == 200
@@ -206,17 +245,24 @@ async def test_restart_resumes_with_last_question_from_events(db, monkeypatch, c
     assert await run_resume.resume_orphaned_runs() == 1
     try:
         await asyncio.wait_for(pi.ready.wait(), 3)
-        response = await post(rid)
-        if cut in ("queued", "seen", "plan", "cancel"):
-            assert response.status_code == 409
-        else:
-            assert response.status_code == 200 and response.json()["late"]
+        if cut != "unanswered":
+            response = await post(rid)
+            if cut in ("queued", "seen", "plan", "cancel", "injected"):
+                assert response.status_code == 409
+                assert response.json()["detail"] == "这问已经答过了"
+            else:
+                assert response.status_code == 200 and response.json()["late"]
     finally:
         await pi.finish()
         await asyncio.gather(*list(run_service._inflight_run_tasks))
-    if cut in ("queued", "seen"):
+    if cut in ("queued", "seen", "injected"):
+        assert not pi.messages("steer")
+        received = (await _events(db, rid, "ui.prompt.end"))[-1]
+        assert received["late"] and received["answer"] == "A3"
         assert "\n".join(pi.messages("prompt")).count(SAID) == int(cut == "queued")
         assert len(await _events(db, rid, "run.steer")) == 1
+    elif cut == "unanswered":
+        assert not pi.messages("steer")
     elif cut in ("plan", "cancel"):
         assert not pi.messages("steer")
         assert not (await _events(db, rid, "ui.prompt.end"))[-1].get("pending")
@@ -224,7 +270,13 @@ async def test_restart_resumes_with_last_question_from_events(db, monkeypatch, c
         assert pi.messages("steer") == [SAID]
         assert (await _events(db, rid, "ui.prompt.end"))[-2]["pending"]
     async with db() as session:
-        assert (await session.get(RunRow, rid)).status == "succeeded"
+        run = await session.get(RunRow, rid)
+        assert run.status == "succeeded"
+    final = (await _events(db, rid, "message.delta"))[-1]["text"]
+    assert "过程中问过你「旧问题」" in final
+    assert final.count(f"过程中问过你「{QUESTION}」") == int(cut in ("unanswered", "repeated"))
+    if cut == "repeated":
+        assert final.index(QUESTION) < final.index("旧问题")
 
 
 @pytest.mark.parametrize("status", ["succeeded", "cancelled", "failed"])
@@ -355,4 +407,110 @@ async def test_lost_ack_after_injection_closes_once(db, monkeypatch):
         assert (await post(rid)).status_code == 200
         assert (await post(rid)).status_code == 409
     assert pi.messages("steer") == [SAID]
+    assert len(pi.messages("prompt")) == 1
+
+
+@pytest.mark.parametrize("injected", [True, False])
+async def test_ack_lost_before_long_tool_finishes(db, monkeypatch, injected):
+    _, rid = await _add_run(db, spec=None)
+    async with running(db, rid) as pi:
+        await timeout(db, rid)
+        wait = pi.wait_response
+
+        async def lose_ack(kind, **kwargs):
+            ack = await wait(kind, **kwargs)
+            if kind == "steer":
+                raise TruePiClientError("timeout waiting for response steer")
+            return ack
+
+        # Hold message_start until after the retry from another tab.
+        with monkeypatch.context() as m:
+            m.setattr(pi, "send", FakeTransport.send.__get__(pi))
+            m.setattr(pi, "wait_response", lose_ack)
+            assert (await post(rid)).status_code == 200
+            assert (await post(rid)).status_code == 409
+        if injected:
+            user = {"type": "message_start", "message": {"role": "user", "content": SAID}}
+            await pi._event_q.put(RpcEvent(user))
+    assert pi.messages("steer") == [SAID]
+    assert pi.messages("prompt")[1:] == ([] if injected else [SAID])
+    [receipt] = await _events(db, rid, "run.steer")
+    assert receipt["text"] == SAID
+
+
+@pytest.mark.parametrize("stop,code", [("length", "output.truncated"), ("error", "model.usage_limit")])
+async def test_failed_adjustment_does_not_repair_stale_facts(db, monkeypatch, stop, code):
+    _, rid = await _add_run(db, spec=None)
+    await timeout(db, rid)
+    turn = [{"type": "agent_start"}, {"type": "turn_start"}, *DONE]
+    msg = {"role": "assistant", "stopReason": stop, "content": "部分", "errorMessage": "quota"}
+    adjustment = [
+        *turn[:2],
+        {"type": "message_start", "message": {"role": "user", "content": SAID}},
+        {"type": "message_end", "message": msg},
+        {"type": "turn_end", "message": msg},
+        {"type": "agent_end", "willRetry": False, "messages": [msg]},
+        {"type": "agent_settled"},
+    ]
+    pi = FakeTransport(scripted=turn, scripted_after_prompt=[adjustment, turn])
+
+    async def check(*args, **kwargs):
+        assert (await post(rid)).status_code == 200
+        return ["调整前缺文件"]
+
+    monkeypatch.setattr("pico_orchestrator.true_pi.runtime._self_check_now", check)
+    result = await drive(db, rid, pi, "生成 排版.docx")
+    assert not await _events(db, rid, "run.resume")
+    assert result.status == "failed" and result.code == code
+    assert len([c for c in pi.sent if c["type"] == "prompt"]) == 2
+
+
+async def test_timeout_during_event_id_lookup(db, monkeypatch):
+    _, rid = await _add_run(db, spec=None)
+    async with running(db, rid) as pi:
+        lookup = asyncio.Event()
+        begin = asyncio.get_running_loop().create_future()
+        read = run_service.list_events
+
+        async def emit(kind, payload):
+            row = await emitter(db, rid)(kind, payload)
+            if kind == "ui.prompt.begin":
+                begin.set_result(row.id)
+                await lookup.wait()
+
+        async def crossing(*args, **kwargs):
+            events = await read(*args, **kwargs)
+            if not lookup.is_set():
+                lookup.set()
+                while ask_user.pending(rid):
+                    await asyncio.sleep(0)
+            return events
+
+        monkeypatch.setattr(run_service, "list_events", crossing)
+        async with asyncio.timeout(3):
+            task = asyncio.create_task(ask_user.park(rid, QUESTION, ["A4", "A3"], emit, timeout=0))
+            response = await post(rid, event_id=await begin)
+            assert (await task)["pending"]
+            assert response.status_code == 200 and response.json()["late"]
+            assert (await post(rid, event_id=await begin)).status_code == 409
+        assert pi.messages("steer") == [SAID]
+
+
+async def test_explicit_steer_rejection_allows_retry(db, monkeypatch):
+    _, rid = await _add_run(db, spec=None)
+    async with running(db, rid) as pi:
+        await timeout(db, rid)
+        with monkeypatch.context() as m:
+            m.setattr(pi, "send", FakeTransport.send.__get__(pi))
+            wait = pi.wait_response
+
+            async def reject(kind, **kwargs):
+                ack = await wait(kind, **kwargs)
+                return {**ack, "success": False} if kind == "steer" else ack
+
+            m.setattr(pi, "wait_response", reject)
+            with pytest.raises(TruePiClientError, match="steer rejected"):
+                await post(rid)
+        assert (await post(rid)).status_code == 200
+    assert len(await _events(db, rid, "run.steer")) == 1
     assert len(pi.messages("prompt")) == 1

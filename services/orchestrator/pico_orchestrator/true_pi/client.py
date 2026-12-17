@@ -261,6 +261,10 @@ class TruePiClientError(RuntimeError):
     """RPC / process failure (never silent success)."""
 
 
+class SteerAckLost(TruePiClientError):
+    """The transport sent the steer but could not confirm its disposition."""
+
+
 @dataclass
 class RpcEvent:
     raw: dict[str, Any]
@@ -805,7 +809,10 @@ class TruePiRpcClient:
         """Queue a message Pi delivers after the running tools, before its next model call."""
         rid = f"s-{uuid.uuid4().hex[:8]}"
         await self.transport.send({"id": rid, "type": "steer", "message": message})
-        resp = await self.transport.wait_response("steer", req_id=rid, timeout=10.0)
+        try:
+            resp = await self.transport.wait_response("steer", req_id=rid, timeout=10.0)
+        except (TruePiClientError, OSError) as exc:
+            raise SteerAckLost(str(exc)) from exc
         if not resp.get("success"):
             raise TruePiClientError(f"steer rejected: {resp}")
 

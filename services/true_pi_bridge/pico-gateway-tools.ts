@@ -306,6 +306,8 @@ export default function (pi: ExtensionAPI) {
       label: name,
       description,
       parameters,
+      // Let Pi finish each three-minute wait before opening the next HTTP request.
+      executionMode: name === "ask_user" ? "sequential" : undefined,
       // Upstream compat shim: some models send `null` for a no-arg call, which
       // Pi's schema check rejects before execute ("root: must be object").
       prepareArguments: (args: unknown) =>

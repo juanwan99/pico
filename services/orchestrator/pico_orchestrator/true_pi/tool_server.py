@@ -350,14 +350,18 @@ class ToolServer:
         if name == "ask_user":
             from pico_orchestrator import ask_user
 
-            q = str(args.get("question") or "")
-            park_coro = ask_user.park(self.run_id, q, args.get("options"), self.emit)
-            ok, parked = await self._await_cancellable(reader, writer, name, args, park_coro)
+            async def ask() -> dict[str, Any]:
+                q = str(args.get("question") or "")
+                result = await ask_user.park(self.run_id, q, args.get("options"), self.emit)
+                # A late answer can arrive as soon as this task yields to the HTTP handler.
+                if result.get("answered") is False and result.get("pending") is True:
+                    self.unanswered_asks.append(result["question"])
+                return result
+
+            ok, parked = await self._await_cancellable(reader, writer, name, args, ask())
             if not ok:
                 return
             self.invocations.append((name, args, True))
-            if parked.get("answered") is False and parked.get("pending") is True:
-                self.unanswered_asks.append(parked["question"])
             await self._write(writer, 200, {"ok": True, "tool": name, "result": parked})
             return
         token = bind_usage_context(

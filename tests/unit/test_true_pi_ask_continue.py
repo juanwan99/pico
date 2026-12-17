@@ -470,3 +470,19 @@ async def test_real_plan_park_still_times_out_without_execute(harness):
     assert result.error == "超时未选，没有继续。请再发一次。"
     assert not any(c["type"] == "extension_ui_response" for c in pi.sent)
     assert [p["text"] for k, p in events if k == "ui.prompt.end"] == ["超时未选"]
+
+
+async def test_late_answer_before_gateway_writes_timeout_reply(harness, monkeypatch):
+    wait = ToolServer._await_cancellable
+
+    async def answer_between_timeout_and_reply(server, *args):
+        outcome = await wait(server, *args)
+        async with ask_user.late_sink(server.run_id) as send:
+            await send(SimpleNamespace(id="begin", payload={"text": QUESTION}), "A3")
+        return outcome
+
+    monkeypatch.setattr(ToolServer, "_await_cancellable", answer_between_timeout_and_reply)
+    result, events, server, _ = await harness()
+    assert any(k == "ui.prompt.end" and p.get("late") for k, p in events)
+    assert server.unanswered_asks == []
+    assert "AI 自己定的" not in result.final_text

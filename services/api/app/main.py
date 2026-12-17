@@ -2326,24 +2326,32 @@ async def answer_ask_user(
             raise HTTPException(status_code=409, detail="这问已经答过了")
         return {"ok": True, "run_id": run_id}
 
-    # Older mobile clients submit only the answer.
-    if body.event_id is None and ask_user.pending(run_id):
-        return answer_waiting()
-
-    async with ask_user.late_sink(run_id) as send:
-        waiting = ask_user.pending(run_id)
+    async def current_question():
         events = await run_service.list_events(session, run_id)
         for begin, end in ask_user.questions(events):
             if body.event_id is not None and body.event_id != begin.id:
                 raise HTTPException(status_code=409, detail="这问已经答过了")
             if end is not None and end.get("pending") is not True:
                 raise HTTPException(status_code=409, detail="这问已经答过了")
-            if waiting is not None and waiting is ask_user.pending(run_id) and end is None:
-                return answer_waiting()
-            if waiting is None and end and send is not None:
-                await send(begin, answer)
-                return {"ok": True, "run_id": run_id, "late": True}
-            break
+            return begin, end
+        raise HTTPException(status_code=409, detail="no pending question")
+
+    waiting = ask_user.pending(run_id)
+    if waiting is not None:
+        # Older mobile clients submit only the answer.
+        if body.event_id is None:
+            return answer_waiting()
+        # Never hold the receipt lock across a live lookup. If the wait expires
+        # during the read, join the timeout writer below and recheck the same ID.
+        _, end = await current_question()
+        if waiting is ask_user.pending(run_id) and end is None:
+            return answer_waiting()
+
+    async with ask_user.late_sink(run_id) as send:
+        begin, end = await current_question()
+        if ask_user.pending(run_id) is None and end and send is not None:
+            await send(begin, answer)
+            return {"ok": True, "run_id": run_id, "late": True}
     raise HTTPException(status_code=409, detail="no pending question")
 
 

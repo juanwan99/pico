@@ -45,6 +45,7 @@ from pico_orchestrator.tools_builtin import build_default_gateway
 from pico_orchestrator.true_pi import steer as teacher_steer
 from pico_orchestrator.true_pi.client import (
     FakeTransport,
+    SteerAckLost,
     SubprocessTransport,
     TruePiClientError,
     TruePiRpcClient,
@@ -1315,6 +1316,8 @@ async def _run_true_pi_once(
             payload: dict[str, Any] = {"text": said[:500], **tag}
             if choice:
                 payload["ask_event_id"] = choice.event_id
+                # The display text is capped and cannot recover the teacher's answer.
+                payload["answer"] = choice.answer
             if late:
                 payload["late"] = True
             if added:
@@ -1335,7 +1338,9 @@ async def _run_true_pi_once(
             if caps.outputs_since > 0 and continuation is None:
                 factory = _ledger_session_factory(artifact_store)
                 if factory is not None:
-                    await ask_user.restore_after_restart(rid, factory, emit, carried)
+                    unanswered_asks.extend(
+                        await ask_user.restore_after_restart(rid, factory, emit, carried)
+                    )
             live = teacher_steer.register(live_key, client) or teacher_steer.LiveTurn(client)
 
             async def _send_late(begin: Any, answer: str) -> None:
@@ -1345,21 +1350,19 @@ async def _run_true_pi_once(
                 if live.open:
                     try:
                         await client.steer(text)
+                    except SteerAckLost as exc:
+                        # Pi may still be executing tools. Leave it pending until
+                        # message_start or the existing end-of-turn drain.
+                        logger.warning("true_pi late answer ack lost run_id=%s: %s", rid, exc)
                     except Exception as exc:
                         if live.seen(text):
                             raise
                         # message_start already consumed this choice before the RPC failed.
                         logger.warning("true_pi late answer injected before RPC error: %s", exc)
-                question = begin.payload["text"]
-                if question in unanswered_asks:
-                    unanswered_asks.remove(question)
-                await emit("ui.prompt.end", {
-                    "source": "true-pi",
-                    "waiting": False,
-                    "late": True,
-                    "answer": answer,
-                    "text": "已收到回答，正在按你的选择调整",
-                })
+                # Only the latest question can be answered, even if Pi repeated the text.
+                if unanswered_asks and unanswered_asks[-1] == begin.payload["text"]:
+                    unanswered_asks.pop()
+                await emit("ui.prompt.end", ask_user.late_receipt(answer))
 
             ask_user.register_late_sink(rid, _send_late, lock=live.lock)
             if failover_gate is not None:
@@ -2075,8 +2078,8 @@ async def _run_true_pi_once(
                     return early
                 # If the answer arrived during the delivery check, its facts
                 # are about the previous output, not the adjusted one.
-                if check_facts is not None and await _turn_healthy():
-                    check_facts = await _check_outputs()
+                if check_facts is not None:
+                    check_facts = await _check_outputs() if await _turn_healthy() else None
             return None
 
         early = await _drain_steers()

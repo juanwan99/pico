@@ -16,9 +16,9 @@ export default function PicoAskBar({
 }) {
   const ask = liveAskForRun(run, events);
   const askIdentity = run?.id && ask?.eventId ? `${run.id}:${ask.eventId}` : null;
-  const [busy, setBusy] = useState<{ identity: string; option: string } | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const busyOption = busy && busy.identity === askIdentity ? busy.option : null;
+  const [pickState, setPickState] = useState<{ identity: string; option: string | null } | null>(null);
+  const current = pickState?.identity === askIdentity ? pickState : null;
+  const busyOption = current?.option;
   if (!ask || !run?.id || !askIdentity) {
     return null;
   }
@@ -27,11 +27,9 @@ export default function PicoAskBar({
     if (busyOption) {
       return;
     }
-    setError(null);
-    setBusy({ identity: askIdentity, option: label });
+    setPickState({ identity: askIdentity, option: label });
     void answerPicoAsk(run.id, label, ask.eventId).catch(() => {
-      setBusy((current) => (current?.identity === askIdentity ? null : current));
-      setError('没送出去，再点一次');
+      setPickState((pick) => (pick?.identity === askIdentity ? { ...pick, option: null } : pick));
     });
   };
 
@@ -89,9 +87,9 @@ export default function PicoAskBar({
           已选「{busyOption}」· 继续中…
         </p>
       ) : null}
-      {error ? (
+      {current?.option === null ? (
         <p className="mt-2 text-[12px] font-medium text-[#9a3b3b]" data-testid="pico-ask-error">
-          {error}
+          没送出去，再点一次
         </p>
       ) : null}
     </div>

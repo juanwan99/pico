@@ -300,3 +300,48 @@ async def test_parallel_asks_park_in_order() -> None:
     finally:
         second.cancel()
         await asyncio.gather(second, return_exceptions=True)
+
+
+def test_two_asks_start_their_http_wait_separately(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+
+    import pytest
+    from test_lazy_page_hands import _HOOKS, BRIDGE, _node_strips_types
+
+    if not _node_strips_types():
+        pytest.skip("needs node >= 22.18 (type stripping)")
+    hooks = tmp_path / "hooks.mjs"
+    hooks.write_text(_HOOKS)
+    script = tmp_path / "asks.mjs"
+    script.write_text("""
+import { register } from "node:module";
+import assert from "node:assert/strict";
+register(process.argv[2]);
+const bridge = await import(process.argv[3]);
+const tools = {};
+bridge.default({ on() {}, registerTool(t) { tools[t.name] = t; } });
+const starts = [];
+let now = 0;
+globalThis.fetch = async () => {
+  starts.push(now);
+  await Promise.resolve();
+  now += 180;
+  return Response.json({ ok: true, result: { pending: true } });
+};
+// Pi 0.84.4 executeToolCalls chooses the execution mode for the whole batch.
+const calls = [tools.ask_user, tools.ask_user];
+const execute = (tool, i) => tool.execute(String(i), {question: String(i), options: ["A","B"]});
+if (calls.some(t => t.executionMode === "sequential")) {
+  for (const [i, tool] of calls.entries()) await execute(tool, i);
+} else {
+  await Promise.all(calls.map(execute));
+}
+assert.deepEqual(starts, [0, 180]);
+assert.notEqual(tools.web_search.executionMode, "sequential");
+""")
+    subprocess.run(
+        [shutil.which("node"), str(script), hooks.as_uri(), BRIDGE.as_uri()],
+        env={"PICO_TRUE_PI_TOOL_URL": "http://localhost", "PICO_TRUE_PI_TOOL_TOKEN": "test"},
+        check=True,
+    )
