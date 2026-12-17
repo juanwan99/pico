@@ -303,10 +303,10 @@ export async function retryPicoRun(runId: string) {
   });
 }
 
-export async function answerPicoAsk(runId: string, answer: string) {
+export async function answerPicoAsk(runId: string, answer: string, eventId: string) {
   return picoFetch<{ ok: boolean; run_id: string }>(`/v1/runs/${runId}/ask-answer`, {
     method: 'POST',
-    body: JSON.stringify({ answer }),
+    body: JSON.stringify({ answer, event_id: eventId }),
   });
 }
 
