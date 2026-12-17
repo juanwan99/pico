@@ -14,7 +14,6 @@ import {
   ROOT, eduPassword, ensureDir, gotoRetry, loadPlaywright, loginWithEdu, messageInput, observeSse, shot, writeJson,
 } from './lib.mjs';
 
-const usage = 'node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url <工作台地址> --edu-login <drill.*> --edu-school <建校演练校 id> [--out <目录>]';
 const homeInput = '#pico-wb-home-input';
 const prompt = '请按顺序写出十二生肖，用顿号分隔，只写名称。';
 export const uploadName = 'workbench.log';
@@ -683,16 +682,16 @@ async function workbench(page, base, out, token, errors, readHistory) {
   return runChecks(actions, capture, prepareCleanup(page, base, token, created), errors);
 }
 
-async function main() {
+async function main(script, beforeLogin, check) {
   const { values } = parseArgs({ options: {
     'base-url': { type: 'string' },
     'edu-login': { type: 'string' },
     'edu-school': { type: 'string' },
-    out: { type: 'string', default: path.join(ROOT, '.gpt-out/workbench-ui-live') },
+    out: { type: 'string', default: path.join(ROOT, '.gpt-out', script.slice(2)) },
     help: { type: 'boolean' },
   } });
   if (values.help) {
-    console.log(usage + '\n仅演练校，口令从环境变量读取。同一账号或同一输出目录不能并发。');
+    console.log(usage(script) + '\n仅演练校，口令从环境变量读取。同一账号或同一输出目录不能并发。');
     return 0;
   }
   const base = new URL(values['base-url']).origin;
@@ -722,14 +721,14 @@ async function main() {
       if (msg.type() === 'error') errors.push('console');
     });
     stage = 'login';
-    const readHistory = watchHistory(page, base);
+    const state = beforeLogin(page, base);
     token = await loginWithEdu(page, base, edu);
     stage = 'checks';
-    const report = await workbench(page, base, values.out, token, errors, readHistory);
+    const report = await check(page, base, values.out, token, errors, state);
     stage = 'report';
     writeJson(path.join(values.out, 'REPORT.json'), cleanReport(report, [password, token]));
     const passed = report.checks.filter(row => row.status === 'PASS').length;
-    console.log(passed + '/8 ' + (report.exitCode ? 'FAIL' : 'PASS'));
+    console.log(passed + '/' + report.checks.length + ' ' + (report.exitCode ? 'FAIL' : 'PASS'));
     return report.exitCode;
   } catch {
     if (stage !== 'report') writeJson(path.join(values.out, 'REPORT.json'), { stage, exitCode: 1 });
@@ -741,9 +740,18 @@ async function main() {
   }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  main().then(status => { process.exitCode = status; }).catch(() => {
-    console.error('FAIL ' + usage);
+function usage(script) {
+  return `node scripts/night-sandbox/${script}.mjs --base-url <工作台地址> --edu-login <drill.*> --edu-school <建校演练校 id> [--out <目录>]`;
+}
+
+export function runLive(beforeLogin, check) {
+  const script = path.basename(process.argv[1], '.mjs');
+  main(script, beforeLogin, check).then(status => { process.exitCode = status; }).catch(() => {
+    console.error('FAIL ' + usage(script));
     process.exitCode = 1;
   });
+}
+
+if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+  runLive(watchHistory, workbench);
 }

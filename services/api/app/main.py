@@ -1798,14 +1798,18 @@ async def tasks(
         ) from None
     latest = await run_service.latest_runs_for_tasks(session, [t.id for t in rows])
     failed_run_ids = [run.id for run in latest.values() if run.status == "failed"]
+    succeeded_run_ids = [run.id for run in latest.values() if run.status == "succeeded"]
     codes = {}
-    if failed_run_ids:
+    if failed_run_ids or succeeded_run_ids:
         status_codes = await session.execute(
             select(EventRow.run_id, func.json_extract(EventRow.payload_json, "$.code"))
             .where(
-                EventRow.run_id.in_(failed_run_ids),
+                EventRow.run_id.in_(failed_run_ids + succeeded_run_ids),
                 EventRow.type == "run.status",
-                func.json_extract(EventRow.payload_json, "$.status") == "failed",
+                or_(
+                    EventRow.run_id.in_(succeeded_run_ids),
+                    func.json_extract(EventRow.payload_json, "$.status") == "failed",
+                ),
             )
             .order_by(EventRow.seq.desc())
         )

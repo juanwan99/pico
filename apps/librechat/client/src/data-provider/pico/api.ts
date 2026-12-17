@@ -3,6 +3,7 @@
  * Must send LibreChat JWT (same as other API clients).
  */
 import { getTokenHeader, request } from 'librechat-data-provider';
+import { PAUSE_REASON_BY_CODE } from '~/hooks/Pico/usePicoTaskLedger';
 import { splitSseEvents } from '~/utils/picoSse';
 import { teacherSafe } from '~/utils/picoTeacherText';
 
@@ -34,6 +35,7 @@ export type PicoPersonalFolder = {
 export type PicoTaskLatestRun = {
   id: string;
   status: string;
+  code?: string | null;
   cancel_requested?: boolean;
   model?: string | null;
   error?: string | null;
@@ -66,9 +68,14 @@ export function labelForLatestRun(run?: PicoTaskLatestRun | null): string | null
     case 'running':
       return '仍在处理…';
     case 'succeeded':
-      return '已完成';
     case 'failed':
-      return '失败';
+      if (run.cancel_requested) {
+        return run.status === 'succeeded' ? '已停止' : '失败';
+      }
+      if (run.code && Object.prototype.hasOwnProperty.call(PAUSE_REASON_BY_CODE, run.code)) {
+        return '先停在这里';
+      }
+      return run.status === 'succeeded' ? '已完成' : '失败';
     case 'cancelled':
       return '已停止';
     default:

@@ -9,6 +9,7 @@ import brand from '../../apps/librechat/client/src/locales/pico/zh-Hans.brand.js
 import { loadPlaywright } from './lib.mjs';
 import { hasRawKey, watchPopups } from './p-workbench-ui-live.mjs';
 
+const live = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
 const cases = [
   { locale: 'en' },
   { locale: 'fr' },
@@ -32,7 +33,7 @@ export async function checkLanguages(browser, base) {
       },
     });
     // Loading the production bundle from a distant runner can take ~25 s.
-    page.setDefaultTimeout(120_000);
+    if (live) page.setDefaultTimeout(120_000);
     try {
       const copy = {};
       await watchPopups(page, copy);
@@ -66,7 +67,7 @@ export async function checkLanguages(browser, base) {
   }
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
+if (live) {
   const { values } = parseArgs({ options: { 'base-url': { type: 'string' } } });
   const base = new URL(values['base-url']);
   const browser = await loadPlaywright().chromium.launch({

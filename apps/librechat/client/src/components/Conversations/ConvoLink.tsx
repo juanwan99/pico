@@ -16,6 +16,7 @@ const STATUS_CLASS: Record<string, string> = {
   进行中: 'bg-[color:var(--pico-violet-wash)] text-[color:var(--pico-violet-dark)]',
   '仍在处理…': 'bg-[color:var(--pico-violet-wash)] text-[color:var(--pico-violet-dark)]',
   停止中: 'bg-[color:var(--pico-amber-wash)] text-[color:var(--pico-amber)]',
+  先停在这里: 'bg-[color:var(--pico-amber-wash)] text-[color:var(--pico-amber)]',
   失败: 'bg-[color:var(--pico-red-wash)] text-[color:var(--pico-red)]',
   已停止: 'bg-[color:var(--pico-surface-2)] text-[color:var(--pico-ink-2)]',
   已完成: 'bg-[color:var(--pico-mint-wash)] text-[color:var(--pico-mint-dark)]',
