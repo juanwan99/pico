@@ -17,6 +17,8 @@ import {
   type PicoRun,
   type PicoRunEvent,
 } from '~/data-provider/pico/api';
+import { PicoArtifactLinkProvider } from '~/Providers/PicoArtifactLinkContext';
+import { stashPendingPreviewId } from '~/utils/picoOpenInPane';
 import { GENERIC_RETRY } from '~/utils/picoTeacherText';
 import ResultPanel, { formatRunTokenUsage } from '../ResultPanel';
 
@@ -396,6 +398,44 @@ describe('ResultPanel T-RESULT-OPEN-IN-PANE', () => {
     const pane = await screen.findByTestId('artifact-pane-preview');
     expect(pane).toHaveAttribute('data-kind', 'text');
     expect(screen.getByTestId('artifact-inline-preview')).toHaveTextContent('正文可见');
+  });
+
+  it('opens an Office file whose name mentions HTML through the Office preview endpoint', async () => {
+    const file = { id: 'deck', title: 'HTML入门课件.pptx', kind: 'pptx' };
+    mockGetPicoArtifactContent.mockResolvedValueOnce(
+      new Blob(['<article>课件</article>'], { type: 'text/html' }),
+    );
+    stashPendingPreviewId(file.id);
+    renderPanel([file]);
+    expect(await screen.findByTestId('artifact-office-iframe')).toHaveAttribute(
+      'srcdoc', '<article>课件</article>',
+    );
+    expect(mockGetPicoArtifactContent).toHaveBeenCalledWith(file.id, false, { preview: true });
+  });
+
+  it.each(['kb_text', 'edu_excerpt'])('previews and downloads the original behind %s', async (kind) => {
+    const original = { id: 'original', kind: 'docx', title: '教案.docx' };
+    const extraction = { ...original, id: 'text', kind };
+    mockGetPicoArtifactContent.mockResolvedValueOnce(
+      new Blob(['<article>原件</article>'], { type: 'text/html' }),
+    );
+    stashPendingPreviewId(original.id);
+    render(
+      <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+        <PicoArtifactLinkProvider byFilename={new Map([[original.title, original]])}>
+          <ResultPanel picoArtifacts={[extraction]} />
+        </PicoArtifactLinkProvider>
+      </MemoryRouter>,
+    );
+    expect(await screen.findByTestId('artifact-office-iframe')).toHaveAttribute(
+      'srcdoc', '<article>原件</article>',
+    );
+    expect(mockGetPicoArtifactContent).toHaveBeenCalledWith(original.id, false, { preview: true });
+    const click = jest.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    mockGetPicoArtifactContent.mockResolvedValueOnce(new Blob(['docx']));
+    await userEvent.setup().click(screen.getByRole('button', { name: '下载教案.docx' }));
+    expect(mockGetPicoArtifactContent).toHaveBeenLastCalledWith(original.id, true);
+    expect(click).toHaveBeenCalledTimes(1);
   });
 
   it('T4/F2: opening docx shows the content box, not LibreOffice chrome', async () => {

@@ -34,6 +34,7 @@ import { discardPendingConvo, markPendingRebind, peekPendingConvoId } from '~/ut
 import { usePicoChatViewState } from '~/hooks/Pico/usePicoChatViewState';
 import { PicoRunStepsContext } from '~/hooks/Pico/PicoRunStepsContext';
 import { PointsMeterProvider } from '~/hooks/Pico/usePointsMeter';
+import { PicoArtifactLinkProvider } from '~/Providers/PicoArtifactLinkContext';
 
 function LoadingSpinner() {
   return (
@@ -149,6 +150,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
     messagesTree,
     chatHelpers,
   });
+  const openResultPanel = useCallback(() => setResultOpen(true), [setResultOpen]);
 
   let content: JSX.Element | null | undefined;
   const isNavigating = (!messagesTree || messagesTree.length === 0) && conversationId != null;
@@ -199,6 +201,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
             conversationId={conversationId}
           >
           <PicoRunStepsContext.Provider value={runSteps}>
+          <PicoArtifactLinkProvider byFilename={ledger.byFilename} onOpenResultPanel={openResultPanel}>
           <Presentation>
             <div className="relative flex h-full w-full flex-col">
               <div className="flex min-h-0 flex-1 flex-row">
@@ -241,7 +244,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                         runId={ledger.run?.id}
                         runEvents={ledger.events}
                         messages={flatMessages}
-                        onOpenResultPanel={() => setResultOpen(true)}
+                        onOpenResultPanel={openResultPanel}
                       />
                     ) : null}
                   </div>
@@ -271,12 +274,13 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                   waitingAsk={waitingAsk}
                   canCancelTask={canCancelTask}
                   cancellableRunId={cancellableRunId}
-                  onOpen={() => setResultOpen(true)}
+                  onOpen={openResultPanel}
                   onClose={() => setResultOpen(false)}
                 />
               </div>
             </div>
           </Presentation>
+          </PicoArtifactLinkProvider>
           </PicoRunStepsContext.Provider>
           </PointsMeterProvider>
         </AddedChatContext.Provider>

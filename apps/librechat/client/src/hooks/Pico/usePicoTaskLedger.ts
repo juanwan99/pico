@@ -15,7 +15,13 @@ import {
   type PicoTask,
   type PicoTaskLatestRun,
 } from '~/data-provider/pico/api';
-import { latestArtifactsByFilename } from '~/utils/picoLatestArtifacts';
+import {
+  type ArtifactLinkHistory,
+  conversationFiles,
+  isBookkeepingArtifact,
+  latestOriginals,
+  normalizeArtifactLinkName,
+} from '~/utils/picoLatestArtifacts';
 import { liveAskEvent } from '~/utils/picoAskPrompt';
 import { workbenchToolResultLine, workbenchToolStepLine } from '~/utils/picoWorkbenchProgress';
 import { teacherSafe } from '~/utils/picoTeacherText';
@@ -57,6 +63,8 @@ export type PicoLedgerState = {
 const ACTIVE_RUN_STATUSES = new Set(['queued', 'running', 'preparing']);
 /** How many newest tasks to inspect when recovering an active Run after reload. */
 const ACTIVE_RUN_SCAN_LIMIT = 5;
+// list_artifacts_for_conversation returns at most 80 raw versions, including extractions.
+const CONVERSATION_ARTIFACT_LIMIT = 80;
 const RECOVERY_WINDOW_MS = 30_000;
 const LIVE_POLL_MS = 2000;
 const TAIL_POLL_MS = 500;
@@ -248,7 +256,7 @@ function eventsLoadErrorMessage(error: unknown): string {
 async function mergeConversationArtifacts(
   conversationId: string,
   taskArtifacts: PicoArtifact[],
-): Promise<PicoArtifact[]> {
+) {
   let convo: PicoArtifact[] = [];
   try {
     const listed = await listPicoConversationArtifacts(conversationId);
@@ -270,7 +278,47 @@ async function mergeConversationArtifacts(
       run_id: item.run_id ?? match.run_id,
     };
   });
-  return latestArtifactsByFilename([...enriched, ...convo]);
+  return { enriched, convo };
+}
+
+async function loadLinkHistory(
+  past: PicoTask[],
+  { enriched, convo }: Awaited<ReturnType<typeof mergeConversationArtifacts>>,
+  readEvents: typeof listPicoRunEvents,
+): Promise<ArtifactLinkHistory> {
+  const details = await Promise.all(past.map((task) => getPicoTask(task.id)));
+  const files = details.flatMap((detail) => latestOriginals(detail.artifacts));
+  // The conversation and each individual task are already in version order.
+  // Only names missing from the former and shared by several tasks need events.
+  const nameOf = (file: PicoArtifact) => normalizeArtifactLinkName(file.user_label || file.title);
+  const listed = new Set(latestOriginals(convo).map(nameOf));
+  const first = new Map<string, PicoArtifact>();
+  const runs = new Set<string>();
+  for (const file of [...latestOriginals(enriched), ...files]) {
+    const name = nameOf(file);
+    if (listed.has(name) || isBookkeepingArtifact(file)) continue;
+    const other = first.get(name);
+    if (!other) {
+      first.set(name, file);
+      continue;
+    }
+    if (other.run_id) runs.add(other.run_id);
+    if (file.run_id) runs.add(file.run_id);
+  }
+  const selectedAt = new Map<string, string>();
+  await Promise.all(
+    Array.from(runs, async (runId) => {
+      const { events } = await readEvents(runId);
+      for (const event of events) {
+        if (event.type !== 'artifact.selected' || !event.created_at) continue;
+        const id = String(event.payload.artifact_id);
+        if (event.created_at > (selectedAt.get(id) ?? '')) {
+          selectedAt.set(id, event.created_at);
+        }
+      }
+    }),
+  );
+  return { files, selectedAt };
 }
 
 export function recoveryTaskCandidates(
@@ -663,13 +711,18 @@ async function conversationTasks(conversationId: string) {
 export function usePicoTaskLedger(
   conversationId: string | undefined | null,
   isSubmitting: boolean,
-): PicoLedgerState {
+): PicoLedgerState & { byFilename: ReadonlyMap<string, PicoArtifact> } {
   const [task, setTask] = useState<PicoTask | null>(null);
   const [run, setRun] = useState<PicoRun | null>(null);
   const [events, setEvents] = useState<PicoRunEvent[]>([]);
   const [eventsStatus, setEventsStatus] = useState<EventsLoadStatus>('idle');
   const [eventsError, setEventsError] = useState<string | null>(null);
-  const [artifacts, setArtifacts] = useState<PicoArtifact[]>([]);
+  const [{ artifacts, byFilename }, setFiles] = useState(() => conversationFiles([]));
+  const linkHistory = useRef<{
+    key: string;
+    request: Promise<ArtifactLinkHistory>;
+    result?: ArtifactLinkHistory;
+  }>();
   const [loading, setLoading] = useState(false);
   const [cancelRequestInFlight, setCancelRequestInFlight] = useState(false);
   const [rerunRequestInFlight, setRerunRequestInFlight] = useState(false);
@@ -915,9 +968,10 @@ export function usePicoTaskLedger(
 
   useEffect(() => {
     setTask(null);
+    linkHistory.current = undefined;
     setRun(null);
     resetEvents('idle');
-    setArtifacts([]);
+    setFiles(({ byFilename }) => conversationFiles([], [], byFilename));
     setCancelError(null);
     setRerunError(null);
     setRebindError(null);
@@ -945,7 +999,7 @@ export function usePicoTaskLedger(
       setTask(null);
       setRun(null);
       resetEvents('idle');
-      setArtifacts([]);
+      setFiles(({ byFilename }) => conversationFiles([], [], byFilename));
       return;
     }
     let cancelled = false;
@@ -969,7 +1023,7 @@ export function usePicoTaskLedger(
             setTask(null);
             setRun(null);
             resetEvents('idle');
-            setArtifacts([]);
+            setFiles(({ byFilename }) => conversationFiles([], [], byFilename));
           }
           return;
         }
@@ -995,7 +1049,7 @@ export function usePicoTaskLedger(
             setTask(null);
             setRun(null);
             resetEvents('idle');
-            setArtifacts([]);
+            setFiles(({ byFilename }) => conversationFiles([], [], byFilename));
           }
           return;
         }
@@ -1014,7 +1068,43 @@ export function usePicoTaskLedger(
         if (cancelled) {
           return;
         }
-        setArtifacts(merged);
+        // Only reply links need files outside the conversation window. Share the
+        // same read across polls without delaying current chips or run events.
+        const past = merged.convo.length >= CONVERSATION_ARTIFACT_LIMIT
+          ? tasks.filter((task) => task.id !== preferred.task.id)
+          : [];
+        const key = JSON.stringify(past.map((task) => [task.id, task.latest_run?.id]));
+        let currentEventsRequest: ReturnType<typeof listPicoRunEvents> | undefined;
+        const readEvents = (id: string) =>
+          id === preferred.run?.id
+            ? (currentEventsRequest ??= listPicoRunEvents(id))
+            : listPicoRunEvents(id);
+        if (past.length && linkHistory.current?.key !== key) {
+          linkHistory.current = {
+            key,
+            request: loadLinkHistory(past, merged, readEvents),
+          };
+        }
+        const history = past.length ? linkHistory.current : undefined;
+        const cached = history?.result;
+        const publishFiles = (result?: ArtifactLinkHistory) =>
+          setFiles(({ byFilename }) =>
+            conversationFiles(merged.enriched, merged.convo, byFilename, result),
+          );
+        publishFiles(cached);
+        if (history && !cached) {
+          void history.request
+            .then((result) => {
+              if (cancelled) return;
+              history.result = result;
+              publishFiles(result);
+            })
+            .catch((error) => {
+              if (cancelled) return;
+              linkHistory.current = undefined;
+              setLoadError(eventsLoadErrorMessage(error));
+            });
+        }
         const nextRun = mergePolledRun(runRef.current, preferred.run);
         // A live snapshot cannot confirm a terminal result, even for the same run.
         const previousRun = runRef.current;
@@ -1038,7 +1128,7 @@ export function usePicoTaskLedger(
         const request = ++phase.sent;
         const superseded = () => phase !== eventsStateRef.current || request <= phase.applied;
         try {
-          const eventsRes = await listPicoRunEvents(nextRun.id);
+          const eventsRes = await readEvents(nextRun.id);
           if (superseded()) {
             return;
           }
@@ -1122,6 +1212,7 @@ export function usePicoTaskLedger(
     run,
     events,
     artifacts,
+    byFilename,
     statusLabel: computeRunStatusLabel(run, isSubmitting, artifacts, events, { eventsStatus }),
     cloudStatusLabel: computeRunStatusLabel(run, false, artifacts, events, { eventsStatus }),
     continueKind: eventsStatus === 'loaded' ? continueKindForRun(run, events) : null,

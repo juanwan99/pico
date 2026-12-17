@@ -9,7 +9,11 @@ import {
   type PicoArtifact,
   type PicoRunEvent,
 } from '~/data-provider/pico/api';
-import { artifactsForRun, primaryDeliverables } from '~/utils/picoLatestArtifacts';
+import {
+  artifactsForRun,
+  isBookkeepingArtifact,
+  primaryDeliverables,
+} from '~/utils/picoLatestArtifacts';
 import { humanArtifactActionError, stashPendingPreviewId } from '~/utils/picoOpenInPane';
 import { cn } from '~/utils';
 import PicoListBar, {
@@ -21,8 +25,6 @@ import PicoListBar, {
 import PicoSearchSources from './PicoSearchSources';
 import type { PicoSourceMessage } from '~/utils/picoSearchSources';
 
-const BOOKKEEPING = new Set(['回复摘要', 'summary', 'run summary']);
-
 type Props = {
   artifacts?: PicoArtifact[] | null;
   runId?: string | null;
@@ -32,14 +34,6 @@ type Props = {
 };
 
 type Busy = { id: string; type: 'open' | 'download' } | null;
-
-function isBookkeeping(a: PicoArtifact): boolean {
-  const title = (a.user_label || a.title || '').trim();
-  if (a.kind === 'doc' && title === '回复摘要') {
-    return true;
-  }
-  return BOOKKEEPING.has(title) || BOOKKEEPING.has(title.toLowerCase());
-}
 
 function displayName(a: PicoArtifact): string {
   return (a.user_label || a.title || '未命名产物').trim() || '未命名产物';
@@ -114,7 +108,7 @@ export default function MainDeliveryStrip({
   const items = useMemo(
     () =>
       primaryDeliverables(artifactsForRun(artifacts, runId)).filter(
-        (a) => a?.id && !isBookkeeping(a),
+        (a) => a?.id && !isBookkeepingArtifact(a),
       ),
     [artifacts, runId],
   );
