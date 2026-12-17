@@ -123,9 +123,12 @@ test('mentions alternate bold and inline code and are checked per name', () => {
   }
 });
 
-test('render time starts after both rewritten responses arrived', () => {
-  assert.equal(renderMs({ messages: { at: 100 }, artifacts: { at: 250 } }, 400), 150);
-  assert.throws(() => renderMs({ messages: { at: 100 } }, 400), assert.AssertionError);
+test('render time starts at the last rewritten response the page could have used', () => {
+  assert.equal(renderMs({ messages: { at: [100] }, artifacts: { at: [250] } }, 400), 150);
+  // A finished chat reads again on its short tail; an earlier read can be dropped and only a later one shows.
+  assert.equal(renderMs({ messages: { at: [100] }, artifacts: { at: [250, 380, 450] } }, 400), 20);
+  assert.equal(renderMs({ messages: { at: [100, 390] }, artifacts: { at: [250] } }, 400), 10);
+  assert.throws(() => renderMs({ messages: { at: [100] } }, 400), assert.AssertionError);
 });
 
 let browser;

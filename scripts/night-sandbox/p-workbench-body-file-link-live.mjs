@@ -30,9 +30,9 @@ const derived = [
 // 60 files stay below the 80-item conversation page, so no older task is read.
 const many = Array.from({ length: 60 }, (_, i) =>
   `长任务文件-${i + 1}.${['docx', 'xlsx', 'pptx', 'md'][i % 4]}`);
-// Counted from the later of the two rewritten responses, so network time is excluded. Live runs
-// took 1.7-2.1 s (switch plus markdown of 60 names); a per-name lookup gone slow takes far longer.
-const RENDER_LIMIT_MS = 3000;
+// Every name must be a button within one ledger poll (LIVE_POLL_MS = 2000 in usePicoTaskLedger),
+// counted from the last rewritten response before that, so network and server time are excluded.
+const RENDER_LIMIT_MS = 2000;
 const createPrompt = `请实际制作并交付两个简短的 Word 文件，分别是 ${lesson}（写一句分数教学目标）和${practice}（写一道分数练习题）。每份正文至少 30 字。回复中请写「已做好 **${lesson}** 和 \`${practice}\`」（文件名不要加链接），再用粗体写一个未制作的文件名、用行内代码写一个代码片段作对照。`;
 
 // The runner delivers from /workspace/outputs/. Keep all directories below that root.
@@ -100,7 +100,7 @@ export async function rewrite(page, base, target, fixture) {
     if (!response.ok()) return route.fulfill({ response });
     const json = rewriteBody(kind, await response.json(), fixture);
     await route.fulfill({ status: response.status(), json });
-    seen[kind] ??= { at: performance.now(), body: json };
+    (seen[kind] ??= { at: [], body: json }).at.push(performance.now());
   };
   await page.route(match, handle);
   return { seen, stop: () => page.unroute(match, handle) };
@@ -121,9 +121,12 @@ export function checkMentions(nodes, buttons, plain) {
   }
 }
 
+// A finished chat reads again on its short tail and drops a read the next one replaced,
+// so start from the last response each kind delivered before every name showed.
 export function renderMs(seen, done) {
   assert.ok(seen.messages && seen.artifacts);
-  return done - Math.max(seen.messages.at, seen.artifacts.at);
+  const last = ({ at }) => Math.max(...at.filter(time => time <= done));
+  return done - Math.max(last(seen.messages), last(seen.artifacts));
 }
 
 export async function clickForPreview(button, expectedId) {
