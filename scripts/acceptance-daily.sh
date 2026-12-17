@@ -87,24 +87,15 @@ while IFS= read -r line || [[ -n $line ]]; do
   esac
 done <"$edu/.env"
 
-# 登录检查在写报告前会直接报缺口令或锁冲突，只记固定原因。
-# 其余只保留检查报出的失败行和多行 CSS 缺项，不落调用栈或网址参数。
+# 合并标准输出和错误，保留末 200 行，口令和网址参数脱敏后再落盘。
 failure_summary() {
-  python3 -c '
+  tail -n 200 | python3 -c '
 import os, re, sys
 secrets = [v for k, v in os.environ.items() if "PASSWORD" in k and v]
 for line in sys.stdin:
-    message = line.strip()
-    if re.fullmatch(r"Set ACCEPT_PASSWORD_[A-Z0-9_]+, EDU_ACCEPT_PASSWORD or EDU_SMOKE_PASSWORD\.", message):
-        print("演练号缺少口令")
-    elif message == "同一账号正在运行，不能并发。":
-        print("演练账号已被占用")
-    elif message == "同一输出目录正在运行，不能并发。":
-        print("输出目录已被占用")
-    elif line.startswith(("FAIL ", "Error: FAIL ", "Missing ")):
-        for secret in secrets:
-            line = line.replace(secret, "[REDACTED]")
-        print(re.sub(r"\?\S+", "?[REDACTED]", line), end="")
+    for secret in secrets:
+        line = line.replace(secret, "[REDACTED]")
+    print(re.sub(r"\?\S+", "?[REDACTED]", line), end="")
 '
 }
 
@@ -134,13 +125,15 @@ while IFS=$'\t' read -r name cards cmd module; do
     --mount "type=bind,src=$tree,dst=/acc/src,readonly" \
     --mount "type=bind,src=$out/$name,dst=/out" \
     -e PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/local/bin/chromium "${passwords[@]}" \
-    "edu-core-acceptance:$tag" nice -n 10 sh -c "exec $cmd" 2>&1 >/dev/null |
+    "edu-core-acceptance:$tag" nice -n 10 sh -c "exec $cmd" 2>&1 |
     failure_summary >"$out/$name/failure.txt" || rc=$?
   if (( rc == 0 )); then
     rm "$out/$name/failure.txt"
     find "$out/$name" -name '*.png' -type f -delete
     passed=$((passed + 1))
     record "PASS $name · $cards"
+  elif (( rc == 125 || rc == 126 || rc == 127 )); then
+    record "没跑到 $name · $cards · 容器没起来"
   elif (( rc == 124 && stop - now <= 1200 )); then
     record "没跑到 $name · $cards · 宽限到时"
   else

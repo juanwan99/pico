@@ -81,6 +81,10 @@ for arg; do
 done
 [[ $(cat "$tree/apps/librechat/client/src/probe") == live ]]
 [[ "$ACCEPT_PASSWORD_DRILL_T701" == offline=secret && "$EDU_SMOKE_PASSWORD" == offlinepassword= ]]
+if [[ $* == *startup.mjs* ]]; then
+  echo "docker: Error response from daemon: No such image: edu-core-acceptance" >&2
+  exit "$DOCKER_RC"
+fi
 echo "$ACCEPT_PASSWORD_DRILL_T701"
 echo "原始报错 $ACCEPT_PASSWORD_DRILL_T701" >&2
 touch "$out/shot.png"
@@ -101,35 +105,23 @@ case "$*" in
       exit 1
     fi ;;
   *p-workbench-ui-live.mjs*)
-    [[ -d $tree/apps/librechat/node_modules/sse.js ]]
-    if [[ -n ${LOGIN_CASE:-} ]]; then
-      # 真实入口在生成报告前退出。用独立的演练号和临时目录复现同机互斥。
-      cd "$UI_ROOT"
-      node --input-type=module - "$out" <<'JS'
-import { spawnSync } from 'node:child_process';
-import { DRILL_SCHOOL_ID } from './scripts/pico_deep_eval_browser_lib.mjs';
-const entry = './scripts/night-sandbox/p-workbench-ui-live.mjs';
-const { acquireAccount } = await import(entry);
-const out = process.argv[2];
-const teacher = 'drill.test' + process.pid;
-const scenario = process.env.LOGIN_CASE;
-const lock = await acquireAccount(teacher, out);
-const result = spawnSync(process.execPath, [entry, '--base-url', 'https://example.invalid',
-  '--edu-login', scenario === 'directory' ? teacher + 'b' : teacher,
-  '--edu-school', DRILL_SCHOOL_ID, '--out', out], {
-  env: scenario === 'missing' ? {} : { EDU_SMOKE_PASSWORD: process.env.EDU_SMOKE_PASSWORD },
-});
-lock.close();
-process.stderr.write(result.stderr);
-process.exitCode = result.status;
-JS
-    fi ;;
+    [[ -d $tree/apps/librechat/node_modules/sse.js ]] ;;
   *p-workbench-i18n.mjs*)
     if [[ -n ${DIAG:-} ]]; then
       echo "Error: FAIL browser=fr stored=en-US expected=en-US" >&2
       echo "    [cause]: Error: /login?ticket=private-ticket" >&2
       exit 1
     fi ;;
+  *launch.mjs*)
+    printf 'step %s\n' {1..200}
+    echo "launch $ACCEPT_PASSWORD_DRILL_T701 https://example.invalid/login?ticket=private-ticket&lang=fr"
+    echo "browserType.launch: Chromium exited $EDU_SMOKE_PASSWORD" >&2
+    echo "    at main (/acc/src/launch.mjs:12:3)" >&2
+    exit 1 ;;
+  *module.mjs*)
+    echo "Error: Cannot find module 'playwright-core'" >&2
+    echo "    at Module._resolveFilename (node:internal/modules/cjs/loader:123:4)" >&2
+    exit 1 ;;
   *bad.mjs*) exit 1 ;;
   *during.mjs*)
     echo checking >"$HOME/checking"
@@ -253,19 +245,31 @@ reset_run
 UNAVAILABLE=sse.js run "other · #105 · node other.mjs · sse.js\n$ok" 1
 check '新入口按清单取包，取不到只影响该项' '
   grep -q "^没跑到 other .*依赖 sse.js 获取失败" "$report" && grep -q "^PASS alpha" "$report"'
-for scenario in missing account directory; do
+startup='image · #106 · node startup.mjs'
+for code in 125 126 127; do
   reset_run
-  case "$scenario" in
-    missing) reason=演练号缺少口令 ;;
-    account) reason=演练账号已被占用 ;;
-    directory) reason=输出目录已被占用 ;;
-  esac
-  UI_ROOT=$root LOGIN_CASE=$scenario run "$(grep '^p-workbench-ui-live ' "$manifest")" 1
-  check "报告生成前失败只留固定摘要，留言无详情：$reason" '
-    [[ ! -f $out/p-workbench-ui-live/REPORT.json && $(cat "$out/p-workbench-ui-live/failure.txt") == "$reason" ]] &&
-    grep -q "^FAIL p-workbench-ui-live " "$report" && grep -q "p-workbench-ui-live" "$tmp/notes" &&
-    ! grep -Eq "口令|占用|并发|ACCEPT_PASSWORD|原始报错" "$tmp/notes" "$tmp/log"'
+  DOCKER_RC=$code run "$startup\n$ok" 1
+  check "docker run 退出 $code 记没跑到，不留言，继续下一项" '
+    grep -Fxq "没跑到 image · #106 · 容器没起来" "$report" &&
+    grep -q "^PASS alpha " "$report" && tail -1 "$report" | grep -q "1/2 FAIL" &&
+    [[ ! -e $tmp/notes ]] && grep -Fq "No such image" "$out/image/failure.txt"'
 done
+reset_run
+DOCKER_RC=125 run "$startup\nbrowser · #107 · node launch.mjs\nmodule · #108 · node module.mjs" 1
+check '同轮只留言浏览器和 Node 检查红项，不贴容器或报错详情' '
+  [[ $(grep -c "^issue comment" "$tmp/notes") == 1 ]] &&
+  grep -q "browser.*#107" "$tmp/notes" && grep -q "module.*#108" "$tmp/notes" &&
+  ! grep -Eq "image|#106" "$tmp/notes" &&
+  ! grep -Eq "No such image|Chromium|Cannot find|at main" "$tmp/notes" "$tmp/log"'
+failure=$out/browser/failure.txt
+check '合并输出只留末 200 行，保留脱敏后的 Chromium 报错和调用栈' '
+  [[ $(wc -l <"$failure") == 200 && $(head -1 "$failure") == "step 4" ]] &&
+  grep -Fxq "launch [REDACTED] https://example.invalid/login?[REDACTED]" "$failure" &&
+  grep -Fxq "browserType.launch: Chromium exited [REDACTED]" "$failure" &&
+  grep -Fxq "    at main (/acc/src/launch.mjs:12:3)" "$failure"'
+check '保留 Node 加载依赖失败的原文和调用栈' '
+  grep -Fq "Error: Cannot find module" "$out/module/failure.txt" &&
+  grep -Fq "    at Module._resolveFilename" "$out/module/failure.txt"'
 reset_run
 START=$((DAWN - 600)) LOCK_AT=$((DAWN + 300)) run "$ok" 6
 check '北京 05:50 排队，最晚等到 06:00，06:05 拿锁不开检查' '
