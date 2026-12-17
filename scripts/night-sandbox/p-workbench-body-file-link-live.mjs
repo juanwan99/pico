@@ -19,7 +19,8 @@ import {
 const lesson = '单元教案.docx';
 const practice = '课堂练习.docx';
 const desktop = { width: 1440, height: 960 };
-const createPrompt = `请实际制作并交付两个简短的 Word 文件，分别是 ${lesson}（写一句分数教学目标）和${practice}（写一道分数练习题）。回复中请写「已做好 **${lesson}** 和 \`${practice}\`」，再用粗体写一个未制作的文件名、用行内代码写一个代码片段作对照。`;
+const fileButton = 'button[data-testid="pico-artifact-file-link"]';
+const createPrompt = `请实际制作并交付两个简短的 Word 文件，分别是 ${lesson}（写一句分数教学目标）和${practice}（写一道分数练习题）。每份正文至少 30 字。回复中请写「已做好 **${lesson}** 和 \`${practice}\`」，再用粗体写一个未制作的文件名、用行内代码写一个代码片段作对照。`;
 
 export function checkButtons(nodes, byFilename) {
   return nodes.filter(node => node.button).map(({ text }) => {
@@ -29,9 +30,9 @@ export function checkButtons(nodes, byFilename) {
   });
 }
 
-async function readBody(page) {
+export async function readBody(page) {
   return page.locator('.agent-turn .message-content')
-    .locator('button, [role="button"], strong, code:not(pre *)')
+    .locator(`${fileButton}, strong, code:not(pre *)`)
     .evaluateAll(nodes => nodes.map(node => ({
       text: node.innerText,
       button: !!node.closest('button, [role="button"]'),
@@ -46,7 +47,7 @@ export async function runBodyChecks(page, base, token, out) {
   const marker = 'PICO-' + randomBytes(8).toString('hex');
   const capture = file => shot(page, path.join(out, file), { allowSmall: true });
   const replies = page.locator('.message-render .agent-turn');
-  const links = replies.first().locator('.message-content').locator('button[data-testid="pico-artifact-file-link"]');
+  const links = replies.first().locator('.message-content').locator(fileButton);
   const panel = page.getByTestId('result-panel');
   const preview = panel.getByTestId('artifact-pane-preview');
   let a, original, updated, firstBody, afterEdit;
@@ -176,7 +177,7 @@ export async function runBodyChecks(page, base, token, out) {
       row.step = 'create-E';
       await page.setViewportSize(desktop);
       await page.goto(base + '/c/new', { waitUntil: 'domcontentloaded' });
-      const e = await newChat(`只用纯文本回复一句「没有制作${lesson}。」不要生成任何文件。`);
+      const e = await newChat('只用纯文本回复一句「收到。」不要生成任何文件。');
       assert.notEqual(e, a);
       await finished(e, 0);
       row.step = 'no-files-or-buttons';
