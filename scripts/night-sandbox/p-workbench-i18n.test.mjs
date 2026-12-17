@@ -26,7 +26,7 @@ function fixture(visits, change = '') {
           return route.abort();
         }
         await route.fulfill({ contentType: 'text/html; charset=utf-8', body: `
-          <main><h1></h1></main>
+          <main><h1></h1><label for="email">邮箱地址</label><input id="email"></main>
           <script>
             const stored = localStorage.getItem('lang');
             const reload = performance.getEntriesByType('navigation')[0].type === 'reload';
@@ -63,6 +63,7 @@ test('isolated bare and empty preferences, then real reloads for explicit choice
 for (const [problem, change, reason] of [
   ['browser language overrides the default', 'document.documentElement.lang = navigator.language', 'TimeoutError'],
   ['upstream heading replaces the brand', "heading.textContent = '欢迎'", 'TimeoutError'],
+  ['upstream email label with correct heading', "document.querySelector('label').textContent = '邮箱'", 'AssertionError'],
   ['raw key elsewhere on the login page', "document.body.append('com_auth_password')", 'AssertionError'],
   ['raw placeholder', `document.body.insertAdjacentHTML('beforeend', '<input placeholder="com_auth_password">')`, 'AssertionError'],
   ['stored region lost on refresh', "if (reload) localStorage.setItem('lang', JSON.stringify(lang))", 'AssertionError'],

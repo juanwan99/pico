@@ -40,6 +40,11 @@ export async function checkLanguages(browser, base) {
       const check = async () => {
         const heading = page.locator(`html[lang="${language}"] main h1`);
         await heading.and(page.getByText(translations.com_auth_welcome_back, { exact: true })).waitFor();
+        if (language === 'zh-CN') {
+          const emailLabel = page.locator('main label[for="email"]');
+          await emailLabel.waitFor();
+          assert.equal(await emailLabel.innerText(), brand.com_auth_email_address);
+        }
         assert.equal(await page.evaluate(() => localStorage.getItem('lang')), JSON.stringify(choice));
         assert.ok(!hasRawKey(await page.locator('body').innerText()), 'visible untranslated key');
         assert.deepEqual(copy.rawPopupKeys, [], 'untranslated login labels');
