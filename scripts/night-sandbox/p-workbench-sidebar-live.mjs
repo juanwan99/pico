@@ -36,17 +36,16 @@ export function checkRows(rows, pair, expected) {
   assert.deepEqual(actual, expected);
 }
 
-async function projectControls(page, base, ids, row, capture) {
+export async function createProjects(page, base, ids, pair) {
   const rail = sidebar(page);
-  const run = randomUUID();
-  const pair = ['Z-' + run, 'A-' + run]; // oldest first, opposite to name order
-  row.step = 'create';
+  // While the first GET is pending the section is expanded without a search box.
+  await search(rail).or(rail.getByRole('button', { name: '项目夹', exact: true, expanded: false })).waitFor();
   for (const name of pair) {
     await rail.locator('button[aria-label="新建项目"]').click();
     const dialog = page.getByRole('dialog');
     await dialog.getByLabel('项目名称', { exact: true }).fill(name);
     const [response] = await Promise.all([
-      page.waitForResponse(res => res.url() === base + '/api/projects' &&
+      page.waitForResponse(res => res.status() === 201 && res.url() === base + '/api/projects' &&
         res.request().method() === 'POST' && res.request().postDataJSON().name === name),
       button(dialog, '创建项目').click(),
     ]);
@@ -55,7 +54,12 @@ async function projectControls(page, base, ids, row, capture) {
     await page.waitForURL(base + '/projects/' + id);
     await button(rail, name).waitFor();
   }
+}
 
+async function projectControls(page, base, ids, pair, row, capture) {
+  row.step = 'create';
+  await createProjects(page, base, ids, pair);
+  const rail = sidebar(page);
   const rows = projectRows(rail);
   const verify = async expected => checkRows(await rows.allInnerTexts(), pair, expected);
   for (const [label, ascending] of [['名称', pair.toReversed()], ['更新时间', pair]]) {
@@ -71,7 +75,7 @@ async function projectControls(page, base, ids, row, capture) {
   await button(rail, pair[1]).waitFor({ state: 'hidden' });
   await verify([pair[0]]);
   await capture('project-hit.png');
-  await search(rail).fill('missing-' + run);
+  await search(rail).fill('missing-' + pair[0]);
   await rail.getByRole('status').filter({ hasText: '暂无符合筛选的记录' }).waitFor();
   await verify([]);
   await capture('project-no-match.png');
@@ -101,11 +105,16 @@ export async function directories(page, base, capture) {
   }
 }
 
+const unassigned = '/api/convos?projectId=unassigned';
+
 export async function doubleEmpty(page, base) {
   const folders = url => url.origin === base && url.pathname === '/api/projects' && url.searchParams.has('limit');
-  const history = base + '/api/convos?projectId=unassigned';
+  let cachedAt;
   await page.route(folders, route => route.fulfill({ json: { projects: [], nextCursor: null } }));
-  await page.route(history, route => route.fulfill({ json: { conversations: [], nextCursor: null } }));
+  await page.route(base + unassigned, route => {
+    cachedAt = performance.now();
+    return route.fulfill({ json: { conversations: [], nextCursor: null } });
+  });
   const readHistory = watchHistory(page, base);
   const [response] = await Promise.all([
     page.waitForResponse(res => folders(new URL(res.url())) && res.request().method() === 'GET'),
@@ -140,12 +149,17 @@ export async function doubleEmpty(page, base) {
     await loading.isVisible(), conversations), 'empty');
   await toggle('未分组', list, false);
   await toggle('未分组', list, true);
+  return cachedAt;
 }
 
 const syncPath = '/api/pico/task-conversations/sync';
 const focus = page => page.evaluate(() => window.dispatchEvent(new Event('focus')));
 
-export async function syncFailure(page, base, errors) {
+export function prepareSidebar(page, base) {
+  return page.route(base + syncPath, route => route.fulfill({ json: { created: 0 } }));
+}
+
+export async function syncFailure(page, base, errors, pair) {
   const url = base + syncPath;
   const message = 'sidebar-focus-test';
   const handled = msg => msg.type() === 'error' &&
@@ -155,9 +169,9 @@ export async function syncFailure(page, base, errors) {
 
   // pageerror alone misses unhandled rejections when another listener calls preventDefault.
   await page.exposeFunction('reportSidebarRejection', () => errors.push('unhandledrejection'));
-  await page.evaluate(() => window.addEventListener('unhandledrejection', () => {
-    window.reportSidebarRejection();
-  }));
+  const listen = () => window.addEventListener('unhandledrejection', () => window.reportSidebarRejection());
+  await page.addInitScript(listen);
+  await page.evaluate(listen);
   await page.route(url, route => route.fulfill({ status: 500, json: { message } }), { times: 1 });
   const start = errors.length;
   await Promise.all([
@@ -167,6 +181,15 @@ export async function syncFailure(page, base, errors) {
     focus(page),
   ]);
   await button(sidebar(page), '项目夹').waitFor();
+  for (const name of pair) {
+    const project = button(sidebar(page), name);
+    assert.ok(await project.isVisible() && await project.isEnabled());
+    const original = await project.getAttribute('aria-expanded');
+    await project.click();
+    assert.equal(await project.getAttribute('aria-expanded'), String(original !== 'true'));
+    await project.click();
+    assert.equal(await project.getAttribute('aria-expanded'), original);
+  }
   await button(sidebar(page), '未分组').waitFor();
   // Only discount the two verified diagnostics for the injected 500. Any other
   // console error, page exception or rejection fails this check and the report.
@@ -174,7 +197,7 @@ export async function syncFailure(page, base, errors) {
   errors.splice(start, 2);
 }
 
-export async function unmount(page, base) {
+export async function unmount(page, base, cachedAt) {
   const url = base + syncPath;
   const release = Promise.withResolvers();
   await page.route(url, async route => {
@@ -186,10 +209,10 @@ export async function unmount(page, base) {
     [pending] = await Promise.all([
       page.waitForRequest(req => req.url() === url && req.method() === 'POST'), focus(page),
     ]);
-    // All workbench tabs keep Root mounted. Leave it via the SPA router so the
-    // original document and its pending fetch survive the sidebar's unmount.
+    // Stay inside AuthLayout but leave Root. Remounting AuthLayout would refresh
+    // the session and clear every query. A pending redirect keeps this view open.
     await page.evaluate(() => {
-      history.pushState({}, '', '/oauth/error');
+      history.pushState({}, '', '/login/2fa?redirect_to=/c/new');
       window.dispatchEvent(new PopStateEvent('popstate'));
     });
     await sidebar(page).waitFor({ state: 'detached' });
@@ -201,25 +224,68 @@ export async function unmount(page, base) {
   assert.ok(response?.ok());
   await response.finished();
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
+  // Reuse the same QueryClient. A late invalidation forces a fresh GET on remount
+  // even within the 30s staleTime of the unassigned conversation query.
+  let reads = 0;
+  const count = req => {
+    if (req.method() === 'GET' && req.url() === base + unassigned) reads++;
+  };
+  page.on('request', count);
+  try {
+    await Promise.all([
+      page.waitForResponse(res => res.url() === url && res.request().method() === 'POST'),
+      page.evaluate(() => history.back()),
+    ]);
+    await sidebar(page).locator('.ReactVirtualized__List').waitFor();
+    assert.ok(performance.now() - cachedAt < 30_000);
+    assert.equal(reads, 0);
+  } finally {
+    page.off('request', count);
+  }
 }
 
-async function checkSidebar(page, base, out, token, errors) {
+// Close each error window after runChecks has also captured that row's screenshot.
+export function runSidebarChecks(actions, capture, cleanup, errors) {
+  let current;
+  const finish = () => {
+    if (current && errors.length) {
+      current.errors = errors.splice(0);
+      current.status = 'FAIL';
+    }
+  };
+  const tracked = Object.fromEntries(Object.entries(actions).map(([name, action]) => [name, row => {
+    finish();
+    current = row;
+    return action(row);
+  }]));
+  return runChecks(tracked, capture, () => {
+    finish();
+    return cleanup();
+  }, errors);
+}
+
+async function checkSidebar(page, base, out, token, errors, interception) {
+  await interception;
   const ids = new Set();
+  const run = randomUUID();
+  const pair = ['Z-' + run, 'A-' + run]; // oldest first, opposite to name order
+  let cachedAt;
   const capture = filename => shot(page, path.join(out, filename), { allowSmall: true });
-  return runChecks({
-    projectControls: row => projectControls(page, base, ids, row, capture),
+  return runSidebarChecks({
+    projectControls: row => projectControls(page, base, ids, pair, row, capture),
+    syncFailure: () => syncFailure(page, base, errors, pair),
     projects: row => projects(page, row, capture),
     directories: () => directories(page, base, capture),
     async doubleEmpty() {
       await page.getByTestId('new-chat-button').click();
       await sidebar(page).waitFor();
-      await doubleEmpty(page, base);
+      cachedAt = await doubleEmpty(page, base);
     },
-    syncFailure: () => syncFailure(page, base, errors),
-    unmount: () => unmount(page, base),
+    unmount: () => unmount(page, base, cachedAt),
   }, capture, prepareCleanupWith(page, base, token, ids, deleteProjects), errors);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  runLive(() => {}, checkSidebar);
+  runLive(prepareSidebar, checkSidebar);
 }

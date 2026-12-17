@@ -7,7 +7,8 @@ import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
 import { loadPlaywright } from './lib.mjs';
 import { prepareCleanupWith, runChecks } from './p-workbench-ui-live.mjs';
 import {
-  checkRows, createdProjectId, deleteProjects, directories, doubleEmpty, projectRows, syncFailure, unmount,
+  checkRows, createdProjectId, createProjects, deleteProjects, directories, doubleEmpty,
+  prepareSidebar, projectRows, runSidebarChecks, syncFailure, unmount,
 } from './p-workbench-sidebar-live.mjs';
 
 const script = new URL('./p-workbench-sidebar-live.mjs', import.meta.url);
@@ -148,13 +149,92 @@ test('both empty endpoints must be exercised, CTA opens and both sections toggle
   assert.equal(await page.getByRole('dialog').isVisible(), false);
 });
 
-for (const extra of ['none', 'other console', 'rejection', 'prevented rejection', 'late error']) {
+const pair = ['Z-run', 'A-run'];
+const sync = '/api/pico/task-conversations/sync';
+
+test('default sync interception survives navigation and reload', async t => {
+  const page = await localPage(t, '<main></main>');
+  let writes = 0;
+  await page.route(base + sync, route => {
+    writes++;
+    return route.fulfill({ json: { created: 1 } });
+  });
+  await prepareSidebar(page, base);
+  await page.goto(base + '/c/new');
+  const post = () => page.evaluate(url => fetch(url, { method: 'POST' }).then(r => r.json()), sync);
+  assert.deepEqual(await post(), { created: 0 });
+  await page.reload();
+  assert.deepEqual(await post(), { created: 0 });
+  assert.equal(writes, 0);
+});
+
+test('creation waits for the loaded sidebar and records a matching 201 after a 401', async t => {
+  const page = await localPage(t, `<div data-testid="sidebar-task-history">
+    <button aria-expanded="true" id="folders">项目夹</button>
+    <button aria-label="新建项目" onclick="dialog.showModal()"></button>
+    <div id="rows"></div></div>
+    <dialog id="dialog"><label>项目名称<input></label><button id="submit">创建项目</button></dialog>
+    <script>
+      submit.onclick = async () => {
+        const name = document.querySelector('input').value;
+        const create = () => fetch('/api/projects', {
+          method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({name}),
+        });
+        let r = await create();
+        if (r.status === 401) r = await create();
+        const p = await r.json();
+        dialog.close();
+        rows.innerHTML += '<button>' + p.name + '</button>';
+        history.pushState({}, '', '/projects/' + p._id);
+      };
+    </script>`);
+  const order = [];
+  await page.route(base + '/api/projects', route => {
+    const { name } = route.request().postDataJSON();
+    order.push(name);
+    return order.filter(x => x === name).length === 1
+      ? route.fulfill({ status: 401, json: {} })
+      : route.fulfill({ status: 201, json: { name, _id: 'id-' + name } });
+  });
+  const ids = new Set();
+  await assert.rejects(createProjects(page, base, ids, pair), { name: 'TimeoutError' });
+  assert.equal(await page.getByRole('dialog').isVisible(), false);
+  assert.deepEqual(order, []);
+  await page.evaluate(() => document.querySelector('#folders').ariaExpanded = 'false');
+  await createProjects(page, base, ids, pair);
+  assert.deepEqual(order, pair.flatMap(x => [x, x]));
+  assert.deepEqual([...ids], pair.map(name => 'id-' + name));
+});
+
+test('console errors belong to the failing action including its capture', async () => {
+  const errors = [];
+  const report = await runSidebarChecks({
+    projectControls() {},
+    directories() { errors.push('console'); },
+    syncFailure() {},
+    unmount() {},
+  }, name => { if (name === 'unmount.png') errors.push('pageerror'); }, () => {}, errors);
+  assert.deepEqual(report.checks.map(row => row.status), ['PASS', 'FAIL', 'PASS', 'FAIL']);
+  assert.deepEqual(report.checks[1].errors, ['console']);
+  assert.deepEqual(report.checks[3].errors, ['pageerror']);
+  assert.equal(report.exitCode, 1);
+});
+
+for (const extra of ['none', 'other console', 'rejection', 'prevented rejection', 'late error',
+  'cleared', 'disabled', 'refetch']) {
   test('focus 500 and delayed response after unmount, ' + extra, async t => {
-    const page = await localPage(t, `<div data-testid="sidebar-task-history">
-      <button>项目夹</button><button>未分组</button></div>
+    const page = await localPage(t, `<main><div data-testid="sidebar-task-history">
+      <button>项目夹</button><button>未分组</button>
+      <div class="ReactVirtualized__List" style="height:100px"></div>
+      <ul>${pair.map(name => '<li><button aria-expanded="false" aria-label="' + name +
+        '" onclick="this.ariaExpanded=String(this.ariaExpanded!==&quot;true&quot;)">' +
+        name + '</button></li>').join('')}</ul></div></main>
       <script>
+        const main = document.querySelector('main');
+        const initial = main.innerHTML;
+        const post = () => fetch('${sync}', {method:'POST'});
         addEventListener('focus', async () => {
-          const r = await fetch('/api/pico/task-conversations/sync', {method:'POST'});
+          const r = await post();
           const result = await r.json();
           if (!r.ok) {
             console.error('Pico task conversation sync failed', new Error(result.message));
@@ -163,23 +243,37 @@ for (const extra of ['none', 'other console', 'rejection', 'prevented rejection'
               addEventListener('unhandledrejection', event => event.preventDefault());
             }
             if (window.extra.includes('rejection')) Promise.reject(Error('rejected'));
+            if (window.extra === 'cleared') document.querySelector('ul').remove();
+            if (window.extra === 'disabled') document.querySelector('li button').disabled = true;
           } else {
             window.finished = document.querySelector('[data-testid=sidebar-task-history]') === null;
             if (window.extra === 'late error') console.error('late error');
           }
         });
-        addEventListener('popstate', () => document.body.innerHTML = '<h1>已离开</h1>');
+        addEventListener('popstate', () => {
+          if (location.pathname !== '/c/new') {
+            main.innerHTML = '<h1>已离开</h1>';
+            return;
+          }
+          main.innerHTML = initial;
+          if (window.extra === 'refetch') fetch('/api/convos?projectId=unassigned');
+          post();
+        });
       </script>`);
     await page.evaluate(value => window.extra = value, extra);
     const errors = [];
     page.on('console', msg => { if (msg.type() === 'error') errors.push('console'); });
     page.on('pageerror', () => errors.push('pageerror'));
-    const report = await runChecks({
-      failure: () => syncFailure(page, base, errors),
-      unmount: () => unmount(page, base),
-    }, () => page.screenshot(), undefined, errors);
+    await prepareSidebar(page, base);
+    const report = await runSidebarChecks({
+      failure: () => syncFailure(page, base, errors, pair),
+      unmount: () => unmount(page, base, performance.now()),
+    }, () => page.screenshot(), () => {}, errors);
     assert.equal(await page.evaluate(() => window.finished), true);
     assert.equal(report.exitCode, extra === 'none' ? 0 : 1);
+    const failed = report.checks.filter(row => row.status === 'FAIL').map(row => row.name);
+    const late = extra === 'late error' || extra === 'refetch';
+    assert.deepEqual(failed, extra === 'none' ? [] : [late ? 'unmount' : 'failure']);
   });
 }
 
