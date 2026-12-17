@@ -90,13 +90,26 @@ describe('getPicoArtifactContent', () => {
 describe('labelForLatestRun', () => {
   it.each(['wall.stop', 'spend.stop', 'output.truncated'])('marks %s as paused', (code) => {
     expect(labelForLatestRun({ id: '1', status: 'succeeded', code })).toBe('先停在这里');
+    expect(labelForLatestRun({ id: '1', status: 'failed', code })).toBe('先停在这里');
+  });
+
+  it.each([
+    ['succeeded', '已停止'],
+    ['failed', '失败'],
+    ['cancelled', '已停止'],
+    ['running', '停止中'],
+  ])('ignores pause codes after a stop request (%s)', (status, label) => {
+    expect(
+      labelForLatestRun({ id: '1', status, code: 'output.truncated', cancel_requested: true }),
+    ).toBe(label);
   });
 
   it('keeps the latest status per conversation in a mixed list', () => {
     const rows: [string, string, string | null][] = [
       ['paused', 'succeeded', 'wall.stop'],
       ['done', 'succeeded', null],
-      ['failed', 'failed', 'output.truncated'],
+      ['truncated', 'failed', 'output.truncated'],
+      ['failed', 'failed', 'true_pi.stream_closed'],
       ['active', 'running', null],
       ['stopped', 'cancelled', null],
     ];
@@ -108,6 +121,7 @@ describe('labelForLatestRun', () => {
     }));
     expect(buildConversationStatusMap(tasks)).toEqual({
       paused: '先停在这里',
+      truncated: '先停在这里',
       done: '已完成',
       failed: '失败',
       active: '仍在处理…',
