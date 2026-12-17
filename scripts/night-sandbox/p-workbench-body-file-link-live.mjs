@@ -8,6 +8,7 @@ import { parseArgs } from 'node:util';
 import {
   conversationFiles, normalizeArtifactLinkName,
 } from '../../apps/librechat/client/src/utils/picoLatestArtifacts.ts';
+import { PICO_PENDING_PREVIEW_EVENT } from '../../apps/librechat/client/src/utils/picoOpenInPane.ts';
 import {
   ROOT, eduPassword, loadPlaywright, loginWithEdu, sendPrompt, shot, writeJson,
 } from './lib.mjs';
@@ -19,24 +20,59 @@ import {
 const lesson = '单元教案.docx';
 const practice = '课堂练习.docx';
 const desktop = { width: 1440, height: 960 };
+const narrowWidth = 900;
 const fileButton = 'button[data-testid="pico-artifact-file-link"]';
 const createPrompt = `请实际制作并交付两个简短的 Word 文件，分别是 ${lesson}（写一句分数教学目标）和${practice}（写一道分数练习题）。每份正文至少 30 字。回复中请写「已做好 **${lesson}** 和 \`${practice}\`」，再用粗体写一个未制作的文件名、用行内代码写一个代码片段作对照。`;
 
 export function checkButtons(nodes, byFilename) {
   return nodes.filter(node => node.button).map(({ text }) => {
-    const name = normalizeArtifactLinkName(text);
+    const label = text.trim();
+    const name = normalizeArtifactLinkName(label);
     assert.ok(byFilename.has(name));
+    if (label.toLowerCase() !== name) {
+      // Match PicoArtifactLinkContext's path rules without rejecting spaces inside directories.
+      const dirs = label.split(/[\\/]/).slice(0, -1);
+      assert.doesNotMatch(label, /[\r\n]|\s[\\/]|[\\/]\s/);
+      assert.doesNotMatch(dirs[0],
+        /^(?:请查看|已生成|python3?|node|deno|bun|tsx|bash|sh|zsh|ruby|perl|php|Rscript)\s|：/);
+      for (const [index, dir] of dirs.entries()) {
+        assert.ok(dir || index === 0);
+        assert.ok(!byFilename.has(dir.toLowerCase()));
+        assert.doesNotMatch(dir, /[^.]\.[a-z][a-z0-9]*$/i);
+      }
+    }
     return name;
   });
+}
+
+export async function clickForPreview(button, expectedId) {
+  // A remounted panel can fetch the right file automatically, even if the click only opened it.
+  const pending = await button.page().evaluateHandle(eventName => {
+    let id;
+    const record = event => { id = event.detail; };
+    window.addEventListener(eventName, record, { once: true });
+    return () => {
+      window.removeEventListener(eventName, record);
+      return id;
+    };
+  }, PICO_PENDING_PREVIEW_EVENT);
+  let id;
+  try {
+    await button.click();
+  } finally {
+    id = await pending.evaluate(stop => stop());
+    await pending.dispose();
+  }
+  assert.equal(id, expectedId);
 }
 
 export async function readBody(page) {
   return page.locator('.agent-turn .message-content')
     .locator(`${fileButton}, strong, code:not(pre *)`)
-    .evaluateAll(nodes => nodes.map(node => ({
-      text: node.innerText,
-      button: !!node.closest('button, [role="button"]'),
-    })));
+    .evaluateAll(nodes => nodes.map(node => {
+      const button = node.closest('button, [role="button"]');
+      return { text: (button ?? node).innerText, button: !!button };
+    }));
 }
 
 export async function runBodyChecks(page, base, token, out) {
@@ -90,13 +126,13 @@ export async function runBodyChecks(page, base, token, out) {
       await preview.getByRole('button', { name: '关闭预览' }).click();
       await preview.waitFor({ state: 'hidden' });
     }
+    const file = files.get(lesson);
+    assert.ok(file);
     const [request] = await Promise.all([
       page.waitForRequest(req => req.url().startsWith(base + '/api/pico/v1/artifacts/') &&
         req.url().endsWith('/content?preview=1')),
-      button.click(),
+      page.viewportSize().width <= narrowWidth ? clickForPreview(button, file.id) : button.click(),
     ]);
-    const file = files.get(lesson);
-    assert.ok(file);
     assert.equal(request.url(), base + '/api/pico/v1/artifacts/' + file.id + '/content?preview=1');
     await panel.waitFor();
     await preview.locator('p').first().getByText(lesson, { exact: true }).waitFor();
@@ -160,7 +196,7 @@ export async function runBodyChecks(page, base, token, out) {
       assert.ok(updated);
       row.step = 'closed-rail';
       await closedPanel();
-      await page.setViewportSize({ width: 900, height: desktop.height });
+      await page.setViewportSize({ width: narrowWidth, height: desktop.height });
       await closedPanel();
       row.step = 'body-button';
       await openLesson(lessonButton, updated, marker);
