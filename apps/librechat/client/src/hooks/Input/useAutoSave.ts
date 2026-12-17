@@ -13,11 +13,26 @@ import { useChatContext, useChatFormContext } from '~/Providers';
 import { useGetFiles, useStreamStatus } from '~/data-provider';
 import store from '~/store';
 
-function moveFileDraft(from: string, to: string) {
-  const draft = localStorage.getItem(from);
-  if (!draft || from === to) return;
-  localStorage.setItem(to, draft);
-  localStorage.removeItem(from);
+function readFileDraft(key: string): Set<string> {
+  const ids = new Set<string>();
+  try {
+    const saved: string[] = JSON.parse(localStorage.getItem(key) ?? '[]');
+    for (const id of saved) ids.add(id);
+  } catch (error) {
+    console.error(error);
+  }
+  return ids;
+}
+
+function moveFileDraft(from: string, to: string, source = readFileDraft(from)) {
+  const ids = from === to ? source : new Set([...readFileDraft(to), ...source]);
+  if (ids.size) {
+    localStorage.setItem(to, JSON.stringify([...ids]));
+  } else {
+    localStorage.removeItem(to);
+  }
+  if (from !== to) localStorage.removeItem(from);
+  return ids;
 }
 
 export const useAutoSave = ({
@@ -95,8 +110,8 @@ export const useAutoSave = ({
   const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
   const { id: conversationId, entering: enteringFiles, leaving: leavingFiles } =
     draftTransition(currentConversationId, LocalStorageKeys.FILES_DRAFT);
-  // Keep draft order while uploads finish. Once visible, a missing id means removal.
-  const draftFileIds = useRef(new Map<string, boolean>());
+  const draftFileIds = useRef(new Set<string>());
+  const visibleFileIds = useRef(new Set<string>());
   const { data: fileList } = useGetFiles<TFile[]>();
   const fileKey = useRef('');
 
@@ -225,36 +240,32 @@ export const useAutoSave = ({
   useEffect(() => {
     if (!saveDrafts || !conversationId) return;
 
-    const draft = draftFileIds.current;
+    const visible = visibleFileIds.current;
     const previousKey = fileKey.current;
     if (currentConversationId !== conversationId) {
       fileKey.current = LocalStorageKeys.FILES_DRAFT + conversationId;
       setCurrentConversationId(conversationId);
       if (!enteringFiles && !leavingFiles) {
         setFiles(new Map());
-        draft.clear();
-        try {
-          const saved: string[] = JSON.parse(localStorage.getItem(fileKey.current) ?? '[]');
-          for (const id of saved) draft.set(id, false);
-        } catch (error) {
-          console.error(error);
-        }
+        visible.clear();
+        draftFileIds.current = readFileDraft(fileKey.current);
         return;
       }
     }
 
-    // Queue drain sends its own attachments. A regular send already cleared the map.
-    for (const id of files.keys()) draft.set(id, true);
-    for (const [id, wasVisible] of draft) {
-      if (wasVisible && !files.has(id)) draft.delete(id);
-    }
-    if (draft.size === 0) {
-      localStorage.removeItem(fileKey.current);
-    } else {
-      localStorage.setItem(fileKey.current, JSON.stringify([...draft.keys()]));
-    }
-    if (previousKey !== fileKey.current) localStorage.removeItem(previousKey);
-  }, [currentConversationId, conversationId, enteringFiles, leavingFiles, files, saveDrafts, setFiles]);
+    // Apply this tab's edits to the owner's latest draft. Two /c/new tabs
+    // share an unassigned key but can start different conversations.
+    const draft = currentConversationId === Constants.NEW_CONVO || draftId
+      ? draftFileIds.current
+      : readFileDraft(previousKey);
+    for (const id of visible) if (!files.has(id)) draft.delete(id);
+    for (const id of files.keys()) if (!visible.has(id)) draft.add(id);
+    draftFileIds.current = moveFileDraft(previousKey, fileKey.current, draft);
+    visibleFileIds.current = new Set(files.keys());
+  }, [
+    currentConversationId, conversationId, draftId, enteringFiles, leavingFiles,
+    files, saveDrafts, setFiles,
+  ]);
 
   useEffect(() => {
     if (!saveDrafts || !conversationId || currentConversationId !== conversationId || !fileList) {
@@ -262,8 +273,9 @@ export const useAutoSave = ({
     }
 
     // An upload can finish after we return to this chat, even with a populated file list.
+    const draft = draftFileIds.current;
     const restored = new Map<string, ExtendedFile>();
-    for (const id of draftFileIds.current.keys()) {
+    for (const id of draft) {
       const live = files.get(id);
       if (live) {
         restored.set(id, live);
@@ -272,8 +284,13 @@ export const useAutoSave = ({
         if (file) restored.set(id, { ...file, progress: 1, attached: true, size: file.bytes });
       }
     }
-    if (restored.size > files.size) {
-      setFiles((current) => new Map([...restored, ...current]));
+    const removed = [...files.keys()].filter((id) => !draft.has(id));
+    if (restored.size > files.size || removed.length) {
+      setFiles((current) => {
+        const merged = new Map([...restored, ...current]);
+        for (const id of removed) merged.delete(id);
+        return merged;
+      });
     }
   }, [files, conversationId, saveDrafts, currentConversationId, fileList, setFiles]);
 };

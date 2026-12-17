@@ -438,6 +438,85 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     expect(localStorage.getItem(pendingFiles)).toBeNull();
   });
 
+  it.each([false, true])('reads B’s pending files on delayed reconnect (new upload=%s)', (add) => {
+    const pendingB = fileKey(`${Constants.PENDING_CONVO}:chat-b`);
+    localStorage.setItem(pendingB, JSON.stringify(['beta']));
+    const tab = openTab(Constants.NEW_CONVO);
+    tab.send();
+    tab.type('', uploads[0]);
+    mockRequestId = undefined;
+    tab.show('chat-b', true); // A's submitting flag has not reset yet.
+    tab.show('chat-b', false);
+    const uploading = { file_id: 'tmp', bytes: 3, progress: 0.4 };
+    if (add) tab.type('', uploading);
+    mockResumeId = 'chat-b';
+    mockStreamStatus = { data: { active: true }, isFetching: false };
+    tab.show('chat-b', true);
+    const expected = add ? ['beta', 'tmp'] : ['beta'];
+    expect(tab.fileIds()).toEqual(expected);
+    if (add) expect(tab.file('tmp')).toBe(uploading);
+    expect(localStorage.getItem(pendingB)).toBe(JSON.stringify(expected));
+    expect(localStorage.getItem(pendingFiles)).toBe(JSON.stringify(['alpha']));
+  });
+
+  it('keeps a file staged in another tab of the same chat before continue', () => {
+    const first = openTab('chat-a');
+    const second = openTab('chat-a');
+    first.type('', uploads[0]);
+    second.continue();
+    expect(second.fileIds()).toEqual(['alpha']);
+    expect(localStorage.getItem(pendingA)).toBe(JSON.stringify(['alpha']));
+    expect(localStorage.getItem(fileKey('chat-a'))).toBeNull();
+  });
+
+  it.each([false, true])('keeps another tab’s pending files at run end (local edit=%s)', (edit) => {
+    const first = openTab('chat-a');
+    first.continue();
+    const second = openTab('chat-a');
+    second.continue();
+    first.type('', uploads[0]);
+    first.show('chat-b', false);
+    expect(second.fileIds()).toEqual([]);
+    if (edit) second.type('', uploads[1]);
+    second.finish();
+    const expected = edit ? ['alpha', 'beta'] : ['alpha'];
+    expect(localStorage.getItem(fileKey('chat-a'))).toBe(JSON.stringify(expected));
+    expect(localStorage.getItem(pendingA)).toBeNull();
+    first.show('chat-a', false);
+    expect(first.fileIds()).toEqual(expected);
+  });
+
+  it('does not bring back a file replaced in another tab before run end', () => {
+    const first = openTab('chat-a');
+    first.continue();
+    first.type('', uploads[0]);
+    const second = openTab('chat-a');
+    second.continue();
+    expect(second.fileIds()).toEqual(['alpha']);
+    first.type('', uploads[1]);
+    first.show('chat-b', false);
+    second.finish();
+    expect(second.fileIds()).toEqual(['beta']);
+    first.show('chat-a', false);
+    expect(first.fileIds()).toEqual(['beta']);
+  });
+
+  it('merges files already staged under the assigned id when the first response arrives', async () => {
+    const first = openTab(Constants.NEW_CONVO);
+    first.send();
+    const started = startFirstTurn('request-a', 'chat-a');
+    first.type('', uploads[0]);
+    const second = openTab('chat-a');
+    second.continue();
+    second.type('', uploads[1]);
+    await started;
+    expect(localStorage.getItem(pendingA)).toBe(JSON.stringify(['beta', 'alpha']));
+    expect(localStorage.getItem(pendingFiles)).toBeNull();
+    mockGetMessages.mockReturnValue([{ conversationId: 'chat-a' }]);
+    first.show('chat-a', true);
+    expect(first.fileIds()).toEqual(['beta', 'alpha']);
+  });
+
   it('only binds a first-turn response to its own request after both tabs close', async () => {
     const first = openTab(Constants.NEW_CONVO);
     first.send();
@@ -608,6 +687,19 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     expect(localStorage.getItem(fileKey(`${Constants.PENDING_CONVO}:request-b`))).toBe(
       JSON.stringify(['beta']),
     );
+  });
+
+  it('does not adopt another new tab’s unsent file when starting a first turn', () => {
+    const first = openTab(Constants.NEW_CONVO);
+    const second = openTab(Constants.NEW_CONVO);
+    first.type('', uploads[0]);
+    mockRequestId = 'request-b';
+    second.send();
+    expect(second.fileIds()).toEqual([]);
+    expect(localStorage.getItem(fileKey(`${Constants.PENDING_CONVO}:request-b`))).toBeNull();
+    mockRequestId = 'request-a';
+    first.send();
+    expect(first.fileIds()).toEqual([]);
   });
 
   it('keeps existing attachments when the first turn has no pending files', () => {
