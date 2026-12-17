@@ -15,7 +15,13 @@ import {
   type PicoTask,
   type PicoTaskLatestRun,
 } from '~/data-provider/pico/api';
-import { conversationFiles, latestOriginals } from '~/utils/picoLatestArtifacts';
+import {
+  type ArtifactLinkHistory,
+  conversationFiles,
+  isBookkeepingArtifact,
+  latestOriginals,
+  normalizeArtifactLinkName,
+} from '~/utils/picoLatestArtifacts';
 import { liveAskEvent } from '~/utils/picoAskPrompt';
 import { workbenchToolResultLine, workbenchToolStepLine } from '~/utils/picoWorkbenchProgress';
 import { teacherSafe } from '~/utils/picoTeacherText';
@@ -273,6 +279,46 @@ async function mergeConversationArtifacts(
     };
   });
   return { enriched, convo };
+}
+
+async function loadLinkHistory(
+  past: PicoTask[],
+  { enriched, convo }: Awaited<ReturnType<typeof mergeConversationArtifacts>>,
+  readEvents: typeof listPicoRunEvents,
+): Promise<ArtifactLinkHistory> {
+  const details = await Promise.all(past.map((task) => getPicoTask(task.id)));
+  const files = details.flatMap((detail) => latestOriginals(detail.artifacts));
+  // The conversation and each individual task are already in version order.
+  // Only names missing from the former and shared by several tasks need events.
+  const nameOf = (file: PicoArtifact) => normalizeArtifactLinkName(file.user_label || file.title);
+  const listed = new Set(latestOriginals(convo).map(nameOf));
+  const first = new Map<string, PicoArtifact>();
+  const runs = new Set<string>();
+  for (const file of [...latestOriginals(enriched), ...files]) {
+    const name = nameOf(file);
+    if (listed.has(name) || isBookkeepingArtifact(file)) continue;
+    const other = first.get(name);
+    if (!other) {
+      first.set(name, file);
+      continue;
+    }
+    if (other.run_id) runs.add(other.run_id);
+    if (file.run_id) runs.add(file.run_id);
+  }
+  const selectedAt = new Map<string, string>();
+  await Promise.all(
+    Array.from(runs, async (runId) => {
+      const { events } = await readEvents(runId);
+      for (const event of events) {
+        if (event.type !== 'artifact.selected' || !event.created_at) continue;
+        const id = String(event.payload.artifact_id);
+        if (event.created_at > (selectedAt.get(id) ?? '')) {
+          selectedAt.set(id, event.created_at);
+        }
+      }
+    }),
+  );
+  return { files, selectedAt };
 }
 
 export function recoveryTaskCandidates(
@@ -674,8 +720,8 @@ export function usePicoTaskLedger(
   const [{ artifacts, byFilename }, setFiles] = useState(() => conversationFiles([]));
   const linkHistory = useRef<{
     key: string;
-    request: Promise<PicoArtifact[]>;
-    files?: PicoArtifact[];
+    request: Promise<ArtifactLinkHistory>;
+    result?: ArtifactLinkHistory;
   }>();
   const [loading, setLoading] = useState(false);
   const [cancelRequestInFlight, setCancelRequestInFlight] = useState(false);
@@ -1028,27 +1074,30 @@ export function usePicoTaskLedger(
           ? tasks.filter((task) => task.id !== preferred.task.id)
           : [];
         const key = JSON.stringify(past.map((task) => [task.id, task.latest_run?.id]));
+        let currentEventsRequest: ReturnType<typeof listPicoRunEvents> | undefined;
+        const readEvents = (id: string) =>
+          id === preferred.run?.id
+            ? (currentEventsRequest ??= listPicoRunEvents(id))
+            : listPicoRunEvents(id);
         if (past.length && linkHistory.current?.key !== key) {
           linkHistory.current = {
             key,
-            request: Promise.all(past.map((task) => getPicoTask(task.id))).then((details) =>
-              details.flatMap((detail) => latestOriginals(detail.artifacts)),
-            ),
+            request: loadLinkHistory(past, merged, readEvents),
           };
         }
         const history = past.length ? linkHistory.current : undefined;
-        const cached = history?.files;
-        const publishFiles = (files?: PicoArtifact[]) =>
+        const cached = history?.result;
+        const publishFiles = (result?: ArtifactLinkHistory) =>
           setFiles(({ byFilename }) =>
-            conversationFiles(merged.enriched, merged.convo, byFilename, files),
+            conversationFiles(merged.enriched, merged.convo, byFilename, result),
           );
         publishFiles(cached);
         if (history && !cached) {
           void history.request
-            .then((files) => {
+            .then((result) => {
               if (cancelled) return;
-              history.files = files;
-              publishFiles(files);
+              history.result = result;
+              publishFiles(result);
             })
             .catch((error) => {
               if (cancelled) return;
@@ -1079,7 +1128,7 @@ export function usePicoTaskLedger(
         const request = ++phase.sent;
         const superseded = () => phase !== eventsStateRef.current || request <= phase.applied;
         try {
-          const eventsRes = await listPicoRunEvents(nextRun.id);
+          const eventsRes = await readEvents(nextRun.id);
           if (superseded()) {
             return;
           }

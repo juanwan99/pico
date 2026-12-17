@@ -213,6 +213,49 @@ describe('usePicoTaskLedger — terminal artifacts refresh (#461 PR-A2)', () => 
     }
   });
 
+  it('uses the last selection across tasks outside the 80-file window after reload', async () => {
+    const current = terminalTask();
+    const a = { ...current, id: 'task-a' };
+    const b = { ...current, id: 'task-b' };
+    const sheet = { title: '课表.xlsx', kind: 'xlsx' };
+    const original = { ...sheet, id: 'a', run_id: 'run-a', created_at: '2026-08-09T09:00:00' };
+    const revision = { ...sheet, id: 'b', run_id: 'run-b', created_at: '2026-08-09T11:00:00' };
+    const reports = Array.from({ length: 80 }, (_, i) => ({
+      id: 'report-' + i, title: i + '评语.docx', kind: 'docx', run_id: runId,
+      created_at: '2026-08-10T01:00:00',
+    }));
+    const tasks = [
+      { task: current, artifacts: reports },
+      { task: b, artifacts: [revision] },
+      { task: a, artifacts: [original] },
+    ];
+    mockedApi.listPicoTasks.mockResolvedValue({ tasks: tasks.map(({ task }) => task) });
+    mockedApi.listPicoTaskRuns.mockImplementation(async (id) => ({
+      runs: id === current.id ? [terminalRun()] : [],
+    }));
+    mockedApi.listPicoConversationArtifacts.mockResolvedValue({ artifacts: reports });
+    mockedApi.getPicoTask.mockImplementation(async (id) => tasks.find(({ task }) => task.id === id)!);
+    mockedApi.listPicoRunEvents.mockImplementation(async (id) => ({
+      events: id === original.run_id ? ['10', '12'].map((hour, i) => ({
+        id: 'select-' + i, run_id: id, seq: i + 1, type: 'artifact.selected',
+        payload: { artifact_id: original.id }, created_at: '2026-08-09T' + hour + ':00:00',
+      })) : [],
+    }));
+
+    for (let i = 0; i < 2; i++) {
+      const { result, unmount } = renderHook(() => usePicoTaskLedger(convId, false));
+      await waitFor(() => expect(result.current.byFilename.size).toBe(81));
+      expect(result.current.byFilename.get(sheet.title)).toEqual(original);
+      await act(async () => result.current.refresh());
+      expect(result.current.byFilename.get(sheet.title)).toEqual(original);
+      expect(result.current.artifacts).toEqual(reports);
+      unmount();
+    }
+    for (const file of [original, revision]) {
+      expect(mockedApi.listPicoRunEvents.mock.calls.filter(([id]) => id === file.run_id)).toHaveLength(2);
+    }
+  });
+
   it('keeps conversation version order while tracking an older active task', async () => {
     const old = { id: 'v1', title: '教案.docx', kind: 'docx', run_id: runId };
     const notes = { id: 'notes', title: '笔记.md', kind: 'markdown' };

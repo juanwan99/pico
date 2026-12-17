@@ -81,20 +81,26 @@ export function latestOriginals(items: PicoArtifact[]) {
   return latestArtifactsByFilename(items.filter((item) => !isDerivedArtifact(item)));
 }
 
+export type ArtifactLinkHistory = {
+  files: PicoArtifact[];
+  selectedAt: ReadonlyMap<string, string>;
+};
+
 export function conversationFiles(
   taskFiles: PicoArtifact[],
   conversation: PicoArtifact[] = [],
   previous?: ReadonlyMap<string, PicoArtifact>,
-  history: PicoArtifact[] = [],
+  history?: ArtifactLinkHistory,
 ) {
   // Keep the current task first for chips and counts. For reply links the
   // conversation endpoint orders revisions across tasks, including restores.
   const artifacts = latestArtifactsByFilename([...taskFiles, ...conversation]);
-  // Each task already orders its versions. Compare only its latest originals
-  // across tasks, since an older task may have been rerun more recently.
-  const extra = history.length
-    ? [...latestOriginals(taskFiles), ...history].sort((a, b) =>
-        (b.created_at ?? '').localeCompare(a.created_at ?? ''),
+  // artifact_version_time() keeps the creation date intact when a version is reselected.
+  const versionTime = (file: PicoArtifact) =>
+    history?.selectedAt.get(file.id) ?? file.created_at ?? '';
+  const extra = history?.files.length
+    ? [...latestOriginals(taskFiles), ...history.files].sort((a, b) =>
+        versionTime(b).localeCompare(versionTime(a)),
       )
     : taskFiles;
   const byFilename = artifactLinks([...conversation, ...extra], previous);

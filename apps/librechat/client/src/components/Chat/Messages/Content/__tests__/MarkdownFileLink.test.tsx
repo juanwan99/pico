@@ -310,17 +310,28 @@ describe('Markdown file links (#1612)', () => {
     expect(screen.getByText('python outputs/grade_stats.py').tagName).toBe('CODE');
   });
 
-  it('keeps commands with arbitrary script paths selectable as ordinary code', () => {
-    const command = 'python scripts/grade_stats.py';
+  it.each([
+    ['python', 'grade_stats.py'],
+    ['bash', 'run.sh'],
+    ['node', 'generate.js'],
+  ])('keeps %s script invocations selectable as ordinary code', (runner, filename) => {
+    const command = runner + ' scripts/' + filename;
     renderMarkdown(
-      '`' + command + '` 和 **请查看 scripts/grade_stats.py** 和 **脚本：scripts/grade_stats.py**',
-      [artifact('stats', 'grade_stats.py', 'py')],
+      '`' + command + '` 和 **请查看 scripts/' + filename + '** 和 **脚本：scripts/' + filename + '**',
+      [artifact('script', filename, 'text')],
     );
     expect(screen.queryByTestId('pico-artifact-file-link')).toBeNull();
     const code = screen.getByText(command);
     expect(code.tagName).toBe('CODE');
     fireEvent.doubleClick(code);
     expect(window.getSelection()?.toString()).toBe(command);
+  });
+
+  it('keeps a description before an output path as plain bold text', () => {
+    const text = '已生成 outputs/课表.xlsx';
+    renderMarkdown('**' + text + '**', [artifact('sheet', '课表.xlsx', 'xlsx')]);
+    expect(screen.queryByTestId('pico-artifact-file-link')).toBeNull();
+    expect(screen.getByText(text).tagName).toBe('STRONG');
   });
 
   it('still matches a single file with spaces in its name under a directory', () => {
