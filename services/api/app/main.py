@@ -2299,6 +2299,7 @@ async def cancel_task_active_runs(
 
 
 class AskAnswerBody(BaseModel):
+    event_id: str | None = None
     answer: str = Field(min_length=1, max_length=400)
 
 
@@ -2319,27 +2320,30 @@ async def answer_ask_user(
     answer = body.answer.strip()
     if not answer:
         raise HTTPException(status_code=409, detail="no pending question")
-    if ask_user.pending(run_id):
+
+    def answer_waiting() -> dict:
         if not ask_user.answer(run_id, answer):
             raise HTTPException(status_code=409, detail="这问已经答过了")
         return {"ok": True, "run_id": run_id}
 
+    # Older mobile clients submit only the answer.
+    if body.event_id is None and ask_user.pending(run_id):
+        return answer_waiting()
+
     async with ask_user.late_sink(run_id) as send:
-        closed = False
-        pending = False
-        for event in reversed(await run_service.list_events(session, run_id)):
-            if event.type == "ui.prompt.end":
-                if event.payload.get("pending") is True:
-                    pending = True
-                else:
-                    closed = True
-            elif event.type == "ui.prompt.begin" and event.payload.get("options"):
-                if closed:
-                    raise HTTPException(status_code=409, detail="这问已经答过了")
-                if pending and send is not None:
-                    await send(event.payload["text"], answer)
-                    return {"ok": True, "run_id": run_id, "late": True}
-                break
+        waiting = ask_user.pending(run_id)
+        events = await run_service.list_events(session, run_id)
+        for begin, end in ask_user.questions(events):
+            if body.event_id is not None and body.event_id != begin.id:
+                raise HTTPException(status_code=409, detail="这问已经答过了")
+            if end is not None and end.get("pending") is not True:
+                raise HTTPException(status_code=409, detail="这问已经答过了")
+            if waiting is not None and waiting is ask_user.pending(run_id) and end is None:
+                return answer_waiting()
+            if waiting is None and end and send is not None:
+                await send(begin, answer)
+                return {"ok": True, "run_id": run_id, "late": True}
+            break
     raise HTTPException(status_code=409, detail="no pending question")
 
 

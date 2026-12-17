@@ -23,6 +23,7 @@ QUESTION = "用 A4 还是 A3 排版？"
 NOTE = (
     "老师 3 分钟内没有回答。按最稳妥、事后最容易改的做法继续，不要再问同一个问题；"
     "交付说明里写明这一处是你自己定的、按什么定的。"
+    "老师稍后如果回答，会作为一条插话送到你这里，到时按老师的答案调整。"
 )
 
 
@@ -209,7 +210,9 @@ async def test_timeout_continues_through_pi_and_appends_host_notice(harness, str
     assert wire_text(events) == result.final_text
     assert ask_user.pending(pi.run_id) is None
     assert [p["text"] for k, p in events if k == "message.delta"] == [result.final_text]
-    assert any(k == "ui.prompt.end" and p["text"] == "没等到回答，先往下做了" for k, p in events)
+    [end] = [p for k, p in events if k == "ui.prompt.end"]
+    assert end["text"] == "先按自己的判断往下做了，仍可回答"
+    assert end["pending"] is True
     row = next(p for k, p in events if k == "tool.result")
     assert sidebar_progress_delta("tool.result", row) == "没等到回答，先往下做了"
     assert not any(p.get("code") == "ask.timeout" for _, p in events)

@@ -280,3 +280,23 @@ async def test_next_ask_cannot_precede_the_previous_late_receipt() -> None:
         assert order == ["ui.prompt.end", "ui.prompt.begin", "ui.prompt.end"]
     finally:
         ask_user.unregister_late_sink(rid)
+
+
+async def test_parallel_asks_park_in_order() -> None:
+    rid = "parallel"
+    events = []
+
+    async def emit(kind, payload):
+        events.append(payload["text"])
+
+    first = asyncio.create_task(park(rid, "纸张？", ["A3", "A4"], emit, timeout=0.02))
+    second = asyncio.create_task(park(rid, "方向？", ["横", "竖"], emit, timeout=1))
+    try:
+        assert (await first)["pending"]
+        await asyncio.sleep(0)
+        assert events == ["纸张？", "先按自己的判断往下做了，仍可回答", "方向？"]
+        assert answer(rid, "横")
+        assert (await second)["answer"] == "横"
+    finally:
+        second.cancel()
+        await asyncio.gather(second, return_exceptions=True)

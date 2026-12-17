@@ -29,7 +29,7 @@ export default function PicoAskBar({
     }
     setError(null);
     setBusy({ identity: askIdentity, option: label });
-    void answerPicoAsk(run.id, label).catch(() => {
+    void answerPicoAsk(run.id, label, ask.eventId).catch(() => {
       setBusy((current) => (current?.identity === askIdentity ? null : current));
       setError('没送出去，再点一次');
     });

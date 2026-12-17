@@ -11,7 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from pico_orchestrator import ask_user
 from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi import steer
-from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent
+from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent, TruePiClientError
 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 from test_restart_resume import _add_run, _events, _no_wait, _principal, _spec
 from test_restart_resume import db as resume_db
@@ -28,18 +28,18 @@ DONE = [
 ]
 
 
-async def post(rid, member="member-a"):
+async def post(rid, member="member-a", **body):
     headers = {"Authorization": "Bearer pico-dev", "X-Pico-Membership-Id": member}
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         return await client.post(
-            f"/v1/runs/{rid}/ask-answer", json={"answer": "A3"}, headers=headers
+            f"/v1/runs/{rid}/ask-answer", json={"answer": "A3", **body}, headers=headers
         )
 
 
 def emitter(db, rid):
     async def emit(kind, payload):
         async with db() as session:
-            await append_event(session, rid, kind, payload)
+            return await append_event(session, rid, kind, payload)
 
     return emit
 
@@ -55,7 +55,7 @@ class Pi(FakeTransport):
     """Keep the first prompt open, or hold its ack until after agent_end."""
 
     def __init__(self, settled=False):
-        super().__init__(scripted_after_prompt=[[{"type": "agent_start"}, *DONE]])
+        super().__init__()
         self.settled = settled
         self.ready = asyncio.Event()
         self.release = asyncio.Event()
@@ -68,23 +68,19 @@ class Pi(FakeTransport):
 
     async def send(self, command):
         await super().send(command)
-        if command["type"] == "prompt" and not self.ready.is_set():
+        if command["type"] == "prompt":
             await self._event_q.put(RpcEvent({"type": "agent_start"}))
-            if self.settled:
+        if command["type"] in ("prompt", "steer"):
+            user = {"role": "user", "content": command["message"]}
+            await self._event_q.put(RpcEvent({"type": "message_start", "message": user}))
+        if command["type"] == "prompt":
+            if self.ready.is_set() or self.settled:
                 for event in DONE:
                     await self._event_q.put(RpcEvent(event))
-                await self.release.wait()
+                if self.settled:
+                    await self.release.wait()
             else:
                 self.ready.set()
-        if command["type"] == "steer":
-            await self._event_q.put(
-                RpcEvent(
-                    {
-                        "type": "message_start",
-                        "message": {"role": "user", "content": command["message"]},
-                    }
-                )
-            )
 
     def messages(self, kind):
         return [c["message"] for c in self.sent if c["type"] == kind]
@@ -97,32 +93,38 @@ class Pi(FakeTransport):
                 await self._event_q.put(RpcEvent(event))
 
 
-@asynccontextmanager
-async def running(db, rid, *, conversation="conv-1", settled=False):
-    pi = Pi(settled)
-
+async def drive(db, rid, pi, prompt, conversation=None):
     async def cancelled():
         return False
 
-    task = asyncio.create_task(
-        run_true_pi_agent(
-            run_id=rid,
-            prompt="排版",
-            principal=_principal(),
-            conversation_id=conversation,
-            emit=emitter(db, rid),
-            is_cancelled=cancelled,
-            transport=pi,
-            caps=RunCaps(min_artifacts=0, max_seconds=5),
-        )
+    return await run_true_pi_agent(
+        run_id=rid,
+        prompt=prompt,
+        principal=_principal(),
+        conversation_id=conversation,
+        emit=emitter(db, rid),
+        is_cancelled=cancelled,
+        transport=pi,
+        caps=RunCaps(min_artifacts=0, max_seconds=5),
     )
+
+
+@asynccontextmanager
+async def running(db, rid, *, conversation="conv-1", settled=False, interrupt=False):
+    pi = Pi(settled)
+    task = asyncio.create_task(drive(db, rid, pi, "排版", conversation))
     try:
         await asyncio.wait_for(pi.ready.wait(), 3)
         yield pi
     finally:
-        await pi.finish()
-        result = await asyncio.wait_for(task, 5)
-        assert result.status == "succeeded", result.error
+        if interrupt:
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            await pi.finish()
+            result = await asyncio.wait_for(task, 5)
+            assert result.status == "succeeded", result.error
 
 
 @pytest.mark.parametrize("conversation", ["conv-1", None])
@@ -158,11 +160,29 @@ async def test_after_agent_end_next_prompt(db):
     assert event["late"] is True and event["text"] == SAID
 
 
-async def test_restart_resumes_with_last_question_from_events(db, monkeypatch):
+@pytest.mark.parametrize("cut", ["timeout", "shutdown", "crash", "plan", "cancel", "queued", "seen"])
+async def test_restart_resumes_with_last_question_from_events(db, monkeypatch, cut):
     _, rid = await _add_run(db, spec=_spec())
     emit = emitter(db, rid)
     await ask_user.park(rid, "旧问题", ["甲", "乙"], emit, timeout=0)
-    await timeout(db, rid)
+    if cut in ("crash", "plan", "shutdown", "cancel"):
+        # A kill leaves only the begin. Shutdown cancels the parked tool.
+        async def before_cut(kind, payload):
+            if kind == "ui.prompt.begin":
+                await emit(kind, payload)
+                ask_user.cancel(rid)
+            elif cut in ("shutdown", "cancel"):
+                await emit(kind, payload)
+
+        with monkeypatch.context() as m, pytest.raises(asyncio.CancelledError):
+            m.setattr(run_resume, "_shutting_down", cut == "shutdown")
+            await ask_user.park(rid, QUESTION, ["A4", "A3"], before_cut, require_answer=cut == "plan")
+    else:
+        await timeout(db, rid)
+        if cut in ("queued", "seen"):
+            async with running(db, rid, settled=cut == "queued", interrupt=cut == "queued"):
+                assert (await post(rid)).status_code == 200
+            assert len(await _events(db, rid, "run.steer")) == int(cut == "seen")
     await emit("ui.prompt.begin", {"text": "在等你选"})
     await run_resume.keep_for_resume(rid)
     pi = Pi()
@@ -176,7 +196,8 @@ async def test_restart_resumes_with_last_question_from_events(db, monkeypatch):
             emit=kw["emit"],
             is_cancelled=kw["is_cancelled"],
             transport=pi,
-            caps=RunCaps(min_artifacts=0, max_seconds=5),
+            caps=RunCaps(min_artifacts=0, max_seconds=5, outputs_since=kw["caps"].outputs_since),
+            artifact_store=kw["artifact_store"],
             conversation_id=kw["conversation_id"],
         )
 
@@ -185,11 +206,23 @@ async def test_restart_resumes_with_last_question_from_events(db, monkeypatch):
     assert await run_resume.resume_orphaned_runs() == 1
     try:
         await asyncio.wait_for(pi.ready.wait(), 3)
-        assert (await post(rid)).status_code == 200
+        response = await post(rid)
+        if cut in ("queued", "seen", "plan", "cancel"):
+            assert response.status_code == 409
+        else:
+            assert response.status_code == 200 and response.json()["late"]
     finally:
         await pi.finish()
         await asyncio.gather(*list(run_service._inflight_run_tasks))
-    assert pi.messages("steer") == [SAID]
+    if cut in ("queued", "seen"):
+        assert "\n".join(pi.messages("prompt")).count(SAID) == int(cut == "queued")
+        assert len(await _events(db, rid, "run.steer")) == 1
+    elif cut in ("plan", "cancel"):
+        assert not pi.messages("steer")
+        assert not (await _events(db, rid, "ui.prompt.end"))[-1].get("pending")
+    else:
+        assert pi.messages("steer") == [SAID]
+        assert (await _events(db, rid, "ui.prompt.end"))[-2]["pending"]
     async with db() as session:
         assert (await session.get(RunRow, rid)).status == "succeeded"
 
@@ -229,31 +262,97 @@ async def test_no_question_then_regular_answer_and_plan_timeout(db):
         assert pi.messages("steer") == []
 
 
-async def test_answer_during_delivery_check_checks_the_adjusted_result(db, monkeypatch):
+@pytest.mark.parametrize("errors", [0, 1, 2])
+async def test_answer_during_delivery_check_checks_the_adjusted_result(db, monkeypatch, errors):
     _, rid = await _add_run(db, spec=None)
     await timeout(db, rid)
-    turn = [{"type": "agent_start"}, *DONE]
-    pi = FakeTransport(scripted=turn, scripted_after_prompt=[turn])
+    turn = [{"type": "agent_start"}, {"type": "turn_start"}, *DONE]
+    injected = {"type": "message_start", "message": {"role": "user", "content": SAID}}
+    pi = FakeTransport(scripted=turn, scripted_after_prompt=[[*turn[:2], injected, *DONE], turn])
     checked = []
 
     async def check(*args, **kwargs):
         checked.append([c["message"] for c in pi.sent if c["type"] == "prompt"][-1])
         if len(checked) == 1:
             assert (await post(rid)).status_code == 200
+        elif len(checked) <= 1 + errors:
+            return ["排版.docx 缺少内容"]
         return []
 
-    async def cancelled():
-        return False
+    monkeypatch.setattr("pico_orchestrator.true_pi.runtime._self_check_now", check)
+    result = await drive(db, rid, pi, "生成 排版.docx")
+    assert result.status == ("failed" if errors == 2 else "succeeded"), result.error
+    assert checked[1] == SAID
+    assert len(checked) == 2 + min(errors, 1)
+    assert len(await _events(db, rid, "run.resume")) == min(errors, 1)
+    [receipt] = await _events(db, rid, "run.steer")
+    assert receipt["late"] is True
+
+
+async def test_old_tab_cannot_answer_new_question(db):
+    _, rid = await _add_run(db, spec=None)
+    async with running(db, rid):
+        await timeout(db, rid)
+        async with db() as session:
+            events = await run_service.list_events(session, rid)
+            old = next(e.id for e in events if e.type == "ui.prompt.begin")
+        assert (await post(rid, event_id=old)).status_code == 200
+
+        async def emit(kind, payload):
+            row = await emitter(db, rid)(kind, payload)
+            if kind == "ui.prompt.begin":
+                stale = await post(rid, event_id=old)
+                assert stale.status_code == 409 and stale.json()["detail"] == "这问已经答过了"
+                assert (await post(rid, event_id=row.id, answer="横版")).status_code == 200
+
+        result = await ask_user.park(rid, "方向？", ["横版", "竖版"], emit, timeout=1)
+        assert result["answer"] == "横版"
+
+
+async def test_only_answer_sets_delivery_requirements(db, monkeypatch):
+    _, rid = await _add_run(db, spec=None)
+    question = "要导出 通知.docx 还是 通知.pdf？"
+
+    async def check(*args, **kwargs):
+        assert kwargs["required_outputs"] == ["通知.pdf"]
+        return []
 
     monkeypatch.setattr("pico_orchestrator.true_pi.runtime._self_check_now", check)
-    result = await run_true_pi_agent(
-        run_id=rid,
-        prompt="生成 排版.docx",
-        principal=_principal(),
-        emit=emitter(db, rid),
-        is_cancelled=cancelled,
-        transport=pi,
-        caps=RunCaps(min_artifacts=0, max_seconds=5),
-    )
-    assert result.status == "succeeded", result.error
-    assert checked[1:] == [SAID]
+    async with running(db, rid) as pi:
+        await ask_user.park(rid, question, ["通知.docx", "通知.pdf"], emitter(db, rid), timeout=0)
+        assert (await post(rid, answer="通知.pdf")).status_code == 200
+        assert question in pi.messages("steer")[0]
+    [event] = await _events(db, rid, "run.steer")
+    assert event["required_outputs"] == ["通知.pdf"]
+
+
+async def test_lost_ack_after_injection_closes_once(db, monkeypatch):
+    _, rid = await _add_run(db, spec=None)
+    async with running(db, rid) as pi:
+        await timeout(db, rid)
+
+        async def refuse(command):
+            assert command["type"] == "steer"
+            raise TruePiClientError("steer rejected")
+
+        with monkeypatch.context() as m:
+            m.setattr(pi, "send", refuse)
+            with pytest.raises(TruePiClientError, match="steer rejected"):
+                await post(rid)
+
+        wait = pi.wait_response
+
+        async def lose_ack(kind, **kwargs):
+            ack = await wait(kind, **kwargs)
+            if kind == "steer":
+                async with asyncio.timeout(2):
+                    while not await _events(db, rid, "run.steer"):
+                        await asyncio.sleep(0.01)
+                raise TruePiClientError("timeout waiting for response steer")
+            return ack
+
+        monkeypatch.setattr(pi, "wait_response", lose_ack)
+        assert (await post(rid)).status_code == 200
+        assert (await post(rid)).status_code == 409
+    assert pi.messages("steer") == [SAID]
+    assert len(pi.messages("prompt")) == 1
