@@ -5,13 +5,15 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
 import {
-  cleanStop, devNote, errorFree, errorStream, failures, quotedButtons, sameTurn,
+  cleanStop, connectionCopy, devNote, errorFree, errorStream, faults, injectedDiagnostic, quotedButtons, sameTurn,
+  startFailureCopy, startReply,
 } from './p-workbench-stop-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-stop-live.mjs', import.meta.url));
 const source = file => readFileSync(new URL('../../apps/librechat/' + file, import.meta.url), 'utf8');
 const pinned = ['client/src/utils/__tests__/picoChatError.spec.ts',
-  'client/src/components/Messages/Content/__tests__/Error.pico.spec.tsx'].map(source).join('\n');
+  'client/src/components/Messages/Content/__tests__/Error.pico.spec.tsx',
+  'client/src/utils/__tests__/picoSse.test.ts'].map(source).join('\n');
 
 test('help works offline, a missing password or non-drill teacher stops before the browser', () => {
   const cli = (args, env = {}) => spawnSync(process.execPath, [script, ...args], { encoding: 'utf8', env });
@@ -28,19 +30,26 @@ test('help works offline, a missing password or non-drill teacher stops before t
   }
 });
 
-test('every raw error and bubble copy is pinned verbatim by the component tests', () => {
-  for (const [raw, copy] of Object.values(failures)) {
-    assert.ok(pinned.includes(`'${raw}'`) && pinned.includes(`'${copy}'`));
-    assert.ok(!pinned.includes(`'${copy.slice(0, -1)}'`));
+test('every upstream frame and bubble copy is pinned verbatim by the component tests', () => {
+  const texts = Object.values(faults).flatMap(({ frame, copy }) => (frame ? [frame, copy] : [copy]));
+  for (const text of texts.filter(text => text !== connectionCopy)) {
+    assert.ok(pinned.includes(`'${text}'`), text);
+    assert.ok(!pinned.includes(`'${text.slice(0, -1)}'`));
   }
+  assert.equal(faults.offlineStart.copy, startFailureCopy);
+  assert.match(connectionCopy, /^[\u4e00-\u9fff]/);
+  assert.notEqual(connectionCopy, JSON.parse(source('client/src/locales/en/translation.json')).com_ui_error_connection);
+  assert.ok(source('client/src/components/Chat/Messages/Content/MessageContent.tsx')
+    .includes("{localize('com_ui_error_connection')}"));
 });
 
-test('selectors and labels match the components and the server error frame', () => {
+test('selectors, labels and the backend error frame match the source', () => {
   const bar = source('client/src/components/Chat/TaskRunBar.tsx');
   for (const text of ['task-waiting-ask', 'task-stop-button', "'停止任务'", "'已停止'"]) assert.ok(bar.includes(text));
   assert.ok(source('client/src/components/Chat/Input/ComposerPlusMenu.tsx').includes('data-testid="composer-plan-toggle"'));
   assert.ok(source('api/server/routes/agents/index.js').includes("writeEvent({ error }, { eventName: 'error' })"));
   assert.equal(errorStream('terminated'), 'event: error\ndata: {"error":"terminated"}\n\n');
+  assert.notEqual(errorStream('terminated'), 'data: {"error":"terminated"}\n\n');
 });
 
 test('a saved or final reply with an error flag or error part is not error free', () => {
@@ -63,12 +72,12 @@ test('a clean stop needs an error-free final and no error event', () => {
 test('developer notes are caught, teacher copy is not', () => {
   assert.ok(devNote('服务维护或重启导致本次任务中断。侧栏失败说明与主区应一致。'));
   assert.ok(devNote('刷新后侧栏与主区状态应一致'));
-  for (const [, copy] of Object.values(failures)) assert.ok(!devNote(copy));
+  for (const { copy } of Object.values(faults)) assert.ok(!devNote(copy));
 });
 
 test('buttons named in a bubble are extracted for the page check', () => {
-  assert.deepEqual(quotedButtons(failures.network[1]), ['重新运行']);
-  assert.deepEqual(quotedButtons(failures.interrupt[1]), []);
+  assert.deepEqual(quotedButtons(faults.network.copy), ['重新运行']);
+  assert.deepEqual(quotedButtons(faults.interrupt.copy), []);
 });
 
 test('a faked turn only answers a follow-up in the tracked conversation', () => {
@@ -77,4 +86,28 @@ test('a faked turn only answers a follow-up in the tracked conversation', () => 
     [{}, 'created', false], [null, 'created', false], [{ conversationId: undefined }, undefined, false]]) {
     assert.equal(sameTurn(body, id), expected);
   }
+});
+
+test('browser faults are real: the stream drops with no body, the start goes offline or answers an empty 403', () => {
+  const ok = { fulfill: { json: { streamId: 'c1', conversationId: 'c1' } } };
+  for (const [fault, start, drop] of [[faults.drop, ok, 'connectionclosed'], [faults.interrupt, ok, undefined],
+    [faults.offlineStart, { abort: 'internetdisconnected' }, undefined], [{ start: 'failed' }, { abort: 'failed' }, undefined],
+    [faults.forbiddenStart, { fulfill: { status: 403, body: '' } }, undefined],
+    [{ start: 500 }, { fulfill: { status: 500, body: '' } }, undefined]]) {
+    assert.deepEqual(startReply(fault, 'c1'), start);
+    assert.equal(fault.stream, drop);
+  }
+});
+
+test('only the injected URL and failure kind is discounted, once each; app errors stay', () => {
+  const url = 'https://x/api/agents/chat/stream/c1?resume=true';
+  const closed = { text: 'Failed to load resource: net::ERR_CONNECTION_CLOSED', url };
+  const injected = [[url, faults.drop.logged]];
+  for (const [message, expected] of [[{ ...closed, url: 'https://x/other' }, false],
+    [{ text: 'TypeError: boom', url }, false], [{ text: 'stream died net::ERR_CONNECTION_CLOSED', url }, false],
+    [{ text: 'Failed to load resource: net::ERR_INTERNET_DISCONNECTED', url }, false], [closed, true], [closed, false]]) {
+    assert.equal(injectedDiagnostic(injected, message), expected);
+  }
+  assert.ok(injectedDiagnostic([['https://x/c', faults.forbiddenStart.logged]],
+    { text: 'Failed to load resource: the server responded with a status of 403 (Forbidden)', url: 'https://x/c' }));
 });
