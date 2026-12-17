@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import axios from 'axios';
 import { useToastContext } from '@librechat/client';
 import { useWatch } from 'react-hook-form';
@@ -13,8 +13,18 @@ import { useChatContext, useChatFormContext } from '~/Providers';
 import { useGetFiles, useStreamStatus } from '~/data-provider';
 import store from '~/store';
 
-// Sidebar navigation can unmount the composer before the start response arrives.
-const firstTurnFileDrafts = new Map<string, string>();
+function moveFileDraft(from: string, to: string) {
+  if (from === to) return;
+  try {
+    const key = LocalStorageKeys.FILES_DRAFT + from;
+    const draft = localStorage.getItem(key);
+    if (!draft) return;
+    localStorage.setItem(LocalStorageKeys.FILES_DRAFT + to, draft);
+    localStorage.removeItem(key);
+  } catch (error) {
+    console.error(error);
+  }
+}
 
 export const useAutoSave = ({
   isSubmitting,
@@ -78,45 +88,47 @@ export const useAutoSave = ({
     }
   }, [isSubmitting, sameOwner, usePending, _conversationId]);
 
-  // Share the pending owner while submitting, but keep file restoration independent of text.
-  const conversationId =
-    draftId ?? (isSubmitting && usePending && pendingId ? pendingId : _conversationId);
-  const resumeStreamId =
-    submission && 'resumeStreamId' in submission ? submission.resumeStreamId : undefined;
+  const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
+  const wasPending = currentConversationId?.startsWith(`${Constants.PENDING_CONVO}:`);
+  const onPendingFiles = wasPending && (currentConversationId === pendingId ||
+    (sameOwner && _conversationId !== Constants.NEW_CONVO));
+  const reopenFiles = saveDrafts && !isSubmitting && pendingId && !onPendingFiles &&
+    currentConversationId !== _conversationId &&
+    localStorage.getItem(LocalStorageKeys.FILES_DRAFT + pendingId) != null;
+  const usePendingFiles = isSubmitting ? usePending : (onPendingFiles && !ended) || reopenFiles;
+  const conversationId = draftId ?? (usePendingFiles && pendingId ? pendingId : _conversationId);
 
-  // Subscribe before useResumableSSE starts the POST. Axios retains the response
-  // callback for that request even when navigation clears submission and /c/new.
+  // Axios retains the start callback even if navigation unmounts /c/new first.
   useLayoutEffect(() => {
     if (!saveDrafts || _conversationId !== Constants.NEW_CONVO || !pendingId) return;
+    // Rename once both the response and the last write under the request id are in.
+    let left = false;
+    let confirmed: string | undefined;
     const listener = axios.interceptors.response.use((response) => {
       const { config, data } = response;
-      if (
-        config.method === 'post' &&
-        config.url?.startsWith(`${EndpointURLs.agents}/`) &&
-        data?.streamId &&
-        JSON.parse(config.data).clientRequestId === owner
-      ) {
-        firstTurnFileDrafts.set(data.streamId, pendingId);
+      if (config.method === 'post' && config.url?.startsWith(`${EndpointURLs.agents}/`) &&
+          data?.streamId && JSON.parse(config.data).clientRequestId === owner) {
+        confirmed = `${Constants.PENDING_CONVO}:${data.streamId}`;
+        if (left) moveFileDraft(pendingId, confirmed);
       }
       return response;
     });
-    return () => axios.interceptors.response.eject(listener);
+    return () => {
+      axios.interceptors.response.eject(listener);
+      left = true;
+      if (confirmed) moveFileDraft(pendingId, confirmed);
+    };
   }, [saveDrafts, _conversationId, owner, pendingId]);
 
-  const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
-  const fileIds = useMemo(() => Array.from(files.keys()), [files]);
+  const missing = useRef<string[]>([]);
   const { data: fileList } = useGetFiles<TFile[]>();
 
   const restoreFiles = useCallback(
     (id: string) => {
-      const filesDraft = JSON.parse(
+      const filesDraft = id === currentConversationId ? missing.current : JSON.parse(
         (localStorage.getItem(`${LocalStorageKeys.FILES_DRAFT}${id}`) ?? '') || '[]',
       ) as string[];
-
-      if (filesDraft.length === 0) {
-        setFiles(new Map());
-        return;
-      }
+      missing.current = [];
 
       // Retrieve files stored in localStorage from files in fileList and set them to `setFiles`
       // If a file is found with `temp_file_id`, use `temp_file_id` as a key in `setFiles`
@@ -141,10 +153,12 @@ export const useAutoSave = ({
             });
             return updatedFiles;
           });
+        } else {
+          missing.current.push(fileId);
         }
       });
     },
-    [fileList, setFiles],
+    [fileList, setFiles, currentConversationId],
   );
 
 
@@ -258,53 +272,31 @@ export const useAutoSave = ({
       return;
     }
     if (conversationId === currentConversationId) {
+      if (missing.current.length) restoreFiles(conversationId);
       return;
     }
 
-    const wasPending = currentConversationId?.startsWith(`${Constants.PENDING_CONVO}:`);
-    const moving =
-      wasPending &&
-      sameOwner &&
-      _conversationId !== Constants.NEW_CONVO &&
-      !isAskAnswerDraftId(conversationId) &&
-      conversationId.length > 3;
-    // A new id mid-run only renames the draft. Upload callbacks still need the live map.
-    const keepFiles = moving && isSubmitting;
-    if (!keepFiles) setFiles(new Map());
+    setCurrentConversationId(conversationId);
+    if (onPendingFiles && currentConversationId && pendingId && !isAskAnswerDraftId(conversationId)) {
+      moveFileDraft(currentConversationId, pendingId);
+      if (isSubmitting) return; // Keep the live upload objects when only the owner id changes.
+      moveFileDraft(pendingId, conversationId);
+    }
+
+    // clear attachment files when switching conversation
+    setFiles(new Map());
 
     try {
-      const resumed =
-        conversationId === pendingId && _conversationId && resumeStreamId === _conversationId
-          ? firstTurnFileDrafts.get(_conversationId)
-          : undefined;
-      const source = moving ? currentConversationId : resumed;
-      if (source && _conversationId) {
-        const pendingKey = `${LocalStorageKeys.FILES_DRAFT}${source}`;
-        const pendingFileDraft = localStorage.getItem(pendingKey);
-
-        if (pendingFileDraft) {
-          localStorage.setItem(
-            `${LocalStorageKeys.FILES_DRAFT}${conversationId}`,
-            pendingFileDraft,
-          );
-          localStorage.removeItem(pendingKey);
-        }
-        firstTurnFileDrafts.delete(_conversationId);
-      }
-      if (!keepFiles) restoreFiles(conversationId);
+      restoreFiles(conversationId);
     } catch (e) {
       console.error(e);
     }
-
-    setCurrentConversationId(conversationId);
   }, [
     currentConversationId,
     conversationId,
-    _conversationId,
-    sameOwner,
-    isSubmitting,
+    onPendingFiles,
     pendingId,
-    resumeStreamId,
+    isSubmitting,
     restoreFiles,
     saveDrafts,
     setFiles,
@@ -325,6 +317,8 @@ export const useAutoSave = ({
       return;
     }
 
+    // Uploads can reach the file cache after reconnect. Keep their ids until then.
+    const fileIds = [...files.keys(), ...missing.current];
     if (fileIds.length === 0) {
       localStorage.removeItem(`${LocalStorageKeys.FILES_DRAFT}${conversationId}`);
     } else {
@@ -333,5 +327,5 @@ export const useAutoSave = ({
         JSON.stringify(fileIds),
       );
     }
-  }, [files, conversationId, saveDrafts, currentConversationId, fileIds]);
+  }, [files, conversationId, saveDrafts, currentConversationId]);
 };
