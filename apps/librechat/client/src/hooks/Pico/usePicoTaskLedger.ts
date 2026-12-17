@@ -30,7 +30,7 @@ export type ContinueKind = 'pause' | 'retryable' | null;
 export type EventsLoadStatus = 'idle' | 'loading' | 'loaded' | 'error';
 export type ContinueVerifyResult = 'ok' | 'stale' | 'error';
 
-const PAUSE_REASON_BY_CODE: Record<string, string> = {
+export const PAUSE_REASON_BY_CODE: Record<string, string> = {
   'wall.stop': '到了单次时长上限',
   'spend.stop': '到了单次花费上限',
   'output.truncated': '回复写到一半',
