@@ -105,7 +105,7 @@ def shape_web_hits(raw: dict[str, Any] | None) -> dict[str, Any]:
         sources.append(
             {
                 "title": str(item.get("title") or item.get("name") or "").strip()[:200],
-                "url": url[:400],
+                "url": url,
                 "snippet": str(item.get("snippet") or item.get("excerpt") or "").strip()[:280],
             }
         )

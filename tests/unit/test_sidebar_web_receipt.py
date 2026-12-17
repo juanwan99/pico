@@ -70,8 +70,14 @@ async def _chat(*, stream=False, member="a", entry="sidebar.propose", prompt="�
     )
 
 
+async def _data_chunks(response):
+    async for chunk in response.body_iterator:
+        if not chunk.startswith(b":"):
+            yield chunk
+
+
 async def _frames(response):
-    raw = [chunk async for chunk in response.body_iterator]
+    raw = [chunk async for chunk in _data_chunks(response)]
     assert raw.pop() == b"data: [DONE]\n\n"
     frames = [json.loads(chunk.removeprefix(b"data: ")) for chunk in raw]
     assert frames[-1]["choices"][0]["finish_reason"] == "stop"
@@ -87,6 +93,32 @@ def _sources(tool, *urls, message=""):
         "sources": [{"url": url} for url in urls],
         "message": message,
     }
+
+
+_LONG_PREFIX = "https://example.org/".ljust(400, "x")
+_LONG_A = (_LONG_PREFIX + "a").ljust(500, "y")
+_LONG_B = (_LONG_PREFIX + "b").ljust(500, "y")
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "sse"])
+@pytest.mark.parametrize(
+    "urls,expected",
+    [
+        pytest.param([_LONG_A, _LONG_B, _LONG_A], [_LONG_A, _LONG_B], id="distinct-at-401"),
+        pytest.param([_LONG_A], [_LONG_A], id="single-500"),
+        pytest.param(["https://example.org/a"], ["https://example.org/a"], id="short"),
+    ],
+)
+async def test_receipt_preserves_source_urls(reads, monkeypatch, stream, urls, expected):
+    async def run(*, emit, **kwargs):
+        await emit("search.sources", _sources("web_search", *urls))
+        return RunResult(status="succeeded", final_text="正文")
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", run)
+    reply = await _chat(stream=stream)
+    hits = ((await _frames(reply))[-1] if stream else reply)["pico_web_search"]
+    assert hits["retrieved"] is True and hits["honest_miss"] is False
+    assert [source["url"] for source in hits["sources"]] == expected
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -138,7 +170,7 @@ async def test_first_delta_precedes_later_fetch_and_receipt(reads, monkeypatch):
 
     monkeypatch.setattr(runtime, "run_agent_runtime", run)
     response = await _chat(stream=True)
-    it = response.body_iterator
+    it = _data_chunks(response)
     await anext(it)  # assistant role
     try:
         first = json.loads((await asyncio.wait_for(anext(it), 5)).removeprefix(b"data: "))
@@ -256,11 +288,12 @@ async def test_disconnect_after_fetch_cancels_without_receipt(reads, monkeypatch
             stopped.set()
 
     monkeypatch.setattr(runtime, "run_agent_runtime", run)
-    it = (await _chat(stream=True)).body_iterator
+    response = await _chat(stream=True)
+    it = _data_chunks(response)
     assert b'"role": "assistant"' in await anext(it)
     first = await anext(it)
     assert "首段" in first.decode() and b"pico_web_search" not in first
-    await asyncio.wait_for(it.aclose(), 5)
+    await asyncio.wait_for(response.body_iterator.aclose(), 5)
     assert stopped.is_set() and not reads
 
 
