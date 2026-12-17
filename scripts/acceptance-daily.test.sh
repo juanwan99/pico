@@ -64,7 +64,8 @@ cat >"$tmp/bin/docker" <<'SH'
 set -eu
 if [[ $1 == exec ]]; then
   [[ -z ${UNAVAILABLE:-} || $* != *"$UNAVAILABLE"* ]] || exit 1
-  tar -cf - --files-from /dev/null
+  mkdir -p "$HOME/modules/${!#}"
+  tar -cf - -C "$HOME/modules" "${!#}"
   exit
 fi
 [[ $1 == run ]] || exit 9
@@ -93,10 +94,35 @@ case "$*" in
           opts.executablePath !== "/usr/local/bin/chromium") process.exit(1);
     ' ;;
   *p-workbench-css-cascade.mjs*)
+    [[ -d $tree/apps/librechat/node_modules/postcss ]]
     if [[ -n ${DIAG:-} ]]; then
       echo "FAIL Expected .progress-text-wrapper before md:text-sm $EDU_SMOKE_PASSWORD /login?ticket=private-ticket" >&2
       echo "Missing .pico-wb-sidebar { font-size:14px }" >&2
       exit 1
+    fi ;;
+  *p-workbench-ui-live.mjs*)
+    [[ -d $tree/apps/librechat/node_modules/sse.js ]]
+    if [[ -n ${LOGIN_CASE:-} ]]; then
+      # 真实入口在生成报告前退出。用独立的演练号和临时目录复现同机互斥。
+      cd "$UI_ROOT"
+      node --input-type=module - "$out" <<'JS'
+import { spawnSync } from 'node:child_process';
+import { DRILL_SCHOOL_ID } from './scripts/pico_deep_eval_browser_lib.mjs';
+const entry = './scripts/night-sandbox/p-workbench-ui-live.mjs';
+const { acquireAccount } = await import(entry);
+const out = process.argv[2];
+const teacher = 'drill.test' + process.pid;
+const scenario = process.env.LOGIN_CASE;
+const lock = await acquireAccount(teacher, out);
+const result = spawnSync(process.execPath, [entry, '--base-url', 'https://example.invalid',
+  '--edu-login', scenario === 'directory' ? teacher + 'b' : teacher,
+  '--edu-school', DRILL_SCHOOL_ID, '--out', out], {
+  env: scenario === 'missing' ? {} : { EDU_SMOKE_PASSWORD: process.env.EDU_SMOKE_PASSWORD },
+});
+lock.close();
+process.stderr.write(result.stderr);
+process.exitCode = result.status;
+JS
     fi ;;
   *p-workbench-i18n.mjs*)
     if [[ -n ${DIAG:-} ]]; then
@@ -218,6 +244,28 @@ reset_run
 UNAVAILABLE=postcss run "$sample" 1
 check '只有 PostCSS 获取失败时 SSE 仍可用' '
   [[ -f $report ]] && grep -q "^PASS p-workbench-ui-live" "$report" && tail -1 "$report" | grep -q "2/3 FAIL"'
+reset_run
+css=$(grep '^p-workbench-css-cascade ' "$manifest" | sed 's/ --base-url [^ ]*//')
+run "$css" 0
+check 'CSS 使用默认现网地址也会带上 PostCSS，依赖不传给入口' '
+  grep -q "^PASS p-workbench-css-cascade " "$report" && grep -q "exec node scripts/night-sandbox/p-workbench-css-cascade.mjs$" "$tmp/calls"'
+reset_run
+UNAVAILABLE=sse.js run "other · #105 · node other.mjs · sse.js\n$ok" 1
+check '新入口按清单取包，取不到只影响该项' '
+  grep -q "^没跑到 other .*依赖 sse.js 获取失败" "$report" && grep -q "^PASS alpha" "$report"'
+for scenario in missing account directory; do
+  reset_run
+  case "$scenario" in
+    missing) reason=演练号缺少口令 ;;
+    account) reason=演练账号已被占用 ;;
+    directory) reason=输出目录已被占用 ;;
+  esac
+  UI_ROOT=$root LOGIN_CASE=$scenario run "$(grep '^p-workbench-ui-live ' "$manifest")" 1
+  check "报告生成前失败只留固定摘要，留言无详情：$reason" '
+    [[ ! -f $out/p-workbench-ui-live/REPORT.json && $(cat "$out/p-workbench-ui-live/failure.txt") == "$reason" ]] &&
+    grep -q "^FAIL p-workbench-ui-live " "$report" && grep -q "p-workbench-ui-live" "$tmp/notes" &&
+    ! grep -Eq "口令|占用|并发|ACCEPT_PASSWORD|原始报错" "$tmp/notes" "$tmp/log"'
+done
 reset_run
 START=$((DAWN - 600)) LOCK_AT=$((DAWN + 300)) run "$ok" 6
 check '北京 05:50 排队，最晚等到 06:00，06:05 拿锁不开检查' '

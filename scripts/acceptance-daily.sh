@@ -45,7 +45,8 @@ rev=$(curl -fsS -m 5 http://127.0.0.1:18765/health | python3 -c 'import json,sys
 tree=$(mktemp -d)
 trap 'rm -rf "$tree"' EXIT
 git -C "$root" archive "$rev" scripts apps/librechat/client/src | tar -x -C "$tree"
-checks=$(awk 'NF && $1 !~ /^#/' "$tree/scripts/acceptance-daily.txt")
+checks=$(awk 'NF && $1 !~ /^#/ { gsub(/[[:blank:]]+·[[:blank:]]+/, "\t"); print }' \
+  "$tree/scripts/acceptance-daily.txt")
 if [[ -z $checks ]]; then
   record 'acceptance 0/0 PASS · 清单空'
   exit 0
@@ -86,13 +87,21 @@ while IFS= read -r line || [[ -n $line ]]; do
   esac
 done <"$edu/.env"
 
-# 只保留检查报出的失败行和多行 CSS 缺项，不落原始 stderr、调用栈或网址参数。
+# 登录检查在写报告前会直接报缺口令或锁冲突，只记固定原因。
+# 其余只保留检查报出的失败行和多行 CSS 缺项，不落调用栈或网址参数。
 failure_summary() {
   python3 -c '
 import os, re, sys
 secrets = [v for k, v in os.environ.items() if "PASSWORD" in k and v]
 for line in sys.stdin:
-    if line.startswith(("FAIL ", "Error: FAIL ", "Missing ")):
+    message = line.strip()
+    if re.fullmatch(r"Set ACCEPT_PASSWORD_[A-Z0-9_]+, EDU_ACCEPT_PASSWORD or EDU_SMOKE_PASSWORD\.", message):
+        print("演练号缺少口令")
+    elif message == "同一账号正在运行，不能并发。":
+        print("演练账号已被占用")
+    elif message == "同一输出目录正在运行，不能并发。":
+        print("输出目录已被占用")
+    elif line.startswith(("FAIL ", "Error: FAIL ", "Missing ")):
         for secret in secrets:
             line = line.replace(secret, "[REDACTED]")
         print(re.sub(r"\?\S+", "?[REDACTED]", line), end="")
@@ -102,13 +111,8 @@ for line in sys.stdin:
 passed=0
 total=0
 red=""
-while read -r name sep cards sep cmd; do
+while IFS=$'\t' read -r name cards cmd module; do
   total=$((total + 1))
-  module=
-  case "$cmd" in
-    *"/p-workbench-css-cascade.mjs "*) module=postcss ;;
-    *"/p-workbench-ui-live.mjs "*) module=sse.js ;;
-  esac
   remaining=$(left)
   if [[ -n $module ]] && (( remaining > 0 )) && ! copy_module "$module" "$remaining"; then
     record "没跑到 $name · $cards · LibreChat 依赖 $module 获取失败"
