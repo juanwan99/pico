@@ -12,3 +12,4 @@ p-workbench-continue-live · #1607 · node scripts/night-sandbox/p-workbench-con
 p-workbench-body-file-link-live · #1612 · node scripts/night-sandbox/p-workbench-body-file-link-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
 p-workbench-result-switch-live · #1727 · node scripts/night-sandbox/p-workbench-result-switch-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
 p-workbench-projects-live · #1684 · node scripts/night-sandbox/p-workbench-projects-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
+p-workbench-ask-late-live · #1606 · node scripts/night-sandbox/p-workbench-ask-late-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
