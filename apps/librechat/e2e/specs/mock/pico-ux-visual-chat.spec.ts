@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import { NEW_CHAT_PATH, sendMessage } from './helpers';
+import { FIRST_TURN_PROMPT, NEW_CHAT_PATH, sendMessage } from './helpers';
 
 const FRAME_DIR = path.resolve(__dirname, '../../../../../docs/evidence/pack-ux-visual-chat/after');
 
@@ -10,6 +10,11 @@ function ensureDir() {
 }
 
 test.describe('T-UX-VISUAL-CHAT', () => {
+  // Isolate the chat header from the history filter, which shares its bookmark-menu test id.
+  test.beforeEach(async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('unifiedSidebarExpanded', 'false'));
+  });
+
   test('V1 idle middle: one title, one-row composer, no header pico-fast / second +', async ({
     page,
   }) => {
@@ -53,7 +58,8 @@ test.describe('T-UX-VISUAL-CHAT', () => {
 
   test('V3 one bubble: no identity dashboard, no auto right rail', async ({ page }) => {
     await page.goto(NEW_CHAT_PATH);
-    await sendMessage(page, '只回一句：你好');
+    await sendMessage(page, FIRST_TURN_PROMPT);
+    await page.locator('form [data-testid="text-input"][placeholder]').waitFor();
     await expect(page.getByText('只回一句：你好')).toBeVisible();
     await expect(page.getByTestId('model-selector-button')).toHaveCount(0);
     await expect(page.getByTestId('add-multi-convo-button')).toHaveCount(0);
