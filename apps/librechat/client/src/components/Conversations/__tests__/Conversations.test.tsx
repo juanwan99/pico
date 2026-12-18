@@ -55,6 +55,7 @@ jest.mock('~/store', () => {
         key: 'test-conversations-convo-by-index',
         default: null,
       }),
+      anySubmittingSelector: atom({ key: 'test-conversations-any-submitting', default: false }),
     },
   };
 });
