@@ -258,12 +258,12 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
     }
   }, [activeProjectId]);
 
-  /** Browser storage is the only copy of plan / instruction / folders / notes:
-   *  a failed write must not look saved. */
+  /** Browser storage is the only copy of plan / instruction / folders / notes and of the
+   *  project a new chat starts in: a failed write must not look saved. */
   const saveLocal = useCallback(
-    (key: string, value: string) => {
+    (key: string, value: string, storage: Storage = localStorage) => {
       try {
-        localStorage.setItem(key, value);
+        storage.setItem(key, value);
         return true;
       } catch {
         showToast({ message: '没存上：浏览器存储写不进（可能已满或被禁用）', status: 'error' });
@@ -417,18 +417,16 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
   }, [fetchNextPage, hasNextPage, isFetchingNextPage]);
 
   const startProjectChat = useCallback(() => {
-    if (!activeProjectId) {
+    if (
+      !activeProjectId ||
+      !saveLocal('pico:activeProjectId', String(activeProjectId), sessionStorage)
+    ) {
       return;
-    }
-    try {
-      sessionStorage.setItem('pico:activeProjectId', String(activeProjectId));
-    } catch {
-      /* ignore */
     }
     clearMessagesCache(queryClient, conversation?.conversationId);
     queryClient.invalidateQueries([QueryKeys.messages]);
     newConversation({ template: { chatProjectId: activeProjectId } });
-  }, [activeProjectId, conversation?.conversationId, newConversation, queryClient]);
+  }, [activeProjectId, conversation?.conversationId, newConversation, queryClient, saveLocal]);
 
   const openChat = useCallback(
     (c: TConversation) => {
@@ -444,23 +442,19 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
       if (!activeProjectId) {
         return;
       }
-      try {
-        sessionStorage.setItem(
-          `pico:planColAfterCreate:${activeProjectId}`,
-          JSON.stringify({
-            col,
-            existingIds: conversations
-              .map((item) => item.conversationId)
-              .filter((value): value is string => Boolean(value)),
-            createdAt: Date.now(),
-          }),
-        );
-      } catch {
-        /* ignore */
+      const pending = JSON.stringify({
+        col,
+        existingIds: conversations
+          .map((item) => item.conversationId)
+          .filter((value): value is string => Boolean(value)),
+        createdAt: Date.now(),
+      });
+      if (!saveLocal(`pico:planColAfterCreate:${activeProjectId}`, pending, sessionStorage)) {
+        return;
       }
       startProjectChat();
     },
-    [activeProjectId, conversations, startProjectChat],
+    [activeProjectId, conversations, saveLocal, startProjectChat],
   );
 
   const movePlan = useCallback(
@@ -562,9 +556,11 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
             task.workspace_id === activeProjectId ||
             (task.conversation_id && conversationIds.has(task.conversation_id)),
         );
-        const details = await Promise.all(
+        const reads = await Promise.allSettled(
           projectTasks.map(async (task) => ({ task, detail: await getPicoTask(task.id) })),
         );
+        const details = reads.flatMap((read) => (read.status === 'fulfilled' ? [read.value] : []));
+        const failed = reads.length - details.length;
         const artifacts = details.flatMap(({ task, detail }) =>
           (detail.artifacts || [])
             .filter((artifact) => !(artifact.kind === 'doc' && artifact.title === '回复摘要'))
@@ -575,7 +571,9 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
             })),
         );
         setProjectArtifacts(artifacts);
-        if (showNotice) {
+        if (failed > 0) {
+          setAssetNotice(`有 ${failed} 个任务的产物没读出来，可点「从任务收集产物」重试`);
+        } else if (showNotice) {
           setAssetNotice(
             artifacts.length > 0
               ? `已从 ${projectTasks.length} 个项目任务刷新 ${artifacts.length} 个产物`

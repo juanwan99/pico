@@ -15,11 +15,24 @@ let mockProjectsById: Record<string, TChatProject> = {};
 let mockConvosByProject: Record<string, { conversations: TConversation[]; nextCursor: string | null }> = {};
 let mockTasks: Array<{ id: string; title: string; conversation_id?: string; workspace_id?: string; created_at?: string | null; latest_run?: { id: string; status: string } | null }> = [];
 let mockDetailFails = false;
+let mockListFails = false;
 const mockShowToast = jest.fn();
+// Like react-query, the same page keeps the same data object across renders.
+const mockEmptyPage = { conversations: [] as TConversation[], nextCursor: null };
+const mockPagesData = new WeakMap<object, { pages: object[] }>();
+const mockQueryData = (page: object) => {
+  if (!mockPagesData.has(page)) {
+    mockPagesData.set(page, { pages: [page] });
+  }
+  return mockPagesData.get(page);
+};
+const mockNewConversation = jest.fn();
 let mockTaskArtifacts: Record<string, Array<{ id: string; kind: string; title: string; inline?: string; run_id?: string; created_at?: string | null }>> = {};
 
 jest.mock('react-router-dom', () => ({ useNavigate: () => mockNavigate, useParams: () => ({ projectId: mockRouteProjectId }) }));
-jest.mock('@tanstack/react-query', () => ({ useQueryClient: () => ({ invalidateQueries: jest.fn() }) }));
+jest.mock('@tanstack/react-query', () => ({
+  useQueryClient: () => ({ invalidateQueries: jest.fn(), removeQueries: jest.fn(), setQueryData: jest.fn() }),
+}));
 jest.mock('~/store', () => {
   const { atomFamily } = jest.requireActual('recoil');
   return { __esModule: true, default: { conversationByIndex: atomFamily({ key: 'test-pw-convo', default: null }) } };
@@ -50,13 +63,13 @@ jest.mock('~/components/Conversations/Conversations', () => ({
 }));
 jest.mock('~/hooks', () => ({
   useLocalize: () => (key: string) => key,
-  useNewConvo: () => ({ newConversation: jest.fn() }),
+  useNewConvo: () => ({ newConversation: mockNewConversation }),
   useNavigateToConvo: () => ({ navigateToConvo: jest.fn() }),
 }));
 jest.mock('~/data-provider', () => ({
   useProjectQuery: (id: string) => ({ data: mockProjectsById[id], isLoading: false }),
   useConversationsInfiniteQuery: ({ projectId }: { projectId?: string }) => ({
-    data: { pages: [(projectId && mockConvosByProject[projectId]) || { conversations: [], nextCursor: null }] },
+    data: mockQueryData((projectId && mockConvosByProject[projectId]) || mockEmptyPage),
     fetchNextPage: mockFetchNextPage,
     isFetchingNextPage: false,
     isLoading: false,
@@ -64,7 +77,9 @@ jest.mock('~/data-provider', () => ({
   useActiveJobs: () => ({ data: { activeJobIds: [] } }),
 }));
 jest.mock('~/data-provider/pico/api', () => ({
-  listPicoTasks: jest.fn(() => Promise.resolve({ tasks: mockTasks })),
+  listPicoTasks: jest.fn(() =>
+    mockListFails ? Promise.reject(new Error('502 Bad Gateway')) : Promise.resolve({ tasks: mockTasks }),
+  ),
   getPicoTask: jest.fn((id: string) =>
     mockDetailFails && id === 't3'
       ? Promise.reject(new Error('502 Bad Gateway'))
@@ -91,7 +106,9 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
     sessionStorage.clear();
     mockFetchNextPage.mockReset();
     mockShowToast.mockReset();
+    mockNewConversation.mockReset();
     mockDetailFails = false;
+    mockListFails = false;
     mockRouteProjectId = 'proj-1';
     mockProjectsById = { 'proj-1': mkProject('proj-1', '高一排课项目'), 'proj-2': mkProject('proj-2', '教研评估项目') };
     mockConvosByProject = {
@@ -270,15 +287,18 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
     expect(screen.queryByRole('textbox', { name: '搜索项目资产' })).not.toBeInTheDocument();
   });
 
-  it('reports a failed task-detail read instead of listing fewer artifacts, and retry recovers (#1799)', async () => {
+  it('keeps the artifacts it could read, says how many tasks failed, and retry recovers (#1799)', async () => {
     mockDetailFails = true;
     renderWorkspace();
     await waitFor(() => expect(screen.getAllByText('已完成').length).toBeGreaterThan(0));
     fireEvent.click(screen.getByRole('button', { name: '资产' }));
     await waitFor(() =>
-      expect(screen.getByText('产物读取失败，可点「从任务收集产物」重试')).toBeInTheDocument(),
+      expect(
+        screen.getByText('有 1 个任务的产物没读出来，可点「从任务收集产物」重试'),
+      ).toBeInTheDocument(),
     );
-    expect(screen.queryByText('总表.xlsx')).not.toBeInTheDocument();
+    expect(screen.getByText('总表.xlsx')).toBeInTheDocument();
+    expect(screen.queryByText('冲突说明.md')).not.toBeInTheDocument();
 
     // The read reruns once the project's conversations load; retry after it settles.
     const retry = await screen.findByRole('button', { name: '从任务收集产物' });
@@ -289,7 +309,17 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
     expect(screen.getByText('冲突说明.md')).toBeInTheDocument();
   });
 
-  it('keeps plan, instruction, folders and notes unchanged and says so when browser storage rejects writes (#1799)', async () => {
+  it('says reading the task list failed and shows no artifacts (#1799)', async () => {
+    mockListFails = true;
+    renderWorkspace();
+    fireEvent.click(screen.getByRole('button', { name: '资产' }));
+    await waitFor(() =>
+      expect(screen.getByText('产物读取失败，可点「从任务收集产物」重试')).toBeInTheDocument(),
+    );
+    expect(screen.queryByText('总表.xlsx')).not.toBeInTheDocument();
+  });
+
+  it('keeps plan, instruction, folders, notes and new plan cards unchanged and says so when browser storage rejects writes (#1799)', async () => {
     renderWorkspace();
     await waitFor(() => expect(screen.getAllByText('已完成').length).toBeGreaterThan(0));
     const instruction = screen.getByPlaceholderText('例如：回答使用中文，优先生成表格…');
@@ -316,6 +346,10 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
       fireEvent.click(within(screen.getByTestId('plan-col-doing')).getByRole('button', { name: '已暂停' }));
       expect(within(screen.getByTestId('plan-col-doing')).getByText('丙班课表核对')).toBeInTheDocument();
 
+      fireEvent.click(within(screen.getByTestId('plan-col-todo')).getByRole('button', { name: '添加' }));
+      expect(sessionStorage.getItem('pico:planColAfterCreate:proj-1')).toBeNull();
+      expect(mockNewConversation).not.toHaveBeenCalled();
+
       fireEvent.click(screen.getByRole('button', { name: '资产' }));
       fireEvent.click(screen.getByRole('button', { name: '新建文件夹' }));
       fireEvent.change(screen.getByPlaceholderText('文件夹名称'), { target: { value: '教务归档' } });
@@ -323,7 +357,7 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
       expect(screen.getByPlaceholderText('文件夹名称')).toHaveValue('教务归档');
       expect(screen.queryByText('教务归档')).not.toBeInTheDocument();
 
-      expect(mockShowToast).toHaveBeenCalledTimes(4);
+      expect(mockShowToast).toHaveBeenCalledTimes(5);
       expect(mockShowToast).toHaveBeenCalledWith({
         message: '没存上：浏览器存储写不进（可能已满或被禁用）',
         status: 'error',
@@ -332,5 +366,12 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
       setItem.mockRestore();
     }
     expect(localStorage.getItem('pico:projectInstruction:proj-1')).toBe('一律用人教版');
+
+    // Storage writable again: adding to a plan column remembers the column and opens the new chat.
+    fireEvent.click(screen.getByRole('button', { name: '计划' }));
+    fireEvent.click(within(screen.getByTestId('plan-col-todo')).getByRole('button', { name: '添加' }));
+    expect(JSON.parse(sessionStorage.getItem('pico:planColAfterCreate:proj-1') ?? '{}').col).toBe('todo');
+    expect(sessionStorage.getItem('pico:activeProjectId')).toBe('proj-1');
+    expect(mockNewConversation).toHaveBeenCalledTimes(1);
   });
 });
