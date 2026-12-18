@@ -1,8 +1,8 @@
 import { Constants } from 'librechat-data-provider';
 import { getConvoTitle } from '~/hooks/SSE/useEventHandlers';
 import {
+  firstMessageTitle,
   isUnnamedConvoTitle,
-  persistFirstMessageTitle,
   titleFromFirstMessage,
 } from '../picoConvoTitle';
 import { preparePicoSubmitText, projectContextPrefix } from '../picoSubmitPrompt';
@@ -70,36 +70,34 @@ describe('picoConvoTitle', () => {
     });
   });
 
-  it('persists only unnamed real conversations', async () => {
-    const updateTitle = jest.fn().mockResolvedValue({});
+  it('names only unnamed real conversations', () => {
     expect(
-      persistFirstMessageTitle({
+      firstMessageTitle({
         conversationId: 'c1',
         currentTitle: 'New Chat',
         firstMessage: '写课时计划',
-        updateTitle,
       }),
     ).toBe('写课时计划');
-    await Promise.resolve();
-    expect(updateTitle).toHaveBeenCalledWith('c1', '写课时计划');
-
-    updateTitle.mockClear();
     expect(
-      persistFirstMessageTitle({
+      firstMessageTitle({
         conversationId: 'c1',
         currentTitle: '已改过的名字',
         firstMessage: '写课时计划',
-        updateTitle,
       }),
     ).toBeNull();
-    expect(updateTitle).not.toHaveBeenCalled();
-
     expect(
-      persistFirstMessageTitle({
+      firstMessageTitle({
         conversationId: 'new',
         currentTitle: 'New Chat',
         firstMessage: '写课时计划',
-        updateTitle,
+      }),
+    ).toBeNull();
+    expect(
+      firstMessageTitle({
+        conversationId: 'c1',
+        currentTitle: 'New Chat',
+        firstMessage: '写课时计划',
+        isTemporary: true,
       }),
     ).toBeNull();
   });

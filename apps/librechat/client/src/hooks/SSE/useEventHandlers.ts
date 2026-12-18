@@ -3,6 +3,7 @@ import { v4 } from 'uuid';
 import { useQueryClient } from '@tanstack/react-query';
 import { useSetRecoilState, useRecoilCallback } from 'recoil';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
+import { useToastContext } from '@librechat/client';
 import {
   QueryKeys,
   Constants,
@@ -307,6 +308,26 @@ export default function useEventHandlers({
   const setAbortScroll = useSetRecoilState(store.abortScroll);
   const navigate = useNavigate();
   const location = useLocation();
+  const { showToast } = useToastContext();
+
+  /** The first-turn title is written back once; if that fails, show what the server
+   *  keeps (unnamed) instead of a name that is gone after a refresh (#1799). */
+  const saveFirstTurnTitle = useCallback(
+    (conversationId: string | null | undefined, title: string | null | undefined) => {
+      persistConvoTitle(conversationId, title).catch(() => {
+        const unnamed = <C extends { title?: string | null }>(c: C): C => ({
+          ...c,
+          title: 'New Chat',
+        });
+        updateConvoInAllQueries(queryClient, conversationId as string, unnamed);
+        setConversation?.((prev) =>
+          prev?.conversationId === conversationId ? unnamed(prev) : prev,
+        );
+        showToast({ message: '对话标题没存上，已改回未命名，可点标题重新命名', status: 'error' });
+      });
+    },
+    [queryClient, setConversation, showToast],
+  );
 
   /** Re-queue the turn's quoted excerpts when an early abort restores the draft,
    *  so retrying the restored message still sends the references — the pending
@@ -511,7 +532,7 @@ export default function useEventHandlers({
 
         if (requestMessage.parentMessageId === Constants.NO_PARENT) {
           upsertConvoInAllQueries(queryClient, update);
-          persistConvoTitle(update.conversationId, update.title);
+          saveFirstTurnTitle(update.conversationId, update.title);
         } else {
           updateConvoInAllQueries(queryClient, update.conversationId!, (_c) => update, true);
         }
@@ -533,7 +554,15 @@ export default function useEventHandlers({
 
       setShowStopButton(true);
     },
-    [queryClient, setMessages, isAddedRequest, announcePolite, setConversation, setShowStopButton],
+    [
+      queryClient,
+      setMessages,
+      isAddedRequest,
+      announcePolite,
+      setConversation,
+      setShowStopButton,
+      saveFirstTurnTitle,
+    ],
   );
 
   const focusRegeneratedResponse = useFocusRegeneratedResponse();
@@ -594,7 +623,7 @@ export default function useEventHandlers({
         if (!isTemporary) {
           if (parentMessageId === Constants.NO_PARENT) {
             upsertConvoInAllQueries(queryClient, update);
-            persistConvoTitle(update.conversationId, update.title);
+            saveFirstTurnTitle(update.conversationId, update.title);
           } else {
             updateConvoInAllQueries(queryClient, update.conversationId!, (_c) => update, true);
           }
@@ -634,6 +663,7 @@ export default function useEventHandlers({
       setConversation,
       applyAgentTemplate,
       focusRegeneratedResponse,
+      saveFirstTurnTitle,
     ],
   );
 

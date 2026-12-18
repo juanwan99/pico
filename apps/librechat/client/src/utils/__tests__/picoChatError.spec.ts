@@ -21,4 +21,29 @@ describe('humanizeUnknownJsonError', () => {
       '本次回复中断，可能是服务维护、重启或连接断开。请刷新查看任务状态，需要的话再发一次。',
     );
   });
+
+  it('shows the description once, without the raw JSON', () => {
+    expect(humanizeUnknownJsonError({ message: 'quota exceeded' }, '{"message":"quota exceeded"}')).toBe(
+      '未能完成：quota exceeded',
+    );
+  });
+
+  it('reads the description out of an object-shaped error', () => {
+    const raw = '{"error":{"message":"上游拒绝了这次请求"}}';
+    expect(humanizeUnknownJsonError({ error: { message: '上游拒绝了这次请求' } }, raw)).toBe(
+      '上游拒绝了这次请求',
+    );
+  });
+
+  it('cuts a long description short instead of hiding it', () => {
+    const text = humanizeUnknownJsonError({ message: 'x'.repeat(300) }, '{}');
+    expect(text.startsWith('未能完成：xxx')).toBe(true);
+    expect(text.endsWith('…')).toBe(true);
+  });
+
+  it('falls back to the raw text only when there is no description field', () => {
+    expect(humanizeUnknownJsonError({}, '{"code":"x_unknown"}')).toBe(
+      '未能完成：{"code":"x_unknown"}',
+    );
+  });
 });

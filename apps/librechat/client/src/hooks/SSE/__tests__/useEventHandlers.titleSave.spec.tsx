@@ -1,0 +1,102 @@
+import { RecoilRoot } from 'recoil';
+import { MemoryRouter } from 'react-router-dom';
+import { act, renderHook, waitFor } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { Constants, QueryKeys, request } from 'librechat-data-provider';
+import type { EventSubmission, TConversation } from 'librechat-data-provider';
+import { findConversationInInfinite } from '~/utils';
+import useEventHandlers from '../useEventHandlers';
+
+const mockShowToast = jest.fn();
+jest.mock('@librechat/client', () => ({
+  ...jest.requireActual('@librechat/client'),
+  useToastContext: () => ({ showToast: mockShowToast }),
+}));
+jest.mock('~/hooks/AuthContext', () => ({ useAuthContext: () => ({ isAuthenticated: true }) }));
+jest.mock('~/Providers', () => ({ useLiveAnnouncer: () => ({ announcePolite: jest.fn() }) }));
+
+/** First-turn title write-back (#1799): written once by the created handler; a failed
+ *  write rolls the local name back to what the server keeps and says so. */
+describe('first-turn title write-back', () => {
+  const conversationId = 'c-title';
+  const sidebar = [QueryKeys.allConversations];
+
+  const runCreated = async () => {
+    const client = new QueryClient();
+    client.setQueryData(sidebar, { pages: [{ conversations: [] }], pageParams: [] });
+    const submission = {
+      conversation: { conversationId: null, endpoint: 'openAI' },
+      endpointOption: { endpoint: 'openAI' },
+      userMessage: { messageId: 'u', parentMessageId: Constants.NO_PARENT, text: '写课时计划' },
+      initialResponse: { messageId: 'a', text: '' },
+      messages: [],
+      isTemporary: false,
+    } as unknown as EventSubmission;
+    const state = { conversation: submission.conversation as TConversation };
+    const helpers = {
+      setConversation: jest.fn((update) => {
+        state.conversation = update(state.conversation);
+      }),
+      getMessages: () => [submission.userMessage],
+      setMessages: jest.fn(),
+      setIsSubmitting: jest.fn(),
+      setCompleted: jest.fn(),
+      setShowStopButton: jest.fn(),
+    };
+    const { result } = renderHook(() => useEventHandlers(helpers), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>
+          <RecoilRoot>
+            <MemoryRouter>{children}</MemoryRouter>
+          </RecoilRoot>
+        </QueryClientProvider>
+      ),
+    });
+    const requestMessage = { ...submission.userMessage, conversationId };
+    await act(async () => {
+      result.current.createdHandler(
+        {
+          conversation: { ...state.conversation, conversationId },
+          requestMessage,
+          responseMessage: submission.initialResponse,
+        } as never,
+        { ...submission, userMessage: requestMessage },
+      );
+    });
+    const sidebarTitle = () =>
+      findConversationInInfinite(client.getQueryData(sidebar), conversationId)?.title;
+    return { state, sidebarTitle };
+  };
+
+  const updates = (post: jest.SpyInstance) =>
+    post.mock.calls.filter(([path]) => path === '/api/convos/update');
+
+  beforeEach(() => {
+    mockShowToast.mockReset();
+    jest.restoreAllMocks();
+  });
+
+  it('keeps the snippet title and writes it once when the write succeeds', async () => {
+    const post = jest.spyOn(request, 'post').mockResolvedValue({});
+    const { state, sidebarTitle } = await runCreated();
+    await waitFor(() => expect(updates(post)).toHaveLength(1));
+    expect(updates(post)[0][1]).toEqual({ arg: { conversationId, title: '写课时计划' } });
+    expect(sidebarTitle()).toBe('写课时计划');
+    expect(state.conversation.title).toBe('写课时计划');
+    expect(mockShowToast).not.toHaveBeenCalled();
+  });
+
+  it('rolls the local title back to unnamed and says so when the write fails', async () => {
+    const post = jest.spyOn(request, 'post').mockRejectedValue(new Error('502 Bad Gateway'));
+    const { state, sidebarTitle } = await runCreated();
+    await waitFor(() =>
+      expect(mockShowToast).toHaveBeenCalledWith({
+        message: '对话标题没存上，已改回未命名，可点标题重新命名',
+        status: 'error',
+      }),
+    );
+    expect(updates(post)).toHaveLength(1);
+    expect(sidebarTitle()).toBe('New Chat');
+    expect(state.conversation.title).toBe('New Chat');
+  });
+});
