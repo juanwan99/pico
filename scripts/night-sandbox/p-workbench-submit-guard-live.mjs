@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-/** #1686 · submit guards on the live workbench: project context, stale project, unknown JSON errors. */
+/** #1686 · submit guards on the live workbench: project context, stale project, unknown JSON errors;
+ *  #1776 · a chat started with project context is titled with the teacher's words. */
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { ROOT, gotoRetry, sendPrompt, shot } from './lib.mjs';
-import { prepareCleanup, runChecks, runLive, successfulSubmission } from './p-workbench-ui-live.mjs';
+import { deleteProjects } from './p-workbench-sidebar-live.mjs';
+import { deleteCreated, prepareCleanupWith, runChecks, runLive, successfulSubmission } from './p-workbench-ui-live.mjs';
 
 export const skill = '演练周报';
 export const expert = 'password: 演练假值';
@@ -33,6 +35,8 @@ export function projectContext(text) {
 export const filtered = text => projectContext(text).includes(`绑定技能：${skill}（`) && !/演练假值|password/i.test(text);
 export const isolated = text => !text.includes('【项目上下文') && !text.includes(skill);
 export const humanized = (bubble, page, raw, copy) => bubble === copy && !page.includes(raw);
+// #1776: the first-turn title is what the teacher typed, none of the project block.
+export const teacherTitle = (title, words) => title === words;
 // The client saves a first-turn title as soon as a chat starts; for a faked chat that save would create it.
 export const fakeTitle = (body, fakes) => fakes.has(body.arg.conversationId);
 // A faked chat the server knows reached it anyway: it goes on the cleanup list and fails cleanup.
@@ -44,10 +48,26 @@ export function leaked(status) {
 export async function submitGuards(page, base, out, token, errors) {
   const created = new Set();
   const fakes = new Set();
+  const projects = new Set();
   const bodies = [];
   const headers = { authorization: 'Bearer ' + token };
-  const removeChats = prepareCleanup(page, base, token, created);
-  let payload, project, chat;
+  // Cleanup runs on the sign-in the page keeps refreshed: a run past the token lifetime still cleans up.
+  const cleanup = prepareCleanupWith(page, base, token, projects, async (request, origin, fresh, ids) => {
+    const stray = [];
+    const sweep = async () => {
+      for (const id of fakes) {
+        if (leaked((await request.get(origin + '/api/convos/' + id, { headers: fresh })).status())) stray.push(id);
+      }
+      stray.forEach(id => created.add(id));
+    };
+    const results = await Promise.allSettled([
+      sweep().finally(() => deleteCreated(request, origin, fresh, created)),
+      deleteProjects(request, origin, fresh, ids),
+    ]);
+    assert.ok(results.every(result => result.status === 'fulfilled'));
+    assert.deepEqual(stray, []);
+  });
+  let payload, name, project, chat;
   const isChat = req => req.method() === 'POST' && chatPost.test(new URL(req.url()).pathname);
   await page.route(url => chatPost.test(url.pathname), route => {
     if (!isChat(route.request())) return route.fallback();
@@ -84,10 +104,11 @@ export async function submitGuards(page, base, out, token, errors) {
 
   const actions = {
     async secret() {
-      const name = '演练 #1686 ' + Date.now();
+      name = '演练 #1686 ' + Date.now();
       const res = await page.request.post(base + '/api/projects', { headers, data: { name } });
       assert.equal(res.status(), 201);
       project = (await res.json())._id;
+      projects.add(project);
       await page.evaluate(([id, bindings]) => {
         localStorage.setItem('pico:projectBindings:' + id, JSON.stringify(bindings));
         sessionStorage.setItem('pico:activeProjectId', id);
@@ -112,6 +133,22 @@ export async function submitGuards(page, base, out, token, errors) {
       assert.equal(sent.conversationId, chat);
       assert.ok(isolated(sent.text));
     },
+    async projectTitle(row) {
+      // #1776: a real first turn sent with the project context; the project folder lists it under the teacher's words.
+      assert.ok(project);
+      payload = null;
+      await open('/c/new?projectId=' + project, page.locator('#project-landing-select').filter({ hasText: name }));
+      const id = await successfulSubmission(page, () => sendPrompt(page, prompt), created);
+      assert.ok(filtered(bodies.at(-1).text));
+      await page.getByTestId('task-run-bar').getByText(/^已完成/).waitFor({ timeout: 120000 });
+      await gotoRetry(page, base + '/c/' + id);
+      const folder = page.getByTestId('sidebar-task-history').getByRole('button', { name, exact: true });
+      if (await folder.getAttribute('aria-expanded') === 'false') await folder.click();
+      const shown = page.getByTestId('project-chats-' + project).getByTestId('convo-item')
+        .filter({ has: page.locator('[id="conversation-menu-' + id + '"]') }).getByTestId('convo-title');
+      row.sidebarTitle = (await shown.innerText()).trim();
+      assert.ok(teacherTitle(row.sidebarTitle, prompt));
+    },
   };
   const pins = pinnedCopy();
   for (const [field, raw] of errorCases) {
@@ -123,21 +160,7 @@ export async function submitGuards(page, base, out, token, errors) {
     };
   }
 
-  return runChecks(actions, filename => shot(page, path.join(out, filename), { allowSmall: true }), async () => {
-    const stray = [];
-    const sweep = async () => {
-      for (const id of fakes) {
-        if (leaked((await page.request.get(base + '/api/convos/' + id, { headers })).status())) stray.push(id);
-      }
-      stray.forEach(id => created.add(id));
-    };
-    const results = await Promise.allSettled([sweep().finally(removeChats), project && (async () => {
-      const res = await page.request.delete(base + '/api/projects/' + project, { headers });
-      assert.equal(res.status(), 200);
-    })()]);
-    assert.ok(results.every(result => result.status === 'fulfilled'));
-    assert.deepEqual(stray, []);
-  }, errors);
+  return runChecks(actions, filename => shot(page, path.join(out, filename), { allowSmall: true }), cleanup, errors);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

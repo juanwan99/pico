@@ -5,7 +5,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ROOT } from './lib.mjs';
 import {
-  errorCases, expert, fakeTitle, filtered, humanized, isolated, leaked, pinnedCopy, skill,
+  errorCases, expert, fakeTitle, filtered, humanized, isolated, leaked, pinnedCopy, skill, teacherTitle,
 } from './p-workbench-submit-guard-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-submit-guard-live.mjs', import.meta.url));
@@ -48,6 +48,8 @@ for (const [name, judge, pass, fail] of [
   ['stale project binding does not leak', isolated, ['只回复一个字：好'], [`${skillLine}\n只回复一个字：好`]],
   ['bubble matches the pinned copy verbatim', humanized, [copy, copy, raw, copy], [copy + '。', copy, raw, copy]],
   ['page shows no raw JSON', humanized, [copy, copy, raw, copy], [copy, `${copy}\n{"info":"${raw}"}`, raw, copy]],
+  ['the title is the teacher\'s words', teacherTitle, ['只回复一个字：好', '只回复一个字：好'],
+    [`绑定技能：${skill}（仅作为任务方法提示，不代表已执行） 只回复一个字：好`, '只回复一个字：好']],
   ['a faked chat keeps its title save local', fakeTitle,
     [{ arg: { conversationId: 'f' } }, new Set(['f'])], [{ arg: { conversationId: 'c' } }, new Set(['f'])]],
   ['a faked chat the server knows goes on the cleanup list', leaked, [200], [404]],
