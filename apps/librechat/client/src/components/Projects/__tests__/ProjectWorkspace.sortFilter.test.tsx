@@ -374,4 +374,45 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
     expect(sessionStorage.getItem('pico:activeProjectId')).toBe('proj-1');
     expect(mockNewConversation).toHaveBeenCalledTimes(1);
   });
+
+  it('says so instead of throwing when the browser blocks site storage altogether (#1799)', async () => {
+    renderWorkspace();
+    await waitFor(() => expect(screen.getAllByText('已完成').length).toBeGreaterThan(0));
+    // Blocked site data: reading window.localStorage / sessionStorage itself throws.
+    const block = () => {
+      const denied = () => {
+        throw new DOMException('denied', 'SecurityError');
+      };
+      const spies = [
+        jest.spyOn(window, 'localStorage', 'get').mockImplementation(denied),
+        jest.spyOn(window, 'sessionStorage', 'get').mockImplementation(denied),
+      ];
+      return () => spies.forEach((spy) => spy.mockRestore());
+    };
+
+    let unblock = block();
+    try {
+      fireEvent.change(screen.getByPlaceholderText('例如：回答使用中文，优先生成表格…'), {
+        target: { value: '一律用人教版' },
+      });
+      fireEvent.click(screen.getByRole('button', { name: '保存指令' }));
+    } finally {
+      unblock();
+    }
+    expect(localStorage.getItem('pico:projectInstruction:proj-1')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '计划' }));
+    unblock = block();
+    try {
+      fireEvent.click(within(screen.getByTestId('plan-col-todo')).getByRole('button', { name: '添加' }));
+    } finally {
+      unblock();
+    }
+    expect(mockNewConversation).not.toHaveBeenCalled();
+    expect(mockShowToast).toHaveBeenCalledTimes(2);
+    expect(mockShowToast).toHaveBeenCalledWith({
+      message: '没存上：浏览器存储写不进（可能已满或被禁用）',
+      status: 'error',
+    });
+  });
 });

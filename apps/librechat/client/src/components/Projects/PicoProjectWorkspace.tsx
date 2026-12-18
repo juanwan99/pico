@@ -259,11 +259,12 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
   }, [activeProjectId]);
 
   /** Browser storage is the only copy of plan / instruction / folders / notes and of the
-   *  project a new chat starts in: a failed write must not look saved. */
+   *  project a new chat starts in: a failed write must not look saved. Reading
+   *  `localStorage` itself throws when the browser blocks site data, so it is read in here. */
   const saveLocal = useCallback(
-    (key: string, value: string, storage: Storage = localStorage) => {
+    (key: string, value: string, area: 'local' | 'session' = 'local') => {
       try {
-        storage.setItem(key, value);
+        (area === 'session' ? sessionStorage : localStorage).setItem(key, value);
         return true;
       } catch {
         showToast({ message: '没存上：浏览器存储写不进（可能已满或被禁用）', status: 'error' });
@@ -419,7 +420,7 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
   const startProjectChat = useCallback(() => {
     if (
       !activeProjectId ||
-      !saveLocal('pico:activeProjectId', String(activeProjectId), sessionStorage)
+      !saveLocal('pico:activeProjectId', String(activeProjectId), 'session')
     ) {
       return;
     }
@@ -449,7 +450,7 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
           .filter((value): value is string => Boolean(value)),
         createdAt: Date.now(),
       });
-      if (!saveLocal(`pico:planColAfterCreate:${activeProjectId}`, pending, sessionStorage)) {
+      if (!saveLocal(`pico:planColAfterCreate:${activeProjectId}`, pending, 'session')) {
         return;
       }
       startProjectChat();
