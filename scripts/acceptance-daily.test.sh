@@ -80,9 +80,10 @@ fi
 echo "$*" >>"$HOME/calls"
 flock -n "$PICO_DEPLOY_LOCK" true
 if flock -n "$PICO_EDU_ACCEPT_LOCK" true; then exit 8; fi
+# 返修 2：检查容器用自己的桥接网络（看不到主机网卡变动），不用主机网络、不预加载代理。
+[[ $* == *" --network bridge "* && $* != *"--network host"* && $* != *NODE_OPTIONS* ]] || exit 7
 for arg; do
   case $arg in
-    NODE_OPTIONS=*) options=${arg#NODE_OPTIONS=} ;;
     type=bind,src=*,dst=/acc/src,readonly) tree=${arg#*src=}; tree=${tree%%,*} ;;
     type=bind,src=*,dst=/out) out=${arg#*src=}; out=${out%%,*} ;;
     type=bind,src=*,dst=/acc/src/apps/librechat/node_modules,readonly) modules=${arg#*src=} ;;
@@ -101,14 +102,6 @@ echo "$ACCEPT_PASSWORD_DRILL_T701"
 echo "原始报错 $ACCEPT_PASSWORD_DRILL_T701" >&2
 touch "$out/shot.png"
 case "$*" in
-  *proxy.mjs*)
-    [[ $* == *"--network host"* ]]
-    NODE_PATH="$HOME/acc/node_modules" NODE_OPTIONS="${options//\/acc\/src/$tree}" node -e '
-      const { chromium } = require("playwright-core");
-      const opts = chromium.launch({executablePath: "/usr/local/bin/chromium"});
-      if (opts.proxy?.server !== "http://127.0.0.1:7893" ||
-          opts.executablePath !== "/usr/local/bin/chromium") process.exit(1);
-    ' ;;
   *p-workbench-css-cascade.mjs*)
     # Vite 写临时配置的内存盘挂在只读依赖目录里，挂载点须已在镜像中。
     [[ -d ${client%%,*}/postcss && -d ${client%%,*}/.vite-temp ]]
@@ -240,8 +233,8 @@ for lock in "$PICO_DEPLOY_LOCK" "$PICO_EDU_ACCEPT_LOCK"; do
   exec 8>&-
 done
 reset_run
-run 'egress · #1 · node proxy.mjs' 0
-check 'Chromium 通过宿主出口代理，保留镜像执行路径' 'grep -q "^PASS egress" "$report"'
+run 'netns · #1 · node netns.mjs' 0
+check '检查容器用桥接网络，不用主机网络、不预加载代理' 'grep -q "^PASS netns" "$report" && ! grep -q -e "--network host" -e NODE_OPTIONS "$tmp/calls"'
 reset_run
 UNAVAILABLE=1 run "$sample" 1
 check '没有 LibreChat 容器，各项记没跑到、不开容器、不留言、放锁' '

@@ -57,14 +57,6 @@ fi
 # 同 edu-core scripts/acceptance.sh 的镜像标签。检查在 /acc/src 下，直接用 /acc/node_modules。
 acc=$edu/tests/acceptance
 tag=$(cat "$edu/deploy/acceptance/Dockerfile" "$acc/package.json" "$acc/package-lock.json" | sha256sum | cut -c1-12)
-# 同 e2e-smoke.sh --prod。宿主代理只在回环地址，Playwright 的 proxy 同时覆盖
-# Chromium 和登录态检查清理会话用的 page.request。仅在整跑容器预加载。
-cat >"$tree/proxy.cjs" <<'JS'
-const { chromium } = require('playwright-core');
-const launch = chromium.launch.bind(chromium);
-chromium.launch = options => launch({ ...options, proxy: { server: 'http://127.0.0.1:7893' } });
-JS
-
 # ECS 的 npm ci 在 LibreChat 镜像内做。持锁期间不换容器，由 docker 守护进程只读挂入它的依赖目录。
 # containerd 存储的 inspect 没有 MergedDir，按容器 ID 从挂载表取它的根目录；容器停了就取不到。
 # Vite 读配置要在 client/node_modules/.vite-temp 写临时文件（镜像构建时已建），只给它挂内存盘。
@@ -117,8 +109,12 @@ while IFS=$'\t' read -r name cards cmd; do
   if (( limit > 1200 )); then limit=1200; fi
   mkdir -p "$out/$name"
   rc=0
+  # 网络（返修 2）：容器用自己的桥接网络，不用主机网络。生产机上沙箱、工作区容器随时起停，
+  # 主机网卡一变，Chromium 就把各路在发的请求掐成 ERR_NETWORK_CHANGED，读用户失败跳登录页。
+  # 同 edu-core 验收容器（edu-core#4287）。检查直连现网：原先预加载的宿主代理只改到镜像里那份
+  # playwright-core，检查用的是 LibreChat 自带的 playwright，代理从没生效，一并删了。
   timeout "$limit" docker run --init --rm --log-driver none --cpus 2 --memory 2g --shm-size=512m \
-    --network host -e NODE_OPTIONS=--require=/acc/src/proxy.cjs \
+    --network bridge \
     --user "$(id -u):$(id -g)" -e HOME=/tmp -w /acc/src \
     --mount "type=bind,src=$tree,dst=/acc/src,readonly" \
     --mount "type=bind,src=$app/node_modules,dst=/acc/src/apps/librechat/node_modules,readonly" \
