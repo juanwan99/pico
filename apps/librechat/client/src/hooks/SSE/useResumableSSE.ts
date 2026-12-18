@@ -586,6 +586,7 @@ export default function useResumableSSE(
     attachmentHandler,
     resetContentHandler,
     flushPendingDeltas,
+    saveFirstTurnTitle,
   } = useEventHandlers({
     setMessages,
     getMessages,
@@ -1674,6 +1675,9 @@ export default function useResumableSSE(
             replaceNewConversationUrl(newStreamId);
           }
           const streamSubmission = addOptimisticConversation(newStreamId, submission);
+          if (isInitialNewConversation(submission) && !submission.isTemporary) {
+            saveFirstTurnTitle(newStreamId, streamSubmission.conversation?.title);
+          }
           submissionRef.current = streamSubmission;
           // A deduped retry (status: 'resumed') attaches to an already-running stream, so
           // subscribe with resume=true to replay its state instead of only live events.

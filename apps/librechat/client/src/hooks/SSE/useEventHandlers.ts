@@ -310,16 +310,27 @@ export default function useEventHandlers({
   const location = useLocation();
   const { showToast } = useToastContext();
 
-  /** The first-turn title is written back once; if that fails, show what the server
-   *  keeps (unnamed) instead of a name that is gone after a refresh (#1799). */
+  /** The first-turn title is written back once per chat (the resumable stream writes it as
+   *  soon as the chat exists, since a deduped retry only gets sync); if that fails, show what
+   *  the server keeps (unnamed) instead of a name that is gone after a refresh (#1799). */
+  const titleWrites = useRef(new Set<string>());
   const saveFirstTurnTitle = useCallback(
     (conversationId: string | null | undefined, title: string | null | undefined) => {
-      persistConvoTitle(conversationId, title).catch(() => {
+      if (!conversationId || titleWrites.current.has(conversationId)) {
+        return;
+      }
+      const write = persistConvoTitle(conversationId, title);
+      if (!write) {
+        return;
+      }
+      titleWrites.current.add(conversationId);
+      write.catch(() => {
+        titleWrites.current.delete(conversationId);
         const unnamed = <C extends { title?: string | null }>(c: C): C => ({
           ...c,
           title: 'New Chat',
         });
-        updateConvoInAllQueries(queryClient, conversationId as string, unnamed);
+        updateConvoInAllQueries(queryClient, conversationId, unnamed);
         setConversation?.((prev) =>
           prev?.conversationId === conversationId ? unnamed(prev) : prev,
         );
@@ -1187,5 +1198,6 @@ export default function useEventHandlers({
     attachmentHandler,
     abortConversation,
     resetContentHandler,
+    saveFirstTurnTitle,
   };
 }

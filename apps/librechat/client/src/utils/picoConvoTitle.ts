@@ -34,8 +34,8 @@ export function titleFromFirstMessage(text: string, maxLen = 36): string {
   return `${cleaned.slice(0, maxLen).trim()}…`;
 }
 
-/** Snippet title for an unnamed real conversation's first turn (local only; the
- *  created / sync handler writes it back once and reports a failure, #1799). */
+/** Snippet title for an unnamed real conversation's first turn (local only;
+ *  useEventHandlers' saveFirstTurnTitle writes it back once and reports a failure, #1799). */
 export function firstMessageTitle({
   conversationId,
   currentTitle,
@@ -78,9 +78,9 @@ export function resolveFirstTurnTitle({
 export function persistConvoTitle(
   conversationId: string | null | undefined,
   title: string | null | undefined,
-): Promise<unknown> {
+): Promise<unknown> | null {
   if (!conversationId || conversationId === Constants.NEW_CONVO || !hasRealConvoTitle(title)) {
-    return Promise.resolve();
+    return null;
   }
   return dataService.updateConversation({ conversationId, title });
 }

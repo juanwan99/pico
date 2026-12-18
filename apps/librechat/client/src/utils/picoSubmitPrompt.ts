@@ -57,50 +57,50 @@ export const PROJECT_CONTEXT_HEAD = '【项目上下文（可审计）】';
 export const PROJECT_CONTEXT_TAIL =
   '仅可使用本会话中已真实配置并授权的工具；不得根据以上名称臆造工具调用或访问能力。';
 
-/** Bindings are read-only leftovers (#669); a bad stored value drops the bindings, not the instruction. */
-function storedBindings(raw: string | null): ProjectBindings {
-  try {
-    return (JSON.parse(raw || '{}') as ProjectBindings | null) ?? {};
-  } catch {
-    return {};
-  }
-}
-
 export function projectContextPrefix(
   conversation: PicoSubmitConversation | null | undefined,
 ): string {
-  const pid = activeProjectId(conversation);
-  if (!pid) {
+  try {
+    const pid = activeProjectId(conversation);
+    if (!pid) {
+      return '';
+    }
+    const instr = localStorage.getItem(`pico:projectInstruction:${pid}`);
+    let bindings: ProjectBindings = {};
+    try {
+      bindings = JSON.parse(localStorage.getItem(`pico:projectBindings:${pid}`) || '{}');
+    } catch {
+      bindings = {};
+    }
+
+    const instruction = instr?.trim().slice(0, 1500) || '';
+    const expert = safeBindingName(bindings.expert);
+    const skill = safeBindingName(bindings.skill);
+    const connector = safeBindingName(bindings.connector);
+    if (!instruction && !expert && !skill && !connector) {
+      return '';
+    }
+
+    const lines = [PROJECT_CONTEXT_HEAD];
+    if (instruction) {
+      lines.push(`项目指令：${instruction}`);
+    }
+    if (expert) {
+      lines.push(`绑定专家：${expert}（仅作为角色与方法偏好，不授予额外权限）`);
+    }
+    if (skill) {
+      lines.push(`绑定技能：${skill}（仅作为任务方法提示，不代表已执行）`);
+    }
+    if (connector) {
+      lines.push(
+        `绑定连接器：${connector}（仅作为受限上下文；不得视为已连接、已授权或可调用工具）`,
+      );
+    }
+    lines.push(PROJECT_CONTEXT_TAIL);
+    return `${lines.join('\n')}\n`;
+  } catch {
     return '';
   }
-  const instr = localStorage.getItem(`pico:projectInstruction:${pid}`);
-  const bindings = storedBindings(localStorage.getItem(`pico:projectBindings:${pid}`));
-
-  const instruction = instr?.trim().slice(0, 1500) || '';
-  const expert = safeBindingName(bindings.expert);
-  const skill = safeBindingName(bindings.skill);
-  const connector = safeBindingName(bindings.connector);
-  if (!instruction && !expert && !skill && !connector) {
-    return '';
-  }
-
-  const lines = [PROJECT_CONTEXT_HEAD];
-  if (instruction) {
-    lines.push(`项目指令：${instruction}`);
-  }
-  if (expert) {
-    lines.push(`绑定专家：${expert}（仅作为角色与方法偏好，不授予额外权限）`);
-  }
-  if (skill) {
-    lines.push(`绑定技能：${skill}（仅作为任务方法提示，不代表已执行）`);
-  }
-  if (connector) {
-    lines.push(
-      `绑定连接器：${connector}（仅作为受限上下文；不得视为已连接、已授权或可调用工具）`,
-    );
-  }
-  lines.push(PROJECT_CONTEXT_TAIL);
-  return `${lines.join('\n')}\n`;
 }
 
 export function preparePicoSubmitText({

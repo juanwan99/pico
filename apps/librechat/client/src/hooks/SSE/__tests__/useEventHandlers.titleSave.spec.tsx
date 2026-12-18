@@ -15,13 +15,13 @@ jest.mock('@librechat/client', () => ({
 jest.mock('~/hooks/AuthContext', () => ({ useAuthContext: () => ({ isAuthenticated: true }) }));
 jest.mock('~/Providers', () => ({ useLiveAnnouncer: () => ({ announcePolite: jest.fn() }) }));
 
-/** First-turn title write-back (#1799): written once by the created handler; a failed
- *  write rolls the local name back to what the server keeps and says so. */
+/** First-turn title write-back (#1799): written once per chat (the resumable stream may
+ *  write it before created); a failed write rolls the local name back and says so. */
 describe('first-turn title write-back', () => {
   const conversationId = 'c-title';
   const sidebar = [QueryKeys.allConversations];
 
-  const runCreated = async () => {
+  const runCreated = async ({ early = false } = {}) => {
     const client = new QueryClient();
     client.setQueryData(sidebar, { pages: [{ conversations: [] }], pageParams: [] });
     const submission = {
@@ -52,6 +52,9 @@ describe('first-turn title write-back', () => {
         </QueryClientProvider>
       ),
     });
+    if (early) {
+      act(() => result.current.saveFirstTurnTitle(conversationId, '写课时计划'));
+    }
     const requestMessage = { ...submission.userMessage, conversationId };
     await act(async () => {
       result.current.createdHandler(
@@ -83,6 +86,14 @@ describe('first-turn title write-back', () => {
     expect(updates(post)[0][1]).toEqual({ arg: { conversationId, title: '写课时计划' } });
     expect(sidebarTitle()).toBe('写课时计划');
     expect(state.conversation.title).toBe('写课时计划');
+    expect(mockShowToast).not.toHaveBeenCalled();
+  });
+
+  it('does not write again on created when the stream already wrote the title', async () => {
+    const post = jest.spyOn(request, 'post').mockResolvedValue({});
+    const { state } = await runCreated({ early: true });
+    await waitFor(() => expect(state.conversation.title).toBe('写课时计划'));
+    expect(updates(post)).toHaveLength(1);
     expect(mockShowToast).not.toHaveBeenCalled();
   });
 
