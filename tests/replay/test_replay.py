@@ -180,6 +180,20 @@ def _stable_timeout_events(events: list[dict]) -> list[dict]:
     return out
 
 
+def _stable_cancel_events(events: list[dict]) -> list[dict]:
+    """Put the stop endpoint's request/status pair before the runtime's first run.model.
+
+    The endpoint commits the stop, wakes the parked run, then writes the pair; the woken
+    runtime flushes the run.model ... it held, so its rows can land before or between them.
+    Only the endpoint's status (no ``runtime``) moves; the runtime's own one stays put."""
+    pair = [e for e in events if e["type"] == "run.cancel_requested"][:1]
+    pair += [e for e in events if e["type"] == "run.status"
+             and e["payload"].get("status") == "cancelled" and "runtime" not in e["payload"]][:1]
+    rest = [e for e in events if not any(e is p for p in pair)]
+    at = next((i for i, e in enumerate(rest) if e["type"] == "run.model"), len(rest))
+    return rest[:at] + pair + rest[at:]
+
+
 @pytest.mark.parametrize("position", range(6))
 def test_prompt_begin_order(position):
     begin = {"type": "ui.prompt.begin"}
@@ -211,6 +225,24 @@ def test_prompt_end_after_call(position):
     assert _stable_timeout_events(want) == want
     # The snapshot still compares order: a swapped expectation never matches.
     assert _stable_timeout_events(events) != [drafting, end, call, result]
+
+
+@pytest.mark.parametrize("order", ("ab", "a.b", ".ab", "a...b", "...ab"))
+def test_cancel_pair_before_runtime(order):
+    durable = {"type": "run.durable", "payload": {}}
+    asked = {"type": "run.cancel_requested", "payload": {}}
+    stopped = {"type": "run.status", "payload": {"status": "cancelled"}}
+    model = {"type": "run.model", "payload": {}}
+    running = {"type": "run.status", "payload": {"status": "running", "runtime": "pi-true"}}
+    final = {"type": "run.status", "payload": {"status": "cancelled", "runtime": "pi-true"}}
+    runtime = iter([model, running, final])
+    pair = iter([asked, stopped])
+    events = [durable] + [next(pair) if c != "." else next(runtime) for c in order]
+    events += list(runtime)
+    want = [durable, asked, stopped, model, running, final]
+    assert _stable_cancel_events(events) == want
+    # The snapshot still compares order: the pair after the runtime never matches.
+    assert _stable_cancel_events(events) != [durable, model, running, asked, stopped, final]
 
 
 @pytest.mark.parametrize("name", NAMES)
@@ -246,6 +278,8 @@ async def test_replay(name, stack_for, offline, update, caplog):
         )
     if name == "tool-timeout":
         out["events"] = _stable_timeout_events(out["events"])
+    elif name == "cancel-inflight":
+        out["events"] = _stable_cancel_events(out["events"])
     left = await _leftover_processes()
     crashes = [f"{r.name}: {r.getMessage()}" for r in caplog.records if _crash(r)]
 
