@@ -9,6 +9,7 @@ async function configure(env: any, login = true) {
   }
   await env.manage.getByLabel('服务地址').fill(env.origin);
   await env.manage.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(env.manage.getByText('服务地址已保存。')).toBeVisible();
   await env.manage.reload();
   await expect(env.manage.getByLabel('服务地址')).toHaveValue(env.origin);
 }
