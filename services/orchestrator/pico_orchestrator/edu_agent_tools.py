@@ -1,7 +1,6 @@
-"""Thin HTTP adapter: edu catalog + run_pack + read-only queries as Pi tools.
+"""Thin HTTP adapter: edu read-only queries and the steward public corpus as Pi tools.
 
-Membership JWT only (same person). No service account. Etag cache is per-run.
-500 catalog_budget_exceeded is passed through, never swallowed.
+Membership JWT only (same person). No service account.
 """
 
 from __future__ import annotations
@@ -16,30 +15,17 @@ import jwt
 
 from pico_orchestrator.gateway import Principal, ToolError, ToolSpec
 
-CATALOG_FIND = "edu_catalog_find"
-CATALOG_DESCRIBE = "edu_catalog_describe"
-CATALOG_COMMAND = "edu_catalog_command"
-RUN_PACK = "edu_run_pack"
 STEWARD_CORPUS = "edu_steward_public_corpus"
 QUERY_LIST = "edu_query_list"
 QUERY_RUN = "edu_query"
-# School /agent/catalog/* is teacher-session only. Pico membership JWT
-# uses the existing /v1/pico/membership/catalog/* mouths (edu-core #1636).
-MEMBERSHIP_CATALOG = "/v1/pico/membership/catalog"
 # Read-only data as the teacher (edu-core #5140/#5147): the list is edu's
 # registry, fetched live, so a query edu registers shows up without a Pico change.
 MEMBERSHIP_QUERY = "/v1/pico/membership/query"
 _QUERY_ID = re.compile(r"^[a-z]+(\.[a-z_]+)+$")
 EDU_AGENT_TOOLS: tuple[str, ...] = (
-    CATALOG_FIND,
-    CATALOG_DESCRIBE,
-    CATALOG_COMMAND,
-    RUN_PACK,
     QUERY_LIST,
     QUERY_RUN,
 )
-
-_ETAG_CACHE: dict[tuple[str, str, str], tuple[str, dict[str, Any]]] = {}
 
 
 class EduHttpError(Exception):
@@ -150,41 +136,6 @@ async def edu_request(
     return data
 
 
-def _cache_key(principal: Principal, kind: str, extra: str) -> tuple[str, str, str]:
-    return (
-        str(getattr(principal, "membership_id", "") or ""),
-        kind,
-        extra,
-    )
-
-
-async def catalog_find(principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
-    q = str(args.get("q") or args.get("intent") or "").strip()
-    params = {"q": q} if q else {}
-    return await edu_request(principal, "GET", f"{MEMBERSHIP_CATALOG}/find", params=params)
-
-
-async def catalog_describe(principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
-    domain = str(args.get("domain") or "HOME").strip() or "HOME"
-    key = _cache_key(principal, "describe", domain)
-    cached = _ETAG_CACHE.get(key)
-    if cached:
-        return {**cached[1], "cache": "etag"}
-    data = await edu_request(
-        principal, "GET", f"{MEMBERSHIP_CATALOG}/describe", params={"domain": domain}
-    )
-    etag = str(data.get("etag") or "")
-    _ETAG_CACHE[key] = (etag, data)
-    return data
-
-
-async def catalog_command(principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
-    cid = str(args.get("id") or args.get("command") or "").strip()
-    return await edu_request(
-        principal, "GET", f"{MEMBERSHIP_CATALOG}/command", params={"id": cid}
-    )
-
-
 async def query_list(principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
     del args
     return await edu_request(principal, "GET", MEMBERSHIP_QUERY)
@@ -201,31 +152,6 @@ async def query_run(principal: Principal, args: dict[str, Any]) -> dict[str, Any
     if not isinstance(params, dict):
         raise ToolError("tool.invalid_arguments", "params 要是对象")
     return await edu_request(principal, "POST", f"{MEMBERSHIP_QUERY}/{qid}", body=params)
-
-
-async def run_pack(principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
-    school = str(getattr(principal, "school_id", "") or "").strip()
-    if not school:
-        raise ToolError("edu.unconfigured", "没有学校登录，不能按票执行")
-    grant_id = str(args.get("grant_id") or "").strip()
-    steps = args.get("steps")
-    if not isinstance(steps, list):
-        raise ToolError("tool.invalid_arguments", "steps 必填")
-    path = f"/v1/schools/{school}/agent/run-packs"
-    body: dict[str, Any] = {
-        "run_id": str(args.get("run_id") or "")[:80],
-        "steps": steps,
-    }
-    if grant_id:
-        body["grant_id"] = grant_id
-    return await edu_request(
-        principal,
-        "POST",
-        path,
-        body=body,
-        scopes=["ai:read", "ai:delegate"],
-        timeout=30,
-    )
 
 
 async def steward_public_corpus(principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
@@ -276,50 +202,6 @@ QUERY_RUN_DESCRIPTION = (
 def register_edu_agent_tools(gateway: Any) -> None:
     gateway.register(
         ToolSpec(
-            name=CATALOG_FIND,
-            description=(
-                "Ask the school workbench catalog what hands exist for an intent. "
-                "Progressive: summaries only. Args: q."
-            ),
-            handler=catalog_find,
-            school_scoped=True,
-        )
-    )
-    gateway.register(
-        ToolSpec(
-            name=CATALOG_DESCRIBE,
-            description=(
-                "Describe one school domain (default HOME). Command names without "
-                "parameter schemas. Args: domain?"
-            ),
-            handler=catalog_describe,
-            school_scoped=True,
-        )
-    )
-    gateway.register(
-        ToolSpec(
-            name=CATALOG_COMMAND,
-            description="Fetch one school command contract including params_schema. Args: id.",
-            handler=catalog_command,
-            school_scoped=True,
-        )
-    )
-    gateway.register(
-        ToolSpec(
-            name=RUN_PACK,
-            description=(
-                "Submit school work under the teacher's live grant. "
-                "grant_id optional when a live ticket exists. "
-                "For field.display.draft put a short 拟写 in steps[].params.body_md. "
-                "Drafts allowed; publish/submit rejected. "
-                "Args: steps, grant_id?, run_id?"
-            ),
-            handler=run_pack,
-            school_scoped=True,
-        )
-    )
-    gateway.register(
-        ToolSpec(
             name=QUERY_LIST,
             description=QUERY_LIST_DESCRIPTION,
             handler=query_list,
@@ -335,7 +217,3 @@ def register_edu_agent_tools(gateway: Any) -> None:
         )
     )
 
-
-def catalog_command_id(raw: str) -> bool:
-    aid = str(raw or "").strip()
-    return bool(aid) and "." in aid and " " not in aid and len(aid) < 80

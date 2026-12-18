@@ -41,7 +41,7 @@ def test_core_and_extended_partition_gateway():
     assert "inspect_document" not in EXTENDED_TOOLS
     assert "verify_document" not in EXTENDED_TOOLS
     assert "read_office_skill" not in EXTENDED_TOOLS
-    assert len(EXTENDED_TOOLS) == 12  # Includes enter_workspace (#1522).
+    assert len(EXTENDED_TOOLS) == 8  # Includes enter_workspace (#1522); − 4 school catalog / run_pack tools (#1813).
     assert "generate_diagram" in CORE_VISIBLE_TOOLS
     assert "generate_diagram" in ALLOWED_GATEWAY_TOOLS
     assert "sandbox_office_lib" in CORE_VISIBLE_TOOLS

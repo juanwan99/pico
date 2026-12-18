@@ -52,10 +52,6 @@ const ALLOWED = [
   "publish_html_page",
   "unpublish_html_page",
   "propose_page_mutation",
-  "edu_catalog_find",
-  "edu_catalog_describe",
-  "edu_catalog_command",
-  "edu_run_pack",
   "edu_query_list",
   "edu_query",
 ] as const;
@@ -201,9 +197,6 @@ function lazyPageHands(pi: ExtensionAPI) {
 // (jump=false), still gets the model's own answer.
 const JUMP_ONLY_TOOLS = new Set<string>([
   "propose_page_mutation",
-  "edu_catalog_find",
-  "edu_catalog_describe",
-  "edu_catalog_command",
   "edu_query_list",
 ]);
 
@@ -799,37 +792,6 @@ export default function (pi: ExtensionAPI) {
       { additionalProperties: true },
     ),
     jumpEnds,
-  );
-  registerTool(
-    pi,
-    "edu_catalog_find",
-    "Ask the school workbench catalog what hands exist for an intent. Progressive: summaries only. Args: q.",
-    Type.Object({ q: Type.Optional(Type.String()) }, { additionalProperties: true }),
-  );
-  registerTool(
-    pi,
-    "edu_catalog_describe",
-    "Describe one school domain (default HOME). Command names without parameter schemas. Args: domain?",
-    Type.Object({ domain: Type.Optional(Type.String()) }, { additionalProperties: true }),
-  );
-  registerTool(
-    pi,
-    "edu_catalog_command",
-    "Fetch one school command contract including params_schema. Args: id.",
-    Type.Object({ id: Type.Optional(Type.String()) }, { additionalProperties: true }),
-  );
-  registerTool(
-    pi,
-    "edu_run_pack",
-    "Submit school work under the teacher's live grant. grant_id optional when a live ticket exists. For field.display.draft put a short 拟写 in steps[].params.body_md. Drafts allowed; publish/submit rejected. Args: steps, grant_id?, run_id?",
-    Type.Object(
-      {
-        grant_id: Type.Optional(Type.String()),
-        steps: Type.Optional(Type.Array(Type.Object({}, { additionalProperties: true }))),
-        run_id: Type.Optional(Type.String()),
-      },
-      { additionalProperties: true },
-    ),
   );
   registerTool(
     pi,
