@@ -1,4 +1,4 @@
-"""T-PICO-EDU-AGENT-PROVIDER (#1068): thin edu catalog/run_pack tools."""
+"""T-PICO-EDU-AGENT-PROVIDER (#1068): thin edu read-only query tools (catalog / run_pack withdrawn, #1813)."""
 
 from __future__ import annotations
 
@@ -8,23 +8,15 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from pico_orchestrator.capability_loading import CORE_VISIBLE_TOOLS
 from pico_orchestrator.edu_agent_tools import (
-    _ETAG_CACHE,
-    CATALOG_DESCRIBE,
-    MEMBERSHIP_CATALOG,
+    EDU_AGENT_TOOLS,
     MEMBERSHIP_QUERY,
     QUERY_LIST,
     QUERY_RUN,
-    RUN_PACK,
     STEWARD_CORPUS,
     _mint_steward,
-    catalog_command,
-    catalog_command_id,
-    catalog_describe,
-    catalog_find,
     query_list,
     query_run,
     register_edu_agent_tools,
-    run_pack,
     steward_public_corpus,
 )
 from pico_orchestrator.edu_sidebar import EDU_SIDEBAR_DEFAULT_TOOLS
@@ -34,15 +26,26 @@ from pico_orchestrator.true_pi.config import ALLOWED_GATEWAY_TOOLS
 
 
 def test_tools_on_gateway_and_the_sidebar_not_the_workbench():
-    for name in (CATALOG_DESCRIBE, RUN_PACK, "edu_catalog_find", "edu_catalog_command", QUERY_LIST, QUERY_RUN):
+    assert EDU_AGENT_TOOLS == (QUERY_LIST, QUERY_RUN)
+    for name in EDU_AGENT_TOOLS:
         assert name in ALLOWED_GATEWAY_TOOLS
         assert name not in CORE_VISIBLE_TOOLS  # beside a school page only (#1342)
         assert name in EDU_SIDEBAR_DEFAULT_TOOLS
     gw = AllowlistGateway()
     register_edu_agent_tools(gw)
-    assert CATALOG_DESCRIBE in gw.tools
-    assert QUERY_LIST in gw.tools and QUERY_RUN in gw.tools
+    assert set(EDU_AGENT_TOOLS) <= set(gw.tools)
     assert STEWARD_CORPUS not in ALLOWED_GATEWAY_TOOLS
+
+
+def test_school_catalog_and_run_pack_withdrawn():
+    """#1813: edu's agent runtime is gone; no catalog / run_pack tool anywhere."""
+    gone = {"edu_catalog_find", "edu_catalog_describe", "edu_catalog_command", "edu_run_pack"}
+    gw = AllowlistGateway()
+    register_edu_agent_tools(gw)
+    assert not gone & set(gw.tools)
+    assert not gone & set(ALLOWED_GATEWAY_TOOLS)
+    assert not gone & set(EDU_SIDEBAR_DEFAULT_TOOLS)
+    assert not gone & set(CORE_VISIBLE_TOOLS)
 
 
 @pytest.mark.asyncio
@@ -97,134 +100,6 @@ async def test_query_errors_passed_through():
         ):
             await query_run(principal, {"id": "student.card", "params": {"student_id": "x"}})
         assert ei.value.code == code
-
-
-def test_catalog_command_id():
-    assert catalog_command_id("home.draft.grey")
-    assert not catalog_command_id("save")
-    assert not catalog_command_id("home draft")
-
-
-@pytest.mark.asyncio
-async def test_describe_etag_second_call_cached():
-    _ETAG_CACHE.clear()
-    principal = SimpleNamespace(school_id="s1", membership_id="m1")
-    payload = {
-        "domain": "HOME",
-        "etag": "home-v1",
-        "commands": [{"id": "home.draft.grey", "label": "起草灰稿"}],
-    }
-    with patch(
-        "pico_orchestrator.edu_agent_tools.edu_request",
-        new=AsyncMock(return_value=payload),
-    ) as req:
-        first = await catalog_describe(principal, {"domain": "HOME"})
-        second = await catalog_describe(principal, {"domain": "HOME"})
-    assert first["etag"] == "home-v1"
-    assert second.get("cache") == "etag"
-    assert req.await_count == 1
-    assert second["domain"] == "HOME"
-    assert req.await_args.args[2] == f"{MEMBERSHIP_CATALOG}/describe"
-
-
-@pytest.mark.asyncio
-async def test_budget_500_not_swallowed():
-    _ETAG_CACHE.clear()
-    principal = SimpleNamespace(school_id="s1", membership_id="m2")
-
-    async def boom(*_a, **_k):
-        raise ToolError("catalog_budget_exceeded", "describe token budget 2000 exceeded")
-
-    with (
-        patch("pico_orchestrator.edu_agent_tools.edu_request", new=boom),
-        pytest.raises(ToolError) as ei,
-    ):
-        await catalog_describe(principal, {"domain": "HOME"})
-    assert ei.value.code == "catalog_budget_exceeded"
-
-
-@pytest.mark.asyncio
-async def test_catalog_uses_membership_mouth_when_school_present():
-    _ETAG_CACHE.clear()
-    principal = SimpleNamespace(school_id="s1", membership_id="m1")
-    with patch(
-        "pico_orchestrator.edu_agent_tools.edu_request",
-        new=AsyncMock(return_value={"items": []}),
-    ) as req:
-        await catalog_find(principal, {"q": "能干"})
-        await catalog_command(principal, {"id": "home.draft.grey"})
-    paths = [call.args[2] for call in req.await_args_list]
-    assert paths == [
-        f"{MEMBERSHIP_CATALOG}/find",
-        f"{MEMBERSHIP_CATALOG}/command",
-    ]
-    assert all("/schools/" not in p for p in paths)
-
-
-@pytest.mark.asyncio
-async def test_run_pack_omits_grant_id_when_live():
-    principal = SimpleNamespace(school_id="s1", membership_id="m1")
-    with patch(
-        "pico_orchestrator.edu_agent_tools.edu_request",
-        new=AsyncMock(return_value={"receipts": [{"status": "ok", "command": "field.display.draft"}]}),
-    ) as req:
-        out = await run_pack(
-            principal,
-            {
-                "steps": [
-                    {
-                        "command": "field.display.draft",
-                        "params": {
-                            "field_id": "f1",
-                            "title": "生物",
-                            "q": "生物",
-                            "body_md": "细胞膜控制物质进出。",
-                        },
-                    }
-                ],
-            },
-        )
-    assert out["receipts"][0]["status"] == "ok"
-    sent = req.await_args.kwargs["body"]
-    assert "grant_id" not in sent
-    assert sent["steps"][0]["params"]["body_md"].startswith("细胞膜")
-
-
-@pytest.mark.asyncio
-async def test_run_pack_no_ticket_asks_to_issue():
-    principal = SimpleNamespace(school_id="s1", membership_id="m1")
-
-    async def missing(*_a, **_k):
-        raise ToolError("agent_grant_missing", "没有可用的活票，先在工作台开票")
-
-    with (
-        patch("pico_orchestrator.edu_agent_tools.edu_request", new=missing),
-        pytest.raises(ToolError) as ei,
-    ):
-        await run_pack(principal, {"steps": [{"command": "field.display.draft", "params": {}}]})
-    assert ei.value.code == "agent_grant_missing"
-    assert "开票" in str(ei.value)
-
-
-@pytest.mark.asyncio
-async def test_run_pack_submit_forbidden():
-    principal = SimpleNamespace(school_id="s1", membership_id="m1")
-
-    async def forbid(*_a, **_k):
-        raise ToolError("ai_final_effect_forbidden", "高风险命令不能按票自动执行")
-
-    with (
-        patch("pico_orchestrator.edu_agent_tools.edu_request", new=forbid),
-        pytest.raises(ToolError) as ei,
-    ):
-        await run_pack(
-            principal,
-            {
-                "grant_id": "g1",
-                "steps": [{"command": "home.collect.submit", "params": {}}],
-            },
-        )
-    assert ei.value.code == "ai_final_effect_forbidden"
 
 
 @pytest.mark.asyncio

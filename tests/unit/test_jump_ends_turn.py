@@ -199,14 +199,13 @@ def test_data_read_or_button_keeps_the_answer_round(tmp_path: Path) -> None:
 
 
 @needs_node
-def test_next_run_starts_clean_and_catalog_lookups_do_not_count(tmp_path: Path) -> None:
+def test_next_run_starts_clean_and_query_list_does_not_count(tmp_path: Path) -> None:
     ends = _run(
         tmp_path,
         [
             ["start"],
             ["end", "edu_query"],
             ["start"],
-            ["end", "edu_catalog_find"],
             ["end", "edu_query_list"],
             ["call", "propose_page_mutation", _jump()],
         ],

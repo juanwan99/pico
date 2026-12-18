@@ -300,7 +300,7 @@ def test_bridge_allowlist_is_thin() -> None:
     assert "sandbox_pptx_lib" not in ALLOWED_GATEWAY_TOOLS
     # #975: one sidebar-only hand that stages left-page proposals; never executes.
     assert "propose_page_mutation" in ALLOWED_GATEWAY_TOOLS
-    assert len(ALLOWED_GATEWAY_TOOLS) == 41  # Includes enter_workspace (#1522).
+    assert len(ALLOWED_GATEWAY_TOOLS) == 37  # Includes enter_workspace (#1522); − school catalog / run_pack (#1813).
 
 
 def test_shadow_diff_flags_false_green() -> None:
