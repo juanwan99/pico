@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 /**
- * #1762 · 左栏任务徽标：成功但带暂停码的任务显示琥珀「先停在这里」，正常完成的仍是绿「已完成」。
+ * #1762 · 左栏任务徽标：成功但带暂停码的任务显示琥珀「先停在这里」，正常完成的仍是绿「已完成」；
+ * 失败、已停止、仍在处理照旧，没有任务或任务没有运行记录的会话不挂徽标，七种摆在同一页、同一次列表里。
  * 只在浏览器里改写左栏那条任务列表 GET 的响应，不发任何写请求；会话 id 现场从左栏读，不写死。
+ * 演练校没有真实暂停过的任务（单次时长上限最短 30 分钟），所以用改写响应代替。
  */
 import assert from 'node:assert/strict';
 import path from 'node:path';
@@ -15,6 +17,18 @@ const synthetic = 'ledger-check-';
 export const PAUSED = '先停在这里';
 export const DONE = '已完成';
 
+// 每个目标会话摆一种情形；label 为 null 的不该挂徽标，run 为 undefined 的连任务都没有。
+// run 字段照 api.ts 的 labelForLatestRun 取值，标签照它的返回。
+export const CASES = [
+  { name: 'paused', run: { status: 'succeeded', code: 'wall.stop' }, label: PAUSED },
+  { name: 'done', run: { status: 'succeeded' }, label: DONE },
+  { name: 'failed', run: { status: 'failed', code: 'true_pi.stream_closed' }, label: '失败' },
+  { name: 'stopped', run: { status: 'succeeded', cancel_requested: true }, label: '已停止' },
+  { name: 'running', run: { status: 'running', ended_at: null }, label: '仍在处理…' },
+  { name: 'noRun', run: null, label: null },
+  { name: 'noTask', label: null },
+];
+
 // 左栏 usePicoConversationStatusMap 调 listPicoTasks() 不带参数。带 conversation_id 的是会话内账本，
 // /v1/tasks/<id>/... 是单个任务，都原样放行。
 export function isTaskList(base, method, href) {
@@ -23,57 +37,38 @@ export function isTaskList(base, method, href) {
     !url.searchParams.has('conversation_id');
 }
 
-// 同一页里要同时摆出暂停与已完成两条，才能比颜色。
+// 七种情形各占一条可见会话，同一页里才能逐条对照。
 export function shortage(ids) {
   if (ids.length === 0) return '演练号左栏一条会话都没有，无从核对任务徽标';
-  if (ids.length === 1) return '演练号左栏只有 1 条会话，凑不齐「先停在这里」与「已完成」两条对照';
+  if (ids.length < CASES.length) {
+    return '演练号左栏只有 ' + ids.length + ' 条会话，凑不齐 ' + CASES.length + ' 种徽标对照';
+  }
   return null;
 }
 
-// 照 usePicoConversationStatusMap.ts 的 taskSortTime：每个会话只显示最新一条任务的标签。
-function sortTime(task) {
-  const run = task.latest_run;
-  const n = Date.parse(run?.ended_at || run?.started_at || task.created_at || '');
-  return Number.isNaN(n) ? 0 : n;
-}
-
-// 同时刻取列表里靠前的那条，与 buildConversationStatusMap 的严格大于一致。
-function newest(tasks, conversationId) {
-  let index = -1;
-  tasks.forEach((task, i) => {
-    if (task.conversation_id !== conversationId) return;
-    if (index < 0 || sortTime(task) > sortTime(tasks[index])) index = i;
-  });
-  return index;
-}
-
-// 优先挑真列表里已有任务的可见会话，不够再用没任务的可见会话补，均按左栏顺序。
+// 优先挑真列表里已有任务的可见会话（「没有任务」那条才真把徽标拿掉），不够再用没任务的补，均按左栏顺序。
 export function pickTargets(visible, tasks) {
   const hasTask = id => tasks.some(task => task.conversation_id === id);
-  const [paused, done] = [...visible.filter(hasTask), ...visible.filter(id => !hasTask(id))];
-  return { paused, done };
+  const ordered = [...visible.filter(hasTask), ...visible.filter(id => !hasTask(id))];
+  return Object.fromEntries(CASES.map(({ name }, i) => [name, ordered[i]]));
 }
 
-// 只改两个目标会话各自最新那条任务的 latest_run，其余任务原样保留；没任务的会话补造一条。
+// 目标会话原有的任务全拿掉，按情形各补一条；别的会话的任务原样保留。
 export function rewriteTaskList(body, targets, now) {
-  const tasks = [...body.tasks];
-  for (const [conversationId, code] of [[targets.paused, 'wall.stop'], [targets.done, null]]) {
-    // labelForLatestRun 先看 cancel_requested，要显式清掉。
-    const run = { status: 'succeeded', code, cancel_requested: false };
-    const index = newest(tasks, conversationId);
-    if (index >= 0) {
-      tasks[index] = { ...tasks[index], latest_run: { ...tasks[index].latest_run, ...run } };
-    } else {
-      // 字段名照 api.ts 的 PicoTask / PicoTaskLatestRun。
-      tasks.push({
-        id: synthetic + conversationId, title: '左栏徽标检查', conversation_id: conversationId,
-        workspace_id: null, created_at: now,
-        latest_run: {
-          id: synthetic + 'run-' + conversationId, ...run, model: null, error: null, user_message: null,
-          started_at: now, ended_at: now,
-        },
-      });
-    }
+  const ids = new Set(Object.values(targets));
+  const tasks = body.tasks.filter(task => !ids.has(task.conversation_id));
+  for (const { name, run } of CASES) {
+    if (run === undefined) continue;
+    const conversationId = targets[name];
+    // 字段名照 api.ts 的 PicoTask / PicoTaskLatestRun。
+    tasks.push({
+      id: synthetic + conversationId, title: '左栏徽标检查', conversation_id: conversationId,
+      workspace_id: null, created_at: now,
+      latest_run: run && {
+        id: synthetic + 'run-' + conversationId, code: null, cancel_requested: false, model: null,
+        error: null, user_message: null, started_at: now, ended_at: now, ...run,
+      },
+    });
   }
   return { ...body, tasks };
 }
@@ -114,8 +109,8 @@ export function watchLedger(page, base) {
 
 export async function checkLedgerStatus(page, base, capture, errors, state) {
   const items = page.getByTestId('sidebar-task-history').getByTestId('convo-item');
-  const badge = id => items.filter({ has: page.locator('[id="' + menuPrefix + id + '"]') })
-    .getByTestId('convo-ledger-status');
+  const item = id => items.filter({ has: page.locator('[id="' + menuPrefix + id + '"]') });
+  const badge = id => item(id).getByTestId('convo-ledger-status');
   const read = async (row, id, label) => {
     const node = badge(id);
     await node.filter({ hasText: label }).waitFor();
@@ -126,7 +121,30 @@ export async function checkLedgerStatus(page, base, capture, errors, state) {
     }));
     assert.equal(row.text, label);
   };
-  let paused;
+  const shown = {};
+  const steps = {};
+  // 按 CASES 顺序核：挂徽标的先等到改写后的标签，最后两条再数徽标，免得读到改写前的样子。
+  for (const { name, label } of CASES) {
+    steps[name] = async row => {
+      assert.ok(state.targets);
+      const id = state.targets[name];
+      if (label === null) {
+        await item(id).waitFor();
+        row.badges = await badge(id).count();
+        assert.equal(row.badges, 0);
+        return;
+      }
+      await read(row, id, label);
+      shown[name] = row;
+      const green = isGreen(row.color) && isGreen(row.background);
+      assert.ok(name === 'done' ? green : !isGreen(row.color) && !isGreen(row.background));
+      if (name === 'done') {
+        const paused = shown.paused;
+        assert.ok(paused?.color && paused.background);
+        assert.ok(row.color !== paused.color && row.background !== paused.background);
+      }
+    };
+  }
   return runChecks({
     async sidebar(row) {
       await state.ready;
@@ -151,20 +169,9 @@ export async function checkLedgerStatus(page, base, capture, errors, state) {
       const { tasks } = await response.json();
       row.synthesized = tasks.filter(task => task.id.startsWith(synthetic)).length;
     },
-    async paused(row) {
-      assert.ok(state.targets);
-      paused = row;
-      await read(row, state.targets.paused, PAUSED);
-      assert.ok(!isGreen(row.color) && !isGreen(row.background));
-    },
-    async done(row) {
-      assert.ok(state.targets);
-      await read(row, state.targets.done, DONE);
-      assert.ok(isGreen(row.color) && isGreen(row.background));
-      assert.ok(paused?.color && paused.background);
-      assert.ok(row.color !== paused.color && row.background !== paused.background);
-    },
-  }, capture, undefined, errors);
+    ...steps,
+  // 收尾先撤拦截：关浏览器时还在路上的轮询不再触发 route.fetch（#1762 第 2 轮验收）。
+  }, capture, () => page.unrouteAll({ behavior: 'ignoreErrors' }), errors);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
