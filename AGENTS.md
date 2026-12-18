@@ -54,6 +54,7 @@
 工作台结果区会话切换验收（同上，仅建校演练校，结束后删除本次会话）：`node scripts/night-sandbox/p-workbench-result-switch-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
 工作台左栏手动验收（#1685，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-sidebar-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。
+工作台项目工作区验收（#1684：四个页签、列表筛选无结果、项目不存在、删除确认 / 失败 / 删除，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次临时项目）运行 `node scripts/night-sandbox/p-workbench-projects-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。
 工作台回复正文文件链接验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-body-file-link-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
 工作台暂停后继续生成、手机换端与停止验收（#1607）运行 `node scripts/night-sandbox/p-workbench-continue-local.mjs`。需 Node 22.18+、仓内 Python 依赖、Pi（版本见 services/true_pi_bridge/README.md，命令在 PATH 或设 PICO_TRUE_PI_BIN）、Playwright Chromium，先在 apps/librechat 跑 `npm run frontend`。脚本自起本地临时栈，模型流由本地提供，截图和成品对账写入 `.gpt-out/workbench-continue-local/`。纯函数检查运行 `node --test scripts/night-sandbox/p-workbench-continue-local.test.mjs`。
