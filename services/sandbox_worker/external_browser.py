@@ -14,6 +14,7 @@ from playwright import async_api as _pw
 
 from sandbox_worker import browser as _b
 from sandbox_worker import external_browser_guard as _g
+from sandbox_worker import external_browser_js as _js
 from sandbox_worker.external_browser_session import (
     _WATCH_JS,
     HUMAN_REQUIRED_CODE,
@@ -37,38 +38,6 @@ _RISK_RE = re.compile(
     r"发送|群发|提交|递交|上报|发布|发表|删除|清空|注销|作废|授权|允许访问|绑定账号|"
     r"\b(?:send|submit|publish|delete|remove|destroy|authorize|grant|approve|consent)\b",
     re.IGNORECASE)
-_EL_JS = (
-    "(e)=>{const lo=v=>String(v||'').toLowerCase(),g=(n,k)=>lo(n.getAttribute?.(k)),q=(n,s)=>[..."
-    "n.querySelectorAll(s)],t=lo(e.type)||g(e,'type'),r=g(e,'role'),f=e.form||e.closest?.('form'),"
-    "label=n=>(n.ariaLabelledByElements||[]).map(l=>g(l,'aria-label')||l.textContent).join(' '),"
-    "h=e.closest?.('button,a,[role=button],[role=link]')||e,ht=lo(h.tagName),ha=g(h,'type'),"
-    "hp=lo(h.type)||ha,fields=f?[...f.elements]:[],ins=fields.filter(n=>n.matches('input,"
-    "textarea,select')&&!/^(hidden|submit|button|image"
-    "|reset)$/.test(lo(n.type))),v=ht==='input'&&/^(submit|button|image)$/.test(hp)?h.value||''"
-    ":'',lb=e.labels?[...e.labels].map(l=>l.innerText).join(' '):'';return{tag:e.tagName||'',"
-    "type:t,role:r,in_form:!!f,is_submit:ha==='submit'||(ht==='input'&&(hp==='submit'||hp==='image'"
-    "&&!!h.form))||(ht==='button'&&!!h.form&&hp==='submit'),is_search_box:t==='search'||r==="
-    "'searchbox',is_search_form:!!f&&(g(f,'role')==='search'||(g(f,'method')||'get')!=='post'&&ins."
-    "length>0&&ins.every(n=>lo(n.type)==='search'||g(n,'role')==='searchbox')),form_text:f?["
-    "...fields.filter(n=>n.matches('button,input[type=submit],input[type=button]')),"
-    "...q(f.getRootNode(),'input[type=image]').filter(n=>n.form===f),...q(f,'[role=button]')]"
-    ".map(s=>[label(s),s.innerText,s.value,s.title,s.alt,g(s,'aria-label'),"
-    "...[...s.labels||[]].flatMap(l=>[l.textContent,g(l,'aria-label'),"
-    "...q(l,'img[alt]').map(i=>i.alt)]),...q(s,'img[alt]').map(i=>i.alt)]"
-    ".join(' ')).join(' '):'',"
-    "label:label(h),text:[h.innerText,v,g(h,'aria-label'),g(e,'aria-label'),g(h,'title'),"
-    "g(e,'title'),g(e,'name'),lb].filter(Boolean).join(' ').slice(0,200),"
-    "inside_editable:!!e.isContentEditable&&!e.hasAttribute('contenteditable'),"
-    "action:h.matches('button,[role=button],input[type=image]')?'button':"
-    "h.matches('a,[role=link]')?'link':null,"
-    "...(self===top&&self.origin===location.origin?{}:{frame_url:self.origin})};}")
-_FOCUS_JS = """() => {
-  let e = document.activeElement;
-  while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement;
-  return e;
-}"""
-_ACTIVE_JS = (f"() => {{const e=({_FOCUS_JS})();"
-              f"return e&&(self===top||document.hasFocus())?({_EL_JS})(e):null;}}")
 
 
 class ExternalBatchError(ToolError):
@@ -104,25 +73,25 @@ class ExternalBrowserPage(ExternalBrowserSession):
     async def _active_info(self, frame: Any) -> dict[str, Any]:
         epoch, page = self._interrupt, self._page
         while True:
-            info = await frame.evaluate(_ACTIVE_JS)
+            info = await frame.evaluate(_js.ACTIVE_JS)
             self._dispatch_gate(epoch, page, info)
             if not info:
                 raise self._wait_human("无法确认焦点控件来源")
             if role := info.get("action"):
                 risky = frame.get_by_role(role, name=_RISK_RE)
                 hit = await frame.locator(":focus").last.and_(risky).count()
-                latest = await frame.evaluate(_ACTIVE_JS)
+                latest = await frame.evaluate(_js.ACTIVE_JS)
                 self._dispatch_gate(epoch, page, latest)
                 if info != latest:
                     raise self._wait_human("核验期间焦点控件已变化")
                 info["risk"] = hit
             if info["tag"] != "IFRAME":
                 return info
-            frame = await self._child_frame(frame.evaluate_handle(_FOCUS_JS))
+            frame = await self._child_frame(frame.evaluate_handle(_js.FOCUS_JS))
             self._target = (frame, self._nav[page])
     async def _control(self, loc, epoch, page, *, activate=True):
         try:
-            raw = await loc.evaluate(_EL_JS, timeout=5_000)
+            raw = await loc.evaluate(_js.EL_JS, timeout=5_000)
             if activate and (role := raw.get("action")):
                 raw["risk"] = await loc.and_(page.get_by_role(role, name=_RISK_RE)).count()
         except Exception as exc:
@@ -144,7 +113,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
             self._dispatch_gate(epoch, page, opening=opening)
             if key:
                 try:
-                    info = (await control.evaluate(_EL_JS, timeout=2_000) if control else
+                    info = (await control.evaluate(_js.EL_JS, timeout=2_000) if control else
                             await asyncio.wait_for(self._active_info(frame), 2.0))
                 except ToolError:
                     raise
@@ -279,7 +248,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
             await t.focus(timeout=5_000)
             for char in text:
                 try:
-                    focused = f"e=>document.hasFocus()&&e===({_FOCUS_JS})()&&self.origin"
+                    focused = f"e=>document.hasFocus()&&e===({_js.FOCUS_JS})()&&self.origin"
                     origin = await t.evaluate(focused, timeout=5_000)
                 except _pw.Error:
                     self._dispatch_gate(epoch, page)
