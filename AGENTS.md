@@ -53,8 +53,8 @@
 工作台登录态手动验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 工作台结果区会话切换验收（同上，仅建校演练校，结束后删除本次会话）：`node scripts/night-sandbox/p-workbench-result-switch-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
-工作台左栏手动验收（#1685，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-sidebar-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
-工作台项目工作区验收（#1684：四个页签、列表筛选无结果、项目不存在、删除确认 / 失败 / 删除，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次临时项目）运行 `node scripts/night-sandbox/p-workbench-projects-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
+工作台左栏手动验收（#1685，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-sidebar-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。
+工作台项目工作区验收（#1684：四个页签、列表筛选无结果、项目不存在、删除确认 / 失败 / 删除，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次临时项目）运行 `node scripts/night-sandbox/p-workbench-projects-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。
 工作台输入区与附件验收（#1728/#1670，仅建校演练校，需两条未分组历史会话；现网无代理，代理上传由 mock 浏览器检查和单测覆盖，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-composer-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。离线反例运行 `node --test scripts/night-sandbox/p-workbench-composer-live.test.mjs`。
 工作台回复正文文件链接验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-body-file-link-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
