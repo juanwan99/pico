@@ -32,7 +32,7 @@ export default function useSubmitMessage() {
       const tooLongMessage = picoSubmitTooLongMessage(data.text);
       if (tooLongMessage) {
         window.alert(tooLongMessage);
-        return;
+        return false;
       }
       const latestMessage = getLatestMessage();
       const rootMessages = getMessages();

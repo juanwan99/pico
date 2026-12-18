@@ -101,6 +101,22 @@ describe('useSubmitMessage', () => {
     expect(reset).not.toHaveBeenCalled();
   });
 
+  it('reports an over-limit message as not sent so callers keep the text (#1798)', () => {
+    const alert = jest.spyOn(window, 'alert').mockImplementation(() => {});
+    const { result } = renderHook(() => useSubmitMessage());
+
+    let submitted: false | void = undefined;
+    act(() => {
+      submitted = result.current.submitMessage({ text: '材'.repeat(100001) });
+    });
+
+    expect(alert).toHaveBeenCalledTimes(1);
+    expect(submitted).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+    expect(reset).not.toHaveBeenCalled();
+    alert.mockRestore();
+  });
+
   it('reads the tail at call time and appends it to root when missing', () => {
     const rootMessages = [{ messageId: 'root-user' }];
     const latest = { messageId: 'assistant-tail', text: 'tail' };

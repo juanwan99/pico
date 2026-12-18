@@ -21,6 +21,9 @@ type ResultHistory = {
   lastSeq: Map<string, number>;
   awaitingRun?: boolean;
   pending?: { fileIds: Set<string>; sessionId?: string };
+  // Files, browser sessions and open-intent turns that already opened the
+  // panel. A manual close sticks until something new shows up (#1798).
+  shown: Set<string>;
 };
 
 type PicoChatViewConversation = {
@@ -67,6 +70,17 @@ export function usePicoChatViewState({
     [flatMessages],
   );
   const openPaneIntent = Boolean(websiteIntent || officeIntent);
+  const intentTurn = useMemo(() => {
+    if (!openPaneIntent || !flatMessages) {
+      return undefined;
+    }
+    for (let i = flatMessages.length - 1; i >= 0; i -= 1) {
+      if (flatMessages[i]?.isCreatedByUser) {
+        return `intent:${i}`;
+      }
+    }
+    return undefined;
+  }, [flatMessages, openPaneIntent]);
   const openPaneIntentRef = useRef(openPaneIntent);
   openPaneIntentRef.current = openPaneIntent;
   const taskTitle = !isUnnamedConvoTitle(chatHelpers.conversation?.title)
@@ -80,7 +94,7 @@ export function usePicoChatViewState({
   const resultId = isLandingPage ? Constants.NEW_CONVO : ledgerConversationId;
   const [resultOpen, setResultOpen] = useState(false);
   const [resultScope, setResultScope] = useState({ id: resultId, switched: false });
-  const history = useRef<ResultHistory>({ started: false, lastSeq: new Map() });
+  const history = useRef<ResultHistory>({ started: false, lastSeq: new Map(), shown: new Set() });
   if (resultScope.id !== resultId) {
     // Saving the first turn on /c/new keeps the same panel. On navigation,
     // reset before rendering children, even if the ledger still belongs to A.
@@ -120,7 +134,7 @@ export function usePicoChatViewState({
   }, []);
 
   useEffect(() => {
-    history.current = { started: false, lastSeq: new Map() };
+    history.current = { started: false, lastSeq: new Map(), shown: new Set() };
   }, [resultScope]);
 
   useEffect(() => {
@@ -138,7 +152,9 @@ export function usePicoChatViewState({
   const compactOpen = resultScope.switched && compactResult && !openPaneIntent && resultOpen;
   const runId = ledger.run?.id;
   useEffect(() => {
-    if (hasMessages && openPaneIntent) {
+    const seen = history.current;
+    if (hasMessages && intentTurn && !seen.shown.has(intentTurn)) {
+      seen.shown.add(intentTurn);
       setResultOpen(true);
     }
     if (
@@ -149,7 +165,6 @@ export function usePicoChatViewState({
       return;
     }
 
-    const seen = history.current;
     let { artifacts, events } = ledger;
     if (resultScope.switched) {
       if (compactOpen || (hasMessages && openPaneIntent)) {
@@ -211,14 +226,16 @@ export function usePicoChatViewState({
         (event) => event.run_id === runId && (lastSeq != null ? event.seq > lastSeq : newRun),
       );
     }
-    if (openPaneIntent || compactOpen) {
+    if (compactOpen) {
       return;
     }
     const files = artifacts.filter(
       (item) => !(item.kind === 'doc' && (item.title || '').trim() === '回复摘要'),
     );
     const session = collectPicoSandboxSession(events);
-    if (compactResult) {
+    // An open-pane turn records what it shows, so a plain follow-up after a
+    // manual close does not bring the same files back (#1798).
+    if (compactResult && !openPaneIntent) {
       if (resultScope.switched && (files.length || session)) {
         seen.pending ??= { fileIds: new Set() };
         for (const file of files) {
@@ -234,13 +251,22 @@ export function usePicoChatViewState({
     // browser session still present in the current ledger events.
     const { pending } = seen;
     seen.pending = undefined;
+    const keys = files.map((file) => `file:${file.id}`);
+    if (session) {
+      keys.push(`session:${session.sessionId}`);
+    }
+    if (pending && ledger.artifacts.some((file) => pending.fileIds.has(file.id))) {
+      keys.push(...[...pending.fileIds].map((id) => `file:${id}`));
+    }
     if (
-      files.length ||
-      session ||
-      (pending && ledger.artifacts.some((file) => pending.fileIds.has(file.id))) ||
-      (pending?.sessionId &&
-        collectPicoSandboxSession(ledger.events)?.sessionId === pending.sessionId)
+      pending?.sessionId &&
+      collectPicoSandboxSession(ledger.events)?.sessionId === pending.sessionId
     ) {
+      keys.push(`session:${pending.sessionId}`);
+    }
+    const fresh = keys.filter((key) => !seen.shown.has(key));
+    fresh.forEach((key) => seen.shown.add(key));
+    if (fresh.length) {
       setResultOpen(true);
     }
   }, [
@@ -256,6 +282,7 @@ export function usePicoChatViewState({
     ledger.artifacts,
     ledger.events,
     openPaneIntent,
+    intentTurn,
     resultScope,
   ]);
 
