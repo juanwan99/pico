@@ -54,7 +54,9 @@ function rename(value: string) {
 describe('ChatTitleEditor', () => {
   beforeEach(() => {
     mockMutateAsync.mockReset();
-    mockMutateAsync.mockImplementation(async (payload: { conversationId: string; title: string }) => payload);
+    mockMutateAsync.mockImplementation(
+      async (payload: { conversationId: string; title: string }) => payload,
+    );
     mockShowToast.mockReset();
   });
 

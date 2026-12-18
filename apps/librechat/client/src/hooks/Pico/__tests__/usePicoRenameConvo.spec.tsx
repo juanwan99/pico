@@ -32,11 +32,17 @@ function mount(open: Partial<TConversation>) {
 describe('usePicoRenameConvo', () => {
   beforeEach(() => {
     mockMutateAsync.mockReset();
-    mockMutateAsync.mockImplementation(async (payload: { conversationId: string; title: string }) => payload);
+    mockMutateAsync.mockImplementation(
+      async (payload: { conversationId: string; title: string }) => payload,
+    );
   });
 
   it('renames the open conversation in place', async () => {
-    const { result } = mount({ conversationId: 'c1', title: '旧名', endpoint: 'pico' } as Partial<TConversation>);
+    const { result } = mount({
+      conversationId: 'c1',
+      title: '旧名',
+      endpoint: 'pico',
+    } as Partial<TConversation>);
     await act(() => result.current.rename('c1', '新名'));
     expect(mockMutateAsync).toHaveBeenCalledWith({ conversationId: 'c1', title: '新名' });
     expect(result.current.open).toEqual({ conversationId: 'c1', title: '新名', endpoint: 'pico' });
