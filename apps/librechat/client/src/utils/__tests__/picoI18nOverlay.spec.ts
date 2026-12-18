@@ -56,9 +56,10 @@ const canonicalDigest = (table: object) => {
 
 // SHA-256 of canonical `key\0value\n` rows for the pre-migration active tables
 // (everything in the old zh-Hans/en tables except the 28/10 dead Pico-only keys),
-// plus 19 shared-component strings (#1743) and two shared-link deletion messages (#1689).
+// plus 19 shared-component strings (#1743) and two shared-link deletion messages (#1689);
+// zh-Hans then has 233 half-English backfill strings put fully into Chinese (#1808).
 const PRE_MIGRATION_ZH_ACTIVE_DIGEST =
-  'd8225bfbcf72819b0969d535c42c7516d5c885f2ef5c8e173338c6320e92ac97';
+  '623df22cd4777ce1c985ef32002f870da9ff329083d1443eefc33cf8a93171ab';
 const PRE_MIGRATION_EN_ACTIVE_DIGEST =
   '940f9562ed8f4b7f90650b6217fedcc6dbd4931fddd6665f85f151073788df2f';
 
@@ -124,6 +125,26 @@ describe('Pico i18n overlay', () => {
   ])('localizes deletion of a shared link with an empty shareId in %s', async (locale, message) => {
     await changeLanguageSafely(locale);
     expect(i18n.t('com_ui_no_valid_items')).toBe(message);
+  });
+
+  it('keeps English words out of the Chinese backfill (#1808)', () => {
+    // Product and protocol names, units and key names stay as they are; ordinary words do not.
+    const names =
+      /\b(?:Pico|API|MCP|OAuth|OpenAI|OpenID Connect|OpenID|AWS|Bedrock|Access Key ID|Secret|ID|Enter|Token|URL|URI|JSON|YAML|Markdown|Mermaid|React|HTML|SVG|PDF|SKILL\.md|STT|OBO|ISO|UTC|Cmd|Ctrl|Alt|Esc|Claude|YouTube|Tavily|shadcn\/ui|Responses|Pro|SSE|HTTPS|tokens?|MB|KB)\b/g;
+    const ownNames = ['com_nav_lang_norwegian_nynorsk', 'com_ui_skill_name_placeholder'];
+    const english = Object.entries(zhBackfill as Record<string, string>)
+      .filter(([key]) => !ownNames.includes(key))
+      .filter(([, value]) =>
+        /[A-Za-z]{2,}/.test(
+          value
+            .replace(/https?:\/\/\S*/g, '')
+            .replace(/\{\{[^}]*\}\}|\{[^}]*\}/g, '')
+            .replace(names, '')
+            .replace(/\.(?:zip|skill|md)\b/g, ''),
+        ),
+      )
+      .map(([key]) => key);
+    expect(english).toEqual([]);
   });
 
   it('matches pre-migration translations for every active key', () => {
