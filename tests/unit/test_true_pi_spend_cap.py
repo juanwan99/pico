@@ -1083,7 +1083,7 @@ async def test_spend_gate_blocks_tool_before_drive_poll_on_production_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, emit_agent_end_after_409: bool
 ) -> None:
     """#1581: ToolServer rejects web_search with 409 inside _drive's 50ms gap before abort."""
-    gw, step_seen, resp = _StubGateway(), asyncio.Event(), {}
+    gw, step_seen, resp, hits = _StubGateway(), asyncio.Event(), {}, []
 
     class _ProbeBox(_BoxBase):
         async def send(self, cmd: dict[str, Any]) -> None:
@@ -1102,7 +1102,7 @@ async def test_spend_gate_blocks_tool_before_drive_poll_on_production_path(
                     resp.update(status=st, payload=body, aborted_on_409=any(c.get("type") == "abort" for c in self.sent))
                     if emit_agent_end_after_409:
                         await self._event_q.put(RpcEvent({"type": "agent_end", "messages": []}))
-                asyncio.create_task(_hit())
+                hits.append(asyncio.create_task(_hit()))
 
     _patch_box(monkeypatch, gw, _ProbeBox)
     events: list[tuple[str, dict[str, Any]]] = []
@@ -1113,6 +1113,8 @@ async def test_spend_gate_blocks_tool_before_drive_poll_on_production_path(
     async def prior_tools(_p: Any, _rid: str) -> int | None: return 400
     res = await _run_box(tmp_path, f"spend-gate-{emit_agent_end_after_409}", emit=emit, max_millipoints=1_000,
                          millipoints_for_usage=_one_milli_per_token, tool_millipoints_for_run=prior_tools)
+    # 产品在 409 之后就结束这一轮，探针可能还没读完回复；等它跑完再断言，探针里的失败照常抛出。
+    await asyncio.wait_for(asyncio.gather(*hits), timeout=5.0)
     assert resp["aborted_before"] is False and resp["aborted_on_409"] is True and gw.invoked == []
     assert resp["status"] == 409 and resp["payload"]["ok"] is False
     assert resp["payload"]["code"] == "spend.stop" and res.status == "succeeded"
