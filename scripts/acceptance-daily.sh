@@ -44,7 +44,9 @@ unset -f flock
 rev=$(curl -fsS -m 5 http://127.0.0.1:18765/health | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')
 tree=$(mktemp -d)
 trap 'rm -rf "$tree"' EXIT
-git -C "$root" archive "$rev" scripts apps/librechat/client/src | tar -x -C "$tree"
+client=apps/librechat/client
+git -C "$root" archive "$rev" scripts "$client"/{src,package.json,postcss.config.cjs,tailwind.config.cjs,vite.config.ts} |
+  tar -x -C "$tree"
 checks=$(awk 'NF && $1 !~ /^#/ { gsub(/[[:blank:]]+·[[:blank:]]+/, "\t"); print }' \
   "$tree/scripts/acceptance-daily.txt")
 if [[ -z $checks ]]; then
@@ -63,15 +65,12 @@ const launch = chromium.launch.bind(chromium);
 chromium.launch = options => launch({ ...options, proxy: { server: 'http://127.0.0.1:7893' } });
 JS
 
-# ECS 的 npm ci 在 LibreChat 镜像内做。每项只从持锁期间的容器取自己用的包。
-modules=$tree/apps/librechat/node_modules
-mkdir -p "$modules"
-copy_module() {
-  timeout "$2" docker exec -w /app/node_modules pico-librechat-1 sh -ec '
-    deps=$(node -p "Object.keys(require(\"./$1/package.json\").dependencies ?? {}).join(\" \")")
-    tar -cf - "$1" $deps
-  ' sh "$1" | tar -x -C "$modules"
-}
+# ECS 的 npm ci 在 LibreChat 镜像内做。持锁期间不换容器，由 docker 守护进程只读挂入它的依赖目录。
+# containerd 存储的 inspect 没有 MergedDir，按容器 ID 从挂载表取它的根目录；容器停了就取不到。
+# Vite 读配置要在 client/node_modules/.vite-temp 写临时文件（镜像构建时已建），只给它挂内存盘。
+cid=$(docker inspect -f '{{.Id}}' pico-librechat-1) &&
+  app=$(findmnt -rn -t overlay -o TARGET | grep "/$cid$")/app || app=
+mkdir -p "$tree/apps/librechat/node_modules" "$tree/$client/node_modules"
 
 # 同 edu-core 的 env_val，只读演练号登录会用到的键。docker -e 只传键名。
 passwords=()
@@ -102,11 +101,10 @@ for line in sys.stdin:
 passed=0
 total=0
 red=""
-while IFS=$'\t' read -r name cards cmd module; do
+while IFS=$'\t' read -r name cards cmd; do
   total=$((total + 1))
-  remaining=$(left)
-  if [[ -n $module ]] && (( remaining > 0 )) && ! copy_module "$module" "$remaining"; then
-    record "没跑到 $name · $cards · LibreChat 依赖 $module 获取失败"
+  if [[ -z $app ]]; then
+    record "没跑到 $name · $cards · 取不到 LibreChat 容器目录"
     continue
   fi
   now=$(date +%s)
@@ -123,6 +121,9 @@ while IFS=$'\t' read -r name cards cmd module; do
     --network host -e NODE_OPTIONS=--require=/acc/src/proxy.cjs \
     --user "$(id -u):$(id -g)" -e HOME=/tmp -w /acc/src \
     --mount "type=bind,src=$tree,dst=/acc/src,readonly" \
+    --mount "type=bind,src=$app/node_modules,dst=/acc/src/apps/librechat/node_modules,readonly" \
+    --mount "type=bind,src=$app/client/node_modules,dst=/acc/src/$client/node_modules,readonly" \
+    --mount "type=tmpfs,dst=/acc/src/$client/node_modules/.vite-temp,tmpfs-mode=1777" \
     --mount "type=bind,src=$out/$name,dst=/out" \
     -e PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/local/bin/chromium "${passwords[@]}" \
     "edu-core-acceptance:$tag" nice -n 10 sh -c "exec $cmd" 2>&1 |

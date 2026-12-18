@@ -53,6 +53,10 @@ function safeBindingName(value: unknown): string {
   return normalized;
 }
 
+export const PROJECT_CONTEXT_HEAD = '【项目上下文（可审计）】';
+export const PROJECT_CONTEXT_TAIL =
+  '仅可使用本会话中已真实配置并授权的工具；不得根据以上名称臆造工具调用或访问能力。';
+
 export function projectContextPrefix(
   conversation: PicoSubmitConversation | null | undefined,
 ): string {
@@ -77,7 +81,7 @@ export function projectContextPrefix(
       return '';
     }
 
-    const lines = ['【项目上下文（可审计）】'];
+    const lines = [PROJECT_CONTEXT_HEAD];
     if (instruction) {
       lines.push(`项目指令：${instruction}`);
     }
@@ -92,7 +96,7 @@ export function projectContextPrefix(
         `绑定连接器：${connector}（仅作为受限上下文；不得视为已连接、已授权或可调用工具）`,
       );
     }
-    lines.push('仅可使用本会话中已真实配置并授权的工具；不得根据以上名称臆造工具调用或访问能力。');
+    lines.push(PROJECT_CONTEXT_TAIL);
     return `${lines.join('\n')}\n`;
   } catch {
     return '';

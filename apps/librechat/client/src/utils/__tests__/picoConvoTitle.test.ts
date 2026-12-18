@@ -5,6 +5,7 @@ import {
   persistFirstMessageTitle,
   titleFromFirstMessage,
 } from '../picoConvoTitle';
+import { preparePicoSubmitText, projectContextPrefix } from '../picoSubmitPrompt';
 
 describe('picoConvoTitle', () => {
   it('treats New Chat / 新对话 / empty as unnamed', () => {
@@ -28,6 +29,45 @@ describe('picoConvoTitle', () => {
     const named = titleFromFirstMessage(long, 12);
     expect(named.endsWith('…')).toBe(true);
     expect(named.length).toBeLessThanOrEqual(13);
+  });
+
+  describe('project context block (#1776)', () => {
+    const conversation = { conversationId: 'new', chatProjectId: 'p1' };
+    const project = (bindings: Record<string, string>, instruction?: string) => {
+      localStorage.clear();
+      sessionStorage.clear();
+      if (instruction) {
+        localStorage.setItem('pico:projectInstruction:p1', instruction);
+      }
+      localStorage.setItem('pico:projectBindings:p1', JSON.stringify(bindings));
+    };
+
+    it.each([
+      ['a multi-line instruction', {}, '先给结论\n再列风险'],
+      ['an expert', { expert: '研究分析' }, undefined],
+      ['a skill and a connector', { skill: '会议纪要', connector: 'MCP 通用' }, undefined],
+      ['every binding', { expert: '研究分析', skill: '会议纪要', connector: 'MCP 通用' }, '先给结论'],
+    ])('names from the teacher words after %s', (_, bindings, instruction) => {
+      project(bindings, instruction);
+      const sent = preparePicoSubmitText({ text: '分析这份材料', conversation });
+      expect(sent).toContain('【项目上下文（可审计）】');
+      expect(titleFromFirstMessage(sent)).toBe('分析这份材料');
+      expect(titleFromFirstMessage(`【Pico-User:school:teacher】\n${sent}`)).toBe('分析这份材料');
+    });
+
+    it('keeps the teacher words that look like a binding line', () => {
+      project({ skill: '会议纪要' });
+      const sent = preparePicoSubmitText({ text: '绑定技能：会议纪要怎么写', conversation });
+      expect(titleFromFirstMessage(sent)).toBe('绑定技能：会议纪要怎么写');
+      expect(titleFromFirstMessage('绑定技能：会议纪要怎么写')).toBe('绑定技能：会议纪要怎么写');
+    });
+
+    it('stays unnamed when only the block is there', () => {
+      project({ expert: '研究分析', skill: '会议纪要' }, '先给结论');
+      const block = projectContextPrefix(conversation);
+      expect(block).toContain('绑定专家：研究分析');
+      expect(titleFromFirstMessage(block)).toBe('');
+    });
   });
 
   it('persists only unnamed real conversations', async () => {

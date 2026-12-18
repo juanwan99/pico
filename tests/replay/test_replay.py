@@ -139,19 +139,35 @@ def _snapshot_diff(expected: str, actual: str) -> str:
 
 
 def _stable_timeout_events(events: list[dict]) -> list[dict]:
-    """Canonicalise the ask-user park's two concurrent start notifications."""
+    """Canonicalise the ask-user park's notifications racing Pi's own tool events.
+
+    The park and Pi report on separate channels: begin goes before the drafting
+    event, and an end that overtook the call goes right after it."""
     out = []
     drafting = None
     pending = []
+    ended = []
+    calling = False
     for event in events:
+        ask = event.get("payload", {}).get("tool") == "ask_user"
         if event["type"] == "agent.step":
             drafting = None
-        elif event["type"] == "tool.drafting" and event["payload"]["tool"] == "ask_user":
+        elif event["type"] == "tool.drafting" and ask:
+            calling = True
             if pending:
                 out.extend(pending)
                 pending.clear()
             else:
                 drafting = len(out)
+        elif event["type"] == "tool.call" and ask:
+            calling = False
+            out.append(event)
+            out.extend(ended)
+            ended.clear()
+            continue
+        elif event["type"] == "ui.prompt.end" and calling:
+            ended.append(event)
+            continue
         elif event["type"] == "ui.prompt.begin":
             if drafting is not None:
                 out.insert(drafting, event)
@@ -160,8 +176,7 @@ def _stable_timeout_events(events: list[dict]) -> list[dict]:
                 pending.append(event)
             continue
         out.append(event)
-    if pending:
-        out.extend(pending)
+    out.extend(pending + ended)
     return out
 
 
@@ -181,6 +196,21 @@ def test_prompt_begin_order(position):
     assert _stable_timeout_events(events) == want
     assert _stable_timeout_events(previous + events) == previous + want
     assert _stable_timeout_events([model, begin, status]) == [model, status, begin]
+
+
+@pytest.mark.parametrize("position", (1, 2))
+def test_prompt_end_after_call(position):
+    drafting = {"type": "tool.drafting", "payload": {"tool": "ask_user"}}
+    call = {"type": "tool.call", "payload": {"tool": "ask_user"}}
+    end = {"type": "ui.prompt.end", "payload": {"text": "已取消"}}
+    result = {"type": "tool.result", "payload": {"tool": "ask_user"}}
+    events = [drafting, call, result]
+    events.insert(position, end)
+    want = [drafting, call, end, result]
+    assert _stable_timeout_events(events) == want
+    assert _stable_timeout_events(want) == want
+    # The snapshot still compares order: a swapped expectation never matches.
+    assert _stable_timeout_events(events) != [drafting, end, call, result]
 
 
 @pytest.mark.parametrize("name", NAMES)
