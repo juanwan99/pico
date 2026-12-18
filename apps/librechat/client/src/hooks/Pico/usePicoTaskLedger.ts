@@ -745,6 +745,9 @@ export function usePicoTaskLedger(
   const cancelErrorRunIdRef = useRef<string | null>(null);
   const quietRef = useRef({ key: '', at: 0 });
   const eventsStateRef = useRef({ status: 'idle' as EventsLoadStatus });
+  // Bumped when cancel / rerun adopts a run locally; a poll round that read
+  // the ledger before that drops its snapshot and the queued round re-reads.
+  const localRunWrites = useRef(0);
   runRef.current = run;
   taskRef.current = task;
 
@@ -796,6 +799,7 @@ export function usePicoTaskLedger(
         const batch = await cancelPicoTaskActiveRuns(taskId);
         const resultRun = batch.runs[0] ?? null;
         if (resultRun) {
+          localRunWrites.current += 1;
           runRef.current = resultRun;
           setRun(resultRun);
         }
@@ -842,6 +846,7 @@ export function usePicoTaskLedger(
         }
       }
       if (resultRun) {
+        localRunWrites.current += 1;
         runRef.current = resultRun;
         setRun(resultRun);
       }
@@ -910,6 +915,7 @@ export function usePicoTaskLedger(
       setRerunError(null);
       try {
         const result = await retryPicoRun(targetRunId);
+        localRunWrites.current += 1;
         runRef.current = result.run;
         setRun(result.run);
         resetEvents('loading');
@@ -1017,11 +1023,13 @@ export function usePicoTaskLedger(
       setEventsError(eventsLoadErrorMessage(error));
     };
     const load = async () => {
+      const writes = localRunWrites.current;
+      const stale = () => cancelled || writes !== localRunWrites.current;
       setLoading(true);
       setLoadError(null);
       try {
         const tasks = await conversationTasks(conversationId);
-        if (cancelled) {
+        if (stale()) {
           return;
         }
         if (!tasks.length) {
@@ -1047,7 +1055,7 @@ export function usePicoTaskLedger(
             runs: (await listPicoTaskRuns(candidate.id)).runs || [],
           })),
         );
-        if (cancelled) {
+        if (stale()) {
           return;
         }
 
@@ -1063,7 +1071,7 @@ export function usePicoTaskLedger(
         }
 
         const detail = await getPicoTask(preferred.task.id);
-        if (cancelled) {
+        if (stale()) {
           return;
         }
 
@@ -1073,7 +1081,7 @@ export function usePicoTaskLedger(
           conversationId,
           detail.artifacts || [],
         );
-        if (cancelled) {
+        if (stale()) {
           return;
         }
         // Only reply links need files outside the conversation window. Share the

@@ -817,6 +817,34 @@ describe('usePicoTaskLedger', () => {
       }
     });
 
+    it('drops an in-flight snapshot taken before the teacher reran the run', async () => {
+      const failed = { id: 'run-failed', task_id: 'task-slow', status: 'failed' };
+      const retry = { id: 'run-retry', task_id: 'task-slow', status: 'queued' };
+      mockedListRuns.mockImplementation(() => later({ runs: [failed] }));
+      mockedRetryRun.mockResolvedValue({ run: retry, retried_from_run_id: failed.id });
+      const seen: Array<string | undefined> = [];
+      const { result, unmount } = renderHook(() => {
+        const ledger = usePicoTaskLedger('conversation-slow', false);
+        seen.push(ledger.run?.id);
+        return ledger;
+      });
+      try {
+        await step(40000);
+        expect(result.current.run?.id).toBe(failed.id);
+        act(() => result.current.refresh());
+        await step(2000);
+        mockedListRuns.mockImplementation(() => later({ runs: [retry, failed] }));
+        seen.length = 0;
+        await act(async () => result.current.rerunFailedRun());
+        await step(8000);
+        expect(seen[0]).toBe(retry.id);
+        expect(seen).not.toContain(failed.id);
+        expect(result.current.run?.id).toBe(retry.id);
+      } finally {
+        unmount();
+      }
+    });
+
     it('drops the in-flight round when the teacher switches conversation', async () => {
       const { result, rerender, unmount } = renderHook(
         ({ conversationId }) => usePicoTaskLedger(conversationId, false),
