@@ -36,7 +36,12 @@ describe('first-turn title write-back', () => {
       messages: [],
       isTemporary: false,
     } as unknown as EventSubmission;
-    const state = { conversation: submission.conversation as TConversation };
+    // The resumable stream also names the open chat before created (it writes early).
+    const state = {
+      conversation: (early
+        ? { ...submission.conversation, conversationId, title: '写课时计划' }
+        : submission.conversation) as TConversation,
+    };
     const helpers = {
       setConversation: jest.fn((update) => {
         state.conversation = update(state.conversation);
@@ -57,7 +62,7 @@ describe('first-turn title write-back', () => {
       ),
     });
     if (early) {
-      act(() => result.current.saveFirstTurnTitle(conversationId, '写课时计划'));
+      await act(async () => result.current.saveFirstTurnTitle(conversationId, '写课时计划'));
     }
     const requestMessage = { ...submission.userMessage, conversationId };
     await act(async () => {
@@ -116,6 +121,20 @@ describe('first-turn title write-back', () => {
     expect(state.conversation.title).toBe('New Chat');
     // The next turn reads its title from this cache: it must not bring the snippet back.
     expect(cachedTitle()).toBe('New Chat');
+  });
+
+  it('stays unnamed when the early write fails before created', async () => {
+    const post = jest.spyOn(request, 'post').mockRejectedValue(new Error('502 Bad Gateway'));
+    const { state, sidebarTitle, cachedTitle } = await runCreated({ early: true });
+    expect(mockShowToast).toHaveBeenCalledWith({
+      message: '对话标题没存上，已改回未命名，可点标题重新命名',
+      status: 'error',
+    });
+    // created comes after the failure: it must not bring the unsaved snippet back.
+    expect(state.conversation.title).toBe('New Chat');
+    expect(sidebarTitle()).toBe('New Chat');
+    expect(cachedTitle()).toBe('New Chat');
+    expect(updates(post)).toHaveLength(1);
   });
 
   it('keeps a name given while the write was pending and says nothing when it then fails', async () => {

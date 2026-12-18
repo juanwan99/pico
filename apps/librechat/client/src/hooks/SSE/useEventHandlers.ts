@@ -313,8 +313,10 @@ export default function useEventHandlers({
   /** The first-turn title is written back once per chat (the resumable stream writes it as
    *  soon as the chat exists, since a deduped retry only gets sync); if that fails, show what
    *  the server keeps (unnamed) instead of a name that is gone after a refresh (#1799).
-   *  A name given since then (renamed, or a server title) is left as it is. */
+   *  A name given since then (renamed, or a server title) is left as it is. A chat whose
+   *  write failed stays unnamed: created / sync must not derive the snippet again. */
   const titleWrites = useRef(new Set<string>());
+  const titleFailed = useRef(new Set<string>());
   const saveFirstTurnTitle = useCallback(
     (conversationId: string | null | undefined, title: string | null | undefined) => {
       if (!conversationId || titleWrites.current.has(conversationId)) {
@@ -326,6 +328,7 @@ export default function useEventHandlers({
       }
       titleWrites.current.add(conversationId);
       write.catch(() => {
+        titleFailed.current.add(conversationId);
         let shown = false;
         const unnamed = <C extends { title?: string | null }>(c: C): C => {
           if (c.title !== title) {
@@ -539,7 +542,7 @@ export default function useEventHandlers({
             queryClient,
             conversationId,
             currentTitle: prevState?.title,
-            firstMessage: requestMessage.text,
+            firstMessage: titleFailed.current.has(conversationId ?? '') ? null : requestMessage.text,
           });
           update = tConvoUpdateSchema.parse({
             ...prevState,
@@ -631,7 +634,7 @@ export default function useEventHandlers({
             queryClient,
             conversationId,
             currentTitle: prevState?.title,
-            firstMessage: userMessage.text,
+            firstMessage: titleFailed.current.has(conversationId ?? '') ? null : userMessage.text,
           });
           update = tConvoUpdateSchema.parse({
             ...prevState,
