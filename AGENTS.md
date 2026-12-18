@@ -53,8 +53,8 @@
 工作台登录态手动验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-ui-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 工作台结果区会话切换验收（同上，仅建校演练校，结束后删除本次会话）：`node scripts/night-sandbox/p-workbench-result-switch-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
-工作台左栏手动验收（#1685，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-sidebar-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。
-工作台项目工作区验收（#1684：四个页签、列表筛选无结果、项目不存在、删除确认 / 失败 / 删除，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次临时项目）运行 `node scripts/night-sandbox/p-workbench-projects-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。
+工作台左栏手动验收（#1685，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-sidebar-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
+工作台项目工作区验收（#1684：四个页签、列表筛选无结果、项目不存在、删除确认 / 失败 / 删除，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次临时项目）运行 `node scripts/night-sandbox/p-workbench-projects-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 工作台输入区与附件验收（#1728/#1670，仅建校演练校，需两条未分组历史会话；现网无代理，代理上传由 mock 浏览器检查和单测覆盖，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-composer-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。离线反例运行 `node --test scripts/night-sandbox/p-workbench-composer-live.test.mjs`。
 工作台回复正文文件链接验收（仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-body-file-link-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
@@ -75,6 +75,8 @@
 工作台首页输入与结果区开合验收（#1798：输入法组字时回车不发、发送被拒保留输入、手动收起的结果区在后续轮询和纯文本追问中不再弹开，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话）运行 `node scripts/night-sandbox/p-workbench-collapse-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
 工作台附件切换对话验收（#1756：新对话首轮在跑时加的附件切到已有对话不顶掉那边的、回来还在，两个新对话同时首轮在跑各自附件不串，首轮跑完后刷新附件仍在；需至少一条历史会话，整轮约 4 分钟，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话和上传的文件）运行 `node scripts/night-sandbox/p-workbench-attach-switch-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
+
+工作台改对话标题验收（#1815：顶部改名后顶部和左栏不刷新即显示新名、刷新后仍在，左栏改当前对话顶部跟着变，左栏改另一条顶部不变；新建两条会话，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话）运行 `node scripts/night-sandbox/p-workbench-rename-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
 工作台追问迟答验收（#1606：追问真等 3 分钟超时后卡片转迟答、任务条不显示「在等你选」、点选后步骤框回执与 run.steer、成品在，整轮约 10 分钟，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话）运行 `node scripts/night-sandbox/p-workbench-ask-late-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
