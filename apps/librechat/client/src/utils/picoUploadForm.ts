@@ -19,8 +19,7 @@ export function applyPicoUploadForm(formData: FormData, ctx: PicoUploadFormConte
   if (
     ctx.isConversationUpload &&
     ctx.conversationId === Constants.NEW_CONVO &&
-    !ctx.isTemporary &&
-    formData.get('conversationId') == null
+    !ctx.isTemporary
   ) {
     formData.append('conversationId', ensurePendingConvoId());
   }
