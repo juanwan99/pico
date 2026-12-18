@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import path from 'node:path';
 import test from 'node:test';
 import { conversationFiles } from '../../apps/librechat/client/src/utils/picoLatestArtifacts.ts';
-import { loadPlaywright } from './lib.mjs';
-import { checkButtons, clickForPreview, readBody } from './p-workbench-body-file-link-live.mjs';
+import { ROOT, loadPlaywright } from './lib.mjs';
+import {
+  checkButtons, checkMentions, clickForPreview, mention, parseOptions, readBody, renderMs,
+  rewrite, rewriteBody, rewriteKind,
+} from './p-workbench-body-file-link-live.mjs';
 
 const button = text => ({ text, button: true });
 const plain = text => ({ text, button: false });
@@ -67,6 +72,70 @@ test('the same text stays plain in an empty conversation, even after checking A'
   assert.throws(() => checkButtons([button(text)], empty), assert.AssertionError);
 });
 
+test('options keep the default output and a second drill teacher unless given', () => {
+  const args = ['--base-url', 'https://pico.test/c/new', '--edu-login', 'drill.t701', '--edu-school', 's'];
+  const { base, edu, edu2, out } = parseOptions(args);
+  assert.equal(base, 'https://pico.test');
+  assert.deepEqual(edu2, { ...edu, loginName: 'drill.t702' });
+  assert.equal(out, path.join(ROOT, '.gpt-out/workbench-body-file-link-live'));
+  const given = parseOptions([...args, '--out', '/out', '--edu-login2', 'drill.t703']);
+  assert.deepEqual([given.out, given.edu2.loginName], ['/out', 'drill.t703']);
+  assert.throws(() => parseOptions([...args, '--output', '/out']));
+});
+
+test('rewrite only GET reads of this conversation or share', () => {
+  const kind = (href, method = 'GET') => rewriteKind('https://p.test', 'c1', method, href);
+  assert.equal(kind('https://p.test/api/messages/c1'), 'messages');
+  assert.equal(kind('https://p.test/api/share/c1'), 'share');
+  assert.equal(kind('https://p.test/api/pico/v1/artifacts?conversation_id=c1'), 'artifacts');
+  for (const href of [
+    'https://p.test/api/messages/c2', 'https://p.test/api/share/c1/config',
+    'https://p.test/api/pico/v1/artifacts?conversation_id=c2',
+    'https://p.test/api/pico/v1/artifacts?conversation_id=c1&mine=true',
+    'https://p.test/api/pico/v1/tasks?conversation_id=c1', 'https://other.test/api/messages/c1',
+  ]) assert.equal(kind(href), null, href);
+  assert.equal(kind('https://p.test/api/messages/c1', 'POST'), null);
+});
+
+test('rewritten bodies replace only the last reply and put fixture files first', () => {
+  const messages = [
+    { isCreatedByUser: true, text: '问' }, { isCreatedByUser: false, text: '旧', content: [] },
+    { isCreatedByUser: true, text: '再问' },
+  ];
+  const reply = rewriteBody('messages', messages, { reply: '新' });
+  assert.deepEqual(reply[1], { isCreatedByUser: false, text: '新', content: [{ type: 'text', text: '新' }] });
+  assert.deepEqual([reply[0], reply[2], messages[1].text], [messages[0], messages[2], '旧']);
+  const share = rewriteBody('share', { shareId: 's', messages }, { reply: '新' });
+  assert.deepEqual(share, { shareId: 's', messages: reply });
+  assert.throws(() => rewriteBody('messages', [messages[0]], { reply: '新' }), assert.AssertionError);
+  const { artifacts } = rewriteBody('artifacts', { count: 1, artifacts: [{ id: 'real', title: 'a.docx' }] },
+    { files: ['b.xlsx', { title: '计划.md', kind: 'plan' }] });
+  assert.deepEqual(artifacts, [
+    { id: 'link-check-0', kind: 'xlsx', title: 'b.xlsx', run_id: null },
+    { id: 'link-check-1', kind: 'plan', title: '计划.md', run_id: null },
+    { id: 'real', title: 'a.docx' },
+  ]);
+});
+
+test('mentions alternate bold and inline code and are checked per name', () => {
+  assert.equal(mention(['a.docx', 'b.docx', 'c.md']), '- **a.docx**\n- `b.docx`\n- **c.md**');
+  const nodes = [button('本会话.docx'), plain('本会话.docx'), plain('单元教案.docx'), plain('计划.md')];
+  checkMentions(nodes, ['本会话.docx'], ['单元教案.docx', '计划.md']);
+  for (const [buttons, plainNames] of [
+    [['单元教案.docx'], []], [[], ['本会话.docx']], [[], ['未提到.docx']],
+  ]) {
+    assert.throws(() => checkMentions(nodes, buttons, plainNames), assert.AssertionError);
+  }
+});
+
+test('render time starts at the last rewritten response the page could have used', () => {
+  assert.equal(renderMs({ messages: { at: [100] }, artifacts: { at: [250] } }, 400), 150);
+  // A finished chat reads again on its short tail; an earlier read can be dropped and only a later one shows.
+  assert.equal(renderMs({ messages: { at: [100] }, artifacts: { at: [250, 380, 450] } }, 400), 20);
+  assert.equal(renderMs({ messages: { at: [100, 390] }, artifacts: { at: [250] } }, 400), 10);
+  assert.throws(() => renderMs({ messages: { at: [100] } }, 400), assert.AssertionError);
+});
+
 let browser;
 test.after(async () => (await browser)?.close());
 
@@ -129,4 +198,33 @@ test('narrow auto-preview cannot replace the clicked file ID', async t => {
     await assert.rejects(click(name), assert.AssertionError);
     assert.ok(await page.locator('aside').isVisible());
   }
+});
+
+test('the route rewrites only target reads, passes failures through and can be removed', async t => {
+  const answer = [{ isCreatedByUser: true, text: '问' }, { isCreatedByUser: false, text: '旧' }];
+  const server = createServer((req, res) => {
+    const body = req.url.startsWith('/api/pico/') ? { artifacts: [{ id: 'real', title: 'a.docx' }] } : answer;
+    res.writeHead(req.url.startsWith('/api/share/') ? 500 : 200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(body));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const page = await localPage(t);
+  await page.goto(base + '/');
+  const read = (...urls) => page.evaluate(list => Promise.all(list.map(async url => {
+    const response = await fetch(url);
+    return [response.status, await response.json()];
+  })), urls);
+  const { seen, stop } = await rewrite(page, base, 'c1', { reply: '新', files: ['b.docx'] });
+  const [mine, other, files, share] = await read('/api/messages/c1', '/api/messages/c2',
+    '/api/pico/v1/artifacts?conversation_id=c1', '/api/share/c1');
+  assert.deepEqual(mine[1].map(message => message.text), ['问', '新']);
+  assert.deepEqual(other, [200, answer]);
+  assert.deepEqual(files[1].artifacts.map(file => file.title), ['b.docx', 'a.docx']);
+  assert.deepEqual(share, [500, answer]);
+  assert.deepEqual(Object.keys(seen).sort(), ['artifacts', 'messages']);
+  assert.deepEqual(seen.artifacts.body, files[1]);
+  await stop();
+  assert.deepEqual(await read('/api/messages/c1'), [[200, answer]]);
 });
