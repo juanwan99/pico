@@ -57,6 +57,8 @@
 
 工作台暂停后继续生成、手机换端与停止验收（#1607）运行 `node scripts/night-sandbox/p-workbench-continue-local.mjs`。需 Node 22.18+、仓内 Python 依赖、Pi（版本见 services/true_pi_bridge/README.md，命令在 PATH 或设 PICO_TRUE_PI_BIN）、Playwright Chromium，先在 apps/librechat 跑 `npm run frontend`。脚本自起本地临时栈，模型流由本地提供，截图和成品对账写入 `.gpt-out/workbench-continue-local/`。纯函数检查运行 `node --test scripts/night-sandbox/p-workbench-continue-local.test.mjs`。
 
+工作台继续生成现网验收（#1607，仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-continue-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
+
 工作台匿名只读语言回退验收（#1689）运行 `node scripts/night-sandbox/p-workbench-i18n.mjs --base-url https://pico.aivia.asia`
 
 工作台登录态语言切换验收（#1689，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-i18n-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
