@@ -15,9 +15,11 @@ jest.mock('~/utils', () => ({
   cn: (...classes: Array<string | false | null | undefined>) => classes.filter(Boolean).join(' '),
 }));
 
+const mockSubmitMessage = jest.fn();
+
 jest.mock('~/hooks/Messages/useSubmitMessage', () => ({
   __esModule: true,
-  default: () => ({ submitMessage: jest.fn() }),
+  default: () => ({ submitMessage: mockSubmitMessage }),
 }));
 
 const mockHandleFiles = jest.fn();
@@ -90,6 +92,7 @@ describe('Landing composer chrome', () => {
   beforeEach(() => {
     sessionStorage.removeItem('pico:composerMaterials');
     mockHandleFiles.mockReset();
+    mockSubmitMessage.mockReset();
     usePointsMeter.mockReturnValue({ turnForMessage: () => null });
   });
 
@@ -187,6 +190,34 @@ describe('Landing composer chrome', () => {
     expect(mockHandleFiles).toHaveBeenCalledTimes(1);
     expect(mockHandleFiles.mock.calls[0][0][0].name).toMatch(/教师教学计划\.doc$/);
     expect(input.value).not.toBe('教师教学计划.doc');
+  });
+
+  it('Enter during IME composition does not send or clear (#1798)', () => {
+    render(<Landing centerFormOnLanding />);
+    const input = screen.getByTestId('text-input') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: '请帮我写一份 jiaoan' } });
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+    fireEvent.keyDown(input, { key: 'Process' });
+    expect(mockSubmitMessage).not.toHaveBeenCalled();
+    expect(input.value).toBe('请帮我写一份 jiaoan');
+
+    fireEvent.keyDown(input, { key: 'Enter', shiftKey: true });
+    expect(mockSubmitMessage).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(mockSubmitMessage).toHaveBeenCalledWith({ text: '请帮我写一份 jiaoan' });
+    expect(input.value).toBe('');
+  });
+
+  it('a refused send keeps the composer text (#1798)', () => {
+    mockSubmitMessage.mockReturnValueOnce(false);
+    render(<Landing centerFormOnLanding />);
+    const input = screen.getByTestId('text-input') as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: '很长的一段材料' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(mockSubmitMessage).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe('很长的一段材料');
   });
 
   it('docks the composer at the bottom of the landing column', () => {

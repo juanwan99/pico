@@ -109,8 +109,11 @@ export default function Landing({
     if (!value) {
       return;
     }
-    // Single submit path — no DOM bridge to hidden ChatForm
-    submitMessage({ text: value });
+    // Single submit path — no DOM bridge to hidden ChatForm.
+    // A refused send (too long, ask() declined) keeps the teacher's text.
+    if (submitMessage({ text: value }) === false) {
+      return;
+    }
     syncForm('');
   }, [text, submitMessage, syncForm]);
 
@@ -229,7 +232,11 @@ export default function Landing({
               onChange={(e) => syncForm(e.target.value)}
               onPaste={handlePaste}
               onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
+                // Same IME guard as the chat composer (useTextarea): Safari
+                // reports a committing Enter as keyCode 229, others isComposing.
+                const composing =
+                  e.nativeEvent.isComposing || e.key === 'Process' || e.keyCode === 229;
+                if (e.key === 'Enter' && !e.shiftKey && !composing) {
                   e.preventDefault();
                   sendTask();
                 }

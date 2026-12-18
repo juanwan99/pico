@@ -562,10 +562,10 @@ describe('usePicoChatViewState', () => {
     expect(compactIntent.result.current.resultOpen).toBe(true);
   });
 
-  it('auto-expands on real artifacts and closes manually without reopening', () => {
-    mockLedger = ledger({
-      artifacts: [{ id: 'art-1', kind: 'doc', title: '报告.docx' } as PicoArtifact],
-    });
+  it('auto-expands on real artifacts and stays closed across ledger polls until a new file', () => {
+    const report = { id: 'art-1', kind: 'doc', title: '报告.docx' } as PicoArtifact;
+    const running = { id: 'run-1', task_id: 'task-a', status: 'running' } as PicoRun;
+    mockLedger = ledger({ run: running, artifacts: [report] });
     const args = baseArgs();
     const { result, rerender } = renderHook(
       ({ value }) => usePicoChatViewState(value),
@@ -578,12 +578,77 @@ describe('usePicoChatViewState', () => {
     act(() => {
       result.current.setResultOpen(false);
     });
-    expect(result.current.resultOpen).toBe(false);
     expect(result.current.showResultPanel).toBe(false);
 
+    // Each 2 s poll hands back fresh arrays with the same files.
+    mockLedger = ledger({ run: running, artifacts: [{ ...report }] });
     rerender({ value: args });
-    expect(result.current.resultOpen).toBe(false);
     expect(result.current.showResultPanel).toBe(false);
+
+    // Run ends, then a plain follow-up starts a new run: old file only.
+    mockLedger = ledger({ run: { ...running, status: 'succeeded' }, artifacts: [{ ...report }] });
+    rerender({ value: args });
+    mockLedger = ledger({
+      run: { id: 'run-2', task_id: 'task-a', status: 'running' } as PicoRun,
+      artifacts: [{ ...report }],
+    });
+    rerender({ value: { ...baseArgs({ isSubmitting: true }), clientRequestId: 'follow-up' } });
+    expect(result.current.showResultPanel).toBe(false);
+
+    mockLedger = ledger({
+      run: { id: 'run-2', task_id: 'task-a', status: 'running' } as PicoRun,
+      artifacts: [{ ...report }, { id: 'art-2', kind: 'doc', title: '附表.xlsx' } as PicoArtifact],
+    });
+    rerender({ value: args });
+    expect(result.current.showResultPanel).toBe(true);
+  });
+
+  it('keeps a manual close after the first /c/new turn delivered a file', () => {
+    mockLedger = ledger();
+    const landing = baseArgs({
+      conversationId: Constants.NEW_CONVO,
+      messagesTree: [],
+      conversation: { conversationId: Constants.NEW_CONVO, title: '' },
+    });
+    const { result, rerender } = renderHook(
+      ({ value }) => usePicoChatViewState(value),
+      { initialProps: { value: landing } },
+    );
+    const firstTurn = baseArgs({
+      conversationId: Constants.NEW_CONVO,
+      conversation: { conversationId: CONVO_ID, title: '' },
+    });
+    const file = { id: 'art-1', kind: 'doc', title: '教案.docx' } as PicoArtifact;
+    mockLedger = ledger({ artifacts: [file] });
+    rerender({ value: firstTurn });
+    expect(result.current.showResultPanel).toBe(true);
+
+    act(() => result.current.setResultOpen(false));
+    mockLedger = ledger({ artifacts: [{ ...file }] });
+    rerender({ value: firstTurn });
+    expect(result.current.showResultPanel).toBe(false);
+  });
+
+  it('opens once per open-pane request and keeps a manual close on later polls', () => {
+    mockLedger = ledger();
+    const ask = baseArgs({ messagesTree: [userText('打开浏览器')] });
+    const { result, rerender } = renderHook(
+      ({ value }) => usePicoChatViewState(value),
+      { initialProps: { value: ask } },
+    );
+    expect(result.current.resultOpen).toBe(true);
+
+    act(() => result.current.setResultOpen(false));
+    mockLedger = ledger({ events: [] });
+    rerender({ value: ask });
+    expect(result.current.resultOpen).toBe(false);
+
+    const reply = { messageId: 'a1', conversationId: CONVO_ID, isCreatedByUser: false, text: '好' };
+    const again = { ...userText('打开浏览器'), messageId: 'u2' } as TMessage;
+    rerender({
+      value: baseArgs({ messagesTree: [userText('打开浏览器'), reply as TMessage, again] }),
+    });
+    expect(result.current.resultOpen).toBe(true);
   });
 
   it('keeps the initial chat closed when only the submission changes', () => {
