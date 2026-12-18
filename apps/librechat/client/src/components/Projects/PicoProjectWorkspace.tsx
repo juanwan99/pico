@@ -19,7 +19,7 @@ import {
 import { useNavigate, useParams } from 'react-router-dom';
 import { QueryKeys } from 'librechat-data-provider';
 import type { ConversationListResponse, TConversation } from 'librechat-data-provider';
-import { Spinner } from '@librechat/client';
+import { Spinner, useToastContext } from '@librechat/client';
 import { useConversationsInfiniteQuery, useProjectQuery } from '~/data-provider';
 import { getPicoTask, listPicoTasks, type PicoArtifact } from '~/data-provider/pico/api';
 import { buildConversationStatusMap } from '~/hooks/Pico/usePicoConversationStatusMap';
@@ -216,6 +216,7 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
   const localize = useLocalize();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { showToast } = useToastContext();
   const [tab, setTab] = useState<TabId>('dynamic');
   const { data: project, isLoading: isProjectLoading } = useProjectQuery(projectId);
   const conversation = useRecoilValue(store.conversationByIndex(0));
@@ -257,18 +258,32 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
     }
   }, [activeProjectId]);
 
-  const persistPlan = useCallback(
-    (next: Record<string, PlanCol>) => {
-      setPlanMap(next);
-      if (activeProjectId) {
-        try {
-          localStorage.setItem(`pico:projectPlan:${activeProjectId}`, JSON.stringify(next));
-        } catch {
-          /* ignore */
-        }
+  /** Browser storage is the only copy of plan / instruction / folders / notes:
+   *  a failed write must not look saved. */
+  const saveLocal = useCallback(
+    (key: string, value: string) => {
+      try {
+        localStorage.setItem(key, value);
+        return true;
+      } catch {
+        showToast({ message: '没存上：浏览器存储写不进（可能已满或被禁用）', status: 'error' });
+        return false;
       }
     },
-    [activeProjectId],
+    [showToast],
+  );
+
+  const persistPlan = useCallback(
+    (next: Record<string, PlanCol>) => {
+      if (
+        activeProjectId &&
+        !saveLocal(`pico:projectPlan:${activeProjectId}`, JSON.stringify(next))
+      ) {
+        return;
+      }
+      setPlanMap(next);
+    },
+    [activeProjectId, saveLocal],
   );
 
   const {
@@ -501,12 +516,8 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
     if (!activeProjectId) {
       return;
     }
-    try {
-      localStorage.setItem(`pico:projectInstruction:${activeProjectId}`, instruction);
-    } catch {
-      /* ignore */
-    }
-  }, [activeProjectId, instruction]);
+    saveLocal(`pico:projectInstruction:${activeProjectId}`, instruction);
+  }, [activeProjectId, instruction, saveLocal]);
 
   const openProjectCapability = useCallback(
     (tabId: 'experts' | 'skills' | 'connectors') => {
@@ -552,16 +563,10 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
             (task.conversation_id && conversationIds.has(task.conversation_id)),
         );
         const details = await Promise.all(
-          projectTasks.map(async (task) => {
-            try {
-              return { task, detail: await getPicoTask(task.id) };
-            } catch {
-              return { task, detail: null };
-            }
-          }),
+          projectTasks.map(async (task) => ({ task, detail: await getPicoTask(task.id) })),
         );
         const artifacts = details.flatMap(({ task, detail }) =>
-          (detail?.artifacts || [])
+          (detail.artifacts || [])
             .filter((artifact) => !(artifact.kind === 'doc' && artifact.title === '回复摘要'))
             .map((artifact) => ({
               ...artifact,
@@ -579,9 +584,7 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
         }
       } catch {
         setProjectArtifacts([]);
-        if (showNotice) {
-          setAssetNotice('产物账本刷新失败，请稍后重试');
-        }
+        setAssetNotice('产物读取失败，可点「从任务收集产物」重试');
       } finally {
         setIsCollectingArtifacts(false);
       }
@@ -595,20 +598,16 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
 
   const persistAssetFolders = useCallback(
     (folders: string[]) => {
+      if (
+        activeProjectId &&
+        !saveLocal(`pico:projectAssetFolders:${activeProjectId}`, JSON.stringify(folders))
+      ) {
+        return false;
+      }
       setAssetFolders(folders);
-      if (!activeProjectId) {
-        return;
-      }
-      try {
-        localStorage.setItem(
-          `pico:projectAssetFolders:${activeProjectId}`,
-          JSON.stringify(folders),
-        );
-      } catch {
-        /* ignore */
-      }
+      return true;
     },
-    [activeProjectId],
+    [activeProjectId, saveLocal],
   );
 
   const createAssetFolder = useCallback(() => {
@@ -616,7 +615,9 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
     if (!name || assetFolders.includes(name)) {
       return;
     }
-    persistAssetFolders([...assetFolders, name]);
+    if (!persistAssetFolders([...assetFolders, name])) {
+      return;
+    }
     setNewFolderName('');
     setIsAddingFolder(false);
   }, [assetFolders, newFolderName, persistAssetFolders]);
@@ -634,14 +635,12 @@ function ProjectWorkspaceContent({ projectId }: { projectId: string }) {
       return;
     }
     const next = [{ id: `${Date.now()}`, text, at: Date.now() }, ...notes].slice(0, 50);
+    if (!saveLocal(`pico:projectNotes:${activeProjectId}`, JSON.stringify(next))) {
+      return;
+    }
     setNotes(next);
     setNote('');
-    try {
-      localStorage.setItem(`pico:projectNotes:${activeProjectId}`, JSON.stringify(next));
-    } catch {
-      /* ignore */
-    }
-  }, [note, notes, activeProjectId]);
+  }, [note, notes, activeProjectId, saveLocal]);
 
   if (isProjectLoading) {
     return (

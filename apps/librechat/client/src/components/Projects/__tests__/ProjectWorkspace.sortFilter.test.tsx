@@ -14,6 +14,8 @@ let mockRouteProjectId = 'proj-1';
 let mockProjectsById: Record<string, TChatProject> = {};
 let mockConvosByProject: Record<string, { conversations: TConversation[]; nextCursor: string | null }> = {};
 let mockTasks: Array<{ id: string; title: string; conversation_id?: string; workspace_id?: string; created_at?: string | null; latest_run?: { id: string; status: string } | null }> = [];
+let mockDetailFails = false;
+const mockShowToast = jest.fn();
 let mockTaskArtifacts: Record<string, Array<{ id: string; kind: string; title: string; inline?: string; run_id?: string; created_at?: string | null }>> = {};
 
 jest.mock('react-router-dom', () => ({ useNavigate: () => mockNavigate, useParams: () => ({ projectId: mockRouteProjectId }) }));
@@ -22,7 +24,10 @@ jest.mock('~/store', () => {
   const { atomFamily } = jest.requireActual('recoil');
   return { __esModule: true, default: { conversationByIndex: atomFamily({ key: 'test-pw-convo', default: null }) } };
 });
-jest.mock('@librechat/client', () => ({ Spinner: () => <div data-testid="spinner" /> }));
+jest.mock('@librechat/client', () => ({
+  Spinner: () => <div data-testid="spinner" />,
+  useToastContext: () => ({ showToast: mockShowToast }),
+}));
 jest.mock('react-virtualized', () => {
   const actual = jest.requireActual('react-virtualized');
   return {
@@ -60,7 +65,11 @@ jest.mock('~/data-provider', () => ({
 }));
 jest.mock('~/data-provider/pico/api', () => ({
   listPicoTasks: jest.fn(() => Promise.resolve({ tasks: mockTasks })),
-  getPicoTask: jest.fn((id: string) => Promise.resolve({ artifacts: mockTaskArtifacts[id] ?? [] })),
+  getPicoTask: jest.fn((id: string) =>
+    mockDetailFails && id === 't3'
+      ? Promise.reject(new Error('502 Bad Gateway'))
+      : Promise.resolve({ artifacts: mockTaskArtifacts[id] ?? [] }),
+  ),
   labelForLatestRun: (run?: { status: string } | null) =>
     run?.status === 'succeeded' ? '已完成' : run?.status === 'failed' ? '失败' : run?.status === 'running' ? '仍在处理…' : null,
 }));
@@ -81,6 +90,8 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
     localStorage.clear();
     sessionStorage.clear();
     mockFetchNextPage.mockReset();
+    mockShowToast.mockReset();
+    mockDetailFails = false;
     mockRouteProjectId = 'proj-1';
     mockProjectsById = { 'proj-1': mkProject('proj-1', '高一排课项目'), 'proj-2': mkProject('proj-2', '教研评估项目') };
     mockConvosByProject = {
@@ -257,5 +268,69 @@ describe('ProjectWorkspace & ProjectChatList sort/filter (#1499)', () => {
     fireEvent.click(screen.getByRole('button', { name: '资产' }));
     expect(screen.getByText('空目录')).toBeInTheDocument();
     expect(screen.queryByRole('textbox', { name: '搜索项目资产' })).not.toBeInTheDocument();
+  });
+
+  it('reports a failed task-detail read instead of listing fewer artifacts, and retry recovers (#1799)', async () => {
+    mockDetailFails = true;
+    renderWorkspace();
+    await waitFor(() => expect(screen.getAllByText('已完成').length).toBeGreaterThan(0));
+    fireEvent.click(screen.getByRole('button', { name: '资产' }));
+    await waitFor(() =>
+      expect(screen.getByText('产物读取失败，可点「从任务收集产物」重试')).toBeInTheDocument(),
+    );
+    expect(screen.queryByText('总表.xlsx')).not.toBeInTheDocument();
+
+    // The read reruns once the project's conversations load; retry after it settles.
+    const retry = await screen.findByRole('button', { name: '从任务收集产物' });
+    mockDetailFails = false;
+    fireEvent.click(retry);
+    await waitFor(() => expect(screen.getByText('已从 3 个项目任务刷新 3 个产物')).toBeInTheDocument());
+    expect(screen.getByText('总表.xlsx')).toBeInTheDocument();
+    expect(screen.getByText('冲突说明.md')).toBeInTheDocument();
+  });
+
+  it('keeps plan, instruction, folders and notes unchanged and says so when browser storage rejects writes (#1799)', async () => {
+    renderWorkspace();
+    await waitFor(() => expect(screen.getAllByText('已完成').length).toBeGreaterThan(0));
+    const instruction = screen.getByPlaceholderText('例如：回答使用中文，优先生成表格…');
+    fireEvent.change(instruction, { target: { value: '一律用人教版' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存指令' }));
+    expect(localStorage.getItem('pico:projectInstruction:proj-1')).toBe('一律用人教版');
+    expect(mockShowToast).not.toHaveBeenCalled();
+
+    const setItem = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota', 'QuotaExceededError');
+    });
+    try {
+      const textarea = screen.getByPlaceholderText('发布与项目相关的留言');
+      fireEvent.change(textarea, { target: { value: '周五前交教案' } });
+      fireEvent.click(screen.getByRole('button', { name: '发布' }));
+      expect(textarea).toHaveValue('周五前交教案');
+      expect(screen.queryAllByTestId('workspace-note-item')).toHaveLength(0);
+
+      fireEvent.change(instruction, { target: { value: '一律用北师大版' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存指令' }));
+
+      fireEvent.click(screen.getByRole('button', { name: '计划' }));
+      fireEvent.change(screen.getByRole('textbox', { name: '搜索计划任务' }), { target: { value: '丙班' } });
+      fireEvent.click(within(screen.getByTestId('plan-col-doing')).getByRole('button', { name: '已暂停' }));
+      expect(within(screen.getByTestId('plan-col-doing')).getByText('丙班课表核对')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: '资产' }));
+      fireEvent.click(screen.getByRole('button', { name: '新建文件夹' }));
+      fireEvent.change(screen.getByPlaceholderText('文件夹名称'), { target: { value: '教务归档' } });
+      fireEvent.click(screen.getByRole('button', { name: '创建' }));
+      expect(screen.getByPlaceholderText('文件夹名称')).toHaveValue('教务归档');
+      expect(screen.queryByText('教务归档')).not.toBeInTheDocument();
+
+      expect(mockShowToast).toHaveBeenCalledTimes(4);
+      expect(mockShowToast).toHaveBeenCalledWith({
+        message: '没存上：浏览器存储写不进（可能已满或被禁用）',
+        status: 'error',
+      });
+    } finally {
+      setItem.mockRestore();
+    }
+    expect(localStorage.getItem('pico:projectInstruction:proj-1')).toBe('一律用人教版');
   });
 });
