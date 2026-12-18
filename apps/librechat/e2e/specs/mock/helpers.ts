@@ -90,9 +90,13 @@ export function mockReply(page: Page) {
   return messagesView(page).getByText(new RegExp(MOCK_REPLY_TEXT, 'i'));
 }
 
+// Keep the text checked in the bubble beyond Pico's 36-character title snippet.
+export const FIRST_TURN_PROMPT =
+  '今天要和同学们练习课堂上的礼貌问候，请按照下面的要求示范一次最简短的日常问候。只回一句：你好';
+
 /** Type a message, send it, and wait for the streamed `/api/agents` response. */
 export async function sendMessage(page: Page, text: string): Promise<Response> {
-  const input = page.getByRole('textbox', { name: 'Message input' });
+  const input = page.getByTestId('text-input');
   await input.click();
   await input.fill(text);
   const [response] = await Promise.all([

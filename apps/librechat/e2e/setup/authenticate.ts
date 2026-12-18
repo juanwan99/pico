@@ -9,15 +9,10 @@ const timeout = Number(process.env.E2E_AUTH_TIMEOUT ?? 15000);
 const chromiumChannel = process.env.E2E_CHROMIUM_CHANNEL || undefined;
 
 async function register(page: Page, user: User) {
-  await page.getByRole('link', { name: 'Sign up' }).click();
-  await page.getByLabel('Full name').click();
-  await page.getByLabel('Full name').fill(user.name);
-  await page.getByLabel('Email').click();
-  await page.getByLabel('Email').fill(user.email);
-  await page.getByLabel('Email').press('Tab');
-  await page.getByTestId('password').click();
+  await page.locator('a[href$="/register"]').click();
+  await page.getByTestId('name').fill(user.name);
+  await page.getByTestId('email').fill(user.email);
   await page.getByTestId('password').fill(user.password);
-  await page.getByTestId('confirm_password').click();
   await page.getByTestId('confirm_password').fill(user.password);
   await page.getByLabel('Submit registration').click();
 }
@@ -30,8 +25,8 @@ async function registrationErrorIsVisible(page: Page) {
 }
 
 async function login(page: Page, user: User) {
-  await page.getByLabel('Email').fill(user.email);
-  await page.getByLabel('Password').fill(user.password);
+  await page.locator('#email').fill(user.email);
+  await page.locator('#password').fill(user.password);
   await page.getByTestId('login-button').click();
 }
 
