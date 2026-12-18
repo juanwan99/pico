@@ -8,7 +8,8 @@ import test from 'node:test';
 import { loadPlaywright } from './lib.mjs';
 import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
 import {
-  acquireAccount, checkRoute, cleanReport, deepLinks, deleteCreated, hasRawKey,
+  acquireAccount, checkRoute, cleanReport, connectorList, deepLinks, deleteCreated, hasRawKey, landmarks,
+  missingLandmarks, noConnector, resolveLink,
   inputBlocked, matchesStyles, runChecks, styles, historyState, isReplyStream, newChatId, trackSubmission,
   checkRemoval, messagesReplaced, streamed, successfulSubmission, uploadName,
   checkStyles, openChat, openOther, prepareCleanup, projects, waitForRoute, watchHistory, watchPopups,
@@ -50,14 +51,79 @@ test('same teacher excluded, other teachers independent, release allows rerun', 
   (await acquireAccount('drill.unit', '.')).close();
 });
 
-test('routes come from both router files, exclude login, admin and unresolved params', () => {
-  const paths = deepLinks().map(link => link.path);
-  assert.ok(new Set(paths).size >= 9);
-  for (const path of ['/c/new', '/assistants', '/projects', '/search', '/capability', '/workspaces']) {
-    assert.ok(paths.includes(path));
+const client = file => readFileSync(new URL('../../apps/librechat/client/src/' + file, import.meta.url), 'utf8');
+
+test('every lazy route in picoRoutes.tsx has its own landmark and deep link', () => {
+  const pico = client('routes/picoRoutes.tsx');
+  const routes = Array.from(pico.matchAll(/\{\s*path:\s*'([^']+)',\s*lazy:\s*(\w+),?\s*\}/g));
+  // A route the pattern cannot read would otherwise drop out unnoticed.
+  assert.ok(routes.length > 0);
+  assert.equal(routes.length, pico.match(/\blazy:/g).length);
+  const links = deepLinks();
+  for (const [, route, loader] of routes) {
+    assert.ok(landmarks[loader], loader);
+    assert.ok(links.some(link => link.path === '/' + route && link.loader === loader), route);
   }
-  assert.ok(paths.every(path => !/login|admin|:/.test(path)));
+  assert.deepEqual(missingLandmarks(), []);
+  const index = client('routes/index.tsx');
+  const added = pico.replace('\n];', "\n  { path: 'new-page', lazy: loadNewPage },\n];");
+  assert.deepEqual(missingLandmarks(index, added), ['loadNewPage']);
+  assert.ok(!deepLinks(index, added).some(link => link.path === '/new-page'));
+  // Unmounted workbench routes cannot be covered at all.
+  const unmounted = missingLandmarks(index.replace('...picoWorkbenchRoutes,', ''), pico);
+  assert.deepEqual(unmounted, routes.map(([, , loader]) => loader));
+});
+
+test('upstream links stay page specific and only the connector id is left to fill', () => {
+  const paths = deepLinks().map(link => link.path);
+  for (const path of ['/c/new', '/search', '/projects']) assert.ok(paths.includes(path));
+  // SkillsView landmark is for /skills/manage only, never upstream create or detail routes.
+  assert.deepEqual(paths.filter(path => path.startsWith('/skills')), ['/skills/manage']);
+  assert.deepEqual(paths.filter(path => path.includes(':')), ['/capability/connectors/:connectorId']);
+  assert.ok(paths.includes('/admin/gateway') && !paths.some(path => path.includes('login')));
   assert.equal(deepLinks('', '').length, 0);
+  assert.deepEqual(missingLandmarks('', ''), []);
+});
+
+test('landmarks match what a teacher sees on skills, connector and gateway pages', () => {
+  const zh = JSON.parse(client('locales/pico/zh-Hans.upstream-backfill.json'));
+  assert.equal(zh.com_ui_skill_no_selection, '选择一个技能');
+  assert.match(client('components/Skills/layouts/SkillsView.tsx'),
+    /if \(!skillId\) \{[^}]*title=\{localize\('com_ui_skill_no_selection'\)\}/);
+  assert.match(client('components/Workbench/GatewayAdminPage.tsx'), new RegExp('if \\(!isAdmin\\) \\{\\s*return \\(\\s*' +
+    '<WorkbenchShell title="网关管理"[^>]*>\\s*<p[^>]*>这页只给所有者，老师账号看不见内容。</p>'));
+  // The detail page must know the first listed connector, or it titles itself 不在目录里.
+  const [first] = connectorList();
+  const detail = client('components/Workbench/ConnectorDetailPage.tsx');
+  assert.match(detail, /<WorkbenchShell title=\{item\.name\} subtitle="连接器"/);
+  const catalog = detail.split('const CATALOG')[1].split('\n};')[0];
+  assert.match(catalog, new RegExp("'?" + first.id + "'?: \\{\\s*name: '" + first.name + "'"));
+});
+
+test('connector detail uses the first listed id and fails without any connector', async () => {
+  const template = deepLinks().find(link => link.loader === 'loadConnectorDetail');
+  assert.equal(template.path, '/capability/connectors/:connectorId');
+  assert.ok(connectorList().length > 0);
+  assert.deepEqual(connectorList('const CONNECTORS = [\n  { id: \'a\', name: \'甲\' },\n];'), [{ id: 'a', name: '甲' }]);
+  const link = resolveLink(template, [{ id: 'a b', name: '甲"' }, { id: 'c', name: '乙' }]);
+  assert.equal(link.path, '/capability/connectors/a%20b');
+  assert.deepEqual(link.selector, [
+    '[data-testid="workbench-shell"] header h1:text-is("甲\\"")',
+    '[data-testid="workbench-shell"] header p:text-is("连接器")',
+  ]);
+  const other = deepLinks().find(item => item.path === '/assistants');
+  assert.equal(resolveLink(other, []), other);
+  for (const source of ['', 'const CONNECTORS = [\n];']) {
+    const row = {};
+    assert.throws(() => resolveLink(template, connectorList(source), row),
+      { name: 'AssertionError', message: noConnector });
+    assert.equal(row.reason, '演练校没有连接器，无法覆盖详情页');
+  }
+  // The route row fails with the reason; it is never skipped.
+  const report = await runChecks({ route: row => resolveLink(template, [], row) }, () => {});
+  assert.equal(report.checks[0].status, 'FAIL');
+  assert.equal(report.checks[0].reason, noConnector);
+  assert.equal(report.exitCode, 1);
 });
 
 test('login redirect, blank content and unexpected home redirect all fail', () => {
@@ -365,6 +431,38 @@ test('files rail can render before navigation commits', async () => {
   };
   await waitForRoute(page, base, deepLinks().find(item => item.path === '/more/files'));
   assert.equal(url, base + '/c/new');
+});
+
+test('gateway passes only with both the shell title and the owner-only sentence visible', async t => {
+  const page = await localPage(t, '<main></main>', '/admin/gateway');
+  const link = deepLinks().find(item => item.loader === 'loadGatewayAdmin');
+  assert.equal(link.path, '/admin/gateway');
+  const title = '<header><button aria-label="返回"></button><div><h1>网关管理</h1><p>所有者</p></div></header>';
+  const note = '<div><p>这页只给所有者，老师账号看不见内容。</p></div>';
+  const inShell = body => '<div data-testid="workbench-shell">' + body + '</div>';
+  for (const [body, passes] of [
+    [inShell(title + note), true],
+    [inShell(title), false],
+    [inShell(note), false],
+    [inShell(''), false],
+    [inShell(title + note.replace('<p>', '<p hidden>')), false],
+    [title + note, false],
+    ['<button data-testid="login-button">登录</button>', false],
+  ]) {
+    await page.evaluate(html => { document.body.innerHTML = html; }, body);
+    const result = waitForRoute(page, base, link);
+    if (passes) await result;
+    else await assert.rejects(result);
+    // A missing part times out in the live run too; keep the failing cases short here.
+    page.setDefaultTimeout(1500);
+  }
+  // Both parts visible after a bounce to the login page still fail.
+  page.setDefaultTimeout(30000);
+  await page.evaluate(html => {
+    history.pushState({}, '', '/login');
+    document.body.innerHTML = html;
+  }, inShell(title + note));
+  await assert.rejects(waitForRoute(page, base, link), assert.AssertionError);
 });
 
 test('upstream assistant utilities alone cannot certify Pico overrides', () => {

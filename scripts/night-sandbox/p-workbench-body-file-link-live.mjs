@@ -14,7 +14,7 @@ import {
 } from './lib.mjs';
 import { createAuthSync } from './p-1464-open-url-live.mjs';
 import {
-  acquireAccount, deleteCreated, runChecks, successfulSubmission,
+  acquireAccount, deleteCreated, openChat, prepareCleanup, runChecks, successfulSubmission,
 } from './p-workbench-ui-live.mjs';
 
 const lesson = '单元教案.docx';
@@ -22,7 +22,19 @@ const practice = '课堂练习.docx';
 const desktop = { width: 1440, height: 960 };
 const narrowWidth = 900;
 const fileButton = 'button[data-testid="pico-artifact-file-link"]';
-const createPrompt = `请实际制作并交付两个简短的 Word 文件，分别是 ${lesson}（写一句分数教学目标）和${practice}（写一道分数练习题）。每份正文至少 30 字。回复中请写「已做好 **${lesson}** 和 \`${practice}\`」，再用粗体写一个未制作的文件名、用行内代码写一个代码片段作对照。`;
+const own = '本会话对照.docx';
+const derived = [
+  { title: '计划.md', kind: 'plan' }, { title: '回复摘要', kind: 'doc' },
+  { title: '资料全文.txt', kind: 'kb_text' }, { title: '教材摘录.txt', kind: 'edu_excerpt' },
+];
+// 60 files stay below the 80-item conversation page, so no older task is read.
+const many = Array.from({ length: 60 }, (_, i) =>
+  `长任务文件-${i + 1}.${['docx', 'xlsx', 'pptx', 'md'][i % 4]}`);
+// Every name must be a button within one ledger poll (LIVE_POLL_MS = 2000 in usePicoTaskLedger),
+// counted from the last rewritten response before that, so network and server time are excluded.
+const RENDER_LIMIT_MS = 2000;
+const plainPrompt = '只用纯文本回复一句「收到。」不要生成任何文件。';
+const createPrompt = `请实际制作并交付两个简短的 Word 文件，分别是 ${lesson}（写一句分数教学目标）和${practice}（写一道分数练习题）。每份正文至少 30 字。回复中请写「已做好 **${lesson}** 和 \`${practice}\`」（文件名不要加链接），再用粗体写一个未制作的文件名、用行内代码写一个代码片段作对照。`;
 
 // The runner delivers from /workspace/outputs/. Keep all directories below that root.
 function outputPath(value) {
@@ -39,6 +51,87 @@ export function checkButtons(nodes, byFilename) {
     }
     return name;
   });
+}
+
+export function parseOptions(args) {
+  const { values } = parseArgs({ args, options: {
+    'base-url': { type: 'string' },
+    'edu-login': { type: 'string' },
+    'edu-login2': { type: 'string', default: 'drill.t702' },
+    'edu-school': { type: 'string' },
+    out: { type: 'string', default: path.join(ROOT, '.gpt-out/workbench-body-file-link-live') },
+  } });
+  const edu = {
+    eduBase: 'https://edu.weiyuji.cn', loginName: values['edu-login'], school: values['edu-school'],
+  };
+  const edu2 = { ...edu, loginName: values['edu-login2'] };
+  return { base: new URL(values['base-url']).origin, edu, edu2, out: values.out };
+}
+
+export function rewriteKind(base, target, method, href) {
+  const url = new URL(href);
+  if (method !== 'GET' || url.origin !== base) return null;
+  if (url.pathname === '/api/messages/' + target) return 'messages';
+  if (url.pathname === '/api/share/' + target) return 'share';
+  const query = '?' + new URLSearchParams({ conversation_id: target });
+  return url.pathname === '/api/pico/v1/artifacts' && url.search === query ? 'artifacts' : null;
+}
+
+function withReply(messages, text) {
+  const index = messages.findLastIndex(message => !message.isCreatedByUser);
+  assert.ok(index >= 0);
+  return messages.with(index, { ...messages[index], text, content: [{ type: 'text', text }] });
+}
+
+// Fixture files exist from the first read and belong to no run, so nothing opens by itself.
+export function rewriteBody(kind, body, { reply, files }) {
+  if (kind === 'share') return { ...body, messages: withReply(body.messages, reply) };
+  if (kind === 'messages') return withReply(body, reply);
+  const fake = files.map((file, i) => {
+    const { title, kind = title.split('.').pop() } = typeof file === 'string' ? { title: file } : file;
+    return { id: 'link-check-' + i, kind, title, run_id: null };
+  });
+  return { ...body, artifacts: [...fake, ...body.artifacts] };
+}
+
+// Only the named reads of one conversation or share are rewritten; everything else goes on.
+export async function rewrite(page, base, target, fixture) {
+  const seen = {};
+  const match = url => !!rewriteKind(base, target, 'GET', url.href);
+  const handle = async route => {
+    const kind = rewriteKind(base, target, route.request().method(), route.request().url());
+    if (!kind) return route.fallback();
+    const response = await route.fetch();
+    if (!response.ok()) return route.fulfill({ response });
+    const json = rewriteBody(kind, await response.json(), fixture);
+    await route.fulfill({ status: response.status(), json });
+    (seen[kind] ??= { at: [], body: json }).at.push(performance.now());
+  };
+  await page.route(match, handle);
+  return { seen, stop: () => page.unroute(match, handle) };
+}
+
+const linked = seen => conversationFiles([], seen.artifacts.body.artifacts).byFilename;
+
+export function mention(names) {
+  return names.map((name, i) => i % 2 ? `- \`${name}\`` : `- **${name}**`).join('\n');
+}
+
+export function checkMentions(nodes, buttons, plain) {
+  const found = name => nodes.filter(({ text }) =>
+    normalizeArtifactLinkName(text) === normalizeArtifactLinkName(name));
+  for (const name of buttons) assert.ok(found(name).some(node => node.button), name);
+  for (const name of plain) {
+    assert.ok(found(name).length && found(name).every(node => !node.button), name);
+  }
+}
+
+// A finished chat reads again on its short tail and drops a read the next one replaced,
+// so start from the last response each kind delivered before every name showed.
+export function renderMs(seen, done) {
+  assert.ok(seen.messages && seen.artifacts);
+  const last = ({ at }) => Math.max(...at.filter(time => time <= done));
+  return done - Math.max(last(seen.messages), last(seen.artifacts));
 }
 
 export async function clickForPreview(button, expectedId) {
@@ -71,8 +164,9 @@ export async function readBody(page) {
     }));
 }
 
-export async function runBodyChecks(page, base, token, out) {
+export async function runBodyChecks(page, base, token, out, edu2) {
   const created = new Set();
+  const createdB = new Set();
   const initial = 'Bearer ' + token;
   const headers = { authorization: initial };
   const auth = createAuthSync(page, base, headers);
@@ -82,7 +176,13 @@ export async function runBodyChecks(page, base, token, out) {
   const links = replies.first().locator('.message-content').locator(fileButton);
   const panel = page.getByTestId('result-panel');
   const preview = panel.getByTestId('artifact-pane-preview');
-  let a, original, updated, firstBody, afterEdit;
+  const buttonFor = name => page.locator('.agent-turn .message-content').locator(fileButton)
+    .filter({ hasText: name }).first();
+  const sidebarTitle = id => page.getByTestId('sidebar-task-history').locator('.ReactVirtualized__List')
+    .getByTestId('convo-item').filter({ has: page.locator('[id="conversation-menu-' + id + '"]') })
+    .getByTestId('convo-title');
+  const switchTo = id => openChat(page, base, id, () => sidebarTitle(id).click());
+  let a, e, original, updated, firstBody, afterEdit, cleanedA, cleanupB;
 
   async function ledger(id) {
     await auth.waitForIdle();
@@ -94,9 +194,35 @@ export async function runBodyChecks(page, base, token, out) {
     return conversationFiles([], artifacts).byFilename;
   }
 
-  async function newChat(prompt) {
+  async function newChat(prompt, ids = created) {
     await page.locator('#pico-wb-home-input').waitFor();
-    return successfulSubmission(page, () => sendPrompt(page, prompt), created);
+    return successfulSubmission(page, () => sendPrompt(page, prompt), ids);
+  }
+
+  // A must be gone before its teacher logs out; the share goes with the conversation.
+  const cleanupA = () => cleanedA ??= (async () => {
+    try {
+      if (created.size) await auth.refreshHeaders(initial);
+      await deleteCreated(page.request, base, headers, created);
+    } finally {
+      auth.dispose();
+    }
+  })();
+
+  // The reply names `names` and `own`; only `own` (plus `files`) is in this conversation's ledger.
+  async function plainNames(target, names, files = []) {
+    const { seen, stop } = await rewrite(page, base, target, {
+      reply: mention([...names, own]), files: [...files, own],
+    });
+    try {
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      await buttonFor(own).waitFor();
+      const nodes = await readBody(page);
+      checkMentions(nodes, [own], names);
+      checkButtons(nodes, linked(seen));
+    } finally {
+      await stop();
+    }
   }
 
   async function finished(id, turn) {
@@ -209,7 +335,7 @@ export async function runBodyChecks(page, base, token, out) {
       row.step = 'create-E';
       await page.setViewportSize(desktop);
       await page.goto(base + '/c/new', { waitUntil: 'domcontentloaded' });
-      const e = await newChat('只用纯文本回复一句「收到。」不要生成任何文件。');
+      e = await newChat(plainPrompt);
       assert.notEqual(e, a);
       await finished(e, 0);
       row.step = 'no-files-or-buttons';
@@ -217,34 +343,128 @@ export async function runBodyChecks(page, base, token, out) {
       assert.equal(empty.size, 0);
       assert.deepEqual(checkButtons(await readBody(page), empty), []);
     },
+    async '07-multi-session'(row) {
+      assert.ok(a && e);
+      const { seen, stop } = await rewrite(page, base, e, {
+        reply: mention([lesson, practice, own]), files: [own],
+      });
+      try {
+        row.step = 'A-buttons';
+        await switchTo(a);
+        await originalButtons();
+        row.step = 'B-plain';
+        await switchTo(e);
+        await buttonFor(own).waitFor();
+        const nodes = await readBody(page);
+        checkMentions(nodes, [own], [lesson, practice]);
+        checkButtons(nodes, linked(seen));
+        await capture('07-multi-session-B.png');
+        row.step = 'A-buttons-again';
+        await switchTo(a);
+        await originalButtons();
+      } finally {
+        await stop();
+      }
+    },
+    async '08-derived'(row) {
+      assert.ok(a);
+      row.step = 'derived-plain';
+      await plainNames(a, derived.map(file => file.title), derived);
+    },
+    async '09-many-files'(row) {
+      assert.ok(e);
+      const { seen, stop } = await rewrite(page, base, e, { reply: mention(many), files: many });
+      try {
+        row.step = 'all-buttons';
+        const [done] = await Promise.all([
+          page.waitForFunction(names => {
+            const shown = new Set(Array.from(document.querySelectorAll(
+              '.agent-turn .message-content button[data-testid="pico-artifact-file-link"]',
+            ), node => node.innerText.trim()));
+            return names.every(name => shown.has(name));
+          }, many, { polling: 'raf' }).then(() => performance.now()),
+          switchTo(e),
+        ]);
+        row.renderMs = Math.round(renderMs(seen, done));
+        assert.ok(row.renderMs <= RENDER_LIMIT_MS);
+        const nodes = await readBody(page);
+        checkMentions(nodes, many, []);
+        checkButtons(nodes, linked(seen));
+      } finally {
+        await stop();
+      }
+    },
+    async '10-share'(row) {
+      assert.ok(a);
+      const errors = [];
+      const record = error => errors.push(error.name);
+      let share, stop;
+      try {
+        row.step = 'create-share';
+        await auth.waitForIdle();
+        const response = await page.request.post(base + '/api/share/' + a, { headers, data: {} });
+        assert.ok(response.ok());
+        ({ shareId: share } = await response.json());
+        assert.ok(share);
+        ({ stop } = await rewrite(page, base, share, { reply: mention([lesson, practice]) }));
+        page.on('pageerror', record);
+        row.step = 'open-share';
+        await page.goto(base + '/share/' + share, { waitUntil: 'domcontentloaded' });
+        await page.locator('.agent-turn .message-content').getByText(lesson).first().waitFor();
+        row.step = 'plain-names';
+        checkMentions(await readBody(page), [], [lesson, practice]);
+        assert.equal(await page.locator(fileButton).count(), 0);
+        assert.deepEqual(errors, []);
+      } finally {
+        page.off('pageerror', record);
+        await stop?.();
+        if (share) {
+          await auth.waitForIdle();
+          assert.ok((await page.request.delete(base + '/api/share/' + share, { headers })).ok());
+        }
+      }
+    },
+    async '11-identity'(row) {
+      row.step = 'clean-A';
+      await cleanupA();
+      row.step = 'logout-A';
+      await page.goto(base + '/c/new', { waitUntil: 'domcontentloaded' });
+      await page.getByTestId('nav-user').click();
+      const [logout] = await Promise.all([
+        page.waitForResponse(res => res.url() === base + '/api/auth/logout'),
+        page.getByRole('menuitem', { name: /^(退出登录|注销)$/ }).click(),
+      ]);
+      assert.ok(logout.ok());
+      row.step = 'login-B';
+      const tokenB = await loginWithEdu(page, base, edu2);
+      cleanupB = prepareCleanup(page, base, tokenB, createdB);
+      row.step = 'create-B';
+      const b = await newChat(plainPrompt, createdB);
+      await finished(b, 0);
+      row.step = 'A-names-plain';
+      await plainNames(b, [lesson, practice]);
+    },
   };
 
   return runChecks(actions, capture, async () => {
     try {
-      if (created.size) await auth.refreshHeaders(initial);
-      await deleteCreated(page.request, base, headers, created);
+      await cleanupA();
     } finally {
-      auth.dispose();
+      await cleanupB?.();
     }
   });
 }
 
 async function main() {
-  const { values } = parseArgs({ options: {
-    'base-url': { type: 'string' },
-    'edu-login': { type: 'string' },
-    'edu-school': { type: 'string' },
-  } });
-  const base = new URL(values['base-url']).origin;
-  const edu = {
-    eduBase: 'https://edu.weiyuji.cn', loginName: values['edu-login'], school: values['edu-school'],
-  };
-  const out = path.join(ROOT, '.gpt-out/workbench-body-file-link-live');
-  let lock, browser;
+  const { base, edu, edu2, out } = parseOptions(process.argv.slice(2));
+  let lock, lock2, browser;
   let stage = 'drill-account';
   try {
     eduPassword(edu);
+    eduPassword(edu2);
     lock = await acquireAccount(edu.loginName, out);
+    // acquireAccount also locks its directory, so the second teacher locks a subdirectory.
+    lock2 = await acquireAccount(edu2.loginName, path.join(out, 'edu-login2'));
     stage = 'browser';
     browser = await loadPlaywright().chromium.launch({
       executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
@@ -255,7 +475,7 @@ async function main() {
     stage = 'login';
     const token = await loginWithEdu(page, base, edu);
     stage = 'checks';
-    const report = await runBodyChecks(page, base, token, out);
+    const report = await runBodyChecks(page, base, token, out, edu2);
     for (const { status, name, step } of report.checks) console.log(status, name, step ?? '');
     console.log(report.cleanup, 'cleanup');
     stage = 'report';
@@ -266,13 +486,14 @@ async function main() {
     return 1;
   } finally {
     lock?.close();
+    lock2?.close();
     await browser?.close();
   }
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   main().then(status => { process.exitCode = status; }).catch(() => {
-    console.error('FAIL --base-url <工作台地址> --edu-login <drill.*> --edu-school <建校演练校 id>');
+    console.error('FAIL --base-url <工作台地址> --edu-login <drill.*> --edu-school <建校演练校 id> [--edu-login2 <drill.*>] [--out <目录>]');
     process.exitCode = 1;
   });
 }
