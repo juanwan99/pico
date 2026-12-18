@@ -1,4 +1,8 @@
-import { picoSubmitTooLongMessage, preparePicoSubmitText } from '../picoSubmitPrompt';
+import {
+  picoSubmitTooLongMessage,
+  preparePicoSubmitText,
+  projectContextPrefix,
+} from '../picoSubmitPrompt';
 
 describe('picoSubmitPrompt', () => {
   beforeEach(() => {
@@ -59,6 +63,34 @@ describe('picoSubmitPrompt', () => {
     expect(submittedText).not.toContain('do-not-submit');
     expect(submittedText).not.toContain('private.example');
     expect(submittedText).not.toContain('draft-secret');
+  });
+
+  it.each([
+    ['null', 'null'],
+    ['not JSON', '{bad'],
+  ])('keeps the project instruction when the stored binding is %s', (_label, raw) => {
+    localStorage.setItem('pico:projectInstruction:project-1', '一律用人教版');
+    localStorage.setItem('pico:projectBindings:project-1', raw);
+
+    const submittedText = preparePicoSubmitText({
+      text: '出一份练习',
+      conversation: { conversationId: 'new', chatProjectId: 'project-1' },
+    });
+    expect(submittedText).toContain('项目指令：一律用人教版');
+    expect(submittedText).not.toContain('绑定专家');
+  });
+
+  it('reports a storage read failure instead of sending without the project context', () => {
+    const getItem = jest.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('storage denied');
+    });
+    try {
+      expect(() =>
+        projectContextPrefix({ conversationId: 'c-1', chatProjectId: 'project-1' }),
+      ).toThrow('storage denied');
+    } finally {
+      getItem.mockRestore();
+    }
   });
 
   it('ignores a stale active project for a non-project conversation', () => {
