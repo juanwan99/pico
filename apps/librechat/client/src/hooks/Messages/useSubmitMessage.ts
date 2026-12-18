@@ -43,11 +43,14 @@ export default function useSubmitMessage() {
         setMessages([...(rootMessages || []), latestMessage]);
       }
 
-      const textWithWs = preparePicoSubmitText({
-        text: data.text,
-        conversation,
-        user,
-      });
+      let textWithWs: string;
+      try {
+        textWithWs = preparePicoSubmitText({ text: data.text, conversation, user });
+      } catch {
+        // Browser storage could not be read: say so and keep the text for a resend (#1799).
+        window.alert('项目指令没读出来（浏览器存储不可用），这条没发出去，可调整浏览器设置后重发。');
+        return false;
+      }
       const submitted = ask(
         {
           text: textWithWs,
