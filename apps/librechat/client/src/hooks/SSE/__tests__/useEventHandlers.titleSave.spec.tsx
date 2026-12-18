@@ -16,14 +16,18 @@ jest.mock('~/hooks/AuthContext', () => ({ useAuthContext: () => ({ isAuthenticat
 jest.mock('~/Providers', () => ({ useLiveAnnouncer: () => ({ announcePolite: jest.fn() }) }));
 
 /** First-turn title write-back (#1799): written once per chat (the resumable stream may
- *  write it before created); a failed write rolls the local name back and says so. */
+ *  write it before created); a failed write rolls the local name back and says so, unless
+ *  the chat got another name meanwhile. */
 describe('first-turn title write-back', () => {
   const conversationId = 'c-title';
   const sidebar = [QueryKeys.allConversations];
+  const cached = [QueryKeys.conversation, conversationId];
 
   const runCreated = async ({ early = false } = {}) => {
     const client = new QueryClient();
     client.setQueryData(sidebar, { pages: [{ conversations: [] }], pageParams: [] });
+    // The resumable stream caches the chat with the snippet title as soon as it exists.
+    client.setQueryData(cached, { conversationId, title: '写课时计划' });
     const submission = {
       conversation: { conversationId: null, endpoint: 'openAI' },
       endpointOption: { endpoint: 'openAI' },
@@ -68,7 +72,8 @@ describe('first-turn title write-back', () => {
     });
     const sidebarTitle = () =>
       findConversationInInfinite(client.getQueryData(sidebar), conversationId)?.title;
-    return { state, sidebarTitle };
+    const cachedTitle = () => client.getQueryData<TConversation>(cached)?.title;
+    return { state, sidebarTitle, cachedTitle, client };
   };
 
   const updates = (post: jest.SpyInstance) =>
@@ -99,7 +104,7 @@ describe('first-turn title write-back', () => {
 
   it('rolls the local title back to unnamed and says so when the write fails', async () => {
     const post = jest.spyOn(request, 'post').mockRejectedValue(new Error('502 Bad Gateway'));
-    const { state, sidebarTitle } = await runCreated();
+    const { state, sidebarTitle, cachedTitle } = await runCreated();
     await waitFor(() =>
       expect(mockShowToast).toHaveBeenCalledWith({
         message: '对话标题没存上，已改回未命名，可点标题重新命名',
@@ -109,5 +114,28 @@ describe('first-turn title write-back', () => {
     expect(updates(post)).toHaveLength(1);
     expect(sidebarTitle()).toBe('New Chat');
     expect(state.conversation.title).toBe('New Chat');
+    // The next turn reads its title from this cache: it must not bring the snippet back.
+    expect(cachedTitle()).toBe('New Chat');
+  });
+
+  it('keeps a name given while the write was pending and says nothing when it then fails', async () => {
+    let fail: (error: Error) => void = () => undefined;
+    const post = jest
+      .spyOn(request, 'post')
+      .mockImplementation(() => new Promise((_resolve, reject) => (fail = reject)));
+    const { state, sidebarTitle, cachedTitle, client } = await runCreated();
+    await waitFor(() => expect(updates(post)).toHaveLength(1));
+    const renamed = <C extends object>(c: C) => ({ ...c, title: '三班课时计划' });
+    client.setQueryData(cached, renamed);
+    client.setQueryData(sidebar, (data: { pages: { conversations: TConversation[] }[] }) => ({
+      ...data,
+      pages: data.pages.map((page) => ({ ...page, conversations: page.conversations.map(renamed) })),
+    }));
+    state.conversation = renamed(state.conversation);
+    await act(async () => fail(new Error('502 Bad Gateway')));
+    expect(sidebarTitle()).toBe('三班课时计划');
+    expect(cachedTitle()).toBe('三班课时计划');
+    expect(state.conversation.title).toBe('三班课时计划');
+    expect(mockShowToast).not.toHaveBeenCalled();
   });
 });

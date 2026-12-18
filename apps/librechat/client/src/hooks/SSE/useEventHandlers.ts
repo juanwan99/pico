@@ -312,7 +312,8 @@ export default function useEventHandlers({
 
   /** The first-turn title is written back once per chat (the resumable stream writes it as
    *  soon as the chat exists, since a deduped retry only gets sync); if that fails, show what
-   *  the server keeps (unnamed) instead of a name that is gone after a refresh (#1799). */
+   *  the server keeps (unnamed) instead of a name that is gone after a refresh (#1799).
+   *  A name given since then (renamed, or a server title) is left as it is. */
   const titleWrites = useRef(new Set<string>());
   const saveFirstTurnTitle = useCallback(
     (conversationId: string | null | undefined, title: string | null | undefined) => {
@@ -325,16 +326,25 @@ export default function useEventHandlers({
       }
       titleWrites.current.add(conversationId);
       write.catch(() => {
-        titleWrites.current.delete(conversationId);
-        const unnamed = <C extends { title?: string | null }>(c: C): C => ({
-          ...c,
-          title: 'New Chat',
-        });
+        let shown = false;
+        const unnamed = <C extends { title?: string | null }>(c: C): C => {
+          if (c.title !== title) {
+            return c;
+          }
+          shown = true;
+          return { ...c, title: 'New Chat' };
+        };
+        queryClient.setQueryData<TConversation>(
+          [QueryKeys.conversation, conversationId],
+          (convo) => convo && unnamed(convo),
+        );
         updateConvoInAllQueries(queryClient, conversationId, unnamed);
         setConversation?.((prev) =>
           prev?.conversationId === conversationId ? unnamed(prev) : prev,
         );
-        showToast({ message: '对话标题没存上，已改回未命名，可点标题重新命名', status: 'error' });
+        if (shown) {
+          showToast({ message: '对话标题没存上，已改回未命名，可点标题重新命名', status: 'error' });
+        }
       });
     },
     [queryClient, setConversation, showToast],
