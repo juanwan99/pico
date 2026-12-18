@@ -27,8 +27,10 @@ async function approve(env: any, user: any, pick: any) {
   const relay = new URL(query.get('mcpRelayUrl')!);
   expect(relay.origin).toBe(env.origin.replace('https:', 'wss:'));
   if (env.capture) await page.screenshot({ path: test.info().outputPath('02-picker.png'), fullPage: true });
+  const ticket = relay.searchParams.get('ticket')!;
   await user.allow(page, pick);
-  const browser = await chromium.connectOverCDP(env.prefix.replace('http:', 'ws:') + '/client?ticket=' + relay.searchParams.get('ticket'));
+  await expect.poll(() => env.sockets.has(ticket)).toBe(true);
+  const browser = await chromium.connectOverCDP(env.prefix.replace('http:', 'ws:') + '/client?ticket=' + ticket);
   expect(env.state.method).toBe('POST');
   expect(env.state.cookies).toContain('session=teacher');
   return browser;
