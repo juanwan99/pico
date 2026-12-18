@@ -629,6 +629,32 @@ describe('usePicoChatViewState', () => {
     expect(result.current.showResultPanel).toBe(false);
   });
 
+  it('keeps files from an open-pane turn closed after a plain follow-up, reopens on a new one', () => {
+    const page = { id: 'art-1', kind: 'doc', title: '网页截图.png' } as PicoArtifact;
+    mockLedger = ledger({ artifacts: [page] });
+    const ask = baseArgs({ messagesTree: [userText('打开浏览器')] });
+    const { result, rerender } = renderHook(
+      ({ value }) => usePicoChatViewState(value),
+      { initialProps: { value: ask } },
+    );
+    expect(result.current.resultOpen).toBe(true);
+
+    act(() => result.current.setResultOpen(false));
+    const fresh = { id: 'art-2', kind: 'doc', title: '摘录.docx' } as PicoArtifact;
+    mockLedger = ledger({ artifacts: [{ ...page }, fresh] });
+    rerender({ value: ask });
+    expect(result.current.resultOpen).toBe(true);
+
+    act(() => result.current.setResultOpen(false));
+    const reply = { messageId: 'a1', conversationId: CONVO_ID, isCreatedByUser: false, text: '好' };
+    const thanks = { ...userText('谢谢'), messageId: 'u2' } as TMessage;
+    mockLedger = ledger({ artifacts: [{ ...page }, { ...fresh }] });
+    rerender({
+      value: baseArgs({ messagesTree: [userText('打开浏览器'), reply as TMessage, thanks] }),
+    });
+    expect(result.current.resultOpen).toBe(false);
+  });
+
   it('opens once per open-pane request and keeps a manual close on later polls', () => {
     mockLedger = ledger();
     const ask = baseArgs({ messagesTree: [userText('打开浏览器')] });

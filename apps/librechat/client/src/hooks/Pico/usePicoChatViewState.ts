@@ -226,14 +226,16 @@ export function usePicoChatViewState({
         (event) => event.run_id === runId && (lastSeq != null ? event.seq > lastSeq : newRun),
       );
     }
-    if (openPaneIntent || compactOpen) {
+    if (compactOpen) {
       return;
     }
     const files = artifacts.filter(
       (item) => !(item.kind === 'doc' && (item.title || '').trim() === '回复摘要'),
     );
     const session = collectPicoSandboxSession(events);
-    if (compactResult) {
+    // An open-pane turn records what it shows, so a plain follow-up after a
+    // manual close does not bring the same files back (#1798).
+    if (compactResult && !openPaneIntent) {
       if (resultScope.switched && (files.length || session)) {
         seen.pending ??= { fileIds: new Set() };
         for (const file of files) {
