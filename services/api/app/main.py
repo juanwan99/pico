@@ -2299,6 +2299,7 @@ async def cancel_task_active_runs(
 
 
 class AskAnswerBody(BaseModel):
+    event_id: str | None = None
     answer: str = Field(min_length=1, max_length=400)
 
 
@@ -2309,17 +2310,49 @@ async def answer_ask_user(
     principal: Principal = Depends(require_scope("ai:run")),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    from pico_orchestrator.ask_user import answer as resolve_ask
-    from pico_orchestrator.ask_user import pending as pending_ask
+    from pico_orchestrator import ask_user
 
     run = await run_service.get_run_for_principal(session, run_id, principal)
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
-    if not pending_ask(run_id):
+    if run.status in ("succeeded", "failed", "cancelled"):
+        raise HTTPException(status_code=409, detail="任务已结束，请在对话里直接说")
+    answer = body.answer.strip()
+    if not answer:
         raise HTTPException(status_code=409, detail="no pending question")
-    if not resolve_ask(run_id, body.answer):
+
+    def answer_waiting() -> dict:
+        if not ask_user.answer(run_id, answer):
+            raise HTTPException(status_code=409, detail="这问已经答过了")
+        return {"ok": True, "run_id": run_id}
+
+    async def current_question():
+        events = await run_service.list_events(session, run_id)
+        for begin, end in ask_user.questions(events):
+            if body.event_id is not None and body.event_id != begin.id:
+                raise HTTPException(status_code=409, detail="这问已经答过了")
+            if end is not None and end.get("pending") is not True:
+                raise HTTPException(status_code=409, detail="这问已经答过了")
+            return begin, end
         raise HTTPException(status_code=409, detail="no pending question")
-    return {"ok": True, "run_id": run_id}
+
+    waiting = ask_user.pending(run_id)
+    if waiting is not None:
+        # Older mobile clients submit only the answer.
+        if body.event_id is None:
+            return answer_waiting()
+        # Never hold the receipt lock across a live lookup. If the wait expires
+        # during the read, join the timeout writer below and recheck the same ID.
+        _, end = await current_question()
+        if waiting is ask_user.pending(run_id) and end is None:
+            return answer_waiting()
+
+    async with ask_user.late_sink(run_id) as send:
+        begin, end = await current_question()
+        if ask_user.pending(run_id) is None and end and send is not None:
+            await send(begin, answer)
+            return {"ok": True, "run_id": run_id, "late": True}
+    raise HTTPException(status_code=409, detail="no pending question")
 
 
 @app.post("/v1/runs/{run_id}/retry")

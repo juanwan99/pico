@@ -17,32 +17,84 @@ import {
 const homeInput = '#pico-wb-home-input';
 const prompt = '请按顺序写出十二生肖，用顿号分隔，只写名称。';
 export const uploadName = 'workbench.log';
-const routesDir = path.join(ROOT, 'apps/librechat/client/src/routes');
-const routeFile = name => readFileSync(path.join(routesDir, name), 'utf8');
+const clientDir = path.join(ROOT, 'apps/librechat/client/src');
+const routeFile = name => readFileSync(path.join(clientDir, 'routes', name), 'utf8');
 
-// Match only teacher pages with a visible, page-specific landmark.
-const landmarks = {
+// Upstream teacher pages under the root route, each with a visible, page-specific landmark.
+const upstreamLandmarks = {
   loadChatRoute: homeInput,
   loadSearch: '[data-testid="search-idle-hint"]',
   loadProjectsView: '[data-testid="projects-view"] h1',
+};
+
+// WorkbenchShell.tsx:47-51: title h1 and subtitle p in the shell header.
+const shell = '[data-testid="workbench-shell"] ';
+const shellText = (tag, text) => shell + tag + ':text-is(' + JSON.stringify(text) + ')';
+
+// Every lazy route in picoRoutes.tsx needs one; an array passes only when every part is visible.
+export const landmarks = {
   loadAssistantPage: 'header h1:text-is("助理")',
   loadCapabilityHub: 'header h1:text-is("技能与连接器")',
+  // ConnectorDetailPage.tsx:89 titles the shell with the connector name; resolveLink fills it in.
+  loadConnectorDetail: ({ name }) => [shellText('header h1', name), shellText('header p', '连接器')],
+  // SkillsView.tsx:60-71 without :skillId; zh-Hans com_ui_skill_no_selection.
+  loadSkillsView: 'p:text-is("选择一个技能")',
   loadAutomationPage: 'h1:text-is("自动化")',
   loadMoreHub: 'header h1:text-is("更多")',
+  // GatewayAdminPage.tsx:283-288: what a teacher sees, never the owner panel.
+  loadGatewayAdmin: [shellText('header h1', '网关管理'), shellText('p', '这页只给所有者，老师账号看不见内容。')],
   loadFilesHub: '[data-testid="sidebar-files-directory"]',
   loadWorkspaceHub: 'header h1:text-is("空间")',
 };
 
-export function deepLinks(index = routeFile('index.tsx'), pico = routeFile('picoRoutes.tsx')) {
+const linksIn = (source, marks) => Array.from(source.matchAll(/path:\s*['"]([^'"]+)['"],\s*lazy:\s*(\w+)/g))
+  .filter(([, , loader]) => marks[loader])
+  .map(([, route, loader]) => ({
+    path: '/' + route.replace(':conversationId?', 'new'), selector: marks[loader], loader,
+  }));
+
+function splitRoutes(index, pico) {
   const root = index.split('lazy: loadRoot,')[1] ?? '';
-  const source = root.replace('...picoWorkbenchRoutes', pico);
-  const links = [];
-  for (const [, route, loader] of source.matchAll(/path:\s*['"]([^'"]+)['"],\s*lazy:\s*(\w+)/g)) {
-    if (landmarks[loader]) {
-      links.push({ path: '/' + route.replace(':conversationId?', 'new'), selector: landmarks[loader] });
-    }
+  const mounted = root.includes('...picoWorkbenchRoutes');
+  return { upstream: root.replace('...picoWorkbenchRoutes', ''), workbench: mounted ? linksIn(pico, landmarks) : [] };
+}
+
+export function deepLinks(index = routeFile('index.tsx'), pico = routeFile('picoRoutes.tsx')) {
+  const { upstream, workbench } = splitRoutes(index, pico);
+  return [...linksIn(upstream, upstreamLandmarks), ...workbench];
+}
+
+// Each lazy route in picoRoutes.tsx that produced no deep link, one route at a time.
+export function missingLandmarks(index = routeFile('index.tsx'), pico = routeFile('picoRoutes.tsx')) {
+  const linked = splitRoutes(index, pico).workbench.map(link => link.loader);
+  return Array.from(pico.matchAll(/\blazy:\s*(\w+)/g), ([, loader]) => loader).filter(loader => {
+    const at = linked.indexOf(loader);
+    if (at >= 0) linked.splice(at, 1);
+    return at < 0;
+  });
+}
+
+// The connectors tab has no list API: CapabilityHubPage.tsx:25 renders this constant for every school.
+export function connectorList(source = readFileSync(
+  path.join(clientDir, 'components/Workbench/CapabilityHubPage.tsx'), 'utf8')) {
+  const list = source.split('const CONNECTORS = [')[1]?.split('\n];')[0] ?? '';
+  return Array.from(list.matchAll(/\bid:\s*'([^']+)',\s*name:\s*'([^']+)'/g), ([, id, name]) => ({ id, name }));
+}
+
+export const noConnector = '演练校没有连接器，无法覆盖详情页';
+
+export function resolveLink(link, connectors, row = {}) {
+  if (!link.path.includes(':connectorId')) return link;
+  const [connector] = connectors;
+  if (!connector) {
+    row.reason = noConnector;
+    assert.fail(noConnector);
   }
-  return links;
+  return {
+    ...link,
+    path: link.path.replace(':connectorId', encodeURIComponent(connector.id)),
+    selector: link.selector(connector),
+  };
 }
 
 export function checkRoute(expected, actual, visible) {
@@ -232,13 +284,18 @@ export async function runChecks(actions, capture, cleanup, errors = []) {
 }
 
 export function prepareCleanup(page, base, token, ids) {
+  return prepareCleanupWith(page, base, token, ids, deleteCreated);
+}
+
+// Share the existing cleanup session with checks that create projects instead of chats.
+export function prepareCleanupWith(page, base, token, ids, remove) {
   const initial = 'Bearer ' + token;
   const headers = { authorization: initial };
   const auth = createAuthSync(page, base, headers);
   return async () => {
     try {
       if (ids.size) await auth.refreshHeaders(initial);
-      await deleteCreated(page.request, base, headers, ids);
+      await remove(page.request, base, headers, ids);
     } finally {
       auth.dispose();
     }
@@ -378,20 +435,26 @@ export async function projects(page, row, capture) {
 }
 
 export async function waitForRoute(page, base, link) {
-  const landmark = page.locator(link.selector);
-  await landmark.or(page.getByTestId('login-button')).first().waitFor();
+  const marks = [link.selector].flat().map(selector => page.locator(selector));
+  const [landmark] = marks;
+  for (const mark of marks) await mark.or(page.getByTestId('login-button')).first().waitFor();
   if (link.path === '/more/files' && await landmark.isVisible()) {
     await page.waitForURL(base + '/c/new');
     await landmark.waitFor();
   }
+  const visible = (await Promise.all(marks.map(mark => mark.isVisible()))).every(Boolean);
   const url = new URL(page.url());
-  assert.ok(url.origin === base && checkRoute(link.path, url.pathname, await landmark.isVisible()));
+  assert.ok(url.origin === base && checkRoute(link.path, url.pathname, visible));
 }
 
 async function routes(page, base, row, capture) {
   row.links = [];
-  for (const link of deepLinks()) {
+  const connectors = connectorList();
+  for (const template of deepLinks()) {
     const result = await record('route-' + (row.links.length + 1), async item => {
+      item.path = template.path;
+      item.step = 'resolve';
+      const link = resolveLink(template, connectors, item);
       item.path = link.path;
       item.step = 'navigate';
       await gotoRetry(page, base + link.path);
@@ -403,7 +466,8 @@ async function routes(page, base, row, capture) {
     }, capture);
     row.links.push(result);
   }
-  assert.ok(new Set(row.links.map(item => item.path)).size >= 9);
+  row.missing = missingLandmarks();
+  assert.deepEqual(row.missing, []);
   assert.ok(row.links.some(item => item.computed));
   assert.ok(row.links.every(item => item.status === 'PASS'));
 }

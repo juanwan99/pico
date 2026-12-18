@@ -473,7 +473,8 @@ function describeSearchOrTool(event: PicoRunEvent): string | null {
     return '在等你选';
   }
   if (event.type === 'ui.prompt.end') {
-    return '已选';
+    const text = event.payload?.text;
+    return typeof text === 'string' && text.trim() ? text.trim() : '已选';
   }
   return null;
 }
