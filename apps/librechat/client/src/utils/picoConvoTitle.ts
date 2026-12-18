@@ -34,18 +34,18 @@ export function titleFromFirstMessage(text: string, maxLen = 36): string {
   return `${cleaned.slice(0, maxLen).trim()}…`;
 }
 
-export function persistFirstMessageTitle({
+/** Snippet title for an unnamed real conversation's first turn (local only;
+ *  useEventHandlers' saveFirstTurnTitle writes it back once and reports a failure, #1799). */
+export function firstMessageTitle({
   conversationId,
   currentTitle,
   firstMessage,
   isTemporary,
-  updateTitle,
 }: {
   conversationId?: string | null;
   currentTitle?: string | null;
   firstMessage?: string | null;
   isTemporary?: boolean;
-  updateTitle: (conversationId: string, title: string) => Promise<unknown> | unknown;
 }): string | null {
   if (isTemporary) {
     return null;
@@ -56,14 +56,7 @@ export function persistFirstMessageTitle({
   if (!isUnnamedConvoTitle(currentTitle)) {
     return null;
   }
-  const title = titleFromFirstMessage(firstMessage ?? '');
-  if (!title) {
-    return null;
-  }
-  void Promise.resolve(updateTitle(conversationId, title)).catch(() => {
-    /* keep the local snippet even if persist lags */
-  });
-  return title;
+  return titleFromFirstMessage(firstMessage ?? '') || null;
 }
 
 export function resolveFirstTurnTitle({
@@ -85,15 +78,11 @@ export function resolveFirstTurnTitle({
 export function persistConvoTitle(
   conversationId: string | null | undefined,
   title: string | null | undefined,
-): void {
+): Promise<unknown> | null {
   if (!conversationId || conversationId === Constants.NEW_CONVO || !hasRealConvoTitle(title)) {
-    return;
+    return null;
   }
-  void dataService
-    .updateConversation({ conversationId, title })
-    .catch(() => {
-      /* local snippet still shows */
-    });
+  return dataService.updateConversation({ conversationId, title });
 }
 
 type OptimisticConvo = {
@@ -114,12 +103,11 @@ export function backfillOptimisticConvoTitle<C extends OptimisticConvo>({
   isTemporary?: boolean;
   setConversation?: (updater: (prev: C | null) => C | null) => void;
 }): string | null {
-  const named = persistFirstMessageTitle({
+  const named = firstMessageTitle({
     conversationId,
     currentTitle: optimisticConversation.title,
     firstMessage,
     isTemporary,
-    updateTitle: (id, title) => dataService.updateConversation({ conversationId: id, title }),
   });
   if (!named) {
     return null;

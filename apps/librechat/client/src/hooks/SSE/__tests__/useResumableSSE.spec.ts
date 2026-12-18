@@ -139,6 +139,7 @@ const mockFinalHandler = jest.fn();
 const mockCreatedHandler = jest.fn();
 const mockStepHandler = jest.fn();
 const mockTitleHandler = jest.fn();
+const mockSaveFirstTurnTitle = jest.fn();
 const mockSetIsSubmitting = jest.fn();
 const mockClearStepMaps = jest.fn();
 
@@ -154,6 +155,7 @@ jest.mock('~/hooks/SSE/useEventHandlers', () => {
       attachmentHandler: jest.fn(),
       stepHandler: mockStepHandler,
       titleHandler: mockTitleHandler,
+      saveFirstTurnTitle: mockSaveFirstTurnTitle,
       contentHandler: jest.fn(),
       resetContentHandler: jest.fn(),
       syncStepMessage: jest.fn(),
@@ -427,6 +429,29 @@ describe('useResumableSSE', () => {
       pageParams: [],
     });
     expect(result.pages[0].conversations).toEqual([{ conversationId: 'other' }]);
+    unmount();
+  });
+
+  it('writes the first-turn title back as soon as a deduped start resumes (#1799)', async () => {
+    // A deduped start only gets sync, never created, so the write cannot wait for created.
+    (request.post as jest.Mock).mockResolvedValue({ streamId: 'stream-123', status: 'resumed' });
+    const submission = buildSubmission({
+      conversation: {},
+      userMessage: {
+        messageId: 'msg-1',
+        conversationId: null,
+        text: '写课时计划',
+        isCreatedByUser: true,
+        sender: 'User',
+        parentMessageId: Constants.NO_PARENT,
+      },
+    });
+    mockSaveFirstTurnTitle.mockClear();
+    const { unmount } = renderHook(() => useResumableSSE(submission, buildChatHelpers()));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockSaveFirstTurnTitle).toHaveBeenCalledWith('stream-123', '写课时计划');
     unmount();
   });
 

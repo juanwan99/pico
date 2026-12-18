@@ -3,6 +3,7 @@ import { v4 } from 'uuid';
 import { useQueryClient } from '@tanstack/react-query';
 import { useSetRecoilState, useRecoilCallback } from 'recoil';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
+import { useToastContext } from '@librechat/client';
 import {
   QueryKeys,
   Constants,
@@ -307,6 +308,50 @@ export default function useEventHandlers({
   const setAbortScroll = useSetRecoilState(store.abortScroll);
   const navigate = useNavigate();
   const location = useLocation();
+  const { showToast } = useToastContext();
+
+  /** The first-turn title is written back once per chat (the resumable stream writes it as
+   *  soon as the chat exists, since a deduped retry only gets sync); if that fails, show what
+   *  the server keeps (unnamed) instead of a name that is gone after a refresh (#1799).
+   *  A name given since then (renamed, or a server title) is left as it is. A chat whose
+   *  write failed stays unnamed: created / sync must not derive the snippet again. */
+  const titleWrites = useRef(new Set<string>());
+  const titleFailed = useRef(new Set<string>());
+  const saveFirstTurnTitle = useCallback(
+    (conversationId: string | null | undefined, title: string | null | undefined) => {
+      if (!conversationId || titleWrites.current.has(conversationId)) {
+        return;
+      }
+      const write = persistConvoTitle(conversationId, title);
+      if (!write) {
+        return;
+      }
+      titleWrites.current.add(conversationId);
+      write.catch(() => {
+        titleFailed.current.add(conversationId);
+        let shown = false;
+        const unnamed = <C extends { title?: string | null }>(c: C): C => {
+          if (c.title !== title) {
+            return c;
+          }
+          shown = true;
+          return { ...c, title: 'New Chat' };
+        };
+        queryClient.setQueryData<TConversation>(
+          [QueryKeys.conversation, conversationId],
+          (convo) => convo && unnamed(convo),
+        );
+        updateConvoInAllQueries(queryClient, conversationId, unnamed);
+        setConversation?.((prev) =>
+          prev?.conversationId === conversationId ? unnamed(prev) : prev,
+        );
+        if (shown) {
+          showToast({ message: '对话标题没存上，已改回未命名，可点标题重新命名', status: 'error' });
+        }
+      });
+    },
+    [queryClient, setConversation, showToast],
+  );
 
   /** Re-queue the turn's quoted excerpts when an early abort restores the draft,
    *  so retrying the restored message still sends the references — the pending
@@ -497,7 +542,7 @@ export default function useEventHandlers({
             queryClient,
             conversationId,
             currentTitle: prevState?.title,
-            firstMessage: requestMessage.text,
+            firstMessage: titleFailed.current.has(conversationId ?? '') ? null : requestMessage.text,
           });
           update = tConvoUpdateSchema.parse({
             ...prevState,
@@ -511,7 +556,7 @@ export default function useEventHandlers({
 
         if (requestMessage.parentMessageId === Constants.NO_PARENT) {
           upsertConvoInAllQueries(queryClient, update);
-          persistConvoTitle(update.conversationId, update.title);
+          saveFirstTurnTitle(update.conversationId, update.title);
         } else {
           updateConvoInAllQueries(queryClient, update.conversationId!, (_c) => update, true);
         }
@@ -533,7 +578,15 @@ export default function useEventHandlers({
 
       setShowStopButton(true);
     },
-    [queryClient, setMessages, isAddedRequest, announcePolite, setConversation, setShowStopButton],
+    [
+      queryClient,
+      setMessages,
+      isAddedRequest,
+      announcePolite,
+      setConversation,
+      setShowStopButton,
+      saveFirstTurnTitle,
+    ],
   );
 
   const focusRegeneratedResponse = useFocusRegeneratedResponse();
@@ -581,7 +634,7 @@ export default function useEventHandlers({
             queryClient,
             conversationId,
             currentTitle: prevState?.title,
-            firstMessage: userMessage.text,
+            firstMessage: titleFailed.current.has(conversationId ?? '') ? null : userMessage.text,
           });
           update = tConvoUpdateSchema.parse({
             ...prevState,
@@ -594,7 +647,7 @@ export default function useEventHandlers({
         if (!isTemporary) {
           if (parentMessageId === Constants.NO_PARENT) {
             upsertConvoInAllQueries(queryClient, update);
-            persistConvoTitle(update.conversationId, update.title);
+            saveFirstTurnTitle(update.conversationId, update.title);
           } else {
             updateConvoInAllQueries(queryClient, update.conversationId!, (_c) => update, true);
           }
@@ -634,6 +687,7 @@ export default function useEventHandlers({
       setConversation,
       applyAgentTemplate,
       focusRegeneratedResponse,
+      saveFirstTurnTitle,
     ],
   );
 
@@ -1157,5 +1211,6 @@ export default function useEventHandlers({
     attachmentHandler,
     abortConversation,
     resetContentHandler,
+    saveFirstTurnTitle,
   };
 }

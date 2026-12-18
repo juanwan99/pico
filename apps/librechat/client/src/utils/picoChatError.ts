@@ -42,11 +42,25 @@ export function humanizeChatErrorText(raw: string): string {
   return `未能完成：${text.length > 160 ? `${text.slice(0, 160)}…` : text}`;
 }
 
-/** JSON without a known provider code — humanize message/info/error fields (#1627). */
+function errorDescription(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (value && typeof value === 'object' && typeof (value as { message?: unknown }).message === 'string') {
+    return (value as { message: string }).message;
+  }
+  return '';
+}
+
+/** JSON without a known provider code — humanize message/info/error fields (#1627, #1799). */
 export function humanizeUnknownJsonError(
   json: { message?: unknown; info?: unknown; error?: unknown },
   rawText: string,
 ): string {
-  const blob = [json.message, json.info, json.error, rawText].filter(Boolean).join(' ');
-  return humanizeChatErrorText(String(blob));
+  const parts = [...new Set([json.message, json.info, json.error].map(errorDescription))].filter(
+    Boolean,
+  );
+  const text = parts.length ? parts.join(' ') : rawText;
+  // Long descriptions are cut, not swapped for the generic copy.
+  return humanizeChatErrorText(text.length > 200 ? `${text.slice(0, 199)}…` : text);
 }
