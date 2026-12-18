@@ -16,7 +16,7 @@ async function pick(page, name, text) {
   await chooser.setFiles({ name, mimeType: 'text/plain', buffer: Buffer.from(text) });
 }
 
-async function upload(page, url, name, uploads) {
+export async function upload(page, url, name, uploads) {
   const [request] = await Promise.all([
     page.waitForRequest(req => req.url() === url && req.method() === 'POST'),
     pick(page, name, 'Pico'),
@@ -56,26 +56,10 @@ async function removeUpload(page, url, authorization, { file_id, filepath, sourc
   await checkRemoval(file_id, removed);
 }
 
-export async function checkComposer(page, base, capture, errors, token) {
-  const home = page.locator('#pico-wb-home-input');
-  await home.waitFor();
-  const stored = () => page.evaluate(() => localStorage.getItem('pico:modelMode'));
-  const initial = await stored();
-  const plan = page.getByTestId('composer-plan-toggle');
-  const pressed = button => button.getAttribute('aria-pressed');
-  const items = page.getByTestId('sidebar-task-history').getByTestId('convo-item');
-  const statusFor = watchStatuses(page, base);
-  const filesUrl = base + '/api/files';
-  const uploads = new Map();
-  const authorization = 'Bearer ' + token;
-  const get = async url => {
-    const response = await page.request.get(url, { headers: { authorization } });
-    assert.ok(response.ok());
-    return response.json();
-  };
-  // LibreChat stores the browser's file_id as temp_file_id. Track the request
-  // before sending, even if the connection drops after the server saves it.
-  await page.route(filesUrl, async route => {
+// LibreChat stores the browser's file_id as temp_file_id. Track the request
+// before sending, even if the connection drops after the server saves it.
+export function trackUploads(page, filesUrl, uploads) {
+  return page.route(filesUrl, async route => {
     const request = route.request();
     if (request.method() !== 'POST') return route.continue();
     const headers = { 'content-type': request.headers()['content-type'] };
@@ -91,6 +75,41 @@ export async function checkComposer(page, base, capture, errors, token) {
     }
     await route.fulfill({ response: entry.response });
   });
+}
+
+export async function removeUploads(page, filesUrl, authorization, uploads) {
+  if (!uploads.size) return;
+  const get = async url => {
+    const response = await page.request.get(url, { headers: { authorization } });
+    assert.ok(response.ok());
+    return response.json();
+  };
+  // A navigation can already have removed some chips and their files.
+  const entries = [...uploads.values()];
+  const tempIds = new Set(entries.map(({ form }) => form.get('file_id')));
+  const ids = new Set(entries.map(entry => entry.fileId).filter(Boolean));
+  const ours = file => ids.has(file.file_id) || tempIds.has(file.temp_file_id);
+  const files = (await get(filesUrl)).filter(ours);
+  for (const file of files) ids.add(file.file_id);
+  const results = await Promise.allSettled(files.map(file =>
+    removeUpload(page, filesUrl, authorization, file)));
+  // The DELETE route can return success even when storage deletion failed.
+  assert.ok(!(await get(filesUrl)).some(ours));
+  assert.ok(results.every(result => result.status === 'fulfilled'));
+}
+
+export async function checkComposer(page, base, capture, errors, token) {
+  const home = page.locator('#pico-wb-home-input');
+  await home.waitFor();
+  const stored = () => page.evaluate(() => localStorage.getItem('pico:modelMode'));
+  const initial = await stored();
+  const plan = page.getByTestId('composer-plan-toggle');
+  const pressed = button => button.getAttribute('aria-pressed');
+  const items = page.getByTestId('sidebar-task-history').getByTestId('convo-item');
+  const statusFor = watchStatuses(page, base);
+  const filesUrl = base + '/api/files';
+  const uploads = new Map();
+  await trackUploads(page, filesUrl, uploads);
 
   return runChecks({
     async empty(row) {
@@ -164,19 +183,7 @@ export async function checkComposer(page, base, capture, errors, token) {
     },
   }, capture, async () => {
     try {
-      if (!uploads.size) return;
-      // A navigation can already have removed some chips and their files.
-      const entries = [...uploads.values()];
-      const tempIds = new Set(entries.map(({ form }) => form.get('file_id')));
-      const ids = new Set(entries.map(entry => entry.fileId).filter(Boolean));
-      const ours = file => ids.has(file.file_id) || tempIds.has(file.temp_file_id);
-      const files = (await get(filesUrl)).filter(ours);
-      for (const file of files) ids.add(file.file_id);
-      const results = await Promise.allSettled(files.map(file =>
-        removeUpload(page, filesUrl, authorization, file)));
-      // The DELETE route can return success even when storage deletion failed.
-      assert.ok(!(await get(filesUrl)).some(ours));
-      assert.ok(results.every(result => result.status === 'fulfilled'));
+      await removeUploads(page, filesUrl, 'Bearer ' + token, uploads);
     } finally {
       await page.evaluate(value => {
         if (value == null) localStorage.removeItem('pico:modelMode');
