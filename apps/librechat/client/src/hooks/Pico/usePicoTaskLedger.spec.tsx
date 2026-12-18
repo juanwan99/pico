@@ -742,6 +742,128 @@ describe('usePicoTaskLedger', () => {
     }
   });
 
+  describe('polling on a slow network (#1792)', () => {
+    const later = <T,>(value: T, ms = 800) => {
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      return new Promise<T>((resolve) =>
+        setTimeout(() => {
+          inFlight -= 1;
+          resolve(value);
+        }, ms),
+      );
+    };
+    let inFlight = 0;
+    let peak = 0;
+    const step = async (ms: number) => {
+      for (let waited = 0; waited < ms; waited += 100) {
+        await act(async () => {
+          jest.advanceTimersByTime(100);
+        });
+      }
+    };
+    const event = {
+      id: 'event-slow',
+      run_id: 'run-slow',
+      seq: 1,
+      type: 'ui.prompt.end',
+      payload: { pending: true },
+    };
+
+    beforeEach(() => {
+      jest.useFakeTimers();
+      inFlight = 0;
+      peak = 0;
+      mockedListTasks.mockImplementation((conversationId?: string) =>
+        later({
+          tasks:
+            conversationId === 'conversation-slow' ? [{ id: 'task-slow', title: '慢网任务' }] : [],
+        }),
+      );
+      mockedListRuns.mockImplementation(() =>
+        later({ runs: [{ id: 'run-slow', task_id: 'task-slow', status: 'running' }] }),
+      );
+      mockedGetTask.mockImplementation(() =>
+        later({ task: { id: 'task-slow', title: '慢网任务' }, artifacts: [] }),
+      );
+      mockedListConvoArts.mockImplementation(() => later({ artifacts: [] }));
+      mockedListEvents.mockResolvedValue({ events: [event] });
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    it('reads run events even when one poll round outlasts the poll interval', async () => {
+      const { result, unmount } = renderHook(() => usePicoTaskLedger('conversation-slow', false));
+      try {
+        await step(4000);
+        expect(mockedListEvents).toHaveBeenCalledWith('run-slow');
+        expect(result.current.events).toEqual([event]);
+        expect(result.current.eventsStatus).toBe('loaded');
+      } finally {
+        unmount();
+      }
+    });
+
+    it('keeps one poll round in flight at a time and keeps polling after it lands', async () => {
+      const { result, unmount } = renderHook(() => usePicoTaskLedger('conversation-slow', false));
+      try {
+        await step(12000);
+        expect(peak).toBe(1);
+        expect(mockedListEvents.mock.calls.length).toBeGreaterThanOrEqual(2);
+        expect(result.current.run?.status).toBe('running');
+      } finally {
+        unmount();
+      }
+    });
+
+    it('drops an in-flight snapshot taken before the teacher reran the run', async () => {
+      const failed = { id: 'run-failed', task_id: 'task-slow', status: 'failed' };
+      const retry = { id: 'run-retry', task_id: 'task-slow', status: 'queued' };
+      mockedListRuns.mockImplementation(() => later({ runs: [failed] }));
+      mockedRetryRun.mockResolvedValue({ run: retry, retried_from_run_id: failed.id });
+      const seen: Array<string | undefined> = [];
+      const { result, unmount } = renderHook(() => {
+        const ledger = usePicoTaskLedger('conversation-slow', false);
+        seen.push(ledger.run?.id);
+        return ledger;
+      });
+      try {
+        await step(40000);
+        expect(result.current.run?.id).toBe(failed.id);
+        act(() => result.current.refresh());
+        await step(2000);
+        mockedListRuns.mockImplementation(() => later({ runs: [retry, failed] }));
+        seen.length = 0;
+        await act(async () => result.current.rerunFailedRun());
+        await step(8000);
+        expect(seen[0]).toBe(retry.id);
+        expect(seen).not.toContain(failed.id);
+        expect(result.current.run?.id).toBe(retry.id);
+      } finally {
+        unmount();
+      }
+    });
+
+    it('drops the in-flight round when the teacher switches conversation', async () => {
+      const { result, rerender, unmount } = renderHook(
+        ({ conversationId }) => usePicoTaskLedger(conversationId, false),
+        { initialProps: { conversationId: 'conversation-slow' } },
+      );
+      try {
+        await step(1200);
+        rerender({ conversationId: 'conversation-other' });
+        await step(4000);
+        expect(result.current.run).toBeNull();
+        expect(result.current.task).toBeNull();
+        expect(result.current.events).toEqual([]);
+        expect(mockedListEvents).not.toHaveBeenCalled();
+      } finally {
+        unmount();
+      }
+    });
+  });
+
   it('cancels a running historical run and refreshes its terminal state', async () => {
     mockedListTasks.mockResolvedValue({ tasks: [{ id: 'task-running', title: '运行中任务' }] });
     mockedGetTask.mockResolvedValue({
@@ -1435,13 +1557,13 @@ describe('continue across ledger updates (#1607)', () => {
     const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
     await waitFor(() => expect(mockedListEvents).toHaveBeenCalled());
     await act(async () => { jest.advanceTimersByTime(2000); });
-    expect(mockedListEvents.mock.calls.length).toBeGreaterThan(1);
+    expect(mockedListEvents).toHaveBeenCalledTimes(1);
     await act(async () => { jest.advanceTimersByTime(1100); });
     expect(result.current.events).toEqual([question]);
     expect(result.current.statusLabel).toBe('在等你选');
   });
 
-  it('ignores a slow live response after a newer one has been applied', async () => {
+  it('reads again once a slow live round lands when refreshed mid-flight', async () => {
     mockedListRuns.mockResolvedValue({ runs: [{ ...run, status: 'running' }] });
     let finish!: () => void;
     mockedListEvents.mockReturnValueOnce(new Promise((resolve) => {
@@ -1454,7 +1576,7 @@ describe('continue across ledger updates (#1607)', () => {
     expect(result.current.events).toEqual([pause]);
   });
 
-  it('confirms terminal events afresh and ignores late live events from the same run', async () => {
+  it('confirms terminal events afresh after a slow live round lands', async () => {
     mockedListRuns.mockResolvedValue({ runs: [{ ...run, status: 'running' }] });
     mockedListEvents.mockResolvedValue({ events: [] });
     const { result } = renderHook(() => usePicoTaskLedger('conversation', false));
@@ -1475,6 +1597,9 @@ describe('continue across ledger updates (#1607)', () => {
     });
     mockedListEvents.mockReturnValue(terminal);
     await act(async () => result.current.refresh());
+    expect(result.current.run?.status).toBe('running');
+
+    await act(async () => finishLive({ events: [] }));
     expect(result.current.run?.status).toBe('succeeded');
     expect(result.current.statusLabel).toBeNull();
     expect(result.current.eventsStatus).toBe('loading');
@@ -1485,7 +1610,6 @@ describe('continue across ledger updates (#1607)', () => {
     mockedListEvents.mockResolvedValue({ events: [pause] });
     await act(async () => result.current.retryEvents());
     expect(result.current.continueKind).toBe('pause');
-    await act(async () => finishLive({ events: [] }));
     expect(result.current.statusLabel).toBe('先停在这里 · 到了单次时长上限');
   });
 

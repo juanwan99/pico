@@ -744,13 +744,16 @@ export function usePicoTaskLedger(
   const cancelRequestRunIdRef = useRef<string | null>(null);
   const cancelErrorRunIdRef = useRef<string | null>(null);
   const quietRef = useRef({ key: '', at: 0 });
-  const eventsStateRef = useRef({ status: 'idle' as EventsLoadStatus, sent: 0, applied: 0 });
+  const eventsStateRef = useRef({ status: 'idle' as EventsLoadStatus });
+  // Bumped when cancel / rerun adopts a run locally; a poll round that read
+  // the ledger before that drops its snapshot and the queued round re-reads.
+  const localRunWrites = useRef(0);
   runRef.current = run;
   taskRef.current = task;
 
   const refresh = useCallback(() => setTick((n) => n + 1), []);
   const beginEventPhase = useCallback((status: 'idle' | 'loading') => {
-    eventsStateRef.current = { status, sent: 0, applied: 0 };
+    eventsStateRef.current = { status };
     setEventsStatus(status);
     setEventsError(null);
   }, []);
@@ -796,6 +799,7 @@ export function usePicoTaskLedger(
         const batch = await cancelPicoTaskActiveRuns(taskId);
         const resultRun = batch.runs[0] ?? null;
         if (resultRun) {
+          localRunWrites.current += 1;
           runRef.current = resultRun;
           setRun(resultRun);
         }
@@ -842,6 +846,7 @@ export function usePicoTaskLedger(
         }
       }
       if (resultRun) {
+        localRunWrites.current += 1;
         runRef.current = resultRun;
         setRun(resultRun);
       }
@@ -910,6 +915,7 @@ export function usePicoTaskLedger(
       setRerunError(null);
       try {
         const result = await retryPicoRun(targetRunId);
+        localRunWrites.current += 1;
         runRef.current = result.run;
         setRun(result.run);
         resetEvents('loading');
@@ -995,8 +1001,13 @@ export function usePicoTaskLedger(
     return () => window.clearTimeout(timeout);
   }, [conversationId, resetEvents]);
 
+  // One poll round per conversation at a time: a round slower than the poll
+  // interval must still reach the run events, so ticks queue one more round
+  // instead of cancelling it; only leaving the conversation cancels (#1792).
+  const pollLedger = useRef(() => {});
   useEffect(() => {
     if (!conversationId || conversationId === 'new') {
+      pollLedger.current = () => {};
       setTask(null);
       setRun(null);
       resetEvents('idle');
@@ -1004,17 +1015,21 @@ export function usePicoTaskLedger(
       return;
     }
     let cancelled = false;
+    let running = false;
+    let queued = false;
     const reportEventsError = (error: unknown) => {
       eventsStateRef.current.status = 'error';
       setEventsStatus('error');
       setEventsError(eventsLoadErrorMessage(error));
     };
     const load = async () => {
+      const writes = localRunWrites.current;
+      const stale = () => cancelled || writes !== localRunWrites.current;
       setLoading(true);
       setLoadError(null);
       try {
         const tasks = await conversationTasks(conversationId);
-        if (cancelled) {
+        if (stale()) {
           return;
         }
         if (!tasks.length) {
@@ -1040,7 +1055,7 @@ export function usePicoTaskLedger(
             runs: (await listPicoTaskRuns(candidate.id)).runs || [],
           })),
         );
-        if (cancelled) {
+        if (stale()) {
           return;
         }
 
@@ -1056,7 +1071,7 @@ export function usePicoTaskLedger(
         }
 
         const detail = await getPicoTask(preferred.task.id);
-        if (cancelled) {
+        if (stale()) {
           return;
         }
 
@@ -1066,7 +1081,7 @@ export function usePicoTaskLedger(
           conversationId,
           detail.artifacts || [],
         );
-        if (cancelled) {
+        if (stale()) {
           return;
         }
         // Only reply links need files outside the conversation window. Share the
@@ -1124,24 +1139,20 @@ export function usePicoTaskLedger(
         } else if (isActiveRun(previousRun) !== isActiveRun(nextRun)) {
           beginEventPhase('loading');
         }
-        // A slower-than-poll request is still useful until a later result lands.
         const phase = eventsStateRef.current;
-        const request = ++phase.sent;
-        const superseded = () => phase !== eventsStateRef.current || request <= phase.applied;
+        const superseded = () => phase !== eventsStateRef.current;
         try {
           const eventsRes = await readEvents(nextRun.id);
           if (superseded()) {
             return;
           }
           const currentEvents = eventsRes.events.filter((event) => event.run_id === nextRun.id);
-          phase.applied = request;
           setEvents(currentEvents);
           phase.status = 'loaded';
           setEventsStatus('loaded');
           setEventsError(null);
         } catch (error) {
           if (!superseded()) {
-            phase.applied = request;
             reportEventsError(error);
           }
         }
@@ -1167,10 +1178,29 @@ export function usePicoTaskLedger(
         }
       }
     };
-    void load();
+    const poll = () => {
+      if (running) {
+        queued = true;
+        return;
+      }
+      running = true;
+      void load().finally(() => {
+        running = false;
+        if (queued && !cancelled) {
+          queued = false;
+          poll();
+        }
+      });
+    };
+    pollLedger.current = poll;
     return () => {
       cancelled = true;
+      pollLedger.current = () => {};
     };
+  }, [conversationId, resetEvents, beginEventPhase]);
+
+  useEffect(() => {
+    pollLedger.current();
   }, [conversationId, tick, isSubmitting, resetEvents, beginEventPhase]);
 
   // Live run: poll. Finished chat: short artifact tail. Not 30s of 2s traffic.
