@@ -136,7 +136,7 @@ describe('useSubmitMessage', () => {
     expect(reset).toHaveBeenCalled();
   });
 
-  it('says the project instruction could not be read and keeps the text (#1799)', () => {
+  it('says browser storage could not be read and keeps the text (#1799)', () => {
     mockUseChatContext.mockReturnValue({
       ask, index: 0, getMessages, setMessages, conversation: { chatProjectId: 'p-1' },
     });
@@ -152,10 +152,29 @@ describe('useSubmitMessage', () => {
       });
       expect(submitted).toBe(false);
       expect(alert).toHaveBeenCalledWith(
-        '项目指令没读出来（浏览器存储不可用），这条没发出去，可调整浏览器设置后重发。',
+        '浏览器存储读不出来，项目指令等上下文拼不上，这条没发出去，可调整浏览器设置后重发。',
       );
       expect(ask).not.toHaveBeenCalled();
       expect(reset).not.toHaveBeenCalled();
+    } finally {
+      getItem.mockRestore();
+      alert.mockRestore();
+    }
+  });
+
+  it('lets an error that is not a storage refusal through instead of calling it one (#1799)', () => {
+    mockUseChatContext.mockReturnValue({
+      ask, index: 0, getMessages, setMessages, conversation: { chatProjectId: 'p-1' },
+    });
+    const getItem = jest.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new TypeError('bad read');
+    });
+    const alert = jest.spyOn(window, 'alert').mockImplementation(() => undefined);
+    try {
+      const { result } = renderHook(() => useSubmitMessage());
+      expect(() => result.current.submitMessage({ text: '整理本周作业' })).toThrow('bad read');
+      expect(alert).not.toHaveBeenCalled();
+      expect(ask).not.toHaveBeenCalled();
     } finally {
       getItem.mockRestore();
       alert.mockRestore();
