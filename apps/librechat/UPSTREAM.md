@@ -189,14 +189,14 @@ Batch coverage: 21/21 upstream files (4 style/build entry + 17 routing/Auth/Endp
 
 | Upstream file (`apps/librechat/...`) | Reason restored | Upstream v0.8.9 notes |
 | --- | --- | --- |
-| `client/src/style.css` | Pico styles moved to `client/src/style/pico-workbench.css`; `pico-tokens.css` import moved to `client/src/main.jsx`; removed 2 empty Pico rule blocks and upstream whitespace drift. | Keep upstream verbatim on 1b upgrade; re-apply Pico overrides via `main.jsx` imports. |
+| `client/src/style.css` | Pico styles moved to `client/src/style/pico-workbench.css`; `pico-tokens.css` import moved to `client/src/style/pico-workbench.css`; removed 2 empty Pico rule blocks and upstream whitespace drift. | Keep upstream verbatim on 1b upgrade; re-apply Pico overrides via `client/src/style/pico-workbench.css`. |
 | `client/src/components/Auth/__tests__/Login.spec.tsx` | Pico `.pico-auth-*` / `green-500` theme assertions moved to `client/src/utils/__tests__/picoAuthTheme.spec.tsx`. | Keep upstream verbatim on 1b upgrade. |
 
 ### 2. Upstream files retaining Pico call sites
 
 | Upstream file (`apps/librechat/...`) | Retained call site / diff | Pico owner file(s) | Upstream v0.8.9 location & 1b notes |
 | --- | --- | --- | --- |
-| `client/src/main.jsx` | Imports `./style/pico-tokens.css` before `./style.css` and `./style/pico-workbench.css` after `./style.css` (before `./mobile.css`); drops `katex` CSS imports, renders before i18n init completion, and lazy-imports RUM bootstrap. | `client/src/style/pico-tokens.css`, `client/src/style/pico-workbench.css` | `client/src/main.jsx` — keep Pico style import order and bootstrap. |
+| `client/src/main.jsx` | Imports `./style/pico-workbench.css` instead of `./style.css` (before `./mobile.css`); `pico-workbench.css` first imports `./pico-tokens.css`, then upstream `../style.css`, then declares the Pico overrides; drops `katex` CSS imports, renders before i18n init completion, and lazy-imports RUM bootstrap. | `client/src/style/pico-tokens.css`, `client/src/style/pico-workbench.css` | `client/src/main.jsx` — keep Pico style import order and bootstrap. |
 | `client/vite.config.ts` | Adds `@vitejs/plugin-legacy` (Chrome 61 / Safari 12), disables auto service-worker registration (`injectRegister: false`), ignores `**/*-legacy*.js` in workbox globs; keeps upstream node-polyfill shim/mermaid/sandpack chunks. | — (in place) | `client/vite.config.ts` — preserve legacy build and SW teardown settings. |
 | `client/index.html` | Pico boot shell (`#pico-boot`), zh-CN default locale + light default theme scripts, stale workbox cleanup, Pico title/meta, boot failure fallback; RUM bootstrap moved to `main.jsx` (`bootstrap-entry` not in html). | — (in place) | `client/index.html` — keep Pico boot/theme shell; do not re-add `bootstrap-entry`. |
 | `client/src/routes/index.tsx` | Imports needed lazy loaders from `./picoRoutes` and spreads `...picoWorkbenchRoutes`; keeps upstream routes in place (`lazy: loadChatRoute`, `lazy: loadRoot`, no `<ChatRoute />` in routes). | `client/src/routes/picoRoutes.tsx` | `client/src/routes/index.tsx` — re-apply lazy route wiring and Pico workbench route spread. |
@@ -218,10 +218,10 @@ Batch coverage: 21/21 upstream files (4 style/build entry + 17 routing/Auth/Endp
 
 ### 3. Pico-owned files in this area (not upstream)
 
-- `client/src/style/pico-workbench.css` — Pico workbench/dark chrome/result-panel/message typography overrides extracted from `style.css` (with the 2 empty rule blocks removed).
+- `client/src/style/pico-workbench.css` — Pico style entry: imports `./pico-tokens.css`, then upstream `../style.css`, then the Pico workbench/dark chrome/result-panel/message typography overrides extracted from `style.css` (with the 2 empty rule blocks removed).
 - `client/src/routes/picoRoutes.tsx` — Pico workbench route table (`picoWorkbenchRoutes`, 9 routes) and lazy route loaders moved out of `routes/index.tsx`.
 - `client/src/utils/__tests__/picoAuthTheme.spec.tsx` — login screen Pico theme assertions (`.pico-auth-card`, `.pico-auth-input`, no `green-500` on login button).
-- `client/src/style/pico-tokens.css` — pre-existing Pico token/selector overlay; import moved from `style.css` to `main.jsx`.
+- `client/src/style/pico-tokens.css` — pre-existing Pico token/selector overlay; import moved from `style.css` to `pico-workbench.css`.
 
 ---
 
