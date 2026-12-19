@@ -2,6 +2,7 @@
 /** #1727 · switch between two freshly completed drill chats in the same tab. */
 import assert from 'node:assert/strict';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { isBookkeepingArtifact, latestOriginals } from '../../apps/librechat/client/src/utils/picoLatestArtifacts.ts';
@@ -24,37 +25,62 @@ export function deliveryRun(artifacts, expectFile) {
 const painted = page => page.evaluate(() => new Promise(resolve =>
   requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
-// These are single-turn chats. usePicoTaskLedger selects the run and starts
-// its first events read before scheduling one immediate and two timed polls.
-// Count task reads: a newer tick can cancel a slow poll before /events.
-async function lastPoll(page, api, id, pause) {
-  const tasksUrl = api + '/tasks?conversation_id=' + id;
-  let artifactsRequested = false;
-  let polls;
-  const last = await page.waitForRequest(request => {
-    const url = request.url();
-    if (url === api + '/artifacts?conversation_id=' + id) artifactsRequested = true;
-    if (artifactsRequested && url.startsWith(api + '/runs/')) polls ??= 0;
-    if (polls == null || url !== tasksUrl || ++polls !== 3) return false;
-    // Mark the request synchronously, before Playwright dispatches its route.
-    if (pause) pause.request = request;
-    return true;
-  });
-  if (pause) return last;
-  await finishRead(page, api, last);
-}
+// These are single-turn chats. usePicoTaskLedger runs one poll round at a
+// time and folds ticks that land mid-round into one more round (#1792), so
+// how many rounds follow the opening one depends on how slow each round is.
+// Each round reads /tasks, the files, then the run's /events. Log the reads
+// after the opening round's /events and settle on the last round: it has read
+// its events and no round has started for QUIET_MS, three tail intervals.
+const QUIET_MS = 1500;
 
-async function finishRead(page, api, last) {
-  const events = await page.waitForRequest(async request => {
-    if (!request.url().startsWith(api + '/runs/')) return false;
-    const response = await last.response();
-    assert.ok(response?.ok());
-    const { tasks } = await response.json();
-    return request.url() === api + '/runs/' + tasks[0].latest_run.id + '/events';
-  });
-  const response = await events.response();
-  assert.ok(response?.ok());
-  assert.ok(Array.isArray((await response.json()).events));
+function watchPolls(page, api, id, pause) {
+  const tasksUrl = api + '/tasks?conversation_id=' + id;
+  const filesUrl = api + '/artifacts?conversation_id=' + id;
+  const isTasks = url => url === tasksUrl;
+  const reads = [];
+  let filesRequested = false;
+  let opened = false;
+  const onRequest = request => {
+    const url = request.url();
+    const events = url.startsWith(api + '/runs/');
+    if (!opened) {
+      filesRequested ||= url === filesUrl;
+      opened = filesRequested && events;
+    } else if (isTasks(url) || url === filesUrl || events) {
+      // Mark the request synchronously, before Playwright dispatches its route.
+      if (pause && !pause.request && isTasks(url)) pause.request = request;
+      reads.push(request);
+    }
+  };
+  page.on('request', onRequest);
+  // The first logged read from index `from` on whose URL matches. onRequest
+  // was registered first, so it logs each request before waitForRequest sees it.
+  const next = (from, match) => reads.slice(from).find(request => match(request.url()))
+    ?? page.waitForRequest(request => reads.includes(request) && match(request.url()));
+  return {
+    // The first round after the opening one.
+    first: () => next(0, isTasks),
+    // Returns the last round's /tasks and files reads.
+    async settle() {
+      let last = await next(0, isTasks);
+      for (;;) {
+        const response = await last.response();
+        assert.ok(response?.ok());
+        const { tasks } = await response.json();
+        const eventsUrl = api + '/runs/' + tasks[0].latest_run.id + '/events';
+        const events = await (await next(reads.indexOf(last), url => url === eventsUrl)).response();
+        assert.ok(events?.ok());
+        assert.ok(Array.isArray((await events.json()).events));
+        await delay(QUIET_MS);
+        const newest = reads.findLast(request => isTasks(request.url()));
+        if (newest === last) {
+          return { tasks: last, files: await next(reads.indexOf(last), url => url === filesUrl) };
+        }
+        last = newest;
+      }
+    },
+    stop: () => page.off('request', onRequest),
+  };
 }
 
 async function observeSwitch(page, observations, name, navigate) {
@@ -132,19 +158,25 @@ export async function checkSwitches(page, base, token, capture) {
     await home.waitFor();
     assert.equal(await panel.count(), 0);
   };
-  const select = async (id, pause) => {
+  // `held` polls hold their first round; the caller settles them.
+  const select = async (id, held) => {
     const item = page.getByTestId('sidebar-task-history').getByTestId('convo-item')
       .filter({ has: page.locator('[id="conversation-menu-' + id + '"]') });
-    const [pending, response] = await Promise.all([
-      lastPoll(page, api, id, pause),
-      page.waitForResponse(api + '/artifacts?conversation_id=' + id),
-      openChat(page, base, id, () => item.getByTestId('convo-title').click()),
-    ]);
-    assert.ok(response.ok());
-    const runId = deliveryRun((await response.json()).artifacts, id === a);
-    await completed.waitFor();
-    assert.equal(await delivered.count(), id === a ? 1 : 0);
-    return pause ? pending : runId;
+    const polls = held ?? watchPolls(page, api, id);
+    try {
+      const [, response] = await Promise.all([
+        held ? held.first() : polls.settle(),
+        page.waitForResponse(api + '/artifacts?conversation_id=' + id),
+        openChat(page, base, id, () => item.getByTestId('convo-title').click()),
+      ]);
+      assert.ok(response.ok());
+      const runId = deliveryRun((await response.json()).artifacts, id === a);
+      await completed.waitFor();
+      assert.equal(await delivered.count(), id === a ? 1 : 0);
+      return runId;
+    } finally {
+      if (!held) polls.stop();
+    }
   };
 
   return runChecks({
@@ -183,9 +215,11 @@ export async function checkSwitches(page, base, token, capture) {
       assert.ok(run);
       assert.equal(page.url(), base + '/c/' + b);
       row.step = 'refresh';
-      // Files are published before /events. Hold the whole final poll.
+      // Hold the first round after the opening one. Ticks that land meanwhile
+      // fold into at most one more round; settle checks the last one.
       const url = api + '/tasks?conversation_id=' + a;
       const pause = { release: Promise.withResolvers() };
+      const polls = watchPolls(page, api, a, pause);
       let held;
       const hold = async route => {
         if (route.request() === pause.request) {
@@ -196,18 +230,14 @@ export async function checkSwitches(page, base, token, capture) {
       };
       await page.route(url, hold);
       try {
-        const pending = await observeSwitch(page, observations, 'B→A（手动）', () => select(a, pause));
-        assert.ok(held === pending);
+        await observeSwitch(page, observations, 'B→A（手动）', () => select(a, polls));
+        assert.ok(held && held === pause.request);
         row.step = 'expand';
         await toggle.click();
         await panel.waitFor();
         row.step = 'refresh';
-        const refresh = Promise.all([
-          page.waitForRequest(api + '/artifacts?conversation_id=' + a),
-          finishRead(page, api, pending),
-        ]);
         pause.release.resolve();
-        const [files] = await refresh;
+        const { files } = await polls.settle();
         const response = await files.response();
         assert.ok(response?.ok());
         assert.equal(deliveryRun((await response.json()).artifacts, true), run);
@@ -216,6 +246,7 @@ export async function checkSwitches(page, base, token, capture) {
         assert.ok(await panel.isVisible());
       } finally {
         pause.release.resolve();
+        polls.stop();
         await page.unroute(url, hold);
       }
     },
