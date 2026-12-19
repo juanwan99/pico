@@ -21,7 +21,6 @@ export async function checkCopy(page, base, token, capture, errors) {
   const ids = new Set();
   const name = 'C1808' + randomBytes(3).toString('hex');
   const sidebar = page.getByTestId('sidebar-task-history');
-  const dialog = page.getByRole('dialog');
   return runChecks({
     async emptyProjectChats(row) {
       row.step = 'create';
@@ -47,12 +46,11 @@ export async function checkCopy(page, base, token, capture, errors) {
       row.step = 'settings';
       await page.getByTestId('nav-user').click();
       await page.getByTestId('nav-settings').click();
-      await dialog.waitFor();
       row.step = 'data';
-      await dialog.getByRole('tab', { name: copy.dataTab, exact: true }).click();
+      await page.getByRole('tab', { name: copy.dataTab, exact: true }).click();
       row.step = 'copy';
-      await dialog.getByText(copy.clearChats, { exact: true }).waitFor();
-      assert.equal(await dialog.getByText(copy.oldClearChats, { exact: true }).count(), 0);
+      await page.getByText(copy.clearChats, { exact: true }).waitFor();
+      assert.equal(await page.getByText(copy.oldClearChats, { exact: true }).count(), 0);
     },
   }, capture, prepareCleanupWith(page, base, token, ids, deleteProjects), errors);
 }
