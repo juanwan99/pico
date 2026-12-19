@@ -399,6 +399,10 @@ async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
             state["sock"].close()
             run_resume._shutting_down = False
             from app import main as main_mod
+            from pico_orchestrator import upstream
+
+            # A new process starts with no per-run relay counters (#1825).
+            upstream._RUNS.clear()
 
             new_owner = dbmod.new_id()
             monkeypatch.setattr(main_mod, "RUN_OWNER_ID", new_owner)
