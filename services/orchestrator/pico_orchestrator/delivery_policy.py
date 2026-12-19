@@ -35,8 +35,16 @@ DELIVERY_BASIS_KEY = "delivery_basis"
 # Titles that are bookkeeping, not user deliverables.
 _SKIP_TITLES = frozenset({"回复摘要", "工具产物"})
 
-# File syntax, not task vocabulary. URLs are references, never named outputs.
-_URL = re.compile(r"https?://[^\s<>`「」《》\"'，。；、]+", re.IGNORECASE)
+# File syntax, not task vocabulary. Web addresses, with or without a scheme, are
+# references, never named outputs. They are ASCII, so Chinese right after one is prose.
+# Without a scheme, a "host" ending in one of Pico's own output types
+# (report.docx/成绩.xlsx) is a file, not a host.
+_URL_CHARS = r"[A-Za-z0-9\-._~:/?#\[\]@!$&*+,;=%]"
+_URL = re.compile(
+    r"(?:https?://|www\.)" + _URL_CHARS + r"+"
+    r"|(?<![A-Za-z0-9_.@/-])(?:[A-Za-z0-9-]+\.)+([A-Za-z0-9-]+)/" + _URL_CHARS + r"*",
+    re.IGNORECASE,
+)
 _EXTENSION = r"\.(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]+"
 _FILE_END = r"(?![a-zA-Z0-9_-]|\.[a-zA-Z0-9_.-])"
 _FILE_NAME = re.compile(
@@ -137,8 +145,14 @@ def collapse_named_outputs(
     return sorted(kept)
 
 
-def missing_named_outputs(names: Collection[str], real_files: Collection[str]) -> list[str]:
-    """Prefer exact match, then one-to-one suffix match for Chinese prose prefixes."""
+def missing_named_outputs(
+    names: Collection[str], real_files: Collection[str], *, exact: Collection[str] = ()
+) -> list[str]:
+    """Prefer exact match, then one-to-one suffix match for Chinese prose prefixes.
+
+    ``exact`` (quoted) names only match themselves.
+    """
+    exact_names = {str(n) for n in exact if n}
     remaining_real = {str(real) for real in real_files if real}
     unmatched: list[str] = []
     for name in sorted(set(names)):
@@ -151,7 +165,7 @@ def missing_named_outputs(names: Collection[str], real_files: Collection[str]) -
             (
                 name
                 for name in sorted(unmatched, key=lambda item: (len(item), item))
-                if _has_non_ascii_prefix(name, real)
+                if name not in exact_names and _has_non_ascii_prefix(name, real)
             ),
             None,
         )
@@ -160,14 +174,28 @@ def missing_named_outputs(names: Collection[str], real_files: Collection[str]) -
     return sorted(unmatched)
 
 
+def _drop_web_address(match: re.Match[str]) -> str:
+    host_end = match.group(1)
+    return match.group(0) if host_end and f".{host_end.lower()}" in EXTENSION_MEDIA_TYPES else " "
+
+
 def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str]:
-    """Names in this turn minus real inputs / prior files; no intent classification.
+    return named_output_parts(prompt, existing_files)[0]
+
+
+def named_output_parts(
+    prompt: str, existing_files: Collection[str] = ()
+) -> tuple[list[str], list[str]]:
+    """Names in this turn minus real inputs / prior files, and the quoted ones among them.
+
+    No intent classification. Quoted names are exact: merging later requirements
+    must keep them (``collapse_named_outputs(keep=...)``).
 
     Sidebar inline attachments (``附件 <filename>`` blocks / material banner) are
     separated from the teacher's message so filenames inside attachment bodies do
     not become requested deliverables (#4018).
     """
-    text = _URL.sub("", prompt or "")
+    text = _URL.sub(_drop_web_address, prompt or "")
     existing = set(existing_files)
     teacher_lines: list[str] = []
     in_materials = False
@@ -221,8 +249,15 @@ def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str
     remaining_existing = {
         name for name in existing if name not in pre_removed or name in extracted
     }
-    missing = missing_named_outputs(extracted, remaining_existing)
-    return collapse_named_outputs(missing, keep=quoted_extracted)
+    # A quoted name is exact. A prior file never written out on its own is what every
+    # bare mention glued to Chinese prose means; once written out, a longer one is new.
+    glued = remaining_existing - extracted
+    missing = [
+        name for name in extracted - remaining_existing
+        if name in quoted_extracted or not any(_has_non_ascii_prefix(name, f) for f in glued)
+    ]
+    names = collapse_named_outputs(missing, keep=quoted_extracted)
+    return names, sorted(quoted_extracted.intersection(names))
 
 
 async def delivery_input_titles(session: Any, run: Any) -> set[str]:
@@ -248,19 +283,24 @@ async def delivery_input_titles(session: Any, run: Any) -> set[str]:
     return {str(title) for title in (await session.execute(stmt)).scalars() if title}
 
 
-async def _steered_required_outputs(session: Any, run_id: str) -> list[str]:
+async def _steered_required_outputs(
+    session: Any, run_id: str
+) -> tuple[set[str], set[str]]:
     from app.db import EventRow
     from sqlalchemy import select
 
     payloads = await session.scalars(select(EventRow.payload_json).where(
         EventRow.run_id == run_id, EventRow.type == "run.steer",
     ).order_by(EventRow.seq))
-    added: list[str] = []
+    added: set[str] = set()
+    quoted: set[str] = set()
     for payload in payloads:
-        items = json.loads(payload).get("required_outputs")
-        if isinstance(items, list):
-            added.extend(str(item) for item in items if item)
-    return added
+        steer = json.loads(payload)
+        for key, names in (("required_outputs", added), ("quoted_outputs", quoted)):
+            items = steer.get(key)
+            if isinstance(items, list):
+                names.update(str(item) for item in items if item)
+    return added, quoted
 
 
 async def first_delivery_model(session: Any, run_id: str) -> dict[str, Any] | None:
@@ -268,34 +308,37 @@ async def first_delivery_model(session: Any, run_id: str) -> dict[str, Any] | No
     from app.db import EventRow
     from sqlalchemy import select
 
-    steered = await _steered_required_outputs(session, run_id)
+    steered, quoted = await _steered_required_outputs(session, run_id)
     payloads = await session.scalars(select(EventRow.payload_json).where(
         EventRow.run_id == run_id, EventRow.type == "run.model",
     ).order_by(EventRow.seq))
     for payload in payloads:
         model = json.loads(payload)
         if "workspace_files_before" in model:
-            merged = dict(model)
-            if steered:
-                merged["required_outputs"] = collapse_named_outputs(
-                    set(merged.get("required_outputs") or ()) | set(steered)
-                )
-            return merged
+            return _with_steered(model, steered, quoted)
     retry = await session.scalar(select(EventRow.payload_json).where(
         EventRow.run_id == run_id, EventRow.type == "run.retry_created",
     ).order_by(EventRow.seq).limit(1))
     if retry is not None:
         source = await first_delivery_model(session, json.loads(retry)["source_run_id"])
-        # A legacy source without a snapshot has no recorded named requirements.
-        base = dict(source) if source is not None else {
-            "workspace_files_before": [], "required_outputs": [],
-        }
-        if steered:
-            base["required_outputs"] = collapse_named_outputs(
-                set(base.get("required_outputs") or ()) | set(steered)
-            )
-        return base
+        # A source that stopped before its snapshot leaves this run to take its own.
+        return None if source is None else _with_steered(source, steered, quoted)
     return None
+
+
+def _with_steered(
+    model: dict[str, Any], steered: Collection[str], quoted: Collection[str]
+) -> dict[str, Any]:
+    """Add steered names; quoted names are exact and survive the collapse."""
+    merged = dict(model)
+    keep = {*(model.get("quoted_outputs") or ()), *quoted}
+    if steered:
+        merged["required_outputs"] = collapse_named_outputs(
+            {*(model.get("required_outputs") or ()), *steered}, keep=keep
+        )
+    if keep:
+        merged["quoted_outputs"] = sorted(keep)
+    return merged
 
 
 async def plan_execution_skipped(session: Any, run_id: str) -> bool:
