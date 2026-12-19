@@ -14,6 +14,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { sendPrompt, shot } from './lib.mjs';
+import { expectFailedLoads } from './p-workbench-projects-live.mjs';
 import { prepareCleanup, runChecks, runLive, successfulSubmission } from './p-workbench-ui-live.mjs';
 
 // zh-Hans com_ui_rename / com_ui_new_conversation_title / com_ui_rename_failed.
@@ -112,9 +113,11 @@ export async function checkRename(page, base, token, capture, errors) {
         await header.click();
         await page.getByTestId('chat-title-input').fill(names.failed);
         row.step = 'submit';
-        await page.getByTestId('chat-title-input').press('Enter');
+        await expectFailedLoads(page, errors, base + '/api/convos/update', 500, async () => {
+          await page.getByTestId('chat-title-input').press('Enter');
+          await page.getByText(copy.failed, { exact: true }).waitFor();
+        });
         row.step = 'toast';
-        await page.getByText(copy.failed, { exact: true }).waitFor();
         await headerIs(names.current);
         await sidebarHas(names.current);
       } finally {
