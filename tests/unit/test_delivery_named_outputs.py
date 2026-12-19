@@ -2273,10 +2273,8 @@ async def test_1824_steer_keeps_quoted_names_with_a_shared_suffix(named_gate, de
     from sqlalchemy import select
 
     async with named_gate.begin() as session:
-        session.add(TaskRow(
-            id="task", school_id="school-a", membership_id="member-a",
-            conversation_id="steer-quoted",
-        ))
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a",
+                            conversation_id="steer-quoted"))
         session.add(RunRow(id="run", task_id="task"))
     store = LedgerArtifactStore(named_gate, run_id="run")
     prompt = "交《成绩.html》和《汇总成绩.html》"
@@ -2302,13 +2300,10 @@ async def test_1824_steer_keeps_quoted_names_with_a_shared_suffix(named_gate, de
         scripted=[{"type": "agent_start"}, {"type": "turn_start"}],
         scripted_after_prompt=[_turn(done_text)], assistant_text="",
     )
+    said = {"role": "user", "content": [{"type": "text", "text": steered_text}]}
     transport.after_steer = [
-        {"type": "message_start", "message": {
-            "role": "user", "content": [{"type": "text", "text": steered_text}],
-        }},
-        {"type": "message_end", "message": {
-            "role": "user", "content": [{"type": "text", "text": steered_text}],
-        }},
+        {"type": "message_start", "message": said},
+        {"type": "message_end", "message": said},
         {"type": "message_end", "message": msg_done},
         {"type": "turn_end", "toolResults": [], "message": msg_done},
         {"type": "agent_end", "willRetry": False, "messages": []},
