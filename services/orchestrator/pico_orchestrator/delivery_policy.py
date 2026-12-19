@@ -37,12 +37,12 @@ _SKIP_TITLES = frozenset({"回复摘要", "工具产物"})
 
 # File syntax, not task vocabulary. Web addresses, with or without a scheme, are
 # references, never named outputs. They are ASCII, so Chinese right after one is prose.
-# Without a scheme the host must end in a letters-only label; one that reads as a
-# file name (report.docx/成绩.xlsx) is a file, not a host.
+# Without a scheme, a "host" ending in one of Pico's own output types
+# (report.docx/成绩.xlsx) is a file, not a host.
 _URL_CHARS = r"[A-Za-z0-9\-._~:/?#\[\]@!$&*+,;=%]"
 _URL = re.compile(
     r"(?:https?://|www\.)" + _URL_CHARS + r"+"
-    r"|(?<![A-Za-z0-9_.@/-])(?:[A-Za-z0-9-]+\.)+([A-Za-z]{2,})/" + _URL_CHARS + r"*",
+    r"|(?<![A-Za-z0-9_.@/-])(?:[A-Za-z0-9-]+\.)+([A-Za-z0-9-]+)/" + _URL_CHARS + r"*",
     re.IGNORECASE,
 )
 _EXTENSION = r"\.(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]+"
@@ -176,7 +176,7 @@ def missing_named_outputs(
 
 def _drop_web_address(match: re.Match[str]) -> str:
     host_end = match.group(1)
-    return match.group(0) if host_end and _is_known_file_ext("x." + host_end) else " "
+    return match.group(0) if host_end and f".{host_end.lower()}" in EXTENSION_MEDIA_TYPES else " "
 
 
 def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str]:

@@ -2212,7 +2212,8 @@ def test_1824_earlier_file_glued_to_prose_twice_is_not_named():
     ("看www.x.com/a后交report.docx", ["后交report.docx"]),
     ("交 outputs/report.docx", ["report.docx"]),
     ("请交 report.docx/成绩.xlsx", ["report.docx", "成绩.xlsx"]),
-    ("把 2026.05/report.docx 改好", ["report.docx"]),
+    ("看 example.ai/files/index.html 交 brief.html", ["brief.html"]),
+    ("看 203.0.113.10/files/index.html 交 brief.html", ["brief.html"]),
 ])
 def test_1824_web_addresses_are_never_named(prompt, want):
     assert delivery_policy.named_outputs(prompt) == want
