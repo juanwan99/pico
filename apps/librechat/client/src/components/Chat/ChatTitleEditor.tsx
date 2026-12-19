@@ -2,9 +2,12 @@
  * Header conversation title: click to rename. Auto-name is first-user-turn snippet.
  */
 import { useEffect, useState } from 'react';
-import { useUpdateConversationMutation } from '~/data-provider';
+import { useToastContext } from '@librechat/client';
+import usePicoRenameConvo from '~/hooks/Pico/usePicoRenameConvo';
 import { isUnnamedConvoTitle } from '~/utils/picoConvoTitle';
-import { cn } from '~/utils';
+import { NotificationSeverity } from '~/common';
+import { useLocalize } from '~/hooks';
+import { cn, logger } from '~/utils';
 
 export default function ChatTitleEditor({
   conversationId,
@@ -17,7 +20,9 @@ export default function ChatTitleEditor({
   const display = isUnnamedConvoTitle(title) ? '新对话' : (title as string);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(display);
-  const updateConvoMutation = useUpdateConversationMutation(conversationId ?? '');
+  const renameConvo = usePicoRenameConvo();
+  const { showToast } = useToastContext();
+  const localize = useLocalize();
 
   useEffect(() => {
     if (!editing) {
@@ -36,12 +41,15 @@ export default function ChatTitleEditor({
       return;
     }
     try {
-      await updateConvoMutation.mutateAsync({
-        conversationId: conversationId as string,
-        title: next,
-      });
-    } catch {
+      await renameConvo(conversationId as string, next);
+    } catch (error) {
+      logger.error('Error renaming conversation', error);
       setDraft(display);
+      showToast({
+        message: localize('com_ui_rename_failed'),
+        severity: NotificationSeverity.ERROR,
+        showIcon: true,
+      });
     }
   };
 

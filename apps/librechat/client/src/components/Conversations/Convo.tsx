@@ -7,7 +7,6 @@ import { useToastContext, useMediaQuery } from '@librechat/client';
 import type { TConversation } from 'librechat-data-provider';
 import { useNavigateToConvo, useLocalize, useShiftKey } from '~/hooks';
 import ConversationEndpointIcon from './ConversationEndpointIcon';
-import { useUpdateConversationMutation } from '~/data-provider';
 import { areConversationRenderPropsEqual } from './utils';
 import { NotificationSeverity } from '~/common';
 import { ConvoOptions } from './ConvoOptions';
@@ -15,6 +14,7 @@ import RenameForm from './RenameForm';
 import { cn, logger } from '~/utils';
 import ConvoLink from './ConvoLink';
 import { useConversationLedgerStatus } from '~/hooks/Pico/PicoConversationStatusContext';
+import usePicoRenameConvo from '~/hooks/Pico/usePicoRenameConvo';
 import store from '~/store';
 
 interface ConversationProps {
@@ -35,7 +35,7 @@ function Conversation({
   const { showToast } = useToastContext();
   const { navigateToConvo } = useNavigateToConvo();
   const currentConvoId = useMemo(() => params.conversationId, [params.conversationId]);
-  const updateConvoMutation = useUpdateConversationMutation(currentConvoId ?? '');
+  const renameConvo = usePicoRenameConvo();
   const activeConvos = useRecoilValue(store.allConversationsSelector);
   const isSmallScreen = useMediaQuery('(max-width: 768px)');
   const isShiftHeld = useShiftKey();
@@ -84,10 +84,7 @@ function Conversation({
     }
 
     try {
-      await updateConvoMutation.mutateAsync({
-        conversationId,
-        title: newTitle.trim() || localize('com_ui_untitled'),
-      });
+      await renameConvo(conversationId, newTitle.trim() || localize('com_ui_untitled'));
       setRenaming(false);
     } catch (error) {
       logger.error('Error renaming conversation', error);
