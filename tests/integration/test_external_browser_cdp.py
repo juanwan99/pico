@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -174,10 +175,11 @@ class _SiteHandler(BaseHTTPRequestHandler):
                 f"{cross}</body></html>"
             )
         elif parts.path == "/scaled-frames":
+            inner = query.get("inner", ["/frame-password"])[0]
             body = (
                 "<!doctype html><html><head><meta charset='utf-8'>"
                 "<title>缩放帧测试页</title></head><body>"
-                "<iframe src='/frame-password' style='display:block;width:360px;"
+                f"<iframe src='{inner}' style='display:block;width:360px;"
                 "height:240px;border:3px solid #000;transform:scale(0.5);"
                 "transform-origin:0 0'></iframe></body></html>"
             )
@@ -187,7 +189,7 @@ class _SiteHandler(BaseHTTPRequestHandler):
                 "<title>帧密码</title></head><body style='margin:0'>"
                 "<input id='frame-secret' type='password' value='FrameSecret!1691' "
                 "style='position:absolute;left:40px;top:50px;width:240px;"
-                "height:36px'></body></html>"
+                "height:36px;box-sizing:border-box;background:#f00'></body></html>"
             )
         elif parts.path == "/page2":
             body = PAGE2_HTML
@@ -765,40 +767,94 @@ async def test_cdp_screenshot_masks_password_without_dom_or_viewport_change() ->
         await ext.close()
 
 
+def _rgb_pixels(png: bytes) -> list[tuple[int, int, int]]:
+    with Image.open(io.BytesIO(png)) as img:
+        return list(img.convert("RGB").getdata())
+
+
+def _is_red(px: tuple[int, int, int]) -> bool:
+    return px[0] >= 200 and px[1] <= 60 and px[2] <= 60
+
+
+async def _assert_only_password_masked(ext: Any, page: Any, scale: float) -> None:
+    """The red password field is on screen before masking and is the only thing covered after it."""
+    dpr = await page.evaluate("() => window.devicePixelRatio")
+    before = _rgb_pixels(await guard.capture_png(page))
+    after = _rgb_pixels(await ext.screenshot_png())
+    assert sum(map(_is_red, before)) > 0
+    assert sum(map(_is_red, after)) == 0
+    changed = sum(a != b for a, b in zip(before, after, strict=True))
+    w, h = 240 * scale * dpr, 36 * scale * dpr
+    assert 0 < changed <= (math.ceil(w) + 2) * (math.ceil(h) + 2)
+
+
+def _cross_site(url: str) -> str:
+    # Another site than 127.0.0.1, so Chromium renders it in its own process.
+    return url.replace("127.0.0.1", "localhost")
+
+
 @pytest.mark.asyncio
-async def test_cdp_screenshot_masks_password_in_scaled_same_origin_iframe() -> None:
-    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/scaled-frames") as ws_url:
-        ext = await connect_external_browser(ws_url)
-        try:
-            async with async_playwright() as pw:
-                raw = await pw.chromium.connect_over_cdp(ws_url)
-                try:
-                    p = raw.contexts[0].pages[0]
-                    field = p.frame_locator("iframe").locator("#frame-secret")
-                    await field.wait_for()
-                    box = await field.bounding_box()
-                    assert box is not None
-                    dpr = await p.evaluate("() => window.devicePixelRatio")
-                    png = await ext.screenshot_png()
-                    assert png.startswith(PNG_MAGIC)
-                    x0 = int((box["x"] + 2) * dpr)
-                    y0 = int((box["y"] + 2) * dpr)
-                    x1 = int((box["x"] + box["width"] - 2) * dpr)
-                    y1 = int((box["y"] + box["height"] - 2) * dpr)
-                    assert x1 > x0 and y1 > y0
-                    with Image.open(io.BytesIO(png)) as img:
-                        rgb = img.convert("RGB")
-                        dark = sum(
-                            1
-                            for y in range(y0, y1)
-                            for x in range(x0, x1)
-                            if max(rgb.getpixel((x, y))) <= 30
+@pytest.mark.parametrize("layout", ["same-origin", "cross-origin", "nested-cross-site"])
+async def test_cdp_screenshot_masks_password_in_scaled_iframe_of_any_origin(layout: str) -> None:
+    with _fake_site() as base_url, _fake_site() as other_url:
+        inner, scale = {
+            "same-origin": ("/frame-password", 0.5),
+            "cross-origin": (f"{other_url}/frame-password", 0.5),
+            # The cross-site page holds its own scaled frame with the password field.
+            "nested-cross-site": (f"{_cross_site(other_url)}/scaled-frames", 0.25),
+        }[layout]
+        with _chromium_cdp(f"{base_url}/form") as ws_url:
+            ext = await connect_external_browser(ws_url)
+            try:
+                async with async_playwright() as pw:
+                    raw = await pw.chromium.connect_over_cdp(ws_url)
+                    try:
+                        p = raw.contexts[0].pages[0]
+                        await p.goto(f"{base_url}/scaled-frames?inner={quote(inner, safe='')}")
+                        frame = p.frame_locator("iframe")
+                        if layout == "nested-cross-site":
+                            frame = frame.frame_locator("iframe")
+                        await frame.locator("#frame-secret").wait_for()
+                        await _assert_only_password_masked(ext, p, scale)
+                    finally:
+                        await raw.close()
+            finally:
+                await ext.close()
+
+
+@pytest.mark.asyncio
+async def test_cdp_screenshot_refuses_frame_never_attached_then_masks_after_reload() -> None:
+    with _fake_site() as base_url, _fake_site() as other_url:
+        inner = quote(f"{_cross_site(other_url)}/scaled-frames", safe="")
+        # Loaded before connecting: the driver does not attach frames inside the cross-site frame.
+        with _chromium_cdp(f"{base_url}/scaled-frames?inner={inner}") as ws_url:
+            ext = await connect_external_browser(ws_url)
+            try:
+                async with async_playwright() as pw:
+                    raw = await pw.chromium.connect_over_cdp(ws_url)
+                    try:
+                        p = raw.contexts[0].pages[0]
+                        deadline = time.monotonic() + 15
+                        while len(p.frames) < 2:
+                            assert time.monotonic() < deadline
+                            await asyncio.sleep(0.05)
+                        await p.frames[1].wait_for_function(
+                            "() => !!document.querySelector('iframe')"
+                            "?.contentDocument?.querySelector('#frame-secret')"
                         )
-                        assert dark == (x1 - x0) * (y1 - y0)
-                finally:
-                    await raw.close()
-        finally:
-            await ext.close()
+                        assert not any(f.url.endswith("/frame-password") for f in ext._page.frames)
+                        with pytest.raises(ToolError) as err:
+                            await ext.screenshot_png()
+                        assert err.value.code == guard.SCREENSHOT_FAILED
+                        await p.reload()
+                        await p.frame_locator("iframe").frame_locator("iframe").locator(
+                            "#frame-secret"
+                        ).wait_for()
+                        await _assert_only_password_masked(ext, p, 0.25)
+                    finally:
+                        await raw.close()
+            finally:
+                await ext.close()
 
 
 @pytest.mark.asyncio

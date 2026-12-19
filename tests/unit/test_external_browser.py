@@ -100,6 +100,8 @@ class FakeKeyboard:
 
 
 class FakeFrame:
+    parent_frame = None
+
     def __init__(self, page: FakePage) -> None:
         self.page = page
         self.detached = False

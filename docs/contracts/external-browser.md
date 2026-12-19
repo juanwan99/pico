@@ -120,7 +120,7 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 ### 6.2 截图密码遮罩（`screenshot_png()`）
 
 - 只读方法，不改老师窗口视口、DPR 或 DOM；截图经 CDP `Page.captureScreenshot` 直接取 PNG，避免 Playwright 注入临时样式。
-- 截图前递归遍历开放的 Shadow DOM，采集主页面及同源可见 iframe（任意缩放/嵌套，按 iframe 边框、内边距与渲染缩放折算坐标）中所有 `input[type=password]` 的视口边界框（含 `devicePixelRatio`）；采集、几何校验或缩放计算失败时 fail-closed 抛 `external_browser.screenshot_failed`，不返回未遮罩图。
+- 截图前逐帧采集所有可见帧（含跨源帧，任意缩放/嵌套）中所有 `input[type=password]` 的边界框，每帧递归遍历开放的 Shadow DOM；再沿父帧逐层按 iframe 边框、内边距与渲染缩放折算到页面视口（含主帧 `devicePixelRatio`）。任一帧读不到、采集、几何校验或缩放计算失败时 fail-closed 抛 `external_browser.screenshot_failed`，不返回未遮罩图。
 - 截图完成后复核来源、密码框位置和 DPR，任一变化均拒绝返回该图。用 Pillow 在 PNG 上绘制实心黑色矩形，不修改老师页面 DOM。
 - 读取 ARIA 快照前后都采集各帧及开放影子树中的密码值。采集失败或前后不一致则拒绝输出。快照和动作异常通过 `mask_secret_values` 遮住已知密码及转义形式，异常堆栈不串接原始 Playwright 调用日志。交人原因只记录风险类别，避免携带控件原文。快照只保留结构化编号，正文中形似编号的密码仍需遮住。
 
@@ -136,6 +136,7 @@ PROTOCOL: BrowserHands (services/sandbox_worker/browser.py)
 ```
 
 - 超出 `SNAPSHOT_MAX_CHARS` 时在包裹内截断；网页正文里的诱导文本不能改变控制态、来源范围或绕过六类高风险交人。
+- 网页正文里出现的 `<external_page` / `</external_page` 先转成 `&lt;…` 文字再包裹，输出里只有外层一对边界标签。
 
 
 ## 7. 与步 2b 原版回归的差异
