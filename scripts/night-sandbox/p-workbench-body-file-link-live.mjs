@@ -164,6 +164,18 @@ export async function readBody(page) {
     }));
 }
 
+// Signing out makes the page check its session once more. Wait for that reply here,
+// or the next sign-in can take it for its own session check.
+export async function signOut(page, base) {
+  await page.getByTestId('nav-user').click();
+  const [logout] = await Promise.all([
+    page.waitForResponse(res => res.url() === base + '/api/auth/logout'),
+    page.waitForResponse(res => res.url() === base + '/api/auth/refresh' && res.request().method() === 'POST'),
+    page.getByRole('menuitem', { name: /^(退出登录|注销)$/ }).click(),
+  ]);
+  assert.ok(logout.ok());
+}
+
 export async function runBodyChecks(page, base, token, out, edu2) {
   const created = new Set();
   const createdB = new Set();
@@ -429,12 +441,7 @@ export async function runBodyChecks(page, base, token, out, edu2) {
       await cleanupA();
       row.step = 'logout-A';
       await page.goto(base + '/c/new', { waitUntil: 'domcontentloaded' });
-      await page.getByTestId('nav-user').click();
-      const [logout] = await Promise.all([
-        page.waitForResponse(res => res.url() === base + '/api/auth/logout'),
-        page.getByRole('menuitem', { name: /^(退出登录|注销)$/ }).click(),
-      ]);
-      assert.ok(logout.ok());
+      await signOut(page, base);
       row.step = 'login-B';
       const tokenB = await loginWithEdu(page, base, edu2);
       cleanupB = prepareCleanup(page, base, tokenB, createdB);
