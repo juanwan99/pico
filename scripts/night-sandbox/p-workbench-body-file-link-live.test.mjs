@@ -6,7 +6,7 @@ import { conversationFiles } from '../../apps/librechat/client/src/utils/picoLat
 import { ROOT, loadPlaywright } from './lib.mjs';
 import {
   checkButtons, checkMentions, clickForPreview, mention, parseOptions, readBody, renderMs,
-  rewrite, rewriteBody, rewriteKind,
+  rewrite, rewriteBody, rewriteKind, signOut,
 } from './p-workbench-body-file-link-live.mjs';
 
 const button = text => ({ text, button: true });
@@ -227,4 +227,37 @@ test('the route rewrites only target reads, passes failures through and can be r
   assert.deepEqual(seen.artifacts.body, files[1]);
   await stop();
   assert.deepEqual(await read('/api/messages/c1'), [[200, answer]]);
+});
+
+test('signing out also waits for the session check that follows, so the next sign-in cannot take its reply', async t => {
+  const server = createServer((req, res) => {
+    if (req.url === '/') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<button data-testid="nav-user">我</button>
+        <div role="menu"><div role="menuitem">退出登录</div></div>
+        <script>
+          document.querySelector('[role=menuitem]').onclick = async () => {
+            await fetch('/api/auth/logout', { method: 'POST' });
+            setTimeout(() => fetch('/api/auth/refresh', { method: 'POST' }), 50);
+          };
+        </script>`);
+      return;
+    }
+    const delay = req.url === '/api/auth/refresh' ? 300 : 0;
+    setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(req.url === '/api/auth/refresh' ? 'Refresh token not provided' : 'ok');
+    }, delay);
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const base = 'http://127.0.0.1:' + server.address().port;
+  const page = await localPage(t);
+  await page.goto(base + '/');
+  await signOut(page, base);
+  const next = await page.waitForResponse(
+    res => res.url() === base + '/api/auth/refresh' && res.request().method() === 'POST',
+    { timeout: 1500 },
+  ).then(() => 'stale reply', () => 'none');
+  assert.equal(next, 'none');
 });
