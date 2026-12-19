@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import math
+import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -74,6 +75,10 @@ class OriginScope:
         return bool(origin and origin in self.allowed)
 
 
+# Boundary tags inside page text are text, not the wrapper.
+_BOUNDARY_TAG = re.compile(r"<(/?external_page)", re.IGNORECASE)
+
+
 def wrap_untrusted(origin: str, body: str, limit: int) -> str:
     head = (
         f'<external_page origin="{origin}" trust="untrusted">\n'
@@ -82,7 +87,7 @@ def wrap_untrusted(origin: str, body: str, limit: int) -> str:
     tail = "\n</external_page>"
     suffix = "\n- text: …（快照过长已截断）"
     room = max(0, limit - len(head) - len(tail))
-    text = str(body or "")
+    text = _BOUNDARY_TAG.sub(r"&lt;\1", str(body or ""))
     if len(text) > room:
         text = text[: max(0, room - len(suffix))] + suffix
     return head + text + tail
@@ -137,45 +142,86 @@ PASSWORD_VALUES_JS = """() => {
   """ + _DEEP_JS + """
   return [...deep(document,'input[type=password]')].map(el => el.value);
 }"""
+_SHOWN_JS = """const shown = (st, r) => r.width > 0 && r.height > 0 && st.display !== 'none'
+    && st.visibility !== 'hidden' && Number(st.opacity) !== 0;"""
+# One frame's own password fields, in that frame's viewport (every frame, any origin),
+# and how many child frames its document holds.
 PASSWORD_BOXES_JS = """() => {
-  """ + _DEEP_JS + """
-  const out = []; const num = (s, k) => parseFloat(s[k]);
-  const walk = (doc, ox, oy, sx, sy) => {
-    for (const el of deep(doc,'input[type=password],iframe')) {
-      const st = doc.defaultView.getComputedStyle(el), r = el.getBoundingClientRect();
-      if (r.width <= 0 || r.height <= 0) continue;
-      if (st.display==='none'||st.visibility==='hidden'||Number(st.opacity)===0) continue;
-      if (el.tagName === 'INPUT') {
-        out.push({x:ox+r.left*sx,y:oy+r.top*sy,w:r.width*sx,h:r.height*sy});
-        continue;
-      }
-      const sub = el.contentDocument;
-      if (!sub) continue; // Cross-origin documents are outside screenshot scope.
-      const bl = num(st, 'borderLeftWidth') + num(st, 'paddingLeft');
-      const bt = num(st, 'borderTopWidth') + num(st, 'paddingTop');
-      const z = st.boxSizing === 'border-box' ? 0 : 1;
-      const bw = num(st,'width')+z*(bl+num(st,'borderRightWidth')+num(st,'paddingRight'));
-      const bh = num(st,'height')+z*(bt+num(st,'borderBottomWidth')+num(st,'paddingBottom'));
-      const kx = r.width / bw, ky = r.height / bh;
-      if(!(kx>0&&ky>0&&Number.isFinite(kx)&&Number.isFinite(ky)))throw Error('bad scale');
-      walk(sub,ox+(r.left+bl*kx)*sx,oy+(r.top+bt*ky)*sy,sx*kx,sy*ky);
-    }
-  };
-  walk(document, 0, 0, 1, 1); return { boxes: out, dpr: window.devicePixelRatio };
+  """ + _DEEP_JS + _SHOWN_JS + """
+  const out = [];
+  for (const el of deep(document,'input[type=password]')) {
+    const r = el.getBoundingClientRect();
+    if (shown(getComputedStyle(el), r)) out.push({x:r.left,y:r.top,w:r.width,h:r.height});
+  }
+  return { boxes: out, frames: [...deep(document,'iframe,frame')].length,
+           dpr: window.devicePixelRatio };
+}"""
+# Where a child frame's viewport sits in its parent's: content-box corner and render scale.
+FRAME_PLACE_JS = """el => {
+  """ + _SHOWN_JS + """
+  const st = getComputedStyle(el), r = el.getBoundingClientRect(), num = k => parseFloat(st[k]);
+  if (!shown(st, r)) return null;
+  const bl = num('borderLeftWidth') + num('paddingLeft');
+  const bt = num('borderTopWidth') + num('paddingTop');
+  const z = st.boxSizing === 'border-box' ? 0 : 1;
+  const bw = num('width')+z*(bl+num('borderRightWidth')+num('paddingRight'));
+  const bh = num('height')+z*(bt+num('borderBottomWidth')+num('paddingBottom'));
+  const kx = r.width / bw, ky = r.height / bh;
+  if(!(kx>0&&ky>0&&Number.isFinite(kx)&&Number.isFinite(ky)))throw Error('bad scale');
+  return {x: r.left + bl * kx, y: r.top + bt * ky, kx, ky};
 }"""
 
 def _finite_num(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
+async def _frame_place(frame: Any) -> tuple[float, float, float, float] | None:
+    """Frame viewport -> page viewport as offset and scale; None if a frame on the way is hidden."""
+    ox, oy, sx, sy = 0.0, 0.0, 1.0, 1.0
+    while (parent := frame.parent_frame) is not None:
+        element = await frame.frame_element()
+        try:
+            place = await parent.evaluate(FRAME_PLACE_JS, element)
+        finally:
+            await element.dispose()
+        if place is None:
+            return None
+        keys = ("x", "y", "kx", "ky")
+        if not (isinstance(place, dict) and all(_finite_num(place.get(k)) for k in keys)):
+            raise ToolError(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
+        ox, oy = place["x"] + ox * place["kx"], place["y"] + oy * place["ky"]
+        sx, sy = sx * place["kx"], sy * place["ky"]
+        frame = parent
+    return ox, oy, sx, sy
+
+
 async def collect_password_boxes(page: Any) -> tuple[list[dict[str, float]], float]:
+    """Password fields of every frame, any origin, in page viewport coordinates."""
+    out: list[dict[str, float]] = []
+    dpr: Any = None
     try:
-        raw = await page.evaluate(PASSWORD_BOXES_JS)
+        for frame in page.frames:
+            raw = await frame.evaluate(PASSWORD_BOXES_JS)
+            if not (isinstance(raw, dict) and isinstance(raw.get("boxes"), list)
+                    and type(raw.get("frames")) is int):
+                raise ToolError(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
+            # A child frame the driver never attached (e.g. inside a cross-site frame that
+            # loaded before connecting) cannot be read: refuse instead of skipping it.
+            if raw["frames"] > sum(f.parent_frame is frame for f in page.frames):
+                raise ToolError(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
+            if frame.parent_frame is None:
+                dpr = raw.get("dpr")
+            boxes = [box for box in raw["boxes"] if _visible_box(box)]
+            if not boxes or (place := await _frame_place(frame)) is None:
+                continue
+            ox, oy, sx, sy = place
+            out.extend({"x": ox + b["x"] * sx, "y": oy + b["y"] * sy,
+                        "w": b["w"] * sx, "h": b["h"] * sy} for b in boxes)
+    except ToolError:
+        raise
     except Exception as exc:
         raise ToolError(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图") from exc
-    if isinstance(raw, dict):
-        dpr, boxes = raw.get("dpr"), raw.get("boxes")
-        if _finite_num(dpr) and dpr > 0 and isinstance(boxes, list):
-            return [box for box in boxes if _visible_box(box)], float(dpr)
+    if _finite_num(dpr) and dpr > 0:
+        return out, float(dpr)
     raise ToolError(SCREENSHOT_FAILED, "无法确认密码框位置，已拒绝截图")
 
 def _visible_box(box: Any) -> bool:
