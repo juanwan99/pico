@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
+from pico_orchestrator import upstream
 from pico_orchestrator.grading_models import LANE_TAG, current_grading_school
 from pico_orchestrator.usage_parse import (
     add_usage,
@@ -551,6 +552,22 @@ async def _backend_model_from_events(session: AsyncSession, run_id: str) -> str 
     return backend or None
 
 
+async def _calls_before_restart(session: AsyncSession, run_id: str) -> int | None:
+    """Relay calls earlier processes answered for this run; None if it never moved process."""
+    from app.db import EventRow
+
+    rows = (
+        await session.execute(
+            select(EventRow.payload_json).where(
+                EventRow.run_id == run_id, EventRow.type == "run.interrupted"
+            )
+        )
+    ).scalars().all()
+    if not rows:
+        return None
+    return sum(int(json.loads(raw).get("calls") or 0) for raw in rows)
+
+
 async def emit_llm_usage_after_run(
     run_id: str,
     *,
@@ -587,6 +604,7 @@ async def emit_llm_usage_after_run(
     backend_from_event: str | None = None
     run_status: str | None = None
     committed_failure: dict[str, Any] = {}
+    calls_before_restart: int | None = None
     try:
         factory = session_factory()
         async with factory() as session:
@@ -599,6 +617,7 @@ async def emit_llm_usage_after_run(
                 model_id = model_id or ui_model
                 run_status = (run.status or "").strip() or None
                 backend_from_event = await _backend_model_from_events(session, rid)
+                calls_before_restart = await _calls_before_restart(session, rid)
                 if run_status == "failed":
                     committed_failure = await _failure_extra_for_run(session, rid, run)
                 if usage is None:
@@ -629,15 +648,11 @@ async def emit_llm_usage_after_run(
     if current_grading_school() is not None:
         # Exam marking is its own line on the bill (pico#1379, edu-core#4576).
         extra["lane"] = LANE_TAG
-    try:
-        from pico_orchestrator import upstream
-
-        calls = upstream.answered_calls(rid)
-        if calls is not None:
-            # Requests the relay answered for this run = New API log rows (edu-core#4350).
-            extra["calls"] = calls
-    except Exception:
-        logger.debug("llm calls count skipped", exc_info=True)
+    calls = upstream.answered_calls(rid)
+    if calls is not None or calls_before_restart is not None:
+        # Requests the relay answered for this run = New API log rows (edu-core#4350),
+        # plus those earlier processes left on run.interrupted (#1825).
+        extra["calls"] = (calls_before_restart or 0) + (calls or 0)
     if run_status and run_status != "succeeded":
         extra["status"] = run_status
         if run_status == "failed":
