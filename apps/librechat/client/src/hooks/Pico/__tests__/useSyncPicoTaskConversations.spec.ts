@@ -52,7 +52,7 @@ describe('useSyncPicoTaskConversations', () => {
     await act(async () => {
       mount();
     });
-    expect(mockSync).toHaveBeenCalledWith('deep');
+    expect(mockSync).toHaveBeenCalledWith('deep', expect.any(AbortSignal));
     expectInvalidated();
   });
 
@@ -95,6 +95,58 @@ describe('useSyncPicoTaskConversations', () => {
     });
     expect(error).toHaveBeenCalledWith('Pico task conversation sync failed', offline);
     expectUnchanged();
+  });
+
+  it('cancels the request when the page is left and does not report it as a failure (#1819)', async () => {
+    const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const rum = jest.fn();
+    window.__lcRumPush = rum;
+    let signal: AbortSignal | undefined;
+    mockSync.mockImplementationOnce(
+      (_model, sent) =>
+        new Promise<{ created: number }>((_resolve, reject) => {
+          signal = sent;
+          sent?.addEventListener('abort', () => reject(new TypeError('Failed to fetch')));
+        }),
+    );
+    mount();
+    await act(async () => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(signal?.aborted).toBe(true);
+    expect(error).not.toHaveBeenCalled();
+    expect(rum).not.toHaveBeenCalled();
+    expectUnchanged();
+    delete window.__lcRumPush;
+  });
+
+  it('still reports a failure that is not caused by leaving the page', async () => {
+    const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const rum = jest.fn();
+    window.__lcRumPush = rum;
+    const offline = new TypeError('Failed to fetch');
+    mockSync.mockRejectedValueOnce(offline);
+    await act(async () => {
+      mount();
+    });
+    window.dispatchEvent(new Event('pagehide'));
+    expect(error).toHaveBeenCalledWith('Pico task conversation sync failed', offline);
+    expect(rum).toHaveBeenCalledWith('pico-task-conversation-sync-error');
+    delete window.__lcRumPush;
+  });
+
+  it('syncs again after the page comes back from the back-forward cache', async () => {
+    mount();
+    await act(async () => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    mockSync.mockResolvedValueOnce({ created: 1 });
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'));
+    });
+    const [, sent] = mockSync.mock.calls[1];
+    expect(sent?.aborted).toBe(false);
+    expectInvalidated();
   });
 
   it.each([

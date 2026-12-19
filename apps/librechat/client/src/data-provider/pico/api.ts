@@ -232,12 +232,13 @@ async function picoResponse<T>(res: Response): Promise<T> {
   return res.json() as Promise<T>;
 }
 
-export async function syncPicoTaskConversations(model: string) {
+export async function syncPicoTaskConversations(model: string, signal?: AbortSignal) {
   const res = await request.authenticatedFetch('/api/pico/task-conversations/sync', {
     method: 'POST',
     credentials: 'include',
     headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
     body: JSON.stringify({ model }),
+    signal,
   });
   return picoResponse<{ created: number }>(res);
 }
