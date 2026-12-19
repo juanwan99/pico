@@ -1285,8 +1285,9 @@ async def _run_true_pi_once(
         delivery_model = {
             "workspace_files_before": sorted(workspace_files_before),
             "required_outputs": list(required_outputs),
-            "quoted_outputs": sorted(quoted_outputs),
         }
+        if quoted_outputs:
+            delivery_model["quoted_outputs"] = sorted(quoted_outputs)
 
         async def _record_steer(said: str, *, late: bool = False) -> None:
             nonlocal required_outputs, workspace_snapshotted
@@ -1320,7 +1321,8 @@ async def _run_true_pi_once(
                 if merged_req != required_outputs:
                     required_outputs = merged_req
                     delivery_model["required_outputs"] = list(required_outputs)
-                delivery_model["quoted_outputs"] = sorted(quoted_outputs)
+                if quoted_outputs:
+                    delivery_model["quoted_outputs"] = sorted(quoted_outputs)
             state.event_kinds.append("run.steer")
             payload: dict[str, Any] = {"text": said[:500], **tag}
             if choice:
