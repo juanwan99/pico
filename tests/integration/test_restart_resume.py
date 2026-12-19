@@ -244,6 +244,39 @@ async def test_resumed_run_bills_calls_from_before_and_after_restart(db, monkeyp
 
 
 @pytest.mark.asyncio
+async def test_exhausted_shutdown_keeps_calls_for_reconcile_bill(db) -> None:
+    """Shutdown with no restart resume left still records this process's relay calls (#1825)."""
+    from app.db import UsageEventRow, append_event
+    from pico_orchestrator import upstream
+
+    _, run_id = await _add_run(db, spec=_spec())
+    upstream.note_answered(run_id)
+    upstream.note_answered(run_id)
+    async with db() as session:
+        await append_event(session, run_id, "agent.step", {
+            "step": 1, "phase": "turn_end",
+            "usage": {"prompt_tokens": 100, "completion_tokens": 10, "total_tokens": 110},
+        }, commit=False)
+        for attempt in (1, 2):
+            await append_event(session, run_id, "run.resume", {
+                "reason": "api.restart", "attempt": attempt,
+            }, commit=False)
+        await session.commit()
+    run_resume.mark_shutting_down()
+    assert await run_resume.should_defer_to_reconcile(run_id) is True
+    assert await _events(db, run_id, "run.interrupted") == [{"reason": "api.restart", "calls": 2}]
+    del upstream._RUNS[run_id]  # the next process has no counter for this run
+    async with db() as session:
+        counts = await reconcile_orphaned_runs(session)
+    assert counts == {"cancelled": 0, "failed": 1, "resumable": 0}
+    async with db() as session:
+        row = (await session.scalars(
+            select(UsageEventRow).where(UsageEventRow.run_id == run_id)
+        )).one()
+    assert json.loads(row.extra_json)["calls"] == 2
+
+
+@pytest.mark.asyncio
 async def test_runner_rolled_back_is_not_resumable(db, monkeypatch) -> None:
     await _add_run(db, spec=_spec())
     monkeypatch.delenv("PICO_RUNNER_URL")

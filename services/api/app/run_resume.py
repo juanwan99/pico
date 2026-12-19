@@ -160,14 +160,23 @@ async def keep_for_resume(run_id: str) -> bool:
     try:
         async with session_factory()() as session:
             run = await session.get(RunRow, run_id)
-            if run is None or not await resumable(session, run):
+            if run is None:
                 return False
+            can_resume = await resumable(session, run)
+            if not can_resume:
+                still_deferred = bool(
+                    spec_of(run) is not None
+                    and run.status in _ACTIVE
+                    and not run.cancel_requested
+                )
+                if not still_deferred:
+                    return False
             # Relay calls this process saw for the run; its in-memory count dies with it (#1825).
             calls = upstream.answered_calls(run_id) or 0
             await append_event(
                 session, run_id, "run.interrupted", {"reason": REASON, "calls": calls}
             )
-            return True
+            return can_resume
     except Exception as exc:  # noqa: BLE001
         logger.warning("resume keep failed run=%s: %s", run_id, type(exc).__name__)
         return False
