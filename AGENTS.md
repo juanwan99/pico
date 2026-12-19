@@ -76,6 +76,8 @@
 
 工作台附件切换对话验收（#1756：新对话首轮在跑时加的附件切到已有对话不顶掉那边的、回来还在，两个新对话同时首轮在跑各自附件不串，首轮跑完后刷新附件仍在；需至少一条历史会话，整轮约 4 分钟，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话和上传的文件）运行 `node scripts/night-sandbox/p-workbench-attach-switch-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
+工作台改对话标题验收（#1815：顶部改名后顶部和左栏不刷新即显示新名、刷新后仍在，左栏改当前对话顶部跟着变，左栏改另一条顶部不变；新建两条会话，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话）运行 `node scripts/night-sandbox/p-workbench-rename-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
+
 工作台追问迟答验收（#1606：追问真等 3 分钟超时后卡片转迟答、任务条不显示「在等你选」、点选后步骤框回执与 run.steer、成品在，整轮约 10 分钟，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话）运行 `node scripts/night-sandbox/p-workbench-ask-late-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
 ## E2E 过门登记（`ap-check` 机读，格式固定，每条独占一行）
