@@ -2058,6 +2058,7 @@ async def _run_true_pi_once(
                 client, state, ws_before, rid, prompt,
                 artifact_store=artifact_store, principal=principal,
                 required_outputs=required_outputs,
+                quoted_outputs=quoted_outputs,
                 workspace=ws_on,
                 standalone_before_ids=standalone_before_ids,
             )
@@ -2570,6 +2571,7 @@ async def _self_check_now(
     artifact_store: ArtifactStore | None,
     principal: Principal,
     required_outputs: Collection[str] = (),
+    quoted_outputs: Collection[str] = (),
     workspace: bool = True,
     standalone_before_ids: Collection[str] = (),
 ) -> list[str]:
@@ -2672,6 +2674,7 @@ async def _self_check_now(
     facts = self_check_facts(
         answer, report, had_files_before=had, asked=asked, artifact_titles=artifact_titles,
         required_outputs=required_outputs, prior_titles=prior_titles, input_titles=input_titles,
+        quoted_outputs=quoted_outputs,
     )
     logger.info("true_pi self_check run_id=%s files=%s facts=%s", rid, len(report["files"]), len(facts))
     return facts

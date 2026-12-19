@@ -26,7 +26,7 @@ from pico_orchestrator.delivery_policy import (
     looks_like_delivery_claim,
     looks_like_redelivery_claim,
     missing_named_outputs,
-    named_outputs,
+    named_output_parts,
 )
 from pico_orchestrator.document_generators import MIN_DOCX_BODY_CHARS, MIN_PPTX_SLIDES
 
@@ -301,6 +301,7 @@ def self_check_facts(
     prior_titles: Collection[str] = (),
     input_titles: Collection[str] = (),
     required_outputs: Collection[str] | None = None,
+    quoted_outputs: Collection[str] = (),
 ) -> list[str]:
     """Chinese fact lines when the answer and delivered files disagree. Empty = fine.
 
@@ -315,11 +316,11 @@ def self_check_facts(
     others = {str(n) for n in report.get("others") or []}
     delivered = {str(f.get("name") or "") for f in files} | set(artifact_titles)
     previous = (names - delivered) | set(prior_titles)
-    required = (
-        named_outputs(asked, others | (names - delivered))
-        if required_outputs is None else required_outputs
+    required, quoted = (
+        named_output_parts(asked, others | (names - delivered))
+        if required_outputs is None else (required_outputs, quoted_outputs)
     )
-    missing = missing_named_outputs(required, delivered)
+    missing = missing_named_outputs(required, delivered, exact=quoted)
     facts: list[str] = []
     if missing:
         facts.append(

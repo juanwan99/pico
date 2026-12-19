@@ -37,10 +37,12 @@ _SKIP_TITLES = frozenset({"回复摘要", "工具产物"})
 
 # File syntax, not task vocabulary. Web addresses, with or without a scheme, are
 # references, never named outputs. They are ASCII, so Chinese right after one is prose.
+# Without a scheme the host must end in a letters-only label; one that reads as a
+# file name (report.docx/成绩.xlsx) is a file, not a host.
 _URL_CHARS = r"[A-Za-z0-9\-._~:/?#\[\]@!$&*+,;=%]"
 _URL = re.compile(
     r"(?:https?://|www\.)" + _URL_CHARS + r"+"
-    r"|(?<![A-Za-z0-9_.@/-])[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/" + _URL_CHARS + r"*",
+    r"|(?<![A-Za-z0-9_.@/-])(?:[A-Za-z0-9-]+\.)+([A-Za-z]{2,})/" + _URL_CHARS + r"*",
     re.IGNORECASE,
 )
 _EXTENSION = r"\.(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]+"
@@ -143,8 +145,14 @@ def collapse_named_outputs(
     return sorted(kept)
 
 
-def missing_named_outputs(names: Collection[str], real_files: Collection[str]) -> list[str]:
-    """Prefer exact match, then one-to-one suffix match for Chinese prose prefixes."""
+def missing_named_outputs(
+    names: Collection[str], real_files: Collection[str], *, exact: Collection[str] = ()
+) -> list[str]:
+    """Prefer exact match, then one-to-one suffix match for Chinese prose prefixes.
+
+    ``exact`` (quoted) names only match themselves.
+    """
+    exact_names = {str(n) for n in exact if n}
     remaining_real = {str(real) for real in real_files if real}
     unmatched: list[str] = []
     for name in sorted(set(names)):
@@ -157,13 +165,18 @@ def missing_named_outputs(names: Collection[str], real_files: Collection[str]) -
             (
                 name
                 for name in sorted(unmatched, key=lambda item: (len(item), item))
-                if _has_non_ascii_prefix(name, real)
+                if name not in exact_names and _has_non_ascii_prefix(name, real)
             ),
             None,
         )
         if hit is not None:
             unmatched.remove(hit)
     return sorted(unmatched)
+
+
+def _drop_web_address(match: re.Match[str]) -> str:
+    host_end = match.group(1)
+    return match.group(0) if host_end and _is_known_file_ext("x." + host_end) else " "
 
 
 def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str]:
@@ -182,7 +195,7 @@ def named_output_parts(
     separated from the teacher's message so filenames inside attachment bodies do
     not become requested deliverables (#4018).
     """
-    text = _URL.sub(" ", prompt or "")
+    text = _URL.sub(_drop_web_address, prompt or "")
     existing = set(existing_files)
     teacher_lines: list[str] = []
     in_materials = False

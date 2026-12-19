@@ -2211,15 +2211,54 @@ def test_1824_earlier_file_glued_to_prose_twice_is_not_named():
     ("看https://example.test/a.html后交report.docx", ["后交report.docx"]),
     ("看www.x.com/a后交report.docx", ["后交report.docx"]),
     ("交 outputs/report.docx", ["report.docx"]),
+    ("请交 report.docx/成绩.xlsx", ["report.docx", "成绩.xlsx"]),
+    ("把 2026.05/report.docx 改好", ["report.docx"]),
 ])
 def test_1824_web_addresses_are_never_named(prompt, want):
     assert delivery_policy.named_outputs(prompt) == want
 
 
-def test_1824_quoted_new_name_is_not_covered_by_an_earlier_file():
-    assert delivery_policy.named_outputs(
-        "请把报告改完，交《终版报告.docx》", ["报告.docx"],
-    ) == ["终版报告.docx"]
+async def test_1824_quoted_new_name_is_not_covered_by_an_earlier_file(named_gate):
+    import io
+
+    import docx
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from sqlalchemy import select
+
+    asked = "请把报告改完，交《终版报告.docx》"
+    assert delivery_policy.named_outputs(asked, ["报告.docx"]) == ["终版报告.docx"]
+    # The old file handed back again does not stand in for the quoted new one.
+    rewrote = {"files": [{"name": "报告.docx", "ext": ".docx", "chars": 300}], "names": []}
+    assert any("终版报告.docx" in f for f in self_check_facts(
+        "已交付。", rewrote, had_files_before=True, asked=asked,
+        required_outputs=["终版报告.docx"], quoted_outputs=["终版报告.docx"],
+    ))
+    assert any("终版报告.docx" in f for f in self_check_facts(
+        "已交付。", {**rewrote, "others": ["报告.docx"]}, had_files_before=True, asked=asked,
+    ))
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="run", task_id="task", status="succeeded"))
+        await append_event(session, "run", "run.model", {
+            "workspace_files_before": ["报告.docx"], "required_outputs": ["终版报告.docx"],
+            "quoted_outputs": ["终版报告.docx"],
+        }, commit=False)
+    document = docx.Document()
+    document.add_paragraph("改过的报告正文。" * 40)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    await LedgerArtifactStore(named_gate, run_id="run").write(
+        _Principal(), title="报告.docx", kind="docx", content=buffer.getvalue())
+    async with named_gate.begin() as session:
+        run = await session.get(RunRow, "run")
+        mark_turn_writers(True)
+        await apply_delivery_gate(session, run, user_prompt=asked, final_text="已交付。")
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary",
+        ))).one().payload
+        assert summary["ok"] is False and "终版报告.docx" in run.error
 
 
 async def test_1824_retry_of_a_source_without_snapshot_checks_its_own_prompt(named_gate):

@@ -179,7 +179,9 @@ async def apply_delivery_gate(
         if turn_can_write() and not plan_skipped
         else []
     )
-    missing = missing_named_outputs(required_outputs, titles)
+    missing = missing_named_outputs(
+        required_outputs, titles, exact=(delivery_model or {}).get("quoted_outputs") or ()
+    )
 
     status = run.status
     last_status = await session.scalar(select(EventRow).where(
