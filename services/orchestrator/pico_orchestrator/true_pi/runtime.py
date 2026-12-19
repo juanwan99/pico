@@ -30,6 +30,7 @@ from pico_orchestrator.delivery_policy import (
     extract_file_artifacts,
     first_delivery_model,
     has_self_check_resume,
+    named_output_parts,
     named_outputs,
     turn_input_files,
     turn_teacher_prompt,
@@ -1260,6 +1261,7 @@ async def _run_true_pi_once(
                     if item_id:
                         standalone_before_ids.add(item_id)
 
+        quoted_outputs = set((delivery_model or {}).get("quoted_outputs") or ())
         workspace_snapshotted = bool(workspace_files_before)
         if required_outputs and delivery_model is None:
             from pico_orchestrator.true_pi.self_check import (
@@ -1278,15 +1280,18 @@ async def _run_true_pi_once(
                 workspace_files_before.update(report.get("others") or [])
                 workspace_snapshotted = True
             existing_files.update(workspace_files_before)
-            required_outputs = named_outputs(asked, existing_files)
+            required_outputs, quoted = named_output_parts(asked, existing_files)
+            quoted_outputs = set(quoted)
         delivery_model = {
             "workspace_files_before": sorted(workspace_files_before),
             "required_outputs": list(required_outputs),
+            "quoted_outputs": sorted(quoted_outputs),
         }
 
         async def _record_steer(said: str, *, late: bool = False) -> None:
             nonlocal required_outputs, workspace_snapshotted
             added: list[str] = []
+            steered_quoted: list[str] = []
             choice = said if isinstance(said, ask_user.LateAnswer) else None
             teacher_text = choice.answer if choice else said
             if turn_can_write() and named_outputs(teacher_text):
@@ -1306,12 +1311,16 @@ async def _run_true_pi_once(
                     workspace_files_before.update(others)
                     existing_files.update(others)
                     workspace_snapshotted = True
-                steered_req = named_outputs(teacher_text, existing_files)
-                merged_req = collapse_named_outputs([*required_outputs, *steered_req])
+                steered_req, steered_quoted = named_output_parts(teacher_text, existing_files)
+                quoted_outputs.update(steered_quoted)
+                merged_req = collapse_named_outputs(
+                    [*required_outputs, *steered_req], keep=quoted_outputs
+                )
                 added = [name for name in merged_req if name not in required_outputs]
                 if merged_req != required_outputs:
                     required_outputs = merged_req
                     delivery_model["required_outputs"] = list(required_outputs)
+                delivery_model["quoted_outputs"] = sorted(quoted_outputs)
             state.event_kinds.append("run.steer")
             payload: dict[str, Any] = {"text": said[:500], **tag}
             if choice:
@@ -1322,6 +1331,8 @@ async def _run_true_pi_once(
                 payload["late"] = True
             if added:
                 payload["required_outputs"] = added
+            if steered_quoted:
+                payload["quoted_outputs"] = steered_quoted
             await emit("run.steer", payload)
         carried: list[str] = []
         if not shadow:

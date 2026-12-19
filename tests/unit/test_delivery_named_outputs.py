@@ -2193,3 +2193,236 @@ async def test_review_r3_steer_filters_existing_workspace_other_file_on_unnamed_
             EventRow.run_id == "run", EventRow.type == "delivery.summary",
         ))).one().payload
         assert run.status == "succeeded" and summary["min_required"] == 1 and summary["ok"] is True
+
+
+# pico#1824：点名件只认真正的文件名，网址不算；重跑取得到来源要求；引号名不被抵掉、不被归并。
+def test_1824_earlier_file_glued_to_prose_twice_is_not_named():
+    assert delivery_policy.named_outputs(
+        "参考data.xlsx，再把data.xlsx按班统计，交 report.docx", ["data.xlsx"],
+    ) == ["report.docx"]
+    assert delivery_policy.named_outputs(
+        "参考成绩.xlsx，再把成绩.xlsx按班统计，交 report.docx", ["成绩.xlsx"],
+    ) == ["report.docx"]
+
+
+@pytest.mark.parametrize("prompt,want", [
+    ("看 www.x.com/index.html，交 brief.html", ["brief.html"]),
+    ("参考 example.test/files/index.html 交 brief.html", ["brief.html"]),
+    ("看https://example.test/a.html后交report.docx", ["后交report.docx"]),
+    ("看www.x.com/a后交report.docx", ["后交report.docx"]),
+    ("交 outputs/report.docx", ["report.docx"]),
+])
+def test_1824_web_addresses_are_never_named(prompt, want):
+    assert delivery_policy.named_outputs(prompt) == want
+
+
+def test_1824_quoted_new_name_is_not_covered_by_an_earlier_file():
+    assert delivery_policy.named_outputs(
+        "请把报告改完，交《终版报告.docx》", ["报告.docx"],
+    ) == ["终版报告.docx"]
+
+
+async def test_1824_retry_of_a_source_without_snapshot_checks_its_own_prompt(named_gate):
+    import asyncio
+    from contextvars import Context
+
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import RunRow, TaskRow, append_event
+    from app.run_service import retry_failed_run
+
+    prompt = "交 brief.html"
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="source", task_id="task", status="failed", prompt=prompt))
+    async with named_gate() as session:
+        retry = await retry_failed_run(session, await session.get(RunRow, "source"))
+        retry_id = retry.id
+        assert await delivery_policy.first_delivery_model(session, retry_id) is None
+    answer = "内容概括：按课程标准组织课堂。"
+    transport = FakeTransport(scripted=_turn(answer), scripted_after_prompt=[_turn(answer)],
+                              assistant_text="")
+    events = []
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+        async with named_gate.begin() as session:
+            await append_event(session, retry_id, kind, payload, commit=False)
+
+    result = await asyncio.create_task(run_true_pi_agent(
+        prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=LedgerArtifactStore(named_gate, run_id=retry_id), run_id=retry_id,
+        transport=transport, caps=RunCaps(max_seconds=5),
+    ), context=Context())
+    assert result.status == "failed" and result.code == "delivery.self_check"
+    assert "brief.html" in result.error
+    assert [p["required_outputs"] for k, p in events if k == "run.model"] == [["brief.html"]]
+
+
+@pytest.mark.parametrize("delivered", [
+    ("成绩.html", "汇总成绩.html", "notes.html"),
+    ("成绩.html", "notes.html"),
+])
+async def test_1824_steer_keeps_quoted_names_with_a_shared_suffix(named_gate, delivered):
+    import asyncio
+
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate, mark_turn_writers
+    from pico_orchestrator.true_pi import steer as teacher_steer
+    from pico_orchestrator.true_pi.client import RpcEvent
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(
+            id="task", school_id="school-a", membership_id="member-a",
+            conversation_id="steer-quoted",
+        ))
+        session.add(RunRow(id="run", task_id="task"))
+    store = LedgerArtifactStore(named_gate, run_id="run")
+    prompt = "交《成绩.html》和《汇总成绩.html》"
+    steered_text = "再交 notes.html"
+    key = teacher_steer.turn_key("school-a", "member-a", "steer-quoted")
+    done_text = "已按要求交付。"
+
+    class SteerQuotedPi(FakeTransport):
+        async def start(self):
+            for item in self.scripted:
+                await self._event_q.put(RpcEvent(item))
+
+        async def send(self, command):
+            await super().send(command)
+            if command.get("type") == "steer" and self.after_steer:
+                for item in self.after_steer:
+                    await self._event_q.put(RpcEvent(item))
+                self.after_steer = []
+
+    msg_done = {"role": "assistant", "content": [{"type": "text", "text": done_text}],
+                "stopReason": "stop"}
+    transport = SteerQuotedPi(
+        scripted=[{"type": "agent_start"}, {"type": "turn_start"}],
+        scripted_after_prompt=[_turn(done_text)], assistant_text="",
+    )
+    transport.after_steer = [
+        {"type": "message_start", "message": {
+            "role": "user", "content": [{"type": "text", "text": steered_text}],
+        }},
+        {"type": "message_end", "message": {
+            "role": "user", "content": [{"type": "text", "text": steered_text}],
+        }},
+        {"type": "message_end", "message": msg_done},
+        {"type": "turn_end", "toolResults": [], "message": msg_done},
+        {"type": "agent_end", "willRetry": False, "messages": []},
+    ]
+    wrote = False
+
+    async def emit(kind, payload):
+        nonlocal wrote
+        if kind == "run.steer" and not wrote:
+            wrote = True
+            for title in delivered:
+                await store.write(_Principal(), title=title, kind="html",
+                                  content=f"<html><body>{title} 正文</body></html>")
+        async with named_gate.begin() as session:
+            await append_event(session, "run", kind, payload, commit=False)
+
+    async def _send_steer():
+        for _ in range(200):
+            live = teacher_steer._LIVE.get(key)
+            if live is not None and live.open:
+                return await teacher_steer.steer(key, steered_text)
+            await asyncio.sleep(0.01)
+        raise AssertionError("turn never went live")
+
+    run_task = asyncio.create_task(run_true_pi_agent(
+        prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=store, run_id="run", conversation_id="steer-quoted",
+        transport=transport, caps=RunCaps(edu_sidebar=True, max_seconds=5),
+    ))
+    assert await _send_steer() is True
+    result = await run_task
+    complete = len(delivered) == 3
+    if complete:
+        assert result.status == "succeeded", result.error
+    else:
+        assert result.status == "failed" and result.code == "delivery.self_check"
+        assert "汇总成绩.html" in result.error
+    async with named_gate.begin() as session:
+        model = await delivery_policy.first_delivery_model(session, "run")
+        assert model["required_outputs"] == ["notes.html", "成绩.html", "汇总成绩.html"]
+        run = await session.get(RunRow, "run")
+        run.status = result.status
+        mark_turn_writers(True)
+        await apply_delivery_gate(session, run, final_text=result.final_text, user_prompt=prompt)
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary",
+        ))).one().payload
+        assert summary["min_required"] == 3 and summary["ok"] is complete
+
+
+@pytest.mark.parametrize("prompt,upload", [
+    ("参考data.xlsx，再把data.xlsx按班统计，交 report.docx", "data.xlsx"),
+    ("看 www.x.com/index.html，交 report.docx", None),
+])
+@pytest.mark.parametrize("delivered", [True, False])
+async def test_1824_original_sentences_succeed_when_delivered(
+    monkeypatch, named_gate, prompt, upload, delivered,
+):
+    import io
+
+    import docx
+    from app.artifact_store import LedgerArtifactStore
+    from app.db import ArtifactRow, EventRow, RunRow, TaskRow, append_event
+    from app.delivery_gate import apply_delivery_gate
+    from pico_orchestrator.true_pi import runner
+    from sqlalchemy import select
+
+    async with named_gate.begin() as session:
+        session.add(TaskRow(id="task", school_id="school-a", membership_id="member-a"))
+        session.add(RunRow(id="run", task_id="task"))
+        if upload:
+            session.add(ArtifactRow(task_id="task", run_id=None, title=upload, kind="xlsx",
+                                    origin="upload", inline="input", byte_size=5))
+    monkeypatch.setattr(runner, "list_outputs", AsyncMock(return_value={}))
+    monkeypatch.setattr(runner, "land_outputs", AsyncMock(return_value=[]))
+    others = [upload] if upload else []
+    before = {**_report(), "others": others}
+    after = ({**_report([{"name": "report.docx", "ext": ".docx", "chars": 300}]), "others": others}
+             if delivered else before)
+    turn = _turn("已生成 report.docx。")
+    turn.insert(2, {"type": "tool_execution_start", "toolName": "write"})
+    peer = FakeTransport(
+        scripted=turn, scripted_after_prompt=[turn], assistant_text="",
+        bash_outputs=[json.dumps(before), json.dumps(after), "", json.dumps(after),
+                      "", json.dumps(after)],
+    )
+    peer.runner = SimpleNamespace(key="1824-original")
+    store = LedgerArtifactStore(named_gate, run_id="run")
+    document = docx.Document()
+    document.add_paragraph("按班统计的成绩说明。" * 30)
+    buffer = io.BytesIO()
+    document.save(buffer)
+
+    async def emit(kind, payload):
+        if kind == "run.model" and delivered:
+            await store.write(_Principal(), title="report.docx", kind="docx",
+                              content=buffer.getvalue())
+        async with named_gate.begin() as session:
+            await append_event(session, "run", kind, payload, commit=False)
+
+    result = await run_true_pi_agent(
+        prompt=prompt, principal=_Principal(), emit=emit, is_cancelled=_not_cancelled,
+        artifact_store=store, run_id="run", transport=peer, caps=RunCaps(max_seconds=5),
+    )
+    if not delivered:
+        assert result.status == "failed" and result.code == "delivery.self_check"
+        assert "report.docx" in result.error and "data.xlsx" not in result.error
+        return
+    assert result.status == "succeeded", result.error
+    async with named_gate.begin() as session:
+        run = await session.get(RunRow, "run")
+        run.status = result.status
+        await apply_delivery_gate(session, run, user_prompt=prompt, final_text=result.final_text)
+        summary = (await session.scalars(select(EventRow).where(
+            EventRow.run_id == "run", EventRow.type == "delivery.summary",
+        ))).one().payload
+        assert summary["min_required"] == 1 and summary["ok"]
