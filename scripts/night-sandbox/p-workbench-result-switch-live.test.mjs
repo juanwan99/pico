@@ -33,7 +33,8 @@ let browser;
 test.after(async () => (await browser)?.close());
 
 // Exercise the actual clicks, network waits and MutationObserver without an Edu account.
-async function exercise(t, fault) {
+// `later` counts the poll rounds after the opening one (#1792 folds ticks).
+async function exercise(t, fault, later = 3) {
   browser ??= loadPlaywright().chromium.launch({
     executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH,
   });
@@ -65,7 +66,7 @@ async function exercise(t, fault) {
     return route.fulfill({ json: [{ messageId: id }] });
   });
   await page.goto(base + '/c/new');
-  await page.evaluate(fault => {
+  await page.evaluate(([fault, later]) => {
     const main = document.querySelector('main');
     const panel = '<aside data-testid="result-panel">结果区</aside>';
     const toggle = '<button data-testid="result-panel-toggle">展开</button>';
@@ -152,10 +153,12 @@ async function exercise(t, fault) {
           await read();
           await messages;
           render(id);
-          await read();
-          // A superseded poll need not reach the events endpoint.
-          if (fault === 'lateFlash') await fetch('/api/pico/v1/tasks?conversation_id=' + id);
-          else await read();
+          for (let round = 1; round < later; round++) {
+            // A round that returns early need not reach the events endpoint.
+            if (fault === 'lateFlash' && round === 2) {
+              await fetch('/api/pico/v1/tasks?conversation_id=' + id);
+            } else await read();
+          }
           await new Promise(resolve => setTimeout(resolve, 300));
           await read(true);
           if (location.pathname !== '/c/' + id) return;
@@ -177,7 +180,7 @@ async function exercise(t, fault) {
       '<button data-testid="new-chat-button">新对话</button><nav data-testid="sidebar-task-history"></nav>');
     document.querySelector('[data-testid=new-chat-button]').onclick = home;
     home();
-  }, fault);
+  }, [fault, later]);
   const report = await checkSwitches(page, base, 'token', async name => {
     if (fault === 'slowCapture' && name === 'noAutoOpen.png') {
       await page.waitForFunction(() => performance.getEntriesByType('resource').filter(
@@ -193,6 +196,18 @@ test('all five checks pass for a clean switch and an observed ledger refresh', a
   const report = await exercise(t);
   assert.equal(report.checks.length, 5);
   assert.equal(report.exitCode, 0, JSON.stringify(report));
+});
+
+test('waits for however many poll rounds follow the opening one', async t => {
+  for (const later of [1, 2, 5]) {
+    const report = await exercise(t, undefined, later);
+    assert.equal(report.exitCode, 0, later + ' ' + JSON.stringify(report));
+  }
+});
+
+test('checks the last of five poll rounds, not the third', async t => {
+  const report = await exercise(t, 'lost', 5);
+  assert.equal(report.checks.find(row => row.name === 'manual').status, 'FAIL');
 });
 
 test('a frame retaining both A messages and panel at B’s URL is not a flash', async t => {
