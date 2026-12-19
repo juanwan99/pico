@@ -4,7 +4,9 @@
  * - rename B from the header: header and sidebar show the new name without a
  *   reload, and it is still there after one;
  * - rename B (the open chat) from the sidebar: the header follows at once;
- * - rename A (not open) from the sidebar: the header keeps B's name.
+ * - rename A (not open) from the sidebar: the header keeps B's name;
+ * - failed save from the header: toast shows, header and sidebar keep the old name;
+ * - blank or unchanged title: no save request, header and sidebar unchanged.
  * The chats are deleted at the end.
  */
 import path from 'node:path';
@@ -14,8 +16,8 @@ import { pathToFileURL } from 'node:url';
 import { sendPrompt, shot } from './lib.mjs';
 import { prepareCleanup, runChecks, runLive, successfulSubmission } from './p-workbench-ui-live.mjs';
 
-// zh-Hans com_ui_rename / com_ui_new_conversation_title (Conversations/ConvoOptions, RenameForm).
-export const copy = { rename: '重命名', input: '新对话标题' };
+// zh-Hans com_ui_rename / com_ui_new_conversation_title / com_ui_rename_failed.
+export const copy = { rename: '重命名', input: '新对话标题', failed: '重命名对话失败' };
 
 export const isRenameSave = response => response.request().method() === 'POST' &&
   new URL(response.url()).pathname === '/api/convos/update';
@@ -23,7 +25,12 @@ export const isRenameSave = response => response.request().method() === 'POST' &
 export async function checkRename(page, base, token, capture, errors) {
   const created = new Set();
   const tag = 'R1815' + randomBytes(3).toString('hex');
-  const names = { header: tag + '顶部改名', current: tag + '左栏改当前', other: tag + '左栏改另一条' };
+  const names = {
+    header: tag + '顶部改名',
+    current: tag + '左栏改当前',
+    other: tag + '左栏改另一条',
+    failed: tag + '失败名字',
+  };
   const home = page.locator('#pico-wb-home-input');
   const header = page.getByTestId('chat-title');
   const sidebar = page.getByTestId('sidebar-task-history');
@@ -89,6 +96,54 @@ export async function checkRename(page, base, token, capture, errors) {
         requestAnimationFrame(() => requestAnimationFrame(resolve))));
       assert.equal((await header.textContent()).trim(), names.current);
       assert.equal(new URL(page.url()).pathname, '/c/' + b);
+    },
+    async headerRenameFailure(row) {
+      row.step = 'route';
+      const handler = route => route.request().method() === 'POST'
+        ? route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'forced failure' }),
+        })
+        : route.continue();
+      await page.route('**/api/convos/update', handler);
+      try {
+        row.step = 'header';
+        await header.click();
+        await page.getByTestId('chat-title-input').fill(names.failed);
+        row.step = 'submit';
+        await page.getByTestId('chat-title-input').press('Enter');
+        row.step = 'toast';
+        await page.getByText(copy.failed, { exact: true }).waitFor();
+        await headerIs(names.current);
+        await sidebarHas(names.current);
+      } finally {
+        await page.unroute('**/api/convos/update', handler);
+      }
+    },
+    async headerRenameBlankOrSame(row) {
+      const saves = [];
+      const remember = request => {
+        if (request.method() === 'POST' &&
+          new URL(request.url()).pathname === '/api/convos/update') saves.push(request.url());
+      };
+      page.on('request', remember);
+      try {
+        for (const [step, value] of [['blank', '   '], ['same', names.current]]) {
+          row.step = step;
+          await header.click();
+          await page.getByTestId('chat-title-input').fill(value);
+          await page.getByTestId('chat-title-input').press('Enter');
+          await page.waitForFunction(() => !document.querySelector('[data-testid="chat-title-input"]'));
+          assert.equal((await header.textContent()).trim(), names.current);
+        }
+        await page.evaluate(() => new Promise(resolve =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        await sidebarHas(names.current);
+        assert.deepEqual(saves, []);
+      } finally {
+        page.off('request', remember);
+      }
     },
   }, capture, prepareCleanup(page, base, token, created), errors);
 }

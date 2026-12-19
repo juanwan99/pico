@@ -40,10 +40,14 @@ test('daily and manual entries use the same drill command, ahead of the long ask
 
 test('menu and input labels match the Chinese UI the drill teacher sees', () => {
   const zh = JSON.parse(client('locales/zh-Hans/translation.json'));
-  assert.deepEqual([zh.com_ui_rename, zh.com_ui_new_conversation_title], [copy.rename, copy.input]);
+  assert.deepEqual(
+    [zh.com_ui_rename, zh.com_ui_new_conversation_title, zh.com_ui_rename_failed],
+    [copy.rename, copy.input, copy.failed],
+  );
   for (const overlay of ['zh-Hans.brand.json', 'zh-Hans.upstream-backfill.json']) {
     const keys = Object.keys(JSON.parse(client('locales/pico/' + overlay)));
-    assert.ok(!keys.includes('com_ui_rename') && !keys.includes('com_ui_new_conversation_title'), overlay);
+    assert.ok(!keys.includes('com_ui_rename') && !keys.includes('com_ui_new_conversation_title') &&
+      !keys.includes('com_ui_rename_failed'), overlay);
   }
   assert.ok(client('components/Conversations/ConvoOptions/ConvoOptions.tsx').includes("label: localize('com_ui_rename')"));
   assert.ok(client('components/Conversations/RenameForm.tsx').includes("aria-label={localize('com_ui_new_conversation_title')}"));
