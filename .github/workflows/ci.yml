@@ -2,8 +2,8 @@ name: ci
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
+  schedule:
+    - cron: '37 9 * * *'
   pull_request:
     branches: [main]
     # No paths-ignore: the main ruleset requires all three checks, so a
@@ -12,7 +12,7 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   python:
