@@ -18,10 +18,10 @@ from sandbox_worker.external_browser_js import FOCUS_JS
 logger = logging.getLogger(__name__)
 ControlState = Literal["observing", "acting", "waiting_human", "stopped"]
 HUMAN_REQUIRED_CODE, SECRET_MASK, _EVAL_ERR = _b.HUMAN_REQUIRED_CODE, _b.SECRET_MASK, object()
-_WATCH_JS = """(delta, field) => {
+_WATCH_JS = """(delta, focus) => {
   if (!window.__picoExtWatch) {
     const s = {seq: 0, internal: 0, pendingChange: new WeakSet()};
-    const watch = event => {
+    s.watch = event => {
       const path = event.composedPath(), target = path[0];
       // Moving to the next field commits the previous input on blur.
       const commit = event.type === 'change' && s.pendingChange.delete(target);
@@ -35,20 +35,26 @@ _WATCH_JS = """(delta, field) => {
       const own = target === s.field || (event.type === 'pointerdown' && path.includes(s.field));
       if (!s.internal || (!own && !commit && !moved)) s.seq++;
     };
-    for (const type of ['pointerdown', 'keydown', 'input', 'change'])
-      document.addEventListener(type, watch, true);
     window.__picoExtWatch = s;
   }
   const s = window.__picoExtWatch;
-  // Each snapshot includes edits still awaiting blur, even if tab selection installed the watch.
-  if (delta === null && field?.matches('input,textarea')) s.pendingChange.add(field);
+  const bind = doc => {
+    """ + _g._DEEP_JS + """
+    doc.defaultView.__picoExtWatch = s;
+    // A field edited before the snapshot can still fire change on blur.
+    const field = focus(doc);
+    if (field?.matches('input,textarea')) s.pendingChange.add(field);
+    for (const type of ['pointerdown', 'keydown', 'input', 'change'])
+      doc.addEventListener(type, s.watch, true);
+    for (const frame of deep(doc, 'iframe,frame'))
+      if (frame.contentDocument) bind(frame.contentDocument);
+  };
+  if (delta === null) bind(document);
   s.internal = delta === null ? 0 : Math.max(0, s.internal + delta);
-  if (delta === 1) s.field = field;
   if (!s.internal) s.field = s.radio = null;
   return s.seq;
 }"""
-_WATCH_FIELD_JS = f"e => ({_WATCH_JS})(1, e)"
-_WATCH_SNAPSHOT_JS = f"() => ({_WATCH_JS})(null, ({FOCUS_JS})())"
+_WATCH_SNAPSHOT_JS = f"() => ({_WATCH_JS})(null, {FOCUS_JS})"
 # Only the structural attribute after a role/name is exempt from password masking.
 _ROW_REF = re.compile(
     r'(?m)^ *- [\w-]+(?: "(?:[^"\\\n]|\\.)*")?(?: \[[^\]\n]*\])*? '
@@ -240,13 +246,11 @@ class ExternalBrowserSession:
         except Exception:
             logger.debug("external best-effort call failed", exc_info=True)
             return default
-    async def _verify_stamp(self, page: Any, req: bool, *, start=False, field=None) -> None:
+    async def _verify_stamp(self, page: Any, req: bool, *, start=False) -> None:
         epoch, stamp = self._interrupt, self._stamp
         stale = self._needs_reread or (req and self._stamp is None)
         if start or (not stale and stamp is not None):
-            watch = (field.evaluate(_WATCH_FIELD_JS) if field is not None
-                     else page.evaluate(_WATCH_JS, int(start)))
-            seq = await self._try(watch, 1.5, _EVAL_ERR)
+            seq = await self._try(page.evaluate(_WATCH_JS, int(start)), 1.5, _EVAL_ERR)
             cur = (page, str(page.url or ""), self._nav.get(page, 0), seq)
             stale = not isinstance(seq, int) or (stamp is not None and cur != stamp)
         self._dispatch_gate(epoch, page)
@@ -289,14 +293,19 @@ class ExternalBrowserSession:
             normalized = (" ".join(v.split()) for v in (*self._pws, *values))
             self._pws = list(dict.fromkeys([*self._pws, *values, *normalized]))
             return values
+        self._stamp, self._needs_reread = None, True
         try:
+            seq = await asyncio.wait_for(page.evaluate(_WATCH_SNAPSHOT_JS), 1.5)
+            stamp = (page, page.url, self._nav[page], seq)
             before = await passwords()
             text = str(await page.aria_snapshot(mode="ai", timeout=10_000) or "")
             after = await passwords()
+            current = await asyncio.wait_for(page.evaluate(_WATCH_JS, 0), 1.5)
         except (_pw.Error, RuntimeError, TimeoutError):
             self._guard()
             raise _eb("snapshot_failed", "未能生成外部页面快照") from None
-        if origin != self._check_origin(page.url) or before != after:
+        if (origin != self._check_origin(page.url) or before != after or not isinstance(seq, int)
+                or stamp != (self._page, page.url, self._nav[page], current)):
             raise _eb("snapshot_failed", "页面已变化，已拒绝快照")
         parts, start = [], 0
         for match in _ROW_REF.finditer(text):
@@ -305,10 +314,9 @@ class ExternalBrowserSession:
         parts.append(_b._mask_action_values(text[start:], self._pws))
         text = _b.mask_typed_box_values("".join(parts), self._typed)
         text = _g.wrap_untrusted(origin, text, _b.SNAPSHOT_MAX_CHARS)
-        seq = int(await self._try(page.evaluate(_WATCH_SNAPSHOT_JS, None), 1.5, 0) or 0)
         self.refs.update(text, page=page)
         self._last_url, self._needs_reread = str(page.url or ""), False
-        self._stamp = (page, self._last_url, self._nav.get(page, 0), seq)
+        self._stamp = stamp
         return text
 
     async def screenshot_png(self) -> bytes:

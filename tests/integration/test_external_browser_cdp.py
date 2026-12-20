@@ -1237,7 +1237,7 @@ async def _check_edit_before_snapshot(ext, page, index):
     assert await page.get_by_label("备注").input_value() == "周五"
 
 
-@pytest.mark.parametrize("role", ["option", "tab", "treeitem"])
+@pytest.mark.parametrize("role", ["option", "tab", "treeitem", "gridcell"])
 async def test_cdp_review_enter_on_focused_choice(controlled_browser, role):
     ext = controlled_browser
     page = ext._page

@@ -2,21 +2,13 @@
 
 from __future__ import annotations
 
-from sandbox_worker.browser import CHECK_ROLES
-
-_FIELD_SELECTOR = "input,textarea,select,summary,iframe," + ",".join(
-    f"[role={role}]" for role in sorted(CHECK_ROLES | {
-        "combobox", "menuitem", "option", "searchbox", "tab", "textbox", "treeitem",
-    })
-)
-
 # Describes one control for the risk gate: what it is, its form, and the words around it.
 EL_JS = """(e, focused = false) => {
   const watch = window.__picoExtWatch;
   if (watch?.internal) watch.field = e;
-  const action = e.closest('button,a,[role=button],[role=link]');
   // Programmatic focus on a prose container does not make its text a control name.
-  if (focused && !action && !e.isContentEditable && !e.matches('""" + _FIELD_SELECTOR + """'))
+  if (focused && !e.isContentEditable && !e.closest('button,a,[role]') &&
+      e.matches('html,body,main,article,section,div,p,span,header,footer,aside'))
     return {tag: e.tagName, frame_url: self.origin};
   const lo = v => String(v || '').toLowerCase(),
     g = (n, k) => lo(n.getAttribute?.(k)),
@@ -26,7 +18,7 @@ EL_JS = """(e, focused = false) => {
     f = e.form || e.closest?.('form'),
     label = n => (n.ariaLabelledByElements || [])
       .map(l => g(l, 'aria-label') || l.textContent).join(' '),
-    h = action || e,
+    h = e.closest?.('button,a,[role=button],[role=link]') || e,
     ht = lo(h.tagName),
     ha = g(h, 'type'),
     hp = lo(h.type) || ha,
@@ -71,8 +63,8 @@ EL_JS = """(e, focused = false) => {
 }"""
 
 # The focused element, descending into open shadow roots.
-FOCUS_JS = """() => {
-  let e = document.activeElement;
+FOCUS_JS = """root => {
+  let e = root ? root.activeElement : document.activeElement;
   while (e?.shadowRoot?.activeElement) e = e.shadowRoot.activeElement;
   return e;
 }"""
