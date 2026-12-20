@@ -330,7 +330,7 @@ cmd_drill() {
   local source="$1" latest dir img_api img_meili out n f part base api_container
   local root_gb work_gb min_root min_work arg hour allow_daytime="" device disk target disk_seen=" "
   local drill_io_bps drill_io_iops drill_blkio_weight drill_memory meili_index_mem meili_index_threads
-  local drill_child=""
+  local drill_child="" src_dev dst_dev
   local -a limits drill_disks=()
   shift
   for arg; do
@@ -371,10 +371,10 @@ cmd_drill() {
       drill_disks+=("$disk")
     fi
   done
-  drill_io_bps="${PICO_BACKUP_DRILL_IO_BPS:-15mb}"
-  drill_io_iops="${PICO_BACKUP_DRILL_IO_IOPS:-150}"
+  drill_io_bps="${PICO_BACKUP_DRILL_IO_BPS:-20mb}"
+  drill_io_iops="${PICO_BACKUP_DRILL_IO_IOPS:-400}"
   drill_blkio_weight="${PICO_BACKUP_DRILL_BLKIO_WEIGHT:-100}"
-  drill_memory="${PICO_BACKUP_DRILL_MEMORY:-1g}"
+  drill_memory="${PICO_BACKUP_DRILL_MEMORY:-2g}"
   meili_index_mem="${PICO_BACKUP_DRILL_MEILI_INDEX_MEMORY:-512Mb}"
   meili_index_threads="${PICO_BACKUP_DRILL_MEILI_INDEX_THREADS:-1}"
   limits=(
@@ -406,7 +406,13 @@ cmd_drill() {
   trap 'trap "" INT TERM; [[ -n "${drill_child:-}" ]] && { kill "$drill_child" 2>/dev/null || true; wait "$drill_child" 2>/dev/null || true; }; exit 130' INT
   trap 'trap "" INT TERM; [[ -n "${drill_child:-}" ]] && { kill "$drill_child" 2>/dev/null || true; wait "$drill_child" 2>/dev/null || true; }; exit 143' TERM
   if [[ "$source" == drill-local ]]; then
-    cp -a "$LOCAL_DIR/$latest/." "$dir/" || drill_fail "copy $latest"
+    src_dev="$(stat -c %d "$LOCAL_DIR/$latest")" || drill_fail "stat $latest"
+    dst_dev="$(stat -c %d "$dir")" || drill_fail "stat $dir"
+    if [[ "$src_dev" == "$dst_dev" ]]; then
+      cp -al "$LOCAL_DIR/$latest/." "$dir/" || drill_fail "link $latest"
+    else
+      cp -a "$LOCAL_DIR/$latest/." "$dir/" || drill_fail "copy $latest"
+    fi
   else
     rclone_cmd copy "$REMOTE/$latest" "$dir" || drill_fail "download $latest"
   fi
@@ -417,6 +423,10 @@ cmd_drill() {
     rm -f "$base".part-*
   done
   if [[ "$CORRUPT" == armed ]]; then
+    # Break any hard link before mutating in place so the source backup stays untouched.
+    cp -p "$dir/mongo.archive.gz" "$dir/mongo.archive.gz.corrupt" &&
+      mv -f "$dir/mongo.archive.gz.corrupt" "$dir/mongo.archive.gz" \
+      || drill_fail "isolate mongo.archive.gz"
     # invert byte 1000 (a fixed value would be no change when the byte already held it)
     n="$(dd if="$dir/mongo.archive.gz" bs=1 skip=1000 count=1 status=none | od -An -tu1 | tr -d ' ')"
     printf "\\x$(printf %02x $((n ^ 255)))" | dd of="$dir/mongo.archive.gz" bs=1 seek=1000 conv=notrunc status=none
@@ -460,8 +470,9 @@ raise SystemExit(0 if qc == "ok" and runs > 0 else 1)')" || drill_fail "pico.db:
   done
 
   img_meili="$(docker inspect -f '{{.Config.Image}}' "$MEILI")"
-  mkdir -p "$dir/meili-db"
+  mkdir -p "$dir/meili-db/tmp"
   docker run -d --rm --name pico-drill-meili --network none "${limits[@]}" \
+    -e TMPDIR=/meili_data/tmp \
     -v "$dir/meili.dump:/d.dump:ro" -v "$dir/meili-db:/meili_data" --user "$(id -u):$(id -g)" \
     "$img_meili" meilisearch --import-dump /d.dump --db-path /meili_data/db \
     --max-indexing-memory "$meili_index_mem" --max-indexing-threads "$meili_index_threads" \

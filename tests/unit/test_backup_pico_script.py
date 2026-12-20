@@ -202,8 +202,22 @@ if [[ "$*" == *'/stats'* ]]; then echo '{"indexes":{"fixture":{"numberOfDocument
 if [[ "$1" == run ]]; then
   for arg; do
     case "$arg" in
-      */mongo-db:/data/db|*/meili-db:/meili_data)
+      */mongo-db:/data/db)
         test -d "${arg%%:*}"
+        ;;
+      */meili-db:/meili_data)
+        test -d "${arg%%:*}"
+        test -d "${arg%%:*}/tmp"
+        if [[ -n "${BACKUP_TEST_HARDLINK_CHECK:-}" ]]; then
+          dump_in_drill="$(dirname "${arg%%:*}")/meili.dump"
+          [[ "$(stat -c %i "$dump_in_drill")" == "$(stat -c %i "$BACKUP_TEST_HARDLINK_CHECK")" ]]
+          [[ "$(stat -c %h "$BACKUP_TEST_HARDLINK_CHECK")" -ge 2 ]]
+        fi
+        if [[ -n "${BACKUP_TEST_CROSS_DEV_CHECK:-}" ]]; then
+          dump_in_drill="$(dirname "${arg%%:*}")/meili.dump"
+          [[ "$(stat -c %i "$dump_in_drill")" != "$(stat -c %i "$BACKUP_TEST_CROSS_DEV_CHECK")" ]]
+          [[ "$(stat -c %h "$BACKUP_TEST_CROSS_DEV_CHECK")" -eq 1 ]]
+        fi
         ;;
       type=bind,source=*,target=/backup)
         dir="${arg#type=bind,source=}"
@@ -493,9 +507,9 @@ def test_drill_database_bind_mounts_user_and_limits(tmp_path, monkeypatch, custo
         monkeypatch.setenv("BACKUP_TEST_ROOT_DEVICE", "/dev/vda1")
         monkeypatch.setenv("BACKUP_TEST_DEVICE", "/dev/vdb")
         monkeypatch.setenv("PICO_BACKUP_DRILL_CPUS", "0.5")
-        monkeypatch.setenv("PICO_BACKUP_DRILL_MEMORY", "2g")
+        monkeypatch.setenv("PICO_BACKUP_DRILL_MEMORY", "3g")
         monkeypatch.setenv("PICO_BACKUP_DRILL_BLKIO_WEIGHT", "200")
-        monkeypatch.setenv("PICO_BACKUP_DRILL_IO_BPS", "20mb")
+        monkeypatch.setenv("PICO_BACKUP_DRILL_IO_BPS", "15mb")
         monkeypatch.setenv("PICO_BACKUP_DRILL_IO_IOPS", "250")
         monkeypatch.setenv("PICO_BACKUP_DRILL_MEILI_INDEX_MEMORY", "768Mb")
         monkeypatch.setenv("PICO_BACKUP_DRILL_MEILI_INDEX_THREADS", "2")
@@ -507,6 +521,7 @@ def test_drill_database_bind_mounts_user_and_limits(tmp_path, monkeypatch, custo
     directory = tmp_path / "work/drill-fixture"
     assert f"-v {directory}/mongo-db:/data/db" in mongo
     assert f"-v {directory}/meili-db:/meili_data" in meili
+    assert "-e TMPDIR=/meili_data/tmp " in meili
     assert "--db-path /meili_data/db " in meili
     assert "--db-path /tmp/drill-db" not in meili
     assert ":/drill-db" not in meili
@@ -515,9 +530,9 @@ def test_drill_database_bind_mounts_user_and_limits(tmp_path, monkeypatch, custo
     assert f"--max-indexing-memory {index_mem} " in meili
     assert f"--max-indexing-threads {index_threads} " in meili
     disks = ["/dev/vda", "/dev/vdb"] if custom else ["/dev/nvme0n1"]
-    bps = "20mb" if custom else "15mb"
-    iops = "250" if custom else "150"
-    memory = "2g" if custom else "1g"
+    bps = "15mb" if custom else "20mb"
+    iops = "250" if custom else "400"
+    memory = "3g" if custom else "2g"
     weight = "200" if custom else "100"
     for command in (mongo, meili):
         assert f"--user {os.getuid()}:{os.getgid()} " in command
@@ -830,7 +845,31 @@ def test_local_drill_no_complete(tmp_path):
     _assert_local_only(tmp_path)
 
 
-def test_local_drill_and_corruption(tmp_path):
+def test_local_drill_cross_device_falls_back_to_copy(tmp_path, monkeypatch):
+    assert _run_backup(tmp_path, command="run-local", stamp=_stamp(1)).returncode == 0
+    folder = tmp_path / "pico-backup-local" / _stamp(1)
+    src_dump = folder / "meili.dump"
+    real_stat = subprocess.check_output(["bash", "-c", "command -p command -v stat"], text=True).strip()
+    fake_stat = tmp_path / "stat"
+    fake_stat.write_text(
+        f"#!/bin/bash\n"
+        f"if [[ \"$1 $2\" == '-c %d' ]]; then\n"
+        f"  [[ \"$3\" == *'/work/drill-'* ]] && echo 200 || echo 100\n"
+        f"  exit 0\n"
+        f"fi\n"
+        f"exec {real_stat} \"$@\"\n",
+        encoding="utf-8",
+    )
+    fake_stat.chmod(0o755)
+    # Reuse docker hook: if it wrongly hard-linked across devices, st_nlink would be >= 2.
+    monkeypatch.setenv("BACKUP_TEST_CROSS_DEV_CHECK", str(src_dump))
+    result = _run_backup(tmp_path, command="drill-local")
+    monkeypatch.delenv("BACKUP_TEST_CROSS_DEV_CHECK")
+    assert result.returncode == 0, (tmp_path / "logs/pico-backup.log").read_text()
+    assert f"DRILL_OK {_stamp(1)}" in (tmp_path / "logs/pico-backup.log").read_text()
+
+
+def test_local_drill_and_corruption(tmp_path, monkeypatch):
     local = tmp_path / "pico-backup-local"
     (local / _stamp(1)).mkdir(parents=True)
     (local / _stamp(1) / "COMPLETE").touch()
@@ -841,8 +880,16 @@ def test_local_drill_and_corruption(tmp_path):
     daily_before = daily.read_bytes()
     log = tmp_path / "logs/pico-backup.log"
     status = tmp_path / "logs/pico-backup-local-drill-status.json"
+    folder = local / _stamp(2)
+    src_dump = folder / "meili.dump"
+    src_mongo = folder / "mongo.archive.gz"
+    src_mongo_before = src_mongo.read_bytes()
+    src_mongo_inode = src_mongo.stat().st_ino
+    monkeypatch.setenv("BACKUP_TEST_HARDLINK_CHECK", str(src_dump))
     result = _run_backup(tmp_path, command="drill-local")
+    monkeypatch.delenv("BACKUP_TEST_HARDLINK_CHECK")
     assert result.returncode == 0, log.read_text()
+    assert src_dump.stat().st_nlink == 1
     assert f"DRILL_OK {_stamp(2)}" in log.read_text()
     assert "drill mongo:" in log.read_text() and "drill meili:" in log.read_text()
     before = status.read_bytes()
@@ -851,7 +898,8 @@ def test_local_drill_and_corruption(tmp_path):
     assert result.returncode == 0 and "CORRUPT_CAUGHT sha256 mismatch" in log.read_text()
     assert status.read_bytes() == before
     assert not (tmp_path / "alert.log").exists()
-    folder = local / _stamp(2)
+    assert src_mongo.read_bytes() == src_mongo_before
+    assert src_mongo.stat().st_ino == src_mongo_inode
     subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=folder, check=True)
     with (folder / "mongo.archive.gz").open("r+b") as archive:
         archive.write(b"x")
