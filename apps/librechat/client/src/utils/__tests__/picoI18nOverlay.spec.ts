@@ -127,24 +127,49 @@ describe('Pico i18n overlay', () => {
     expect(i18n.t('com_ui_no_valid_items')).toBe(message);
   });
 
-  it('keeps English words out of the Chinese backfill (#1808)', () => {
-    // Product and protocol names, units and key names stay as they are; ordinary words do not.
+  const ownNames = ['com_nav_lang_norwegian_nynorsk', 'com_ui_skill_name_placeholder'] as const;
+
+  function englishBackfillKeys(table: Record<string, string>) {
+    // Match complete names. Only allow token units in counts, savings and balances.
     const names =
-      /\b(?:Pico|API|MCP|OAuth|OpenAI|OpenID Connect|OpenID|AWS|Bedrock|Access Key ID|Secret|ID|Enter|Token|URL|URI|JSON|YAML|Markdown|Mermaid|React|HTML|SVG|PDF|SKILL\.md|STT|OBO|ISO|UTC|Cmd|Ctrl|Alt|Esc|Claude|YouTube|Tavily|shadcn\/ui|Responses|Pro|SSE|HTTPS|tokens?|MB|KB)\b/g;
-    const ownNames = ['com_nav_lang_norwegian_nynorsk', 'com_ui_skill_name_placeholder'];
-    const english = Object.entries(zhBackfill as Record<string, string>)
-      .filter(([key]) => !ownNames.includes(key))
+      /\b(?:Pico|API|MCP|OAuth|OpenAI|OpenID Connect|OpenID|AWS|Bedrock|Access Key ID|Secret|ID|Enter|URL|URI|JSON|YAML|Markdown|Mermaid|React|HTML|SVG|PDF|SKILL\.md|STT|OBO|ISO|UTC|Cmd|Ctrl|Alt|Esc|Claude|YouTube|Tavily|shadcn\/ui|Responses API|SSE|HTTPS|MB|KB)\b/g;
+    return Object.entries(table)
+      .filter(
+        ([key, value]) => !ownNames.some((name) => key === name && value === upstreamEn[name]),
+      )
       .filter(([, value]) =>
         /[A-Za-z]{2,}/.test(
           value
             .replace(/https?:\/\/\S*/g, '')
+            .replace(/「Pro」/g, '')
+            .replace(/\{\{\d+\}\} tokens\b|省 token\b|\bToken 余额/g, '')
             .replace(/\{\{[^}]*\}\}|\{[^}]*\}/g, '')
             .replace(names, '')
             .replace(/\.(?:zip|skill|md)\b/g, ''),
         ),
       )
       .map(([key]) => key);
-    expect(english).toEqual([]);
+  }
+
+  it('keeps English words out of the Chinese backfill (#1808)', () => {
+    expect(englishBackfillKeys(zhBackfill)).toEqual([]);
+  });
+
+  it.each(['暂无chats', '查看 Responses', '普通 Responses', 'Pro', 'Token', 'token', 'tokens'])(
+    'flags ordinary English outside a name or unit in "%s"',
+    (value) => {
+      expect(englishBackfillKeys({ label: value })).toEqual(['label']);
+    },
+  );
+
+  it('checks the rest of a label even when it contains an allowed name or unit', () => {
+    expect(englishBackfillKeys({ label: 'Responses API 返回 Responses，已用 {{0}} tokens' })).toEqual([
+      'label',
+    ]);
+  });
+
+  it.each(ownNames)('does not exempt arbitrary text under %s', (key) => {
+    expect(englishBackfillKeys({ [key]: '查看 chats' })).toEqual([key]);
   });
 
   it('matches pre-migration translations for every active key', () => {
