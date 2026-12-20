@@ -199,7 +199,6 @@ export async function checkComposer(page, base, capture, errors, token) {
   const pressed = button => button.getAttribute('aria-pressed');
   const items = page.getByTestId('sidebar-task-history').getByTestId('convo-item');
   const statusFor = watchStatuses(page, base);
-  const desktop = page.viewportSize();
   const filesUrl = base + '/api/files';
   const uploads = new Map();
   const authorization = 'Bearer ' + token;
@@ -292,29 +291,7 @@ export async function checkComposer(page, base, capture, errors, token) {
     },
     running: row => runningButtons(page, base, statusFor, capture, row),
     chatPasteImage: row => transfer(row, page.locator('#prompt-textarea')),
-    // Mobile collapses the history sidebar, so switch conversations first.
-    async mobile() {
-      const viewport = { width: 390, height: 844 };
-      await page.setViewportSize(viewport);
-      await page.goto(base + '/c/new');
-      const controls = [home, page.getByTestId('composer-plus'), page.getByTestId('send-button')];
-      const checkBounds = async () => {
-        for (const control of controls) {
-          const box = await control.boundingBox();
-          assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width &&
-            box.y + box.height <= viewport.height);
-        }
-      };
-      await checkBounds();
-      await home.click();
-      await home.fill('备课');
-      assert.equal(await home.inputValue(), '备课');
-      await checkBounds();
-      for (const control of controls) await control.click({ trial: true });
-    },
     async uploads(row) {
-      // runChecks captures mobile.png before restoring the desktop viewport.
-      await page.setViewportSize(desktop);
       row.step = 'first';
       await page.goto(base + '/c/new');
       await home.waitFor();

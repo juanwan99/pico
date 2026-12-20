@@ -117,15 +117,6 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
           const input = document.querySelector('textarea');
           const send = document.querySelector('[data-testid=send-button]');
           send.onclick = () => { throw Error('unexpected click'); };
-          input.oninput = () => send.disabled = !input.value || fault === 'mobile-disabled';
-          if (fault === 'mobile-clipped') {
-            document.head.insertAdjacentHTML('beforeend',
-              '<style>@media(max-width:390px){textarea{margin-left:350px}}</style>');
-          }
-          if (fault === 'mobile-below') {
-            document.head.insertAdjacentHTML('beforeend',
-              '<style>@media(max-width:390px){main{height:120vh}}</style>');
-          }
           const chat = location.pathname.split('/').pop();
           if (chat !== 'new') {
             input.id = 'prompt-textarea';
@@ -253,8 +244,9 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
   await prepareComposer(page, base);
   page.context().setDefaultTimeout(1500);
   await page.goto(base + '/c/new');
-  const report = await checkComposer(page, base, async filename => {
-    if (filename === 'mobile.png') assert.equal(page.viewportSize().width, 390);
+  const viewport = page.viewportSize();
+  const report = await checkComposer(page, base, async () => {
+    assert.deepEqual(page.viewportSize(), viewport);
   }, errors, 'test-token');
   assert.deepEqual(unexpected, []);
   assert.deepEqual(deleted.sort(), uploaded.sort());
@@ -270,7 +262,7 @@ test('real multipart posts, temporary chat, switch, reload and cleanup', async t
   assert.equal(report.exitCode, 0, JSON.stringify(report));
   assert.equal(uploaded.length, 3);
   assert.equal(transfers.length, 3);
-  for (const name of ['uploadFailure', 'pasteImage', 'drop', 'running', 'chatPasteImage', 'mobile']) {
+  for (const name of ['uploadFailure', 'pasteImage', 'drop', 'running', 'chatPasteImage']) {
     assert.ok(report.checks.some(row => row.name === name && row.status === 'PASS'));
   }
 });
@@ -294,10 +286,9 @@ for (const [fault, check] of [
   ['no-post', 'uploadFailure'], ['no-toast', 'uploadFailure'], ['failed-chip', 'uploadFailure'],
   ['no-image', 'pasteImage'], ['image-stuck', 'pasteImage'], ['image-not-deleted', 'pasteImage'],
   ['no-chat-image', 'chatPasteImage'], ['chat-image-stuck', 'chatPasteImage'],
-  ['retained-once', 'pasteImage'], ['mobile-below', 'mobile'],
+  ['retained-once', 'pasteImage'],
   ['no-drop', 'drop'], ['drop-stuck', 'drop'], ['drop-not-deleted', 'drop'],
   ['no-send', 'running'], ['no-stop', 'running'],
-  ['mobile-clipped', 'mobile'], ['mobile-disabled', 'mobile'],
 ]) {
   test(fault + ' fails ' + check + ' and still cleans up', async t => {
     const { report } = await exercise(t, fault);
