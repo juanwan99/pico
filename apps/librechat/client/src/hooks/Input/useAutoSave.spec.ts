@@ -31,11 +31,12 @@ jest.mock('~/utils', () => ({
 
 import React from 'react';
 import axios from 'axios';
+import { QueryClient } from '@tanstack/react-query';
 import { useForm } from 'react-hook-form';
 import { TextDecoder, TextEncoder } from 'util';
 import { renderHook, act } from '@testing-library/react';
 import { useRecoilValue } from 'recoil';
-import { Constants, EndpointURLs, LocalStorageKeys, request } from 'librechat-data-provider';
+import { Constants, EndpointURLs, LocalStorageKeys, QueryKeys, request } from 'librechat-data-provider';
 import { markStreamStartFailedMetadata } from '~/utils/messages';
 import useFileDeletion from '~/hooks/Files/useFileDeletion';
 import useUpdateFiles from '~/hooks/Files/useUpdateFiles';
@@ -44,6 +45,12 @@ import { useGetFiles } from '~/data-provider';
 import { encodeBase64, getAskAnswerDraftId, getDraft, setDraft } from '~/utils';
 import store from '~/store';
 import { useAutoSave } from './useAutoSave';
+
+const mockQueryClient = new QueryClient();
+jest.mock('@tanstack/react-query', () => ({
+  ...jest.requireActual('@tanstack/react-query'),
+  useQueryClient: () => mockQueryClient,
+}));
 
 let mockStreamStatus: {
   data?: { active: boolean };
@@ -356,9 +363,9 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
         (useChatFormContext as jest.Mock).mockReturnValue({ ...methods, ...form });
         const [files, setFiles] = React.useState(new Map());
         useAutoSave({ ...props, textAreaRef, files, setFiles });
-        const { updateFileById, deleteFileById } = useUpdateFiles(setFiles);
+        const { addFile, updateFileById, deleteFileById } = useUpdateFiles(setFiles);
         return {
-          files, setFiles, updateFileById, deleteFileById,
+          files, setFiles, addFile, updateFileById, deleteFileById,
           reset: methods.reset, setValue: methods.setValue,
         };
       },
@@ -388,6 +395,9 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       removeFile: (id: string) => act(() => tab.result.current.deleteFileById(id)),
       fileIds: () => Array.from(tab.result.current.files.keys()),
       file: (key: string) => tab.result.current.files.get(key),
+      startUpload: (id: string) => act(() => tab.result.current.addFile({
+        file_id: id, progress: 0.3, size: 1,
+      })),
       completeUpload: (tempId: string, fileId: string) =>
         act(() => tab.result.current.updateFileById(tempId, {
           file_id: fileId, temp_file_id: tempId, progress: 1,
@@ -632,6 +642,156 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
 
   const pendingFiles = LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO;
   const filesA = LocalStorageKeys.FILES_DRAFT + 'chat-a';
+
+  describe('first file list after reload (#1756)', () => {
+    const pendingA = pendingFiles + ':chat-a';
+    const queryKey = [QueryKeys.files];
+    const beta = { ...uploads[1], temp_file_id: 'tmp-b' };
+    const gamma = { file_id: 'gamma', temp_file_id: 'tmp-c', bytes: 1 };
+    type FileRow = typeof uploads[number] & { temp_file_id?: string };
+    let respond: (rows: FileRow[]) => Promise<void>;
+
+    beforeEach(() => {
+      let resolve: (rows: FileRow[]) => void;
+      const response = new Promise<FileRow[]>((done) => { resolve = done; });
+      const request = mockQueryClient.fetchQuery(queryKey, () => response);
+      respond = async (rows) => {
+        resolve(rows);
+        await request;
+      };
+      (useGetFiles as jest.Mock).mockImplementation(() => {
+        const state = mockQueryClient.getQueryState(queryKey);
+        return { data: state?.data, isFetching: state?.fetchStatus === 'fetching' };
+      });
+    });
+    afterEach(() => mockQueryClient.clear());
+
+    function upload(tab: ReturnType<typeof openTab>, row = beta) {
+      tab.startUpload(row.temp_file_id);
+      mockQueryClient.setQueryData<FileRow[]>(queryKey, (old) => [row, ...(old ?? [])]);
+      tab.completeUpload(row.temp_file_id, row.file_id);
+    }
+
+    it.each([filesA, pendingA])('waits for the list before pruning %s', async (key) => {
+      localStorage.setItem(key, '["alpha","expired","beta"]');
+      const tab = openTab('chat-a');
+      expect(localStorage.getItem(key)).toBe('["alpha","expired","beta"]');
+      await respond(uploads);
+      tab.show('chat-a', false);
+      expect(tab.fileIds()).toEqual(['alpha', 'beta']);
+      expect(tab.file('alpha')).toMatchObject({ attached: true });
+      expect(localStorage.getItem(key)).toBe('["alpha","beta"]');
+    });
+
+    it.each(['offline', 'before list', 'with list'])('settles a run ending %s', async (when) => {
+      localStorage.setItem(pendingA, '["alpha"]');
+      const tab = openTab('chat-a');
+      if (when === 'offline') {
+        mockStreamStatus = idleStatus;
+        tab.show('chat-a', false);
+      } else {
+        reconnectA(tab);
+      }
+      upload(tab);
+      if (when === 'before list') tab.finish();
+      await respond([uploads[0]]);
+      if (when === 'with list') tab.finish();
+      else tab.show('chat-a', false);
+      expect(tab.fileIds()).toEqual(['alpha', 'tmp-b']);
+      expect(localStorage.getItem(pendingA)).toBeNull();
+      expect(localStorage.getItem(filesA)).toBe('["alpha","tmp-b"]');
+      tab.show('chat-b', false);
+      tab.show('chat-a', false);
+      expect(tab.file('tmp-b')).toMatchObject({ file_id: 'beta', attached: true });
+    });
+
+    it.each([filesA, pendingA])('merges uploads into %s once when only one is listed', async (key) => {
+      localStorage.setItem(key, '["alpha"]');
+      const tab = openTab('chat-a');
+      upload(tab);
+      upload(tab, gamma);
+      expect(localStorage.getItem(key)).toBe('["alpha","tmp-b","tmp-c"]');
+      await respond([uploads[0], beta]);
+      tab.show('chat-a', false);
+      expect(tab.fileIds()).toEqual(['alpha', 'tmp-b', 'tmp-c']);
+      tab.show('chat-b', false);
+      expect(tab.fileIds()).toEqual([]);
+      tab.show('chat-a', false);
+      expect(tab.fileIds()).toEqual(['alpha', 'tmp-b', 'tmp-c']);
+      const rows = mockQueryClient.getQueryData<FileRow[]>(queryKey)!;
+      expect(rows.map((row) => row.file_id).sort()).toEqual(['alpha', 'beta', 'gamma']);
+    });
+
+    it('keeps the upload key when the list identifies the same file by server id', async () => {
+      const tab = openTab('chat-a');
+      upload(tab);
+      await respond([uploads[1]]);
+      tab.show('chat-a', false);
+      expect(tab.fileIds()).toEqual(['tmp-b']);
+      tab.unmount();
+      const reopened = openTab('chat-a');
+      expect(reopened.fileIds()).toEqual(['tmp-b']);
+      expect(reopened.file('tmp-b')).toMatchObject({ file_id: 'beta', attached: true });
+      expect(mockQueryClient.getQueryData(queryKey)).toHaveLength(1);
+    });
+
+    it.each(['switch', 'return', 'unmounted', 'remounted'])('survives %s', async (when) => {
+      localStorage.setItem(filesA, '["alpha"]');
+      localStorage.setItem(LocalStorageKeys.FILES_DRAFT + 'chat-b', '["gamma"]');
+      let tab = openTab('chat-a');
+      upload(tab);
+      if (when === 'switch' || when === 'return') {
+        tab.show('chat-b', false);
+        expect(tab.fileIds()).toEqual([]);
+        if (when === 'return') tab.show('chat-a', false);
+      } else {
+        tab.unmount();
+        if (when === 'remounted') tab = openTab('chat-a');
+      }
+      await respond([uploads[0], gamma]);
+      if (when === 'unmounted') tab = openTab('chat-a');
+      if (when === 'switch') {
+        tab.show('chat-b', false);
+        expect(tab.fileIds()).toEqual(['gamma']);
+      }
+      tab.show('chat-a', false);
+      expect(tab.fileIds()).toEqual(['alpha', 'tmp-b']);
+      expect(localStorage.getItem(filesA)).toBe('["alpha","tmp-b"]');
+    });
+
+    it.each(['composer', 'composer before switch', 'My Files during fetch', 'My Files after fetch'])(
+      'does not revive an upload removed from %s',
+      async (where) => {
+        localStorage.setItem(filesA, '["alpha"]');
+        const tab = openTab('chat-a');
+        upload(tab);
+        const removeFromCache = () => mockQueryClient.setQueryData<FileRow[]>(
+          queryKey, (old) => old?.filter((file) => file.file_id !== beta.file_id),
+        );
+        if (where.startsWith('composer')) tab.removeFile('tmp-b');
+        if (where !== 'composer') tab.show('chat-b', false);
+        if (where === 'My Files during fetch') removeFromCache();
+        await respond([uploads[0], beta]);
+        if (where === 'My Files after fetch') removeFromCache();
+        tab.show('chat-a', false);
+        expect(tab.fileIds()).toEqual(['alpha']);
+        expect(localStorage.getItem(filesA)).toBe('["alpha"]');
+      },
+    );
+
+    it('preserves a live upload in place while restoring an older attachment', async () => {
+      localStorage.setItem(filesA, '["alpha"]');
+      const tab = openTab('chat-a');
+      tab.startUpload('tmp-b');
+      const uploading = tab.file('tmp-b');
+      await respond([uploads[0]]);
+      tab.show('chat-a', false);
+      expect(tab.fileIds()).toEqual(['alpha', 'tmp-b']);
+      expect(tab.file('tmp-b')).toBe(uploading);
+      tab.removeFile('tmp-b');
+      expect(localStorage.getItem(filesA)).toBe('["alpha"]');
+    });
+  });
 
   it.each(['before', 'after', 'batched'])(
     'reopens C’s own pending files when switching B → running A → C (A cleanup=%s)',
