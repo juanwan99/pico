@@ -38,21 +38,57 @@ PICO_ACCEPT_OWNER=pico-acceptance PICO_DEPLOY_SHA=acceptance-daily \
 
 rev=$(curl -fsS -m 5 http://127.0.0.1:18765/health | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')
 tree=$(mktemp -d)
+active_pid=
 active_cname=
 active_raw=
+active_name=
+active_cards=
+passed=0
+total=0
+expected_total=0
+interrupted=0
+summarized=0
 cleanup() {
+  if [[ -n $active_pid ]]; then
+    kill -TERM "$active_pid" 2>/dev/null || true
+  fi
   if [[ -n $active_cname ]]; then
     docker rm -f "$active_cname" >/dev/null 2>&1 || true
     active_cname=
   fi
+  if [[ -n $active_pid ]]; then
+    kill -KILL "$active_pid" 2>/dev/null || true
+    wait "$active_pid" 2>/dev/null || true
+    active_pid=
+  fi
   if [[ -n $active_raw ]]; then
+    if [[ -n $active_name && -d "$out/$active_name" && -f $active_raw ]]; then
+      failure_summary <"$active_raw" >"$out/$active_name/failure.txt" || true
+    fi
     rm -f "$active_raw"
     active_raw=
   fi
+  if (( interrupted == 1 && summarized == 0 )); then
+    if [[ -n $active_name ]]; then
+      record "没跑到 $active_name · $active_cards · 收到中止信号"
+      active_name=
+      active_cards=
+    fi
+    local denom=$expected_total
+    if (( denom < total )); then denom=$total; fi
+    if (( denom > 0 )); then
+      record "acceptance $passed/$denom FAIL · ${rev:-unknown}"
+    fi
+    summarized=1
+  fi
   rm -rf "$tree"
 }
+on_signal() {
+  interrupted=1
+  exit 143
+}
 trap cleanup EXIT
-trap 'exit 143' INT TERM
+trap on_signal INT TERM
 client=apps/librechat/client
 git -C "$root" archive "$rev" scripts "$client"/{src,package.json,postcss.config.cjs,tailwind.config.cjs,vite.config.ts} |
   tar -x -C "$tree"
@@ -62,6 +98,7 @@ if [[ -z $checks ]]; then
   record 'acceptance 0/0 PASS · 清单空'
   exit 0
 fi
+expected_total=$(wc -l <<<"$checks")
 
 # 同 edu-core scripts/acceptance.sh 的镜像标签。检查在 /acc/src 下，直接用 /acc/node_modules。
 acc=$edu/tests/acceptance
@@ -99,8 +136,6 @@ for line in sys.stdin:
 '
 }
 
-passed=0
-total=0
 red=""
 while IFS=$'\t' read -r name cards cmd; do
   total=$((total + 1))
@@ -123,6 +158,8 @@ while IFS=$'\t' read -r name cards cmd; do
   raw=$(mktemp)
   active_cname=$cname
   active_raw=$raw
+  active_name=$name
+  active_cards=$cards
   # 网络（返修 2）：容器用自己的桥接网络，不用主机网络。生产机上沙箱、工作区容器随时起停，
   # 主机网卡一变，Chromium 就把各路在发的请求掐成 ERR_NETWORK_CHANGED，读用户失败跳登录页。
   # 同 edu-core 验收容器（edu-core#4287）。检查直连现网：原先预加载的宿主代理只改到镜像里那份
@@ -136,7 +173,10 @@ while IFS=$'\t' read -r name cards cmd; do
     --mount "type=tmpfs,dst=/acc/src/$client/node_modules/.vite-temp,tmpfs-mode=1777" \
     --mount "type=bind,src=$out/$name,dst=/out" \
     -e PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/local/bin/chromium "${passwords[@]}" \
-    "edu-core-acceptance:$tag" nice -n 10 sh -c "exec $cmd" 6>&- >"$raw" 2>&1 || rc=$?
+    "edu-core-acceptance:$tag" nice -n 10 sh -c "exec $cmd" 6>&- >"$raw" 2>&1 &
+  active_pid=$!
+  wait "$active_pid" || rc=$?
+  active_pid=
   if (( rc != 0 )); then
     docker rm -f "$cname" >/dev/null 2>&1 || true
   fi
@@ -144,6 +184,8 @@ while IFS=$'\t' read -r name cards cmd; do
   failure_summary <"$raw" >"$out/$name/failure.txt"
   rm -f "$raw"
   active_raw=
+  active_name=
+  active_cards=
   if (( rc == 0 )); then
     rm "$out/$name/failure.txt"
     find "$out/$name" -name '*.png' -type f -delete
@@ -176,8 +218,10 @@ $red
 ECS 结果目录 \`$out\`" >/dev/null || echo "WARN 留言 #$card 失败" >&2
 }
 if (( passed < total )); then
+  summarized=1
   record "acceptance $passed/$total FAIL · $rev"
   if [[ -n $red ]]; then notify_line; fi
   exit 1
 fi
+summarized=1
 record "acceptance $passed/$total PASS · $rev"
