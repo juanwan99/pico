@@ -51,15 +51,35 @@ def test_ci_paths_classification_matrix(tmp_path: Path) -> None:
     gh_out = tmp_path / "gh.out"
     assert _run("--from-stdin", "--github-output", str(gh_out), stdin="M\tdocs/NOTE-ONLY.md\n")[0] == 0
     assert "python=false\n" in gh_out.read_text(encoding="utf-8") and _run("--base", "HEAD~1", "--head", "HEAD", repo=tmp_path / "missing") == (0, ALL_TRUE)
+    assert _run("--base", "0" * 40, "--head", "HEAD") == (0, ALL_TRUE)
+    assert _run("--head", "f714d957") == (0, ALL_TRUE)
     dyn = tmp_path / "dyn"
     (dyn / "tests/unit").mkdir(parents=True)
-    (dyn / "tests/unit/test_dyn.py").write_text('p = ROOT / "docs" / "DYN.md"\n', encoding="utf-8")
+    (dyn / "tests/unit/test_dyn.py").write_text(
+        'p = ROOT / "docs" / "DYN.md"\n'
+        'q = (\n    ROOT\n    / "apps"\n    / "librechat"\n    / "client"\n    / "src"\n    / "Dyn.tsx"\n)\n',
+        encoding="utf-8",
+    )
     assert _run("--from-stdin", stdin="M\tdocs/DYN.md\n", repo=dyn) == (0, _pick("python")) and _run("--from-stdin", stdin="M\tdocs/OTHER.md\n", repo=dyn) == (0, _pick())
+    assert _run("--from-stdin", stdin="M\tapps/librechat/client/src/Dyn.tsx\n", repo=dyn) == (0, _pick("python", "ui_suite", "workbench_continue"))
+    assert _run("--from-stdin", stdin="M\tapps/librechat/client/src/Other.tsx\n", repo=dyn) == (0, _pick("ui_suite", "workbench_continue"))
 
 
 def test_self_test_and_ci_workflow_contract() -> None:
     p = subprocess.run([sys.executable, str(SCRIPT), "--self-test"], cwd=ROOT, capture_output=True, text=True, check=False)
     assert p.returncode == 0, p.stdout + p.stderr
+    assert "no_diff=" in p.stdout, p.stdout
+    src = SCRIPT.read_text(encoding="utf-8")
+    st_body = src.split("def self_test(", 1)[1].split("\ndef main(", 1)[0]
+    for common in (
+        "scripts/ci-paths.py",
+        "scripts/night-sandbox/lib.mjs",
+        "scripts/pico-fault-upstream.py",
+        "scripts/pico_deep_eval_browser.mjs",
+        "scripts/prod-update.sh",
+        "scripts/e2e-smoke.sh",
+    ):
+        assert common in st_body, f"self_test missing common script {common}"
     yml = CI_YML.read_text(encoding="utf-8")
     on_block = yml.split("\njobs:", 1)[0]
     assert all(s in on_block for s in ("schedule:", "37 9 * * *", "workflow_dispatch:")) and "\n  push:" not in on_block
