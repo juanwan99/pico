@@ -30,3 +30,4 @@ live tip (remote-health.sh): <git_sha>
 - 仅 SPA `/health` 的 `OK` 写成 tip 对齐  
 - 假 tip / 短 SHA / `unknown`  
 - 把 canary membership 列表贴进 Issue  
+<!-- ci-paths pure-doc benchmark sample (Refs #1857, DO NOT MERGE) -->
