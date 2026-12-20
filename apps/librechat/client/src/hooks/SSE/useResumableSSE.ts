@@ -61,7 +61,7 @@ import useSteerConvert from '~/hooks/Chat/useSteerConvert';
 import { useAuthContext } from '~/hooks/AuthContext';
 import useUsageHandler from './useUsageHandler';
 import { backfillOptimisticConvoTitle, withOptimisticConvoTitle } from '~/utils/picoConvoTitle';
-import { picoStreamStartFailureText } from '~/utils/picoSse';
+import { getStreamStartFailureText } from '~/utils/picoSse';
 import store from '~/store';
 
 type ChatHelpers = Pick<
@@ -103,7 +103,7 @@ const isResumedStartResponse = (data: unknown): boolean =>
 
 const getStreamStartFailureData = (errorData?: unknown): TResData =>
   ({
-    text: picoStreamStartFailureText(errorData),
+    text: getStreamStartFailureText(errorData),
     metadata: markStreamStartFailedMetadata(),
   }) as unknown as TResData;
 
@@ -1596,6 +1596,7 @@ export default function useResumableSSE(
       const errorData = toStartGenerationError(lastError)?.response?.data;
       errorHandler({
         data: getStreamStartFailureData(errorData),
+        startErrorObject: typeof errorData === 'object' ? errorData : undefined,
         submission: currentSubmission as EventSubmission,
       });
       setShowStopButton(false);

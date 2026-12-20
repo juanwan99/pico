@@ -1,4 +1,4 @@
-import { picoStreamStartFailureText, splitSseEvents } from '../picoSse';
+import { getStreamStartFailureText, picoStreamStartFailureText, splitSseEvents } from '../picoSse';
 
 describe('splitSseEvents (#1215 live pane)', () => {
   it('returns whole events and keeps the unfinished tail', () => {
@@ -18,7 +18,33 @@ describe('splitSseEvents (#1215 live pane)', () => {
   });
 });
 
+describe('LibreChat stream start failure protocol', () => {
+  it.each([
+    { data: { code: 503 }, text: '{"code":503}' },
+    { data: 'event: error\ndata: {"code":503}\n\n', text: '{"code":503}' },
+    { data: '请稍后再试', text: '请稍后再试' },
+    { data: undefined, text: 'Error connecting to server, try refreshing the page.' },
+  ])('preserves the upstream text for $data', ({ data, text }) => {
+    expect(getStreamStartFailureText(data)).toBe(text);
+  });
+});
+
 describe('picoStreamStartFailureText (#985)', () => {
+  it.each([
+    ['{"message":"无法启动"}', '无法启动'],
+    ['{"text":"请求被拒绝"}', '请求被拒绝'],
+    ['{"error":"任务已过期"}', '任务已过期'],
+    ['{"code":503}', '这次回复没能开始。请再发一次；若持续，请刷新页面。'],
+    ['[{"code":503}]', '这次回复没能开始。请再发一次；若持续，请刷新页面。'],
+    [
+      'Error connecting to server, try refreshing the page.',
+      '这次回复没能开始。请再发一次；若持续，请刷新页面。',
+    ],
+    ['请稍后再试', '请稍后再试'],
+  ])('converts upstream start failure text %s for display', (text, expected) => {
+    expect(picoStreamStartFailureText(text)).toBe(expected);
+  });
+
   it('surfaces the server error text for failed stream starts', () => {
     expect(picoStreamStartFailureText({ message: 'failed to start' })).toBe('failed to start');
     expect(

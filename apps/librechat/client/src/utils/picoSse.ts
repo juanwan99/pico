@@ -1,3 +1,5 @@
+import { ErrorTypes, ViolationTypes } from 'librechat-data-provider';
+
 /** Split an SSE text buffer into `data:` JSON events + the unfinished tail (#1215). */
 export function splitSseEvents<T>(buf: string): { events: T[]; rest: string } {
   const events: T[] = [];
@@ -18,6 +20,15 @@ export function splitSseEvents<T>(buf: string): { events: T[]; rest: string } {
   return { events, rest };
 }
 
+// Both SSE data and the upstream error handler's text can carry JSON or plain text.
+const parseErrorPayload = (data: string): unknown => {
+  try {
+    return JSON.parse(data);
+  } catch {
+    return data;
+  }
+};
+
 const parseSSEErrorData = (body: string): unknown | null => {
   const blocks = body.split(/\r?\n\r?\n/);
   for (const block of blocks) {
@@ -36,15 +47,7 @@ const parseSSEErrorData = (body: string): unknown | null => {
       .join('\n')
       .trim();
 
-    if (!data) {
-      return null;
-    }
-
-    try {
-      return JSON.parse(data);
-    } catch {
-      return data;
-    }
+    return data ? parseErrorPayload(data) : null;
   }
 
   return null;
@@ -64,18 +67,52 @@ const getSSEErrorText = (payload: unknown): string | null => {
   return typeof text === 'string' && text.length > 0 ? text : null;
 };
 
+const ERROR_CONNECTION_TEXT = 'Error connecting to server, try refreshing the page.';
+
+/** LibreChat's errorHandler receives serialized objects, but extracted SSE error text. */
+export function getStreamStartFailureText(errorData?: unknown): string {
+  if (typeof errorData === 'string') {
+    const payload = parseSSEErrorData(errorData);
+    if (payload != null) {
+      return getSSEErrorText(payload) ?? JSON.stringify(payload);
+    }
+    return errorData || ERROR_CONNECTION_TEXT;
+  }
+  return errorData ? JSON.stringify(errorData) : ERROR_CONNECTION_TEXT;
+}
+
 /** Pico: a failed stream start must never paint raw JSON into the bubble (#985). */
 export const STREAM_START_FAILURE_TEXT = '这次回复没能开始。请再发一次；若持续，请刷新页面。';
 
 export function picoStreamStartFailureText(errorData?: unknown): string {
-  if (typeof errorData === 'string') {
-    const sseErrorData = parseSSEErrorData(errorData);
-    if (sseErrorData != null) {
-      return getSSEErrorText(sseErrorData) ?? STREAM_START_FAILURE_TEXT;
-    }
-
-    return errorData || STREAM_START_FAILURE_TEXT;
+  // A direct HTTP object has no embedded SSE denial, even if it has a known type.
+  if (typeof errorData !== 'string') {
+    return getSSEErrorText(errorData) ?? STREAM_START_FAILURE_TEXT;
   }
-
-  return getSSEErrorText(errorData) ?? STREAM_START_FAILURE_TEXT;
+  // LibreChat encodes a missing response as its standard connection error.
+  if (!errorData || errorData === ERROR_CONNECTION_TEXT) {
+    return STREAM_START_FAILURE_TEXT;
+  }
+  const first = errorData.trimStart()[0];
+  const payload =
+    first === '{' || first === '['
+      ? parseErrorPayload(errorData)
+      : parseSSEErrorData(errorData) ?? errorData;
+  const text = getSSEErrorText(payload);
+  if (text != null) {
+    return text;
+  }
+  // denyRequest puts a serialized denial in SSE text. The error component needs
+  // the full payload to localize it and interpolate fields such as the rate limit.
+  if (payload && typeof payload === 'object') {
+    const { code, type } = payload as Record<string, unknown>;
+    const key = code || type;
+    if (
+      Object.values<unknown>(ViolationTypes).includes(key) ||
+      Object.values<unknown>(ErrorTypes).includes(key)
+    ) {
+      return JSON.stringify(payload);
+    }
+  }
+  return STREAM_START_FAILURE_TEXT;
 }
