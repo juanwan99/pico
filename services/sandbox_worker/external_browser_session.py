@@ -13,6 +13,7 @@ from playwright import async_api as _pw
 
 from sandbox_worker import browser as _b
 from sandbox_worker import external_browser_guard as _g
+from sandbox_worker.external_browser_js import FOCUS_JS
 
 logger = logging.getLogger(__name__)
 ControlState = Literal["observing", "acting", "waiting_human", "stopped"]
@@ -21,12 +22,15 @@ _WATCH_JS = """(delta, field) => {
   if (!window.__picoExtWatch) {
     const s = {seq: 0, internal: 0};
     const pendingChange = new WeakSet();
+    // The first snapshot already includes edits awaiting blur in the focused box.
+    if (delta === null && field?.matches('input,textarea')) pendingChange.add(field);
     const watch = event => {
       const path = event.composedPath(), target = path[0];
       // Moving to the next field commits the previous input on blur.
       const commit = event.type === 'change' && pendingChange.delete(target);
       if (event.type === 'input') pendingChange.add(target);
-      if (!s.internal || (s.field && !path.includes(s.field) && !commit)) s.seq++;
+      const own = target === s.field || (event.type === 'pointerdown' && path.includes(s.field));
+      if (!s.internal || (!own && !commit)) s.seq++;
     };
     for (const type of ['pointerdown', 'keydown', 'input', 'change'])
       document.addEventListener(type, watch, true);
@@ -39,6 +43,7 @@ _WATCH_JS = """(delta, field) => {
   return s.seq;
 }"""
 _WATCH_FIELD_JS = f"e => ({_WATCH_JS})(1, e)"
+_WATCH_SNAPSHOT_JS = f"() => ({_WATCH_JS})(null, ({FOCUS_JS})())"
 # Only the structural attribute after a role/name is exempt from password masking.
 _ROW_REF = re.compile(
     r'(?m)^ *- [\w-]+(?: "(?:[^"\\\n]|\\.)*")?(?: \[[^\]\n]*\])*? '
@@ -234,7 +239,7 @@ class ExternalBrowserSession:
         epoch, stamp = self._interrupt, self._stamp
         stale = self._needs_reread or (req and self._stamp is None)
         if start or (not stale and stamp is not None):
-            watch = (field.evaluate(_WATCH_FIELD_JS, timeout=1_500) if field is not None
+            watch = (field.evaluate(_WATCH_FIELD_JS) if field is not None
                      else page.evaluate(_WATCH_JS, int(start)))
             seq = await self._try(watch, 1.5, _EVAL_ERR)
             cur = (page, str(page.url or ""), self._nav.get(page, 0), seq)
@@ -295,7 +300,7 @@ class ExternalBrowserSession:
         parts.append(_b._mask_action_values(text[start:], self._pws))
         text = _b.mask_typed_box_values("".join(parts), self._typed)
         text = _g.wrap_untrusted(origin, text, _b.SNAPSHOT_MAX_CHARS)
-        seq = int(await self._try(page.evaluate(_WATCH_JS, None), 1.5, 0) or 0)
+        seq = int(await self._try(page.evaluate(_WATCH_SNAPSHOT_JS, None), 1.5, 0) or 0)
         self.refs.update(text, page=page)
         self._last_url, self._needs_reread = str(page.url or ""), False
         self._stamp = (page, self._last_url, self._nav.get(page, 0), seq)

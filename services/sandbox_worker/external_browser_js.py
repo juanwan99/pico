@@ -2,8 +2,20 @@
 
 from __future__ import annotations
 
+from sandbox_worker.browser import CHECK_ROLES
+
+_FIELD_SELECTOR = "input,textarea,select,summary,iframe," + ",".join(
+    f"[role={role}]" for role in sorted(CHECK_ROLES | {"combobox", "menuitem", "searchbox", "textbox"})
+)
+
 # Describes one control for the risk gate: what it is, its form, and the words around it.
-EL_JS = """(e) => {
+EL_JS = """(e, focused = false) => {
+  const watch = window.__picoExtWatch;
+  if (watch?.internal) watch.field = e;
+  const action = e.closest('button,a,[role=button],[role=link]');
+  // Programmatic focus on a prose container does not make its text a control name.
+  if (focused && !action && !e.isContentEditable && !e.matches('""" + _FIELD_SELECTOR + """'))
+    return {tag: e.tagName, frame_url: self.origin};
   const lo = v => String(v || '').toLowerCase(),
     g = (n, k) => lo(n.getAttribute?.(k)),
     q = (n, s) => [...n.querySelectorAll(s)],
@@ -12,7 +24,7 @@ EL_JS = """(e) => {
     f = e.form || e.closest?.('form'),
     label = n => (n.ariaLabelledByElements || [])
       .map(l => g(l, 'aria-label') || l.textContent).join(' '),
-    h = e.closest?.('button,a,[role=button],[role=link]') || e,
+    h = action || e,
     ht = lo(h.tagName),
     ha = g(h, 'type'),
     hp = lo(h.type) || ha,
@@ -67,8 +79,5 @@ FOCUS_JS = """() => {
 ACTIVE_JS = f"""() => {{
   const e = ({FOCUS_JS})();
   if (!e || (self !== top && !document.hasFocus())) return null;
-  // With no focused control, activeElement defaults to the document body.
-  if ((e === document.body || e === document.documentElement) && !e.matches(':focus'))
-    return {{tag: e.tagName, frame_url: self.origin}};
-  return ({EL_JS})(e);
+  return ({EL_JS})(e, true);
 }}"""

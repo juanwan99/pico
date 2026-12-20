@@ -349,7 +349,8 @@ class ExternalBrowserPage(ExternalBrowserSession):
                 await binding.evaluate("b => b.abort()")
                 await binding.dispose()
         chooser = await self._run(_pick(), page, "选文件失败", control=loc, frame=frame)
-        await self._run(chooser.set_files(payload, timeout=5_000), page, "传不上文件")
+        await self._run(chooser.set_files(payload, timeout=5_000), page, "传不上文件",
+                        frame=frame, field=chooser.element)
 
     async def page_file(self, files: list[tuple[str, str, bytes]]) -> dict[str, Any]:
         self._guard()
