@@ -352,3 +352,162 @@ export async function observeSse(page, origin) {
     close: () => cdp.detach(),
   };
 }
+
+export function parseRefreshToken(rawText) {
+  if (typeof rawText !== 'string') return null;
+  try {
+    const body = JSON.parse(rawText);
+    return typeof body?.token === 'string' && body.token.length > 0 ? body.token : null;
+  } catch {
+    return null;
+  }
+}
+
+function isAuthRefreshRequest(request, base) {
+  if (request.method() !== 'POST') return false;
+  try {
+    const parsed = new URL(request.url());
+    return parsed.origin === base && parsed.pathname === '/api/auth/refresh';
+  } catch {
+    return false;
+  }
+}
+
+export function createAuthSync(page, base, headers) {
+  const pending = new Map();
+  const waitingForNext = [];
+  let seenRefreshes = 0;
+  let activeManualRefresh = null;
+  let pendingDocCommit = false;
+
+  const isMainDocNavigation = (request) => (
+    typeof request?.isNavigationRequest === 'function'
+    && request.isNavigationRequest()
+    && (typeof page.mainFrame !== 'function' || typeof request.frame !== 'function' || request.frame() === page.mainFrame())
+  );
+  const commitsDocument = (status) => (
+    status !== 204 && status !== 205 && !(status >= 300 && status < 400 && status !== 304)
+  );
+
+  const notifyNext = () => {
+    for (const fn of waitingForNext.splice(0)) fn();
+  };
+  const registerPending = (request) => {
+    const existing = pending.get(request);
+    if (existing) return existing;
+    seenRefreshes += 1;
+    let done;
+    const promise = new Promise((resolve) => { done = resolve; });
+    const entry = { promise, done, hasResponse: false };
+    pending.set(request, entry);
+    notifyNext();
+    return entry;
+  };
+  const settleRequest = (request) => {
+    const entry = pending.get(request);
+    if (!entry) return;
+    pending.delete(request);
+    entry.done();
+  };
+
+  const onRequest = (request) => {
+    if (isAuthRefreshRequest(request, base)) registerPending(request);
+  };
+  const onResponse = (response) => {
+    const request = response.request();
+    if (isMainDocNavigation(request)) {
+      const status = typeof response.status === 'function' ? response.status() : 200;
+      if (commitsDocument(status)) pendingDocCommit = true;
+      return;
+    }
+    if (!isAuthRefreshRequest(request, base)) return;
+    const entry = registerPending(request);
+    entry.hasResponse = true;
+    void (async () => {
+      if (response.ok()) {
+        const raw = await response.text().catch(() => '');
+        const token = parseRefreshToken(raw);
+        if (token) headers.authorization = `Bearer ${token}`;
+      }
+    })().finally(() => settleRequest(request));
+  };
+  const onRequestFailed = (request) => {
+    if (isAuthRefreshRequest(request, base)) settleRequest(request);
+  };
+  const onRequestFinished = (request) => {
+    if (!isAuthRefreshRequest(request, base)) return;
+    const entry = pending.get(request);
+    if (entry && !entry.hasResponse) settleRequest(request);
+  };
+  const onFrameNavigated = (frame) => {
+    if (typeof page.mainFrame === 'function' && frame !== page.mainFrame()) return;
+    const url = typeof frame?.url === 'function' ? String(frame.url()) : '';
+    const isSpecialDoc = url === 'about:blank' || url.startsWith('chrome-error://');
+    if (!pendingDocCommit && !isSpecialDoc) return;
+    pendingDocCommit = false;
+    for (const [request, entry] of Array.from(pending.entries())) {
+      if (!entry.hasResponse) settleRequest(request);
+    }
+  };
+
+  page.on('request', onRequest);
+  page.on('response', onResponse);
+  page.on('requestfailed', onRequestFailed);
+  page.on('requestfinished', onRequestFinished);
+  page.on('framenavigated', onFrameNavigated);
+
+  const waitForIdle = async () => {
+    while (pending.size) {
+      await Promise.all(Array.from(pending.values(), (entry) => entry.promise));
+    }
+  };
+
+  const waitForPageRefreshAfter = async (action, timeoutMs = 3_000) => {
+    const before = seenRefreshes;
+    await action();
+    if (seenRefreshes === before) {
+      await new Promise((resolve) => {
+        const onSeen = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          const idx = waitingForNext.indexOf(onSeen);
+          if (idx >= 0) waitingForNext.splice(idx, 1);
+          resolve();
+        }, timeoutMs);
+        waitingForNext.push(onSeen);
+      });
+    }
+    await waitForIdle();
+  };
+
+  const refreshHeaders = async (failedAuth) => {
+    await waitForIdle();
+    if (failedAuth && headers.authorization !== failedAuth) return;
+    if (!activeManualRefresh) {
+      activeManualRefresh = (async () => {
+        const refreshed = await page.request.post(`${base}/api/auth/refresh`, { maxRedirects: 0 });
+        if (!refreshed.ok()) throw new Error(`Pico auth refresh HTTP ${refreshed.status()}`);
+        const token = parseRefreshToken(await refreshed.text());
+        if (!token) throw new Error('Pico auth refresh HTTP 502');
+        headers.authorization = `Bearer ${token}`;
+      })().finally(() => {
+        activeManualRefresh = null;
+      });
+    }
+    await activeManualRefresh;
+  };
+
+  const dispose = () => {
+    page.off('request', onRequest);
+    page.off('response', onResponse);
+    page.off('requestfailed', onRequestFailed);
+    page.off('requestfinished', onRequestFinished);
+    page.off('framenavigated', onFrameNavigated);
+    for (const request of Array.from(pending.keys())) settleRequest(request);
+    notifyNext();
+  };
+
+  return { refreshHeaders, waitForIdle, waitForPageRefreshAfter, dispose };
+}

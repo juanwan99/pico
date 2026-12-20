@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
+import * as lib from '../lib.mjs';
 import * as live from './p-1464-open-url-live.mjs';
 
 const {
@@ -433,6 +434,13 @@ test('roundErrorDetail keeps safe script errors and strips Playwright/prompt mes
   }
   assert.equal(live.roundErrorDetail(new Error('locator.fill: failed with secret prompt text')), null);
   assert.equal(live.roundErrorDetail(null), null);
+});
+
+test('lib.mjs exports createAuthSync and parseRefreshToken shared by workbench checks', () => {
+  assert.equal(typeof lib.createAuthSync, 'function');
+  assert.equal(typeof lib.parseRefreshToken, 'function');
+  assert.equal(live.createAuthSync, lib.createAuthSync);
+  assert.equal(live.parseRefreshToken, lib.parseRefreshToken);
 });
 
 test('createAuthSync tracks page /api/auth/refresh and avoids concurrent manual refresh', async () => {
