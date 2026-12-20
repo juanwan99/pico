@@ -74,6 +74,8 @@
 
 工作台发送守卫验收（#1686：项目上下文滤敏感字段、过期项目不串写、未知 JSON 报错人话化；#1776：带项目上下文的新会话，左栏标题是老师那句话，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-submit-guard-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
+工作台失败提示与重试验收（#1799，仅建校演练校，口令见 docs/UPSTREAM.md #1733，项目、任务和对话请求由浏览器拦截）运行 `node scripts/night-sandbox/p-workbench-failpaths-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。离线反例运行 `node --test scripts/night-sandbox/p-workbench-failpaths-live.test.mjs`。
+
 工作台首页输入与结果区开合验收（#1798：输入法组字时回车不发、发送被拒保留输入、手动收起的结果区在后续轮询和纯文本追问中不再弹开，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话）运行 `node scripts/night-sandbox/p-workbench-collapse-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
 工作台附件切换对话验收（#1756：新对话首轮在跑时加的附件切到已有对话不顶掉那边的、回来还在，两个新对话同时首轮在跑各自附件不串，首轮跑完后刷新附件仍在；需至少一条历史会话，整轮约 4 分钟，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话和上传的文件）运行 `node scripts/night-sandbox/p-workbench-attach-switch-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
