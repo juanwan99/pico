@@ -11,19 +11,25 @@ EL_JS = """(e, focused = false) => {
     proseRoles = new Set([
       'main', 'region', 'article', 'document', 'heading', 'banner', 'contentinfo',
       'complementary', 'navigation', 'paragraph', 'blockquote', 'note',
-      'presentation', 'none', 'generic',
+      'presentation', 'none', 'generic', 'group', 'search', 'form',
+      'list', 'listitem', 'table', 'row', 'rowgroup', 'cell', 'columnheader', 'rowheader',
+      'figure', 'caption', 'term', 'definition', 'directory', 'feed', 'comment',
+      'code', 'emphasis', 'strong', 'time', 'mark', 'deletion', 'insertion',
+      'subscript', 'superscript', 'img', 'math', 'tabpanel', 'dialog', 'alertdialog',
+      'status', 'alert', 'log', 'marquee', 'timer', 'tooltip',
     ]),
-    nonProse = node => {
+    inControl = node => {
+      if (node.isContentEditable) return true;
       for (let n = node; n; n = n.parentElement || n.getRootNode?.()?.host) {
-        if (n.matches?.('button,a,input,textarea,select,summary')) return true;
+        if (n.matches?.('button,a[href],area[href],input,textarea,select,summary,'
+            + 'option,optgroup,audio[controls],video[controls]')) return true;
         const roles = g(n, 'role').trim();
         if (roles && roles.split(/\\s+/).some(r => !proseRoles.has(r))) return true;
       }
       return false;
     };
-  // Programmatic focus on a prose/landmark/heading container is not a control name.
-  if (focused && !e.isContentEditable && !nonProse(e) && e.matches(
-      'html,body,main,article,section,div,p,span,header,footer,aside,h1,h2,h3,h4,h5,h6'))
+  // Keep the frame identity for focus traversal without treating prose as a control name.
+  if (focused && !inControl(e))
     return {tag: e.tagName, frame_url: self.origin};
   const q = (n, s) => [...n.querySelectorAll(s)],
     t = lo(e.type) || g(e, 'type'),
