@@ -51,6 +51,7 @@ async function exercise(t, fault) {
     if (url.pathname === '/api/pico/v1/artifacts') {
       const artifacts = [{ id: 'summary', kind: 'doc', title: '回复摘要' }];
       const id = url.searchParams.get('conversation_id');
+      if (fault === 'slow' && (id === 'website' || id === 'office')) return; // 产物请求一直在途
       const deliver = id === 'artifact' ? fault !== 'summaryOnly' : id === 'office' && fault === 'officeLedger';
       if (deliver || fault === 'hiddenFile') artifacts.push({ id: 'file', run_id: 'run', title: '通知.html', kind: 'html' });
       return route.fulfill({ json: { artifacts } });
@@ -130,16 +131,19 @@ async function exercise(t, fault) {
   assert.equal(report.cleanup, 'PASS');
   assert.deepEqual(deleted.sort(), sent.sort());
   const active = fault === 'lateFile' ? ['website', 'office'] : ['artifact', 'website', 'office'];
-  assert.deepEqual(await page.evaluate(() => window.stops), active.map(id => [id, '云端继续中']), JSON.stringify(report));
+  const expected = active.map(id => [id, fault === 'slow' && id !== 'artifact' ? '正在检索或作答' : '云端继续中']);
+  assert.deepEqual(await page.evaluate(() => window.stops), expected, JSON.stringify(report));
   return { report, sent };
 }
 
-test('五项通过，四次新建，三个展开任务均在绑定后点击停止', async t => {
-  const { report, sent } = await exercise(t);
+async function expectPass(t, fault) {
+  const { report, sent } = await exercise(t, fault);
   assert.equal(report.exitCode, 0, JSON.stringify(report));
   assert.deepEqual(report.checks.map(row => row.name), ['plain', 'reset', 'artifact', 'website', 'office']);
   assert.deepEqual(sent, ['artifact', 'office', 'plain', 'website']);
-});
+}
+test('五项通过，四次新建，三个展开任务均在绑定后点击停止', t => expectPass(t));
+test('网站和办公意图展开后，任务已绑定、产物请求未返回就停止', t => expectPass(t, 'slow'));
 
 for (const [fault, name] of [
   ['plain', 'plain'], ['flash', 'plain'], ['unexpectedFile', 'plain'],

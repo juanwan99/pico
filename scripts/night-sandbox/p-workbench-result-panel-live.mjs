@@ -43,9 +43,9 @@ export async function checkResultPanel(page, base, token, capture, errors) {
   let plainId;
   const filesUrl = base + '/api/pico/v1/artifacts?conversation_id=';
   const reads = new Map();
-  page.on('response', res => {
-    if (res.url().startsWith(filesUrl)) reads.set(res.url(), res);
-  });
+  const bound = new Set();
+  page.on('request', req => { if (req.url().startsWith(filesUrl)) bound.add(req.url()); });
+  page.on('response', res => { if (res.url().startsWith(filesUrl)) reads.set(res.url(), res); });
   const checkFiles = async (response, expected) => {
     assert.ok(response?.ok());
     deliveryRun((await response.json()).artifacts, expected);
@@ -74,12 +74,9 @@ export async function checkResultPanel(page, base, token, capture, errors) {
     const [id, intentError] = await Promise.all([send(text), intent])
       .finally(() => !artifact && page.unroute(ledger, hold));
     row.step = 'active';
-    // 意图可在账本绑定前打开，此时停止按钮虽已出现，还没有可取消的任务。
-    const active = bar.getByTestId('task-process-hint').filter({ hasText: /^云端继续中/ })
-      .or(bar.getByTestId('task-waiting-ask'));
+    // usePicoTaskLedger 在发起产物请求前就绑定了 taskRef，此时可按任务 ID 停止。
+    if (!bound.has(filesUrl + id)) await page.waitForRequest(filesUrl + id);
     const ended = bar.getByText(/^(已完成|失败|已停止|先停在这里)/);
-    await active.or(ended).first().waitFor();
-    assert.ok(await active.isVisible());
     row.step = 'autoOpen';
     let files;
     try {
@@ -90,10 +87,9 @@ export async function checkResultPanel(page, base, token, capture, errors) {
       if (artifact) assert.ok(await file.isVisible());
       row.step = 'stop';
     } finally {
-      const stop = bar.getByTestId('task-stop-button');
-      assert.ok(await active.isVisible());
-      assert.ok(await stop.isVisible());
-      await stop.click();
+      if (artifact) assert.ok(await bar.getByTestId('task-process-hint').filter({ hasText: /^云端继续中/ })
+        .or(bar.getByTestId('task-waiting-ask')).isVisible());
+      await bar.getByTestId('task-stop-button').click();
       await bar.getByText(/^已停止/).waitFor();
     }
     await page.waitForURL(base + '/c/' + id);
