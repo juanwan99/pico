@@ -18,6 +18,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 INDEX = "ix_tasks_member_source_created"
+RUN_INDEX = "ix_runs_task_id"
 EVENT_INDEX = "ix_events_run_type"
 START = datetime(2026, 12, 1, tzinfo=UTC).replace(tzinfo=None)
 URL = "/v1/conversations/recent"
@@ -116,6 +117,20 @@ def ledger(tmp_path_factory):
             )
         )
         _final(conn, "later-failed", 1, {"text": "不可恢复失败"})
+        _final(
+            conn,
+            "later-failed",
+            2,
+            {"status": "failed", "code": "upstream.timeout"},
+            kind="run.status",
+        )
+        _final(
+            conn,
+            "later-failed",
+            3,
+            {"status": "succeeded", "code": "output.truncated"},
+            kind="run.status",
+        )
         _turn(conn, "truncated", at=550, status="failed", payload={"text": "半截正文"})
         _final(
             conn,
@@ -202,21 +217,34 @@ async def test_queries_start_with_member_tasks(client, source):
         await _get(client, source=source)
     finally:
         event.remove(engine.sync_engine, "before_cursor_execute", capture)
-    # Inspect the actual latest-id and task_rows queries, without a second query builder.
-    assert len(statements) == 4
+    # Inspect every query issued by the endpoint, including runs and events (#1625, #1880).
+    assert len(statements) >= 4
     plans = []
     async with engine.connect() as conn:
-        for sql, params in statements[:2]:
+        for sql, params in statements:
             plan = [r[3] for r in await conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
             print(f"{source} plan: {plan}")
             plans.append(plan)
-        for i, plan in enumerate(plans):
-            assert plan[0].startswith(f"SEARCH tasks USING INDEX {INDEX} "), plan
-            assert "school_id=? AND membership_id=? AND source=?" in plan[0], plan
-            assert not any("ix_events_type" in step for step in plan), plan
-            assert sum(EVENT_INDEX in step for step in plan) == 2, plan
-            if i == 0:
-                assert not any("TEMP B-TREE" in step for step in plan), plan
+    for plan in plans:
+        assert not any("SCAN " in step for step in plan), plan
+        assert not any("MULTI-INDEX OR" in step for step in plan), plan
+        assert not any("ix_runs_status" in step for step in plan), plan
+        assert not any("ix_events_type" in step for step in plan), plan
+    for i, plan in enumerate(plans[:2]):
+        assert plan[0].startswith(f"SEARCH tasks USING INDEX {INDEX} "), plan
+        assert "school_id=? AND membership_id=? AND source=?" in plan[0], plan
+        assert sum(EVENT_INDEX in step for step in plan) == 2, plan
+        if i == 0:
+            assert not any("TEMP B-TREE" in step for step in plan), plan
+    assert plans[2][0].startswith(f"SEARCH runs USING INDEX {RUN_INDEX} "), plans[2]
+    assert len(plans) == (5 if source == "sidebar" else 4), plans
+    if source == "sidebar":
+        assert plans[3][0].startswith(f"SEARCH events USING INDEX {EVENT_INDEX} "), plans[3]
+    for plan in plans[3:]:
+        assert (
+            plan[0].startswith(f"SEARCH events USING INDEX {EVENT_INDEX} ")
+            or plan[0].startswith("SEARCH events USING INDEX sqlite_autoindex_events_2 (run_id=?)")
+        ), plan
 
 
 async def test_results_filters_and_latest_order(client):
