@@ -188,6 +188,32 @@ describe('first-turn title write-back', () => {
     expect(screen.getByRole('textbox')).toHaveValue('未命名');
   });
 
+  it.each(['写课时计划', '四班作业'])(
+    'discards the sidebar draft when the same row switches to another chat titled %s',
+    async (title) => {
+      const post = jest.spyOn(request, 'post').mockResolvedValue({});
+      const { state, show } = await runCreated();
+      post.mockClear();
+      show(state.conversation);
+      fireEvent.doubleClick(screen.getByTestId('convo-title'));
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: '三班新草稿' } });
+      expect(screen.getByRole('textbox')).toHaveValue('三班新草稿');
+
+      // Archiving the row above moves the next chat into this virtualized row.
+      show({ ...state.conversation, conversationId: 'other', title });
+      expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'com_ui_save' })).not.toBeInTheDocument();
+      const nextTitle = screen.getByTestId('convo-title');
+      expect(nextTitle).toHaveTextContent(title);
+      fireEvent.doubleClick(nextTitle);
+      expect(screen.getByRole('textbox')).toHaveValue(title);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'com_ui_save' }));
+      });
+      expect(updates(post)).toHaveLength(0);
+    },
+  );
+
   it.each([
     ['三班新草稿', '三班新草稿'],
     ['写课时计划', ''],

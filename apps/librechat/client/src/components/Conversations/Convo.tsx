@@ -297,4 +297,7 @@ function Conversation({
   );
 }
 
-export default memo(Conversation, areConversationRenderPropsEqual);
+// Virtualized rows are reused by index. Keep the draft with its conversation.
+export default memo(function ConversationRow(props: ConversationProps) {
+  return <Conversation key={props.conversation.conversationId} {...props} />;
+}, areConversationRenderPropsEqual);
