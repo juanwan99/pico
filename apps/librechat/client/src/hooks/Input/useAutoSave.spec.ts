@@ -709,6 +709,47 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     },
   );
 
+  it.each([false, true])(
+    'keeps a new attachment during reload of a saved draft (upload finishes first=%s)',
+    (uploadFirst) => {
+      localStorage.setItem(filesA, '["alpha"]');
+      (useGetFiles as jest.Mock).mockReturnValue({ isFetching: true });
+      const tab = openTab('chat-a');
+      const uploading = { file_id: 'temp-b', bytes: 1, progress: 0.3 };
+      tab.type('', uploading);
+      if (uploadFirst) {
+        // useUploadFileMutation populates the cache before the initial GET resolves.
+        const beta = { ...uploads[1], temp_file_id: 'temp-b' };
+        (useGetFiles as jest.Mock).mockReturnValue({ data: [beta], isFetching: true });
+        tab.completeUpload('temp-b', 'beta');
+        expect(localStorage.getItem(filesA)).toBe('["alpha"]');
+      }
+      const live = tab.file('temp-b');
+      (useGetFiles as jest.Mock).mockReturnValue({ data: [uploads[0]], isFetching: false });
+      tab.show('chat-a', false);
+      expect(tab.fileIds().sort()).toEqual(['alpha', 'temp-b']);
+      expect(tab.file('alpha')).toMatchObject({ attached: true });
+      expect(tab.file('temp-b')).toBe(live);
+      if (!uploadFirst) tab.completeUpload('temp-b', 'beta');
+      expect(tab.file('temp-b')).toMatchObject({ file_id: 'beta', progress: 1 });
+      expect(JSON.parse(localStorage.getItem(filesA)!).sort()).toEqual(['alpha', 'temp-b']);
+    },
+  );
+
+  it('clears the previous composer when switching drafts before the first list arrives', () => {
+    localStorage.setItem(filesA, '["alpha"]');
+    localStorage.setItem(LocalStorageKeys.FILES_DRAFT + 'chat-b', '["beta"]');
+    (useGetFiles as jest.Mock).mockReturnValue({ isFetching: true });
+    const tab = openTab('chat-a');
+    tab.type('', { file_id: 'temp-a', bytes: 1 });
+    tab.show('chat-b', false);
+    expect(tab.fileIds()).toEqual([]);
+    (useGetFiles as jest.Mock).mockReturnValue({ data: uploads, isFetching: false });
+    tab.show('chat-b', false);
+    expect(tab.fileIds()).toEqual(['beta']);
+    expect(localStorage.getItem(filesA)).toBe('["alpha"]');
+  });
+
   async function leaveFirstTurn(lateReply = true) {
     localStorage.setItem(LocalStorageKeys.FILES_DRAFT + 'chat-b', '["beta"]');
     const tab = openTab(Constants.NEW_CONVO);

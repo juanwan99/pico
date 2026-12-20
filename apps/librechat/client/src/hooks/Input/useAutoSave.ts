@@ -129,7 +129,8 @@ export const useAutoSave = ({
   }, [saveDrafts, _conversationId, owner, pendingId]);
 
   const fileIds = useMemo(() => Array.from(files.keys()), [files]);
-  const { data: fileList } = useGetFiles<TFile[]>();
+  const { data: fileList, isFetching: fetchingFiles } = useGetFiles<TFile[]>();
+  const restoringFilesFor = useRef<string | null>(null);
 
   const restoreFiles = useCallback(
     (id: string) => {
@@ -283,14 +284,21 @@ export const useAutoSave = ({
     if (conversationId === currentConversationId) {
       return;
     }
-    // On reload, claiming the saved key before the first list arrives would save an empty map.
+    // An upload can populate the cache while the initial file list is still in flight.
+    const waitingHere = restoringFilesFor.current === conversationId;
     if (
-      fileList === undefined &&
+      (fileList === undefined || fetchingFiles) &&
       localStorage.getItem(LocalStorageKeys.FILES_DRAFT + conversationId) != null
     ) {
+      if (!waitingHere) {
+        restoringFilesFor.current = conversationId;
+        setCurrentConversationId(null);
+        setFiles(new Map());
+      }
       return;
     }
 
+    restoringFilesFor.current = null;
     setCurrentConversationId(conversationId);
     if (onPendingFiles && currentConversationId && pendingId && !isAskAnswerDraftId(conversationId)) {
       moveFileDraft(currentConversationId, pendingId);
@@ -298,7 +306,8 @@ export const useAutoSave = ({
       moveFileDraft(pendingId, conversationId);
     }
 
-    setFiles(new Map());
+    // We already cleared the previous chat on entry. Keep files added here while waiting.
+    if (!waitingHere) setFiles(new Map());
     try {
       restoreFiles(conversationId);
     } catch (e) {
@@ -309,6 +318,7 @@ export const useAutoSave = ({
     conversationId,
     onPendingFiles,
     fileList,
+    fetchingFiles,
     pendingId,
     isSubmitting,
     restoreFiles,
