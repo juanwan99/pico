@@ -6,7 +6,7 @@
 
 `bash scripts/backup-pico.sh run-local` 与 `run` 共用锁和下表的打包流程。它不探代理、不切片、不调用 rclone。写完 `SHA256SUMS` 和时间戳标记 `COMPLETE` 后，整目录原子移入 `$PICO_BACKUP_LOCAL_DIR/<时间戳>/`。默认用工作目录旁的 `pico-backup-local`（默认路径 `/data/ops/pico-backup-local`），两处必须在同一文件系统。新备份落定后按时间戳从新到旧保留 `PICO_BACKUP_LOCAL_KEEP` 份（默认 3），跳过没有 `COMPLETE` 的目录。打包或移入失败会清理本次工作目录、写 FAIL 并告警，保留旧备。
 
-`bash scripts/backup-pico.sh drill-local` 把最新一份带 `COMPLETE` 的本地备份复制进演练目录，执行下文相同的恢复校验。`drill-local --corrupt` 只改演练副本。日备和演练分别写 `~/logs/pico-backup-local-status.json` 和 `~/logs/pico-backup-local-drill-status.json`，共用 `~/logs/pico-backup.log`。本地巡检单元用 `PICO_BACKUP_STATUS_JSON` 指向本地日备状态，沿用 26 小时门槛和 12 小时告警间隔。
+`bash scripts/backup-pico.sh drill-local` 把最新一份带 `COMPLETE` 的本地备份硬链接（同文件系统，避免整份物理复制；跨文件系统回退复制）进演练目录，执行下文相同的恢复校验。`drill-local --corrupt` 先复制出独立的 `mongo.archive.gz` 再翻字节，不改动源备份。日备和演练分别写 `~/logs/pico-backup-local-status.json` 和 `~/logs/pico-backup-local-drill-status.json`，共用 `~/logs/pico-backup.log`。本地巡检单元用 `PICO_BACKUP_STATUS_JSON` 指向本地日备状态，沿用 26 小时门槛和 12 小时告警间隔。
 
 合入部署后，由 `ops` 在 `/opt/pico` 安装本地用户单元并核对首份备份。先完成首备再启巡检，避免空状态告警。
 
@@ -61,7 +61,7 @@ pgrep -cx rclone  # 应为 0
 
 - `drill` 和 `drill-local` 默认只在北京时间 22:00 至次日 06:00 前启动。两组定时器均定在北京时间周一 03:30，白天补跑会被拒绝，等下周再跑。
 - 北京时间 06:00（含）至 22:00（不含）启动会记日志并以非零码退出，不写演练状态、不发告警。显式加 `--allow-daytime` 可放行并记日志，可与 `--corrupt` 同用。
-- MongoDB 和 Meilisearch 演练容器各限 `PICO_BACKUP_DRILL_CPUS`（默认 1 核）、`PICO_BACKUP_DRILL_MEMORY`（默认 `1g`，同步设 `--memory-swap`）与 `PICO_BACKUP_DRILL_BLKIO_WEIGHT`（默认 `100`）；对 `/` 与工作目录所在整盘（同盘去重）均限读、写速率 `PICO_BACKUP_DRILL_IO_BPS`（默认 `15mb`）及读、写 IOPS `PICO_BACKUP_DRILL_IO_IOPS`（默认 `150`）。Meilisearch 导入同时限 `--max-indexing-memory`（`PICO_BACKUP_DRILL_MEILI_INDEX_MEMORY`，默认 `512Mb`）和 `--max-indexing-threads`（`PICO_BACKUP_DRILL_MEILI_INDEX_THREADS`，默认 `1`），最多等 90 分钟。任一盘无法解析整盘时演练失败；中途收到 `SIGINT`/`SIGTERM` 时先停止并删除演练容器再清理本轮目录。
+- MongoDB 和 Meilisearch 演练容器各限 `PICO_BACKUP_DRILL_CPUS`（默认 1 核）、`PICO_BACKUP_DRILL_MEMORY`（默认 `2g`，同步设 `--memory-swap`）与 `PICO_BACKUP_DRILL_BLKIO_WEIGHT`（默认 `100`）；对 `/` 与工作目录所在整盘（同盘去重）均限读、写速率 `PICO_BACKUP_DRILL_IO_BPS`（默认 `20mb`）及读、写 IOPS `PICO_BACKUP_DRILL_IO_IOPS`（默认 `400`）。Meilisearch 导入同时限 `--max-indexing-memory`（`PICO_BACKUP_DRILL_MEILI_INDEX_MEMORY`，默认 `512Mb`）和 `--max-indexing-threads`（`PICO_BACKUP_DRILL_MEILI_INDEX_THREADS`，默认 `1`），并通过 `TMPDIR=/meili_data/tmp` 把解压与排序临时文件落在工作目录盘、不写根盘 overlayfs，最多等 90 分钟。任一盘无法解析整盘时演练失败；中途收到 `SIGINT`/`SIGTERM` 时先停止并删除演练容器再清理本轮目录。
 
 `bash scripts/backup-pico.sh drill`：拉带 `COMPLETE` 的最新一份（还在传、或传到一半被杀的目录没有标记，不挑；pico#1376），进临时容器恢复（`--network none`，不碰现网）。任何一项不过就失败、写 `~/logs/pico-backup-drill-status.json` 并发信，只有全过才打 `DRILL_OK`。`drill --corrupt` 故意改坏一个字节，用来证明坏包会在 sha256 这一步被拦下。它只检验演练本身：坏包被拦下就打 `CORRUPT_CAUGHT` 并以 0 退出，不写正式的演练状态、不发信，免得巡检把这次故意的失败当成真失败报警。只有坏包一路过了所有检查（`CORRUPT_MISSED`），才写 FAIL 并发信。逐项检查：
 - sha256 全部对上；
