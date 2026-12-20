@@ -10,7 +10,7 @@ ROOT="${PICO_ROOT:-/opt/pico}"
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.host.yml}"
 DEPLOY_SHA="${PICO_DEPLOY_SHA:-}"
 
-if [[ ! "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+if [[ ${1:-} != --latest && ! "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
   echo "[pico] BLOCKED: PICO_DEPLOY_SHA must be a full 40-character commit SHA" >&2
   exit 2
 fi
@@ -21,13 +21,12 @@ fi
 LOCK_FILE="${PICO_DEPLOY_LOCK:-/tmp/pico-prod-update.lock}"
 if command -v flock >/dev/null 2>&1; then
   exec 9>>"$LOCK_FILE"
-  if ! flock -n 9; then
+  if ! flock -w 1800 9; then
     echo "[pico] BLOCKED: another prod-update is running on this host" >&2
     echo "[pico] holder: $(cat "$LOCK_FILE" 2>/dev/null || echo unknown)" >&2
-    echo "[pico] 同机两窗同时部会互相打断。等它跑完再来。" >&2
+    echo "[pico] 已等待发版锁 1800 秒，仍未拿到锁。" >&2
     exit 5
   fi
-  echo "pid=$$ sha=$DEPLOY_SHA user=$(id -un 2>/dev/null || echo ?) since=$(date -Is)" >"$LOCK_FILE"
 else
   echo "[pico] WARN flock not found — no single-flight guard on this host" >&2
 fi
@@ -85,6 +84,17 @@ if [ "$FETCH_TRACKS_MAIN" -ne 1 ]; then
   echo "[pico] BLOCKED: remote.origin.fetch does not track main as origin/main" >&2
   print_main_refspec_help
   exit 3
+fi
+
+# Automatic releases may have queued behind a newer deployment. Pin only
+# after taking the lock and verifying origin/main. Explicit rollback stays pinned.
+if [[ ${1:-} == --latest ]]; then
+  DEPLOY_SHA="$MAIN_SHA"
+  export PICO_DEPLOY_SHA="$DEPLOY_SHA"
+fi
+
+if command -v flock >/dev/null 2>&1; then
+  echo "pid=$$ sha=$DEPLOY_SHA user=$(id -un 2>/dev/null || echo ?) since=$(date -Is)" >"$LOCK_FILE"
 fi
 
 if ! git cat-file -e "${DEPLOY_SHA}^{commit}" 2>/dev/null; then

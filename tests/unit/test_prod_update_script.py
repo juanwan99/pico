@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import select
 import shutil
 import socket
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -403,10 +405,10 @@ def _advance_origin_main(tmp_path: Path, production: Path) -> str:
 
 
 def _run_prod_update(
-    production: Path, sha: str, bin_dir: Path
+    production: Path, sha: str, bin_dir: Path, *args: str
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [BASH, _bash_path(production / "scripts" / "prod-update.sh")],
+        [BASH, _bash_path(production / "scripts" / "prod-update.sh"), *args],
         env={
             **os.environ,
             "PATH": f"{_bash_path(bin_dir)}{os.pathsep}{os.environ['PATH']}",
@@ -757,13 +759,14 @@ def test_prod_update_refuses_sha_not_on_main(tmp_path: Path) -> None:
     assert "[pico] done" not in result.stdout
 
 
-def test_prod_update_retries_transient_login_network_failure(tmp_path: Path) -> None:
+@pytest.mark.parametrize("failures", [2, 30, 59])
+def test_prod_update_retries_transient_login_network_failure(tmp_path: Path, failures: int) -> None:
     production, sha = _production_checkout(tmp_path)
-    bin_dir = _fake_runtime(tmp_path, login_failures_before_success=2)
+    bin_dir = _fake_runtime(tmp_path, login_failures_before_success=failures)
     result = _run_prod_update(production, sha, bin_dir)
     assert result.returncode == 0, result.stderr
-    assert "UI not ready attempt=1/30 status=000" in result.stderr
-    assert "UI ready attempt=3/30" in result.stdout
+    assert "UI not ready attempt=1/60 status=000" in result.stderr
+    assert f"UI ready attempt={failures + 1}/60" in result.stdout
     assert "ui_login=200" in result.stdout
 
 
@@ -793,7 +796,7 @@ def test_prod_update_refuses_login_http_404(tmp_path: Path) -> None:
     bin_dir = _fake_runtime(tmp_path, login_code="404")
     result = _run_prod_update(production, sha, bin_dir)
     assert result.returncode == 7
-    assert "UI /login did not become ready after 30 attempts" in result.stderr
+    assert "UI /login did not become ready after 60 attempts" in result.stderr
     assert "last_status=404" in result.stderr
     assert "[pico] done" not in result.stdout
 
@@ -803,7 +806,7 @@ def test_prod_update_refuses_login_http_502(tmp_path: Path) -> None:
     bin_dir = _fake_runtime(tmp_path, login_code="502")
     result = _run_prod_update(production, sha, bin_dir)
     assert result.returncode == 7
-    assert "UI /login did not become ready after 30 attempts" in result.stderr
+    assert "UI /login did not become ready after 60 attempts" in result.stderr
     assert "last_status=502" in result.stderr
     assert "[pico] done" not in result.stdout
 
@@ -813,7 +816,7 @@ def test_prod_update_refuses_login_network_failure(tmp_path: Path) -> None:
     bin_dir = _fake_runtime(tmp_path, login_network_fail=True)
     result = _run_prod_update(production, sha, bin_dir)
     assert result.returncode == 7
-    assert "UI /login did not become ready after 30 attempts" in result.stderr
+    assert "UI /login did not become ready after 60 attempts" in result.stderr
     assert "last_status=000" in result.stderr
     assert "[pico] done" not in result.stdout
 
@@ -1137,13 +1140,58 @@ def test_prod_update_second_deploy_on_same_host_is_blocked(tmp_path: Path) -> No
     bin_dir = _fake_runtime(tmp_path)
     lock_path = production.parent / "deploy.lock"
     lock_path.write_text("pid=1 sha=deadbeef user=other since=now\n")
+    # Exercise the real timeout path without holding the test open for 30 minutes.
+    wrapper = bin_dir / "flock"
+    wrapper.write_text(
+        f'#!/bin/sh\necho "$*" > "{tmp_path}/args"\nexec {shutil.which("flock")} -w 0 9\n'
+    )
+    wrapper.chmod(0o755)
     with open(lock_path, "a") as holder:
         fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = _run_prod_update(production, sha, bin_dir)
     assert result.returncode == 5
     assert "another prod-update is running" in result.stderr
     assert "holder: pid=1 sha=deadbeef" in result.stderr
+    assert (tmp_path / "args").read_text().strip() == "-w 1800 9"
     assert "deploying:" not in result.stdout
+
+
+def test_prod_update_queued_release_uses_latest_main(tmp_path: Path) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    flock = shutil.which("flock")
+    if not flock:
+        pytest.skip("flock not installed")
+    production, sha = _production_checkout(tmp_path)
+    bin_dir = _fake_runtime(tmp_path)
+    # Notify the holder when the deploy actually reaches flock.
+    signal = tmp_path / "waiting"
+    os.mkfifo(signal)
+    wrapper = bin_dir / "flock"
+    wrapper.write_text(
+        f'#!/bin/sh\nif [ "$*" = "-w 1800 9" ] || [ "$*" = "-n 9" ]; then\n'
+        f'  echo waiting > "{signal}"\nfi\nexec {flock} "$@"\n'
+    )
+    wrapper.chmod(0o755)
+    with ThreadPoolExecutor(max_workers=1) as pool, (tmp_path / "deploy.lock").open("a") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with os.fdopen(os.open(signal, os.O_RDWR | os.O_NONBLOCK), "rb") as reader:
+            future = pool.submit(_run_prod_update, production, sha, bin_dir, "--latest")
+            assert select.select([reader], [], [], 10)[0]
+            tip = _advance_origin_main(tmp_path, production)
+            assert not future.done()
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        result = future.result(timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert f"deploying: {tip}" in result.stdout
+    assert _run("git", "rev-parse", "HEAD", cwd=production).stdout.strip() == tip
+
+
+def test_prod_update_automatic_ship_keeps_ssh_alive() -> None:
+    ship = next(
+        line for line in (ROOT / "AGENTS.md").read_text().splitlines() if line.startswith("SHIP:")
+    )
+    assert "ServerAliveInterval=30" in ship and "ServerAliveCountMax=6" in ship
+    assert "prod-update.sh --latest" in ship
 
 
 def test_prod_update_lock_is_released_after_deploy(tmp_path: Path) -> None:

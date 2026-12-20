@@ -725,7 +725,7 @@ fi
 # docker-compose.host.yml PORT=18088; override via LIBRECHAT_URL when needed.
 LC_URL="${LIBRECHAT_URL:-http://127.0.0.1:18088}"
 UI_LOGIN_CODE="000"
-UI_READY_ATTEMPTS=30
+UI_READY_ATTEMPTS=60
 echo "[pico] UI readiness: waiting for ${LC_URL}/login HTTP 200 (${UI_READY_ATTEMPTS} attempts, 1s interval)"
 for attempt in $(seq 1 "$UI_READY_ATTEMPTS"); do
   if UI_LOGIN_CODE="$(
