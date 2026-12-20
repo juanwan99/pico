@@ -5,8 +5,10 @@ import gzip
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import tarfile
+import time
 from pathlib import Path
 
 import pytest
@@ -117,14 +119,24 @@ echo ionice >>"$BACKUP_TEST_EVENTS"
 echo renice >>"$BACKUP_TEST_EVENTS"
 """,
         "findmnt": """
-[[ "${!#}" == "$PICO_BACKUP_WORK" && "$BACKUP_TEST_FAIL_STEP" != findmnt ]] || exit 1
-echo "${BACKUP_TEST_DEVICE:-/dev/nvme0n1p1}"
+case "${!#}" in
+  /)
+    [[ "$BACKUP_TEST_FAIL_STEP" != findmnt-root ]] || exit 1
+    echo "${BACKUP_TEST_ROOT_DEVICE:-${BACKUP_TEST_DEVICE:-/dev/nvme0n1p1}}" ;;
+  "$PICO_BACKUP_WORK")
+    [[ "$BACKUP_TEST_FAIL_STEP" != findmnt ]] || exit 1
+    echo "${BACKUP_TEST_DEVICE:-/dev/nvme0n1p1}" ;;
+  *) exit 1 ;;
+esac
 """,
         "lsblk": """
 case "${!#}" in
   /dev/nvme0n1p1)
     echo '/dev/nvme0n1p1 part'
     if [[ "$BACKUP_TEST_FAIL_STEP" != lsblk ]]; then echo '/dev/nvme0n1 disk'; fi ;;
+  /dev/vda1)
+    echo '/dev/vda1 part'
+    if [[ "$BACKUP_TEST_FAIL_STEP" != lsblk-root ]]; then echo '/dev/vda disk'; fi ;;
   /dev/vdb) echo '/dev/vdb disk' ;;
   *) exit 1 ;;
 esac
@@ -138,17 +150,26 @@ if [[ "$1" == 90m && "$2 $3 $4" == "docker exec pico-drill-meili" &&
       "$BACKUP_TEST_FAIL_STEP" == meili-deadline ]]; then
   exit 124
 fi
-command -p timeout "$@"
+exec "$(PATH="$(getconf PATH)" command -v timeout)" "$@"
 """,
         "wget": """
 echo "wget $*" >>"$BACKUP_TEST_EVENTS"
+if [[ "$BACKUP_TEST_FAIL_STEP" == meili-hang ]]; then
+  touch "$PICO_BACKUP_WORK/meili-waiting"
+  exit 1
+fi
 if [[ "$BACKUP_TEST_FAIL_STEP" == meili-retry && ! -e "$PICO_BACKUP_WORK/probed" ]]; then
   touch "$PICO_BACKUP_WORK/probed"
   exit 1
 fi
 echo available
 """,
-        "sleep": 'echo "sleep $*" >>"$BACKUP_TEST_EVENTS"\n',
+        "sleep": """
+echo "sleep $*" >>"$BACKUP_TEST_EVENTS"
+if [[ "$BACKUP_TEST_FAIL_STEP" == meili-hang ]]; then
+  exec "$(PATH="$(getconf PATH)" command -v sleep)" 30
+fi
+""",
         "docker": """
 set -eu
 printf '%s\n' "$*" >>"$BACKUP_TEST_DOCKER_LOG"
@@ -469,9 +490,15 @@ def test_drill_removes_containers_and_volumes_before_work_directory(tmp_path, fa
 @pytest.mark.parametrize("custom", [False, True])
 def test_drill_database_bind_mounts_user_and_limits(tmp_path, monkeypatch, custom):
     if custom:
+        monkeypatch.setenv("BACKUP_TEST_ROOT_DEVICE", "/dev/vda1")
         monkeypatch.setenv("BACKUP_TEST_DEVICE", "/dev/vdb")
         monkeypatch.setenv("PICO_BACKUP_DRILL_CPUS", "0.5")
+        monkeypatch.setenv("PICO_BACKUP_DRILL_MEMORY", "2g")
+        monkeypatch.setenv("PICO_BACKUP_DRILL_BLKIO_WEIGHT", "200")
         monkeypatch.setenv("PICO_BACKUP_DRILL_IO_BPS", "20mb")
+        monkeypatch.setenv("PICO_BACKUP_DRILL_IO_IOPS", "250")
+        monkeypatch.setenv("PICO_BACKUP_DRILL_MEILI_INDEX_MEMORY", "768Mb")
+        monkeypatch.setenv("PICO_BACKUP_DRILL_MEILI_INDEX_THREADS", "2")
     result = _run_backup(tmp_path, command="drill")
     assert result.returncode == 0, (tmp_path / "logs/pico-backup.log").read_text()
     commands = (tmp_path / "docker.log").read_text().splitlines()
@@ -483,26 +510,128 @@ def test_drill_database_bind_mounts_user_and_limits(tmp_path, monkeypatch, custo
     assert "--db-path /meili_data/db " in meili
     assert "--db-path /tmp/drill-db" not in meili
     assert ":/drill-db" not in meili
+    index_mem = "768Mb" if custom else "512Mb"
+    index_threads = "2" if custom else "1"
+    assert f"--max-indexing-memory {index_mem} " in meili
+    assert f"--max-indexing-threads {index_threads} " in meili
+    disks = ["/dev/vda", "/dev/vdb"] if custom else ["/dev/nvme0n1"]
+    bps = "20mb" if custom else "15mb"
+    iops = "250" if custom else "150"
+    memory = "2g" if custom else "1g"
+    weight = "200" if custom else "100"
     for command in (mongo, meili):
         assert f"--user {os.getuid()}:{os.getgid()} " in command
         assert f"--cpus {'0.5' if custom else '1'} " in command
-        limit = "/dev/vdb:20mb" if custom else "/dev/nvme0n1:40mb"
-        assert f"--device-read-bps {limit} " in command
-        assert f"--device-write-bps {limit} " in command
+        assert f"--memory {memory} " in command
+        assert f"--memory-swap {memory} " in command
+        assert f"--blkio-weight {weight} " in command
+        assert command.count("--device-read-bps ") == len(disks)
+        assert command.count("--device-write-bps ") == len(disks)
+        assert command.count("--device-read-iops ") == len(disks)
+        assert command.count("--device-write-iops ") == len(disks)
+        for disk in disks:
+            assert f"--device-read-bps {disk}:{bps} " in command
+            assert f"--device-write-bps {disk}:{bps} " in command
+            assert f"--device-read-iops {disk}:{iops} " in command
+            assert f"--device-write-iops {disk}:{iops} " in command
 
 
-@pytest.mark.parametrize("step", ["findmnt", "lsblk"])
-def test_drill_unresolved_device_fails_before_restore(tmp_path, step):
+@pytest.mark.parametrize(
+    ("step", "root_dev", "expected_target"),
+    [
+        ("findmnt", None, "work"),
+        ("lsblk", "/dev/vda1", "work"),
+        ("findmnt-root", "/dev/vda1", "/"),
+        ("lsblk-root", "/dev/vda1", "/"),
+    ],
+)
+def test_drill_unresolved_device_fails_before_restore(
+    tmp_path, monkeypatch, step, root_dev, expected_target,
+):
+    if root_dev:
+        monkeypatch.setenv("BACKUP_TEST_ROOT_DEVICE", root_dev)
     result = _run_backup(tmp_path, step, command="drill")
     assert result.returncode == 1
     status = json.loads((tmp_path / "drill-status.json").read_text())
-    assert status["state"] == "FAIL" and str(tmp_path / "work") in status["detail"]
+    expected = str(tmp_path / "work") if expected_target == "work" else "/"
+    assert status["state"] == "FAIL" and expected in status["detail"]
     assert status["detail"] in (tmp_path / "alert.log").read_text()
     assert "DRILL_FAIL" in (tmp_path / "logs/pico-backup.log").read_text()
     assert not (tmp_path / "rclone.log").exists()
     assert not any(
         c.startswith("run ") for c in (tmp_path / "docker.log").read_text().splitlines()
     )
+
+
+def test_drill_sigterm_cleans_containers_and_work_directory(tmp_path):
+    # Prepare fake environment via a dry watch run, then launch drill and interrupt mid-import.
+    assert _run_backup(tmp_path, command="watch", beijing="10:00").returncode == 0
+    env = {
+        **os.environ,
+        "TZ": "America/Los_Angeles",
+        "BACKUP_TEST_BEIJING": "23:30",
+        "BACKUP_TEST_STAMP": "",
+        "PICO_BACKUP_API_CONTAINER": "",
+        "PICO_BACKUP_DRILL_STATUS": str(tmp_path / "drill-status.json"),
+        "BACKUP_TEST_RESTORE": str(tmp_path / "restore"),
+        "BACKUP_TEST_EVENTS": str(tmp_path / "events.log"),
+        "BACKUP_TEST_RCLONE_LOG": str(tmp_path / "rclone.log"),
+        "BACKUP_TEST_DF_LOG": str(tmp_path / "df.log"),
+        "BACKUP_TEST_ROOT_GB": "100",
+        "BACKUP_TEST_WORK_GB": "100",
+        "PICO_BACKUP_DRILL_MIN_ROOT_GB": "",
+        "PICO_BACKUP_DRILL_MIN_WORK_GB": "",
+        "BACKUP_TEST_CURRENT_NAMES": str(tmp_path / "current-api"),
+        "BACKUP_TEST_SWITCH_API": "0",
+        "BACKUP_TEST_NAMES_AFTER_DOWNLOAD": "",
+        "BACKUP_TEST_NAMES": "pico-pico-api-26\n",
+        "BACKUP_TEST_PS_RC": "0",
+        "BACKUP_TEST_DOCKER_LOG": str(tmp_path / "docker.log"),
+        "PATH": f"{tmp_path}:{os.environ['PATH']}",
+        "PICO_BACKUP_ENV": str(tmp_path / "pico.env"),
+        "PICO_BACKUP_WORK": str(tmp_path / "work"),
+        "PICO_BACKUP_KEEP_DIR": str(tmp_path / "keep"),
+        "PICO_BACKUP_LOG_DIR": str(tmp_path / "logs"),
+        "PICO_BACKUP_STATUS_JSON": str(tmp_path / "status.json"),
+        "PICO_BACKUP_ALERT": str(tmp_path / "alert.py"),
+        "PICO_BACKUP_REMOTE": "gdrive:fixture",
+        "PICO_BACKUP_RCLONE": str(tmp_path / "rclone"),
+        "PICO_BACKUP_RETRY_MAX": "1",
+        "PICO_BACKUP_PART_MB": "128",
+        "BACKUP_TEST_FAIL_STEP": "meili-hang",
+    }
+    proc = subprocess.Popen(
+        ["bash", SCRIPT, "drill"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    marker = tmp_path / "work/meili-waiting"
+    try:
+        deadline = time.monotonic() + 10
+        while not marker.exists() and time.monotonic() < deadline:
+            assert proc.poll() is None, (tmp_path / "logs/pico-backup.log").read_text()
+            time.sleep(0.05)
+        assert marker.exists(), "drill did not reach meili wait step"
+        assert (tmp_path / "work/drill-fixture").is_dir()
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=10)
+    finally:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        if proc.poll() is None:
+            proc.wait(timeout=5)
+    assert rc != 0
+    events = (tmp_path / "events.log").read_text().splitlines()
+    assert events[-2:] == [
+        "docker rm -fv pico-drill-mongo pico-drill-meili",
+        f"rm -rf -- {tmp_path / 'work/drill-fixture'}",
+    ]
+    assert not (tmp_path / "work/drill-fixture").exists()
+    assert "DRILL_OK" not in (tmp_path / "logs/pico-backup.log").read_text()
 
 
 def test_drill_meili_import_deadline_includes_health_checks(tmp_path):
@@ -548,9 +677,9 @@ def test_drill_explicit_api_override_survives_download(tmp_path):
     assert "inspect -f {{.Config.Image}} custom-api" in commands
 
 
-def test_drill_timer_runs_sunday_beijing_time():
+def test_drill_timer_runs_monday_offpeak_beijing_time():
     timer = SCRIPT.parents[1] / "deploy/systemd/pico-backup-drill.timer"
-    assert "OnCalendar=Sun *-*-* 23:00:00 Asia/Shanghai" in timer.read_text().splitlines()
+    assert "OnCalendar=Mon *-*-* 03:30:00 Asia/Shanghai" in timer.read_text().splitlines()
     assert "Persistent=true" in timer.read_text().splitlines()
 
 
@@ -737,7 +866,7 @@ def test_local_drill_and_corruption(tmp_path):
 @pytest.mark.parametrize(("suffix", "command", "schedule"), [
     ("", "run-local", "*-*-* 02:10:00"),
     ("-watch", "watch", "hourly"),
-    ("-drill", "drill-local", "Sun *-*-* 23:00:00 Asia/Shanghai"),
+    ("-drill", "drill-local", "Mon *-*-* 03:30:00 Asia/Shanghai"),
 ])
 def test_local_backup_units(suffix, command, schedule):
     units = SCRIPT.parents[1] / "deploy/systemd"

@@ -328,8 +328,10 @@ latest_complete() {
 
 cmd_drill() {
   local source="$1" latest dir img_api img_meili out n f part base api_container
-  local root_gb work_gb min_root min_work arg hour allow_daytime="" device disk io_limit
-  local -a limits
+  local root_gb work_gb min_root min_work arg hour allow_daytime="" device disk target disk_seen=" "
+  local drill_io_bps drill_io_iops drill_blkio_weight drill_memory meili_index_mem meili_index_threads
+  local drill_child=""
+  local -a limits drill_disks=()
   shift
   for arg; do
     case "$arg" in
@@ -358,13 +360,37 @@ cmd_drill() {
   [[ "$root_gb" -ge "$min_root" ]] || drill_fail "/: available ${root_gb}GB < minimum ${min_root}GB"
   work_gb="$(df -BG --output=avail "$WORK" | tail -1 | tr -d '[:space:]G')" || drill_fail "df $WORK"
   [[ "$work_gb" -ge "$min_work" ]] || drill_fail "$WORK: available ${work_gb}GB < minimum ${min_work}GB"
-  # Docker's io.max needs the whole disk, even when WORK is on a partition.
-  device="$(findmnt -nr --nofsroot -o SOURCE -T "$WORK")" || drill_fail "findmnt $WORK"
-  disk="$(lsblk -snrpo NAME,TYPE "$device" | awk '$2 == "disk" {print $1}')" \
-    || drill_fail "lsblk $device for $WORK"
-  [[ -n "$disk" ]] || drill_fail "no disk for $WORK ($device)"
-  io_limit="$disk:${PICO_BACKUP_DRILL_IO_BPS:-40mb}"
-  limits=(--cpus "${PICO_BACKUP_DRILL_CPUS:-1}" --device-read-bps "$io_limit" --device-write-bps "$io_limit")
+  # Docker's io.max needs the whole disk, even when a mount is on a partition.
+  for target in / "$WORK"; do
+    device="$(findmnt -nr --nofsroot -o SOURCE -T "$target")" || drill_fail "findmnt $target"
+    disk="$(lsblk -snrpo NAME,TYPE "$device" | awk '$2 == "disk" {print $1; exit}')" \
+      || drill_fail "lsblk $device for $target"
+    [[ -n "$disk" ]] || drill_fail "no disk for $target ($device)"
+    if [[ "$disk_seen" != *" $disk "* ]]; then
+      disk_seen+="$disk "
+      drill_disks+=("$disk")
+    fi
+  done
+  drill_io_bps="${PICO_BACKUP_DRILL_IO_BPS:-15mb}"
+  drill_io_iops="${PICO_BACKUP_DRILL_IO_IOPS:-150}"
+  drill_blkio_weight="${PICO_BACKUP_DRILL_BLKIO_WEIGHT:-100}"
+  drill_memory="${PICO_BACKUP_DRILL_MEMORY:-1g}"
+  meili_index_mem="${PICO_BACKUP_DRILL_MEILI_INDEX_MEMORY:-512Mb}"
+  meili_index_threads="${PICO_BACKUP_DRILL_MEILI_INDEX_THREADS:-1}"
+  limits=(
+    --cpus "${PICO_BACKUP_DRILL_CPUS:-1}"
+    --memory "$drill_memory"
+    --memory-swap "$drill_memory"
+    --blkio-weight "$drill_blkio_weight"
+  )
+  for disk in "${drill_disks[@]}"; do
+    limits+=(
+      --device-read-bps "$disk:$drill_io_bps"
+      --device-write-bps "$disk:$drill_io_bps"
+      --device-read-iops "$disk:$drill_io_iops"
+      --device-write-iops "$disk:$drill_io_iops"
+    )
+  done
   if [[ "$source" == drill-local ]]; then
     latest="$(local_complete | sed -n '1p')" || drill_fail "list $LOCAL_DIR"
     [[ -n "$latest" ]] || drill_fail "no complete backup on $LOCAL_DIR"
@@ -377,6 +403,8 @@ cmd_drill() {
   dir="$WORK/drill-$latest"
   rm -rf "$WORK"/drill-* && mkdir -p "$dir"
   trap "docker rm -fv pico-drill-mongo pico-drill-meili >/dev/null 2>&1 || true; $(printf 'rm -rf -- %q' "$dir")" EXIT
+  trap 'trap "" INT TERM; [[ -n "${drill_child:-}" ]] && { kill "$drill_child" 2>/dev/null || true; wait "$drill_child" 2>/dev/null || true; }; exit 130' INT
+  trap 'trap "" INT TERM; [[ -n "${drill_child:-}" ]] && { kill "$drill_child" 2>/dev/null || true; wait "$drill_child" 2>/dev/null || true; }; exit 143' TERM
   if [[ "$source" == drill-local ]]; then
     cp -a "$LOCAL_DIR/$latest/." "$dir/" || drill_fail "copy $latest"
   else
@@ -435,14 +463,22 @@ raise SystemExit(0 if qc == "ok" and runs > 0 else 1)')" || drill_fail "pico.db:
   mkdir -p "$dir/meili-db"
   docker run -d --rm --name pico-drill-meili --network none "${limits[@]}" \
     -v "$dir/meili.dump:/d.dump:ro" -v "$dir/meili-db:/meili_data" --user "$(id -u):$(id -g)" \
-    "$img_meili" meilisearch --import-dump /d.dump --db-path /meili_data/db --master-key drill-only-key >/dev/null \
+    "$img_meili" meilisearch --import-dump /d.dump --db-path /meili_data/db \
+    --max-indexing-memory "$meili_index_mem" --max-indexing-threads "$meili_index_threads" \
+    --master-key drill-only-key >/dev/null \
     || drill_fail "start meili"
   # One deadline covers docker exec, every health check and the pauses between checks.
   timeout 90m docker exec pico-drill-meili sh -c '
     until wget -T 5 -qO- http://127.0.0.1:7700/health | grep -q available; do
       sleep 3
     done
-  ' || drill_fail "meili import did not come up"
+  ' &
+  drill_child=$!
+  if ! wait "$drill_child"; then
+    drill_child=""
+    drill_fail "meili import did not come up"
+  fi
+  drill_child=""
   out="$(docker exec pico-drill-meili sh -c 'wget -qO- --header "Authorization: Bearer drill-only-key" http://127.0.0.1:7700/stats' \
     | python3 -c 'import json,sys; s=json.load(sys.stdin)["indexes"]; print(" ".join("%s=%s" % (k, v["numberOfDocuments"]) for k, v in s.items())); raise SystemExit(0 if sum(v["numberOfDocuments"] for v in s.values()) else 1)')" \
     || drill_fail "meili empty: $out"

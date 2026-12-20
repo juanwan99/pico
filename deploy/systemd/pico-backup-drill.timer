@@ -1,8 +1,8 @@
 [Unit]
-Description=pico backup restore drill, Sundays
+Description=pico backup restore drill, Mondays
 
 [Timer]
-OnCalendar=Sun *-*-* 23:00:00 Asia/Shanghai
+OnCalendar=Mon *-*-* 03:30:00 Asia/Shanghai
 Persistent=true
 
 [Install]
