@@ -3,6 +3,7 @@ import '@testing-library/jest-dom/extend-expect';
 import { useDeleteAgentApiKeyMutation } from 'librechat-data-provider/react-query';
 import type { TAgentApiKeyListItem } from 'librechat-data-provider';
 import { render, fireEvent } from 'test/layout-test-utils';
+import i18n, { changeLanguageSafely, i18nInitPromise } from '~/locales/i18n';
 import Item from '../Item';
 
 jest.mock('librechat-data-provider/react-query', () => ({
@@ -32,6 +33,18 @@ beforeEach(() => {
 });
 
 describe('Item', () => {
+  let previousLanguage: string;
+
+  beforeEach(async () => {
+    await i18nInitPromise;
+    previousLanguage = i18n.language;
+    await changeLanguageSafely('en');
+  });
+
+  afterEach(async () => {
+    await changeLanguageSafely(previousLanguage);
+  });
+
   it('renders the name, prefix, and readable metadata', () => {
     const { getByText } = renderItem();
     expect(getByText('CI Pipeline')).toBeInTheDocument();
@@ -64,5 +77,36 @@ describe('Item', () => {
 
     fireEvent.click(deleteButton);
     expect(await findByText(/This action cannot be undone/)).toBeInTheDocument();
+  });
+});
+
+describe('Item (zh-Hans expiry badges)', () => {
+  let previousLanguage: string;
+
+  beforeEach(async () => {
+    await i18nInitPromise;
+    previousLanguage = i18n.language;
+    await changeLanguageSafely('zh-Hans');
+  });
+
+  afterEach(async () => {
+    await changeLanguageSafely(previousLanguage);
+  });
+
+  it('shows the Chinese expiring badge within 14 days', () => {
+    const expiresAt = new Date(Date.now() + 4.5 * 86400000).toISOString();
+    const { getByText } = renderItem({ ...baseKey, expiresAt });
+    expect(getByText('5 天后过期')).toBeInTheDocument();
+  });
+
+  it('shows the Chinese singular badge at exactly 1 day', () => {
+    const expiresAt = new Date(Date.now() + 12 * 3600000).toISOString();
+    const { getByText } = renderItem({ ...baseKey, expiresAt });
+    expect(getByText('1 天后过期')).toBeInTheDocument();
+  });
+
+  it('shows the Chinese expired badge for past expiry', () => {
+    const { getByText } = renderItem({ ...baseKey, expiresAt: '2020-01-01T00:00:00Z' });
+    expect(getByText('已过期')).toBeInTheDocument();
   });
 });
