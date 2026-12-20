@@ -1,4 +1,4 @@
-"""T-OFFICE-UNREGISTER: generate_*/inspect/edit/render/sandbox_pptx leave the model surface."""
+"""T-OFFICE-UNREGISTER: docx/pptx/xlsx generators, inspect/edit/render/sandbox_pptx unregistered."""
 
 from __future__ import annotations
 
