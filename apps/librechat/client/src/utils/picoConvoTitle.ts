@@ -2,6 +2,7 @@
  * Conversation titles: first-user-turn snippet, not LLM TITLE_CONVO (#260).
  * LibreChat default is "New Chat"; Pico also used 「新对话」.
  */
+import { atomFamily, useRecoilValue } from 'recoil';
 import { Constants, dataService } from 'librechat-data-provider';
 import { PROJECT_CONTEXT_HEAD, PROJECT_CONTEXT_TAIL } from './picoSubmitPrompt';
 
@@ -9,6 +10,17 @@ const UNNAMED = new Set(['', 'New Chat', '新对话']);
 
 export function isUnnamedConvoTitle(title?: string | null): boolean {
   return UNNAMED.has((title ?? '').trim());
+}
+
+// Share the first-write failure between SSE and both title views, scoped to this session.
+export const titleFailed = atomFamily<boolean, string>({
+  key: 'firstTurnTitleFailed',
+  default: false,
+});
+
+export function useFailedTitlePlaceholder(conversationId?: string | null, title?: string | null) {
+  const failed = useRecoilValue(titleFailed(conversationId ?? ''));
+  return failed && isUnnamedConvoTitle(title) ? '未命名' : undefined;
 }
 
 export const hasRealConvoTitle = (title?: string | null): title is string =>

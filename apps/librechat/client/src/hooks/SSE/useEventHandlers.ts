@@ -43,6 +43,7 @@ import {
   hasRealConvoTitle,
   persistConvoTitle,
   resolveFirstTurnTitle,
+  titleFailed,
 } from '~/utils/picoConvoTitle';
 import {
   startupConfigKey,
@@ -311,12 +312,19 @@ export default function useEventHandlers({
   const { showToast } = useToastContext();
 
   /** The first-turn title is written back once per chat (the resumable stream writes it as
-   *  soon as the chat exists, since a deduped retry only gets sync); if that fails, show what
-   *  the server keeps (unnamed) instead of a name that is gone after a refresh (#1799).
+   *  soon as the chat exists, since a deduped retry only gets sync). On failure restore
+   *  the default title. Only the header and sidebar show the placeholder (#1799).
    *  A name given since then (renamed, or a server title) is left as it is. A chat whose
    *  write failed stays unnamed: created / sync must not derive the snippet again. */
   const titleWrites = useRef(new Set<string>());
-  const titleFailed = useRef(new Set<string>());
+  const markTitleFailed = useRecoilCallback(
+    ({ set }) => (id: string) => set(titleFailed(id), true),
+    [],
+  );
+  const didTitleFail = useRecoilCallback(
+    ({ snapshot }) => (id: string) => snapshot.getLoadable(titleFailed(id)).getValue(),
+    [],
+  );
   const saveFirstTurnTitle = useCallback(
     (conversationId: string | null | undefined, title: string | null | undefined) => {
       if (!conversationId || titleWrites.current.has(conversationId)) {
@@ -328,7 +336,6 @@ export default function useEventHandlers({
       }
       titleWrites.current.add(conversationId);
       write.catch(() => {
-        titleFailed.current.add(conversationId);
         let shown = false;
         const unnamed = <C extends { title?: string | null }>(c: C): C => {
           if (c.title !== title) {
@@ -346,11 +353,12 @@ export default function useEventHandlers({
           prev?.conversationId === conversationId ? unnamed(prev) : prev,
         );
         if (shown) {
+          markTitleFailed(conversationId);
           showToast({ message: '对话标题没存上，已改回未命名，可点标题重新命名', status: 'error' });
         }
       });
     },
-    [queryClient, setConversation, showToast],
+    [queryClient, setConversation, showToast, markTitleFailed],
   );
 
   /** Re-queue the turn's quoted excerpts when an early abort restores the draft,
@@ -535,6 +543,7 @@ export default function useEventHandlers({
 
       let update = {} as TConversation;
       if (setConversation && !isAddedRequest) {
+        const firstMessage = didTitleFail(conversationId ?? '') ? null : requestMessage.text;
         setConversation((prevState) => {
           const parentId = requestMessage.parentMessageId;
           const title = getConvoTitle({
@@ -542,7 +551,7 @@ export default function useEventHandlers({
             queryClient,
             conversationId,
             currentTitle: prevState?.title,
-            firstMessage: titleFailed.current.has(conversationId ?? '') ? null : requestMessage.text,
+            firstMessage,
           });
           update = tConvoUpdateSchema.parse({
             ...prevState,
@@ -586,6 +595,7 @@ export default function useEventHandlers({
       setConversation,
       setShowStopButton,
       saveFirstTurnTitle,
+      didTitleFail,
     ],
   );
 
@@ -627,6 +637,7 @@ export default function useEventHandlers({
 
       let update = {} as TConversation;
       if (setConversation && !isAddedRequest) {
+        const firstMessage = didTitleFail(conversationId ?? '') ? null : userMessage.text;
         setConversation((prevState) => {
           const parentId = isRegenerate ? userMessage.overrideParentMessageId : parentMessageId;
           const title = getConvoTitle({
@@ -634,7 +645,7 @@ export default function useEventHandlers({
             queryClient,
             conversationId,
             currentTitle: prevState?.title,
-            firstMessage: titleFailed.current.has(conversationId ?? '') ? null : userMessage.text,
+            firstMessage,
           });
           update = tConvoUpdateSchema.parse({
             ...prevState,
@@ -688,6 +699,7 @@ export default function useEventHandlers({
       applyAgentTemplate,
       focusRegeneratedResponse,
       saveFirstTurnTitle,
+      didTitleFail,
     ],
   );
 

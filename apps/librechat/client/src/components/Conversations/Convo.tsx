@@ -15,6 +15,7 @@ import { cn, logger } from '~/utils';
 import ConvoLink from './ConvoLink';
 import { useConversationLedgerStatus } from '~/hooks/Pico/PicoConversationStatusContext';
 import usePicoRenameConvo from '~/hooks/Pico/usePicoRenameConvo';
+import { useFailedTitlePlaceholder } from '~/utils/picoConvoTitle';
 import store from '~/store';
 
 interface ConversationProps {
@@ -40,23 +41,27 @@ function Conversation({
   const isSmallScreen = useMediaQuery('(max-width: 768px)');
   const isShiftHeld = useShiftKey();
   const { conversationId, title = '' } = conversation;
+  const placeholder = useFailedTitlePlaceholder(conversationId, title);
+  const display = placeholder ?? title;
+  const editableTitle = placeholder ? '' : (title ?? '');
   const ledgerStatus = useConversationLedgerStatus(conversationId);
 
-  const [titleInput, setTitleInput] = useState(title || '');
+  const [titleInput, setTitleInput] = useState(editableTitle);
   const [renaming, setRenaming] = useState(false);
   const [isPopoverActive, setIsPopoverActive] = useState(false);
   // Always mount so pin/archive/delete/folder stay one click away (not hover-only).
   const [hasInteracted, setHasInteracted] = useState(false);
 
-  const previousTitle = useRef(title);
+  const previousTitle = useRef(editableTitle);
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (title !== previousTitle.current) {
-      setTitleInput(title as string);
-      previousTitle.current = title;
+    const original = previousTitle.current;
+    if (editableTitle !== original) {
+      setTitleInput((draft) => (!renaming || draft === original ? editableTitle : draft));
+      previousTitle.current = editableTitle;
     }
-  }, [title]);
+  }, [editableTitle, renaming]);
 
   const isActiveConvo = useMemo(() => {
     if (conversationId === Constants.NEW_CONVO) {
@@ -73,12 +78,12 @@ function Conversation({
 
   const handleRename = () => {
     setIsPopoverActive(false);
-    setTitleInput(title as string);
+    setTitleInput(editableTitle);
     setRenaming(true);
   };
 
   const handleRenameSubmit = async (newTitle: string) => {
-    if (!conversationId || newTitle === title) {
+    if (!conversationId || newTitle === editableTitle) {
       setRenaming(false);
       return;
     }
@@ -88,7 +93,7 @@ function Conversation({
       setRenaming(false);
     } catch (error) {
       logger.error('Error renaming conversation', error);
-      setTitleInput(title as string);
+      setTitleInput(editableTitle);
       showToast({
         message: localize('com_ui_rename_failed'),
         severity: NotificationSeverity.ERROR,
@@ -99,7 +104,7 @@ function Conversation({
   };
 
   const handleCancelRename = () => {
-    setTitleInput(title as string);
+    setTitleInput(editableTitle);
     setRenaming(false);
   };
 
@@ -222,7 +227,7 @@ function Conversation({
       role="button"
       tabIndex={renaming ? -1 : 0}
       aria-label={localize('com_ui_conversation_label', {
-        title: title || localize('com_ui_untitled'),
+        title: display || localize('com_ui_untitled'),
       })}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
@@ -263,7 +268,7 @@ function Conversation({
         <ConvoLink
           isActiveConvo={isActiveConvo}
           isPopoverActive={isPopoverActive}
-          title={title}
+          title={display}
           ledgerStatus={ledgerStatus}
           onRename={handleRename}
           isSmallScreen={isSmallScreen}
@@ -292,4 +297,7 @@ function Conversation({
   );
 }
 
-export default memo(Conversation, areConversationRenderPropsEqual);
+// Virtualized rows are reused by index. Keep the draft with its conversation.
+export default memo(function ConversationRow(props: ConversationProps) {
+  return <Conversation key={props.conversation.conversationId} {...props} />;
+}, areConversationRenderPropsEqual);
