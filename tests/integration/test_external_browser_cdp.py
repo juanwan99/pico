@@ -1316,6 +1316,64 @@ async def test_cdp_review_focused_prose(controlled_browser):
         ext.resume_after_human()
 
 
+@pytest.mark.parametrize("element", [
+    "li", "ul", "ol", "blockquote", "pre", "td", "th", "dd", "dt", "figure", "figcaption",
+    "article", "section", "main", "h1", "p", "div", "span", "a",
+    *[f"div role={role}" for role in (
+        "list", "listitem", "table", "cell", "row", "rowgroup", "figure", "article",
+        "document", "main", "caption", "form", "search", "status", "dialog",
+    )],
+])
+async def test_cdp_b18_enter_on_prose(controlled_browser, element):
+    ext = controlled_browser
+    page = ext._page
+    tag = element.split()[0]
+    html = f'<{element} tabindex="-1"></{tag}>'
+    if tag in ("td", "th"):
+        html = f"<table><tr>{html}</tr></table>"
+    await page.set_content(html)
+    prose = page.locator(tag)
+    await prose.focus()
+    for text in ("读书日为周五", "读书笔记提交时间为周五", "读书日为周五"):
+        await prose.evaluate("(e, text) => e.textContent = text", text)
+        assert text in await ext.snapshot()
+        assert await prose.evaluate("e => e === document.activeElement")
+        await ext.press_key("Enter")
+        assert ext.state == "acting"
+
+
+async def test_cdp_b18_enter_on_controls(controlled_browser):
+    ext = controlled_browser
+    page = ext._page
+    for html in (
+        "<button>提交</button>",
+        '<a href="#notes">提交</a>',
+        '<input aria-label="提交">',
+        '<select aria-label="提交"><option>读书笔记</option></select>',
+        '<textarea aria-label="提交"></textarea>',
+        "<details><summary>提交</summary></details>",
+        '<button><span tabindex="-1">提交</span></button>',
+        '<a href="#notes"><em tabindex="-1">提交</em></a>',
+        '<div contenteditable="true">提交</div>',
+        *[f'<div role="{role}" tabindex="-1">提交</div>' for role in (
+            "textbox", "button", "link", "option", "tab", "treeitem", "gridcell",
+            "checkbox", "radio", "switch", "menuitem", "menuitemcheckbox", "menuitemradio",
+            "searchbox", "combobox", "slider", "spinbutton",
+        )],
+    ):
+        await page.set_content(f'<body onkeydown="window.pressed = true">{html}</body>')
+        target = page.locator("[tabindex], button, a, input, select, textarea, summary, "
+                              "[contenteditable]").last
+        await target.focus()
+        await ext.snapshot()
+        assert await target.evaluate("e => e === document.activeElement"), html
+        with pytest.raises(ToolError) as err:
+            await ext.press_key("Enter")
+        assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human", html
+        assert not await page.evaluate("window.pressed"), html
+        ext.resume_after_human()
+
+
 @pytest.mark.parametrize("role", ["option", "tab", "treeitem", "gridcell"])
 async def test_cdp_review_enter_on_focused_choice(controlled_browser, role):
     ext = controlled_browser
