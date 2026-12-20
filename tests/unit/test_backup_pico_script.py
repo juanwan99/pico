@@ -620,7 +620,7 @@ def test_drill_sigterm_cleans_containers_and_work_directory(tmp_path):
     finally:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except ProcessLookupError:  # swallow-ok: process group already exited cleanly
             pass
         if proc.poll() is None:
             proc.wait(timeout=5)
