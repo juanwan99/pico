@@ -117,10 +117,10 @@ describe('first-turn title write-back', () => {
       }),
     );
     expect(updates(post)).toHaveLength(1);
-    expect(sidebarTitle()).toBe('New Chat');
-    expect(state.conversation.title).toBe('New Chat');
+    expect(sidebarTitle()).toBe('未命名');
+    expect(state.conversation.title).toBe('未命名');
     // The next turn reads its title from this cache: it must not bring the snippet back.
-    expect(cachedTitle()).toBe('New Chat');
+    expect(cachedTitle()).toBe('未命名');
   });
 
   it('stays unnamed when the early write fails before created', async () => {
@@ -131,9 +131,9 @@ describe('first-turn title write-back', () => {
       status: 'error',
     });
     // created comes after the failure: it must not bring the unsaved snippet back.
-    expect(state.conversation.title).toBe('New Chat');
-    expect(sidebarTitle()).toBe('New Chat');
-    expect(cachedTitle()).toBe('New Chat');
+    expect(state.conversation.title).toBe('未命名');
+    expect(sidebarTitle()).toBe('未命名');
+    expect(cachedTitle()).toBe('未命名');
     expect(updates(post)).toHaveLength(1);
   });
 

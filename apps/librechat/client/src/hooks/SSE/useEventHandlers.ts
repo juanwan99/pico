@@ -311,8 +311,8 @@ export default function useEventHandlers({
   const { showToast } = useToastContext();
 
   /** The first-turn title is written back once per chat (the resumable stream writes it as
-   *  soon as the chat exists, since a deduped retry only gets sync); if that fails, show what
-   *  the server keeps (unnamed) instead of a name that is gone after a refresh (#1799).
+   *  soon as the chat exists, since a deduped retry only gets sync). On failure show
+   *  「未命名」 locally in both places. "New Chat" renders as 「新对话」 in the header (#1799).
    *  A name given since then (renamed, or a server title) is left as it is. A chat whose
    *  write failed stays unnamed: created / sync must not derive the snippet again. */
   const titleWrites = useRef(new Set<string>());
@@ -335,7 +335,7 @@ export default function useEventHandlers({
             return c;
           }
           shown = true;
-          return { ...c, title: 'New Chat' };
+          return { ...c, title: '未命名' };
         };
         queryClient.setQueryData<TConversation>(
           [QueryKeys.conversation, conversationId],
