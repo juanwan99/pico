@@ -100,9 +100,10 @@ export const useAutoSave = ({
   const endedOffline = !sameOwner && ended && status.isFetchedAfterMount && status.isSuccess;
   const filesEnded = runEndedHere || endedOffline ||
     (sameOwner && !isSubmitting && hasStreamStartFailed(getMessages(_conversationId)?.at(-1)));
-  // isSubmitting may still belong to the departing chat. Open the destination's own key.
+  // A batched reconnect can confirm the destination before the old submit flag clears.
+  const submittingHere = submission?.conversation?.conversationId === _conversationId;
   const usePendingFiles = reopenFiles ||
-    (isSubmitting ? usePending || onPendingFiles : onPendingFiles && !filesEnded);
+    (isSubmitting ? submittingHere || usePending || onPendingFiles : onPendingFiles && !filesEnded);
   const conversationId = draftId ?? (usePendingFiles && pendingId ? pendingId : _conversationId);
 
   // Axios retains the start callback even if navigation unmounts /c/new first.
