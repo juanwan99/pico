@@ -78,6 +78,16 @@ export function createAuthSync(page, base, headers) {
   const waitingForNext = [];
   let seenRefreshes = 0;
   let activeManualRefresh = null;
+  let pendingDocCommit = false;
+
+  const isMainDocNavigation = (request) => (
+    typeof request?.isNavigationRequest === 'function'
+    && request.isNavigationRequest()
+    && (typeof page.mainFrame !== 'function' || typeof request.frame !== 'function' || request.frame() === page.mainFrame())
+  );
+  const commitsDocument = (status) => (
+    status !== 204 && status !== 205 && !(status >= 300 && status < 400 && status !== 304)
+  );
 
   const notifyNext = () => {
     for (const fn of waitingForNext.splice(0)) fn();
@@ -105,6 +115,11 @@ export function createAuthSync(page, base, headers) {
   };
   const onResponse = (response) => {
     const request = response.request();
+    if (isMainDocNavigation(request)) {
+      const status = typeof response.status === 'function' ? response.status() : 200;
+      if (commitsDocument(status)) pendingDocCommit = true;
+      return;
+    }
     if (!isAuthRefreshRequest(request, base)) return;
     const entry = registerPending(request);
     entry.hasResponse = true;
@@ -126,6 +141,10 @@ export function createAuthSync(page, base, headers) {
   };
   const onFrameNavigated = (frame) => {
     if (typeof page.mainFrame === 'function' && frame !== page.mainFrame()) return;
+    const url = typeof frame?.url === 'function' ? String(frame.url()) : '';
+    const isSpecialDoc = url === 'about:blank' || url.startsWith('chrome-error://');
+    if (!pendingDocCommit && !isSpecialDoc) return;
+    pendingDocCommit = false;
     for (const [request, entry] of Array.from(pending.entries())) {
       if (!entry.hasResponse) settleRequest(request);
     }

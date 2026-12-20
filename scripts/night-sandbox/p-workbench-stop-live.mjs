@@ -53,13 +53,28 @@ export function injectedDiagnostic(injected, { text, url }) {
 // 假的一轮只接本会话的续发；新会话或别的会话一律拦下，不留清单外的数据。
 export const sameTurn = (body, id) => !!id && body?.conversationId === id;
 
-// 只匹配主帧重新加载提交后新发出的响应，忽略 reload 前旧页面仍在途的同 URL 响应（#1886）。
+// 只匹配主帧跨文档重新加载提交后新发出的响应，忽略 SPA 同文档路由切换与 reload 前旧页面仍在途的同 URL 响应（#1886）。
 export async function reloadAndWaitResponse(page, predicate) {
+  let pendingDocCommit = false;
   let navigated = false;
   const fresh = new WeakSet();
   const mainFrame = page.mainFrame();
-  const onNavigated = frame => { if (frame === mainFrame) navigated = true; };
+  const onResponse = (response) => {
+    const req = response.request();
+    if (typeof req?.isNavigationRequest !== 'function' || !req.isNavigationRequest()) return;
+    if (typeof req.frame === 'function' && req.frame() !== mainFrame) return;
+    const status = typeof response.status === 'function' ? response.status() : 200;
+    if (status !== 204 && status !== 205 && !(status >= 300 && status < 400 && status !== 304)) {
+      pendingDocCommit = true;
+    }
+  };
+  const onNavigated = (frame) => {
+    if (frame !== mainFrame || !pendingDocCommit) return;
+    pendingDocCommit = false;
+    navigated = true;
+  };
   const onRequest = request => { if (navigated) fresh.add(request); };
+  page.on('response', onResponse);
   page.on('framenavigated', onNavigated);
   page.on('request', onRequest);
   try {
@@ -69,6 +84,7 @@ export async function reloadAndWaitResponse(page, predicate) {
     ]);
     return response;
   } finally {
+    page.off('response', onResponse);
     page.off('framenavigated', onNavigated);
     page.off('request', onRequest);
   }

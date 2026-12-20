@@ -138,12 +138,20 @@ test('reloadAndWaitResponse ignores stale pre-reload responses and captures only
   });
 
   const staleReq = { url: () => 'https://pico.test/api/messages/c1' };
+  const spaReq = { url: () => 'https://pico.test/api/messages/c1' };
   const freshReq = { url: () => 'https://pico.test/api/messages/c1' };
+  const docNavReq = { isNavigationRequest: () => true, frame: () => mainFrame, url: () => 'https://pico.test/c/c1' };
   const staleRes = {
     url: () => 'https://pico.test/api/messages/c1',
     request: () => staleReq,
     ok: () => true,
     json: async () => { throw new Error('Protocol error: No resource with given identifier found'); },
+  };
+  const spaRes = {
+    url: () => 'https://pico.test/api/messages/c1',
+    request: () => spaReq,
+    ok: () => true,
+    json: async () => [{ isCreatedByUser: false, stale: true }],
   };
   const freshRes = {
     url: () => 'https://pico.test/api/messages/c1',
@@ -155,19 +163,24 @@ test('reloadAndWaitResponse ignores stale pre-reload responses and captures only
   // Pre-reload in-flight request started before reload() is called.
   page.emit('request', staleReq);
   page.reload = async () => {
-    // Subframe navigation must not unlock matching.
+    // Subframe navigation and SPA pushState must not unlock matching before the document reloads.
     page.emit('framenavigated', subFrame);
+    page.emit('framenavigated', mainFrame);
+    page.emit('request', spaReq);
+    page.emit('response', spaRes);
     // Stale response arrives mid-reload (or even after main-frame commit) and must be ignored.
     page.emit('response', staleRes);
+    page.emit('response', { request: () => docNavReq, status: () => 304 });
     page.emit('framenavigated', mainFrame);
     page.emit('response', staleRes);
-    // New document issues its own /api/messages/c1 after main frame navigates.
+    // New document issues its own /api/messages/c1 after cross-document reload commits.
     page.emit('request', freshReq);
     page.emit('response', freshRes);
   };
 
   const got = await reloadAndWaitResponse(page, res => res.url() === 'https://pico.test/api/messages/c1');
   assert.equal(got, freshRes);
+  assert.equal(page.listenerCount('response'), 0);
   assert.equal(page.listenerCount('framenavigated'), 0);
   assert.equal(page.listenerCount('request'), 0);
 });

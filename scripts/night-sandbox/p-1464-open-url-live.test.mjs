@@ -517,25 +517,60 @@ test('createAuthSync handles non-JSON HTTP 200 and 302 redirects without SyntaxE
   }
 });
 
-test('createAuthSync settles navigation-aborted pending refresh without hanging waitForIdle', async () => {
+test('createAuthSync settles cross-document aborted refresh but preserves refresh across SPA pushState', async () => {
   const page = new EventEmitter();
-  const mainFrame = { name: 'main' };
-  const subFrame = { name: 'sub' };
+  const mainFrame = { name: 'main', url: () => 'https://pico.test/c/chat-1' };
+  const subFrame = { name: 'sub', url: () => 'https://pico.test/embed' };
   page.mainFrame = () => mainFrame;
+  let manualPosts = 0;
+  page.request = {
+    post: async () => {
+      manualPosts += 1;
+      return { ok: () => true, status: () => 200, text: async () => JSON.stringify({ token: 'manual-jwt' }) };
+    },
+  };
   const tokenHeaders = { authorization: 'Bearer initial-jwt' };
   const sync = live.createAuthSync(page, 'https://pico.test', tokenHeaders);
 
+  // SPA pushState/replaceState triggers framenavigated on mainFrame without a document navigation response.
+  // The in-flight refresh is NOT aborted by the browser and must remain pending until its response arrives.
+  const spaReq = { method: () => 'POST', url: () => 'https://pico.test/api/auth/refresh' };
+  page.emit('request', spaReq);
+  let spaIdleResolved = false;
+  const spaIdle = sync.waitForIdle().then(() => { spaIdleResolved = true; });
+  const refreshWaiter = sync.refreshHeaders('Bearer initial-jwt');
+  page.emit('framenavigated', mainFrame);
+  await Promise.resolve();
+  assert.equal(spaIdleResolved, false);
+  assert.equal(manualPosts, 0);
+
+  // When that refresh completes, headers update and refreshHeaders reuses it without a duplicate POST.
+  page.emit('response', {
+    request: () => spaReq,
+    ok: () => true,
+    status: () => 200,
+    text: async () => JSON.stringify({ token: 'spa-jwt' }),
+  });
+  await Promise.all([spaIdle, refreshWaiter]);
+  assert.equal(spaIdleResolved, true);
+  assert.equal(manualPosts, 0);
+  assert.equal(tokenHeaders.authorization, 'Bearer spa-jwt');
+
+  // Cross-document navigation: 302 redirect alone does not settle, only the committed 200 document does.
   const abortedReq = { method: () => 'POST', url: () => 'https://pico.test/api/auth/refresh' };
   page.emit('request', abortedReq);
-
   let idleResolved = false;
   const idle = sync.waitForIdle().then(() => { idleResolved = true; });
-  // Subframe navigation does not settle the main frame's in-flight refresh.
+
   page.emit('framenavigated', subFrame);
+  const redirectNavReq = { isNavigationRequest: () => true, frame: () => mainFrame, method: () => 'GET', url: () => 'https://pico.test/' };
+  page.emit('response', { request: () => redirectNavReq, status: () => 302 });
+  page.emit('framenavigated', mainFrame);
   await Promise.resolve();
   assert.equal(idleResolved, false);
 
-  // Main frame navigation discards an unanswered pre-navigation refresh so cleanup never hangs.
+  const docNavReq = { isNavigationRequest: () => true, frame: () => mainFrame, method: () => 'GET', url: () => 'https://pico.test/c/new' };
+  page.emit('response', { request: () => docNavReq, status: () => 200 });
   page.emit('framenavigated', mainFrame);
   await idle;
   assert.equal(idleResolved, true);
@@ -548,6 +583,7 @@ test('createAuthSync settles navigation-aborted pending refresh without hanging 
   page.emit('response', {
     request: () => okReq,
     ok: () => true,
+    status: () => 200,
     text: () => bodyPromise,
   });
   let okResolved = false;
