@@ -5,7 +5,9 @@ from __future__ import annotations
 from sandbox_worker.browser import CHECK_ROLES
 
 _FIELD_SELECTOR = "input,textarea,select,summary,iframe," + ",".join(
-    f"[role={role}]" for role in sorted(CHECK_ROLES | {"combobox", "menuitem", "searchbox", "textbox"})
+    f"[role={role}]" for role in sorted(CHECK_ROLES | {
+        "combobox", "menuitem", "option", "searchbox", "tab", "textbox", "treeitem",
+    })
 )
 
 # Describes one control for the risk gate: what it is, its form, and the words around it.

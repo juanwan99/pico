@@ -1257,11 +1257,23 @@ async def test_cdp_review_focused_prose(controlled_browser):
 
 async def test_cdp_review_edit_before_first_snapshot(controlled_browser):
     ext = controlled_browser
-    page = ext._page
+    await _check_edit_before_snapshot(ext, ext._page, 0)
+
+
+async def test_cdp_review_edit_before_tab_snapshot(controlled_browser):
+    ext = controlled_browser
+    page = await ext._page.context.new_page()
+    await page.goto(ext.url)
+    await _check_edit_before_snapshot(ext, page, 1)
+
+
+async def _check_edit_before_snapshot(ext, page, index):
     await page.set_content("""
         <input aria-label="地点"><input aria-label="活动"><input aria-label="备注">""")
     place = page.get_by_label("地点")
     await place.fill("礼堂")
+    if index:
+        await ext.tabs("select", index)
     snap = await ext.snapshot()
     assert "礼堂" in snap
     assert await place.evaluate("e => e === document.activeElement")
@@ -1272,6 +1284,57 @@ async def test_cdp_review_edit_before_first_snapshot(controlled_browser):
     assert await place.input_value() == "礼堂"
     assert await page.get_by_label("活动").input_value() == "合唱"
     assert await page.get_by_label("备注").input_value() == "周五"
+
+
+@pytest.mark.parametrize("role", ["option", "tab", "treeitem"])
+async def test_cdp_review_enter_on_focused_choice(controlled_browser, role):
+    ext = controlled_browser
+    page = ext._page
+    await page.set_content(f"""
+        <p>周五是读书日</p>
+        <div role="{role}" tabindex="-1"
+             onkeydown="if (event.key === 'Enter') window.chosen = true">预览</div>""")
+    choice = page.get_by_role(role)
+    await choice.focus()
+    await ext.snapshot()
+    await ext.press_key("Enter")
+    assert ext.state == "acting" and await page.evaluate("window.chosen")
+
+    await choice.evaluate("e => { window.chosen = false; e.textContent = '删除'; }")
+    await ext.snapshot()
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Enter")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not await page.evaluate("window.chosen")
+
+
+async def test_cdp_review_radio_arrows(controlled_browser, monkeypatch):
+    ext = controlled_browser
+    page = ext._page
+    await page.set_content("""
+        <label><input type="radio" name="time" checked>上午</label>
+        <label><input type="radio" name="time">下午</label>
+        <input aria-label="地点">""")
+    await page.get_by_label("上午").focus()
+    snap = await ext.snapshot()
+    for key, label in [("ArrowRight", "下午"), ("ArrowUp", "上午")]:
+        await ext.press_key(key)
+        assert await page.get_by_label(label).is_checked()
+
+    place = page.get_by_label("地点")
+    press = page.keyboard.press
+
+    async def press_and_edit(key):
+        await press(key)
+        await place.fill("礼堂")
+
+    monkeypatch.setattr(page.keyboard, "press", press_and_edit)
+    await ext.press_key("ArrowDown")
+    assert await page.get_by_label("下午").is_checked()
+    with pytest.raises(ToolError) as err:
+        await ext.type_ref(_ref_for(snap, "textbox", "地点"), "教室", submit=False)
+    assert err.value.code == "external_browser.page_changed"
+    assert await place.input_value() == "礼堂"
 
 
 @pytest.mark.asyncio

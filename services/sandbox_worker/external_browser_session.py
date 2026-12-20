@@ -20,26 +20,31 @@ ControlState = Literal["observing", "acting", "waiting_human", "stopped"]
 HUMAN_REQUIRED_CODE, SECRET_MASK, _EVAL_ERR = _b.HUMAN_REQUIRED_CODE, _b.SECRET_MASK, object()
 _WATCH_JS = """(delta, field) => {
   if (!window.__picoExtWatch) {
-    const s = {seq: 0, internal: 0};
-    const pendingChange = new WeakSet();
-    // The first snapshot already includes edits awaiting blur in the focused box.
-    if (delta === null && field?.matches('input,textarea')) pendingChange.add(field);
+    const s = {seq: 0, internal: 0, pendingChange: new WeakSet()};
     const watch = event => {
       const path = event.composedPath(), target = path[0];
       // Moving to the next field commits the previous input on blur.
-      const commit = event.type === 'change' && pendingChange.delete(target);
-      if (event.type === 'input') pendingChange.add(target);
+      const commit = event.type === 'change' && s.pendingChange.delete(target);
+      if (event.type === 'input') s.pendingChange.add(target);
+      // Native radio navigation sends keydown to the old option and input to the new one.
+      if (event.type === 'keydown' && target === s.field && event.key.startsWith('Arrow')
+          && target.type === 'radio' && target.name) s.radio = target;
+      const moved = event.type === 'input' && s.radio && target.type === 'radio'
+        && target.name === s.radio.name && target.form === s.radio.form
+        && target.getRootNode() === s.radio.getRootNode() && target.matches(':focus:checked');
       const own = target === s.field || (event.type === 'pointerdown' && path.includes(s.field));
-      if (!s.internal || (!own && !commit)) s.seq++;
+      if (!s.internal || (!own && !commit && !moved)) s.seq++;
     };
     for (const type of ['pointerdown', 'keydown', 'input', 'change'])
       document.addEventListener(type, watch, true);
     window.__picoExtWatch = s;
   }
   const s = window.__picoExtWatch;
+  // Each snapshot includes edits still awaiting blur, even if tab selection installed the watch.
+  if (delta === null && field?.matches('input,textarea')) s.pendingChange.add(field);
   s.internal = delta === null ? 0 : Math.max(0, s.internal + delta);
   if (delta === 1) s.field = field;
-  if (!s.internal) s.field = null;
+  if (!s.internal) s.field = s.radio = null;
   return s.seq;
 }"""
 _WATCH_FIELD_JS = f"e => ({_WATCH_JS})(1, e)"
