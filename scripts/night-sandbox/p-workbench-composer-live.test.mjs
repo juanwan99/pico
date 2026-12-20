@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { after, before, test } from 'node:test';
 import { loadPlaywright } from './lib.mjs';
-import { checkComposer } from './p-workbench-composer-live.mjs';
+import { checkComposer, prepareComposer } from './p-workbench-composer-live.mjs';
 import zh from '../../apps/librechat/client/src/locales/zh-Hans/translation.json' with { type: 'json' };
 
 let browser;
@@ -16,18 +16,28 @@ after(async () => browser?.close());
 async function exercise(t, fault = '', initial = 'pico-deep') {
   const page = await browser.newPage();
   t.after(() => page.close());
-  page.context().setDefaultTimeout(1500);
   const errors = [];
   page.on('pageerror', () => errors.push('pageerror'));
+  page.on('console', msg => {
+    if (msg.type() !== 'error') return;
+    // The two broken connections already fail the upload check.
+    if (['network', 'lost'].includes(fault) && msg.location().url === base + '/api/files' &&
+      msg.text().includes('net::ERR_FAILED')) return;
+    errors.push('console');
+  });
   const uploaded = [];
+  const transfers = [];
+  const removedTransfers = [];
+  let retainedOnce = false;
   const deleted = [];
   const files = new Map([['file-old', { file_id: 'file-old', temp_file_id: 'old', filepath: '/old' }]]);
   const unexpected = [];
   const server = createServer(async (request, response) => {
     const url = new URL(request.url, base);
-    if (url.pathname === '/api/files') {
-      let body = '';
-      for await (const chunk of request) body += chunk;
+    if (['/api/files', '/api/files/images'].includes(url.pathname)) {
+      const chunks = [];
+      for await (const chunk of request) chunks.push(chunk);
+      const body = Buffer.concat(chunks);
       response.setHeader('content-type', 'application/json');
       if (request.method === 'GET') {
         if (fault === 'auto-removed' && files.delete(uploaded[0])) deleted.push(uploaded[0]);
@@ -35,22 +45,36 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
       }
       if (request.method === 'DELETE') {
         for (const { file_id } of JSON.parse(body).files) {
-          deleted.push(file_id);
-          if (fault !== 'retained') files.delete(file_id);
+          if (transfers.includes(file_id)) {
+            if (fault === 'retained-once' && !retainedOnce) {
+              retainedOnce = true;
+              continue;
+            }
+            removedTransfers.push(file_id);
+            files.delete(file_id);
+          } else {
+            deleted.push(file_id);
+            if (fault !== 'retained') files.delete(file_id);
+          }
         }
         return response.end(JSON.stringify({
-          message: fault === 'delete' ? 'Nothing provided to delete' : 'Files deleted successfully',
+          message: fault === 'delete' && deleted.length
+            ? 'Nothing provided to delete' : 'Files deleted successfully',
         }));
       }
       const form = await new Response(body, { headers: request.headers }).formData();
+      const { name, type } = form.get('file');
+      if (name === 'failed.log') unexpected.push(name);
+      const transfer = name === 'drop.log' || type === 'image/png';
       if (fault === 'network' && form.get('file').name === 'second.log') return response.destroy();
-      const id = 'file-' + (uploaded.length + 1);
-      uploaded.push(id);
+      const id = 'file-' + (uploaded.length + transfers.length + 1);
+      (transfer ? transfers : uploaded).push(id);
       const file = {
         file_id: id, temp_file_id: form.get('file_id'), filepath: '/uploads/' + id,
         message: 'Agent file uploaded and processed successfully',
       };
       files.set(id, file);
+      if (transfer) return response.end(JSON.stringify(file));
       if (fault === 'lost' && uploaded.length === 2) return response.destroy();
       if (uploaded.length === 2) return response.end(JSON.stringify(file));
       response.setHeader('content-type', 'text/event-stream');
@@ -83,12 +107,30 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
           <button data-testid="composer-plus-mode-pico-fast">Fast</button>
           <button data-testid="composer-plus-mode-pico-deep">Deep</button>
           <button data-testid="composer-plus" onclick="picker.click()">+</button>
+          <button data-testid="send-button" disabled>Send</button>
           <input hidden id="picker" type="file">
         </div>
         <script>
           const fault = ${JSON.stringify(fault)};
+          if (fault === 'sync') fetch('/api/pico/task-conversations/sync', { method: 'POST' });
           const modeKey = 'pico:modelMode';
           const input = document.querySelector('textarea');
+          const send = document.querySelector('[data-testid=send-button]');
+          send.onclick = () => { throw Error('unexpected click'); };
+          const chat = location.pathname.split('/').pop();
+          if (chat !== 'new') {
+            input.id = 'prompt-textarea';
+            fetch('/api/agents/chat/status/' + chat).then(res => res.json()).then(status => {
+              if (!status.active) return;
+              fetch('/api/agents/chat/stream/' + status.streamId + '?resume=true');
+              send.disabled = false;
+              send.dataset.testid = 'stop-generation-button';
+              input.oninput = () => {
+                if (fault === 'no-send' || (!input.value && fault === 'no-stop')) return;
+                send.dataset.testid = input.value ? 'during-run-send-button' : 'stop-generation-button';
+              };
+            });
+          }
           const plan = document.querySelector('[data-testid=composer-plan-toggle]');
           const main = document.querySelector('main');
           const modes = document.querySelectorAll('[data-testid^=composer-plus-mode-]');
@@ -136,8 +178,23 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
             }
           };
           let count = 0;
-          picker.onchange = async () => {
-            const file = picker.files[0];
+          picker.onchange = () => {
+            if (fault === 'no-post' && picker.files[0].name === 'failed.log') {
+              main.textContent = ${JSON.stringify(zh.com_error_files_upload)};
+              return;
+            }
+            attach(picker.files[0]);
+          };
+          input.addEventListener('paste', e => {
+            const file = e.clipboardData.files[0];
+            const source = chat === 'new' ? 'image' : 'chat-image';
+            if (file && fault !== 'no-' + source) attach(file, source);
+          });
+          input.ondrop = e => {
+            e.preventDefault();
+            if (fault !== 'no-drop') attach(e.dataTransfer.files[0], 'drop');
+          };
+          function attach(file, source) {
             const chip = document.createElement('div');
             chip.dataset.testid = 'composer-attached-file';
             chip.dataset.filename = file.name;
@@ -155,11 +212,28 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
             if ((!temporary && fault !== 'missing') || (temporary && fault === 'temporary')) {
               form.append('conversationId', fault === 'different' ? 'pending_' + count : 'pending_same');
             }
-            if (fault !== 'flag') form.append('message_file', 'true');
+            if (fault !== 'flag' || source) form.append('message_file', 'true');
             count++;
             const xhr = new XMLHttpRequest();
-            xhr.open('POST', '/api/files');
-            xhr.onload = () => input.after(chip);
+            xhr.open('POST', file.type === 'image/png' ? '/api/files/images' : '/api/files');
+            xhr.onload = () => {
+              if (xhr.status >= 400) {
+                if (fault !== 'no-toast') main.textContent = ${JSON.stringify(zh.com_error_files_upload)};
+                if (fault === 'failed-chip') input.after(chip);
+                return;
+              }
+              input.after(chip);
+              if (!source) return;
+              const remove = document.createElement('button');
+              remove.textContent = ${JSON.stringify(zh.com_ui_attach_remove)};
+              remove.onclick = () => {
+                if (fault !== source + '-stuck') chip.remove();
+                if (fault !== source + '-not-deleted') fetch('/api/files', {
+                  method: 'DELETE', body: JSON.stringify({ files: [JSON.parse(xhr.responseText)] }),
+                });
+              };
+              chip.append(remove);
+            };
             xhr.send(form);
           };
         </script>`);
@@ -167,20 +241,35 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(() => server.close());
   const base = 'http://127.0.0.1:' + server.address().port;
+  await prepareComposer(page, base);
+  page.context().setDefaultTimeout(1500);
   await page.goto(base + '/c/new');
-  const report = await checkComposer(page, base, async () => {}, errors, 'test-token');
+  const viewport = page.viewportSize();
+  const report = await checkComposer(page, base, async () => {
+    assert.deepEqual(page.viewportSize(), viewport);
+  }, errors, 'test-token');
   assert.deepEqual(unexpected, []);
   assert.deepEqual(deleted.sort(), uploaded.sort());
+  assert.deepEqual(removedTransfers.sort(), transfers.sort());
   assert.equal(await page.evaluate(() => localStorage.getItem('pico:modelMode')), initial);
   assert.ok(files.has('file-old'));
   assert.equal(report.cleanup, ['delete', 'retained'].includes(fault) ? 'FAIL' : 'PASS', JSON.stringify(report));
-  return { report, uploaded };
+  return { report, uploaded, transfers };
 }
 
 test('real multipart posts, temporary chat, switch, reload and cleanup', async t => {
-  const { report, uploaded } = await exercise(t, '', null);
+  const { report, uploaded, transfers } = await exercise(t, '', null);
   assert.equal(report.exitCode, 0, JSON.stringify(report));
   assert.equal(uploaded.length, 3);
+  assert.equal(transfers.length, 3);
+  for (const name of ['uploadFailure', 'pasteImage', 'drop', 'running', 'chatPasteImage']) {
+    assert.ok(report.checks.some(row => row.name === name && row.status === 'PASS'));
+  }
+});
+
+test('task sync never reaches the server on login or subsequent navigation', async t => {
+  const { report } = await exercise(t, 'sync');
+  assert.equal(report.exitCode, 0, JSON.stringify(report));
 });
 
 test('a file already removed on navigation stays removed', async t => {
@@ -194,6 +283,12 @@ for (const [fault, check] of [
   ['flag', 'uploads'], ['reset', 'plan'], ['leak', 'plan'], ['preference', 'mode'],
   ['false-success', 'rejected'], ['paste', 'empty'], ['materials', 'empty'], ['attachment', 'empty'],
   ['error', 'empty'], ['network', 'uploads'],
+  ['no-post', 'uploadFailure'], ['no-toast', 'uploadFailure'], ['failed-chip', 'uploadFailure'],
+  ['no-image', 'pasteImage'], ['image-stuck', 'pasteImage'], ['image-not-deleted', 'pasteImage'],
+  ['no-chat-image', 'chatPasteImage'], ['chat-image-stuck', 'chatPasteImage'],
+  ['retained-once', 'pasteImage'],
+  ['no-drop', 'drop'], ['drop-stuck', 'drop'], ['drop-not-deleted', 'drop'],
+  ['no-send', 'running'], ['no-stop', 'running'],
 ]) {
   test(fault + ' fails ' + check + ' and still cleans up', async t => {
     const { report } = await exercise(t, fault);
