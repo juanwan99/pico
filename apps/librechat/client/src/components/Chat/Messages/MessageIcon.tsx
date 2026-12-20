@@ -2,9 +2,10 @@ import { useMemo, memo } from 'react';
 import { getEndpointField } from 'librechat-data-provider';
 import type { Assistant, Agent } from 'librechat-data-provider';
 import type { TMessageIcon } from '~/common';
+import ConvoIconURL from '~/components/Endpoints/ConvoIconURL';
 import { useGetEndpointsQuery } from '~/data-provider';
 import { getIconEndpoint } from '~/utils';
-import WeiyujiMark from '~/components/Endpoints/WeiyujiMark';
+import { isImageURL } from '~/utils/icons';
 import Icon from '~/components/Endpoints/Icon';
 
 type MessageIconProps = {
@@ -64,28 +65,31 @@ const MessageIcon = memo(({ iconData, assistant, agent }: MessageIconProps) => {
     [endpointsConfig, endpoint],
   );
 
-  if (iconData?.isCreatedByUser === true) {
+  if (iconData?.isCreatedByUser !== true && isImageURL(iconURL)) {
     return (
-      <Icon
-        isCreatedByUser
-        endpoint={endpoint}
-        iconURL={avatarURL || endpointIconURL}
-        model={iconData?.model}
+      <ConvoIconURL
+        iconURL={iconURL}
+        modelLabel={iconData?.modelLabel}
+        context="message"
+        assistantAvatar={assistantAvatar}
+        agentAvatar={agentAvatar}
+        endpointIconURL={endpointIconURL}
         assistantName={assistantName}
         agentName={agentName}
-        size={28.8}
       />
     );
   }
 
   return (
-    <div
-      title="微与积"
-      style={{ width: 28.8, height: 28.8 }}
-      className="relative flex items-center justify-center overflow-hidden rounded-full bg-[#E8F4F8] p-0.5"
-    >
-      <WeiyujiMark size={28.8} />
-    </div>
+    <Icon
+      isCreatedByUser={iconData?.isCreatedByUser ?? false}
+      endpoint={endpoint}
+      iconURL={avatarURL || endpointIconURL}
+      model={iconData?.model}
+      assistantName={assistantName}
+      agentName={agentName}
+      size={28.8}
+    />
   );
 }, arePropsEqual);
 

@@ -5,7 +5,7 @@ import type { TMessage } from 'librechat-data-provider';
 import type { TMessageProps, TMessageIcon } from '~/common';
 import MinimalHoverButtons from '~/components/Chat/Messages/MinimalHoverButtons';
 import MessageTimestamp from '~/components/Chat/Messages/ui/MessageTimestamp';
-import Icon from '~/components/Chat/Messages/MessageIcon';
+import PicoMessageIcon from '~/components/Chat/Messages/PicoMessageIcon';
 import { useAuthContext, useLocalize } from '~/hooks';
 import SearchContent from './Content/SearchContent';
 import { fontSizeAtom } from '~/store/fontSize';
@@ -19,7 +19,7 @@ const MessageAvatar = ({ iconData }: { iconData: TMessageIcon }) => (
   <div className="relative flex flex-shrink-0 flex-col items-end">
     <div className="pt-0.5">
       <div className="flex h-6 w-6 items-center justify-center overflow-hidden rounded-full">
-        <Icon iconData={iconData} />
+        <PicoMessageIcon iconData={iconData} />
       </div>
     </div>
   </div>

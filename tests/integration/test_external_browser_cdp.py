@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -202,6 +203,12 @@ class _SiteHandler(BaseHTTPRequestHandler):
             )
         else:
             body = FORM_HTML
+        if self.path == self.server.start_path and not self.server.page_ready.is_set():
+            # The top-level load event waits for nested frames, including cross-site ones.
+            body = body.replace("</body>", """
+                <script>
+                  addEventListener("load", () => fetch("/page-ready", {method: "POST"}));
+                </script></body>""")
         raw = body.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -213,6 +220,11 @@ class _SiteHandler(BaseHTTPRequestHandler):
         parts = urlsplit(self.path)
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
+        if parts.path == "/page-ready":
+            self.server.page_ready.set()
+            self.send_response(204)
+            self.end_headers()
+            return
         if parts.path == "/upload":
             name = parse_qs(parts.query).get("name", [""])[0]
             self.uploads.append({"name": name, "hex": body.hex()})
@@ -232,17 +244,34 @@ class _SiteHandler(BaseHTTPRequestHandler):
 
 
 @contextmanager
-def _fake_site():
+def _site_server(start_path: str | None = None):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _SiteHandler)
+    server.start_path = start_path
+    server.page_ready = threading.Event()
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield f"http://127.0.0.1:{port}"
+        yield f"http://127.0.0.1:{port}", server.page_ready
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@contextmanager
+def _fake_site():
+    with _site_server() as (url, _):
+        yield url
+
+
+@contextmanager
+def _chromium_cdp(path: str = "/form"):
+    with (
+        _site_server(path) as (base_url, ready),
+        _launch_chromium(f"{base_url}{path}", ready) as ws_url,
+    ):
+        yield base_url, ws_url
 
 
 def _find_chromium_executable() -> str:
@@ -263,7 +292,7 @@ def _find_chromium_executable() -> str:
 
 
 @contextmanager
-def _chromium_cdp(start_url: str = "about:blank"):
+def _launch_chromium(start_url: str, ready: threading.Event):
     exe = _find_chromium_executable()
     user_dir = tempfile.mkdtemp(prefix="pico_ext_cdp_")
     proc = subprocess.Popen(
@@ -281,22 +310,33 @@ def _chromium_cdp(start_url: str = "about:blank"):
         ],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.PIPE,
-        text=True,
     )
-    ws_url = ""
     try:
         assert proc.stderr is not None
         deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            line = proc.stderr.readline()
-            if not line:
-                break
-            match = re.search(r"DevTools listening on (ws://\S+)", line)
+        output = b""
+        while (remaining := deadline - time.monotonic()) > 0 and select.select(
+            [proc.stderr], [], [], remaining
+        )[0]:
+            chunk = os.read(proc.stderr.fileno(), 4096)
+            if not chunk:
+                raise RuntimeError("Chromium failed to emit DevTools WebSocket URL")
+            output += chunk
+            match = re.search(rb"DevTools listening on (ws://\S+)\s", output)
             if match:
-                ws_url = match.group(1)
+                ws_url = match.group(1).decode()
                 break
-        if not ws_url:
-            raise RuntimeError("Chromium failed to emit DevTools WebSocket URL")
+        else:
+            raise TimeoutError("Chromium DevTools port did not open")
+        port_url = f"http://{urlsplit(ws_url).netloc}/json/version"
+        local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Chromium DevTools port did not open")
+        with local.open(port_url, timeout=remaining) as response:
+            response.read()
+        if not ready.wait(timeout=deadline - time.monotonic()):
+            raise TimeoutError(f"Missing page-ready marker for {start_url}")
         yield ws_url
     finally:
         proc.terminate()
@@ -351,9 +391,34 @@ def _running_uvicorn(server: uvicorn.Server):
         thread.join(timeout=5)
 
 
+def test_cdp_port_probe_bypasses_http_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxied: list[str] = []
+
+    def record_probe(handler: _SiteHandler, *_args: Any) -> None:
+        if urlsplit(handler.path).path == "/json/version":
+            proxied.append(handler.path)
+
+    with _fake_site() as proxy:
+        monkeypatch.setenv("HTTP_PROXY", proxy)
+        monkeypatch.setenv("http_proxy", proxy)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        # Let urlopen read this test's environment even if a previous test used it.
+        monkeypatch.setattr(urllib.request, "_opener", None)
+        monkeypatch.setattr(_SiteHandler, "log_message", record_probe)
+        with _chromium_cdp():
+            assert not proxied
+
+
+def test_cdp_port_without_page_ready_marker_times_out() -> None:
+    # The real server returns HTTP 200 here, but JSON cannot signal a page load.
+    with pytest.raises(TimeoutError, match="page-ready"), _chromium_cdp("/uploads-summary"):
+        pytest.fail("CDP port alone must not release the fixture")
+
+
 @pytest.mark.asyncio
 async def test_cdp_basic_hands_password_mask_and_b16_preserves_teacher_tab() -> None:
-    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/form") as ws_url:
+    with _chromium_cdp() as (_, ws_url):
         ext = await connect_external_browser(ws_url)
         try:
             assert ext.state == "observing"
@@ -423,7 +488,7 @@ async def test_cdp_basic_hands_password_mask_and_b16_preserves_teacher_tab() -> 
 
 @pytest.mark.asyncio
 async def test_cdp_more_than_8_tabs_not_closed_and_select_requires_reread() -> None:
-    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/tab?i=0") as ws_url:
+    with _chromium_cdp("/tab?i=0") as (base_url, ws_url):
         ext = await connect_external_browser(ws_url)
         try:
             async with async_playwright() as pw:
@@ -458,7 +523,7 @@ async def test_cdp_more_than_8_tabs_not_closed_and_select_requires_reread() -> N
 
 @pytest.mark.asyncio
 async def test_cdp_high_risk_handoff_search_allowed_and_prompt_injection_ignored() -> None:
-    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/form") as ws_url:
+    with _chromium_cdp() as (_, ws_url):
         ext = await connect_external_browser(ws_url)
         try:
             snap = await ext.snapshot()
@@ -529,7 +594,7 @@ async def test_cdp_high_risk_handoff_search_allowed_and_prompt_injection_ignored
 async def test_cdp_dialog_stays_pending_without_accept_or_dismiss(
     button_label: str, kind: str
 ) -> None:
-    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/form") as ws_url:
+    with _chromium_cdp() as (_, ws_url):
         ext = await connect_external_browser(ws_url)
         try:
             ext.begin_control()
@@ -556,7 +621,7 @@ async def test_cdp_dialog_stays_pending_without_accept_or_dismiss(
 
 @pytest.mark.asyncio
 async def test_cdp_human_edit_and_navigation_force_reread() -> None:
-    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/form") as ws_url:
+    with _chromium_cdp() as (base_url, ws_url):
         ext = await connect_external_browser(ws_url)
         try:
             ext.begin_control()
@@ -596,7 +661,7 @@ async def test_cdp_human_edit_and_navigation_force_reread() -> None:
 
 @pytest.mark.asyncio
 async def test_cdp_fill_form_stops_on_first_risk_and_returns_prefix() -> None:
-    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/form") as ws_url:
+    with _chromium_cdp() as (_, ws_url):
         ext = await connect_external_browser(ws_url)
         try:
             ext.begin_control()
@@ -636,7 +701,7 @@ async def test_cdp_fill_form_stops_on_first_risk_and_returns_prefix() -> None:
 @pytest.mark.asyncio
 async def test_cdp_stop_cancels_inflight_wait_and_blocks_followup() -> None:
     reasons: list[str] = []
-    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/form") as ws_url:
+    with _chromium_cdp() as (_, ws_url):
         ext = await connect_external_browser(ws_url, on_disconnect=reasons.append)
         try:
             ext.begin_control()
@@ -673,7 +738,7 @@ class _NullSession:
 @pytest.mark.asyncio
 async def test_cdp_upload_bytes_allow_upload_limits_and_non_file_error() -> None:
     _SiteHandler.uploads.clear()
-    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/form") as ws_url:
+    with _chromium_cdp() as (base_url, ws_url):
         ext = await connect_external_browser(ws_url, allow_upload=True)
         try:
             ext.begin_control()
@@ -715,7 +780,7 @@ async def test_cdp_upload_bytes_allow_upload_limits_and_non_file_error() -> None
 
 @pytest.mark.asyncio
 async def test_cdp_screenshot_masks_password_without_dom_or_viewport_change() -> None:
-    with _fake_site() as base_url, _chromium_cdp(f"{base_url}/form") as ws_url:
+    with _chromium_cdp() as (_, ws_url):
         ext = await connect_external_browser(ws_url)
         async with async_playwright() as pw:
             raw = await pw.chromium.connect_over_cdp(ws_url)
@@ -796,14 +861,14 @@ def _cross_site(url: str) -> str:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("layout", ["same-origin", "cross-origin", "nested-cross-site"])
 async def test_cdp_screenshot_masks_password_in_scaled_iframe_of_any_origin(layout: str) -> None:
-    with _fake_site() as base_url, _fake_site() as other_url:
+    with _fake_site() as other_url:
         inner, scale = {
             "same-origin": ("/frame-password", 0.5),
             "cross-origin": (f"{other_url}/frame-password", 0.5),
             # The cross-site page holds its own scaled frame with the password field.
             "nested-cross-site": (f"{_cross_site(other_url)}/scaled-frames", 0.25),
         }[layout]
-        with _chromium_cdp(f"{base_url}/form") as ws_url:
+        with _chromium_cdp() as (base_url, ws_url):
             ext = await connect_external_browser(ws_url)
             try:
                 async with async_playwright() as pw:
@@ -824,10 +889,10 @@ async def test_cdp_screenshot_masks_password_in_scaled_iframe_of_any_origin(layo
 
 @pytest.mark.asyncio
 async def test_cdp_screenshot_refuses_frame_never_attached_then_masks_after_reload() -> None:
-    with _fake_site() as base_url, _fake_site() as other_url:
+    with _fake_site() as other_url:
         inner = quote(f"{_cross_site(other_url)}/scaled-frames", safe="")
         # Loaded before connecting: the driver does not attach frames inside the cross-site frame.
-        with _chromium_cdp(f"{base_url}/scaled-frames?inner={inner}") as ws_url:
+        with _chromium_cdp(f"/scaled-frames?inner={inner}") as (_, ws_url):
             ext = await connect_external_browser(ws_url)
             try:
                 async with async_playwright() as pw:
@@ -860,9 +925,8 @@ async def test_cdp_screenshot_refuses_frame_never_attached_then_masks_after_relo
 @pytest.mark.asyncio
 async def test_cdp_keyboard_in_unapproved_cross_origin_iframe_hands_off() -> None:
     with (
-        _fake_site() as base_url,
         _fake_site() as third_url,
-        _chromium_cdp(f"{base_url}/form") as ws_url,
+        _chromium_cdp() as (base_url, ws_url),
     ):
         ext = await connect_external_browser(ws_url)
         try:
@@ -894,9 +958,8 @@ async def test_cdp_keyboard_in_unapproved_cross_origin_iframe_hands_off() -> Non
 @pytest.mark.asyncio
 async def test_cdp_navigate_back_to_unapproved_origin_hands_off_immediately() -> None:
     with (
-        _fake_site() as base_url,
         _fake_site() as other_url,
-        _chromium_cdp(f"{base_url}/form") as ws_url,
+        _chromium_cdp() as (base_url, ws_url),
     ):
         async with async_playwright() as pw:
             raw = await pw.chromium.connect_over_cdp(ws_url)
@@ -923,10 +986,9 @@ async def test_cdp_navigate_back_to_unapproved_origin_hands_off_immediately() ->
 @pytest.mark.asyncio
 async def test_cdp_cross_origin_redirect_frames_and_untrusted_snapshot() -> None:
     with (
-        _fake_site() as base_url,
         _fake_site() as other_url,
         _fake_site() as third_url,
-        _chromium_cdp(f"{base_url}/form") as ws_url,
+        _chromium_cdp() as (base_url, ws_url),
     ):
         ext = await connect_external_browser(ws_url)
         async with async_playwright() as pw:
@@ -1013,8 +1075,7 @@ async def test_cdp_via_browser_bridge_2a_disconnect_stops_engine_once(
         disconnected_event.set()
 
     with (
-        _fake_site() as base_url,
-        _chromium_cdp(f"{base_url}/form") as chrome_ws,
+        _chromium_cdp() as (base_url, chrome_ws),
         _running_uvicorn(server) as bridge_port,
     ):
         _SiteHandler.uploads.clear()
@@ -1083,7 +1144,7 @@ async def test_cdp_via_browser_bridge_2a_disconnect_stops_engine_once(
 
 @pytest.fixture
 async def controlled_browser():
-    with _fake_site() as site, _chromium_cdp(f"{site}/form") as ws:
+    with _chromium_cdp() as (_, ws):
         ext = await connect_external_browser(ws, allow_upload=True)
         try:
             ext.begin_control()

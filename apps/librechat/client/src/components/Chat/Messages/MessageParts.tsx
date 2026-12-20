@@ -11,7 +11,7 @@ import {
 } from '~/utils';
 import { useMessageHelpers, useLocalize, useAttachments, useContentMetadata } from '~/hooks';
 import MessageTimestamp from '~/components/Chat/Messages/ui/MessageTimestamp';
-import MessageIcon from '~/components/Chat/Messages/MessageIcon';
+import PicoMessageIcon from '~/components/Chat/Messages/PicoMessageIcon';
 import ContentParts from './Content/ContentParts';
 import { fontSizeAtom } from '~/store/fontSize';
 import SiblingSwitch from './SiblingSwitch';
@@ -122,7 +122,7 @@ function MessageParts(props: TMessageProps) {
             {!hasParallelContent && (
               <div className="relative flex flex-shrink-0 flex-col items-center">
                 <div className="flex h-6 w-6 items-center justify-center rounded-full pt-0.5">
-                  <MessageIcon iconData={iconData} assistant={assistant} agent={agent} />
+                  <PicoMessageIcon iconData={iconData} assistant={assistant} agent={agent} />
                 </div>
               </div>
             )}

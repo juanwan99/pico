@@ -23,7 +23,9 @@ import logging
 import os
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Mapping
+import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -49,6 +51,51 @@ RUNNER_PROXY_URL_ENV = "PICO_RUNNER_PROXY_URL"
 RUNNER_QUEUE_WAIT_ENV = "PICO_RUNNER_QUEUE_WAIT_S"
 # The runner says "still queued" at least this often; silence longer = dead.
 RUNNER_FRAME_TIMEOUT_S = 60.0
+RUNNER_HTTP_TIMEOUT = httpx.Timeout(connect=10.0, read=120.0, write=60.0, pool=30.0)
+RUNNER_OUTPUTS_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool=30.0)
+
+
+@dataclass(frozen=True)
+class _ScopedHttpClient:
+    client: httpx.AsyncClient
+    loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop]
+
+
+_SCOPED_HTTP_CLIENT: ContextVar[_ScopedHttpClient | None] = ContextVar(
+    "pico_runner_http_client", default=None
+)
+
+
+@contextlib.asynccontextmanager
+async def runner_http_client_scope() -> AsyncIterator[httpx.AsyncClient]:
+    """Own one pooled httpx.AsyncClient for the active context and running loop."""
+    loop = asyncio.get_running_loop()
+    current = _SCOPED_HTTP_CLIENT.get()
+    if current is not None and not current.client.is_closed and current.loop_ref() is loop:
+        yield current.client
+        return
+    client = httpx.AsyncClient(timeout=RUNNER_HTTP_TIMEOUT, trust_env=False)
+    token = _SCOPED_HTTP_CLIENT.set(_ScopedHttpClient(client=client, loop_ref=weakref.ref(loop)))
+    try:
+        yield client
+    finally:
+        _SCOPED_HTTP_CLIENT.reset(token)
+        if not client.is_closed:
+            await client.aclose()
+
+
+@contextlib.asynccontextmanager
+async def _runner_http_client() -> AsyncIterator[httpx.AsyncClient]:
+    """Reuse the active scoped client for this loop, or open a transient one."""
+    loop = asyncio.get_running_loop()
+    current = _SCOPED_HTTP_CLIENT.get()
+    if current is not None and not current.client.is_closed and current.loop_ref() is loop:
+        yield current.client
+        return
+    async with httpx.AsyncClient(timeout=RUNNER_HTTP_TIMEOUT, trust_env=False) as client:
+        yield client
+
+
 # Why a box run ended early, when the runner said so (pico#1595).
 BOX_KILLED_CODE = "runner.box_killed"
 RESTART_CODE = "runner.restart"
@@ -399,7 +446,7 @@ class RunnerTransport(SubprocessTransport):
         if not self.runner.attachments:
             return
 
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with runner_http_client_scope() as client:
             for name, data in self.runner.attachments:
                 resp = await _put_workspace_file(
                     client, self.runner.key, f"attachments/{_safe_name(name)}", data
@@ -647,7 +694,7 @@ async def attach_generated_image_path(
     artifact_id = result["artifact_id"]
     path = f"work/generated/{artifact_id}.{kind}"
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with _runner_http_client() as client:
             resp = await _put_workspace_file(
                 client, entry.workspace_key, path, data, run_id=entry.run_id
             )
@@ -671,14 +718,13 @@ async def list_outputs(key: WorkspaceKey, *, allow_busy: bool = False) -> dict[s
     Run snapshots and landing wait for an idle workspace. Upload suggestions
     can list the active box while it runs.
     """
-    import httpx
-
-    async with httpx.AsyncClient(timeout=60.0) as client:
+    async with _runner_http_client() as client:
         for attempt in range(40):
             resp = await client.get(
                 f"{runner_url()}/v1/ws/{key.path()}/outputs",
                 params={"idle_only": True} if not allow_busy else None,
                 headers={"x-pico-runner-token": runner_token()},
+                timeout=RUNNER_OUTPUTS_TIMEOUT,
             )
             if resp.status_code != 409 or allow_busy:
                 break
@@ -694,13 +740,12 @@ class RunnerOutputNotFound(TruePiClientError):
 
 
 async def fetch_output(key: WorkspaceKey, path: str) -> bytes:
-    import httpx
-
-    async with httpx.AsyncClient(timeout=120.0) as client:
+    async with _runner_http_client() as client:
         resp = await client.get(
             f"{runner_url()}/v1/ws/{key.path()}/file",
             params={"path": path},
             headers={"x-pico-runner-token": runner_token()},
+            timeout=RUNNER_HTTP_TIMEOUT,
         )
     if resp.status_code == 404:
         raise RunnerOutputNotFound("runner file failed (404)")
@@ -733,36 +778,37 @@ async def land_outputs(
         zip_with_utf8_flag,
     )
 
-    after = await list_outputs(key)
-    results: list[tuple[str, dict[str, Any]]] = []
-    for path, row in sorted(after.items()):
-        sha = str(row.get("sha256") or "")
-        if before is not None:
-            prev = before.get(path)
-            if prev is not None and str(prev.get("sha256") or "") == sha:
+    async with runner_http_client_scope():
+        after = await list_outputs(key)
+        results: list[tuple[str, dict[str, Any]]] = []
+        for path, row in sorted(after.items()):
+            sha = str(row.get("sha256") or "")
+            if before is not None:
+                prev = before.get(path)
+                if prev is not None and str(prev.get("sha256") or "") == sha:
+                    continue
+            elif float(row.get("mtime") or 0) < since:
                 continue
-        elif float(row.get("mtime") or 0) < since:
-            continue
-        title = os.path.basename(path)
-        if title.startswith(".") or os.path.splitext(title)[1].lower() in NOT_DELIVERABLE_EXT:
-            continue
-        try:
-            raw = await fetch_output(key, path)
-        except TruePiClientError as exc:
-            results.append(("workspace_output", {"title": title, "error": str(exc)}))
-            continue
-        protected = title_protected_extension(title)
-        if protected in {".docx", ".xlsx", ".pptx"} and not is_valid_ooxml_package(raw, protected):
+            title = os.path.basename(path)
+            if title.startswith(".") or os.path.splitext(title)[1].lower() in NOT_DELIVERABLE_EXT:
+                continue
+            try:
+                raw = await fetch_output(key, path)
+            except TruePiClientError as exc:
+                results.append(("workspace_output", {"title": title, "error": str(exc)}))
+                continue
+            protected = title_protected_extension(title)
+            if protected in {".docx", ".xlsx", ".pptx"} and not is_valid_ooxml_package(raw, protected):
+                results.append(
+                    ("workspace_output", {"title": title, "error": f"{title} 不是有效的 {protected} 文件"})
+                )
+                continue
+            if title.lower().endswith(".zip"):
+                raw = zip_with_utf8_flag(raw)
+            if artifact_store is None:
+                continue
+            written = await artifact_store.write(principal, title=title, content=raw, kind=output_kind(path))
             results.append(
-                ("workspace_output", {"title": title, "error": f"{title} 不是有效的 {protected} 文件"})
+                ("workspace_output", {**written, "title": title, "bytes": len(raw), "via": "workspace"})
             )
-            continue
-        if title.lower().endswith(".zip"):
-            raw = zip_with_utf8_flag(raw)
-        if artifact_store is None:
-            continue
-        written = await artifact_store.write(principal, title=title, content=raw, kind=output_kind(path))
-        results.append(
-            ("workspace_output", {**written, "title": title, "bytes": len(raw), "via": "workspace"})
-        )
-    return results
+        return results

@@ -88,7 +88,7 @@ jobs:
     name: replay-true-pi
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
+    env: &replay-env
       # No real model upstream here: the tests point Pi at the scripted fake.
       DEEPSEEK_API_KEY: ""
       KIMI_API_KEY: ""
@@ -97,7 +97,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - &replay-python
+        name: Set up Python 3.12
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -105,14 +106,16 @@ jobs:
       - name: Set up Node 22
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: &node22 "22"
 
-      - name: Install dependencies
+      - &replay-deps
+        name: Install dependencies
         run: |
           python -m pip install -U pip
           pip install -r requirements-dev.txt
 
-      - name: Install the pinned Pi (version from true_pi/config.py)
+      - &replay-pi
+        name: Install the pinned Pi (version from true_pi/config.py)
         run: |
           pkg=$(PYTHONPATH=services/orchestrator python -c \
             "from pico_orchestrator.true_pi.config import pinned_package; print(pinned_package())")
@@ -137,27 +140,28 @@ jobs:
           grep -q 'librechat' apps/README.md
           echo "OK: product UI = apps/librechat"
 
-  product-ui-tests:
-    name: product-ui-tests
+  # #1607: keep the original 15 minutes across build + parallel tests + gate.
+  product-ui-build:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: apps/librechat
+    timeout-minutes: 7
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Node 22
+      - &librechat-node
+        name: Set up Node 22
         uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: *node22
           cache: npm
           cache-dependency-path: apps/librechat/package-lock.json
 
-      - name: Install
+      - &librechat-install
+        name: Install
+        working-directory: apps/librechat
         run: npm ci --legacy-peer-deps
 
       - name: Build workspace packages
+        working-directory: apps/librechat
         run: |
           if ! npm run build:data-provider; then
             echo "data-provider build failed; retry after unrun"
@@ -169,9 +173,37 @@ jobs:
           npm run build:client-package
 
       - name: Build client
+        working-directory: apps/librechat
         run: npm run build:client
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: librechat-dist
+          retention-days: 30
+          if-no-files-found: error
+          path: |
+            apps/librechat/client/dist
+            apps/librechat/packages/data-provider/dist
+            apps/librechat/packages/data-schemas/dist
+            apps/librechat/packages/api/dist
+            apps/librechat/packages/client/dist
+
+  product-ui-suite:
+    needs: product-ui-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@v4
+      - *librechat-node
+      - *librechat-install
+      - &librechat-dist
+        uses: actions/download-artifact@v4
+        with:
+          name: librechat-dist
+          path: apps/librechat
+
       - name: Workbench composer and uploads (mock, including P5 agent upload)
+        working-directory: apps/librechat
         env:
           E2E_CHROMIUM_CHANNEL: chrome
         run: >
@@ -200,6 +232,39 @@ jobs:
         env:
           NODE_ENV: test
         run: npx jest --ci --coverage=false --testPathPatterns='server/routes/pico.test|server/services/picoSteer.test|server/services/picoTaskConversation.test'
+
+  workbench-continue:
+    needs: product-ui-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    env: *replay-env
+    steps:
+      - uses: actions/checkout@v4
+      - *replay-python
+      - *librechat-node
+      - *replay-deps
+      - *replay-pi
+      - *librechat-install
+      - *librechat-dist
+      - name: Install Playwright Chromium
+        working-directory: apps/librechat
+        run: npx playwright install chromium
+      - name: Workbench continuation and mobile handoff (local model)
+        run: node scripts/night-sandbox/p-workbench-continue-local.mjs
+
+  # A skipped dependency must fail the required check too.
+  product-ui-tests:
+    name: product-ui-tests
+    needs: [product-ui-build, product-ui-suite, workbench-continue]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Require build and both test jobs to pass
+        run: |
+          test "${{ needs.product-ui-build.result }}" = success
+          test "${{ needs.product-ui-suite.result }}" = success
+          test "${{ needs.workbench-continue.result }}" = success
 
   browser-extension:
     name: browser-extension
