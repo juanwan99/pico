@@ -18,6 +18,15 @@ export function splitSseEvents<T>(buf: string): { events: T[]; rest: string } {
   return { events, rest };
 }
 
+// Both SSE data and the upstream error handler's text can carry JSON or plain text.
+const parseErrorPayload = (data: string): unknown => {
+  try {
+    return JSON.parse(data);
+  } catch {
+    return data;
+  }
+};
+
 const parseSSEErrorData = (body: string): unknown | null => {
   const blocks = body.split(/\r?\n\r?\n/);
   for (const block of blocks) {
@@ -36,15 +45,7 @@ const parseSSEErrorData = (body: string): unknown | null => {
       .join('\n')
       .trim();
 
-    if (!data) {
-      return null;
-    }
-
-    try {
-      return JSON.parse(data);
-    } catch {
-      return data;
-    }
+    return data ? parseErrorPayload(data) : null;
   }
 
   return null;
@@ -64,18 +65,35 @@ const getSSEErrorText = (payload: unknown): string | null => {
   return typeof text === 'string' && text.length > 0 ? text : null;
 };
 
+const ERROR_CONNECTION_TEXT = 'Error connecting to server, try refreshing the page.';
+
+/** LibreChat's errorHandler receives serialized objects, but extracted SSE error text. */
+export function getStreamStartFailureText(errorData?: unknown): string {
+  if (typeof errorData === 'string') {
+    const payload = parseSSEErrorData(errorData);
+    if (payload != null) {
+      return getSSEErrorText(payload) ?? JSON.stringify(payload);
+    }
+    return errorData || ERROR_CONNECTION_TEXT;
+  }
+  return errorData ? JSON.stringify(errorData) : ERROR_CONNECTION_TEXT;
+}
+
 /** Pico: a failed stream start must never paint raw JSON into the bubble (#985). */
 export const STREAM_START_FAILURE_TEXT = '这次回复没能开始。请再发一次；若持续，请刷新页面。';
 
 export function picoStreamStartFailureText(errorData?: unknown): string {
+  let payload = errorData;
   if (typeof errorData === 'string') {
-    const sseErrorData = parseSSEErrorData(errorData);
-    if (sseErrorData != null) {
-      return getSSEErrorText(sseErrorData) ?? STREAM_START_FAILURE_TEXT;
+    // LibreChat encodes a missing response as its standard connection error.
+    if (!errorData || errorData === ERROR_CONNECTION_TEXT) {
+      return STREAM_START_FAILURE_TEXT;
     }
-
-    return errorData || STREAM_START_FAILURE_TEXT;
+    const first = errorData.trimStart()[0];
+    payload =
+      first === '{' || first === '['
+        ? parseErrorPayload(errorData)
+        : parseSSEErrorData(errorData) ?? errorData;
   }
-
-  return getSSEErrorText(errorData) ?? STREAM_START_FAILURE_TEXT;
+  return getSSEErrorText(payload) ?? STREAM_START_FAILURE_TEXT;
 }

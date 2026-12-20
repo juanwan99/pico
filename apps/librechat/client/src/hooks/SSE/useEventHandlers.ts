@@ -34,6 +34,7 @@ import {
   scrollToEnd,
   requestChatFocus,
   getAllContentText,
+  hasStreamStartFailed,
   upsertConvoInAllQueries,
   updateConvoInAllQueries,
   removeConvoFromAllQueries,
@@ -45,6 +46,7 @@ import {
   resolveFirstTurnTitle,
   titleFailed,
 } from '~/utils/picoConvoTitle';
+import { picoStreamStartFailureText } from '~/utils/picoSse';
 import {
   startupConfigKey,
   queueTitleGeneration,
@@ -994,7 +996,10 @@ export default function useEventHandlers({
         userMessage.conversationId ?? submission.conversation?.conversationId ?? '';
 
       const setErrorMessages = (convoId: string, errorMessage: TMessage) => {
-        const finalMessages: TMessage[] = [...messages, userMessage, errorMessage];
+        const response = hasStreamStartFailed(errorMessage)
+          ? { ...errorMessage, text: picoStreamStartFailureText(errorMessage.text) }
+          : errorMessage;
+        const finalMessages: TMessage[] = [...messages, userMessage, response];
         setMessages(finalMessages);
         queryClient.setQueryData<TMessage[]>([QueryKeys.messages, convoId], finalMessages);
       };
