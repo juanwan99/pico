@@ -1,5 +1,6 @@
 -r requirements.txt
 pytest>=8.3,<9
+pytest-xdist>=3.6,<4
 pytest-asyncio>=0.24,<1
 # Exact pin — CI must print this version; same SHA → same lint (E1).
 ruff==0.16.1
