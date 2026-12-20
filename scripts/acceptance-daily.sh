@@ -25,25 +25,34 @@ lock_timeout() {
   exit 6
 }
 
-# 和发版按同一顺序取锁，但只等当前发版结束，随即关掉 fd 9。
+# 和发版按同一顺序先等当前发版结束并立即关掉 fd 9，再只持 Pico 自己的验收锁（fd 6），
+# 不再独占 ~/.edu-core/acceptance.lock，避免每日浏览器验收阻塞 edu-core 验收队列。
 . "$root/scripts/edu-accept-lock.sh"
 exec 9>>"${PICO_DEPLOY_LOCK:-/tmp/pico-prod-update.lock}"
 flock -w "$(left)" 9 || lock_timeout
 exec 9>&-
 (( $(left) > 0 )) || lock_timeout
-mkdir -p "$HOME/.edu-core"
-# 发版共用函数按整分钟等。只在取锁时把阻塞等待缩到整跑剩余秒数，仍由它持有 fd 7。
-flock() {
-  if [[ $1 == -w ]]; then set -- -w "$(left)" "${@:3}"; fi
-  command flock "$@"
-}
-PICO_DEPLOY_SHA=acceptance-daily PICO_EDU_ACCEPT_LOCK_WAIT_MIN=50 edu_accept_lock_take || lock_timeout
-unset -f flock
+PICO_ACCEPT_OWNER=pico-acceptance PICO_DEPLOY_SHA=acceptance-daily \
+  PICO_ACCEPT_LOCK_WAIT_S="$(left)" pico_accept_lock_take || lock_timeout
 (( $(left) > 0 )) || lock_timeout
 
 rev=$(curl -fsS -m 5 http://127.0.0.1:18765/health | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])')
 tree=$(mktemp -d)
-trap 'rm -rf "$tree"' EXIT
+active_cname=
+active_raw=
+cleanup() {
+  if [[ -n $active_cname ]]; then
+    docker rm -f "$active_cname" >/dev/null 2>&1 || true
+    active_cname=
+  fi
+  if [[ -n $active_raw ]]; then
+    rm -f "$active_raw"
+    active_raw=
+  fi
+  rm -rf "$tree"
+}
+trap cleanup EXIT
+trap 'exit 143' INT TERM
 client=apps/librechat/client
 git -C "$root" archive "$rev" scripts "$client"/{src,package.json,postcss.config.cjs,tailwind.config.cjs,vite.config.ts} |
   tar -x -C "$tree"
@@ -104,16 +113,21 @@ while IFS=$'\t' read -r name cards cmd; do
     record "没跑到 $name · $cards · 过了整跑截止"
     continue
   fi
-  # 同 edu-core lib/deadline.mjs，单项 20 分钟，最晚截止后 4 分钟停。
+  # 同 edu-core lib/deadline.mjs，单项默认 20 分钟，最晚截止后 4 分钟停。
+  item_limit=${ACCEPT_ITEM_LIMIT:-1200}
   limit=$((stop - now))
-  if (( limit > 1200 )); then limit=1200; fi
+  if (( limit > item_limit )); then limit=$item_limit; fi
   mkdir -p "$out/$name"
   rc=0
+  cname="pico-acc-$$-$total"
+  raw=$(mktemp)
+  active_cname=$cname
+  active_raw=$raw
   # 网络（返修 2）：容器用自己的桥接网络，不用主机网络。生产机上沙箱、工作区容器随时起停，
   # 主机网卡一变，Chromium 就把各路在发的请求掐成 ERR_NETWORK_CHANGED，读用户失败跳登录页。
   # 同 edu-core 验收容器（edu-core#4287）。检查直连现网：原先预加载的宿主代理只改到镜像里那份
   # playwright-core，检查用的是 LibreChat 自带的 playwright，代理从没生效，一并删了。
-  timeout "$limit" docker run --init --rm --log-driver none --cpus 2 --memory 2g --shm-size=512m \
+  timeout -k "${ACCEPT_KILL_AFTER:-10}" "$limit" docker run --name "$cname" --init --rm --log-driver none --cpus 2 --memory 2g --shm-size=512m \
     --network bridge \
     --user "$(id -u):$(id -g)" -e HOME=/tmp -w /acc/src \
     --mount "type=bind,src=$tree,dst=/acc/src,readonly" \
@@ -122,8 +136,14 @@ while IFS=$'\t' read -r name cards cmd; do
     --mount "type=tmpfs,dst=/acc/src/$client/node_modules/.vite-temp,tmpfs-mode=1777" \
     --mount "type=bind,src=$out/$name,dst=/out" \
     -e PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/local/bin/chromium "${passwords[@]}" \
-    "edu-core-acceptance:$tag" nice -n 10 sh -c "exec $cmd" 2>&1 |
-    failure_summary >"$out/$name/failure.txt" || rc=$?
+    "edu-core-acceptance:$tag" nice -n 10 sh -c "exec $cmd" 6>&- >"$raw" 2>&1 || rc=$?
+  if (( rc != 0 )); then
+    docker rm -f "$cname" >/dev/null 2>&1 || true
+  fi
+  active_cname=
+  failure_summary <"$raw" >"$out/$name/failure.txt"
+  rm -f "$raw"
+  active_raw=
   if (( rc == 0 )); then
     rm "$out/$name/failure.txt"
     find "$out/$name" -name '*.png' -type f -delete
@@ -131,14 +151,14 @@ while IFS=$'\t' read -r name cards cmd; do
     record "PASS $name · $cards"
   elif (( rc == 125 || rc == 126 || rc == 127 )); then
     record "没跑到 $name · $cards · 容器没起来"
-  elif (( rc == 124 && stop - now <= 1200 )); then
+  elif (( stop - now <= item_limit && (rc == 124 || (rc == 137 && $(date +%s) - now >= limit)) )); then
     record "没跑到 $name · $cards · 宽限到时"
   else
     record "FAIL $name · $cards · exit $rc"
     red+="- \`$name\`（$cards）"$'\n'
   fi
 done <<<"$checks"
-exec 7>&-
+exec 6>&-
 
 notify_line() {
   local lines card
