@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import os
 import select
-import shlex
 import shutil
 import socket
 import subprocess
@@ -42,7 +41,7 @@ def _run(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
     )
 
 
-def _production_checkout(tmp_path: Path) -> tuple[Path, str]:
+def _production_checkout(tmp_path: Path, *, legacy_bootstrap: bool = False) -> tuple[Path, str]:
     origin = tmp_path / "origin.git"
     source = tmp_path / "source"
     production = tmp_path / "production"
@@ -51,7 +50,12 @@ def _production_checkout(tmp_path: Path) -> tuple[Path, str]:
     _run("git", "config", "user.email", "ci@pico.local", cwd=source)
     _run("git", "config", "user.name", "Pico CI", cwd=source)
     (source / "scripts").mkdir()
-    shutil.copy2(SCRIPT, source / "scripts" / "prod-update.sh")
+    bootstrap = source / "scripts" / SCRIPT.name
+    if legacy_bootstrap:
+        # Before --latest, the checkout required an explicit SHA even for automatic releases.
+        bootstrap.write_text('[[ "${PICO_DEPLOY_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || exit 2\n')
+    else:
+        shutil.copy2(SCRIPT, bootstrap)
     shutil.copy2(IMPL, source / "scripts" / "prod-update.impl.sh")
     shutil.copy2(SMOKE, source / "scripts" / "e2e-smoke.sh")
     shutil.copy2(EDU_LOCK, source / "scripts" / "edu-accept-lock.sh")
@@ -408,8 +412,15 @@ def _advance_origin_main(tmp_path: Path, production: Path) -> str:
 def _run_prod_update(
     production: Path, sha: str, bin_dir: Path, *args: str
 ) -> subprocess.CompletedProcess[str]:
+    command = [BASH, _bash_path(production / "scripts" / SCRIPT.name), *args]
+    return _run_deploy(production, sha, bin_dir, command)
+
+
+def _run_deploy(
+    production: Path, sha: str, bin_dir: Path, command: list[str]
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [BASH, _bash_path(production / "scripts" / "prod-update.sh"), *args],
+        command,
         env={
             **os.environ,
             "PATH": f"{_bash_path(bin_dir)}{os.pathsep}{os.environ['PATH']}",
@@ -1170,13 +1181,82 @@ def test_prod_update_second_deploy_on_same_host_is_blocked(tmp_path: Path) -> No
     assert "deploying:" not in result.stdout
 
 
+def _ship_runtime(tmp_path: Path) -> Path:
+    bin_dir = _fake_runtime(tmp_path)
+    gh = bin_dir / "gh"
+    gh.write_text(
+        '#!/usr/bin/env bash\n'
+        '[[ "$*" == "api repos/juanwan99/pico/contents/scripts/prod-update.sh?ref=main '
+        '-H Accept: application/vnd.github.raw" ]] || exit 1\n'
+        'exec git --git-dir="$PICO_ROOT/../origin.git" show main:scripts/prod-update.sh\n'
+    )
+    gh.chmod(0o755)
+    ssh = bin_dir / "ssh"
+    ssh.write_text(
+        '#!/usr/bin/env bash\n'
+        'touch "$PICO_ROOT/../ssh-called"\n'
+        '[[ "$*" == "-o ServerAliveInterval=30 -o ServerAliveCountMax=6 ecs "* ]] || exit 1\n'
+        'shift 5\n'
+        'command="$*"\n'
+        'exec bash -c "${command//\\/opt\\/pico/$PICO_ROOT}"\n'
+    )
+    ssh.chmod(0o755)
+    return bin_dir
+
+
+def _run_ship(production: Path, bin_dir: Path) -> subprocess.CompletedProcess[str]:
+    ship = next(
+        line for line in (ROOT / "AGENTS.md").read_text().splitlines() if line.startswith("SHIP:")
+    )
+    return _run_deploy(production, "", bin_dir, [BASH, "-c", ship.removeprefix("SHIP:")])
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_prod_update_ship_from_legacy_checkout(tmp_path: Path, rollback: bool) -> None:
+    production, old_sha = _production_checkout(tmp_path, legacy_bootstrap=True)
+    source = tmp_path / "source"
+    # Distinguish GitHub main from both the release runner's tree and the host checkout.
+    bootstrap = source / "scripts" / SCRIPT.name
+    bootstrap.write_text('echo "bootstrap-from-main"\n' + SCRIPT.read_text())
+    _run("git", "commit", "-am", "support --latest", cwd=source)
+    _run("git", "push", "origin", "main", cwd=source)
+    tip = _run("git", "rev-parse", "HEAD", cwd=source).stdout.strip()
+    bin_dir = _ship_runtime(tmp_path)
+    if rollback:
+        _run("git", "fetch", "origin", "main", cwd=production)
+        _run("git", "checkout", "--detach", tip, cwd=production)
+        result = _run_prod_update(production, old_sha, bin_dir)
+        assert result.returncode == 0, result.stderr
+        assert f"deploying: {old_sha}" in result.stdout
+        assert "smoke 12/12 PASS (prod)" in result.stdout
+
+    assert _run("git", "rev-parse", "HEAD", cwd=production).stdout.strip() == old_sha
+    result = _run_ship(production, bin_dir)
+    assert result.returncode == 0, result.stderr
+    assert "bootstrap-from-main" in result.stdout
+    assert f"deploying: {tip}" in result.stdout
+    assert f"health.git_sha exact match: {tip}" in result.stdout
+    assert "smoke 12/12 PASS (prod)" in result.stdout
+
+
+def test_prod_update_ship_aborts_before_ssh_on_download_failure(tmp_path: Path) -> None:
+    production, _ = _production_checkout(tmp_path)
+    bin_dir = _ship_runtime(tmp_path)
+    # A failed download may already have emitted an executable prefix.
+    (bin_dir / "gh").write_text("#!/bin/sh\necho 'exit 0'\nexit 1\n")
+    result = _run_ship(production, bin_dir)
+    assert result.returncode != 0
+    assert not (tmp_path / "ssh-called").exists()
+    assert not (bin_dir / "built").exists()
+
+
 def test_prod_update_queued_release_uses_latest_main(tmp_path: Path) -> None:
     fcntl = pytest.importorskip("fcntl")
     flock = shutil.which("flock")
     if not flock:
         pytest.skip("flock not installed")
     production, _ = _production_checkout(tmp_path)
-    bin_dir = _fake_runtime(tmp_path)
+    bin_dir = _ship_runtime(tmp_path)
     # Notify the holder when the deploy actually reaches flock.
     signal = tmp_path / "waiting"
     os.mkfifo(signal)
@@ -1186,21 +1266,15 @@ def test_prod_update_queued_release_uses_latest_main(tmp_path: Path) -> None:
         f'  echo waiting > "{signal}"\nfi\nexec {flock} "$@"\n'
     )
     wrapper.chmod(0o755)
-    ship = next(
-        line for line in (ROOT / "AGENTS.md").read_text().splitlines() if line.startswith("SHIP:")
-    )
-    assert "ServerAliveInterval=30" in ship and "ServerAliveCountMax=6" in ship
-    command = shlex.split(shlex.split(ship)[-1])
-    assert command[:2] == ["bash", "/opt/pico/scripts/prod-update.sh"]
-    assert command[2:] == ["--latest"]
     with ThreadPoolExecutor(max_workers=2) as pool, (tmp_path / "deploy.lock").open("a") as holder:
         fcntl.flock(holder, fcntl.LOCK_EX)
         with os.fdopen(os.open(signal, os.O_RDWR | os.O_NONBLOCK), "rb") as reader:
             queued = []
             for _ in range(2):
-                queued.append(pool.submit(_run_prod_update, production, "", bin_dir, *command[2:]))
+                queued.append(pool.submit(_run_ship, production, bin_dir))
                 assert select.select([reader], [], [], 10)[0]
                 assert reader.readline() == b"waiting\n"
+            assert not (production / ".git/FETCH_HEAD").exists()
             tip = _advance_origin_main(tmp_path, production)
             assert all(not future.done() for future in queued)
         fcntl.flock(holder, fcntl.LOCK_UN)
@@ -1208,11 +1282,14 @@ def test_prod_update_queued_release_uses_latest_main(tmp_path: Path) -> None:
             result = future.result(timeout=30)
             assert result.returncode == 0, result.stderr
             assert f"deploying: {tip}" in result.stdout
+            assert "smoke 12/12 PASS (prod)" in result.stdout
     assert _run("git", "rev-parse", "HEAD", cwd=production).stdout.strip() == tip
     assert f"sha={tip}" in (tmp_path / "deploy.lock").read_text()
 
 
 def test_prod_update_holder_identified_before_fetch(tmp_path: Path) -> None:
+    if shutil.which("flock") is None:
+        pytest.skip("flock not installed")
     production, sha = _production_checkout(tmp_path)
     lock = tmp_path / "deploy.lock"
     lock.write_text("pid=previous")
