@@ -64,3 +64,4 @@ export function humanizeUnknownJsonError(
   // Long descriptions are cut, not swapped for the generic copy.
   return humanizeChatErrorText(text.length > 200 ? `${text.slice(0, 199)}…` : text);
 }
+// ci-paths pure-web benchmark sample (Refs #1857, DO NOT MERGE)
