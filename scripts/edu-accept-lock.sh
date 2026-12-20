@@ -26,3 +26,22 @@ edu_accept_lock_take() {
   printf '%s pid=%s pico-deploy %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$$" "${PICO_DEPLOY_SHA:-?}" >"$lock.owner"
   echo "[pico] edu-core acceptance lock held"
 }
+
+# Dedicated Pico acceptance lock (fd 6): serializes pico-acceptance.sh against
+# prod-update container recreation without holding ~/.edu-core/acceptance.lock.
+pico_accept_lock_take() {
+  local lock="${PICO_ACCEPT_LOCK:-/tmp/pico-acceptance.lock}"
+  local wait_s="${PICO_ACCEPT_LOCK_WAIT_S:-$(( ${PICO_ACCEPT_LOCK_WAIT_MIN:-60} * 60 ))}"
+  local owner="${PICO_ACCEPT_OWNER:-pico-deploy}"
+  mkdir -p "$(dirname "$lock")"
+  exec 6>>"$lock"
+  if ! flock -n 6; then
+    echo "[pico] pico acceptance running ($(cat "$lock.owner" 2>/dev/null || echo unknown)) — waiting up to ${wait_s}s"
+    if ! flock -w "$wait_s" 6; then
+      echo "[pico] BLOCKED: pico acceptance lock not free after ${wait_s}s ($lock.owner); containers untouched" >&2
+      return 17
+    fi
+  fi
+  printf '%s pid=%s %s %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$$" "$owner" "${PICO_DEPLOY_SHA:-?}" >"$lock.owner"
+  echo "[pico] pico acceptance lock held"
+}

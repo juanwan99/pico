@@ -428,6 +428,7 @@ def _run_deploy(
             "PICO_DEPLOY_SHA": sha,
             # Never share the host lock with a real deploy on this machine.
             "PICO_DEPLOY_LOCK": _bash_path(production.parent / "deploy.lock"),
+            "PICO_ACCEPT_LOCK": _bash_path(production.parent / "pico-acceptance.lock"),
             # Nor the edu-core acceptance lock (edu-core#4735): a fixture dir, absent → skip.
             "PICO_EDU_ACCEPT_LOCK": _bash_path(production.parent / "no-edu-core" / "acceptance.lock"),
             # E2E smoke gate: the host reads PICO_OPENAI_PROXY_KEY from /opt/pico/.env.
@@ -948,6 +949,7 @@ def test_prod_update_ui_readiness_honors_librechat_url_override(tmp_path: Path) 
             "LIBRECHAT_URL": "http://127.0.0.1:19999",
             "PICO_SMOKE_KEY": "smoke-fixture-key",
             "PICO_DEPLOY_LOCK": _bash_path(tmp_path / "deploy.lock"),
+            "PICO_ACCEPT_LOCK": _bash_path(tmp_path / "pico-acceptance.lock"),
             "PICO_EDU_ACCEPT_LOCK": _bash_path(tmp_path / "no-edu-core" / "acceptance.lock"),
         },
         capture_output=True,
