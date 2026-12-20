@@ -6,7 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gotoRetry, sendPrompt, shot } from './lib.mjs';
 import { expectFailedLoads } from './p-workbench-projects-live.mjs';
-import { copy as renameCopy } from './p-workbench-rename-live.mjs';
+import { copy as renameCopy, isRenameSave } from './p-workbench-rename-live.mjs';
 import { errorStream } from './p-workbench-stop-live.mjs';
 import { runChecks, runLive } from './p-workbench-ui-live.mjs';
 
@@ -65,17 +65,40 @@ export async function checkFailpaths(page, base, capture, errors) {
   });
   // 先看到两处首句再让写回失败，防止初始的空标题蒙混过关。
   const gate = Promise.withResolvers();
+  const pendingId = randomUUID();
+  const lateFailure = Promise.withResolvers();
   await page.route(update, async route => {
     const { arg } = route.request().postDataJSON();
-    if (arg.conversationId !== conversationId) return route.fulfill({ status: 201, json: arg });
-    writes.push(arg);
-    if (writes.length > 1) return route.fulfill({ status: 201, json: arg });
-    await gate.promise;
+    if (arg.conversationId === conversationId) writes.push(arg);
+    if (arg.conversationId === conversationId && writes.length === 1) {
+      await gate.promise;
+    } else if (arg.conversationId === pendingId && arg.title === prompt) {
+      await lateFailure.promise;
+    } else {
+      return route.fulfill({ status: 201, json: arg });
+    }
     await route.fulfill({ status: 500, json: { error: 'title save failed' } });
   });
 
   const home = page.locator('#pico-wb-home-input');
   const text = value => page.getByText(value, { exact: true });
+  const header = page.getByTestId('chat-title');
+  const sidebarTitle = id => page.getByTestId('sidebar-task-history').getByTestId('convo-item')
+    .filter({ has: page.locator('[id="conversation-menu-' + id + '"]') }).getByTestId('convo-title');
+  const titleError = text('对话标题没存上，已改回未命名，可点标题重新命名');
+  async function titleResponse(id, title, status, action) {
+    const [response] = await Promise.all([page.waitForResponse(isRenameSave), action()]);
+    assert.deepEqual(response.request().postDataJSON().arg, { conversationId: id, title });
+    assert.equal(response.status(), status);
+    assert.equal(await response.finished(), null);
+    await page.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
+  async function checkTitles(id, title) {
+    assert.equal((await header.innerText()).trim(), title);
+    assert.equal((await sidebarTitle(id).innerText()).trim(), title);
+    assert.equal(await titleError.count(), 0);
+  }
   const button = name => page.getByRole('button', { name, exact: true });
   const stored = field => page.evaluate(key => localStorage.getItem(key), 'pico:project' + field + ':' + pid);
   // 每次只拒绝目标键的第一次写入。等上一条提示消失，免得误认成下一次的提示。
@@ -271,9 +294,6 @@ export async function checkFailpaths(page, base, capture, errors) {
       assert.equal((await bubble.innerText()).trim(), description);
     },
     async titleSave(row) {
-      const header = page.getByTestId('chat-title');
-      const sidebarTitle = id => page.getByTestId('sidebar-task-history').getByTestId('convo-item')
-        .filter({ has: page.locator('[id="conversation-menu-' + id + '"]') }).getByTestId('convo-title');
       const side = sidebarTitle(conversationId);
       row.step = 'optimistic';
       await header.and(text(prompt)).waitFor();
@@ -281,7 +301,7 @@ export async function checkFailpaths(page, base, capture, errors) {
       row.step = 'rollback';
       await expectFailedLoads(page, errors, update, 500, async () => {
         gate.resolve();
-        await text('对话标题没存上，已改回未命名，可点标题重新命名').waitFor();
+        await titleError.waitFor();
       });
       assert.deepEqual(writes, [{ conversationId, title: prompt }]);
       await header.and(text('未命名')).waitFor();
@@ -314,7 +334,38 @@ export async function checkFailpaths(page, base, capture, errors) {
       assert.equal(await draft.inputValue(), '未命名');
       await draft.press('Escape');
     },
-  }, capture, () => gate.resolve(), errors);
+    async titlePendingRename(row) {
+      await gotoRetry(page, base + '/c/new');
+      await home.waitFor();
+      row.step = 'pending';
+      const [first] = await Promise.all([page.waitForRequest(update), send(pendingId, description)]);
+      assert.deepEqual(first.postDataJSON().arg, { conversationId: pendingId, title: prompt });
+      await sidebarTitle(pendingId).and(text(prompt)).waitFor();
+      await header.and(text(prompt)).click();
+      const draft = page.getByTestId('chat-title-input');
+      const manual = '三班人工改名';
+      await draft.fill(manual);
+      await titleResponse(pendingId, manual, 201, () => draft.press('Enter'));
+      await header.and(text(manual)).waitFor();
+      await sidebarTitle(pendingId).and(text(manual)).waitFor();
+      row.step = 'late-failure';
+      await expectFailedLoads(page, errors, update, 500, () =>
+        titleResponse(pendingId, prompt, 500, () => lateFailure.resolve()));
+      await checkTitles(pendingId, manual);
+    },
+    async titleSuccess(row) {
+      await gotoRetry(page, base + '/c/new');
+      await home.waitFor();
+      const id = randomUUID();
+      row.step = 'write';
+      await titleResponse(id, prompt, 201, () => send(id, description));
+      row.step = 'saved';
+      await checkTitles(id, prompt);
+    },
+  }, capture, () => {
+    gate.resolve();
+    lateFailure.resolve();
+  }, errors);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

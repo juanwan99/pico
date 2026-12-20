@@ -56,11 +56,12 @@ function Conversation({
   const containerRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (editableTitle !== previousTitle.current) {
-      setTitleInput(editableTitle);
+    const original = previousTitle.current;
+    if (editableTitle !== original) {
+      setTitleInput((draft) => (!renaming || draft === original ? editableTitle : draft));
       previousTitle.current = editableTitle;
     }
-  }, [editableTitle]);
+  }, [editableTitle, renaming]);
 
   const isActiveConvo = useMemo(() => {
     if (conversationId === Constants.NEW_CONVO) {

@@ -188,6 +188,26 @@ describe('first-turn title write-back', () => {
     expect(screen.getByRole('textbox')).toHaveValue('未命名');
   });
 
+  it.each([
+    ['三班新草稿', '三班新草稿'],
+    ['写课时计划', ''],
+  ])('syncs a failed first title only if the sidebar draft %s is untouched', async (draft, expected) => {
+    let fail!: (error: Error) => void;
+    jest.spyOn(request, 'post').mockImplementation(
+      () => new Promise((_resolve, reject) => (fail = reject)),
+    );
+    const { state, show } = await runCreated();
+    show(state.conversation);
+    fireEvent.doubleClick(screen.getByTestId('convo-title'));
+    const input = screen.getByRole('textbox');
+    expect(input).toHaveValue('写课时计划');
+    fireEvent.change(input, { target: { value: draft } });
+    await act(async () => fail(new Error('502 Bad Gateway')));
+    show(state.conversation);
+    expect(screen.getByTestId('chat-title')).toHaveTextContent('未命名');
+    expect(screen.getByRole('textbox')).toHaveValue(expected);
+  });
+
   it('stays unnamed when the early write fails before created', async () => {
     const post = jest.spyOn(request, 'post').mockRejectedValue(new Error('502 Bad Gateway'));
     const { state, sidebarTitle, cachedTitle } = await runCreated({ early: true });

@@ -127,17 +127,28 @@ const chat = `
       history.replaceState({}, '', '/c/' + conversationId);
       menu.id = 'conversation-menu-' + conversationId;
       header.textContent = side.textContent = title;
+      let saved = title;
+      header.onclick = () => { draft.hidden = false; draft.value = saved; };
+      draft.onkeydown = async e => {
+        if (e.key === 'Enter') {
+          const res = await post('/api/convos/update', {arg:{conversationId, title:draft.value}});
+          saved = header.textContent = side.textContent = (await res.json()).title;
+        }
+        if (e.key === 'Enter' || e.key === 'Escape') draft.hidden = true;
+      };
       post('/api/convos/update', {arg:{conversationId, title}}).then(r => {
-        if (r.status !== 500) return;
+        if (r.ok) {
+          if (broken) side.textContent = 'New Chat';
+          return;
+        }
+        if (saved !== title && !broken) return;
         toast.textContent = '对话标题没存上，已改回未命名，可点标题重新命名';
         header.textContent = side.textContent = '未命名';
-        let saved = broken ? '未命名' : '';
+        saved = broken ? '未命名' : '';
         toggle.onclick = () => {
           banner.hidden = false;
           banner.textContent = saved || task.title;
         };
-        header.onclick = () => { draft.hidden = false; draft.value = saved; };
-        draft.onkeydown = e => { if (e.key === 'Escape') draft.hidden = true; };
         document.getElementById('conversation-menu-' + conversationId).onclick = () => rename.hidden = false;
         rename.onclick = () => { sidebarDraft.hidden = false; sidebarDraft.value = saved; };
         sidebarDraft.onkeydown = async e => {
@@ -182,9 +193,11 @@ for (const broken of [false, true]) {
     assert.deepEqual(report.checks.map(row => row.name), [
       'noteWrite', 'detailRetry', 'instructionWrite', 'planWrite', 'folderWrite', 'storageRead',
       'nullBinding', 'invalidBinding', 'validBinding', 'longError', 'objectError', 'titleSave',
+      'titlePendingRename', 'titleSuccess',
     ]);
     for (const row of report.checks) assert.equal(row.status, broken ? 'FAIL' : 'PASS', JSON.stringify(row));
-    if (broken) assert.equal(report.checks.at(-1).step, 'task-title');
+    if (broken) assert.deepEqual(report.checks.slice(-3).map(row => row.step),
+      ['task-title', 'late-failure', 'saved']);
     assert.equal(report.exitCode, Number(broken));
   });
 }
