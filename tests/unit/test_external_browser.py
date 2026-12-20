@@ -15,6 +15,7 @@ from sandbox_worker.external_browser import (
     high_risk_submit,
     validate_external_url,
 )
+from sandbox_worker.external_browser_session import _WATCH_JS
 
 
 class FakeDialog:
@@ -190,7 +191,7 @@ class FakePage:
     async def evaluate(self, script: str, arg: Any = None) -> Any:
         if "type=password" in script or 'type="password"' in script:
             return list(self.passwords)
-        if "__picoExtWatch" in script:
+        if _WATCH_JS in script:
             if arg is None:
                 self.internal_depth = 0
             else:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import re
 from collections.abc import Callable
 from typing import Any
@@ -30,7 +29,6 @@ __all__ = [
     "high_risk_submit", "validate_external_url",
 ]
 
-logger = logging.getLogger(__name__)
 _NAV: dict[str, Any] = {"wait_until": "domcontentloaded", "timeout": 30_000}
 _INFO_KEYS = ("text", "value", "aria_label", "title", "label", "name")
 _RISK_RE = re.compile(
@@ -91,7 +89,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
             self._target = (frame, self._nav[page])
     async def _control(self, loc, epoch, page, *, activate=True):
         try:
-            raw = await loc.evaluate(_js.EL_JS, timeout=5_000)
+            raw = await asyncio.wait_for(loc.evaluate(_js.EL_JS), 5.0)
             if activate and (role := raw.get("action")):
                 raw["risk"] = await loc.and_(page.get_by_role(role, name=_RISK_RE)).count()
         except Exception as exc:
@@ -102,7 +100,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
             raise self._wait_human(step)
         return raw
     async def _run(self, coro: Any, page: Any = None, err: str = "", sec: Any = None,
-                   *, key="", control=None, opening=None, frame=None) -> Any:
+                   *, key="", control=None, opening=None, frame=None, field=None) -> Any:
         epoch, started = self._interrupt, False
         async def dispatch():
             nonlocal started
@@ -126,8 +124,8 @@ class ExternalBrowserPage(ExternalBrowserSession):
                     risk = high_risk_control if main in {"space", " "} else high_risk_submit
                     if step := risk(info):
                         raise self._wait_human(step)
-            elif control:
-                await self._control(control, epoch, page)
+            elif control or field:
+                await self._control(control or field, epoch, page, activate=bool(control))
             started = True
             return await coro
         # Navigation events must see this action's target as soon as it is in flight.
@@ -185,11 +183,19 @@ class ExternalBrowserPage(ExternalBrowserSession):
         return page, loc, raw, frame
     async def _sel(self, loc: Any, val: Any) -> None:
         vals = [str(v) for v in (val if isinstance(val, list) else [val])]
+        page, epoch = self._page, self._interrupt
+        element = await loc.element_handle(timeout=5_000)
         try:
-            await loc.select_option(vals, timeout=5_000)
-        except _pw.Error as exc:
-            logger.debug("select_option by value failed, retrying label: %s", exc)
-            await loc.select_option(label=vals, timeout=5_000)
+            frame = await element.owner_frame()
+            await frame.wait_for_function(
+                """([e, values]) => e.matches(':enabled') && values.every(v => [...e.options]
+                    .some(o => o.matches(':enabled') && (o.value === v || o.label === v)))""",
+                arg=[element, vals], timeout=5_000)
+            await self._control(element, epoch, page, activate=False)
+            await self._verify_stamp(page, True)
+            await element.select_option(vals, timeout=5_000)
+        finally:
+            await element.dispose()
 
     async def tabs(self, action: str = "list", index: int = 0) -> list[dict[str, Any]]:
         self._guard()
@@ -256,7 +262,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
                 self._dispatch_gate(epoch, page, {"frame_url": origin})
                 await page.keyboard.type(char)
         op = type_chars() if slowly else t.fill(text, timeout=5_000)
-        await self._run(op, page, "无法输入文字", [text], frame=frame)
+        await self._run(op, page, "无法输入文字", [text], frame=frame, field=t)
         if submit:
             await self._run(t.press("Enter", timeout=5_000), page, "无法输入文字", [text],
                             key="Enter", control=t)
@@ -285,7 +291,8 @@ class ExternalBrowserPage(ExternalBrowserSession):
                     (self._pws if kind == "password" else self._typed).append(txt)
                     coro, sec = loc.fill(txt, timeout=5_000), [txt]
                 await self._run(coro, page, "填写失败", sec,
-                                control=loc if chk else None, frame=frame)
+                                control=loc if chk else None, frame=frame,
+                                field=None if tag == "select" else loc)
                 done.append(ref)
             except ToolError as exc:
                 msg = f"第 {idx + 1} 格（{ref}）停止，前 {len(done)} 格已完成：{exc.message}"
@@ -348,7 +355,8 @@ class ExternalBrowserPage(ExternalBrowserSession):
                 await binding.evaluate("b => b.abort()")
                 await binding.dispose()
         chooser = await self._run(_pick(), page, "选文件失败", control=loc, frame=frame)
-        await self._run(chooser.set_files(payload, timeout=5_000), page, "传不上文件")
+        await self._run(chooser.set_files(payload, timeout=5_000), page, "传不上文件",
+                        frame=frame, field=chooser.element)
 
     async def page_file(self, files: list[tuple[str, str, bytes]]) -> dict[str, Any]:
         self._guard()
