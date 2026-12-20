@@ -1596,6 +1596,7 @@ export default function useResumableSSE(
       const errorData = toStartGenerationError(lastError)?.response?.data;
       errorHandler({
         data: getStreamStartFailureData(errorData),
+        startErrorObject: typeof errorData === 'object' ? errorData : undefined,
         submission: currentSubmission as EventSubmission,
       });
       setShowStopButton(false);

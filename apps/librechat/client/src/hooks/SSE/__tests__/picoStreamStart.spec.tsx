@@ -81,8 +81,17 @@ describe('Pico stream start failures', () => {
 
   const text = '{"message":"请求被拒绝"}';
   const marked = markStreamStartFailedMetadata({ source: 'server' });
+  const concurrent = { type: ViolationTypes.CONCURRENT, limit: 2, pendingRequests: 2, score: 1 };
 
   it.each([
+    {
+      denial: concurrent,
+      copy: 'Only 2 messages at a time. Please allow any other responses to complete before sending another message, or wait one minute.',
+    },
+    {
+      denial: { type: ViolationTypes.TOKEN_BALANCE, balance: 1, promptTokens: 30, tokenCost: 3 },
+      copy: '余额不足。余额：1。提示词用量：30。费用：3。',
+    },
     {
       denial: { type: ViolationTypes.MESSAGE_LIMIT, max: 12, windowInMinutes: 5, limiter: 'user' },
       copy: 'You hit the message limit. You have a cap of 12 messages per 5 minutes.',
@@ -121,6 +130,7 @@ describe('Pico stream start failures', () => {
   });
 
   it.each([
+    { data: concurrent, status: 429, expected: STREAM_START_FAILURE_TEXT },
     { data: { message: '请求被拒绝' }, expected: '请求被拒绝' },
     { data: { code: 503 }, expected: STREAM_START_FAILURE_TEXT },
     { data: 'event: error\ndata: {"text":"无法启动"}\n\n', expected: '无法启动' },
@@ -129,13 +139,13 @@ describe('Pico stream start failures', () => {
     { data: undefined, expected: STREAM_START_FAILURE_TEXT },
   ])(
     'writes the same start failure to messages and cache for $data',
-    async ({ data, expected }) => {
+    async ({ data, status, expected }) => {
       jest.useFakeTimers();
       const { submission, helpers, wrapper, checkMessages } = setup();
       const network = data === undefined;
       const failure = network
         ? Object.assign(new Error('No response'), { code: 'ERR_NETWORK' })
-        : { response: { data } };
+        : { response: { data, status } };
       const post = jest.spyOn(request, 'post').mockRejectedValue(failure);
       const { result } = renderHook(
         () => {
@@ -149,6 +159,9 @@ describe('Pico stream start failures', () => {
         await jest.advanceTimersByTimeAsync(3000);
       });
       expect(post).toHaveBeenCalledTimes(network ? 3 : 1);
+      const response = helpers.setMessages.mock.calls[0][0].at(-1);
+      const { container } = render(<ChatError text={response.text} />);
+      expect(container.textContent).toBe(expected);
       checkMessages(expected, markStreamStartFailedMetadata());
       expect(result.current).toBe(false);
     },

@@ -85,18 +85,19 @@ export function getStreamStartFailureText(errorData?: unknown): string {
 export const STREAM_START_FAILURE_TEXT = '这次回复没能开始。请再发一次；若持续，请刷新页面。';
 
 export function picoStreamStartFailureText(errorData?: unknown): string {
-  let payload = errorData;
-  if (typeof errorData === 'string') {
-    // LibreChat encodes a missing response as its standard connection error.
-    if (!errorData || errorData === ERROR_CONNECTION_TEXT) {
-      return STREAM_START_FAILURE_TEXT;
-    }
-    const first = errorData.trimStart()[0];
-    payload =
-      first === '{' || first === '['
-        ? parseErrorPayload(errorData)
-        : parseSSEErrorData(errorData) ?? errorData;
+  // A direct HTTP object has no embedded SSE denial, even if it has a known type.
+  if (typeof errorData !== 'string') {
+    return getSSEErrorText(errorData) ?? STREAM_START_FAILURE_TEXT;
   }
+  // LibreChat encodes a missing response as its standard connection error.
+  if (!errorData || errorData === ERROR_CONNECTION_TEXT) {
+    return STREAM_START_FAILURE_TEXT;
+  }
+  const first = errorData.trimStart()[0];
+  const payload =
+    first === '{' || first === '['
+      ? parseErrorPayload(errorData)
+      : parseSSEErrorData(errorData) ?? errorData;
   const text = getSSEErrorText(payload);
   if (text != null) {
     return text;

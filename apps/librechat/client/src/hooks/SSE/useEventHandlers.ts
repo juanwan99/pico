@@ -988,7 +988,15 @@ export default function useEventHandlers({
   );
 
   const errorHandler = useCallback(
-    ({ data, submission }: { data?: TResData; submission: EventSubmission }) => {
+    ({
+      data,
+      submission,
+      startErrorObject,
+    }: {
+      data?: TResData;
+      submission: EventSubmission;
+      startErrorObject?: object | null;
+    }) => {
       const { messages, userMessage, initialResponse } = submission;
       setCompleted((prev) => new Set(prev.add(initialResponse.messageId)));
 
@@ -997,7 +1005,7 @@ export default function useEventHandlers({
 
       const setErrorMessages = (convoId: string, errorMessage: TMessage) => {
         const response = hasStreamStartFailed(errorMessage)
-          ? { ...errorMessage, text: picoStreamStartFailureText(errorMessage.text) }
+          ? { ...errorMessage, text: picoStreamStartFailureText(startErrorObject ?? errorMessage.text) }
           : errorMessage;
         const finalMessages: TMessage[] = [...messages, userMessage, response];
         setMessages(finalMessages);
