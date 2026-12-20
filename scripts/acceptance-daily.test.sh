@@ -155,12 +155,11 @@ case "$*" in
     echo "hung before timeout $ACCEPT_PASSWORD_DRILL_T701"
     sleep 30 ;;
   *sigterm.mjs*)
+    trap '' TERM
+    echo $$ >"$HOME/sigpid"
     echo "sigterm mid-run $ACCEPT_PASSWORD_DRILL_T701"
     echo ready >"$HOME/sigready"
-    sleep 30 &
-    sp=$!
-    trap 'kill "$sp" 2>/dev/null || true; exit 143' TERM
-    wait "$sp" ;;
+    sleep 30 ;;
   *oom.mjs*) exit 137 ;;
 esac
 SH
@@ -268,7 +267,7 @@ check '反例：容器忽略 SIGTERM 卡死时硬杀、强清容器、保留脱�
 
 # 反例：外部向脚本发 SIGTERM（如 systemd TimeoutStartSec 到时），应立刻中断并落盘诊断与汇总、强清容器、放锁。
 reset_run
-rm -f "$tmp/waits" "$tmp/notes" "$tmp/calls" "$tmp/limits" "$tmp/rms" "$tmp/sigready"
+rm -f "$tmp/waits" "$tmp/notes" "$tmp/calls" "$tmp/limits" "$tmp/rms" "$tmp/sigready" "$tmp/sigpid"
 mkfifo "$tmp/sigready"
 printf '%b' "sig · #1886 · node sigterm.mjs\n$ok" >scripts/acceptance-daily.txt
 echo live >apps/librechat/client/src/probe
@@ -280,21 +279,23 @@ sig_start=$SECONDS
 bash scripts/acceptance-daily.sh >"$tmp/log" 2>&1 &
 acc_pid=$!
 read -r -t 5 _ <"$tmp/sigready"
+sig_child=$(cat "$tmp/sigpid")
 kill -TERM "$acc_pid"
 rc=0
 wait "$acc_pid" || rc=$?
 sig_elapsed=$((SECONDS - sig_start))
 out=$(echo "$ACCEPT_OUT_ROOT"/20*-daily)
 report=$out/summary.txt
-check '反例：外部 SIGTERM 立即中断、强清容器、保留脱敏诊断、落汇总并放锁' '
+check '反例：外部 SIGTERM 立即中断、强杀忽略 TERM 的子进程组、强清容器、保留脱敏诊断、落汇总并放锁' '
   [[ $rc == 143 && $sig_elapsed -lt 5 ]] &&
+  ! kill -0 "$sig_child" 2>/dev/null &&
   grep -q "^rm -f pico-acc-" "$tmp/rms" &&
   grep -Fq "sigterm mid-run [REDACTED]" "$out/sig/failure.txt" &&
   ! grep -Fq "offlinepassword" "$out/sig/failure.txt" &&
   grep -Fxq "没跑到 sig · #1886 · 收到中止信号" "$report" &&
   tail -1 "$report" | grep -q "^acceptance 0/2 FAIL" &&
   flock -n "$PICO_ACCEPT_LOCK" true'
-rm -f "$tmp/sigready"
+rm -f "$tmp/sigready" "$tmp/sigpid"
 for lock in "$PICO_DEPLOY_LOCK" "$PICO_ACCEPT_LOCK"; do
   reset_run
   exec 8>>"$lock"

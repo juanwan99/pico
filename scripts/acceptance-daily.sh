@@ -50,17 +50,24 @@ interrupted=0
 summarized=0
 cleanup() {
   if [[ -n $active_pid ]]; then
-    kill -TERM "$active_pid" 2>/dev/null || true
+    kill -TERM -- "-$active_pid" "$active_pid" 2>/dev/null || true
   fi
   if [[ -n $active_cname ]]; then
     docker rm -f "$active_cname" >/dev/null 2>&1 || true
-    active_cname=
   fi
   if [[ -n $active_pid ]]; then
-    kill -KILL "$active_pid" 2>/dev/null || true
-    wait "$active_pid" 2>/dev/null || true
+    if kill -0 "$active_pid" 2>/dev/null || kill -0 -- "-$active_pid" 2>/dev/null; then
+      kill -KILL -- "-$active_pid" "$active_pid" 2>/dev/null || true
+      wait "$active_pid" 2>/dev/null || true
+      if [[ -n $active_cname ]]; then
+        docker rm -f "$active_cname" >/dev/null 2>&1 || true
+      fi
+    else
+      wait "$active_pid" 2>/dev/null || true
+    fi
     active_pid=
   fi
+  active_cname=
   if [[ -n $active_raw ]]; then
     if [[ -n $active_name && -d "$out/$active_name" && -f $active_raw ]]; then
       failure_summary <"$active_raw" >"$out/$active_name/failure.txt" || true
