@@ -1,6 +1,6 @@
 # pico 备份（pico#1270、#1735）
 
-**外传暂停期间只启用本地三组单元。** 每天 02:10（主机时区）在 ECS 上打包，最近 3 份完整备份留在本机。每小时巡检，北京时间周日 23:00 恢复演练。本地备份和源数据同机，不能覆盖整机或整盘丢失。原 Google Drive 外传三组保持停用。
+**外传暂停期间只启用本地三组单元。** 每天 02:10（主机时区）在 ECS 上打包，最近 3 份完整备份留在本机。每小时巡检，北京时间周一 03:30 恢复演练。本地备份和源数据同机，不能覆盖整机或整盘丢失。原 Google Drive 外传三组保持停用。
 
 ## 暂停期间的本地日备
 
@@ -59,9 +59,9 @@ pgrep -cx rclone  # 应为 0
 
 ## 恢复演练
 
-- `drill` 和 `drill-local` 默认只在北京时间 22:00 至次日 06:00 前启动。两组定时器均定在北京时间周日 23:00，白天补跑会被拒绝，等下周再跑。
+- `drill` 和 `drill-local` 默认只在北京时间 22:00 至次日 06:00 前启动。两组定时器均定在北京时间周一 03:30，白天补跑会被拒绝，等下周再跑。
 - 北京时间 06:00（含）至 22:00（不含）启动会记日志并以非零码退出，不写演练状态、不发告警。显式加 `--allow-daytime` 可放行并记日志，可与 `--corrupt` 同用。
-- MongoDB 和 Meilisearch 演练容器各限 `PICO_BACKUP_DRILL_CPUS`（默认 1 核），工作目录所在整盘的读、写速率各限 `PICO_BACKUP_DRILL_IO_BPS`（默认 `40mb`）。无法解析整盘时演练失败，Meilisearch 导入最多等 90 分钟。
+- MongoDB 和 Meilisearch 演练容器各限 `PICO_BACKUP_DRILL_CPUS`（默认 1 核）、`PICO_BACKUP_DRILL_MEMORY`（默认 `1g`，同步设 `--memory-swap`）与 `PICO_BACKUP_DRILL_BLKIO_WEIGHT`（默认 `100`）；对 `/` 与工作目录所在整盘（同盘去重）均限读、写速率 `PICO_BACKUP_DRILL_IO_BPS`（默认 `15mb`）及读、写 IOPS `PICO_BACKUP_DRILL_IO_IOPS`（默认 `150`）。Meilisearch 导入同时限 `--max-indexing-memory`（`PICO_BACKUP_DRILL_MEILI_INDEX_MEMORY`，默认 `512Mb`）和 `--max-indexing-threads`（`PICO_BACKUP_DRILL_MEILI_INDEX_THREADS`，默认 `1`），最多等 90 分钟。任一盘无法解析整盘时演练失败；中途收到 `SIGINT`/`SIGTERM` 时先停止并删除演练容器再清理本轮目录。
 
 `bash scripts/backup-pico.sh drill`：拉带 `COMPLETE` 的最新一份（还在传、或传到一半被杀的目录没有标记，不挑；pico#1376），进临时容器恢复（`--network none`，不碰现网）。任何一项不过就失败、写 `~/logs/pico-backup-drill-status.json` 并发信，只有全过才打 `DRILL_OK`。`drill --corrupt` 故意改坏一个字节，用来证明坏包会在 sha256 这一步被拦下。它只检验演练本身：坏包被拦下就打 `CORRUPT_CAUGHT` 并以 0 退出，不写正式的演练状态、不发信，免得巡检把这次故意的失败当成真失败报警。只有坏包一路过了所有检查（`CORRUPT_MISSED`），才写 FAIL 并发信。逐项检查：
 - sha256 全部对上；
