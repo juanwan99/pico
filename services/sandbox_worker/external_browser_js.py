@@ -16,7 +16,7 @@ EL_JS = """(e, focused = false) => {
       'figure', 'caption', 'term', 'definition', 'directory', 'feed', 'comment',
       'code', 'emphasis', 'strong', 'time', 'mark', 'deletion', 'insertion',
       'subscript', 'superscript', 'img', 'math', 'tabpanel', 'dialog', 'alertdialog',
-      'status', 'alert', 'log', 'tooltip',
+      'status', 'alert', 'log', 'marquee', 'timer', 'tooltip',
     ]),
     inControl = node => {
       if (node.isContentEditable) return true;

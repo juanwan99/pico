@@ -1321,7 +1321,7 @@ async def test_cdp_review_focused_prose(controlled_browser):
     "article", "section", "main", "h1", "p", "div", "span", "a",
     *[f"div role={role}" for role in (
         "list", "listitem", "table", "cell", "row", "rowgroup", "figure", "article",
-        "document", "main", "caption", "form", "search", "status", "dialog",
+        "document", "main", "caption", "form", "search", "status", "dialog", "marquee", "timer",
     )],
 ])
 async def test_cdp_b18_enter_on_prose(controlled_browser, element):
