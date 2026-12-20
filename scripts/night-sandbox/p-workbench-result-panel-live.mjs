@@ -64,7 +64,15 @@ export async function checkResultPanel(page, base, token, capture, errors) {
     row.step = 'newChat';
     await clear();
     row.step = 'send';
-    const id = await send(text);
+    const artifact = row.name === 'artifact';
+    // usePicoChatViewState 先看本轮消息。暂缓账本读取，避免文件或沙箱会话代替意图展开。
+    const ledger = /\/api\/pico\/v1\/((tasks|artifacts)\?conversation_id=|runs\/[^/]+\/events$)/;
+    const render = { timeout: 2000 };
+    const intent = !artifact && panel.waitFor(render).then(() => null, error => error);
+    const hold = route => intent.then(() => route.fallback());
+    if (!artifact) await page.route(ledger, hold);
+    const [id, intentError] = await Promise.all([send(text), intent])
+      .finally(() => !artifact && page.unroute(ledger, hold));
     row.step = 'active';
     // 意图可在账本绑定前打开，此时停止按钮虽已出现，还没有可取消的任务。
     const active = bar.getByTestId('task-process-hint').filter({ hasText: /^云端继续中/ })
@@ -73,17 +81,17 @@ export async function checkResultPanel(page, base, token, capture, errors) {
     await active.or(ended).first().waitFor();
     assert.ok(await active.isVisible());
     row.step = 'autoOpen';
-    const artifact = row.name === 'artifact';
     let files;
     try {
+      if (intentError) throw intentError;
       if (artifact) await file.or(panel).or(ended).first().waitFor();
-      // 只给界面渲染留时间，展开就停，不等模型跑完。
-      await panel.waitFor({ timeout: 2000 });
+      await panel.waitFor(render);
       files = reads.get(filesUrl + id);
       if (artifact) assert.ok(await file.isVisible());
       row.step = 'stop';
     } finally {
       const stop = bar.getByTestId('task-stop-button');
+      assert.ok(await active.isVisible());
       assert.ok(await stop.isVisible());
       await stop.click();
       await bar.getByText(/^已停止/).waitFor();
@@ -124,7 +132,7 @@ export async function checkResultPanel(page, base, token, capture, errors) {
         assert.ok(await toggle.isVisible());
       });
     },
-    artifact: autoOpen('请先生成可下载的通知.txt，内容只有“明天上午九点开会”，生成文件后再分五点说明会前准备。'),
+    artifact: autoOpen('请先用 generate_html_document 生成可下载的通知.html，内容只有“明天上午九点开会”，生成文件后再分五点说明会前准备。'),
     website: autoOpen('打开 https://example.com/'),
     office: autoOpen('打开文档'),
   }, capture, prepareCleanup(page, base, token, created), errors);

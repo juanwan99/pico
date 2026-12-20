@@ -22,12 +22,12 @@ test('登录前拒绝非演练校和非演练账号', () => {
 
 async function exercise(t, fault) {
   const { checkResultPanel } = await import(entry);
-  const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
-  browser ??= loadPlaywright().chromium.launch({ executablePath });
+  browser ??= loadPlaywright().chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
   const page = await (await browser).newPage();
   t.after(() => page.close());
   page.setDefaultTimeout(1500);
   const sent = [], deleted = [];
+  const events = [{ type: 'sandbox.session', payload: { session_id: 'sbox_browser1' } }];
   const ok = data => ({ ok: () => true, json: async () => data });
   t.mock.method(page.request, 'post', async () => ({ ...ok(), text: async () => '{"token":"new"}' }));
   t.mock.method(page.request, 'get', async () => ok({ active: false }));
@@ -42,17 +42,17 @@ async function exercise(t, fault) {
     if (url.pathname === '/api/agents/chat') {
       const { text } = req.postDataJSON();
       const id = detectOpenWebsiteIntent(text) ? 'website' : detectOpenOfficeIntent(text) ? 'office'
-        : text.includes('.txt') ? 'artifact' : 'plain';
+        : /\.txt|\.html/.test(text) ? 'artifact' : 'plain';
       sent.push(id);
       return route.fulfill({ json: { conversationId: id } });
     }
     if (url.pathname === '/api/messages/plain') return route.fulfill({ json: [{ messageId: 'reply' }] });
+    if (url.pathname === '/api/pico/v1/runs/run/events') return route.fulfill({ json: { events } });
     if (url.pathname === '/api/pico/v1/artifacts') {
       const artifacts = [{ id: 'summary', kind: 'doc', title: '回复摘要' }];
       const id = url.searchParams.get('conversation_id');
-      if (id === 'artifact' ? fault !== 'summaryOnly' : fault === 'hiddenFile') {
-        artifacts.push({ id: 'file', run_id: 'run', title: '通知.txt', kind: 'text' });
-      }
+      const deliver = id === 'artifact' ? fault !== 'summaryOnly' : id === 'office' && fault === 'officeLedger';
+      if (deliver || fault === 'hiddenFile') artifacts.push({ id: 'file', run_id: 'run', title: '通知.html', kind: 'html' });
       return route.fulfill({ json: { artifacts } });
     }
     return route.abort();
@@ -87,8 +87,9 @@ async function exercise(t, fault) {
         const res = await fetch('/api/agents/chat', { method: 'POST', body: JSON.stringify({ clientRequestId: text, text }) });
         const { conversationId: id } = await res.json();
         history.pushState({}, '', '/c/' + id);
-        await fetch('/api/pico/v1/artifacts?conversation_id=' + id);
+        const read = path => fetch('/api/pico/v1/' + path).then(res => res.json());
         if (id === 'plain') {
+          await read('artifacts?conversation_id=' + id);
           document.querySelector('nav').innerHTML = '<div data-testid="convo-item"><button id="conversation-menu-plain"></button>' +
             '<button data-testid="convo-title">收到</button></div>';
           document.querySelector('[data-testid=convo-title]').onclick = async () => {
@@ -98,22 +99,26 @@ async function exercise(t, fault) {
           };
           return plain(false);
         }
+        const ledgerOnly = fault === id + 'Ledger';
         main.innerHTML = bar('<span data-testid="task-process-hint">正在检索或作答</span>' +
           '<button data-testid="task-stop-button">停止任务</button>') +
-          (id !== 'artifact' && fault !== id ? panel : toggle);
+          (id !== 'artifact' && fault !== id && !ledgerOnly ? panel : toggle);
         const hint = main.querySelector('span');
         main.querySelector('[data-testid=task-stop-button]').onclick = () => {
           window.stops.push([id, hint.innerText]);
-          hint.parentElement.innerHTML = fault === 'notStopped' && id === 'office'
-            ? '<span>已完成</span>' : '<span>已停止</span>';
+          hint.parentElement.textContent = fault === 'notStopped' && id === 'office' ? '已完成' : '已停止';
         };
-        requestAnimationFrame(() => {
-          hint.textContent = '云端继续中';
-          if (id === 'artifact') {
-            if (fault !== 'missingFile') main.insertAdjacentHTML('beforeend', file);
-            if (fault !== id) main.querySelector('[data-testid=result-panel-toggle]').outerHTML = panel;
-          }
-        });
+        // 工作区输出随终态入账，直接生成的 HTML 在任务中就能看到。
+        const late = id === 'artifact' && (fault === 'lateFile' || !text.includes('generate_html_document'));
+        if (late) hint.textContent = '云端继续中';
+        const { artifacts } = await read('artifacts?conversation_id=' + id);
+        if (late) hint.parentElement.textContent = '已完成';
+        else hint.textContent = '云端继续中';
+        if (id === 'artifact' && fault !== 'missingFile') main.insertAdjacentHTML('beforeend', file);
+        const session = ledgerOnly && id === 'website' && (await read('runs/run/events')).events.length;
+        if (id === 'artifact' ? fault !== id : ledgerOnly && (session || artifacts.length > 1)) {
+          main.querySelector('[data-testid=result-panel-toggle]').outerHTML = panel;
+        }
       };
     };
     document.body.insertAdjacentHTML('beforeend',
@@ -124,8 +129,8 @@ async function exercise(t, fault) {
   const report = await checkResultPanel(page, base, 'token', async () => {});
   assert.equal(report.cleanup, 'PASS');
   assert.deepEqual(deleted.sort(), sent.sort());
-  const stops = await page.evaluate(() => window.stops);
-  assert.deepEqual(stops, ['artifact', 'website', 'office'].map(id => [id, '云端继续中']));
+  const active = fault === 'lateFile' ? ['website', 'office'] : ['artifact', 'website', 'office'];
+  assert.deepEqual(await page.evaluate(() => window.stops), active.map(id => [id, '云端继续中']), JSON.stringify(report));
   return { report, sent };
 }
 
@@ -141,6 +146,7 @@ for (const [fault, name] of [
   ['home', 'reset'], ['reset', 'reset'], ['missingFile', 'artifact'],
   ['hiddenFile', 'plain'], ['summaryOnly', 'artifact'], ['notStopped', 'office'],
   ['artifact', 'artifact'], ['website', 'website'], ['office', 'office'],
+  ['lateFile', 'artifact'], ['websiteLedger', 'website'], ['officeLedger', 'office'],
 ]) {
   test('必须 FAIL 并清理本次会话 · ' + fault, async t => {
     const { report } = await exercise(t, fault);
