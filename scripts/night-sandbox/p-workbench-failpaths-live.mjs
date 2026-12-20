@@ -41,35 +41,29 @@ export async function checkFailpaths(page, base, capture, errors) {
   const conversationId = randomUUID();
   const prompt = '帮我整理备课计划';
   const description = '上游拒绝了这次请求';
-  const raw = JSON.stringify({ error: { message: description } });
+  const instruction = '先给结论，再列风险';
   const update = base + '/api/convos/update';
   const writes = [];
-  let starts = 0;
+  const submissions = [];
+  let activeId;
   await page.route(url => url.origin === base && /^\/api\/agents\/chat(?:\/[^/]+)?$/.test(url.pathname), route => {
     if (route.request().method() !== 'POST') return route.fallback();
-    starts++;
-    return route.fulfill({ json: { streamId: conversationId, conversationId } });
+    submissions.push(route.request().postDataJSON().text);
+    return route.fulfill({ json: { streamId: activeId, conversationId: activeId } });
   });
-  await page.route(base + '/api/messages/' + conversationId, json([]));
   // 正式会话先读到空列表时，绑定完成前还会查这次发送的草稿。
   const emptyTasks = id => page.route(taskList + '?conversation_id=' + encodeURIComponent(id), json({ tasks: [] }));
-  await emptyTasks(conversationId);
   await page.route(taskList + '/rebind-conversation', async route => {
     const { from_conversation_id, to_conversation_id } = route.request().postDataJSON();
-    if (to_conversation_id === conversationId) await emptyTasks(from_conversation_id);
+    if (to_conversation_id === activeId) await emptyTasks(from_conversation_id);
     return route.fulfill({ json: { updated: 0 } });
   });
-  await page.route(base + '/api/share/link/' + conversationId, json({ conversationId, success: false }));
-  await page.route(url => url.pathname === '/api/agents/tools/calls' &&
-    url.searchParams.get('conversationId') === conversationId, json([]));
-  // created 之后才发 error，否则客户端会移除还没建好的侧栏会话。
-  await page.route(url => url.pathname === '/api/agents/chat/stream/' + conversationId, route =>
-    route.fulfill({ contentType: 'text/event-stream', body:
-      'event: message\ndata: ' + JSON.stringify({ created: true, message: { conversationId } }) + '\n\n' + errorStream(raw) }));
   // 先看到两处首句再让写回失败，防止初始的空标题蒙混过关。
   const gate = Promise.withResolvers();
   await page.route(update, async route => {
-    writes.push(route.request().postDataJSON().arg);
+    const { arg } = route.request().postDataJSON();
+    if (arg.conversationId !== conversationId) return route.fulfill({ status: 201, json: arg });
+    writes.push(arg);
     await gate.promise;
     await route.fulfill({ status: 500, json: { error: 'title save failed' } });
   });
@@ -77,22 +71,78 @@ export async function checkFailpaths(page, base, capture, errors) {
   const home = page.locator('#pico-wb-home-input');
   const text = value => page.getByText(value, { exact: true });
   const button = name => page.getByRole('button', { name, exact: true });
+  const stored = field => page.evaluate(key => localStorage.getItem(key), 'pico:project' + field + ':' + pid);
+  // 每次只拒绝目标键的第一次写入。等上一条提示消失，免得误认成下一次的提示。
+  async function retryWrite(field, submit, unchanged) {
+    const toast = text('没存上：浏览器存储写不进（可能已满或被禁用）');
+    await toast.waitFor({ state: 'hidden' });
+    await page.evaluate(target => {
+      const save = Storage.prototype.setItem;
+      Storage.prototype.setItem = function (key, value) {
+        if (key !== target) return save.call(this, key, value);
+        Storage.prototype.setItem = save;
+        throw new DOMException('quota', 'QuotaExceededError');
+      };
+    }, 'pico:project' + field + ':' + pid);
+    await submit.click();
+    await toast.waitFor();
+    assert.equal(await stored(field), null);
+    await unchanged();
+    await submit.click();
+    return stored(field);
+  }
+
+  const openProject = async () => {
+    await page.evaluate(id => sessionStorage.setItem('pico:activeProjectId', id), pid);
+    await gotoRetry(page, base + '/c/new?projectId=' + pid);
+    await page.locator('#project-landing-select').filter({ hasText: project.name }).waitFor();
+  };
+  const bubble = page.locator('.agent-turn [role="alert"]');
+  async function send(id, message) {
+    const before = submissions.length;
+    const raw = JSON.stringify({ error: { message } });
+    activeId = id;
+    await emptyTasks(id);
+    await page.route(base + '/api/messages/' + id, json([]));
+    await page.route(base + '/api/share/link/' + id, json({ conversationId: id, success: false }));
+    await page.route(url => url.pathname === '/api/agents/tools/calls' &&
+      url.searchParams.get('conversationId') === id, json([]));
+    // created 之后才发 error，否则客户端会移除还没建好的侧栏会话。
+    const created = JSON.stringify({ created: true, message: { conversationId: id } });
+    await page.route(url => url.pathname === '/api/agents/chat/stream/' + id, route =>
+      route.fulfill({ contentType: 'text/event-stream',
+        body: 'event: message\ndata: ' + created + '\n\n' + errorStream(raw) }));
+    await sendPrompt(page, prompt);
+    await bubble.waitFor();
+    assert.equal(submissions.length, before + 1);
+    return raw;
+  }
+  async function checkBinding(raw, lines) {
+    await page.evaluate(([id, value, rule]) => {
+      localStorage.setItem('pico:projectInstruction:' + id, rule);
+      localStorage.setItem('pico:projectBindings:' + id, value);
+    }, [pid, raw, instruction]);
+    await openProject();
+    await send(randomUUID(), description);
+    const sent = submissions.at(-1);
+    const head = '【项目上下文（可审计）】';
+    const expected = [head, '项目指令：' + instruction, ...lines,
+      '仅可使用本会话中已真实配置并授权的工具；不得根据以上名称臆造工具调用或访问能力。', prompt].join('\n');
+    assert.equal(sent.slice(sent.indexOf(head)), expected);
+  }
   return runChecks({
     async noteWrite() {
       await gotoRetry(page, base + '/projects/' + pid);
       const box = page.getByPlaceholder('发布与项目相关的留言');
+      const notes = page.getByTestId('workspace-note-item');
       await box.fill(prompt);
-      await page.evaluate(id => {
-        const save = Storage.prototype.setItem;
-        Storage.prototype.setItem = function (key, value) {
-          if (key === 'pico:projectNotes:' + id) throw new DOMException('quota', 'QuotaExceededError');
-          return save.call(this, key, value);
-        };
-      }, pid);
-      await button('发布').click();
-      await text('没存上：浏览器存储写不进（可能已满或被禁用）').waitFor();
-      assert.equal(await box.inputValue(), prompt);
-      assert.equal(await page.getByTestId('workspace-note-item').count(), 0);
+      const saved = await retryWrite('Notes', button('发布'), async () => {
+        assert.equal(await box.inputValue(), prompt);
+        assert.equal(await notes.count(), 0);
+      });
+      assert.equal(JSON.parse(saved)[0].text, prompt);
+      await notes.getByText(prompt, { exact: true }).waitFor();
+      assert.equal(await box.inputValue(), '');
     },
     async detailRetry(row) {
       await button('资产').click();
@@ -122,10 +172,39 @@ export async function checkFailpaths(page, base, capture, errors) {
         assert.equal(await notice.count(), 0);
       }
     },
+    async instructionWrite() {
+      const box = page.getByPlaceholder('例如：回答使用中文，优先生成表格…');
+      await box.fill(instruction);
+      const saved = await retryWrite('Instruction', button('保存指令'), async () => {
+        assert.equal(await box.inputValue(), instruction);
+      });
+      assert.equal(saved, instruction);
+    },
+    async planWrite() {
+      await button('计划').click();
+      const doing = page.getByTestId('plan-col-doing');
+      const pause = doing.getByRole('button', { name: '已暂停', exact: true });
+      const saved = await retryWrite('Plan', pause, async () => {
+        await doing.getByText('备课', { exact: true }).waitFor();
+      });
+      assert.deepEqual(JSON.parse(saved), { [projectChat]: 'paused' });
+      await page.getByTestId('plan-col-paused').getByText('备课', { exact: true }).waitFor();
+    },
+    async folderWrite() {
+      await button('资产').click();
+      await button('新建文件夹').click();
+      const box = page.getByPlaceholder('文件夹名称');
+      const folder = page.getByTestId('workspace-asset-row').getByText('教务归档', { exact: true });
+      await box.fill('教务归档');
+      const saved = await retryWrite('AssetFolders', button('创建'), async () => {
+        assert.equal(await box.inputValue(), '教务归档');
+        assert.equal(await folder.count(), 0);
+      });
+      assert.deepEqual(JSON.parse(saved), ['教务归档']);
+      await folder.waitFor();
+    },
     async storageRead(row) {
-      await page.evaluate(id => sessionStorage.setItem('pico:activeProjectId', id), pid);
-      await gotoRetry(page, base + '/c/new?projectId=' + pid);
-      await page.locator('#project-landing-select').filter({ hasText: project.name }).waitFor();
+      await openProject();
       await page.evaluate(id => {
         const read = Storage.prototype.getItem;
         Storage.prototype.getItem = function (key) {
@@ -142,17 +221,31 @@ export async function checkFailpaths(page, base, capture, errors) {
       ]);
       assert.match(row.alert, /浏览器存储读不出来.*没发出去/);
       assert.equal(await home.inputValue(), prompt);
-      assert.equal(starts, 0);
+      assert.equal(submissions.length, 0);
+    },
+    nullBinding: () => checkBinding('null', []),
+    invalidBinding: () => checkBinding('{bad', []),
+    validBinding: () => checkBinding(JSON.stringify({
+      expert: '研究分析', skill: '会议纪要', connector: 'MCP 通用',
+    }), [
+      '绑定专家：研究分析（仅作为角色与方法偏好，不授予额外权限）',
+      '绑定技能：会议纪要（仅作为任务方法提示，不代表已执行）',
+      '绑定连接器：MCP 通用（仅作为受限上下文；不得视为已连接、已授权或可调用工具）',
+    ]),
+    async longError() {
+      await gotoRetry(page, base + '/c/new');
+      await home.waitFor();
+      const long = description + '，请检查文件内容'.repeat(30);
+      const raw = await send(randomUUID(), long);
+      assert.ok(!(await page.locator('body').innerText()).includes(raw));
+      assert.equal((await bubble.innerText()).trim(), long.slice(0, 199) + '…');
     },
     async objectError() {
       await gotoRetry(page, base + '/c/new');
       await home.waitFor();
-      await sendPrompt(page, prompt);
-      const bubble = page.locator('.agent-turn [role="alert"]');
-      await bubble.waitFor();
-      assert.equal(starts, 1);
-      assert.equal((await bubble.innerText()).trim(), description);
+      const raw = await send(conversationId, description);
       assert.ok(!(await page.locator('body').innerText()).includes(raw));
+      assert.equal((await bubble.innerText()).trim(), description);
     },
     async titleSave(row) {
       const header = page.getByTestId('chat-title');
@@ -167,8 +260,8 @@ export async function checkFailpaths(page, base, capture, errors) {
         await text('对话标题没存上，已改回未命名，可点标题重新命名').waitFor();
       });
       assert.deepEqual(writes, [{ conversationId, title: prompt }]);
-      await header.and(text('新对话')).waitFor();
-      await side.and(text('New Chat')).waitFor();
+      await header.and(text('未命名')).waitFor();
+      await side.and(text('未命名')).waitFor();
     },
   }, capture, () => gate.resolve(), errors);
 }
