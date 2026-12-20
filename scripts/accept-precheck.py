@@ -14,15 +14,14 @@ from urllib import request as ureq
 
 SHA_RE, SCRIPT_RE = re.compile(r"^[0-9a-f]{40}$"), re.compile(r"[\w./-]+\.(?:sh|mjs|py)\b")
 CMD_SCRIPT_RE = re.compile(r"(?:^|[\s`\"'(])(?:bash|sh|python3?|node)\s+(?:-[^\s]+\s+)*([\w./-]+\.(?:sh|mjs|py))\b")
-HARD_BAD_RE = re.compile(r"不过|没过|未过|没通过|未通过|不通过|(?<!\b0\s)(?<!0)\bFAIL(?:ED)?\b|未执行|没跑|未跑|待跑|待补|待发版|待验证|待合入|离线|单测|临时栈|[1-9]\d*\s*失败|失败\s*[1-9]", re.IGNORECASE)
+HARD_BAD_RE = re.compile(r"不过|没过|未过|没通过|未通过|不通过|(?<!\b0\s)(?<!0)\bFAIL(?:ED)?\b|未执行|没跑|未跑|待跑|待补|待发版|待验证|待合入|离线|单测|临时栈|[1-9]\d*\s*失败|失败\s*[1-9]|\.test\.mjs\b|node\s+--test", re.IGNORECASE)
 MAIN_BAD_RE, PASS_RE = re.compile(r"失败|红"), re.compile(r"\bPASS\b|通过", re.IGNORECASE)
 UI_RE = re.compile(r"^apps/librechat/(?:client/(?:src/|index\.html$)|api/server/|packages/(?:client|data-provider|api)/src/)")
 TEST_RE = re.compile(r"(?:/__tests__/|\.(?:spec|test)\.[^/]+$|^apps/librechat/e2e/)")
 LIVE_RE, MOCK_RE = re.compile(r"^scripts/night-sandbox/(p-[^/]+)\.mjs$"), re.compile(r"^apps/librechat/e2e/specs/mock/([^/]+)\.spec\.ts$")
 
 
-class ReadError(RuntimeError):
-    """Metadata or running-version read/parse error."""
+class ReadError(RuntimeError): ...
 
 
 def git(repo: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -32,11 +31,15 @@ def git(repo: str, *args: str, check: bool = True) -> subprocess.CompletedProces
     return p
 
 
-def git_show(repo: str, spec: str, required: bool = False) -> str | None:
-    if not git(repo, "cat-file", "-e", spec, check=False).returncode:
-        return git(repo, "show", spec).stdout
+def git_has(repo: str, rev: str, path: str) -> bool:
+    return bool(git(repo, "ls-tree", "--name-only", rev, "--", path).stdout.strip())
+
+
+def git_show(repo: str, rev: str, path: str, required: bool = False) -> str | None:
+    if git_has(repo, rev, path):
+        return git(repo, "show", f"{rev}:{path}").stdout
     if required:
-        raise ReadError(f"缺少必需仓库文件：{spec}")
+        raise ReadError(f"缺少必需仓库文件：{rev[:12]}:{path}")
     return None
 
 
@@ -44,8 +47,7 @@ def is_anc(repo: str, anc: str, desc: str) -> bool:
     for sha in (anc, desc):
         if not SHA_RE.fullmatch(sha) or git(repo, "cat-file", "-e", f"{sha}^{{commit}}", check=False).returncode:
             raise ReadError(f"仓库缺少或非法提交：{sha[:12]!r}（请先 fetch）")
-    p = git(repo, "merge-base", "--is-ancestor", anc, desc, check=False)
-    if p.returncode in (0, 1):
+    if (p := git(repo, "merge-base", "--is-ancestor", anc, desc, check=False)).returncode in (0, 1):
         return p.returncode == 0
     raise ReadError(f"git merge-base 失败（rc={p.returncode}）：{p.stderr.strip()[-200:]}")
 
@@ -76,6 +78,23 @@ def read_tip() -> str:
     return sha
 
 
+def _ci_lines(blk: str) -> list[str]:
+    out, buf, base = [], [], None
+    for ln in [*re.sub(r"(?m)^[ \t]*#.*$", "", blk).splitlines(), ""]:
+        if base is not None and ln.strip() and len(ln) - len(ln.lstrip(" \t")) > base:
+            buf.append(ln.strip())
+            continue
+        if buf:
+            out.append(" ".join(buf))
+            buf.clear()
+        if not ln.strip():
+            continue
+        base = len(m.group(1)) if (m := re.match(r"^([ \t]*(?:-[ \t]+)?)run:[ \t]*>[+-]?[ \t]*$", ln)) else None
+        if base is None:
+            out.append(ln)
+    return re.sub(r"\\\n[ \t]*", " ", "\n".join(out)).splitlines()
+
+
 def required_ci_entries(ci_yaml: str) -> tuple[set[str], set[str]]:
     by_id, by_name, want, q = {}, {}, set(), ["product-ui-tests", "product-ui-librechat-shell"]
     for m in re.finditer(r"(?ms)^  ([\w-]+):\n.*?(?=^  [\w-]+:|\Z)", ci_yaml):
@@ -85,24 +104,21 @@ def required_ci_entries(ci_yaml: str) -> tuple[set[str], set[str]]:
     while q:
         if (blk := by_id.get(cur := q.pop()) or by_name.get(cur)) and blk not in want:
             want.add(blk)
-            if m := re.search(r"needs:\s*(?:\[([^\]]+)\]|((?:\n\s+-\s+[\w-]+)+))", blk):
-                q.extend(re.findall(r"[\w-]+", m.group(1) or m.group(2)))
-    clean = re.sub(r"(?m)^\s*#.*$", "", "\n".join(want))
-    specs = {re.sub(r"\.spec\.ts$", "", os.path.basename(tok)) for m in re.finditer(r"(?ms)playwright\s+test\b(.*?)(?=\n\s*(?:-\s|name:|working-directory:|env:|if:|uses:)|\Z)", clean) for tok in re.findall(r"[^\s'\"`]+", m.group(1)) if not tok.startswith("-") and tok not in {"npx", "playwright", "test"}}
-    return specs, set(re.findall(r"scripts/night-sandbox/(p-[\w.-]+\.mjs)\b", clean))
+            if m := re.search(r"(?m)^    needs:[ \t]*(?:\[([^\]]+)\]|((?:\n[ \t]+-[ \t]+[\w-]+)+)|['\"]?([\w-]+)['\"]?)[ \t]*(?:#.*)?$", blk):
+                q.extend(re.findall(r"[\w-]+", m.group(1) or m.group(2) or m.group(3)))
+    lines = [ln for blk in want for ln in _ci_lines(blk)]
+    scripts = set(re.findall(r"scripts/night-sandbox/(p-[\w.-]+\.mjs)\b", "\n".join(lines)))
+    specs = {re.sub(r"\.spec\.ts$", "", os.path.basename(t)) for line in lines for seg in re.split(r"&&|\|\||[;|]", line) if (m := re.search(r"\bplaywright\s+test\b(.*)$", seg)) for t in re.findall(r"[^\s'\"`]+", m.group(1)) if not t.startswith("-")}
+    return specs, scripts
 
 
 def comment_ok(cmts: list[tuple[float, str]], cut: float, needles: tuple[str, ...], e2e: bool = False) -> bool:
-    pats = [re.compile(rf"(?<![\w-]){re.escape(n)}(?![\w-])") for n in needles if n]
+    pats = [re.compile(rf"(?<![\w.-]){re.escape(n)}(?![\w.-])") for n in needles if n]
     for ts, body in cmts:
-        if ts < cut or "## 不过清单" in body or "不过 · " in body:
-            continue
-        for line in body.splitlines():
-            clean = re.sub(r"~~.*?~~", " ", line)
-            parts = re.split(r"→|->", clean, maxsplit=1)
-            if len(parts) == 2 and any(p.search(parts[0]) for p in pats) and (not e2e or "E2E" in parts[0]) and not HARD_BAD_RE.search(clean):
-                main_rhs = re.sub(r"[（(][^）)]*[）)]", " ", parts[1])
-                if PASS_RE.search(main_rhs) and not MAIN_BAD_RE.search(main_rhs):
+        if ts >= cut and "## 不过清单" not in body and "不过 · " not in body:
+            for line in body.splitlines():
+                parts = re.split(r"→|->", clean := re.sub(r"~~.*?~~", " ", line), maxsplit=1)
+                if len(parts) == 2 and any(p.search(parts[0]) for p in pats) and (not e2e or "E2E" in parts[0]) and not HARD_BAD_RE.search(clean) and PASS_RE.search(rhs := re.sub(r"[（(][^）)]*[）)]", " ", parts[1])) and not MAIN_BAD_RE.search(rhs):
                     return True
     return False
 
@@ -113,10 +129,7 @@ def daily_ok(repo: str, ddir: str | None, name: str, oid: str) -> bool:
             text = summary.read_text("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise ReadError(f"读取每日整跑汇总失败：{summary.name}（{exc}）") from exc
-        foot = re.search(r"(?m)^acceptance\s+\d+/\d+\s+(?:PASS|FAIL)\s+·\s+([0-9a-f]{40})\s*$", text)
-        if not foot or git(repo, "cat-file", "-e", f"{foot.group(1)}^{{commit}}", check=False).returncode or not is_anc(repo, oid, foot.group(1)):
-            continue
-        if m := re.search(rf"(?m)^(PASS|FAIL)\s+{re.escape(name)}\s+·", text):
+        if (foot := re.search(r"(?m)^acceptance\s+\d+/\d+\s+(?:PASS|FAIL)\s+·\s+([0-9a-f]{40})\s*$", text)) and not git(repo, "cat-file", "-e", f"{foot.group(1)}^{{commit}}", check=False).returncode and is_anc(repo, oid, foot.group(1)) and (m := re.search(rf"(?m)^(PASS|FAIL)\s+{re.escape(name)}\s+·", text)):
             return m.group(1) == "PASS"
     return False
 
@@ -128,7 +141,7 @@ def non_smoke_e2e(agents: str, body: str) -> list[str]:
         if h := re.match(r"(#{1,6})\s", line):
             depth = len(h.group(1)) if "E2E" in line else (None if depth and len(h.group(1)) <= depth else depth)
         is_e2e = bool(e2e_re.match(line))
-        if (depth is None and not is_e2e) or re.search(r"不命中|无需|免跑|不涉及|无（|禁止|不动|不改", line):
+        if (depth is None and not is_e2e) or re.search(r"不命中|无需|免跑|不涉及|无（", line) or (not is_e2e and re.search(r"禁止|不动|不改", line)):
             continue
         want.extend(sc for k, sc in reg.items() if sc not in want and (sc in line or re.search(rf"(?<![\w-]){re.escape(k)}(?![\w-])", line)))
         want.extend(b for hit in (SCRIPT_RE if is_e2e else CMD_SCRIPT_RE).findall(line) if (b := os.path.basename(hit)) != "e2e-smoke.sh" and not b.startswith("p-") and b not in want)
@@ -165,40 +178,33 @@ def run_precheck() -> int:
         for path in git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", "--root", "-M", "--diff-filter=AMRD", oid).stdout.splitlines():
             if UI_RE.match(path) and not TEST_RE.search(path):
                 ui_t.append((mts, oid))
-            if (ml := LIVE_RE.match(path)) and not path.endswith(".test.mjs") and git_show(repo, f"{head}:{path}") is not None and mts >= ch_live.get(ml.group(1), (-1.0, ""))[0]:
+            if (ml := LIVE_RE.match(path)) and not path.endswith(".test.mjs") and git_has(repo, head, path) and mts >= ch_live.get(ml.group(1), (-1.0, ""))[0]:
                 ch_live[ml.group(1)] = (mts, oid)
-            if (mm := MOCK_RE.match(path)) and git_show(repo, f"{head}:{path}") is not None:
+            if (mm := MOCK_RE.match(path)) and git_has(repo, head, path):
                 ch_mock.add(mm.group(1))
-    d_rows = [(p[0], set(re.findall(r"#(\d+)", p[1])), (m.group(1) if (m := re.search(r"scripts/night-sandbox/(p-[\w.-]+\.mjs)\b", p[2])) else "")) for raw in (git_show(repo, f"{head}:scripts/acceptance-daily.txt", required=True) or "").splitlines() if len(p := [x.strip() for x in raw.strip().split("·", 2)]) == 3 and not p[0].startswith("#")]
-    ci_specs, ci_scripts = required_ci_entries(git_show(repo, f"{head}:.github/workflows/ci.yml", required=True) or "")
-    d_names = {r[0] for r in d_rows}
     if not ui_t and not ch_live and not ch_mock:
         ok.append("本次未改界面源码或浏览器检查脚本，按适用范围免界面浏览器核验")
     else:
-        targets: dict[str, tuple[float, str, str]] = {}
+        d_rows = [(p[0], set(re.findall(r"#(\d+)", p[1])), (m.group(1) if (m := re.search(r"scripts/night-sandbox/(p-[\w.-]+\.mjs)\b", p[2])) else "")) for raw in (git_show(repo, head, "scripts/acceptance-daily.txt") or "").splitlines() if len(p := [x.strip() for x in raw.strip().split("·", 2)]) == 3 and not p[0].startswith("#")]
+        ci_specs, ci_scripts = required_ci_entries(git_show(repo, head, ".github/workflows/ci.yml", required=True) or "")
+        d_names, targets = {r[0] for r in d_rows}, {}
         for spec in sorted(ch_mock):
             (ok if spec in ci_specs else miss).append(f"mock 浏览器检查 {spec}.spec.ts {'已接入' if spec in ci_specs else '未接入'}必过 CI")
         for name, (mts, oid) in ch_live.items():
             sc = f"{name}.mjs"
-            if sc in ci_scripts:
-                ok.append(f"浏览器检查 {sc} 已接入必过 CI")
-            elif name in d_names:
-                targets[name] = (mts, oid, sc)
-            else:
-                miss.append(f"浏览器检查 {sc} 未登记在 scripts/acceptance-daily.txt 或必过 CI")
+            (ok.append(f"浏览器检查 {sc} 已接入必过 CI") if sc in ci_scripts else targets.__setitem__(name, (mts, oid, sc)) if name in d_names else miss.append(f"浏览器检查 {sc} 未登记在 scripts/acceptance-daily.txt 或必过 CI"))
         if ui_t:
             uts, uoid = max(ui_t, key=lambda x: x[0])
             c_daily = [r for r in d_rows if card_num and card_num in r[1]]
             if not c_daily and not targets and not any(s in ci_specs for s in ch_mock) and not any(f"{n}.mjs" in ci_scripts for n in ch_live):
                 miss.append(f"界面改动未登记浏览器检查：#{card_num or '?'} 不在每日清单或必过 CI")
-            own_daily = [r for r in c_daily if r[1] == {card_num}]
-            for n, _, sc in (own_daily if (targets or own_daily) else c_daily):
+            for n, _, sc in (own if (own := [r for r in c_daily if r[1] == {card_num}]) or targets else c_daily):
                 targets.setdefault(n, (uts, uoid, sc))
             targets = {n: ((uts, uoid, sc) if uts > cut else (cut, o, sc)) for n, (cut, o, sc) in targets.items()}
         for name, (cut, oid, sc) in sorted(targets.items()):
             p = comment_ok(cmts, cut, (name, sc)) or daily_ok(repo, ddir, name, oid)
             (ok if p else miss).append(f"浏览器检查 {name} {'已登记且有合入后通过证据' if p else '缺合入后现网通过证据'}")
-    for sc in non_smoke_e2e(git_show(repo, f"{head}:AGENTS.md", required=True) or "", body):
+    for sc in non_smoke_e2e(git_show(repo, head, "AGENTS.md", required=True) or "", body):
         (ok if (p := comment_ok(cmts, latest, (sc,), e2e=True)) else miss).append(f"非冒烟 E2E {sc} {'有合入后通过证据' if p else '缺合入后通过证据'}")
     print("\n".join([*(f"  ✓ {x}" for x in ok), *(f"  ✗ {x}" for x in miss)]))
     return (print(f"自检未过（缺 {len(miss)} 项）：{'；'.join(miss)}") or 1) if miss else (print("自检通过：仅允许进入独立验收，不签 PASS") or 0)
@@ -208,5 +214,4 @@ if __name__ == "__main__":
     try:
         sys.exit(run_precheck())
     except ReadError as exc:
-        print(f"自检读取失败：{exc}", file=sys.stderr)
-        sys.exit(2)
+        sys.exit(print(f"自检读取失败：{exc}", file=sys.stderr) or 2)
