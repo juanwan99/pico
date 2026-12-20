@@ -1,7 +1,7 @@
 /**
  * Header conversation title: click to rename. Auto-name is first-user-turn snippet.
  */
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { useToastContext } from '@librechat/client';
 import usePicoRenameConvo from '~/hooks/Pico/usePicoRenameConvo';
 import { isUnnamedConvoTitle, useFailedTitlePlaceholder } from '~/utils/picoConvoTitle';
@@ -9,30 +9,28 @@ import { NotificationSeverity } from '~/common';
 import { useLocalize } from '~/hooks';
 import { cn, logger } from '~/utils';
 
-export default function ChatTitleEditor({
-  conversationId,
-  title,
-}: {
+type ChatTitleProps = {
   conversationId?: string | null;
   title?: string | null;
-}) {
-  const canEdit = Boolean(conversationId && conversationId !== 'new');
+};
+
+export default function ChatTitleEditor(props: ChatTitleProps) {
+  return <ConversationTitle key={props.conversationId} {...props} />;
+}
+
+function ConversationTitle({ conversationId, title }: ChatTitleProps) {
   const placeholder = useFailedTitlePlaceholder(conversationId, title);
   const editableTitle = isUnnamedConvoTitle(title) ? '' : (title ?? '');
   const display = editableTitle || placeholder || '新对话';
   const [editing, setEditing] = useState(false);
-  const [draft, setDraft] = useState(editableTitle);
+  // An untouched input follows the first-turn title when a failed write rolls it back.
+  const [manualTitle, setManualTitle] = useState<string>();
+  const draft = manualTitle ?? editableTitle;
   const renameConvo = usePicoRenameConvo();
   const { showToast } = useToastContext();
   const localize = useLocalize();
 
-  useEffect(() => {
-    if (!editing) {
-      setDraft(editableTitle);
-    }
-  }, [editableTitle, editing]);
-
-  if (!canEdit) {
+  if (!conversationId || conversationId === 'new') {
     return null;
   }
 
@@ -43,10 +41,9 @@ export default function ChatTitleEditor({
       return;
     }
     try {
-      await renameConvo(conversationId as string, next);
+      await renameConvo(conversationId, next);
     } catch (error) {
       logger.error('Error renaming conversation', error);
-      setDraft(editableTitle);
       showToast({
         message: localize('com_ui_rename_failed'),
         severity: NotificationSeverity.ERROR,
@@ -72,12 +69,14 @@ export default function ChatTitleEditor({
           className="pico-type-body w-full max-w-[min(28rem,70vw)] rounded-md border border-[color:var(--pico-line)] bg-[color:var(--pico-surface)] px-2 py-1 font-medium text-[color:var(--pico-ink)] outline-none"
           value={draft}
           maxLength={100}
-          onChange={(event) => setDraft(event.target.value)}
+          onChange={(event) => {
+            const value = event.target.value;
+            setManualTitle(value === editableTitle ? undefined : value);
+          }}
           onBlur={() => void save()}
           onKeyDown={(event) => {
             if (event.key === 'Escape') {
               event.preventDefault();
-              setDraft(editableTitle);
               setEditing(false);
             }
           }}
@@ -97,7 +96,7 @@ export default function ChatTitleEditor({
         isUnnamedConvoTitle(title) && 'text-[color:var(--pico-ink-3)]',
       )}
       onClick={() => {
-        setDraft(editableTitle);
+        setManualTitle(undefined);
         setEditing(true);
       }}
     >

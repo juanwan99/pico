@@ -188,6 +188,56 @@ describe('first-turn title write-back', () => {
     expect(screen.getByRole('textbox')).toHaveValue('未命名');
   });
 
+  it('discards the header draft of a failed chat when another chat loads', async () => {
+    const post = jest
+      .spyOn(request, 'post')
+      .mockRejectedValueOnce(new Error('502 Bad Gateway'))
+      .mockResolvedValue({});
+    const { state, show } = await runCreated();
+    show(state.conversation);
+    expect(screen.getByTestId('chat-title')).toHaveTextContent('未命名');
+    fireEvent.click(screen.getByTestId('chat-title'));
+    const input = screen.getByTestId('chat-title-input');
+    fireEvent.change(input, { target: { value: '三班新草稿' } });
+    expect(input).toHaveFocus();
+
+    show({ ...state.conversation, conversationId: 'other', title: '四班作业' });
+    await act(async () => input.blur());
+    expect(updates(post)).toHaveLength(1);
+    expect(screen.getByTestId('chat-title')).toHaveTextContent('四班作业');
+    fireEvent.click(screen.getByTestId('chat-title'));
+    expect(screen.getByTestId('chat-title-input')).toHaveValue('四班作业');
+  });
+
+  it.each(['', '三班新草稿'])(
+    'submits only a manual header draft "%s" on blur after the first write fails',
+    async (draft) => {
+      let fail!: (error: Error) => void;
+      const post = jest
+        .spyOn(request, 'post')
+        .mockImplementationOnce(() => new Promise((_resolve, reject) => (fail = reject)))
+        .mockResolvedValue({ conversationId, title: draft });
+      const { state, show } = await runCreated();
+      show(state.conversation);
+      fireEvent.click(screen.getByTestId('chat-title'));
+      const input = screen.getByTestId('chat-title-input');
+      expect(input).toHaveValue('写课时计划');
+      if (draft) {
+        fireEvent.change(input, { target: { value: draft } });
+      }
+      await act(async () => fail(new Error('502 Bad Gateway')));
+      show(state.conversation);
+      expect(input).toHaveFocus();
+      const valueBeforeBlur = (input as HTMLInputElement).value;
+      await act(async () => input.blur());
+      expect(updates(post)).toHaveLength(draft ? 2 : 1);
+      expect(valueBeforeBlur).toBe(draft);
+      if (draft) {
+        expect(updates(post)[1][1]).toEqual({ arg: { conversationId, title: draft } });
+      }
+    },
+  );
+
   it.each(['写课时计划', '四班作业'])(
     'discards the sidebar draft when the same row switches to another chat titled %s',
     async (title) => {
