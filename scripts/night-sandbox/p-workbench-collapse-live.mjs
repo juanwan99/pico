@@ -8,7 +8,8 @@
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
-import { sendPrompt, shot } from './lib.mjs';
+import { messageInput, sendPrompt, shot } from './lib.mjs';
+import { deliveryRun } from './p-workbench-result-switch-live.mjs';
 import { prepareCleanup, runChecks, runLive, successfulSubmission, watchReply } from './p-workbench-ui-live.mjs';
 
 const chatPost = /^\/api\/agents\/chat(?:\/[^/]+)?$/;
@@ -57,15 +58,34 @@ export async function checkCollapse(page, base, token, capture, errors) {
     await panel.waitFor({ state: 'detached' });
     return watch;
   };
-  const checkPoll = async (id, watch) => {
-    // /tasks starts the round. The ledger publishes files only after /artifacts.
-    const query = '?conversation_id=' + id;
-    const tasks = await page.waitForRequest(api + '/tasks' + query, { timeout: 30000 });
-    const files = await page.waitForResponse(api + '/artifacts' + query, { timeout: 30000 });
-    assert.ok((await tasks.response())?.ok());
+  const filesUrl = api + '/artifacts?conversation_id=';
+  const checkPoll = async (id, first) => {
+    // Ledger rounds are serial. Listen for files and events together so a
+    // fast /events response cannot slip past while we read the files.
+    const timeout = { timeout: 30000 };
+    const tasks = await page.waitForRequest(api + '/tasks?conversation_id=' + id, timeout);
+    const [list, files, events] = await Promise.all([
+      tasks.response(),
+      page.waitForResponse(filesUrl + id, timeout),
+      page.waitForResponse(res => res.url().startsWith(api + '/runs/') &&
+        res.url().endsWith('/events'), timeout),
+    ]);
+    assert.ok(list?.ok());
+    const run = (await list.json()).tasks[0].latest_run;
+    assert.ok(run.id);
+    assert.notEqual(run.id, first.run);
+    assert.equal(run.status, 'succeeded');
     assert.ok(files.ok());
-    assert.ok((await files.json()).artifacts.length);
+    const { artifacts } = await files.json();
+    assert.equal(deliveryRun(artifacts, true), first.run);
+    deliveryRun(artifacts.filter(item => !first.ids.has(item.id)), false);
+    assert.equal(events.url(), api + '/runs/' + run.id + '/events');
+    assert.ok(events.ok());
+    assert.ok(Array.isArray((await events.json()).events));
     await painted();
+    return run.id;
+  };
+  const assertClosed = async watch => {
     assert.equal(await watch.evaluate(read => read()), false);
     await watch.dispose();
     assert.equal(await panel.count(), 0);
@@ -120,6 +140,13 @@ export async function checkCollapse(page, base, token, capture, errors) {
       await freshHome();
       assert.equal(await panel.count(), 0);
       await page.unroute('**/api/agents/chat**', blockChat);
+      // Keep the first delivery as seen by the page, before the follow-up
+      // can add a new version under the same filename.
+      const reads = new Map();
+      const remember = res => {
+        if (res.url().startsWith(filesUrl)) reads.set(res.url(), res);
+      };
+      page.on('response', remember);
       const id = await successfulSubmission(page, () =>
         sendPrompt(page, '请写一个可下载的小文件 通知.txt，内容只有一行“明天上午九点开会”。'), created);
       await page.waitForURL(base + '/c/' + id);
@@ -127,6 +154,11 @@ export async function checkCollapse(page, base, token, capture, errors) {
       await stop.waitFor({ state: 'hidden', timeout: 180000 });
       row.step = 'firstFileAutoOpen';
       await panel.waitFor();
+      page.off('response', remember);
+      const initial = reads.get(filesUrl + id);
+      assert.ok(initial?.ok());
+      const { artifacts } = await initial.json();
+      const first = { run: deliveryRun(artifacts, true), ids: new Set(artifacts.map(item => item.id)) };
       row.step = 'close';
       const fileWatch = await closeAndWatch();
       row.step = 'followUp';
@@ -136,17 +168,21 @@ export async function checkCollapse(page, base, token, capture, errors) {
       await page.waitForFunction(watch => watch.read(), reply, { timeout: 60000 });
       await reply.dispose();
       await stop.waitFor({ state: 'hidden', timeout: 180000 });
-      await checkPoll(id, fileWatch);
+      const followUp = await checkPoll(id, first);
+      await page.getByTestId('task-run-bar').getByText(/^已完成/).waitFor();
 
-      row.step = 'documentAutoOpen';
       await page.route('**/api/agents/chat**', blockChat);
       try {
-        await Promise.all([page.waitForRequest(isChat), sendPrompt(page, '打开文档')]);
+        await (await messageInput(page)).fill('打开文档');
+        await assertClosed(fileWatch);
+        row.step = 'documentAutoOpen';
+        await Promise.all([page.waitForRequest(isChat), page.getByTestId('send-button').click()]);
         await panel.waitFor();
         row.step = 'documentClose';
         const intentWatch = await closeAndWatch();
         row.step = 'documentPoll';
-        await checkPoll(id, intentWatch);
+        assert.equal(await checkPoll(id, first), followUp);
+        await assertClosed(intentWatch);
         assert.equal(posts.length, 1);
       } finally {
         await release();
