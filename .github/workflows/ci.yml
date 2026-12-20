@@ -165,10 +165,18 @@ jobs:
             npm run build:data-provider
           fi
           npm run build:data-schemas
+          npm run build:api
           npm run build:client-package
 
       - name: Build client
         run: npm run build:client
+
+      - name: Workbench composer and uploads (mock, including P5 agent upload)
+        env:
+          E2E_CHROMIUM_CHANNEL: chrome
+        run: >
+          npx playwright test --config=e2e/playwright.config.mock.ts --reporter=list --retries=0
+          pico-ux-plus-attach pico-ux-composer-type-icon pico-ux-visual-chat
 
       # Owner 2026-08-23 A: Pico-named client tests that are currently green.
       # Full client jest (313 suites) = 29 failed / 90 failed: zh-Hans vs
