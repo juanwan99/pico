@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
-import { barOk, cases, fakeEvents, newerTurn, real, refused } from './p-workbench-continue-live.mjs';
+import { barOk, cases, fakeEvents, newerTurn, real, refused, rewriteLedger } from './p-workbench-continue-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-continue-live.mjs', import.meta.url));
 const source = file => readFileSync(new URL('../../' + file, import.meta.url), 'utf8');
@@ -79,15 +79,55 @@ test('only the last run.status of the requested run is rewritten', () => {
   assert.deepEqual(fakeEvents(events, 'r2', cases.wall.payload), events);
 });
 
+const messages = [
+  { messageId: 'u1', parentMessageId: null, isCreatedByUser: true, text: '问' },
+  { messageId: 'a1', parentMessageId: 'u1', isCreatedByUser: false, text: '答' },
+];
+
 test('a newer turn follows the reply, so the reply is no longer the tail', () => {
-  const messages = [
-    { messageId: 'u1', parentMessageId: null, isCreatedByUser: true, text: '问' },
-    { messageId: 'a1', parentMessageId: 'u1', isCreatedByUser: false, text: '答' },
-  ];
+  assert.equal(cases.older.newer, true);
   const turn = newerTurn(messages, ['u2', 'a2']);
   assert.deepEqual(turn.slice(0, 2), messages);
   assert.deepEqual(turn.slice(2).map(m => [m.messageId, m.parentMessageId, m.isCreatedByUser]),
     [['u2', 'a1', true], ['a2', 'u2', false]]);
+});
+
+test('a newer paused run leaves the old reply last and catches a message-only continue button', async () => {
+  const item = cases.olderRun;
+  assert.ok(item, 'missing separate olderRun check');
+  assert.ok(!item.newer, 'must not append a chat turn');
+  const state = { item };
+  const old = { id: 'r1', task_id: 't1', request_message_id: 'u1', status: 'succeeded',
+    created_at: '2026-12-01T09:00:00', ended_at: '2026-12-01T09:01:00' };
+  const read = (path, body) => rewriteLedger({
+    request: () => ({ url: () => 'https://invalid.example/api/pico/v1/' + path }),
+    fetch: async () => ({ json: async () => body }),
+    fulfill: ({ json }) => json,
+  }, state);
+  const poll = () => read('tasks/t1/runs', { runs: [old] });
+  const { runs } = await poll();
+  assert.deepEqual((await poll()).runs, runs);
+  const [latest, previous] = runs;
+  assert.deepEqual(runs.slice(1), [old]);
+  assert.equal(latest.task_id, old.task_id);
+  assert.notEqual(latest.id, previous.id);
+  assert.ok(latest.created_at > previous.ended_at);
+  assert.equal(latest.status, 'succeeded');
+  const { events } = await read('runs/' + latest.id + '/events');
+  assert.equal(events.at(-1).run_id, latest.id);
+  assert.equal(events.at(-1).type, 'run.status');
+  assert.deepEqual(events.at(-1).payload, cases.spend.payload);
+  const prior = await read('runs/r1/events', { events: [{ run_id: 'r1', type: 'run.status' }] });
+  assert.deepEqual(prior.events[0].payload, cases.wall.payload);
+
+  const tail = messages.at(-1);
+  assert.equal(state.oldRequest, tail.parentMessageId);
+  assert.deepEqual(runs.filter(run => run.request_message_id === tail.parentMessageId), [previous]);
+  const messageOnly = seen(!tail.isCreatedByUser ? cases.spend : item);
+  assert.ok(barOk(cases.spend, messageOnly));
+  assert.equal(barOk(item, messageOnly), false);
+  assert.ok(barOk(item, { ...seen(cases.spend), buttons: ['重新运行'] }));
+  assert.equal(barOk(item, seen(cases.older)), false);
 });
 
 test('a refused send shows the hint, keeps the button and saves nothing', () => {

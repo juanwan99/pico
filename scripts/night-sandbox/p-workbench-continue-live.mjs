@@ -18,16 +18,20 @@ const both = ['继续生成', '重新运行'];
 const failed = (code, user_message, extra) => ({ status: 'failed', label: '失败：' + user_message, red: true,
   payload: { status: 'failed', code, user_message, ...extra } });
 // 暂停原因见 usePicoTaskLedger PAUSE_REASON_BY_CODE；码、retryable、失败原文见 user_errors.py（页面 teacherSafe 会换掉带「模型」等字的）。
+const wall = { payload: { status: 'succeeded', code: 'wall.stop' }, label: pause('到了单次时长上限'), buttons: both };
+const spend = { payload: { status: 'succeeded', code: 'spend.stop' }, label: pause('到了单次花费上限'), buttons: both };
 export const cases = {
-  wall: { payload: { status: 'succeeded', code: 'wall.stop' }, label: pause('到了单次时长上限'), buttons: both },
-  spend: { payload: { status: 'succeeded', code: 'spend.stop' }, label: pause('到了单次花费上限'), buttons: both },
+  wall,
+  spend,
   truncated: { status: 'failed', payload: { status: 'failed', code: 'output.truncated', retryable: false },
     label: pause('回复写到一半'), buttons: both },
   retryable: { ...failed('pi.empty_response', '这次没有生成可见回复。请再试一次。', { retryable: true }), buttons: both },
   final: { ...failed('prompt_too_long', '输入过长', { retryable: false }), buttons: ['重新运行'] },
   // 不带 retryable 的旧事件：码表里可重试也不猜。
   unmarked: { ...failed('true_pi.stream_closed', '执行中途断开，可能是服务维护或重启，请再试一次。'), buttons: ['重新运行'] },
-  older: { payload: { status: 'succeeded', code: 'wall.stop' }, newer: true, label: pause('到了单次时长上限'), buttons: ['重新运行'] },
+  // older 只追加消息；olderRun 保留末条回复，只在账本前面插入另一条暂停运行。
+  older: { ...wall, newer: true, buttons: ['重新运行'] },
+  olderRun: { ...spend, previous: wall.payload, buttons: ['重新运行'] },
   running: { status: 'running', payload: { status: 'running', code: 'wall.stop' }, label: '停止任务', buttons: ['停止任务'] },
 };
 export const real = { stopped: { label: '已停止', buttons: [] }, done: { label: '已完成', buttons: ['再跑一次'] } };
@@ -44,6 +48,35 @@ export function barOk({ label, buttons, red }, seen) {
 export function fakeEvents(events, runId, payload) {
   const last = events.findLastIndex(event => event.type === 'run.status' && event.run_id === runId);
   return events.map((event, index) => index === last ? { ...event, payload } : event);
+}
+
+const ledgerApi = /\/api\/pico\/v1\/(?:tasks\/[^/]+\/runs|runs\/([^/]+)\/events)$/;
+export async function rewriteLedger(route, state) {
+  const runId = route.request().url().match(ledgerApi)[1];
+  const { status, payload, previous } = state.item;
+  if (previous && runId && runId === state.latest?.id) {
+    return route.fulfill({ json: { events: [
+      { id: state.eventId, run_id: runId, seq: 1, type: 'run.status', payload },
+    ] } });
+  }
+  const response = await route.fetch();
+  const body = await response.json();
+  if (runId) {
+    const events = fakeEvents(body.events, runId, previous ?? payload);
+    return route.fulfill({ response, json: { ...body, events } });
+  }
+  const runs = body.runs.map(run => ({ ...run, status: status ?? run.status }));
+  if (previous) {
+    const old = runs[0];
+    // runs 按创建时间倒序。新运行尚无对应回复，重复轮询时沿用同一组标识。
+    const at = new Date(Date.parse(old.ended_at + 'Z') + 1000).toISOString();
+    state.latest ??= { ...old, id: randomUUID(), request_message_id: randomUUID(),
+      created_at: at, started_at: at, ended_at: at };
+    state.eventId ??= randomUUID();
+    state.oldRequest = old.request_message_id;
+    runs.unshift(state.latest);
+  }
+  return route.fulfill({ response, json: { ...body, runs } });
 }
 
 // 在这一轮回复后面接一问一答，回复就不再是对话末条。
@@ -78,21 +111,16 @@ async function continueChecks(page, base, out, token, errors) {
     assert.ok(barOk(item, row));
     for (const button of await buttons.all()) await button.click({ trial: true });
   };
-  const ledgerApi = /\/api\/pico\/v1\/(?:tasks\/[^/]+\/runs|runs\/([^/]+)\/events)$/;
   const rewrite = async route => {
     if (!state.item || new URL(page.url()).pathname !== '/c/' + id) return route.fallback();
-    const response = await route.fetch();
-    const body = await response.json();
-    const runId = route.request().url().match(ledgerApi)[1];
-    const { status, payload } = state.item;
-    return route.fulfill({ response, json: runId ? { ...body, events: fakeEvents(body.events, runId, payload) }
-      : { ...body, runs: body.runs.map(run => ({ ...run, status: status ?? run.status })) } });
+    return rewriteLedger(route, state);
   };
   const history = async route => {
     if (state.hold) state.held += 1;
     await state.hold?.promise;
     const response = await route.fetch();
     const json = await response.json();
+    if (state.item?.previous) state.tail = json.at(-1);
     await route.fulfill({ response, json: state.item?.newer ? newerTurn(json, turn) : json });
     state.fetched = Date.now();
   };
@@ -109,6 +137,10 @@ async function continueChecks(page, base, out, token, errors) {
     await reply.waitFor();
     if (state.item.newer) await page.locator('[id="' + turn[1] + '"]').waitFor();
     await bar.getByText(state.item.label).first().waitFor();
+    if (state.item.previous) {
+      assert.equal(state.tail.parentMessageId, state.oldRequest);
+      assert.equal(await page.locator('.message-render').last().getAttribute('id'), state.tail.messageId);
+    }
     if (state.item.buttons[0] === '继续生成') await bar.getByTestId('task-continue-button').waitFor();
     await check(row, state.item);
   };
