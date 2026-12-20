@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { detectOpenOfficeIntent, detectOpenWebsiteIntent } from '../../apps/librechat/client/src/utils/picoOpenInPane.ts';
@@ -10,6 +11,49 @@ const entry = new URL('./p-workbench-result-panel-live.mjs', import.meta.url);
 const base = 'https://workbench.test';
 let browser;
 test.after(async () => (await browser)?.close());
+
+function assertResultPanelRegistration(dailyText, agentsText) {
+  const daily = dailyText.split('\n');
+  const lines = daily.filter(line => line.startsWith('p-workbench-result-panel-live · '));
+  assert.equal(lines.length, 1);
+  const [name, card, command] = lines[0].split(' · ');
+  assert.equal(card, '#1683');
+  assert.equal(command, daily.find(line => line.startsWith('p-workbench-ui-live · '))
+    .split(' · ')[2].replace('p-workbench-ui-live', name));
+  assert.ok(agentsText.includes('`' + command.replace(' --out /out', '') + '`'));
+}
+
+test('手动与每日命令一致，归属 #1683', () => {
+  const dailyText = readFileSync(new URL('../acceptance-daily.txt', import.meta.url), 'utf8');
+  const agentsText = readFileSync(new URL('../../AGENTS.md', import.meta.url), 'utf8');
+  assertResultPanelRegistration(dailyText, agentsText);
+});
+
+test('登记校验反例：缺失、多登记、归属不符、与手动命令不一致均须 FAIL', () => {
+  const dailyText = readFileSync(new URL('../acceptance-daily.txt', import.meta.url), 'utf8');
+  const agentsText = readFileSync(new URL('../../AGENTS.md', import.meta.url), 'utf8');
+  const targetLine = dailyText.split('\n').find(line => line.startsWith('p-workbench-result-panel-live · '));
+  assert.ok(targetLine);
+  const manualCmd = targetLine.split(' · ')[2].replace(' --out /out', '');
+
+  // 1. 登记缺失
+  assert.throws(() => assertResultPanelRegistration(
+    dailyText.split('\n').filter(line => !line.startsWith('p-workbench-result-panel-live · ')).join('\n'),
+    agentsText,
+  ));
+  // 2. 多登记一条
+  assert.throws(() => assertResultPanelRegistration(`${dailyText.trimEnd()}\n${targetLine}\n`, agentsText));
+  // 3. 归属不是 #1683
+  assert.throws(() => assertResultPanelRegistration(
+    dailyText.replace('p-workbench-result-panel-live · #1683 · ', 'p-workbench-result-panel-live · #9999 · '),
+    agentsText,
+  ));
+  // 4. 与手动命令不一致
+  assert.throws(() => assertResultPanelRegistration(
+    dailyText,
+    agentsText.replace(manualCmd, `${manualCmd} --extra-flag`),
+  ));
+});
 
 test('登录前拒绝非演练校和非演练账号', () => {
   for (const [login, school] of [['teacher', DRILL_SCHOOL_ID], ['drill.t701', 'other']]) {
