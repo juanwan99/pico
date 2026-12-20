@@ -1,10 +1,11 @@
-import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import axios from 'axios';
+import { useQueryClient } from '@tanstack/react-query';
 import { useToastContext } from '@librechat/client';
 import { useWatch } from 'react-hook-form';
 import debounce from 'lodash/debounce';
 import { SetterOrUpdater, useRecoilValue } from 'recoil';
-import { LocalStorageKeys, Constants, EndpointURLs } from 'librechat-data-provider';
+import { LocalStorageKeys, Constants, EndpointURLs, QueryKeys } from 'librechat-data-provider';
 import type { TFile } from 'librechat-data-provider';
 import type { ExtendedFile } from '~/common';
 import { encodeBase64, getDraft, isAskAnswerDraftId, setDraft } from '~/utils';
@@ -128,48 +129,52 @@ export const useAutoSave = ({
     };
   }, [saveDrafts, _conversationId, owner, pendingId]);
 
-  const fileIds = useMemo(() => Array.from(files.keys()), [files]);
-  const { data: fileList } = useGetFiles<TFile[]>();
+  const queryClient = useQueryClient();
+  const { data: fileList, isFetching } = useGetFiles<TFile[]>();
+  const lastFileList = useRef(fileList);
+  const loadingFiles = fileList === undefined || isFetching;
+  const [missingIds, setMissingIds] = useState<string[] | null>(null);
 
-  const restoreFiles = useCallback(
-    (id: string) => {
-      const filesDraft = JSON.parse(
-        (localStorage.getItem(`${LocalStorageKeys.FILES_DRAFT}${id}`) ?? '') || '[]',
-      ) as string[];
+  // The first GET can predate successful uploads. Their mutations write to this same
+  // cache while it is fetching. Keep those changes only until this request settles,
+  // even if the composer unmounts before the response.
+  useEffect(() => {
+    if (!saveDrafts || !isFetching) return;
+    const cache = queryClient.getQueryCache();
+    const query = cache.find<TFile[]>([QueryKeys.files]);
+    if (!query || query.state.fetchStatus !== 'fetching') return;
 
-      if (filesDraft.length === 0) {
-        setFiles(new Map());
+    // Landing uploads may already have populated the cache before ChatForm mounted.
+    let uploads = query.state.data ?? [];
+    const removed = new Set<string>();
+    const unsubscribe = cache.subscribe((event) => {
+      if (event.query !== query) return;
+      if (event.type === 'removed') return unsubscribe();
+      if (event.type !== 'updated') return;
+      const { data, fetchStatus } = query.state;
+      if (fetchStatus !== 'idle') {
+        if (!data) return;
+        for (const file of uploads) {
+          if (!data.some((row) => row.file_id === file.file_id)) removed.add(file.file_id);
+        }
+        uploads = data;
         return;
       }
 
-      // Retrieve files stored in localStorage from files in fileList and set them to `setFiles`
-      // If a file is found with `temp_file_id`, use `temp_file_id` as a key in `setFiles`
-      filesDraft.forEach((fileId) => {
-        const fileData = fileList?.find((f) => f.file_id === fileId);
-        const tempFileData = fileList?.find((f) => f.temp_file_id === fileId);
-        const { fileToRecover, fileIdToRecover } = fileData
-          ? { fileToRecover: fileData, fileIdToRecover: fileId }
-          : {
-              fileToRecover: tempFileData,
-              fileIdToRecover: (tempFileData?.temp_file_id ?? '') || fileId,
-            };
-
-        if (fileToRecover) {
-          setFiles((currentFiles) => {
-            const updatedFiles = new Map(currentFiles);
-            updatedFiles.set(fileIdToRecover, {
-              ...fileToRecover,
-              progress: 1,
-              attached: true,
-              size: fileToRecover.bytes,
-            });
-            return updatedFiles;
-          });
-        }
-      });
-    },
-    [fileList, setFiles],
-  );
+      unsubscribe();
+      if (event.action.type !== 'success' || event.action.manual || !data) return;
+      if (!uploads.length && !removed.size) return;
+      // Keep the upload's temp_file_id: the composer still uses it as the draft key.
+      const uploaded = new Set(uploads.map((file) => file.file_id));
+      queryClient.setQueryData<TFile[]>([QueryKeys.files], [
+        ...uploads,
+        ...data.filter((file) => !uploaded.has(file.file_id) && !removed.has(file.file_id)),
+      ]);
+    });
+    return () => {
+      if (!uploads.length && !removed.size) unsubscribe();
+    };
+  }, [queryClient, isFetching, saveDrafts]);
 
   useEffect(() => {
     if (!saveDrafts || !textId || textId === currentTextId) {
@@ -280,36 +285,63 @@ export const useAutoSave = ({
     if (!saveDrafts || conversationId == null || conversationId === '') {
       return;
     }
-    if (conversationId === currentConversationId) {
-      return;
-    }
-    // On reload, claiming the saved key before the first list arrives would save an empty map.
-    if (reopenFiles && conversationId === pendingId && fileList === undefined) {
-      return;
-    }
-
-    setCurrentConversationId(conversationId);
-    if (onPendingFiles && currentConversationId && pendingId && !isAskAnswerDraftId(conversationId)) {
+    // ask clears consumed files. A send or resume keeps only the remaining composer draft.
+    const entering = currentConversationId === _conversationId && conversationId === pendingId;
+    const sameDraft = entering || conversationId === currentConversationId;
+    if (entering) localStorage.removeItem(LocalStorageKeys.FILES_DRAFT + currentConversationId);
+    if (conversationId !== currentConversationId) setCurrentConversationId(conversationId);
+    const previous = lastFileList.current;
+    lastFileList.current = fileList;
+    if (sameDraft) {
+      if (loadingFiles || (missingIds === null && previous === fileList)) return;
+    } else if (onPendingFiles && currentConversationId && pendingId && !isAskAnswerDraftId(conversationId)) {
       moveFileDraft(currentConversationId, pendingId);
       if (isSubmitting) return; // Keep the live upload objects when only the owner id changes.
       moveFileDraft(pendingId, conversationId);
     }
 
-    setFiles(new Map());
+    // A partial cache can resolve new uploads, but cannot expire older draft ids.
+    // On list arrival restore only the missing part, keeping edits to the visible part.
+    const restored = new Map<string, ExtendedFile>();
+    const missing: string[] = [];
     try {
-      restoreFiles(conversationId);
+      const ids: string[] = sameDraft ? missingIds ?? [] : JSON.parse(
+        localStorage.getItem(LocalStorageKeys.FILES_DRAFT + conversationId) || '[]',
+      );
+      for (const id of ids) {
+        const file = fileList?.find((row) => row.file_id === id || row.temp_file_id === id);
+        if (file) {
+          restored.set(id, { ...file, progress: 1, attached: true, size: file.bytes });
+        } else if (loadingFiles) {
+          missing.push(id);
+        }
+      }
     } catch (e) {
       console.error(e);
     }
+    setMissingIds(loadingFiles ? missing : null);
+    setFiles((current) => {
+      if (!sameDraft) return restored;
+      const merged = new Map(restored);
+      for (const [id, file] of current) {
+        // After restoration, only a previously cached file can be confirmed deleted.
+        const uncached = missingIds === null && !previous?.some((row) => row.file_id === file.file_id);
+        if (uncached || file.progress < 1 || fileList?.some((row) => row.file_id === file.file_id)) {
+          merged.set(id, file);
+        }
+      }
+      return merged.size === current.size && !restored.size ? current : merged;
+    });
   }, [
     currentConversationId,
+    _conversationId,
     conversationId,
     onPendingFiles,
-    reopenFiles,
     fileList,
+    missingIds,
+    loadingFiles,
     pendingId,
     isSubmitting,
-    restoreFiles,
     saveDrafts,
     setFiles,
   ]);
@@ -329,6 +361,7 @@ export const useAutoSave = ({
       return;
     }
 
+    const fileIds = Array.from(new Set([...(missingIds ?? []), ...files.keys()]));
     if (fileIds.length === 0) {
       localStorage.removeItem(`${LocalStorageKeys.FILES_DRAFT}${conversationId}`);
     } else {
@@ -337,5 +370,5 @@ export const useAutoSave = ({
         JSON.stringify(fileIds),
       );
     }
-  }, [files, conversationId, saveDrafts, currentConversationId, fileIds]);
+  }, [files, conversationId, saveDrafts, currentConversationId, missingIds]);
 };
