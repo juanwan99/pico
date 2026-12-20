@@ -33,17 +33,13 @@ const workspace = `
     assets.onclick = retry.onclick = async () => {
       const url = '/api/pico/v1/tasks';
       const {tasks} = await (await fetch(url)).json();
-      list.replaceChildren();
-      let failed = false;
-      for (const task of tasks) {
-        const response = await fetch(url + '/' + task.id);
-        if (!response.ok) { failed = true; continue; }
-        const {artifacts} = await response.json();
-        list.innerHTML += '<div data-testid="workspace-asset-row">' + artifacts[0].title + '</div>';
-      }
+      const results = await Promise.all(tasks.map(task => fetch(url + '/' + task.id)));
+      const files = await Promise.all(results.filter(r => r.ok).map(r => r.json()));
+      const failed = results.some(r => r.status === 503);
+      list.innerHTML = files.map(f => '<div data-testid="workspace-asset-row">' + f.artifacts[0].title + '</div>').join('');
       notice.textContent = failed ? '有 1 个任务的产物没读出来，可点「从任务收集产物」重试'
-        : '已从 2 个项目任务刷新 2 个产物';
-      if (broken && failed) list.innerHTML += '<p>暂无文件产物</p>';
+        : '已从 ' + tasks.length + ' 个项目任务刷新 ' + list.childElementCount + ' 个产物';
+      if (broken && failed && !list.childElementCount) list.innerHTML += '<p>暂无文件产物</p>';
     };
   </script>`;
 
@@ -69,7 +65,12 @@ const chat = `
       const post = (url, body) => fetch(url, {method: 'POST', body: JSON.stringify(body)});
       const title = input.value;
       const {conversationId} = await (await post('/api/agents/chat/agents', {text:title})).json();
-      await post('/api/pico/v1/tasks/rebind-conversation', {to_conversation_id:conversationId});
+      const pending = 'pending_' + crypto.randomUUID();
+      const tasks = '/api/pico/v1/tasks';
+      const binding = post(tasks + '/rebind-conversation', {from_conversation_id: pending, to_conversation_id: conversationId});
+      const list = async id => (await fetch(tasks + '?conversation_id=' + id)).json();
+      if (!(await list(conversationId)).tasks.length) await list(pending);
+      await binding;
       history.replaceState({}, '', '/c/' + conversationId);
       menu.id = 'conversation-menu-' + conversationId;
       header.textContent = side.textContent = title;
@@ -98,7 +99,7 @@ for (const broken of [false, true]) {
     await page.route('**/*', route => {
       const url = new URL(route.request().url());
       if (!route.request().isNavigationRequest()) {
-        leaks.push(url.pathname);
+        leaks.push(url.pathname + url.search);
         return route.abort();
       }
       const body = url.pathname.startsWith('/projects/') ? workspace : chat;

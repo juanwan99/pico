@@ -19,14 +19,11 @@ export async function checkFailpaths(page, base, capture, errors) {
   const pid = randomBytes(12).toString('hex');
   const project = { _id: pid, name: '演练项目 #1799', conversationCount: 1 };
   const projectChat = randomUUID();
-  const tasks = ['教案', '课表'].map(title => ({
-    id: randomUUID(), title, conversation_id: projectChat, workspace_id: null,
-  }));
+  const tasks = ['教案', '课表'].map(title =>
+    ({ id: randomUUID(), title, conversation_id: projectChat, workspace_id: null }));
   const taskList = base + '/api/pico/v1/tasks';
   const detail = taskList + '/' + tasks[1].id;
   const json = data => route => route.fulfill({ json: data });
-  // 新对话取到 ID 后会把草稿任务转给它。
-  await page.route(taskList + '/rebind-conversation', json({ updated: 0 }));
   await page.route(base + '/api/projects/' + pid, json(project));
   await page.route(url => url.origin === base && url.pathname === '/api/projects',
     json({ projects: [project], nextCursor: null }));
@@ -34,11 +31,11 @@ export async function checkFailpaths(page, base, capture, errors) {
   await page.route(url => url.origin === base && url.pathname === '/api/convos' && url.searchParams.get('projectId') === pid,
     json({ conversations: [{ conversationId: projectChat, title: '备课', chatProjectId: pid }], nextCursor: null }));
   // 只有项目会话列表就绪后的收集才会匹配这两条任务。
-  await page.route(taskList, json({ tasks }));
+  const projectTasks = { tasks };
+  await page.route(taskList, json(projectTasks));
   for (const task of tasks) {
-    await page.route(taskList + '/' + task.id, json({
-      task, artifacts: [{ id: randomUUID(), title: task.title + '.pdf', kind: 'pdf' }],
-    }));
+    const artifacts = [{ id: randomUUID(), title: task.title + '.pdf', kind: 'pdf' }];
+    await page.route(taskList + '/' + task.id, json({ task, artifacts }));
   }
 
   const conversationId = randomUUID();
@@ -54,7 +51,14 @@ export async function checkFailpaths(page, base, capture, errors) {
     return route.fulfill({ json: { streamId: conversationId, conversationId } });
   });
   await page.route(base + '/api/messages/' + conversationId, json([]));
-  await page.route(taskList + '?conversation_id=' + conversationId, json({ tasks: [] }));
+  // 正式会话先读到空列表时，绑定完成前还会查这次发送的草稿。
+  const emptyTasks = id => page.route(taskList + '?conversation_id=' + encodeURIComponent(id), json({ tasks: [] }));
+  await emptyTasks(conversationId);
+  await page.route(taskList + '/rebind-conversation', async route => {
+    const { from_conversation_id, to_conversation_id } = route.request().postDataJSON();
+    if (to_conversation_id === conversationId) await emptyTasks(from_conversation_id);
+    return route.fulfill({ json: { updated: 0 } });
+  });
   await page.route(base + '/api/share/link/' + conversationId, json({ conversationId, success: false }));
   await page.route(url => url.pathname === '/api/agents/tools/calls' &&
     url.searchParams.get('conversationId') === conversationId, json([]));
@@ -92,26 +96,31 @@ export async function checkFailpaths(page, base, capture, errors) {
     },
     async detailRetry(row) {
       await button('资产').click();
-      const asset = task => page.getByTestId('workspace-asset-row').getByText(task.title + '.pdf', { exact: true });
+      const rows = page.getByTestId('workspace-asset-row');
+      const asset = task => rows.getByText(task.title + '.pdf', { exact: true });
       const collect = button('从任务收集产物');
       const notice = text('有 1 个任务的产物没读出来，可点「从任务收集产物」重试');
       row.step = 'initial';
       for (const task of tasks) await asset(task).waitFor();
-      row.step = 'partial';
-      await page.route(detail, route => route.fulfill({ status: 503, json: { message: 'unavailable' } }), { times: 1 });
-      await expectFailedLoads(page, errors, detail, 503, async () => {
+      for (const batch of [tasks, tasks.slice(1)]) {
+        projectTasks.tasks = batch;
+        const n = batch.length;
+        row.step = n === 1 ? 'empty' : 'partial';
+        await page.route(detail, route => route.fulfill({ status: 503, json: { message: 'unavailable' } }), { times: 1 });
+        await expectFailedLoads(page, errors, detail, 503, async () => {
+          await collect.click();
+          await notice.waitFor();
+        });
+        assert.equal(await rows.count(), n - 1);
+        if (n === 2) await asset(tasks[0]).waitFor();
+        assert.doesNotMatch(await page.locator('body').innerText(), /暂无文件产物/);
+        await capture('detail-' + row.step + '.png');
+        row.step += '-retry';
         await collect.click();
-        await notice.waitFor();
-      });
-      await asset(tasks[0]).waitFor();
-      assert.equal(await asset(tasks[1]).count(), 0);
-      assert.doesNotMatch(await page.locator('body').innerText(), /暂无文件产物/);
-      await capture('detail-failed.png');
-      row.step = 'retry';
-      await collect.click();
-      await text('已从 2 个项目任务刷新 2 个产物').waitFor();
-      for (const task of tasks) await asset(task).waitFor();
-      assert.equal(await notice.count(), 0);
+        await text(`已从 ${n} 个项目任务刷新 ${n} 个产物`).waitFor();
+        for (const task of batch) await asset(task).waitFor();
+        assert.equal(await notice.count(), 0);
+      }
     },
     async storageRead(row) {
       await page.evaluate(id => sessionStorage.setItem('pico:activeProjectId', id), pid);
