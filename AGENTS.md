@@ -92,6 +92,7 @@
 
 E2E-PATHS: services/api/app/ services/orchestrator/ services/true_pi_bridge/ scripts/prod-update.sh scripts/prod-update.impl.sh scripts/e2e-smoke.sh scripts/apply-gateway-nginx.sh docker-compose.host.yml Dockerfile.pico-api.true-pi Dockerfile.pico-api librechat.yaml .github/workflows/
 E2E-SMOKE: bash scripts/e2e-smoke.sh --prod
+ACCEPT-PRECHECK: main=$(git ls-remote origin refs/heads/main | cut -f1) && git fetch -q --no-write-fetch-head origin "$main" "$AP_ACCEPT_HEAD" && git show "$main:scripts/accept-precheck.py" | python3 -I -
 SHIP: bootstrap=$(gh api 'repos/juanwan99/pico/contents/scripts/prod-update.sh?ref=main' -H 'Accept: application/vnd.github.raw') && printf '%s\n' "$bootstrap" | ssh -S none -o ServerAliveInterval=30 -o ServerAliveCountMax=6 ecs 'bash -s -- --latest'
 
 审完后后台收口：`bin/ap-land <PR 号或地址> --issue <卡号或地址> --head <审过的 40 位 SHA> [--receipt <回执文件>] [--accept] >收口日志 2>&1 &`
