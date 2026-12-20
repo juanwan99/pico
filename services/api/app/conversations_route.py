@@ -135,17 +135,41 @@ async def get_recent_conversation(
         return {"conversation_id": cid, "turns": []}
 
     task_ids = [t.id for t in task_rows]
-    run_rows = list(
+    # Keep runs lookup strictly on ix_runs_task_id; SQLite turns task_id IN + OR
+    # into a full ix_runs_status MULTI-INDEX OR scan when runs stats are absent (#1880).
+    all_runs = list(
         (
             await session.execute(
                 select(RunRow)
-                .where(RunRow.task_id.in_(task_ids), _recoverable_run())
+                .where(RunRow.task_id.in_(task_ids))
                 .order_by(RunRow.created_at.desc(), RunRow.id.desc())
             )
         )
         .scalars()
         .all()
     )
+    failed_ids = [r.id for r in all_runs if r.status == "failed"]
+    truncated_failed_ids: set[str] = set()
+    if failed_ids:
+        truncated_failed_ids = set(
+            (
+                await session.execute(
+                    select(EventRow.run_id).where(
+                        EventRow.run_id.in_(failed_ids),
+                        EventRow.type == "run.status",
+                        func.json_extract(EventRow.payload_json, "$.status") == "failed",
+                        func.json_extract(EventRow.payload_json, "$.code") == "output.truncated",
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    run_rows = [
+        r
+        for r in all_runs
+        if r.status == "succeeded" or (r.status == "failed" and r.id in truncated_failed_ids)
+    ]
     runs_by_task: dict[str, list[RunRow]] = {}
     for run in run_rows:
         runs_by_task.setdefault(run.task_id, []).append(run)
