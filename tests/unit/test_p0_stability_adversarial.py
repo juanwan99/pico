@@ -158,9 +158,7 @@ class P0StabilityAdversarialTest(unittest.IsolatedAsyncioTestCase):
             await tp_runner.RunnerTransport._await_ready(receiver)  # type: ignore[arg-type]
         self.assertGreaterEqual(hb[0], 90.0)
 
-    async def test_nested_and_child_batches_do_not_share_outer_scope(self) -> None:
-        """Concurrent uploads inside land_outputs keep separate clients & TCP connections."""
-        requests_seen: list[tuple[str, int]] = []
+    async def _start_runner_server(self, requests_seen: list[tuple[str, int]]) -> asyncio.Server:
         outputs_json = json.dumps({
             "files": [
                 {"path": "outputs/first.txt", "sha256": "s1", "mtime": 100.0, "size": 1},
@@ -195,7 +193,53 @@ class P0StabilityAdversarialTest(unittest.IsolatedAsyncioTestCase):
                 writer.close()
                 await writer.wait_closed()
 
-        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        return await asyncio.start_server(handle, "127.0.0.1", 0)
+
+    async def test_default_scope_isolates_single_workspace_requests(self) -> None:
+        requests_seen: list[tuple[str, int]] = []
+        clients: list[httpx.AsyncClient] = []
+        send = httpx.AsyncClient.send
+
+        async def spy_send(client, request, **kwargs):
+            clients.append(client)
+            return await send(client, request, **kwargs)
+
+        keys = [tp_runner.WorkspaceKey("s1", m, f"conv-{m}") for m in ("b", "a")]
+        entries = {
+            f"run-{key.member}": SimpleNamespace(run_id=f"run-{key.member}", workspace_key=key)
+            for key in keys
+        }
+        async with await self._start_runner_server(requests_seen) as server:
+            base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            with (
+                mock.patch.dict(os.environ, {tp_runner.RUNNER_URL_ENV: base_url}),
+                mock.patch.object(tp_runner, "proxy_entry", side_effect=entries.get),
+                mock.patch.object(httpx.AsyncClient, "send", spy_send),
+            ):
+                async with tp_runner.runner_http_client_scope() as outer:
+                    closed = []
+                    for run_id in entries:
+                        result = {"artifact_id": run_id}
+                        await tp_runner.attach_generated_image_path(run_id, result, "png", b"img")
+                        self.assertIn("workspace_path", result)
+                        closed.append(clients[-1].is_closed)
+                    for key in keys:
+                        await tp_runner.fetch_output(key, "outputs/first.txt")
+                        closed.append(clients[-1].is_closed)
+                    for key in keys:
+                        await tp_runner.list_outputs(key)
+                        closed.append(clients[-1].is_closed)
+                    self.assertFalse(outer.is_closed)
+                    self.assertEqual(len({peer for _, peer in requests_seen}), 6)
+                    self.assertEqual(len(set(clients)), 6)
+                    self.assertNotIn(outer, clients)
+                    self.assertEqual(closed, [True] * 6)
+                self.assertTrue(outer.is_closed)
+
+    async def test_nested_and_child_batches_do_not_share_outer_scope(self) -> None:
+        """Concurrent uploads inside land_outputs keep separate clients & TCP connections."""
+        requests_seen: list[tuple[str, int]] = []
+        server = await self._start_runner_server(requests_seen)
         port = server.sockets[0].getsockname()[1]
         base_url = f"http://127.0.0.1:{port}"
         key_c = tp_runner.WorkspaceKey("s1", "c", "conv-c")
