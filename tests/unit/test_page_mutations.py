@@ -676,3 +676,47 @@ def test_hint_mentions_page_hands_only_when_page_has_them() -> None:
     assert SIDEBAR_PAGE_HANDS_HINT in hinted
     assert TOOL_NAME in hinted
     assert _hint_caps(_hint_caps(with_hands)).system_prompt == hinted
+
+
+def test_1882_sidebar_hint_and_direct_notes_enforce_snapshot_and_solo_undo() -> None:
+    """#1882: 侧栏通用口径要求答现状前核快照、撤销单提禁混写、多方案先问；direct note 不说死已落地。"""
+    assert "最新页面快照" in SIDEBAR_PAGE_HANDS_HINT and "current" in SIDEBAR_PAGE_HANDS_HINT
+    assert "未生效" in SIDEBAR_PAGE_HANDS_HINT
+    assert "撤销" in SIDEBAR_PAGE_HANDS_HINT and "单独提出" in SIDEBAR_PAGE_HANDS_HINT
+    assert "混在同一批" in SIDEBAR_PAGE_HANDS_HINT
+    assert "互斥方案" in SIDEBAR_PAGE_HANDS_HINT and "先问清楚" in SIDEBAR_PAGE_HANDS_HINT
+    for forbidden in ("card:undo", "card.tune", "答题卡", "填空"):
+        assert forbidden not in SIDEBAR_PAGE_HANDS_HINT
+
+    # 旧单条 direct 与新批量 direct 都提醒以左页实际结果和下一轮快照为准
+    legacy_book = PageMutationBook(
+        normalize_affordances(
+            [
+                {"id": "nav:1", "label": "去目标页", "writable": True, "direct": True},
+                {"id": "act:1", "label": "提交", "writable": True, "direct": False},
+            ]
+        )
+    )
+    legacy_direct = legacy_book.propose({"affordance_id": "nav:1", "params": {}})
+    assert legacy_direct["direct"] is True
+    assert "不出确认条" in legacy_direct["note"]
+    assert "下一轮快照" in legacy_direct["note"] and "左边页面实际结果" in legacy_direct["note"]
+    assert "等老师在左边确认" not in legacy_direct["note"]
+
+    batch_direct = _action_book().propose({"actions": [_nav()]})
+    assert "不出确认条" in batch_direct["note"]
+    assert "下一轮快照" in batch_direct["note"] and "左边页面实际结果" in batch_direct["note"]
+    assert "等老师" not in batch_direct["note"]
+
+    # 反例：非 direct 手仍提示等老师确认、未确认前未改；无 affordances 提示词不受影响
+    legacy_confirm = legacy_book.propose({"affordance_id": "act:1", "params": {}})
+    assert "direct" not in legacy_confirm
+    assert "等老师在左边确认" in legacy_confirm["note"] and "学校什么都没改" in legacy_confirm["note"]
+
+    batch_confirm = _action_book().propose({"actions": [_click()]})
+    assert "等老师在左边确认" in batch_confirm["note"] and "不会执行" in batch_confirm["note"]
+    assert "下一轮快照" not in batch_confirm["note"]
+
+    from pico_orchestrator.page_mutations import SIDEBAR_NO_HANDS_HINT
+
+    assert "没有报能力表" in SIDEBAR_NO_HANDS_HINT and "没有确认条" in SIDEBAR_NO_HANDS_HINT

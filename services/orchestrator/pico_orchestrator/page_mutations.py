@@ -52,9 +52,12 @@ SIDEBAR_NO_HANDS_HINT = (
 )
 
 SIDEBAR_PAGE_HANDS_HINT = (
-    "左边这一页报了能力表（affordances）：人能填、能勾、能点的都在里面，带 id 和当前值。"
+    "左边这一页报了能力表（affordances）：人能填、能勾、能点的都在里面，带 id 和当前值（current）。"
     "要改左页，用 propose_page_mutation 按 id 一条条提案；人确认后由学校执行，你不要当成已改。"
-    "标了 direct 的手（如跳页）网页拿到就做，不出确认条，回话不要叫人点确认。"
+    "标了 direct 的手（如跳页）网页拿到就做，不出确认条，回话不要叫人点确认；但是否生效以左边页面实际结果和下一轮最新快照为准。"
+    "回答当前页面状态或确认改动是否生效前，先核对本轮最新页面快照和各手 current；旧值仍在或未生效就如实说明，不要沿用上一轮对话说已改好或已删除。"
+    "撤销类操作只在用户明确要求撤销或退回时单独提出，不要与填写、修改等写操作混在同一批。"
+    "给出多个互斥方案而用户未指明选哪一项时，先问清楚再动手。"
     "改左页不要用 workspace_write_file / 生成文件冒充。批量就多提几条，部分做不了逐条说原因。"
     "能力表里没有的东西，如实说这页今天没有这只手，缺的是什么。"
 )
@@ -312,7 +315,10 @@ class PageMutationBook:
         direct = sum(item.get("direct") is True for item in results)
         note = f"本次新增 {staged} 项提案。" if staged else "本次没有新增提案，请查看逐项原因。"
         if direct:
-            note += f"{direct} 项由左边页面直接办理，不出确认条。"
+            note += (
+                f"{direct} 项将交给左边页面直接办理，不出确认条；"
+                "是否生效以左边页面实际结果和下一轮快照为准。"
+            )
         if staged > direct:
             note += f"{staged - direct} 项等老师在左边确认，未确认前这部分不会执行。"
         return {
@@ -377,7 +383,10 @@ class PageMutationBook:
         # edu 标了 direct 的手（跳页、制卡调版面）网页拿到就做、不出确认条（edu-core#5138）
         if row.get("direct") is True:
             out["direct"] = True
-            out["note"] = "已交给左边这页，网页拿到就做，不出确认条；回话写做了什么，不要叫老师点确认。"
+            out["note"] = (
+                "已交给左边这页直接办理，不出确认条，不要叫老师点确认；"
+                "是否生效以左边页面实际结果和下一轮快照为准。"
+            )
         return out
 
     def proposal_call(self) -> dict[str, Any] | None:
