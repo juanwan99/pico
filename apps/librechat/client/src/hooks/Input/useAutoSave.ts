@@ -1,4 +1,4 @@
-import { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import axios from 'axios';
 import { useQueryClient } from '@tanstack/react-query';
 import { useToastContext } from '@librechat/client';
@@ -103,8 +103,6 @@ export const useAutoSave = ({
     (sameOwner && !isSubmitting && hasStreamStartFailed(getMessages(_conversationId)?.at(-1)));
   // A batched reconnect can confirm the destination before the old submit flag clears.
   const submittingHere = submission?.conversation?.conversationId === _conversationId;
-  const resumingHere = submittingHere && submission && 'resumeStreamId' in submission &&
-    !!submission.resumeStreamId;
   const usePendingFiles = reopenFiles ||
     (isSubmitting ? submittingHere || usePending || onPendingFiles : onPendingFiles && !filesEnded);
   const conversationId = draftId ?? (usePendingFiles && pendingId ? pendingId : _conversationId);
@@ -136,10 +134,6 @@ export const useAutoSave = ({
   const lastFileList = useRef(fileList);
   const loadingFiles = fileList === undefined || isFetching;
   const [missingIds, setMissingIds] = useState<string[] | null>(null);
-  const fileIds = useMemo(
-    () => Array.from(new Set([...(missingIds ?? []), ...files.keys()])),
-    [missingIds, files],
-  );
 
   // The first GET can predate successful uploads. Their mutations write to this same
   // cache while it is fetching. Keep those changes only until this request settles,
@@ -291,23 +285,19 @@ export const useAutoSave = ({
     if (!saveDrafts || conversationId == null || conversationId === '') {
       return;
     }
-    const sameDraft = conversationId === currentConversationId;
+    // ask clears consumed files. A send or resume keeps only the remaining composer draft.
+    const entering = currentConversationId === _conversationId && conversationId === pendingId;
+    const sameDraft = entering || conversationId === currentConversationId;
+    if (entering) localStorage.removeItem(LocalStorageKeys.FILES_DRAFT + currentConversationId);
+    if (conversationId !== currentConversationId) setCurrentConversationId(conversationId);
     const previous = lastFileList.current;
     lastFileList.current = fileList;
-    if (sameDraft && (loadingFiles || (missingIds === null && previous === fileList))) return;
-
-    if (!sameDraft) {
-      setCurrentConversationId(conversationId);
-      if (resumingHere && currentConversationId && currentConversationId === _conversationId &&
-          conversationId === pendingId) {
-        moveFileDraft(currentConversationId, conversationId);
-        return;
-      }
-      if (onPendingFiles && currentConversationId && pendingId && !isAskAnswerDraftId(conversationId)) {
-        moveFileDraft(currentConversationId, pendingId);
-        if (isSubmitting) return; // Keep live uploads when only the owner id changes.
-        moveFileDraft(pendingId, conversationId);
-      }
+    if (sameDraft) {
+      if (loadingFiles || (missingIds === null && previous === fileList)) return;
+    } else if (onPendingFiles && currentConversationId && pendingId && !isAskAnswerDraftId(conversationId)) {
+      moveFileDraft(currentConversationId, pendingId);
+      if (isSubmitting) return; // Keep the live upload objects when only the owner id changes.
+      moveFileDraft(pendingId, conversationId);
     }
 
     // A partial cache can resolve new uploads, but cannot expire older draft ids.
@@ -345,7 +335,6 @@ export const useAutoSave = ({
   }, [
     currentConversationId,
     _conversationId,
-    resumingHere,
     conversationId,
     onPendingFiles,
     fileList,
@@ -372,6 +361,7 @@ export const useAutoSave = ({
       return;
     }
 
+    const fileIds = Array.from(new Set([...(missingIds ?? []), ...files.keys()]));
     if (fileIds.length === 0) {
       localStorage.removeItem(`${LocalStorageKeys.FILES_DRAFT}${conversationId}`);
     } else {
@@ -380,5 +370,5 @@ export const useAutoSave = ({
         JSON.stringify(fileIds),
       );
     }
-  }, [files, conversationId, saveDrafts, currentConversationId, fileIds]);
+  }, [files, conversationId, saveDrafts, currentConversationId, missingIds]);
 };

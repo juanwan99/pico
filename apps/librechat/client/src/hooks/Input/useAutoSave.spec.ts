@@ -421,11 +421,12 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
           tab.result.current.reset();
         });
       },
-      send: () => {
+      send: () => act(() => {
         textarea.value = '';
-        act(() => tab.result.current.reset());
+        tab.result.current.setFiles(new Map());
+        tab.result.current.reset();
         tab.rerender({ conversationId: id, isSubmitting: true });
-      },
+      }),
       current: () => textarea.value,
     };
   }
@@ -609,6 +610,7 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       mockSubmittedFiles = withFiles ? [uploads[0]] : [];
       tab.show('chat-a', true);
       expect(tab.current()).toBe('留给下一条的文字');
+      expect(tab.fileIds()).toEqual(['beta']);
       const pending = `${Constants.PENDING_CONVO}:chat-a`;
       expect(drafts.getDraft(pending)).toBe('留给下一条的文字');
       tab.show('chat-a', false);
@@ -683,17 +685,28 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       expect(mockQueryClient.getQueryData(queryKey)).toEqual([beta, gamma, uploads[0]]);
     });
 
-    it('moves an upload made before resume confirmation into the running draft', async () => {
+    it.each(['sent', 'new', 'both'])('resumes only unsent uploads after reload (%s)', async (when) => {
+      if (when !== 'new') {
+        const first = openTab('chat-a');
+        first.type('带附件发送', uploads[0]);
+        mockSubmittedFiles = [uploads[0]];
+        first.send();
+        first.unmount();
+        mockSubmittedFiles = undefined;
+      }
       const tab = openTab('chat-a');
-      upload(tab);
-      expect(localStorage.getItem(filesA)).toBe('["tmp-b"]');
+      if (when !== 'sent') upload(tab);
+      const draft = when === 'sent' ? null : '["tmp-b"]';
+      expect(localStorage.getItem(filesA)).toBe(draft);
       reconnectA(tab);
-      expect(tab.fileIds()).toEqual(['tmp-b']);
-      expect(localStorage.getItem(pendingA)).toBe('["tmp-b"]');
+      expect(tab.fileIds()).toEqual(when === 'sent' ? [] : ['tmp-b']);
+      expect(localStorage.getItem(pendingA)).toBe(draft);
       expect(localStorage.getItem(filesA)).toBeNull();
-      await respond([]);
+      await respond(when === 'new' ? [] : [uploads[0]]);
+      tab.show('chat-a', true);
+      expect(tab.fileIds()).toEqual(when === 'sent' ? [] : ['tmp-b']);
       tab.finish();
-      expect(localStorage.getItem(filesA)).toBe('["tmp-b"]');
+      expect(localStorage.getItem(filesA)).toBe(draft);
       expect(localStorage.getItem(pendingA)).toBeNull();
     });
 
