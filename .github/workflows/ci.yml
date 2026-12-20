@@ -235,7 +235,7 @@ jobs:
 
   workbench-continue:
     needs: product-ui-build
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 7
     env: *replay-env
     steps:
