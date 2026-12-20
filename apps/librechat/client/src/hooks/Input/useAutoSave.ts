@@ -3,8 +3,10 @@ import axios from 'axios';
 import { useToastContext } from '@librechat/client';
 import { useWatch } from 'react-hook-form';
 import debounce from 'lodash/debounce';
+import unionBy from 'lodash/unionBy';
+import { useQueryClient } from '@tanstack/react-query';
 import { SetterOrUpdater, useRecoilValue } from 'recoil';
-import { LocalStorageKeys, Constants, EndpointURLs } from 'librechat-data-provider';
+import { LocalStorageKeys, Constants, EndpointURLs, QueryKeys } from 'librechat-data-provider';
 import type { TFile } from 'librechat-data-provider';
 import type { ExtendedFile } from '~/common';
 import { encodeBase64, getDraft, isAskAnswerDraftId, setDraft } from '~/utils';
@@ -14,8 +16,8 @@ import { useChatContext, useChatFormContext } from '~/Providers';
 import { useGetFiles, useStreamStatus } from '~/data-provider';
 import store from '~/store';
 
-function readFileDraft(id: string): string[] {
-  return JSON.parse(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + id) || '[]');
+function parseFileDraft(draft: string | null): string[] {
+  return JSON.parse(draft || '[]');
 }
 
 function moveFileDraft(from: string, to: string) {
@@ -133,26 +135,43 @@ export const useAutoSave = ({
 
   const fileIds = useMemo(() => Array.from(files.keys()), [files]);
   const { data: fileList, isFetching: fetchingFiles } = useGetFiles<TFile[]>();
-  const restoringFilesFor = useRef<string | null>(null);
-  const initialUploads = useRef<TFile[]>();
-  const receivedList = useRef(false);
+  const queryClient = useQueryClient();
+  const restoringFilesFor = useRef<{ id: string; draft: string } | null>(null);
 
-  // Before the first GET resolves, the query contains only files added since it started.
-  // Its older response can omit those uploads. A later refetch supersedes both.
+  // Uploads write to the shared cache while the first GET is in flight. Merge those
+  // writes once, at the end of that request, even if New chat unmounts the composer.
   useEffect(() => {
-    if (fetchingFiles) {
-      initialUploads.current = receivedList.current ? undefined : fileList;
-    } else if (fileList) {
-      receivedList.current = true;
-    }
-  }, [fetchingFiles, fileList]);
+    if (!saveDrafts || !fetchingFiles) return;
+    const cache = queryClient.getQueryCache();
+    const query = cache.find<TFile[]>([QueryKeys.files]);
+    if (!query || query.state.data !== undefined) return;
+
+    let uploads: TFile[] = [];
+    const unsubscribe = cache.subscribe((event) => {
+      if (event.query !== query) return;
+      if (event.type === 'removed') return unsubscribe();
+      if (event.type !== 'updated') return;
+      if (event.action.type === 'error') return unsubscribe();
+      if (event.action.type !== 'success') return;
+      if (event.action.manual) {
+        uploads = event.action.data;
+        return;
+      }
+      unsubscribe();
+      if (uploads.length) {
+        queryClient.setQueryData([QueryKeys.files], unionBy(event.action.data, uploads, 'file_id'));
+      }
+    });
+    return () => {
+      if (!uploads.length) unsubscribe();
+    };
+  }, [fetchingFiles, queryClient, saveDrafts]);
 
   const restoreFiles = useCallback(
     (filesDraft: string[]) => {
-      const available = initialUploads.current ? fileList?.concat(initialUploads.current) : fileList;
       filesDraft.forEach((fileId) => {
-        const fileToRecover = available?.find((f) => f.file_id === fileId) ??
-          available?.find((f) => f.temp_file_id === fileId);
+        const fileToRecover = fileList?.find((f) => f.file_id === fileId) ??
+          fileList?.find((f) => f.temp_file_id === fileId);
 
         if (fileToRecover) {
           setFiles((currentFiles) => {
@@ -283,30 +302,24 @@ export const useAutoSave = ({
     if (conversationId === currentConversationId) {
       return;
     }
-    const waitingFor = restoringFilesFor.current;
-    const waitingHere = waitingFor === conversationId;
-    // Autosave is paused until restoration. On departure retain completed additions
-    // alongside the original ids, without transferring an in-flight upload to another chat.
-    if (waitingFor && !waitingHere) {
-      const added = fileIds.filter((id) =>
-        initialUploads.current?.some((file) => file.temp_file_id === id || file.file_id === id),
-      );
-      if (added.length) {
-        const ids = [...readFileDraft(waitingFor), ...added];
-        localStorage.setItem(LocalStorageKeys.FILES_DRAFT + waitingFor, JSON.stringify(ids));
-      }
-    }
+    const waiting = restoringFilesFor.current;
+    const waitingHere = waiting?.id === conversationId;
     const moving = onPendingFiles && currentConversationId && pendingId &&
       !isAskAnswerDraftId(conversationId);
-    if (
-      !moving &&
-      (fileList === undefined || fetchingFiles) &&
-      localStorage.getItem(LocalStorageKeys.FILES_DRAFT + conversationId) != null
-    ) {
+    const key = LocalStorageKeys.FILES_DRAFT + conversationId;
+    const draft = moving ? null : localStorage.getItem(key);
+    if ((fileList === undefined || fetchingFiles) && draft != null) {
       if (!waitingHere) {
-        restoringFilesFor.current = conversationId;
+        restoringFilesFor.current = { id: conversationId, draft };
         setCurrentConversationId(null);
         setFiles(new Map());
+      } else if (fileList) {
+        // Save completed additions now. New chat clears the composer before navigation.
+        const added = fileIds.filter((id) =>
+          fileList.some((file) => file.temp_file_id === id || file.file_id === id),
+        );
+        const ids = [...new Set([...parseFileDraft(waiting.draft), ...added])];
+        localStorage.setItem(key, JSON.stringify(ids));
       }
       return;
     }
@@ -323,7 +336,9 @@ export const useAutoSave = ({
     // keeps only completed files. Both migrate the composer's full set of ids.
     if (!waitingHere && !(moving && endedOffline)) setFiles(new Map());
     try {
-      restoreFiles(moving ? fileIds : readFileDraft(conversationId));
+      // Restore just the original ids, leaving additions in the live composer untouched.
+      const original = waitingHere ? waiting.draft : draft;
+      restoreFiles(moving ? fileIds : parseFileDraft(original));
     } catch (e) {
       console.error(e);
     }
