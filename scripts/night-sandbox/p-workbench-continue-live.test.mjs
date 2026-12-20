@@ -100,9 +100,10 @@ test('a newer paused run leaves the old reply last and catches a message-only co
   const old = { id: 'r1', task_id: 't1', request_message_id: 'u1', status: 'succeeded',
     created_at: '2026-12-01T09:00:00', ended_at: '2026-12-01T09:01:00' };
   const read = (path, body) => rewriteLedger({
-    request: () => ({ url: () => 'https://invalid.example/api/pico/v1/' + path }),
+    request: () => ({ method: () => 'GET', url: () => 'https://invalid.example/api/pico/v1/' + path }),
     fetch: async () => ({ json: async () => body }),
     fulfill: ({ json }) => json,
+    fallback: () => 'passthrough',
   }, state);
   const poll = () => read('tasks/t1/runs', { runs: [old] });
   const { runs } = await poll();
@@ -113,6 +114,10 @@ test('a newer paused run leaves the old reply last and catches a message-only co
   assert.notEqual(latest.id, previous.id);
   assert.ok(latest.created_at > previous.ended_at);
   assert.equal(latest.status, 'succeeded');
+  assert.deepEqual(await read('usage/points?run_id=' + latest.id), {
+    phase: 'settled', points: '0.000', wallet: false, run_id: latest.id,
+  });
+  assert.equal(await read('usage/points?run_id=' + previous.id), 'passthrough');
   const { events } = await read('runs/' + latest.id + '/events');
   assert.equal(events.at(-1).run_id, latest.id);
   assert.equal(events.at(-1).type, 'run.status');

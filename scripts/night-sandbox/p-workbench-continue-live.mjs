@@ -50,9 +50,14 @@ export function fakeEvents(events, runId, payload) {
   return events.map((event, index) => index === last ? { ...event, payload } : event);
 }
 
-const ledgerApi = /\/api\/pico\/v1\/(?:tasks\/[^/]+\/runs|runs\/([^/]+)\/events)$/;
+const ledgerApi = /\/api\/pico\/v1\/(?:tasks\/[^/]+\/runs|runs\/([^/]+)\/events|usage\/points\?run_id=([^&]+))$/;
 export async function rewriteLedger(route, state) {
-  const runId = route.request().url().match(ledgerApi)[1];
+  const [, runId, pointsId] = route.request().url().match(ledgerApi);
+  // PointsMeterProvider 会查询终态积分，只有虚构的运行在服务端查不到。
+  if (pointsId) {
+    if (pointsId !== state.latest?.id || route.request().method() !== 'GET') return route.fallback();
+    return route.fulfill({ json: { phase: 'settled', points: '0.000', wallet: false, run_id: pointsId } });
+  }
   const { status, payload, previous } = state.item;
   if (previous && runId && runId === state.latest?.id) {
     return route.fulfill({ json: { events: [
