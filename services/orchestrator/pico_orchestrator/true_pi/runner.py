@@ -77,16 +77,12 @@ def _can_reuse_scoped_client(
     loop: asyncio.AbstractEventLoop,
     task: asyncio.Task[Any] | None,
     owner_key: str | None,
-    *,
-    exact_owner: bool,
 ) -> bool:
     if current is None or current.client.is_closed or current.loop_ref() is not loop:
         return False
     if task is None or current.task_ref is None or current.task_ref() is not task:
         return False
-    if exact_owner:
-        return current.owner_key == owner_key
-    return current.owner_key is None or current.owner_key == owner_key
+    return current.owner_key == owner_key
 
 
 @contextlib.asynccontextmanager
@@ -97,7 +93,7 @@ async def runner_http_client_scope(
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     current = _SCOPED_HTTP_CLIENT.get()
-    if _can_reuse_scoped_client(current, loop, task, owner_key, exact_owner=True):
+    if _can_reuse_scoped_client(current, loop, task, owner_key):
         assert current is not None
         yield current.client
         return
@@ -125,7 +121,7 @@ async def _runner_http_client(
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     current = _SCOPED_HTTP_CLIENT.get()
-    if _can_reuse_scoped_client(current, loop, task, owner_key, exact_owner=False):
+    if _can_reuse_scoped_client(current, loop, task, owner_key):
         assert current is not None
         yield current.client
         return
