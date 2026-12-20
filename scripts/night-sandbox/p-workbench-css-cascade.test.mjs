@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { checkCascade, picoRules } from './p-workbench-css-cascade.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-css-cascade.mjs', import.meta.url));
+const expectedGenerator = fileURLToPath(new URL('../../apps/librechat/client/scripts/picoCssExpected.mjs', import.meta.url));
 const client = new URL('../../apps/librechat/client/', import.meta.url);
 const require = createRequire(new URL('package.json', client));
 const postcss = require('postcss');
@@ -37,7 +41,7 @@ pico.walkRules(rule => { rules.push(rule); });
 let declarations = 0;
 pico.walkDecls(() => { declarations++; });
 
-async function run(t, body, status = 200) {
+async function run(t, body, status = 200, env = process.env) {
   const server = createServer((req, res) => {
     if (req.url === '/login') {
       res.writeHead(200, { 'Content-Type': 'text/html' });
@@ -55,7 +59,7 @@ async function run(t, body, status = 200) {
   await once(server, 'listening');
   t.after(() => server.close());
   const base = 'http://127.0.0.1:' + server.address().port;
-  return promisify(execFile)(process.execPath, [script, '--base-url', base]);
+  return promisify(execFile)(process.execPath, [script, '--base-url', base], { env });
 }
 
 test('reads the full client CSS build linked by /login', async t => {
@@ -113,4 +117,27 @@ test('removing each normalized Pico rule reports only the missing selector', asy
 
 test('an empty source cannot certify a full build', async () => {
   await assert.rejects(picoRules('/* empty */'), /No Pico rules/);
+});
+
+test('precompiled PICO_EXPECTED_CSS verifies source digest and checks the full build without dev compilers', async t => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'pico-css-expected-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const expectedFile = path.join(dir, 'pico-css-expected.css');
+  await promisify(execFile)(process.execPath, [expectedGenerator, '--out', expectedFile]);
+
+  const { stdout } = await run(t, css, 200, { ...process.env, PICO_EXPECTED_CSS: expectedFile });
+  const totals = `${rules.length}/${rules.length} rules · ${declarations}/${declarations} declarations`;
+  assert.match(stdout, new RegExp('^PASS .*' + totals));
+
+  const staleFile = path.join(dir, 'stale.css');
+  writeFileSync(staleFile, `/* pico-css-sha256: ${'0'.repeat(64)} */\n.pico-wb-sidebar{font-size:14px}\n`);
+  await assert.rejects(run(t, css, 200, { ...process.env, PICO_EXPECTED_CSS: staleFile }), {
+    code: 1, stderr: /digest mismatch/i,
+  });
+
+  const missingHeader = path.join(dir, 'no-header.css');
+  writeFileSync(missingHeader, '.pico-wb-sidebar{font-size:14px}\n');
+  await assert.rejects(run(t, css, 200, { ...process.env, PICO_EXPECTED_CSS: missingHeader }), {
+    code: 1, stderr: /pico-css-sha256/i,
+  });
 });

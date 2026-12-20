@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /** #1726 · inspect the Vite entry stylesheet loaded by an anonymous /login. */
-import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
+import { compilePicoCss, readVerifiedExpectedCss } from '../../apps/librechat/client/scripts/picoCssExpected.mjs';
 import { ROOT, loadPlaywright } from './lib.mjs';
 
 const client = path.join(ROOT, 'apps/librechat/client');
@@ -18,28 +18,13 @@ function rulesOf(css) {
   return rules;
 }
 
-export async function picoRules(source = readFileSync(entry, 'utf8')) {
-  // Expand only Pico imports in the same PostCSS pass as the overrides. The client's
-  // preset-env generates static fallbacks before Tailwind and autoprefixer run.
-  const plugins = require('./postcss.config.cjs').plugins.map(plugin => {
-    if (plugin === require('postcss-import')) {
-      return plugin({ filter: file => path.basename(file).startsWith('pico-') });
-    }
-    if (plugin === require('tailwindcss')) return plugin(require.resolve('./tailwind.config.cjs'));
-    return plugin;
-  });
-  const result = await postcss(plugins).process(source, { from: entry });
-
-  // Use Vite's resolved legacy target (e.g. chrome61 -> chrome 61). Minify the whole
-  // sheet together so values, shorthands and split/merged selectors match the build.
-  const { build } = await require('vite').resolveConfig({ root: client }, 'build');
-  const { browserslistToTargets, transform } = require('lightningcss');
-  const targets = browserslistToTargets([build.cssTarget.replace(/\d/, ' $&')]);
-  const { code } = transform({
-    filename: entry, code: Buffer.from(result.css), minify: true, targets,
-  });
-  const rules = rulesOf(code);
-  if (!rules.length) throw new Error('No Pico rules in ' + entry);
+export async function picoRules(source) {
+  const precompiled = source === undefined ? process.env.PICO_EXPECTED_CSS : '';
+  const css = precompiled
+    ? readVerifiedExpectedCss(precompiled, client)
+    : (await compilePicoCss(client, source)).css;
+  const rules = rulesOf(css);
+  if (!rules.length) throw new Error('No Pico rules in ' + (precompiled || entry));
   return rules;
 }
 
