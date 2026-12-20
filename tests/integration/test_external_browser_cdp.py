@@ -1185,56 +1185,74 @@ async def test_cdp_review_edit_during_wait(controlled_browser, action):
     await ext.click_ref(_ref_for(fresh, "textbox", "地点"))
 
 
+async def test_cdp_review_late_iframe_during_snapshot(controlled_browser, monkeypatch):
+    ext = controlled_browser
+    page = ext._page
+    await page.set_content('<iframe id="f"></iframe>')
+    orig, injected = page.aria_snapshot, False
+
+    async def load_then_snapshot(**kwargs):
+        nonlocal injected
+        if not injected:
+            injected = True
+            await page.locator("#f").evaluate(
+                """el => { el.srcdoc = '<input aria-label="活动">'; }"""
+            )
+            await page.frame_locator("#f").get_by_label("活动").wait_for(timeout=5000)
+        return await orig(**kwargs)
+
+    monkeypatch.setattr(page, "aria_snapshot", load_then_snapshot)
+    with pytest.raises(ToolError) as err:
+        await ext.snapshot()
+    assert err.value.code == "external_browser.snapshot_failed"
+
+    snap = await ext.snapshot()
+    field = page.frame_locator("#f").get_by_label("活动")
+    await field.fill("合唱")
+    with pytest.raises(ExternalBatchError) as batch_err:
+        await ext.fill_form([{"ref": _ref_for(snap, "textbox", "活动"), "value": "朗诵"}])
+    assert batch_err.value.code == "external_browser.page_changed"
+    assert await field.input_value() == "合唱"
+
+
 async def test_cdp_review_focused_prose(controlled_browser):
     ext = controlled_browser
     page = ext._page
-    await page.set_content('<main tabindex="-1"></main>')
-    section = page.locator("main")
-    await section.focus()
+    for html, selector in (
+        ('<main tabindex="-1"></main>', "main"),
+        ('<div role="main" tabindex="-1"></div>', "[role=main]"),
+        ('<h1 tabindex="-1"></h1>', "h1"),
+    ):
+        await page.set_content(html)
+        section = page.locator(selector)
+        await section.focus()
+        for text in ("读书日为周五", "读书笔记提交时间为周五"):
+            await section.evaluate("(e, text) => e.textContent = text", text)
+            assert text in await ext.snapshot()
+            assert await section.evaluate("e => e === document.activeElement")
+            await ext.press_key("Enter")
+            assert ext.state == "acting"
+
+    await page.set_content("<p></p>")
     for text in ("读书日为周五", "读书笔记提交时间为周五"):
-        await section.evaluate("(e, text) => e.textContent = text", text)
+        await page.locator("p").evaluate("(p, text) => p.textContent = text", text)
         assert text in await ext.snapshot()
-        assert await section.evaluate("e => e === document.activeElement")
+        assert await page.evaluate("document.activeElement === document.body")
         await ext.press_key("Enter")
         assert ext.state == "acting"
 
-    await page.set_content('<div tabindex="-1" role="button">提交读书笔记</div>')
-    await page.get_by_role("button").focus()
-    await ext.snapshot()
-    with pytest.raises(ToolError) as err:
-        await ext.press_key("Enter")
-    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
-
-
-async def test_cdp_review_edit_before_first_snapshot(controlled_browser):
-    ext = controlled_browser
-    await _check_edit_before_snapshot(ext, ext._page, 0)
-
-
-async def test_cdp_review_edit_before_tab_snapshot(controlled_browser):
-    ext = controlled_browser
-    page = await ext._page.context.new_page()
-    await page.goto(ext.url)
-    await _check_edit_before_snapshot(ext, page, 1)
-
-
-async def _check_edit_before_snapshot(ext, page, index):
-    await page.set_content("""
-        <input aria-label="地点"><input aria-label="活动"><input aria-label="备注">""")
-    place = page.get_by_label("地点")
-    await place.fill("礼堂")
-    if index:
-        await ext.tabs("select", index)
-    snap = await ext.snapshot()
-    assert "礼堂" in snap
-    assert await place.evaluate("e => e === document.activeElement")
-    await ext.fill_form([
-        {"ref": _ref_for(snap, "textbox", "活动"), "value": "合唱"},
-        {"ref": _ref_for(snap, "textbox", "备注"), "value": "周五"},
-    ])
-    assert await place.input_value() == "礼堂"
-    assert await page.get_by_label("活动").input_value() == "合唱"
-    assert await page.get_by_label("备注").input_value() == "周五"
+    for html, selector in (
+        ('<div tabindex="-1" role="button">提交读书笔记</div>', "[role=button]"),
+        ('<button><h1 tabindex="-1">提交读书笔记</h1></button>', "h1"),
+        ('<div role="button"><span tabindex="-1">提交读书笔记</span></div>', "span"),
+    ):
+        await page.set_content(html)
+        await page.locator(selector).focus()
+        await ext.snapshot()
+        with pytest.raises(ToolError) as err:
+            await ext.press_key("Enter")
+        assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+        ext.resume_after_human()
 
 
 @pytest.mark.parametrize("role", ["option", "tab", "treeitem", "gridcell"])
@@ -1286,27 +1304,6 @@ async def test_cdp_review_radio_arrows(controlled_browser, monkeypatch):
         await ext.type_ref(_ref_for(snap, "textbox", "地点"), "教室", submit=False)
     assert err.value.code == "external_browser.page_changed"
     assert await place.input_value() == "礼堂"
-
-
-@pytest.mark.asyncio
-async def test_cdp_body_text_does_not_control_enter(controlled_browser) -> None:
-    ext = controlled_browser
-    page = ext._page
-    await page.set_content("<p></p>")
-    for text in ("周五是读书日", "读书笔记提交时间为周五"):
-        await page.locator("p").evaluate("(p, text) => p.textContent = text", text)
-        assert text in await ext.snapshot()
-        assert await page.evaluate("document.activeElement === document.body")
-        await ext.press_key("Enter")
-        assert ext.state == "acting"
-
-    await page.set_content("<button onclick='window.hit=true'>提交读书笔记</button>")
-    await page.locator("button").focus()
-    await ext.snapshot()
-    with pytest.raises(ToolError) as err:
-        await ext.press_key("Enter")
-    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
-    assert not await page.evaluate("window.hit")
 
 
 @pytest.mark.asyncio

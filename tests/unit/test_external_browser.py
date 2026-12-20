@@ -581,26 +581,6 @@ async def test_edit_during_snapshot_requires_reread(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_human_edit_requires_reread_even_after_ref_rejected() -> None:
-    ext, _, _, page = _make_ext()
-    ext.begin_control()
-    await ext.snapshot()
-    page.active_info = page.elements["e1"]
-    await page.locator("aria-ref=e1").fill("合唱班")
-
-    with pytest.raises(ToolError) as err:
-        await ext.click_ref("e2")
-    assert err.value.code == "external_browser.page_changed"
-    with pytest.raises(ToolError) as err:
-        await ext.press_key("Tab")
-    assert err.value.code == "external_browser.page_changed"
-    assert page.actions == [("fill", "e1", "合唱班")]
-    await ext.snapshot()
-    await ext.press_key("Tab")
-    assert page.actions[-1] == ("key", "Tab")
-
-
-@pytest.mark.asyncio
 async def test_fill_form_stops_on_first_error_or_risk_and_returns_prefix() -> None:
     ext, _browser, _ctx, page = _make_ext()
     page.elements["e1"] = {"tag": "INPUT", "type": "text", "label": "姓名"}

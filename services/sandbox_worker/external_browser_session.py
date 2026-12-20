@@ -38,20 +38,28 @@ _WATCH_JS = """(delta, focus) => {
     window.__picoExtWatch = s;
   }
   const s = window.__picoExtWatch;
-  const bind = doc => {
-    """ + _g._DEEP_JS + """
-    doc.defaultView.__picoExtWatch = s;
-    // A field edited before the snapshot can still fire change on blur.
-    const field = focus(doc);
-    if (field?.matches('input,textarea')) s.pendingChange.add(field);
-    for (const type of ['pointerdown', 'keydown', 'input', 'change'])
-      doc.addEventListener(type, s.watch, true);
+  """ + _g._DEEP_JS + """
+  const docs = (doc, out = []) => {
+    out.push(doc);
     for (const frame of deep(doc, 'iframe,frame'))
-      if (frame.contentDocument) bind(frame.contentDocument);
+      if (frame.contentDocument) docs(frame.contentDocument, out);
+    return out;
   };
-  if (delta === null) bind(document);
+  const live = delta === null || delta >= 0 ? docs(document) : [];
+  if (delta === null) {
+    s.docs = new WeakSet(live);
+    for (const doc of live) {
+      if (doc.defaultView) doc.defaultView.__picoExtWatch = s;
+      // A field edited before the snapshot can still fire change on blur.
+      const field = focus(doc);
+      if (field?.matches('input,textarea')) s.pendingChange.add(field);
+      for (const type of ['pointerdown', 'keydown', 'input', 'change'])
+        doc.addEventListener(type, s.watch, true);
+    }
+  }
   s.internal = delta === null ? 0 : Math.max(0, s.internal + delta);
   if (!s.internal) s.field = s.radio = null;
+  if (delta >= 0 && (s.docs ? live.some(doc => !s.docs.has(doc)) : delta === 0)) return null;
   return s.seq;
 }"""
 _WATCH_SNAPSHOT_JS = f"() => ({_WATCH_JS})(null, {FOCUS_JS})"

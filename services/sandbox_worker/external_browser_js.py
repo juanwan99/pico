@@ -6,13 +6,26 @@ from __future__ import annotations
 EL_JS = """(e, focused = false) => {
   const watch = window.__picoExtWatch;
   if (watch?.internal) watch.field = e;
-  // Programmatic focus on a prose container does not make its text a control name.
-  if (focused && !e.isContentEditable && !e.closest('button,a,[role]') &&
-      e.matches('html,body,main,article,section,div,p,span,header,footer,aside'))
-    return {tag: e.tagName, frame_url: self.origin};
   const lo = v => String(v || '').toLowerCase(),
     g = (n, k) => lo(n.getAttribute?.(k)),
-    q = (n, s) => [...n.querySelectorAll(s)],
+    proseRoles = new Set([
+      'main', 'region', 'article', 'document', 'heading', 'banner', 'contentinfo',
+      'complementary', 'navigation', 'paragraph', 'blockquote', 'note',
+      'presentation', 'none', 'generic',
+    ]),
+    nonProse = node => {
+      for (let n = node; n; n = n.parentElement || n.getRootNode?.()?.host) {
+        if (n.matches?.('button,a,input,textarea,select,summary')) return true;
+        const roles = g(n, 'role').trim();
+        if (roles && roles.split(/\\s+/).some(r => !proseRoles.has(r))) return true;
+      }
+      return false;
+    };
+  // Programmatic focus on a prose/landmark/heading container is not a control name.
+  if (focused && !e.isContentEditable && !nonProse(e) && e.matches(
+      'html,body,main,article,section,div,p,span,header,footer,aside,h1,h2,h3,h4,h5,h6'))
+    return {tag: e.tagName, frame_url: self.origin};
+  const q = (n, s) => [...n.querySelectorAll(s)],
     t = lo(e.type) || g(e, 'type'),
     r = g(e, 'role'),
     f = e.form || e.closest?.('form'),
