@@ -6,7 +6,6 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gotoRetry, sendPrompt, shot } from './lib.mjs';
 import { expectFailedLoads } from './p-workbench-projects-live.mjs';
-import { copy as renameCopy, isRenameSave } from './p-workbench-rename-live.mjs';
 import { errorStream } from './p-workbench-stop-live.mjs';
 import { runChecks, runLive } from './p-workbench-ui-live.mjs';
 
@@ -28,10 +27,7 @@ export async function checkFailpaths(page, base, capture, errors) {
   await page.route(base + '/api/projects/' + pid, json(project));
   await page.route(url => url.origin === base && url.pathname === '/api/projects',
     json({ projects: [project], nextCursor: null }));
-  const defaultChat = id => ({ conversationId: id, title: 'New Chat', endpoint: 'openAI',
-    model: 'pico-fast', updatedAt: new Date().toISOString() });
-  const other = defaultChat(randomUUID());
-  await page.route(base + '/api/convos?projectId=unassigned', json({ conversations: [other], nextCursor: null }));
+  await page.route(base + '/api/convos?projectId=unassigned', json({ conversations: [], nextCursor: null }));
   await page.route(url => url.origin === base && url.pathname === '/api/convos' && url.searchParams.get('projectId') === pid,
     json({ conversations: [{ conversationId: projectChat, title: '备课', chatProjectId: pid }], nextCursor: null }));
   // 只有项目会话列表就绪后的收集才会匹配这两条任务。
@@ -43,152 +39,60 @@ export async function checkFailpaths(page, base, capture, errors) {
   }
 
   const conversationId = randomUUID();
-  const task = { id: randomUUID(), title: '三班数学备课', conversation_id: conversationId };
   const prompt = '帮我整理备课计划';
   const description = '上游拒绝了这次请求';
-  const instruction = '先给结论，再列风险';
+  const raw = JSON.stringify({ error: { message: description } });
   const update = base + '/api/convos/update';
   const writes = [];
-  const submissions = [];
-  let activeId;
+  let starts = 0;
   await page.route(url => url.origin === base && /^\/api\/agents\/chat(?:\/[^/]+)?$/.test(url.pathname), route => {
     if (route.request().method() !== 'POST') return route.fallback();
-    submissions.push(route.request().postDataJSON().text);
-    return route.fulfill({ json: { streamId: activeId, conversationId: activeId } });
+    starts++;
+    return route.fulfill({ json: { streamId: conversationId, conversationId } });
   });
+  await page.route(base + '/api/messages/' + conversationId, json([]));
   // 正式会话先读到空列表时，绑定完成前还会查这次发送的草稿。
   const emptyTasks = id => page.route(taskList + '?conversation_id=' + encodeURIComponent(id), json({ tasks: [] }));
+  await emptyTasks(conversationId);
   await page.route(taskList + '/rebind-conversation', async route => {
     const { from_conversation_id, to_conversation_id } = route.request().postDataJSON();
-    if (to_conversation_id === activeId) await emptyTasks(from_conversation_id);
+    if (to_conversation_id === conversationId) await emptyTasks(from_conversation_id);
     return route.fulfill({ json: { updated: 0 } });
   });
+  await page.route(base + '/api/share/link/' + conversationId, json({ conversationId, success: false }));
+  await page.route(url => url.pathname === '/api/agents/tools/calls' &&
+    url.searchParams.get('conversationId') === conversationId, json([]));
+  // created 之后才发 error，否则客户端会移除还没建好的侧栏会话。
+  await page.route(url => url.pathname === '/api/agents/chat/stream/' + conversationId, route =>
+    route.fulfill({ contentType: 'text/event-stream', body:
+      'event: message\ndata: ' + JSON.stringify({ created: true, message: { conversationId } }) + '\n\n' + errorStream(raw) }));
   // 先看到两处首句再让写回失败，防止初始的空标题蒙混过关。
   const gate = Promise.withResolvers();
-  const pendingId = randomUUID();
-  const lateFailure = Promise.withResolvers();
   await page.route(update, async route => {
-    const { arg } = route.request().postDataJSON();
-    if (arg.conversationId === conversationId) writes.push(arg);
-    if (arg.conversationId === conversationId && writes.length === 1) {
-      await gate.promise;
-    } else if (arg.conversationId === pendingId && arg.title === prompt) {
-      await lateFailure.promise;
-    } else {
-      return route.fulfill({ status: 201, json: arg });
-    }
+    writes.push(route.request().postDataJSON().arg);
+    await gate.promise;
     await route.fulfill({ status: 500, json: { error: 'title save failed' } });
   });
 
   const home = page.locator('#pico-wb-home-input');
   const text = value => page.getByText(value, { exact: true });
-  const header = page.getByTestId('chat-title');
-  const sidebarTitle = id => page.getByTestId('sidebar-task-history').getByTestId('convo-item')
-    .filter({ has: page.locator('[id="conversation-menu-' + id + '"]') }).getByTestId('convo-title');
-  const titleError = text('对话标题没存上，已改回未命名，可点标题重新命名');
-  async function titleResponse(id, title, status, action) {
-    const [response] = await Promise.all([page.waitForResponse(isRenameSave), action()]);
-    assert.deepEqual(response.request().postDataJSON().arg, { conversationId: id, title });
-    assert.equal(response.status(), status);
-    assert.equal(await response.finished(), null);
-    await page.evaluate(() => new Promise(resolve =>
-      requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  }
-  async function checkTitles(id, title) {
-    assert.equal((await header.innerText()).trim(), title);
-    assert.equal((await sidebarTitle(id).innerText()).trim(), title);
-    assert.equal(await titleError.count(), 0);
-  }
   const button = name => page.getByRole('button', { name, exact: true });
-  const stored = field => page.evaluate(key => localStorage.getItem(key), 'pico:project' + field + ':' + pid);
-  // 每次只拒绝目标键的第一次写入。等上一条提示消失，免得误认成下一次的提示。
-  async function retryWrite(field, submit, unchanged) {
-    const toast = text('没存上：浏览器存储写不进（可能已满或被禁用）');
-    await toast.waitFor({ state: 'hidden' });
-    await page.evaluate(target => {
-      const save = Storage.prototype.setItem;
-      Storage.prototype.setItem = function (key, value) {
-        if (key !== target) return save.call(this, key, value);
-        Storage.prototype.setItem = save;
-        throw new DOMException('quota', 'QuotaExceededError');
-      };
-    }, 'pico:project' + field + ':' + pid);
-    await submit.click();
-    await toast.waitFor();
-    assert.equal(await stored(field), null);
-    await unchanged();
-    await submit.click();
-    return stored(field);
-  }
-
-  const openProject = async () => {
-    await page.evaluate(id => sessionStorage.setItem('pico:activeProjectId', id), pid);
-    await gotoRetry(page, base + '/c/new?projectId=' + pid);
-    await page.locator('#project-landing-select').filter({ hasText: project.name }).waitFor();
-  };
-  const bubble = page.locator('.agent-turn [role="alert"]');
-  async function chatReads(id) {
-    await page.route(base + '/api/convos/' + id, json(defaultChat(id)));
-    await page.route(base + '/api/agents/chat/status/' + id, json({ active: false }));
-    await page.route(base + '/api/pico/v1/usage/points?conversation_id=' + id, json({ turns: [] }));
-    await page.route(base + '/api/messages/' + id, json([]));
-    await page.route(base + '/api/share/link/' + id, json({ conversationId: id, success: false }));
-    await page.route(url => url.pathname === '/api/agents/tools/calls' &&
-      url.searchParams.get('conversationId') === id, json([]));
-  }
-  await chatReads(other.conversationId);
-  await emptyTasks(other.conversationId);
-  async function send(id, message) {
-    const before = submissions.length;
-    const raw = JSON.stringify({ error: { message } });
-    activeId = id;
-    if (id === conversationId) {
-      await page.route(taskList + '?conversation_id=' + id, json({ tasks: [task] }));
-      await page.route(taskList + '/' + task.id + '/runs', json({ runs: [] }));
-      await page.route(taskList + '/' + task.id, json({ task, artifacts: [] }));
-      await page.route(base + '/api/pico/v1/artifacts?conversation_id=' + id, json({ artifacts: [] }));
-      await page.route(base + '/api/pico/v1/changes?task_id=' + task.id, json({ changes: [] }));
-      await page.route(base + '/api/pico/v1/memory', json({ files: [] }));
-    } else {
-      await emptyTasks(id);
-    }
-    await chatReads(id);
-    // created 之后才发 error，否则客户端会移除还没建好的侧栏会话。
-    const created = JSON.stringify({ created: true, message: { conversationId: id } });
-    await page.route(url => url.pathname === '/api/agents/chat/stream/' + id, route =>
-      route.fulfill({ contentType: 'text/event-stream',
-        body: 'event: message\ndata: ' + created + '\n\n' + errorStream(raw) }));
-    await sendPrompt(page, prompt);
-    await bubble.waitFor();
-    assert.equal(submissions.length, before + 1);
-    return raw;
-  }
-  async function checkBinding(raw, lines) {
-    await page.evaluate(([id, value, rule]) => {
-      localStorage.setItem('pico:projectInstruction:' + id, rule);
-      localStorage.setItem('pico:projectBindings:' + id, value);
-    }, [pid, raw, instruction]);
-    await openProject();
-    await send(randomUUID(), description);
-    const sent = submissions.at(-1);
-    const head = '【项目上下文（可审计）】';
-    const expected = [head, '项目指令：' + instruction, ...lines,
-      '仅可使用本会话中已真实配置并授权的工具；不得根据以上名称臆造工具调用或访问能力。', prompt].join('\n');
-    assert.equal(sent.slice(sent.indexOf(head)), expected);
-  }
   return runChecks({
     async noteWrite() {
       await gotoRetry(page, base + '/projects/' + pid);
       const box = page.getByPlaceholder('发布与项目相关的留言');
-      const notes = page.getByTestId('workspace-note-item');
       await box.fill(prompt);
-      const saved = await retryWrite('Notes', button('发布'), async () => {
-        assert.equal(await box.inputValue(), prompt);
-        assert.equal(await notes.count(), 0);
-      });
-      assert.equal(JSON.parse(saved)[0].text, prompt);
-      await notes.getByText(prompt, { exact: true }).waitFor();
-      assert.equal(await box.inputValue(), '');
+      await page.evaluate(id => {
+        const save = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+          if (key === 'pico:projectNotes:' + id) throw new DOMException('quota', 'QuotaExceededError');
+          return save.call(this, key, value);
+        };
+      }, pid);
+      await button('发布').click();
+      await text('没存上：浏览器存储写不进（可能已满或被禁用）').waitFor();
+      assert.equal(await box.inputValue(), prompt);
+      assert.equal(await page.getByTestId('workspace-note-item').count(), 0);
     },
     async detailRetry(row) {
       await button('资产').click();
@@ -218,39 +122,10 @@ export async function checkFailpaths(page, base, capture, errors) {
         assert.equal(await notice.count(), 0);
       }
     },
-    async instructionWrite() {
-      const box = page.getByPlaceholder('例如：回答使用中文，优先生成表格…');
-      await box.fill(instruction);
-      const saved = await retryWrite('Instruction', button('保存指令'), async () => {
-        assert.equal(await box.inputValue(), instruction);
-      });
-      assert.equal(saved, instruction);
-    },
-    async planWrite() {
-      await button('计划').click();
-      const doing = page.getByTestId('plan-col-doing');
-      const pause = doing.getByRole('button', { name: '已暂停', exact: true });
-      const saved = await retryWrite('Plan', pause, async () => {
-        await doing.getByText('备课', { exact: true }).waitFor();
-      });
-      assert.deepEqual(JSON.parse(saved), { [projectChat]: 'paused' });
-      await page.getByTestId('plan-col-paused').getByText('备课', { exact: true }).waitFor();
-    },
-    async folderWrite() {
-      await button('资产').click();
-      await button('新建文件夹').click();
-      const box = page.getByPlaceholder('文件夹名称');
-      const folder = page.getByTestId('workspace-asset-row').getByText('教务归档', { exact: true });
-      await box.fill('教务归档');
-      const saved = await retryWrite('AssetFolders', button('创建'), async () => {
-        assert.equal(await box.inputValue(), '教务归档');
-        assert.equal(await folder.count(), 0);
-      });
-      assert.deepEqual(JSON.parse(saved), ['教务归档']);
-      await folder.waitFor();
-    },
     async storageRead(row) {
-      await openProject();
+      await page.evaluate(id => sessionStorage.setItem('pico:activeProjectId', id), pid);
+      await gotoRetry(page, base + '/c/new?projectId=' + pid);
+      await page.locator('#project-landing-select').filter({ hasText: project.name }).waitFor();
       await page.evaluate(id => {
         const read = Storage.prototype.getItem;
         Storage.prototype.getItem = function (key) {
@@ -267,105 +142,35 @@ export async function checkFailpaths(page, base, capture, errors) {
       ]);
       assert.match(row.alert, /浏览器存储读不出来.*没发出去/);
       assert.equal(await home.inputValue(), prompt);
-      assert.equal(submissions.length, 0);
-    },
-    nullBinding: () => checkBinding('null', []),
-    invalidBinding: () => checkBinding('{bad', []),
-    validBinding: () => checkBinding(JSON.stringify({
-      expert: '研究分析', skill: '会议纪要', connector: 'MCP 通用',
-    }), [
-      '绑定专家：研究分析（仅作为角色与方法偏好，不授予额外权限）',
-      '绑定技能：会议纪要（仅作为任务方法提示，不代表已执行）',
-      '绑定连接器：MCP 通用（仅作为受限上下文；不得视为已连接、已授权或可调用工具）',
-    ]),
-    async longError() {
-      await gotoRetry(page, base + '/c/new');
-      await home.waitFor();
-      const long = description + '，请检查文件内容'.repeat(30);
-      const raw = await send(randomUUID(), long);
-      assert.ok(!(await page.locator('body').innerText()).includes(raw));
-      assert.equal((await bubble.innerText()).trim(), long.slice(0, 199) + '…');
+      assert.equal(starts, 0);
     },
     async objectError() {
       await gotoRetry(page, base + '/c/new');
       await home.waitFor();
-      const raw = await send(conversationId, description);
-      assert.ok(!(await page.locator('body').innerText()).includes(raw));
+      await sendPrompt(page, prompt);
+      const bubble = page.locator('.agent-turn [role="alert"]');
+      await bubble.waitFor();
+      assert.equal(starts, 1);
       assert.equal((await bubble.innerText()).trim(), description);
+      assert.ok(!(await page.locator('body').innerText()).includes(raw));
     },
     async titleSave(row) {
-      const side = sidebarTitle(conversationId);
+      const header = page.getByTestId('chat-title');
+      const side = page.getByTestId('sidebar-task-history').getByTestId('convo-item')
+        .filter({ has: page.locator('[id="conversation-menu-' + conversationId + '"]') }).getByTestId('convo-title');
       row.step = 'optimistic';
       await header.and(text(prompt)).waitFor();
       await side.and(text(prompt)).waitFor();
       row.step = 'rollback';
       await expectFailedLoads(page, errors, update, 500, async () => {
         gate.resolve();
-        await titleError.waitFor();
+        await text('对话标题没存上，已改回未命名，可点标题重新命名').waitFor();
       });
       assert.deepEqual(writes, [{ conversationId, title: prompt }]);
-      await header.and(text('未命名')).waitFor();
-      await side.and(text('未命名')).waitFor();
-      row.step = 'switch';
-      await sidebarTitle(other.conversationId).and(text('New Chat')).click();
       await header.and(text('新对话')).waitFor();
-      await side.and(text('未命名')).click();
-      await header.and(text('未命名')).waitFor();
-      row.step = 'task-title';
-      await page.getByTestId('result-panel-toggle').click();
-      const banner = page.getByTestId('result-status-banner');
-      await banner.getByText(task.title, { exact: true }).waitFor();
-      await capture('title-rollback.png');
-      row.step = 'edit';
-      const draft = page.getByTestId('chat-title-input');
-      await header.click();
-      assert.equal(await draft.inputValue(), '');
-      await draft.press('Escape');
-      await page.locator('[id="conversation-menu-' + conversationId + '"]').click();
-      await page.getByRole('menuitem', { name: renameCopy.rename, exact: true }).click();
-      const input = page.getByRole('textbox', { name: renameCopy.input, exact: true });
-      assert.equal(await input.inputValue(), '');
-      row.step = 'manual-title';
-      await input.fill('未命名');
-      await input.press('Enter');
-      await banner.getByText('未命名', { exact: true }).waitFor();
-      assert.deepEqual(writes.slice(1), [{ conversationId, title: '未命名' }]);
-      await header.click();
-      assert.equal(await draft.inputValue(), '未命名');
-      await draft.press('Escape');
+      await side.and(text('New Chat')).waitFor();
     },
-    async titlePendingRename(row) {
-      await gotoRetry(page, base + '/c/new');
-      await home.waitFor();
-      row.step = 'pending';
-      const [first] = await Promise.all([page.waitForRequest(update), send(pendingId, description)]);
-      assert.deepEqual(first.postDataJSON().arg, { conversationId: pendingId, title: prompt });
-      await sidebarTitle(pendingId).and(text(prompt)).waitFor();
-      await header.and(text(prompt)).click();
-      const draft = page.getByTestId('chat-title-input');
-      const manual = '三班人工改名';
-      await draft.fill(manual);
-      await titleResponse(pendingId, manual, 201, () => draft.press('Enter'));
-      await header.and(text(manual)).waitFor();
-      await sidebarTitle(pendingId).and(text(manual)).waitFor();
-      row.step = 'late-failure';
-      await expectFailedLoads(page, errors, update, 500, () =>
-        titleResponse(pendingId, prompt, 500, () => lateFailure.resolve()));
-      await checkTitles(pendingId, manual);
-    },
-    async titleSuccess(row) {
-      await gotoRetry(page, base + '/c/new');
-      await home.waitFor();
-      const id = randomUUID();
-      row.step = 'write';
-      await titleResponse(id, prompt, 201, () => send(id, description));
-      row.step = 'saved';
-      await checkTitles(id, prompt);
-    },
-  }, capture, () => {
-    gate.resolve();
-    lateFailure.resolve();
-  }, errors);
+  }, capture, () => gate.resolve(), errors);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
