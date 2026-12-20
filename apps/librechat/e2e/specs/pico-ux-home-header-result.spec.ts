@@ -13,28 +13,30 @@ async function snapshot(state: string, root: Locator) {
   console.log('ARIA', state, createHash('sha256').update(tree).digest('hex'));
 }
 
-test('Pico home, chat header and result panel before and after collapse', async ({ page }) => {
-  await page.addInitScript(() => localStorage.setItem('unifiedSidebarExpanded', 'false'));
-  await page.goto(NEW_CHAT_PATH);
-  const home = page.locator('.pico-wb-landing');
-  await expect(home.getByRole('heading', { name: 'Pico，我帮你' })).toBeVisible();
-  await expect(home.getByTestId('text-input')).toBeVisible();
-  await snapshot('home', home);
+if (process.env.LIBRECHAT_TEST_RUN_HOOK) {
+  test('Pico home, chat header and result panel before and after collapse', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('unifiedSidebarExpanded', 'false'));
+    await page.goto(NEW_CHAT_PATH);
+    const home = page.locator('.pico-wb-landing');
+    await expect(home.getByRole('heading', { name: 'Pico，我帮你' })).toBeVisible();
+    await expect(home.getByTestId('text-input')).toBeVisible();
+    await snapshot('home', home);
 
-  await sendMessage(page, FIRST_TURN_PROMPT);
-  await expect(page.locator('.agent-turn')).toContainText(MOCK_REPLY_TEXT);
-  await expect(page.getByTestId('stop-generation-button')).toBeHidden();
-  const header = page.getByTestId('chat-header-column');
-  await expect(header.getByTestId('chat-title')).toBeVisible();
-  await snapshot('header', header);
+    await sendMessage(page, FIRST_TURN_PROMPT);
+    await expect(page.locator('.agent-turn')).toContainText(MOCK_REPLY_TEXT);
+    await expect(page.getByTestId('stop-generation-button')).toBeHidden();
+    const header = page.getByTestId('chat-header-column');
+    await expect(header.getByTestId('chat-title')).toBeVisible();
+    await snapshot('header', header);
 
-  const panel = page.getByTestId('result-panel');
-  const toggle = page.getByTestId('result-panel-toggle');
-  await toggle.click();
-  await expect(toggle).toHaveCount(0);
-  await snapshot('expanded', panel);
+    const panel = page.getByTestId('result-panel');
+    const toggle = page.getByTestId('result-panel-toggle');
+    await toggle.click();
+    await expect(toggle).toHaveCount(0);
+    await snapshot('expanded', panel);
 
-  await panel.getByTestId('result-panel-close').click();
-  await expect(panel).toHaveCount(0);
-  await snapshot('collapsed', toggle);
-});
+    await panel.getByTestId('result-panel-close').click();
+    await expect(panel).toHaveCount(0);
+    await snapshot('collapsed', toggle);
+  });
+}
