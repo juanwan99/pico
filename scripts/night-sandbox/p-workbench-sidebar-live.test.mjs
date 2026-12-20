@@ -39,7 +39,7 @@ test('daily and manual entries use the same drill command', () => {
   const commands = daily.filter(line => line.startsWith('p-workbench-sidebar-live · '));
   assert.equal(commands.length, 1);
   const [name, card, command] = commands[0].split(' · ');
-  assert.equal(card, '#1685');
+  assert.equal(card, '#1685/#1819');
   assert.equal(command, daily.find(line => line.startsWith('p-workbench-ui-live · '))
     .split(' · ')[2].replace('p-workbench-ui-live', name));
   assert.ok(read('../../AGENTS.md').includes(command.replace(' --out /out', '')));
@@ -145,8 +145,40 @@ async function emptyPage(t, extra = '') {
         fetch('/api/projects?sortBy=lastConversationAt&sortDirection=desc&limit=25');
         fetch('/api/convos?projectId=unassigned');
         const rail = document.querySelector('[data-testid="sidebar-task-history"]');
-        const post = () => fetch('${sync}', { method: 'POST' });
-        addEventListener('focus', post);
+        const post = signal => fetch('${sync}', { method: 'POST', signal });
+        window.__lcRumPush = () => {};
+        addEventListener('focus', async () => {
+          const call = new AbortController();
+          const leave = () => call.abort();
+          if (window.fault !== 'no abort') addEventListener('pagehide', leave);
+          let created = 0;
+          try {
+            const r = await post(call.signal);
+            const data = await r.json();
+            created = data.created;
+            if (!r.ok) throw new Error(data.message);
+            if (window.fault === 'refreshes zero' && !created) created = 1;
+          } catch (error) {
+            const count = () => window.__lcRumPush('pico-task-conversation-sync-error');
+            if (call.signal.aborted) {
+              if (window.fault === 'counts abort') count();
+              if (window.fault === 'logs abort') console.error('Pico task conversation sync failed', error);
+              return;
+            }
+            const offline = error instanceof TypeError;
+            console.error('Pico task conversation sync failed', error);
+            if (window.fault !== (offline ? 'misses offline' : 'misses 500')) count();
+            if (window.fault === 'double count') count();
+            if (window.fault === 'drops partial') created = 0;
+          } finally {
+            removeEventListener('pagehide', leave);
+          }
+          if (!rail.isConnected || !created) return;
+          const r = await fetch('/api/convos?projectId=unassigned');
+          const { conversations } = await r.json();
+          if (window.fault === 'stale success' && list.childElementCount) return;
+          list.innerHTML = conversations.map(c => '<div data-testid="convo-item">' + c.title + '</div>').join('');
+        });
         addEventListener('popstate', () => {
           if (location.pathname !== '/c/new') {
             rail.remove();
@@ -173,14 +205,35 @@ test('both empty endpoints must be exercised, CTA opens and both sections toggle
 
 test('an unexpected search box fails doubleEmpty alone when the unassigned cache is fresh', async t => {
   const page = await emptyPage(t, '<input aria-label="搜索项目">');
-  const report = await runSidebarChecks(emptyAndUnmountChecks(page, base),
-    () => page.screenshot(), () => {}, []);
+  const errors = [];
+  page.on('console', msg => { if (msg.type() === 'error') errors.push('console'); });
+  const report = await runSidebarChecks(emptyAndUnmountChecks(page, base, errors),
+    () => page.screenshot(), () => {}, errors);
   assert.equal(report.checks[0].error, 'assertion');
   assert.deepEqual(report.checks.map(row => [row.name, row.status]), [
-    ['doubleEmpty', 'FAIL'], ['unmount', 'PASS'],
+    ['doubleEmpty', 'FAIL'], ['unmount', 'PASS'], ['syncLifecycle', 'PASS'],
   ]);
   assert.equal(report.exitCode, 1);
 });
+
+for (const [fault, failedStep] of [
+  ['none'], ['no abort', 'pagehide'], ['counts abort', 'pagehide'], ['logs abort', 'pagehide'],
+  ['misses offline', 'offline'], ['misses 500', '500'], ['double count', 'offline'],
+  ['drops partial', 'partial'], ['refreshes zero', 'empty'], ['stale success', 'success'],
+]) {
+  test('#1819 checks cancellation, diagnostics and visible history, ' + fault, async t => {
+    const page = await emptyPage(t);
+    const errors = [];
+    page.on('console', msg => { if (msg.type() === 'error') errors.push('console'); });
+    page.on('pageerror', () => errors.push('pageerror'));
+    const checks = emptyAndUnmountChecks(page, base, errors);
+    await checks.doubleEmpty();
+    await page.evaluate(value => window.fault = value, fault);
+    const report = await runSidebarChecks({ syncLifecycle: checks.syncLifecycle }, () => {}, () => {}, errors);
+    assert.equal(report.exitCode, failedStep ? 1 : 0, JSON.stringify(report.checks));
+    assert.equal(report.checks[0].step, failedStep);
+  });
+}
 
 const pair = ['Z-run', 'A-run'];
 const sync = '/api/pico/task-conversations/sync';
