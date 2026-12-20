@@ -329,10 +329,11 @@ def _launch_chromium(start_url: str, ready: threading.Event):
         else:
             raise TimeoutError("Chromium DevTools port did not open")
         port_url = f"http://{urlsplit(ws_url).netloc}/json/version"
+        local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError("Chromium DevTools port did not open")
-        with urllib.request.urlopen(port_url, timeout=remaining) as response:
+        with local.open(port_url, timeout=remaining) as response:
             response.read()
         if not ready.wait(timeout=deadline - time.monotonic()):
             raise TimeoutError(f"Missing page-ready marker for {start_url}")
@@ -388,6 +389,25 @@ def _running_uvicorn(server: uvicorn.Server):
     finally:
         server.should_exit = True
         thread.join(timeout=5)
+
+
+def test_cdp_port_probe_bypasses_http_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    proxied: list[str] = []
+
+    def record_probe(handler: _SiteHandler, *_args: Any) -> None:
+        if urlsplit(handler.path).path == "/json/version":
+            proxied.append(handler.path)
+
+    with _fake_site() as proxy:
+        monkeypatch.setenv("HTTP_PROXY", proxy)
+        monkeypatch.setenv("http_proxy", proxy)
+        monkeypatch.delenv("NO_PROXY", raising=False)
+        monkeypatch.delenv("no_proxy", raising=False)
+        # Let urlopen read this test's environment even if a previous test used it.
+        monkeypatch.setattr(urllib.request, "_opener", None)
+        monkeypatch.setattr(_SiteHandler, "log_message", record_probe)
+        with _chromium_cdp():
+            assert not proxied
 
 
 def test_cdp_port_without_page_ready_marker_times_out() -> None:
