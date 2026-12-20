@@ -6,6 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { gotoRetry, sendPrompt, shot } from './lib.mjs';
 import { expectFailedLoads } from './p-workbench-projects-live.mjs';
+import { copy as renameCopy, isRenameSave } from './p-workbench-rename-live.mjs';
 import { errorStream } from './p-workbench-stop-live.mjs';
 import { runChecks, runLive } from './p-workbench-ui-live.mjs';
 
@@ -27,7 +28,10 @@ export async function checkFailpaths(page, base, capture, errors) {
   await page.route(base + '/api/projects/' + pid, json(project));
   await page.route(url => url.origin === base && url.pathname === '/api/projects',
     json({ projects: [project], nextCursor: null }));
-  await page.route(base + '/api/convos?projectId=unassigned', json({ conversations: [], nextCursor: null }));
+  const defaultChat = id => ({ conversationId: id, title: 'New Chat', endpoint: 'openAI',
+    model: 'pico-fast', updatedAt: new Date().toISOString() });
+  const other = defaultChat(randomUUID());
+  await page.route(base + '/api/convos?projectId=unassigned', json({ conversations: [other], nextCursor: null }));
   await page.route(url => url.origin === base && url.pathname === '/api/convos' && url.searchParams.get('projectId') === pid,
     json({ conversations: [{ conversationId: projectChat, title: '备课', chatProjectId: pid }], nextCursor: null }));
   // 只有项目会话列表就绪后的收集才会匹配这两条任务。
@@ -39,6 +43,7 @@ export async function checkFailpaths(page, base, capture, errors) {
   }
 
   const conversationId = randomUUID();
+  const task = { id: randomUUID(), title: '三班数学备课', conversation_id: conversationId };
   const prompt = '帮我整理备课计划';
   const description = '上游拒绝了这次请求';
   const instruction = '先给结论，再列风险';
@@ -59,17 +64,44 @@ export async function checkFailpaths(page, base, capture, errors) {
     return route.fulfill({ json: { updated: 0 } });
   });
   // 先看到两处首句再让写回失败，防止初始的空标题蒙混过关。
-  const gate = Promise.withResolvers();
+  const gates = new Map([[conversationId, Promise.withResolvers()]]);
+  const writesFor = id => writes.filter(arg => arg.conversationId === id);
   await page.route(update, async route => {
     const { arg } = route.request().postDataJSON();
-    if (arg.conversationId !== conversationId) return route.fulfill({ status: 201, json: arg });
     writes.push(arg);
+    const gate = gates.get(arg.conversationId);
+    if (!gate || writesFor(arg.conversationId).length !== 1) {
+      return route.fulfill({ status: 201, json: arg });
+    }
     await gate.promise;
     await route.fulfill({ status: 500, json: { error: 'title save failed' } });
   });
 
   const home = page.locator('#pico-wb-home-input');
   const text = value => page.getByText(value, { exact: true });
+  const header = page.getByTestId('chat-title');
+  const sidebarTitle = id => page.getByTestId('sidebar-task-history').getByTestId('convo-item')
+    .filter({ has: page.locator('[id="conversation-menu-' + id + '"]') }).getByTestId('convo-title');
+  const titleError = text('对话标题没存上，已改回未命名，可点标题重新命名');
+  const draft = page.getByTestId('chat-title-input');
+  async function editSidebar(id) {
+    await page.locator('[id="conversation-menu-' + id + '"]').click();
+    await page.getByRole('menuitem', { name: renameCopy.rename, exact: true }).click();
+    return page.getByRole('textbox', { name: renameCopy.input, exact: true });
+  }
+  async function titleResponse(id, title, status, action) {
+    const [response] = await Promise.all([page.waitForResponse(isRenameSave), action()]);
+    assert.deepEqual(response.request().postDataJSON().arg, { conversationId: id, title });
+    assert.equal(response.status(), status);
+    assert.equal(await response.finished(), null);
+    await page.evaluate(() => new Promise(resolve =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
+  async function checkTitles(id, title) {
+    assert.equal((await header.innerText()).trim(), title);
+    assert.equal((await sidebarTitle(id).innerText()).trim(), title);
+    assert.equal(await titleError.count(), 0);
+  }
   const button = name => page.getByRole('button', { name, exact: true });
   const stored = field => page.evaluate(key => localStorage.getItem(key), 'pico:project' + field + ':' + pid);
   // 每次只拒绝目标键的第一次写入。等上一条提示消失，免得误认成下一次的提示。
@@ -98,15 +130,32 @@ export async function checkFailpaths(page, base, capture, errors) {
     await page.locator('#project-landing-select').filter({ hasText: project.name }).waitFor();
   };
   const bubble = page.locator('.agent-turn [role="alert"]');
-  async function send(id, message) {
-    const before = submissions.length;
-    const raw = JSON.stringify({ error: { message } });
-    activeId = id;
-    await emptyTasks(id);
+  async function chatReads(id) {
+    await page.route(base + '/api/convos/' + id, json(defaultChat(id)));
+    await page.route(base + '/api/agents/chat/status/' + id, json({ active: false }));
+    await page.route(base + '/api/pico/v1/usage/points?conversation_id=' + id, json({ turns: [] }));
     await page.route(base + '/api/messages/' + id, json([]));
     await page.route(base + '/api/share/link/' + id, json({ conversationId: id, success: false }));
     await page.route(url => url.pathname === '/api/agents/tools/calls' &&
       url.searchParams.get('conversationId') === id, json([]));
+  }
+  await chatReads(other.conversationId);
+  await emptyTasks(other.conversationId);
+  async function send(id, message) {
+    const before = submissions.length;
+    const raw = JSON.stringify({ error: { message } });
+    activeId = id;
+    if (id === conversationId) {
+      await page.route(taskList + '?conversation_id=' + id, json({ tasks: [task] }));
+      await page.route(taskList + '/' + task.id + '/runs', json({ runs: [] }));
+      await page.route(taskList + '/' + task.id, json({ task, artifacts: [] }));
+      await page.route(base + '/api/pico/v1/artifacts?conversation_id=' + id, json({ artifacts: [] }));
+      await page.route(base + '/api/pico/v1/changes?task_id=' + task.id, json({ changes: [] }));
+      await page.route(base + '/api/pico/v1/memory', json({ files: [] }));
+    } else {
+      await emptyTasks(id);
+    }
+    await chatReads(id);
     // created 之后才发 error，否则客户端会移除还没建好的侧栏会话。
     const created = JSON.stringify({ created: true, message: { conversationId: id } });
     await page.route(url => url.pathname === '/api/agents/chat/stream/' + id, route =>
@@ -129,6 +178,42 @@ export async function checkFailpaths(page, base, capture, errors) {
     const expected = [head, '项目指令：' + instruction, ...lines,
       '仅可使用本会话中已真实配置并授权的工具；不得根据以上名称臆造工具调用或访问能力。', prompt].join('\n');
     assert.equal(sent.slice(sent.indexOf(head)), expected);
+  }
+  async function startPending(row) {
+    await gotoRetry(page, base + '/c/new');
+    await home.waitFor();
+    row.step = 'pending';
+    const id = randomUUID();
+    gates.set(id, Promise.withResolvers());
+    const [first] = await Promise.all([page.waitForRequest(update), send(id, description)]);
+    assert.deepEqual(first.postDataJSON().arg, { conversationId: id, title: prompt });
+    await sidebarTitle(id).and(text(prompt)).waitFor();
+    await header.and(text(prompt)).waitFor();
+    return id;
+  }
+  const failTitle = id => expectFailedLoads(page, errors, update, 500, () =>
+    titleResponse(id, prompt, 500, () => gates.get(id).resolve()));
+
+  async function checkDraft(row, sidebar, value) {
+    const id = await startPending(row);
+    if (!sidebar) await header.click();
+    const input = sidebar ? await editSidebar(id) : draft;
+    assert.equal(await input.inputValue(), prompt);
+    if (value) await input.fill(value);
+    row.step = 'rollback';
+    await failTitle(id);
+    await titleError.waitFor();
+    await (sidebar ? header : sidebarTitle(id)).and(text('未命名')).waitFor();
+    row.step = 'draft';
+    assert.equal(await input.inputValue(), value);
+    row.step = 'submit';
+    const submit = () => input.press('Enter');
+    if (value) await titleResponse(id, value, 201, submit);
+    else await submit();
+    await input.waitFor({ state: 'hidden' });
+    await header.and(text(value || '未命名')).waitFor();
+    await sidebarTitle(id).and(text(value || '未命名')).waitFor();
+    assert.deepEqual(writesFor(id).map(arg => arg.title), value ? [prompt, value] : [prompt]);
   }
   return runChecks({
     async noteWrite() {
@@ -248,22 +333,86 @@ export async function checkFailpaths(page, base, capture, errors) {
       assert.equal((await bubble.innerText()).trim(), description);
     },
     async titleSave(row) {
-      const header = page.getByTestId('chat-title');
-      const side = page.getByTestId('sidebar-task-history').getByTestId('convo-item')
-        .filter({ has: page.locator('[id="conversation-menu-' + conversationId + '"]') }).getByTestId('convo-title');
+      const side = sidebarTitle(conversationId);
       row.step = 'optimistic';
       await header.and(text(prompt)).waitFor();
       await side.and(text(prompt)).waitFor();
       row.step = 'rollback';
       await expectFailedLoads(page, errors, update, 500, async () => {
-        gate.resolve();
-        await text('对话标题没存上，已改回未命名，可点标题重新命名').waitFor();
+        gates.get(conversationId).resolve();
+        await titleError.waitFor();
       });
-      assert.deepEqual(writes, [{ conversationId, title: prompt }]);
+      assert.deepEqual(writesFor(conversationId), [{ conversationId, title: prompt }]);
       await header.and(text('未命名')).waitFor();
       await side.and(text('未命名')).waitFor();
+      // 切回会话会重读服务端标题，先核对失败当下的任务名和改名框。
+      row.step = 'task-title';
+      const toggle = page.getByTestId('result-panel-toggle');
+      const banner = page.getByTestId('result-status-banner');
+      const taskName = banner.getByText(task.title, { exact: true });
+      await toggle.click();
+      await taskName.waitFor();
+      await capture('title-rollback.png');
+      row.step = 'edit';
+      await header.click();
+      assert.equal(await draft.inputValue(), '');
+      await draft.press('Escape');
+      const initial = await editSidebar(conversationId);
+      assert.equal(await initial.inputValue(), '');
+      await initial.press('Escape');
+      row.step = 'switch';
+      await sidebarTitle(other.conversationId).and(text('New Chat')).click();
+      await page.waitForURL(base + '/c/' + other.conversationId);
+      await header.and(text('新对话')).waitFor();
+      await side.and(text('未命名')).click();
+      await page.waitForURL(base + '/c/' + conversationId);
+      await header.and(text('未命名')).waitFor();
+      await toggle.click();
+      await taskName.waitFor();
+      row.step = 'manual-title';
+      const input = await editSidebar(conversationId);
+      assert.equal(await input.inputValue(), '');
+      await input.fill('未命名');
+      await titleResponse(conversationId, '未命名', 201, () => input.press('Enter'));
+      await banner.getByText('未命名', { exact: true }).waitFor();
+      assert.deepEqual(writesFor(conversationId).slice(1), [{ conversationId, title: '未命名' }]);
+      await header.click();
+      assert.equal(await draft.inputValue(), '未命名');
+      await draft.press('Escape');
+      const renamed = await editSidebar(conversationId);
+      assert.equal(await renamed.inputValue(), '未命名');
+      await renamed.press('Escape');
     },
-  }, capture, () => gate.resolve(), errors);
+    headerUntouched: row => checkDraft(row, false, ''),
+    headerDraft: row => checkDraft(row, false, '三班新草稿'),
+    sidebarUntouched: row => checkDraft(row, true, ''),
+    sidebarDraft: row => checkDraft(row, true, '三班新草稿'),
+    async titlePendingRename(row) {
+      const pendingId = await startPending(row);
+      await header.click();
+      const manual = '三班人工改名';
+      await draft.fill(manual);
+      await titleResponse(pendingId, manual, 201, () => draft.press('Enter'));
+      await header.and(text(manual)).waitFor();
+      await sidebarTitle(pendingId).and(text(manual)).waitFor();
+      row.step = 'late-failure';
+      await failTitle(pendingId);
+      await checkTitles(pendingId, manual);
+      assert.deepEqual(writesFor(pendingId).map(arg => arg.title), [prompt, manual]);
+    },
+    async titleSuccess(row) {
+      await gotoRetry(page, base + '/c/new');
+      await home.waitFor();
+      const id = randomUUID();
+      row.step = 'write';
+      await titleResponse(id, prompt, 201, () => send(id, description));
+      row.step = 'saved';
+      await checkTitles(id, prompt);
+      assert.deepEqual(writesFor(id), [{ conversationId: id, title: prompt }]);
+    },
+  }, capture, () => {
+    for (const gate of gates.values()) gate.resolve();
+  }, errors);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

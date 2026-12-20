@@ -14,7 +14,7 @@ test('daily #1799 and the manual command use the same drill teacher as the workb
 });
 
 // The broken page shows the notices but loses drafts and saves, misreports empty results,
-// drops instructions, changes a binding line, leaks or hides errors and uses the old titles.
+// drops instructions, changes a binding line, leaks or hides errors and mistakes the placeholder for a saved title.
 const workspace = `
   <textarea id="draft" placeholder="发布与项目相关的留言"></textarea><button id="publish">发布</button>
   <div id="notes"></div>
@@ -72,9 +72,26 @@ const chat = `
   <div id="project-landing-select"></div><textarea id="pico-wb-home-input"></textarea>
   <button id="send">发送</button><div class="agent-turn"><div role="alert" id="bubble"></div></div>
   <div data-testid="chat-title" id="header"></div><div data-testid="sidebar-task-history">
+    <div data-testid="convo-item"><button id="otherMenu"></button><span data-testid="convo-title" id="other"></span></div>
     <div data-testid="convo-item"><button id="menu"></button><span data-testid="convo-title" id="side"></span></div>
   </div><div id="toast"></div>
+  <button id="toggle" data-testid="result-panel-toggle">结果区</button>
+  <div id="banner" data-testid="result-status-banner" hidden></div>
+  <input hidden data-testid="chat-title-input" id="draft">
+  <button hidden role="menuitem" id="rename">重命名</button>
+  <input hidden aria-label="新对话标题" id="sidebarDraft">
   <script>
+    fetch('/api/convos?projectId=unassigned').then(r => r.json()).then(({conversations}) => {
+      for (const chat of conversations) {
+        otherMenu.id = 'conversation-menu-' + chat.conversationId;
+        other.textContent = chat.title;
+        other.onclick = () => {
+          history.pushState({}, '', '/c/' + chat.conversationId);
+          header.textContent = '新对话';
+          banner.hidden = true;
+        };
+      }
+    });
     const project = new URLSearchParams(location.search).get('projectId');
     if (project) fetch('/api/projects/' + project).then(r => r.json()).then(p =>
       document.querySelector('#project-landing-select').textContent = p.name);
@@ -109,16 +126,54 @@ const chat = `
       const tasks = '/api/pico/v1/tasks';
       const binding = post(tasks + '/rebind-conversation', {from_conversation_id: pending, to_conversation_id: conversationId});
       const list = async id => (await fetch(tasks + '?conversation_id=' + id)).json();
-      if (!(await list(conversationId)).tasks.length) await list(pending);
+      const [task] = (await list(conversationId)).tasks;
+      if (!task) await list(pending);
       await binding;
       history.replaceState({}, '', '/c/' + conversationId);
+      side.onclick = () => {
+        history.pushState({}, '', '/c/' + conversationId);
+        header.textContent = side.textContent;
+      };
       menu.id = 'conversation-menu-' + conversationId;
       header.textContent = side.textContent = title;
+      let saved = title;
+      const edit = box => {
+        box.hidden = false;
+        box.value = saved;
+        box.focus();
+        box.onkeydown = async e => {
+          if (e.key === 'Escape') box.hidden = true;
+          if (e.key !== 'Enter') return;
+          if (box.value === saved) {
+            box.hidden = true;
+            return;
+          }
+          const res = await post('/api/convos/update', {arg:{conversationId, title:box.value}});
+          saved = header.textContent = side.textContent = (await res.json()).title;
+          if (!banner.hidden) banner.textContent = saved;
+          box.hidden = true;
+        };
+      };
+      header.onclick = () => edit(draft);
+      document.getElementById('conversation-menu-' + conversationId).onclick = () => rename.hidden = false;
+      rename.onclick = () => edit(sidebarDraft);
       post('/api/convos/update', {arg:{conversationId, title}}).then(r => {
-        if (r.status !== 500) return;
+        if (r.ok) {
+          if (broken) side.textContent = 'New Chat';
+          return;
+        }
+        if (saved !== title && !broken) return;
         toast.textContent = '对话标题没存上，已改回未命名，可点标题重新命名';
-        header.textContent = broken ? '新对话' : '未命名';
-        side.textContent = broken ? 'New Chat' : '未命名';
+        header.textContent = oldTitles && task ? '新对话' : '未命名';
+        side.textContent = oldTitles && task ? 'New Chat' : '未命名';
+        saved = broken && task ? '未命名' : '';
+        for (const box of [draft, sidebarDraft]) {
+          if (!box.hidden && (broken ? box.value !== title : box.value === title)) box.value = '';
+        }
+        toggle.onclick = () => {
+          banner.hidden = false;
+          banner.textContent = saved || task.title;
+        };
       });
       const sse = await (await fetch('/api/agents/chat/stream/' + conversationId)).text();
       const raw = JSON.parse(sse.split('event: error\\ndata: ')[1]).error;
@@ -129,8 +184,9 @@ const chat = `
     };
   </script>`;
 
-for (const broken of [false, true]) {
-  test(broken ? 'rejects each misleading result' : 'checks failures, retries and exact project prefixes', async t => {
+for (const mode of ['normal', 'broken', 'old titles']) {
+  const broken = mode !== 'normal';
+  test(broken ? 'rejects each misleading result: ' + mode : 'checks failures, retries and exact project prefixes', async t => {
     const { checkFailpaths, interceptSync } = await import('./p-workbench-failpaths-live.mjs');
     const browser = await loadPlaywright().chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
     t.after(() => browser.close());
@@ -146,17 +202,22 @@ for (const broken of [false, true]) {
         return route.abort();
       }
       const body = url.pathname.startsWith('/projects/') ? workspace : chat;
-      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: '<script>const broken=' + broken + '</script>' + body });
+      const flags = '<script>const broken=' + broken + ', oldTitles=' + (mode === 'old titles') + '</script>';
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: flags + body });
     });
     const base = 'https://pico.invalid';
     await interceptSync(page, base);
     const report = await checkFailpaths(page, base, async () => {}, errors);
     assert.deepEqual([leaks, errors], [[], []]);
+    assert.equal(report.cleanup, 'PASS');
     assert.deepEqual(report.checks.map(row => row.name), [
       'noteWrite', 'detailRetry', 'instructionWrite', 'planWrite', 'folderWrite', 'storageRead',
       'nullBinding', 'invalidBinding', 'validBinding', 'longError', 'objectError', 'titleSave',
+      'headerUntouched', 'headerDraft', 'sidebarUntouched', 'sidebarDraft', 'titlePendingRename', 'titleSuccess',
     ]);
     for (const row of report.checks) assert.equal(row.status, broken ? 'FAIL' : 'PASS', JSON.stringify(row));
+    if (broken) assert.deepEqual(report.checks.slice(-7).map(row => row.step),
+      [mode === 'old titles' ? 'rollback' : 'task-title', 'draft', 'draft', 'draft', 'draft', 'late-failure', 'saved']);
     assert.equal(report.exitCode, Number(broken));
   });
 }
