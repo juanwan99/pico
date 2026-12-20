@@ -107,7 +107,7 @@ export async function directories(page, base, capture) {
 
 const unassigned = '/api/convos?projectId=unassigned';
 
-export function emptyAndUnmountChecks(page, base, errors) {
+export function emptyAndUnmountChecks(page, base) {
   let cachedAt;
   async function doubleEmpty() {
     await page.getByTestId('new-chat-button').click();
@@ -126,11 +126,7 @@ export function emptyAndUnmountChecks(page, base, errors) {
     assert.deepEqual((await response.json()).projects, []);
     await checkEmptyLists(page, await readHistory());
   }
-  return {
-    doubleEmpty,
-    unmount: () => unmount(page, base, cachedAt),
-    syncLifecycle: row => syncLifecycle(page, base, errors, row),
-  };
+  return { doubleEmpty, unmount: () => unmount(page, base, cachedAt) };
 }
 
 async function checkEmptyLists(page, conversations) {
@@ -165,44 +161,32 @@ async function checkEmptyLists(page, conversations) {
 
 const syncPath = '/api/pico/task-conversations/sync';
 const focus = page => page.evaluate(() => window.dispatchEvent(new Event('focus')));
-const afterPaint = page => page.evaluate(() => new Promise(resolve =>
-  requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
 export function prepareSidebar(page, base) {
   return page.route(base + syncPath, route => route.fulfill({ json: { created: 0 } }));
 }
 
-async function expectSyncError(page, base, errors, offline, created) {
+export async function syncFailure(page, base, errors, pair) {
   const url = base + syncPath;
-  const message = offline ? 'TypeError: Failed to fetch' : 'sidebar-focus-test';
+  const message = 'sidebar-focus-test';
   const handled = msg => msg.type() === 'error' &&
     msg.text().startsWith('Pico task conversation sync failed ') && msg.text().includes(message);
   const resource = msg => msg.type() === 'error' && msg.location().url === url &&
-    msg.text().startsWith('Failed to load resource: ' + (offline
-      ? 'net::ERR_INTERNET_DISCONNECTED' : 'the server responded with a status of 500 '));
-  await page.route(url, route => offline ? route.abort('internetdisconnected') :
-    route.fulfill({ status: 500, json: { message, created } }), { times: 1 });
-  const start = errors.length;
-  const post = req => req.url() === url && req.method() === 'POST';
-  await Promise.all([
-    offline ? page.waitForEvent('requestfailed', post) :
-      page.waitForResponse(res => post(res.request()) && res.status() === 500),
-    page.waitForEvent('console', resource),
-    page.waitForEvent('console', handled),
-    focus(page),
-  ]);
-  // Discount only the two verified diagnostics for the injected failure.
-  assert.deepEqual(errors.slice(start), ['console', 'console']);
-  errors.splice(start, 2);
-}
+    msg.text().startsWith('Failed to load resource: the server responded with a status of 500 ');
 
-export async function syncFailure(page, base, errors, pair) {
   // pageerror alone misses unhandled rejections when another listener calls preventDefault.
   await page.exposeFunction('reportSidebarRejection', () => errors.push('unhandledrejection'));
   const listen = () => window.addEventListener('unhandledrejection', () => window.reportSidebarRejection());
   await page.addInitScript(listen);
   await page.evaluate(listen);
-  await expectSyncError(page, base, errors, false, 0);
+  await page.route(url, route => route.fulfill({ status: 500, json: { message } }), { times: 1 });
+  const start = errors.length;
+  await Promise.all([
+    page.waitForResponse(res => res.url() === url && res.request().method() === 'POST' && res.status() === 500),
+    page.waitForEvent('console', resource),
+    page.waitForEvent('console', handled),
+    focus(page),
+  ]);
   await button(sidebar(page), '项目夹').waitFor();
   for (const name of pair) {
     const project = button(sidebar(page), name);
@@ -214,65 +198,10 @@ export async function syncFailure(page, base, errors, pair) {
     assert.equal(await project.getAttribute('aria-expanded'), original);
   }
   await button(sidebar(page), '未分组').waitFor();
-}
-
-// #1819: use the remounted sidebar with a fresh, empty unassigned list.
-async function syncLifecycle(page, base, errors, row) {
-  const url = base + syncPath;
-  let reads = 0;
-  const history = route => {
-    const conversations = [{ conversationId: randomUUID(), title: '同步检查 ' + ++reads }];
-    return route.fulfill({ json: { conversations, nextCursor: null } });
-  };
-  await page.route(base + unassigned, history);
-  // Count synthetic failures locally without sending them to production RUM.
-  const rum = await page.evaluateHandle(() => {
-    const push = window.__lcRumPush;
-    let count = 0;
-    window.__lcRumPush = (type, attributes) => {
-      if (type === 'pico-task-conversation-sync-error') count++;
-      else push(type, attributes);
-    };
-    return { count: () => count, restore: () => { window.__lcRumPush = push; } };
-  });
-  try {
-    for (const [step, created, failed] of [
-      ['offline', 0, true], ['500', 0, true], ['partial', 1, true],
-      ['pagehide', 0, false], ['empty', 0, false], ['success', 1, false],
-    ]) {
-      row.step = step;
-      const before = await rum.evaluate(r => r.count());
-      const previous = reads;
-      if (failed) {
-        await expectSyncError(page, base, errors, step === 'offline', created);
-      } else {
-        await page.route(url, async route => {
-          // Dispatch while the POST is in flight. Only the application can abort it.
-          if (step === 'pagehide') {
-            await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
-          }
-          await route.fulfill({ json: { created } });
-        }, { times: 1 });
-        const [request] = await Promise.all([
-          page.waitForRequest(req => req.url() === url && req.method() === 'POST'), focus(page),
-        ]);
-        const response = await request.response();
-        if (step === 'pagehide') assert.equal(request.failure()?.errorText, 'net::ERR_ABORTED');
-        else await response.finished();
-      }
-      if (created) {
-        await sidebar(page).getByTestId('convo-item')
-          .filter({ hasText: '同步检查 ' + (previous + 1) }).waitFor();
-      }
-      await afterPaint(page);
-      assert.equal(await rum.evaluate(r => r.count()) - before, Number(failed));
-      assert.equal(reads - previous, Number(created > 0));
-      assert.deepEqual(errors, []);
-    }
-  } finally {
-    await rum.evaluate(r => r.restore());
-    await page.unroute(base + unassigned, history);
-  }
+  // Only discount the two verified diagnostics for the injected 500. Any other
+  // console error, page exception or rejection fails this check and the report.
+  assert.deepEqual(errors.slice(start), ['console', 'console']);
+  errors.splice(start, 2);
 }
 
 export async function unmount(page, base, cachedAt) {
@@ -301,7 +230,7 @@ export async function unmount(page, base, cachedAt) {
   const response = await pending.response();
   assert.ok(response?.ok());
   await response.finished();
-  await afterPaint(page);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 
   // Reuse the same QueryClient. A late invalidation forces a fresh GET on remount
   // even within the 30s staleTime of the unassigned conversation query.
@@ -354,7 +283,7 @@ async function checkSidebar(page, base, out, token, errors, interception) {
     syncFailure: () => syncFailure(page, base, errors, pair),
     projects: row => projects(page, row, capture),
     directories: () => directories(page, base, capture),
-    ...emptyAndUnmountChecks(page, base, errors),
+    ...emptyAndUnmountChecks(page, base),
   }, capture, prepareCleanupWith(page, base, token, ids, deleteProjects), errors);
 }
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /** #1733 · one dedicated drill teacher, one browser, one short prompt. */
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:net';
 import path from 'node:path';
@@ -447,7 +447,95 @@ export async function waitForRoute(page, base, link) {
   assert.ok(url.origin === base && checkRoute(link.path, url.pathname, visible));
 }
 
-async function routes(page, base, row, capture) {
+// #1819: isolate the injected responses to one visit before the real deep links.
+export async function syncLifecycle(page, base, errors, row) {
+  const url = base + '/api/pico/task-conversations/sync';
+  const history = base + '/api/convos?projectId=unassigned';
+  const post = req => req.method() === 'POST' && req.url() === url;
+  const items = page.getByTestId('sidebar-task-history').getByTestId('convo-item');
+  const title = n => '同步检查 ' + n;
+  let reads = 0;
+  const list = route => route.fulfill({ json: {
+    conversations: [{ conversationId: randomUUID(), title: title(++reads) }], nextCursor: null,
+  } });
+  const message = 'task-sync-test';
+  let step = 'mount', created = 0;
+  const sync = async route => {
+    if (step === 'offline') return route.abort('internetdisconnected');
+    if (step === '500' || step === 'partial') {
+      return route.fulfill({ status: 500, json: { message, created } });
+    }
+    // Only the app can abort this pending POST. A missing listener gets a normal response.
+    if (step === 'pagehide') {
+      await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide')));
+    }
+    return route.fulfill({ json: { created } });
+  };
+  await page.route(url, sync);
+  await page.route(history, list);
+  let rum;
+  try {
+    row.step = step;
+    await Promise.all([
+      page.waitForResponse(res => post(res.request()) && res.ok()),
+      gotoRetry(page, base + '/c/new'),
+    ]);
+    await items.filter({ hasText: title(1) }).waitFor();
+    // Count the synthetic failures locally, forwarding unrelated events as usual.
+    rum = await page.evaluateHandle(() => {
+      const push = window.__lcRumPush;
+      let count = 0;
+      window.__lcRumPush = (type, attributes) => {
+        if (type === 'pico-task-conversation-sync-error') count++;
+        else push(type, attributes);
+      };
+      return { count: () => count, restore: () => { window.__lcRumPush = push; } };
+    });
+    for ([step, created] of [
+      ['offline', 0], ['500', 0], ['partial', 1], ['pagehide', 0], ['empty', 0], ['success', 1],
+    ]) {
+      row.step = step;
+      const before = await rum.evaluate(r => r.count());
+      const previous = reads;
+      const start = errors.length;
+      const offline = step === 'offline';
+      const failed = offline || step === '500' || step === 'partial';
+      const resource = offline ? 'net::ERR_INTERNET_DISCONNECTED' : 'the server responded with a status of 500 ';
+      const diagnostics = failed ? [
+        page.waitForEvent('console', msg => msg.type() === 'error' && msg.location().url === url &&
+          msg.text().startsWith('Failed to load resource: ' + resource)),
+        page.waitForEvent('console', msg => msg.type() === 'error' &&
+          msg.text().startsWith('Pico task conversation sync failed ') &&
+          msg.text().includes(offline ? 'TypeError: Failed to fetch' : message)),
+      ] : [];
+      const [request] = await Promise.all([
+        page.waitForRequest(post), ...diagnostics,
+        page.evaluate(() => window.dispatchEvent(new Event('focus'))),
+      ]);
+      const response = await request.response();
+      if (step === 'pagehide' || offline) {
+        assert.equal(request.failure()?.errorText, offline ? resource : 'net::ERR_ABORTED');
+      } else {
+        assert.equal(response.status(), failed ? 500 : 200);
+        await response.finished();
+      }
+      if (created) await items.filter({ hasText: title(previous + 1) }).waitFor();
+      await afterPaint(page);
+      assert.equal(await rum.evaluate(r => r.count()) - before, Number(failed));
+      assert.equal(reads - previous, Number(created > 0));
+      // Only discount the verified pair. Preserve earlier errors for the home check.
+      assert.deepEqual(errors.slice(start), failed ? ['console', 'console'] : []);
+      if (failed) errors.splice(start, 2);
+    }
+  } finally {
+    await page.unroute(url, sync);
+    await page.unroute(history, list);
+    await rum?.evaluate(r => r.restore());
+  }
+}
+
+async function routes(page, base, row, capture, errors) {
+  row.sync = await record('task-sync', item => syncLifecycle(page, base, errors, item), capture);
   row.links = [];
   const connectors = connectorList();
   for (const template of deepLinks()) {
@@ -470,6 +558,7 @@ async function routes(page, base, row, capture) {
   assert.deepEqual(row.missing, []);
   assert.ok(row.links.some(item => item.computed));
   assert.ok(row.links.every(item => item.status === 'PASS'));
+  assert.equal(row.sync.status, 'PASS');
 }
 
 const chatPost = /^\/api\/agents\/chat(?:\/[^/]+)?$/;
@@ -591,6 +680,9 @@ export async function openOther(page, base, items, statusFor) {
   if (!id) assert.ok(await title.evaluate(node => !!node.closest('[aria-current="page"]')));
 }
 
+const afterPaint = page => page.evaluate(() => new Promise(resolve =>
+  requestAnimationFrame(() => requestAnimationFrame(resolve))));
+
 export async function openChat(page, base, id, click, { original, statusFor } = {}) {
   const previous = await messageIds(page);
   const from = page.url();
@@ -608,8 +700,7 @@ export async function openChat(page, base, id, click, { original, statusFor } = 
   assert.ok(response?.ok());
   const messages = await response.json();
   // React Query reconciles the warm cache after the body arrives.
-  await page.evaluate(() => new Promise(resolve =>
-    requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await afterPaint(page);
   await checkRenderedMessages(page, previous, messages, statusFor, targetId);
   if (original) assert.deepEqual(await baseline(page), original);
 }
@@ -738,7 +829,7 @@ async function workbench(page, base, out, token, errors, readHistory) {
       assert.ok(!await panel.isVisible());
     },
     projects: row => projects(page, row, capture),
-    routes: row => routes(page, base, row, capture),
+    routes: row => routes(page, base, row, capture, errors),
     async copy(row) {
       Object.assign(row, copy);
     },

@@ -13,7 +13,7 @@ import {
   inputBlocked, matchesStyles, runChecks, styles, historyState, isReplyStream, newChatId, trackSubmission,
   checkRemoval, messagesReplaced, streamed, successfulSubmission, uploadName,
   checkStyles, openChat, openOther, prepareCleanup, projects, waitForRoute, watchHistory, watchPopups,
-  watchReply, watchStatuses,
+  watchReply, watchStatuses, syncLifecycle,
 } from './p-workbench-ui-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-ui-live.mjs', import.meta.url));
@@ -373,6 +373,78 @@ async function localPage(t, body, path = '/c/old') {
   await page.route('**/*', route => route.fulfill({ contentType: 'text/html; charset=utf-8', body }));
   await page.goto(base + path);
   return page;
+}
+
+for (const [fault, failedStep] of [
+  ['none'], ['earlier console'], ['no abort', 'pagehide'], ['counts abort', 'pagehide'], ['logs abort', 'pagehide'],
+  ['misses offline', 'offline'], ['misses 500', '500'], ['double count', 'offline'],
+  ['drops partial', 'partial'], ['refreshes zero', 'empty'], ['stale success', 'success'],
+]) {
+  test('#1819 checks cancellation, diagnostics and visible history, ' + fault, async t => {
+    const page = await localPage(t, `<div data-testid="sidebar-task-history" id="list"></div>
+      <script>
+      if (location.pathname === '/c/new') {
+        window.fault = ${JSON.stringify(fault)};
+        const post = signal => fetch('/api/pico/task-conversations/sync', { method: 'POST', signal });
+        window.__lcRumPush = window.originalPush = () => {};
+        addEventListener('focus', async () => {
+          const call = new AbortController();
+          const leave = () => call.abort();
+          if (window.fault !== 'no abort') addEventListener('pagehide', leave);
+          let created = 0, stale = false;
+          try {
+            const r = await post(call.signal);
+            const data = await r.json();
+            created = data.created;
+            if (!r.ok) throw new Error(data.message);
+            stale = window.fault === 'stale success';
+            if (window.fault === 'refreshes zero' && !created) created = 1;
+          } catch (error) {
+            const count = () => window.__lcRumPush('pico-task-conversation-sync-error');
+            if (call.signal.aborted) {
+              if (window.fault === 'counts abort') count();
+              if (window.fault === 'logs abort') console.error('Pico task conversation sync failed', error);
+              return;
+            }
+            const offline = error instanceof TypeError;
+            console.error('Pico task conversation sync failed', error);
+            if (window.fault !== (offline ? 'misses offline' : 'misses 500')) count();
+            if (window.fault === 'double count') count();
+            if (window.fault === 'drops partial') created = 0;
+          } finally {
+            removeEventListener('pagehide', leave);
+          }
+          if (created) await refresh(stale);
+        });
+        async function refresh(stale) {
+          const r = await fetch('/api/convos?projectId=unassigned');
+          const { conversations } = await r.json();
+          if (stale) return;
+          list.innerHTML = conversations.map(c => '<div data-testid="convo-item">' + c.title + '</div>').join('');
+        }
+        post();
+        refresh();
+      }
+      </script>`);
+    page.setDefaultTimeout(2000);
+    const earlier = fault === 'earlier console';
+    const errors = earlier ? ['console'] : [];
+    page.on('console', msg => { if (msg.type() === 'error') errors.push('console'); });
+    page.on('pageerror', () => errors.push('pageerror'));
+    const report = await runChecks({
+      home() {}, routes: row => syncLifecycle(page, base, errors, row),
+    }, () => {}, undefined, errors);
+    assert.equal(report.exitCode, failedStep || earlier ? 1 : 0, JSON.stringify(report.checks));
+    assert.equal(report.checks[1].status, failedStep ? 'FAIL' : 'PASS');
+    assert.equal(report.checks[1].step, failedStep);
+    if (earlier) assert.deepEqual(report.checks[0].errors, ['console']);
+    assert.ok(await page.evaluate(() => window.__lcRumPush === window.originalPush));
+    for (const request of [['/api/pico/task-conversations/sync', 'POST'], ['/api/convos?projectId=unassigned', 'GET']]) {
+      const type = await page.evaluate(async ([path, method]) =>
+        (await fetch(path, { method })).headers.get('content-type'), request);
+      assert.match(type, /^text\/html/);
+    }
+  });
 }
 
 test('only a successful initial unassigned GET can confirm empty history', async t => {
