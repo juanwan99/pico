@@ -736,6 +736,98 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
     },
   );
 
+  const uploadedBeta = { ...uploads[1], temp_file_id: 'temp-b' };
+  function uploadBeforeList(tab: ReturnType<typeof openTab>) {
+    tab.type('', { file_id: 'temp-b', bytes: 1 });
+    (useGetFiles as jest.Mock).mockReturnValue({ data: [uploadedBeta], isFetching: true });
+    tab.completeUpload('temp-b', 'beta');
+  }
+
+  it.each([true, false])(
+    'keeps the new upload when settling a reloaded pending draft (status first=%s)',
+    (statusFirst) => {
+      localStorage.setItem(pendingFiles + ':chat-a', '["alpha"]');
+      (useGetFiles as jest.Mock).mockReturnValue({ isFetching: true });
+      if (statusFirst) mockStreamStatus = idleStatus;
+      const tab = openTab('chat-a');
+      uploadBeforeList(tab);
+      (useGetFiles as jest.Mock).mockReturnValue({ data: [uploads[0]], isFetching: false });
+      tab.show('chat-a', false);
+      mockStreamStatus = idleStatus;
+      tab.show('chat-a', false);
+      expect(tab.fileIds().sort()).toEqual(['alpha', 'temp-b']);
+      expect(tab.file('temp-b')).toMatchObject({ file_id: 'beta', attached: true });
+      expect(localStorage.getItem(pendingFiles + ':chat-a')).toBeNull();
+      expect(JSON.parse(localStorage.getItem(filesA)!).sort()).toEqual(['alpha', 'temp-b']);
+    },
+  );
+
+  it.each([
+    { saved: false, returnFirst: true },
+    { saved: false, returnFirst: false },
+    { saved: true, returnFirst: true },
+  ])(
+    'restores uploads across A → B → A during the first GET (saved=$saved, return first=$returnFirst)',
+    ({ saved, returnFirst }) => {
+      if (saved) localStorage.setItem(filesA, '["alpha"]');
+      (useGetFiles as jest.Mock).mockReturnValue({ isFetching: true });
+      const tab = openTab('chat-a');
+      uploadBeforeList(tab);
+      tab.show('chat-b', false);
+      expect(tab.fileIds()).toEqual([]);
+      if (returnFirst) tab.show('chat-a', false);
+      (useGetFiles as jest.Mock).mockReturnValue({ data: [uploads[0]], isFetching: false });
+      if (!returnFirst) tab.show('chat-b', false);
+      tab.show('chat-a', false);
+      const expected = saved ? ['alpha', 'temp-b'] : ['temp-b'];
+      expect(tab.fileIds().sort()).toEqual(expected);
+      expect(tab.file('temp-b')).toMatchObject({ file_id: 'beta', attached: true });
+      expect(JSON.parse(localStorage.getItem(filesA)!).sort()).toEqual(expected);
+      tab.show('chat-b', false);
+      tab.show('chat-a', false);
+      expect(tab.fileIds().sort()).toEqual(expected);
+      tab.removeFile('temp-b');
+      expect(localStorage.getItem(filesA)).toBe(saved ? '["alpha"]' : null);
+    },
+  );
+
+  it('keeps a live upload when the reloaded pending draft has already ended offline', () => {
+    localStorage.setItem(pendingFiles + ':chat-a', '["alpha"]');
+    mockStreamStatus = idleStatus;
+    (useGetFiles as jest.Mock).mockReturnValue({ isFetching: true });
+    const tab = openTab('chat-a');
+    const live = { file_id: 'temp-b', bytes: 1, progress: 0.3 };
+    tab.type('', live);
+    (useGetFiles as jest.Mock).mockReturnValue({ data: [uploads[0]], isFetching: false });
+    tab.show('chat-a', false);
+    expect(tab.file('temp-b')).toBe(live);
+    expect(tab.file('alpha')).toMatchObject({ attached: true });
+    tab.completeUpload('temp-b', 'beta');
+    expect(JSON.parse(localStorage.getItem(filesA)!).sort()).toEqual(['alpha', 'temp-b']);
+  });
+
+  it('still restores only completed uploads when a live first turn ends', () => {
+    const tab = openTab('chat-a');
+    tab.send();
+    tab.type('', { file_id: 'temp-b', bytes: 1 });
+    tab.finish();
+    expect(tab.fileIds()).toEqual([]);
+    expect(localStorage.getItem(filesA)).toBeNull();
+  });
+
+  it('keeps completed additions when a resumed run ends as the first list arrives', () => {
+    localStorage.setItem(pendingFiles + ':chat-a', '["alpha"]');
+    (useGetFiles as jest.Mock).mockReturnValue({ isFetching: true });
+    const tab = openTab('chat-a');
+    reconnectA(tab);
+    uploadBeforeList(tab);
+    (useGetFiles as jest.Mock).mockReturnValue({ data: [uploads[0]], isFetching: false });
+    tab.finish();
+    expect(tab.fileIds().sort()).toEqual(['alpha', 'temp-b']);
+    expect(tab.file('temp-b')).toMatchObject({ file_id: 'beta', attached: true });
+    expect(JSON.parse(localStorage.getItem(filesA)!).sort()).toEqual(['alpha', 'temp-b']);
+  });
+
   it('clears the previous composer when switching drafts before the first list arrives', () => {
     localStorage.setItem(filesA, '["alpha"]');
     localStorage.setItem(LocalStorageKeys.FILES_DRAFT + 'chat-b', '["beta"]');

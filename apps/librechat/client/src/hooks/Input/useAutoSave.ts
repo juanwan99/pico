@@ -14,6 +14,10 @@ import { useChatContext, useChatFormContext } from '~/Providers';
 import { useGetFiles, useStreamStatus } from '~/data-provider';
 import store from '~/store';
 
+function readFileDraft(id: string): string[] {
+  return JSON.parse(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + id) || '[]');
+}
+
 function moveFileDraft(from: string, to: string) {
   if (from === to) return;
   try {
@@ -97,10 +101,9 @@ export const useAutoSave = ({
     currentConversationId !== _conversationId &&
     localStorage.getItem(LocalStorageKeys.FILES_DRAFT + pendingId) != null;
   // On return the old idle status is still visible while messages revalidate.
-  const filesEnded = runEndedHere ||
-    (sameOwner
-      ? !isSubmitting && hasStreamStartFailed(getMessages(_conversationId)?.at(-1))
-      : ended && status.isFetchedAfterMount && status.isSuccess);
+  const endedOffline = !sameOwner && ended && status.isFetchedAfterMount && status.isSuccess;
+  const filesEnded = runEndedHere || endedOffline ||
+    (sameOwner && !isSubmitting && hasStreamStartFailed(getMessages(_conversationId)?.at(-1)));
   // isSubmitting may still belong to the departing chat. Open the destination's own key.
   const usePendingFiles = reopenFiles ||
     (isSubmitting ? usePending || onPendingFiles : onPendingFiles && !filesEnded);
@@ -131,34 +134,30 @@ export const useAutoSave = ({
   const fileIds = useMemo(() => Array.from(files.keys()), [files]);
   const { data: fileList, isFetching: fetchingFiles } = useGetFiles<TFile[]>();
   const restoringFilesFor = useRef<string | null>(null);
+  const initialUploads = useRef<TFile[]>();
+  const receivedList = useRef(false);
+
+  // Before the first GET resolves, the query contains only files added since it started.
+  // Its older response can omit those uploads. A later refetch supersedes both.
+  useEffect(() => {
+    if (fetchingFiles) {
+      initialUploads.current = receivedList.current ? undefined : fileList;
+    } else if (fileList) {
+      receivedList.current = true;
+    }
+  }, [fetchingFiles, fileList]);
 
   const restoreFiles = useCallback(
-    (id: string) => {
-      const filesDraft = JSON.parse(
-        (localStorage.getItem(`${LocalStorageKeys.FILES_DRAFT}${id}`) ?? '') || '[]',
-      ) as string[];
-
-      if (filesDraft.length === 0) {
-        setFiles(new Map());
-        return;
-      }
-
-      // Retrieve files stored in localStorage from files in fileList and set them to `setFiles`
-      // If a file is found with `temp_file_id`, use `temp_file_id` as a key in `setFiles`
+    (filesDraft: string[]) => {
+      const available = initialUploads.current ? fileList?.concat(initialUploads.current) : fileList;
       filesDraft.forEach((fileId) => {
-        const fileData = fileList?.find((f) => f.file_id === fileId);
-        const tempFileData = fileList?.find((f) => f.temp_file_id === fileId);
-        const { fileToRecover, fileIdToRecover } = fileData
-          ? { fileToRecover: fileData, fileIdToRecover: fileId }
-          : {
-              fileToRecover: tempFileData,
-              fileIdToRecover: (tempFileData?.temp_file_id ?? '') || fileId,
-            };
+        const fileToRecover = available?.find((f) => f.file_id === fileId) ??
+          available?.find((f) => f.temp_file_id === fileId);
 
         if (fileToRecover) {
           setFiles((currentFiles) => {
             const updatedFiles = new Map(currentFiles);
-            updatedFiles.set(fileIdToRecover, {
+            updatedFiles.set(fileId, {
               ...fileToRecover,
               progress: 1,
               attached: true,
@@ -284,9 +283,23 @@ export const useAutoSave = ({
     if (conversationId === currentConversationId) {
       return;
     }
-    // An upload can populate the cache while the initial file list is still in flight.
-    const waitingHere = restoringFilesFor.current === conversationId;
+    const waitingFor = restoringFilesFor.current;
+    const waitingHere = waitingFor === conversationId;
+    // Autosave is paused until restoration. On departure retain completed additions
+    // alongside the original ids, without transferring an in-flight upload to another chat.
+    if (waitingFor && !waitingHere) {
+      const added = fileIds.filter((id) =>
+        initialUploads.current?.some((file) => file.temp_file_id === id || file.file_id === id),
+      );
+      if (added.length) {
+        const ids = [...readFileDraft(waitingFor), ...added];
+        localStorage.setItem(LocalStorageKeys.FILES_DRAFT + waitingFor, JSON.stringify(ids));
+      }
+    }
+    const moving = onPendingFiles && currentConversationId && pendingId &&
+      !isAskAnswerDraftId(conversationId);
     if (
+      !moving &&
       (fileList === undefined || fetchingFiles) &&
       localStorage.getItem(LocalStorageKeys.FILES_DRAFT + conversationId) != null
     ) {
@@ -300,16 +313,17 @@ export const useAutoSave = ({
 
     restoringFilesFor.current = null;
     setCurrentConversationId(conversationId);
-    if (onPendingFiles && currentConversationId && pendingId && !isAskAnswerDraftId(conversationId)) {
+    if (moving) {
       moveFileDraft(currentConversationId, pendingId);
       if (isSubmitting) return; // Keep the live upload objects when only the owner id changes.
       moveFileDraft(pendingId, conversationId);
     }
 
-    // We already cleared the previous chat on entry. Keep files added here while waiting.
-    if (!waitingHere) setFiles(new Map());
+    // Settling a reopened draft is still part of restoration. A live run end
+    // keeps only completed files. Both migrate the composer's full set of ids.
+    if (!waitingHere && !(moving && endedOffline)) setFiles(new Map());
     try {
-      restoreFiles(conversationId);
+      restoreFiles(moving ? fileIds : readFileDraft(conversationId));
     } catch (e) {
       console.error(e);
     }
@@ -317,6 +331,8 @@ export const useAutoSave = ({
     currentConversationId,
     conversationId,
     onPendingFiles,
+    endedOffline,
+    fileIds,
     fileList,
     fetchingFiles,
     pendingId,
