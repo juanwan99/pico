@@ -66,5 +66,9 @@ FOCUS_JS = """() => {
 # The focused control described by EL_JS, only while this frame holds the focus.
 ACTIVE_JS = f"""() => {{
   const e = ({FOCUS_JS})();
-  return e && (self === top || document.hasFocus()) ? ({EL_JS})(e) : null;
+  if (!e || (self !== top && !document.hasFocus())) return null;
+  // With no focused control, activeElement defaults to the document body.
+  if ((e === document.body || e === document.documentElement) && !e.matches(':focus'))
+    return {{tag: e.tagName, frame_url: self.origin}};
+  return ({EL_JS})(e);
 }}"""

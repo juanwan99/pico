@@ -660,6 +660,55 @@ async def test_cdp_human_edit_and_navigation_force_reread() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cdp_human_edit_during_batch_preserves_next_field() -> None:
+    with _chromium_cdp() as (_, ws):
+        ext = await connect_external_browser(ws)
+        try:
+            ext.begin_control()
+            teacher = await ext._pw.chromium.connect_over_cdp(ws)
+            page = teacher.contexts[0].pages[0]
+            await page.set_content("""
+                <input aria-label="活动" disabled oninput="window.edits++">
+                <input aria-label="地点"><input aria-label="备注">
+                <button onclick="window.preview=true">预览</button>
+                <script>window.edits = 0</script>""")
+            snap = await ext.snapshot()
+            fields = [
+                {"ref": _ref_for(snap, "textbox", name), "value": value}
+                for name, value in [("活动", "合唱"), ("地点", "教室"), ("备注", "周五")]
+            ]
+            batch = asyncio.create_task(ext.fill_form(fields))
+            # Hold the first fill until a second CDP client has edited the next field.
+            await page.wait_for_function("window.__picoExtWatch.internal > 0", timeout=5000)
+            await page.get_by_label("地点").click()
+            await page.keyboard.type("Hall")
+            await page.get_by_label("活动").evaluate("e => e.disabled = false")
+            with pytest.raises(ExternalBatchError) as err:
+                await batch
+            assert err.value.code == "external_browser.page_changed"
+            assert err.value.completed_refs == [fields[0]["ref"]]
+            assert err.value.failed_index == 1 and err.value.failed_ref == fields[1]["ref"]
+            assert await page.evaluate("window.edits") == 1
+            assert await page.get_by_label("地点").input_value() == "Hall"
+            assert await page.get_by_label("备注").input_value() == ""
+            with pytest.raises(ToolError) as stale:
+                await ext.click_ref(_ref_for(snap, "button", "预览"))
+            assert stale.value.code == "external_browser.page_changed"
+            assert not await page.evaluate("window.preview")
+
+            fresh = await ext.snapshot()
+            await ext.fill_form([
+                {"ref": _ref_for(fresh, "textbox", "活动"), "value": "合唱排练"},
+                {"ref": _ref_for(fresh, "textbox", "备注"), "value": "周五"},
+            ])
+            await ext.click_ref(_ref_for(fresh, "button", "预览"))
+            assert await page.evaluate("window.preview")
+            assert await page.get_by_label("地点").input_value() == "Hall"
+        finally:
+            await ext.close()
+
+
+@pytest.mark.asyncio
 async def test_cdp_fill_form_stops_on_first_risk_and_returns_prefix() -> None:
     with _chromium_cdp() as (_, ws_url):
         ext = await connect_external_browser(ws_url)
@@ -1151,6 +1200,27 @@ async def controlled_browser():
             yield ext
         finally:
             await ext.close()
+
+
+@pytest.mark.asyncio
+async def test_cdp_body_text_does_not_control_enter(controlled_browser) -> None:
+    ext = controlled_browser
+    page = ext._page
+    await page.set_content("<p></p>")
+    for text in ("周五是读书日", "读书笔记提交时间为周五"):
+        await page.locator("p").evaluate("(p, text) => p.textContent = text", text)
+        assert text in await ext.snapshot()
+        assert await page.evaluate("document.activeElement === document.body")
+        await ext.press_key("Enter")
+        assert ext.state == "acting"
+
+    await page.set_content("<button onclick='window.hit=true'>提交读书笔记</button>")
+    await page.locator("button").focus()
+    await ext.snapshot()
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Enter")
+    assert err.value.code == HUMAN_REQUIRED_CODE and ext.state == "waiting_human"
+    assert not await page.evaluate("window.hit")
 
 
 @pytest.mark.asyncio

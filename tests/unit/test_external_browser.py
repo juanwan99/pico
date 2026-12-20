@@ -37,7 +37,9 @@ class FakeLocator:
         self.ref = ref
         self.first = self
 
-    async def evaluate(self, _script: str, **_kwargs: Any) -> dict[str, Any]:
+    async def evaluate(self, _script: str, **_kwargs: Any) -> dict[str, Any] | int:
+        if "__picoExtWatch" in _script:
+            return await self.page.evaluate(_script, 1)
         info = self.page.elements.get(self.ref)
         if info is None:
             raise RuntimeError(f"missing ref {self.ref}")
@@ -560,6 +562,26 @@ async def test_human_edit_and_navigation_invalidate_refs_and_require_reread() ->
     assert err.value.code == "external_browser.page_changed"
     await ext.snapshot()
     await ext.click_ref("e2")
+
+
+@pytest.mark.asyncio
+async def test_human_edit_requires_reread_even_after_ref_rejected() -> None:
+    ext, _, _, page = _make_ext()
+    ext.begin_control()
+    await ext.snapshot()
+    page.active_info = page.elements["e1"]
+    await page.locator("aria-ref=e1").fill("合唱班")
+
+    with pytest.raises(ToolError) as err:
+        await ext.click_ref("e2")
+    assert err.value.code == "external_browser.page_changed"
+    with pytest.raises(ToolError) as err:
+        await ext.press_key("Tab")
+    assert err.value.code == "external_browser.page_changed"
+    assert page.actions == [("fill", "e1", "合唱班")]
+    await ext.snapshot()
+    await ext.press_key("Tab")
+    assert page.actions[-1] == ("key", "Tab")
 
 
 @pytest.mark.asyncio

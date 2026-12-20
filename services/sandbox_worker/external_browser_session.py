@@ -17,11 +17,28 @@ from sandbox_worker import external_browser_guard as _g
 logger = logging.getLogger(__name__)
 ControlState = Literal["observing", "acting", "waiting_human", "stopped"]
 HUMAN_REQUIRED_CODE, SECRET_MASK, _EVAL_ERR = _b.HUMAN_REQUIRED_CODE, _b.SECRET_MASK, object()
-_WATCH_JS = (
-    "(d)=>{const g=window;if(!g.__picoExtWatch){const s={seq:0,internal:0};const b=()=>{if(!s."
-    "internal)s.seq+=1;};for(const e of['pointerdown','keydown','input','change'])document."
-    "addEventListener(e,b,true);g.__picoExtWatch=s;}const s=g.__picoExtWatch;s.internal=d===null?"
-    "0:Math.max(0,s.internal+d);return s.seq;}")
+_WATCH_JS = """(delta, field) => {
+  if (!window.__picoExtWatch) {
+    const s = {seq: 0, internal: 0};
+    const pendingChange = new WeakSet();
+    const watch = event => {
+      const path = event.composedPath(), target = path[0];
+      // Moving to the next field commits the previous input on blur.
+      const commit = event.type === 'change' && pendingChange.delete(target);
+      if (event.type === 'input') pendingChange.add(target);
+      if (!s.internal || (s.field && !path.includes(s.field) && !commit)) s.seq++;
+    };
+    for (const type of ['pointerdown', 'keydown', 'input', 'change'])
+      document.addEventListener(type, watch, true);
+    window.__picoExtWatch = s;
+  }
+  const s = window.__picoExtWatch;
+  s.internal = delta === null ? 0 : Math.max(0, s.internal + delta);
+  if (delta === 1) s.field = field;
+  if (!s.internal) s.field = null;
+  return s.seq;
+}"""
+_WATCH_FIELD_JS = f"e => ({_WATCH_JS})(1, e)"
 # Only the structural attribute after a role/name is exempt from password masking.
 _ROW_REF = re.compile(
     r'(?m)^ *- [\w-]+(?: "(?:[^"\\\n]|\\.)*")?(?: \[[^\]\n]*\])*? '
@@ -213,16 +230,18 @@ class ExternalBrowserSession:
         except Exception:
             logger.debug("external best-effort call failed", exc_info=True)
             return default
-    async def _verify_stamp(self, page: Any, req: bool, *, start=False) -> None:
+    async def _verify_stamp(self, page: Any, req: bool, *, start=False, field=None) -> None:
         epoch, stamp = self._interrupt, self._stamp
         stale = self._needs_reread or (req and self._stamp is None)
         if start or (not stale and stamp is not None):
-            seq = await self._try(page.evaluate(_WATCH_JS, int(start)), 1.5, _EVAL_ERR)
+            watch = (field.evaluate(_WATCH_FIELD_JS, timeout=1_500) if field is not None
+                     else page.evaluate(_WATCH_JS, int(start)))
+            seq = await self._try(watch, 1.5, _EVAL_ERR)
             cur = (page, str(page.url or ""), self._nav.get(page, 0), seq)
             stale = not isinstance(seq, int) or (stamp is not None and cur != stamp)
         self._dispatch_gate(epoch, page)
         if stale:
-            self._stamp = None
+            self._stamp, self._needs_reread = None, True
             raise _eb("page_changed", "页面已变化或尚未读取，请先重读 snapshot()")
     def _dispatch_gate(self, epoch, page, info=None, *, opening=None):
         if self.state == "waiting_human":

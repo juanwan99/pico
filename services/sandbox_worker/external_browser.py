@@ -102,12 +102,13 @@ class ExternalBrowserPage(ExternalBrowserSession):
             raise self._wait_human(step)
         return raw
     async def _run(self, coro: Any, page: Any = None, err: str = "", sec: Any = None,
-                   *, key="", control=None, opening=None, frame=None) -> Any:
+                   *, key="", control=None, opening=None, frame=None, field=None) -> Any:
         epoch, started = self._interrupt, False
         async def dispatch():
             nonlocal started
             if page and opening is None:
-                await self._verify_stamp(page, False, start=True)
+                await self._verify_stamp(page, False, start=True,
+                                         field=field if frame is page.main_frame else None)
             if opening is None and self._target and epoch is self._interrupt:
                 await self._check_navigation(self._target)
             self._dispatch_gate(epoch, page, opening=opening)
@@ -236,7 +237,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
         await self._run(loc.hover(timeout=5_000), page, "移不到元素上", frame=frame)
     async def select_ref(self, ref: str, values: list[str]) -> None:
         page, loc, _, frame = await self._prepare_ref(ref)
-        await self._run(self._sel(loc, values), page, "下拉框选项选不进去", frame=frame)
+        await self._run(self._sel(loc, values), page, "下拉框选项选不进去", frame=frame, field=loc)
     async def type_ref(self, ref: str, text: str, *, submit: bool, slowly: bool = False) -> None:
         page, loc, info, frame = await self._prepare_ref(ref)
         if submit and (step := high_risk_submit(info)):
@@ -256,7 +257,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
                 self._dispatch_gate(epoch, page, {"frame_url": origin})
                 await page.keyboard.type(char)
         op = type_chars() if slowly else t.fill(text, timeout=5_000)
-        await self._run(op, page, "无法输入文字", [text], frame=frame)
+        await self._run(op, page, "无法输入文字", [text], frame=frame, field=t)
         if submit:
             await self._run(t.press("Enter", timeout=5_000), page, "无法输入文字", [text],
                             key="Enter", control=t)
@@ -285,7 +286,7 @@ class ExternalBrowserPage(ExternalBrowserSession):
                     (self._pws if kind == "password" else self._typed).append(txt)
                     coro, sec = loc.fill(txt, timeout=5_000), [txt]
                 await self._run(coro, page, "填写失败", sec,
-                                control=loc if chk else None, frame=frame)
+                                control=loc if chk else None, frame=frame, field=loc)
                 done.append(ref)
             except ToolError as exc:
                 msg = f"第 {idx + 1} 格（{ref}）停止，前 {len(done)} 格已完成：{exc.message}"
