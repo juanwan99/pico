@@ -563,23 +563,6 @@ async def test_human_edit_and_navigation_invalidate_refs_and_require_reread() ->
     await ext.click_ref("e2")
 
 
-async def test_edit_during_snapshot_requires_reread(monkeypatch):
-    ext, _, _, page = _make_ext()
-    ext.begin_control()
-
-    async def read(**kwargs):
-        await page.locator("aria-ref=e1").fill("合唱班")
-        return page.snapshot_text
-
-    monkeypatch.setattr(page, "aria_snapshot", read)
-    with pytest.raises(ToolError) as err:
-        await ext.snapshot()
-    assert err.value.code == "external_browser.snapshot_failed"
-    with pytest.raises(ToolError) as err:
-        await ext.press_key("Tab")
-    assert err.value.code == "external_browser.page_changed"
-
-
 @pytest.mark.asyncio
 async def test_fill_form_stops_on_first_error_or_risk_and_returns_prefix() -> None:
     ext, _browser, _ctx, page = _make_ext()

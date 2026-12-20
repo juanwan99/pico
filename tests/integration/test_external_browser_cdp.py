@@ -1195,9 +1195,7 @@ async def test_cdp_review_late_iframe_during_snapshot(controlled_browser, monkey
         nonlocal injected
         if not injected:
             injected = True
-            await page.locator("#f").evaluate(
-                """el => { el.srcdoc = '<input aria-label="活动">'; }"""
-            )
+            await page.locator("#f").evaluate("""el => { el.srcdoc = '<input aria-label="活动">'; }""")
             await page.frame_locator("#f").get_by_label("活动").wait_for(timeout=5000)
         return await orig(**kwargs)
 
@@ -1205,6 +1203,7 @@ async def test_cdp_review_late_iframe_during_snapshot(controlled_browser, monkey
     with pytest.raises(ToolError) as err:
         await ext.snapshot()
     assert err.value.code == "external_browser.snapshot_failed"
+    assert (await ext.tabs("select", 0))[0]["current"]
 
     snap = await ext.snapshot()
     field = page.frame_locator("#f").get_by_label("活动")
@@ -1213,6 +1212,19 @@ async def test_cdp_review_late_iframe_during_snapshot(controlled_browser, monkey
         await ext.fill_form([{"ref": _ref_for(snap, "textbox", "活动"), "value": "朗诵"}])
     assert batch_err.value.code == "external_browser.page_changed"
     assert await field.input_value() == "合唱"
+
+    tab1 = await page.context.new_page()
+    await tab1.goto(page.url)
+    await tab1.set_content('<p>页二</p><iframe id="f2"></iframe>')
+    await ext.tabs("select", 1)
+    assert "页二" in await ext.snapshot()
+    await ext.tabs("select", 0)
+    await tab1.locator("#f2").evaluate("""el => { el.srcdoc = '<input aria-label="备注">'; }""")
+    await tab1.frame_locator("#f2").get_by_label("备注").wait_for(timeout=5000)
+    assert (await ext.tabs("select", 1))[1]["current"] and ext._page is tab1
+    with pytest.raises(ToolError) as reread_err:
+        await ext.press_key("Tab")
+    assert reread_err.value.code == "external_browser.page_changed"
 
 
 async def test_cdp_review_focused_prose(controlled_browser):

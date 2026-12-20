@@ -260,7 +260,9 @@ class ExternalBrowserSession:
         if start or (not stale and stamp is not None):
             seq = await self._try(page.evaluate(_WATCH_JS, int(start)), 1.5, _EVAL_ERR)
             cur = (page, str(page.url or ""), self._nav.get(page, 0), seq)
-            stale = not isinstance(seq, int) or (stamp is not None and cur != stamp)
+            stale = seq is _EVAL_ERR or (
+                stamp is not None and (not isinstance(seq, int) or cur != stamp)
+            )
         self._dispatch_gate(epoch, page)
         if stale:
             self._stamp, self._needs_reread = None, True
