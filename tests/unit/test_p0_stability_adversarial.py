@@ -158,6 +158,177 @@ class P0StabilityAdversarialTest(unittest.IsolatedAsyncioTestCase):
             await tp_runner.RunnerTransport._await_ready(receiver)  # type: ignore[arg-type]
         self.assertGreaterEqual(hb[0], 90.0)
 
+    async def test_nested_and_child_batches_do_not_share_outer_scope(self) -> None:
+        """Concurrent uploads inside land_outputs keep separate clients & TCP connections."""
+        requests_seen: list[tuple[str, int]] = []
+        outputs_json = json.dumps({
+            "files": [
+                {"path": "outputs/first.txt", "sha256": "s1", "mtime": 100.0, "size": 1},
+                {"path": "outputs/second.txt", "sha256": "s2", "mtime": 100.0, "size": 1},
+            ]
+        }).encode()
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            peer = writer.get_extra_info("peername")[1]
+            try:
+                while True:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    lines = head.decode().split("\r\n")
+                    target = lines[0].split(" ")[1]
+                    length = next(
+                        (int(x.split(":", 1)[1]) for x in lines[1:] if x.lower().startswith("content-length:")),
+                        0,
+                    )
+                    if length:
+                        await reader.readexactly(length)
+                    requests_seen.append((target, peer))
+                    body = outputs_json if target.endswith("/outputs?idle_only=true") else b"ok"
+                    resp = (
+                        f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n"
+                        "Connection: keep-alive\r\n\r\n"
+                    ).encode() + body
+                    writer.write(resp)
+                    await writer.drain()
+            except (asyncio.IncompleteReadError, ConnectionResetError):  # swallow-ok: test peer closed keep-alive socket
+                pass
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        base_url = f"http://127.0.0.1:{port}"
+        key_c = tp_runner.WorkspaceKey("s1", "c", "conv-c")
+        t_a = tp_runner.RunnerTransport(
+            runner=tp_runner.RunnerSpec(
+                key=tp_runner.WorkspaceKey("s1", "a", "conv-a"),
+                llm_upstream=base_url,
+                llm_key="k",
+                attachments=[("a1.txt", b"1"), ("a2.txt", b"2")],
+            ),
+            session_dir=Path("/tmp/pico-p0-unused"),
+            tool_url=base_url,
+            tool_token="tok",
+            run_id="run-a",
+        )
+        t_b = tp_runner.RunnerTransport(
+            runner=tp_runner.RunnerSpec(
+                key=tp_runner.WorkspaceKey("s1", "b", "conv-b"),
+                llm_upstream=base_url,
+                llm_key="k",
+                attachments=[("b1.txt", b"1"), ("b2.txt", b"2")],
+            ),
+            session_dir=Path("/tmp/pico-p0-unused"),
+            tool_url=base_url,
+            tool_token="tok",
+            run_id="run-b",
+        )
+        seen_clients: dict[str, list[httpx.AsyncClient]] = {"a": [], "b": [], "c": []}
+        closed_on_return: dict[str, bool] = {}
+        outer_open_after_ab: list[bool] = []
+        turn_b1, turn_a2, turn_b2 = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        orig_put = tp_runner._put_workspace_file
+
+        async def spy_put(client: httpx.AsyncClient, key: tp_runner.WorkspaceKey, path: str, *args: object, **kwargs: object):
+            if path.endswith("b1.txt"):
+                await turn_b1.wait()
+            elif path.endswith("a2.txt"):
+                await turn_a2.wait()
+            elif path.endswith("b2.txt"):
+                await turn_b2.wait()
+            seen_clients[key.member].append(client)
+            resp = await orig_put(client, key, path, *args, **kwargs)  # type: ignore[arg-type]
+            if path.endswith("a1.txt"):
+                turn_b1.set()
+            elif path.endswith("b1.txt"):
+                turn_a2.set()
+            elif path.endswith("a2.txt"):
+                turn_b2.set()
+            return resp
+
+        class Store:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            async def write(self, _principal: object, *, title: str, content: bytes, kind: str) -> dict[str, str]:
+                self.calls += 1
+                if self.calls == 1:
+                    outer = tp_runner._SCOPED_HTTP_CLIENT.get()
+                    assert outer is not None
+                    seen_clients["c"].append(outer.client)
+
+                    async def run_batch(label: str, transport: tp_runner.RunnerTransport) -> None:
+                        await transport.upload_attachments()
+                        closed_on_return[label] = seen_clients[label][-1].is_closed
+
+                    await asyncio.gather(run_batch("a", t_a), run_batch("b", t_b))
+                    outer_open_after_ab.append(not outer.client.is_closed)
+                return {"artifact_id": f"art-{self.calls}"}
+
+        env = {tp_runner.RUNNER_URL_ENV: base_url, tp_runner.RUNNER_TOKEN_ENV: "tok"}
+        try:
+            with mock.patch.dict(os.environ, env), mock.patch.object(tp_runner, "_put_workspace_file", side_effect=spy_put):
+                results = await tp_runner.land_outputs(
+                    key=key_c, before={}, since=0.0, artifact_store=Store(), principal=None,
+                )
+        finally:
+            server.close()
+            await server.wait_closed()
+
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(seen_clients["a"]), 2)
+        self.assertEqual(len(seen_clients["b"]), 2)
+        self.assertIs(seen_clients["a"][0], seen_clients["a"][1])
+        self.assertIs(seen_clients["b"][0], seen_clients["b"][1])
+        c_client, a_client, b_client = seen_clients["c"][0], seen_clients["a"][0], seen_clients["b"][0]
+        self.assertEqual(len({id(c_client), id(a_client), id(b_client)}), 3)
+        self.assertEqual(closed_on_return, {"a": True, "b": True})
+        self.assertEqual(outer_open_after_ab, [True])
+        self.assertTrue(c_client.is_closed and tp_runner._SCOPED_HTTP_CLIENT.get() is None)
+        ports = {
+            tag: {peer for path, peer in requests_seen if f"/{tag}/" in path}
+            for tag in ("a", "b", "c")
+        }
+        self.assertEqual([len(ports[t]) for t in ("a", "b", "c")], [1, 1, 1])
+        self.assertEqual(len(ports["a"] | ports["b"] | ports["c"]), 3)
+
+    async def test_child_task_unscoped_and_same_task_other_batch_isolated(self) -> None:
+        key_c = tp_runner.WorkspaceKey("s1", "c", "conv-c")
+        key_a = tp_runner.WorkspaceKey("s1", "a", "conv-a")
+        async with tp_runner.runner_http_client_scope(owner_key=f"outputs:{key_c.path()}") as outer:
+            async def child_unscoped() -> httpx.AsyncClient:
+                async with tp_runner._runner_http_client() as c:
+                    self.assertIsNot(c, outer)
+                    return c
+
+            async def child_scoped() -> httpx.AsyncClient:
+                async with tp_runner.runner_http_client_scope(owner_key=f"outputs:{key_c.path()}") as c:
+                    self.assertIsNot(c, outer)
+                    return c
+
+            c_unscoped, c_scoped = await asyncio.gather(child_unscoped(), child_scoped())
+            self.assertTrue(c_unscoped.is_closed and c_scoped.is_closed and not outer.is_closed)
+
+            async with tp_runner._runner_http_client() as unowned_single:
+                self.assertIsNot(unowned_single, outer)
+            self.assertTrue(unowned_single.is_closed and not outer.is_closed)
+
+            async with tp_runner._runner_http_client(owner_key=f"outputs:{key_a.path()}") as other_single:
+                self.assertIsNot(other_single, outer)
+            self.assertTrue(other_single.is_closed and not outer.is_closed)
+
+            async with tp_runner._runner_http_client(owner_key=f"stage:{key_c.path()}") as stage_single:
+                self.assertIsNot(stage_single, outer)
+            self.assertTrue(stage_single.is_closed and not outer.is_closed)
+
+            async with tp_runner.runner_http_client_scope(owner_key=f"upload:{key_a.path()}") as other_batch:
+                self.assertIsNot(other_batch, outer)
+            self.assertTrue(other_batch.is_closed and not outer.is_closed)
+
+            async with tp_runner._runner_http_client(owner_key=f"outputs:{key_c.path()}") as same_batch:
+                self.assertIs(same_batch, outer)
+        self.assertTrue(outer.is_closed and tp_runner._SCOPED_HTTP_CLIENT.get() is None)
+
 
 if __name__ == "__main__":
     unittest.main()

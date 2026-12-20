@@ -59,6 +59,8 @@ RUNNER_OUTPUTS_TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=30.0, pool
 class _ScopedHttpClient:
     client: httpx.AsyncClient
     loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop]
+    task_ref: weakref.ReferenceType[asyncio.Task[Any]] | None = None
+    owner_key: str | None = None
 
 
 _SCOPED_HTTP_CLIENT: ContextVar[_ScopedHttpClient | None] = ContextVar(
@@ -66,16 +68,43 @@ _SCOPED_HTTP_CLIENT: ContextVar[_ScopedHttpClient | None] = ContextVar(
 )
 
 
+def _can_reuse_scoped_client(
+    current: _ScopedHttpClient | None,
+    loop: asyncio.AbstractEventLoop,
+    task: asyncio.Task[Any] | None,
+    owner_key: str | None,
+    *,
+    exact_owner: bool,
+) -> bool:
+    if current is None or current.client.is_closed or current.loop_ref() is not loop:
+        return False
+    if task is None or current.task_ref is None or current.task_ref() is not task:
+        return False
+    if exact_owner:
+        return current.owner_key == owner_key
+    return current.owner_key is None or current.owner_key == owner_key
+
+
 @contextlib.asynccontextmanager
-async def runner_http_client_scope() -> AsyncIterator[httpx.AsyncClient]:
-    """Own one pooled httpx.AsyncClient for the active context and running loop."""
+async def runner_http_client_scope(
+    *, owner_key: str | None = None,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Own one pooled httpx.AsyncClient for the active task, batch and running loop."""
     loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
     current = _SCOPED_HTTP_CLIENT.get()
-    if current is not None and not current.client.is_closed and current.loop_ref() is loop:
+    if _can_reuse_scoped_client(current, loop, task, owner_key, exact_owner=True):
+        assert current is not None
         yield current.client
         return
     client = httpx.AsyncClient(timeout=RUNNER_HTTP_TIMEOUT, trust_env=False)
-    token = _SCOPED_HTTP_CLIENT.set(_ScopedHttpClient(client=client, loop_ref=weakref.ref(loop)))
+    scoped = _ScopedHttpClient(
+        client=client,
+        loop_ref=weakref.ref(loop),
+        task_ref=weakref.ref(task) if task is not None else None,
+        owner_key=owner_key,
+    )
+    token = _SCOPED_HTTP_CLIENT.set(scoped)
     try:
         yield client
     finally:
@@ -85,11 +114,15 @@ async def runner_http_client_scope() -> AsyncIterator[httpx.AsyncClient]:
 
 
 @contextlib.asynccontextmanager
-async def _runner_http_client() -> AsyncIterator[httpx.AsyncClient]:
-    """Reuse the active scoped client for this loop, or open a transient one."""
+async def _runner_http_client(
+    *, owner_key: str | None = None,
+) -> AsyncIterator[httpx.AsyncClient]:
+    """Reuse the active scoped client for this task/batch/loop, or open a transient one."""
     loop = asyncio.get_running_loop()
+    task = asyncio.current_task()
     current = _SCOPED_HTTP_CLIENT.get()
-    if current is not None and not current.client.is_closed and current.loop_ref() is loop:
+    if _can_reuse_scoped_client(current, loop, task, owner_key, exact_owner=False):
+        assert current is not None
         yield current.client
         return
     async with httpx.AsyncClient(timeout=RUNNER_HTTP_TIMEOUT, trust_env=False) as client:
@@ -446,7 +479,7 @@ class RunnerTransport(SubprocessTransport):
         if not self.runner.attachments:
             return
 
-        async with runner_http_client_scope() as client:
+        async with runner_http_client_scope(owner_key=f"upload:{self.runner.key.path()}") as client:
             for name, data in self.runner.attachments:
                 resp = await _put_workspace_file(
                     client, self.runner.key, f"attachments/{_safe_name(name)}", data
@@ -694,7 +727,7 @@ async def attach_generated_image_path(
     artifact_id = result["artifact_id"]
     path = f"work/generated/{artifact_id}.{kind}"
     try:
-        async with _runner_http_client() as client:
+        async with _runner_http_client(owner_key=f"stage:{entry.workspace_key.path()}") as client:
             resp = await _put_workspace_file(
                 client, entry.workspace_key, path, data, run_id=entry.run_id
             )
@@ -718,7 +751,7 @@ async def list_outputs(key: WorkspaceKey, *, allow_busy: bool = False) -> dict[s
     Run snapshots and landing wait for an idle workspace. Upload suggestions
     can list the active box while it runs.
     """
-    async with _runner_http_client() as client:
+    async with _runner_http_client(owner_key=f"outputs:{key.path()}") as client:
         for attempt in range(40):
             resp = await client.get(
                 f"{runner_url()}/v1/ws/{key.path()}/outputs",
@@ -740,7 +773,7 @@ class RunnerOutputNotFound(TruePiClientError):
 
 
 async def fetch_output(key: WorkspaceKey, path: str) -> bytes:
-    async with _runner_http_client() as client:
+    async with _runner_http_client(owner_key=f"outputs:{key.path()}") as client:
         resp = await client.get(
             f"{runner_url()}/v1/ws/{key.path()}/file",
             params={"path": path},
@@ -778,7 +811,7 @@ async def land_outputs(
         zip_with_utf8_flag,
     )
 
-    async with runner_http_client_scope():
+    async with runner_http_client_scope(owner_key=f"outputs:{key.path()}"):
         after = await list_outputs(key)
         results: list[tuple[str, dict[str, Any]]] = []
         for path, row in sorted(after.items()):
