@@ -375,7 +375,9 @@ async function localPage(t, body, path = '/c/old') {
   return page;
 }
 
-for (const [fault, failedStep] of [
+for (const [fault, failedStep, lateRum = []] of [
+  ['late RUM on offline and 500', undefined, ['/api/config', '/api/user']],
+  ['late RUM on 500', undefined, [null, '/api/user']],
   ['none'], ['earlier console'], ['no abort', 'pagehide'], ['counts abort', 'pagehide'], ['logs abort', 'pagehide'],
   ['misses offline', 'offline'], ['misses 500', '500'], ['double count', 'offline'],
   ['drops partial', 'partial'], ['refreshes zero', 'empty'], ['stale success', 'success'],
@@ -386,14 +388,24 @@ for (const [fault, failedStep] of [
       if (location.pathname === '/c/new') {
         window.fault = ${JSON.stringify(fault)};
         const post = signal => fetch('/api/pico/task-conversations/sync', { method: 'POST', signal });
-        window.__lcRumPush = window.originalPush = () => {};
+        window.__lcRumPush = window.latestPush = () => {};
+        window.forwarded = [];
+        // Simulate useRum reassigning the emitter after the list renders, during focus syncs.
+        const pending = ${JSON.stringify(lateRum)};
         addEventListener('focus', async () => {
           const call = new AbortController();
           const leave = () => call.abort();
           if (window.fault !== 'no abort') addEventListener('pagehide', leave);
           let created = 0, stale = false;
           try {
-            const r = await post(call.signal);
+            const request = post(call.signal);
+            const source = pending.shift();
+            if (source) {
+              window.__lcRumPush = window.latestPush = (type, attrs) =>
+                window.forwarded.push([source, type, attrs]);
+              window.__lcRumPush('spa-route-change', { toPath: '/c/new' });
+            }
+            const r = await request;
             const data = await r.json();
             created = data.created;
             if (!r.ok) throw new Error(data.message);
@@ -438,7 +450,9 @@ for (const [fault, failedStep] of [
     assert.equal(report.checks[1].status, failedStep ? 'FAIL' : 'PASS');
     assert.equal(report.checks[1].step, failedStep);
     if (earlier) assert.deepEqual(report.checks[0].errors, ['console']);
-    assert.ok(await page.evaluate(() => window.__lcRumPush === window.originalPush));
+    assert.ok(await page.evaluate(() => window.__lcRumPush === window.latestPush));
+    assert.deepEqual(await page.evaluate(() => window.forwarded),
+      lateRum.filter(Boolean).map(source => [source, 'spa-route-change', { toPath: '/c/new' }]));
     for (const request of [['/api/pico/task-conversations/sync', 'POST'], ['/api/convos?projectId=unassigned', 'GET']]) {
       const type = await page.evaluate(async ([path, method]) =>
         (await fetch(path, { method })).headers.get('content-type'), request);

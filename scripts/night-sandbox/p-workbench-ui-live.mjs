@@ -483,13 +483,24 @@ export async function syncLifecycle(page, base, errors, row) {
     await items.filter({ hasText: title(1) }).waitFor();
     // Count the synthetic failures locally, forwarding unrelated events as usual.
     rum = await page.evaluateHandle(() => {
-      const push = window.__lcRumPush;
+      let push = window.__lcRumPush;
       let count = 0;
-      window.__lcRumPush = (type, attributes) => {
+      const intercept = (type, attributes) => {
         if (type === 'pico-task-conversation-sync-error') count++;
         else push(type, attributes);
       };
-      return { count: () => count, restore: () => { window.__lcRumPush = push; } };
+      // useRum can replace the emitter as config and user data arrive after the list.
+      Object.defineProperty(window, '__lcRumPush', {
+        configurable: true,
+        get: () => intercept,
+        set(next) { push = next; },
+      });
+      return {
+        count: () => count,
+        restore() {
+          Object.defineProperty(window, '__lcRumPush', { value: push, writable: true });
+        },
+      };
     });
     for ([step, created] of [
       ['offline', 0], ['500', 0], ['partial', 1], ['pagehide', 0], ['empty', 0], ['success', 1],
