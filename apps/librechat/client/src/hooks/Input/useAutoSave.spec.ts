@@ -672,6 +672,31 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       tab.completeUpload(row.temp_file_id, row.file_id);
     }
 
+    it('keeps uploads before and after leaving the landing page during the first fetch', async () => {
+      mockQueryClient.setQueryData(queryKey, [gamma]);
+      const tab = openTab('chat-a');
+      upload(tab);
+      await respond([uploads[0]]);
+      tab.show('chat-a', false);
+      expect(tab.fileIds()).toEqual(['tmp-b']);
+      expect(localStorage.getItem(filesA)).toBe('["tmp-b"]');
+      expect(mockQueryClient.getQueryData(queryKey)).toEqual([beta, gamma, uploads[0]]);
+    });
+
+    it('moves an upload made before resume confirmation into the running draft', async () => {
+      const tab = openTab('chat-a');
+      upload(tab);
+      expect(localStorage.getItem(filesA)).toBe('["tmp-b"]');
+      reconnectA(tab);
+      expect(tab.fileIds()).toEqual(['tmp-b']);
+      expect(localStorage.getItem(pendingA)).toBe('["tmp-b"]');
+      expect(localStorage.getItem(filesA)).toBeNull();
+      await respond([]);
+      tab.finish();
+      expect(localStorage.getItem(filesA)).toBe('["tmp-b"]');
+      expect(localStorage.getItem(pendingA)).toBeNull();
+    });
+
     it.each([filesA, pendingA])('waits for the list before pruning %s', async (key) => {
       localStorage.setItem(key, '["alpha","expired","beta"]');
       const tab = openTab('chat-a');
@@ -759,7 +784,10 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
       expect(localStorage.getItem(filesA)).toBe('["alpha","tmp-b"]');
     });
 
-    it.each(['composer', 'composer before switch', 'My Files during fetch', 'My Files after fetch'])(
+    it.each([
+      'composer', 'composer before switch', 'My Files during fetch', 'My Files after fetch',
+      'My Files after return',
+    ])(
       'does not revive an upload removed from %s',
       async (where) => {
         localStorage.setItem(filesA, '["alpha"]');
@@ -771,7 +799,13 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
         if (where.startsWith('composer')) tab.removeFile('tmp-b');
         if (where !== 'composer') tab.show('chat-b', false);
         if (where === 'My Files during fetch') removeFromCache();
+        if (where === 'My Files after return') tab.show('chat-a', false);
         await respond([uploads[0], beta]);
+        if (where === 'My Files after return') {
+          tab.show('chat-a', false);
+          expect(tab.fileIds()).toEqual(['alpha', 'tmp-b']);
+          removeFromCache();
+        }
         if (where === 'My Files after fetch') removeFromCache();
         tab.show('chat-a', false);
         expect(tab.fileIds()).toEqual(['alpha']);

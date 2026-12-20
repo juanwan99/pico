@@ -103,6 +103,8 @@ export const useAutoSave = ({
     (sameOwner && !isSubmitting && hasStreamStartFailed(getMessages(_conversationId)?.at(-1)));
   // A batched reconnect can confirm the destination before the old submit flag clears.
   const submittingHere = submission?.conversation?.conversationId === _conversationId;
+  const resumingHere = submittingHere && submission && 'resumeStreamId' in submission &&
+    !!submission.resumeStreamId;
   const usePendingFiles = reopenFiles ||
     (isSubmitting ? submittingHere || usePending || onPendingFiles : onPendingFiles && !filesEnded);
   const conversationId = draftId ?? (usePendingFiles && pendingId ? pendingId : _conversationId);
@@ -131,6 +133,7 @@ export const useAutoSave = ({
 
   const queryClient = useQueryClient();
   const { data: fileList, isFetching } = useGetFiles<TFile[]>();
+  const lastFileList = useRef(fileList);
   const loadingFiles = fileList === undefined || isFetching;
   const [missingIds, setMissingIds] = useState<string[] | null>(null);
   const fileIds = useMemo(
@@ -145,9 +148,10 @@ export const useAutoSave = ({
     if (!saveDrafts || !isFetching) return;
     const cache = queryClient.getQueryCache();
     const query = cache.find<TFile[]>([QueryKeys.files]);
-    if (!query || query.state.data !== undefined) return;
+    if (!query || query.state.fetchStatus !== 'fetching') return;
 
-    let uploads: TFile[] = [];
+    // Landing uploads may already have populated the cache before ChatForm mounted.
+    let uploads = query.state.data ?? [];
     const removed = new Set<string>();
     const unsubscribe = cache.subscribe((event) => {
       if (event.query !== query) return;
@@ -164,7 +168,8 @@ export const useAutoSave = ({
       }
 
       unsubscribe();
-      if (event.action.type !== 'success' || !data || (!uploads.length && !removed.size)) return;
+      if (event.action.type !== 'success' || event.action.manual || !data) return;
+      if (!uploads.length && !removed.size) return;
       // Keep the upload's temp_file_id: the composer still uses it as the draft key.
       const uploaded = new Set(uploads.map((file) => file.file_id));
       queryClient.setQueryData<TFile[]>([QueryKeys.files], [
@@ -287,10 +292,17 @@ export const useAutoSave = ({
       return;
     }
     const sameDraft = conversationId === currentConversationId;
-    if (sameDraft && (missingIds === null || loadingFiles)) return;
+    const previous = lastFileList.current;
+    lastFileList.current = fileList;
+    if (sameDraft && (loadingFiles || (missingIds === null && previous === fileList))) return;
 
     if (!sameDraft) {
       setCurrentConversationId(conversationId);
+      if (resumingHere && currentConversationId && currentConversationId === _conversationId &&
+          conversationId === pendingId) {
+        moveFileDraft(currentConversationId, conversationId);
+        return;
+      }
       if (onPendingFiles && currentConversationId && pendingId && !isAskAnswerDraftId(conversationId)) {
         moveFileDraft(currentConversationId, pendingId);
         if (isSubmitting) return; // Keep live uploads when only the owner id changes.
@@ -303,7 +315,7 @@ export const useAutoSave = ({
     const restored = new Map<string, ExtendedFile>();
     const missing: string[] = [];
     try {
-      const ids: string[] = sameDraft ? missingIds! : JSON.parse(
+      const ids: string[] = sameDraft ? missingIds ?? [] : JSON.parse(
         localStorage.getItem(LocalStorageKeys.FILES_DRAFT + conversationId) || '[]',
       );
       for (const id of ids) {
@@ -322,14 +334,18 @@ export const useAutoSave = ({
       if (!sameDraft) return restored;
       const merged = new Map(restored);
       for (const [id, file] of current) {
-        if (file.progress < 1 || fileList?.some((row) => row.file_id === file.file_id)) {
+        // After restoration, only a previously cached file can be confirmed deleted.
+        const uncached = missingIds === null && !previous?.some((row) => row.file_id === file.file_id);
+        if (uncached || file.progress < 1 || fileList?.some((row) => row.file_id === file.file_id)) {
           merged.set(id, file);
         }
       }
-      return merged;
+      return merged.size === current.size && !restored.size ? current : merged;
     });
   }, [
     currentConversationId,
+    _conversationId,
+    resumingHere,
     conversationId,
     onPendingFiles,
     fileList,
