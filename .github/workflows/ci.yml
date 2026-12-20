@@ -15,21 +15,48 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    name: ci-paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      python: ${{ steps.paths.outputs.python }}
+      replay: ${{ steps.paths.outputs.replay }}
+      ui_suite: ${{ steps.paths.outputs.ui_suite }}
+      workbench_continue: ${{ steps.paths.outputs.workbench_continue }}
+      browser_extension: ${{ steps.paths.outputs.browser_extension }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: paths
+        run: python3 scripts/ci-paths.py --event "${{ github.event_name }}" --github-output "$GITHUB_OUTPUT"
+
   python:
     name: python-lint-test
+    needs: [changes]
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Require ci-paths success
+        run: |
+          test "${{ needs.changes.result }}" = success
+          case "${{ needs.changes.outputs.python }}" in true) ;; false) echo "skip python-lint-test";; *) exit 1;; esac
+
       - uses: actions/checkout@v4
+        if: needs.changes.outputs.python == 'true'
         with:
           fetch-depth: 2  # catch_guard 对 HEAD^1（目标分支）比新改的行
 
       - name: Set up Python 3.12
+        if: needs.changes.outputs.python == 'true'
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
       - name: Cache Playwright Chromium
+        if: needs.changes.outputs.python == 'true'
         id: playwright-cache
         uses: actions/cache@v4
         with:
@@ -37,40 +64,49 @@ jobs:
           key: playwright-chromium-${{ runner.os }}-${{ hashFiles('requirements-dev.txt') }}
 
       - name: Install dependencies
+        if: needs.changes.outputs.python == 'true'
         run: |
           python -m pip install -U pip
           pip install -r requirements-dev.txt
 
       - name: Install Chromium (cache miss only)
-        if: steps.playwright-cache.outputs.cache-hit != 'true'
+        if: needs.changes.outputs.python == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'
         run: python -m playwright install chromium
 
       - name: Ruff
+        if: needs.changes.outputs.python == 'true'
         run: ruff check services tests scripts
 
       - name: Catch guard（新改的行不许吞错，edu-core#5197）
+        if: needs.changes.outputs.python == 'true'
         run: python scripts/catch_guard.py
 
       - name: Agent pin check
+        if: needs.changes.outputs.python == 'true'
         run: python scripts/check_agent_pin.py
 
       - name: N3 skill snapshot smoke
+        if: needs.changes.outputs.python == 'true'
         run: python scripts/n3_skill_snapshot_smoke.py
 
       - name: Security proof (Shell/File/Web/MCP off)
+        if: needs.changes.outputs.python == 'true'
         run: |
           python scripts/security_proof.py
           pytest -q tests/security
 
       - name: Unit tests
+        if: needs.changes.outputs.python == 'true'
         run: |
           echo "Available CPUs: $(nproc)"
           pytest -n auto --dist loadfile --durations=20 tests/unit
 
       - name: Integration tests
+        if: needs.changes.outputs.python == 'true'
         run: pytest -n auto --dist loadfile --durations=20 tests/integration
 
       - name: Model hello (optional — honest BLOCKED without secret)
+        if: needs.changes.outputs.python == 'true'
         env:
           KIMI_API_KEY: ${{ secrets.KIMI_API_KEY }}
         run: |
@@ -88,6 +124,8 @@ jobs:
     # pico#1597: long-task replay. Real pico-api door + the pinned Pi process, model
     # answers from testdata/replay/*/script.jsonl; nothing leaves the runner.
     name: replay-true-pi
+    needs: [changes]
+    if: needs.changes.outputs.replay == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env: &replay-env
@@ -129,9 +167,13 @@ jobs:
 
   product-ui:
     name: product-ui-librechat-shell
+    needs: [changes]
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Require ci-paths success
+        run: test "${{ needs.changes.result }}" = success
       - uses: actions/checkout@v4
       - name: Require LibreChat shell; forbid web/workbench
         run: |
@@ -144,6 +186,8 @@ jobs:
 
   # #1607: keep the original 15 minutes across build + parallel tests + gate.
   product-ui-build:
+    needs: [changes]
+    if: needs.changes.outputs.ui_suite == 'true' || needs.changes.outputs.workbench_continue == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:
@@ -191,7 +235,8 @@ jobs:
             apps/librechat/packages/client/dist
 
   product-ui-suite:
-    needs: product-ui-build
+    needs: [changes, product-ui-build]
+    if: needs.changes.outputs.ui_suite == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 7
     steps:
@@ -236,7 +281,8 @@ jobs:
         run: npx jest --ci --coverage=false --testPathPatterns='server/routes/pico.test|server/services/picoSteer.test|server/services/picoTaskConversation.test'
 
   workbench-continue:
-    needs: product-ui-build
+    needs: [changes, product-ui-build]
+    if: needs.changes.outputs.workbench_continue == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 7
     env: *replay-env
@@ -254,22 +300,29 @@ jobs:
       - name: Workbench continuation and mobile handoff (local model)
         run: node scripts/night-sandbox/p-workbench-continue-local.mjs
 
-  # A skipped dependency must fail the required check too.
+  # A skipped dependency must fail the required check whenever selected.
   product-ui-tests:
     name: product-ui-tests
-    needs: [product-ui-build, product-ui-suite, workbench-continue]
+    needs: [changes, product-ui-build, product-ui-suite, workbench-continue, replay, browser-extension]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
-      - name: Require build and both test jobs to pass
+      - name: Require ci-paths and every selected job to pass
         run: |
-          test "${{ needs.product-ui-build.result }}" = success
-          test "${{ needs.product-ui-suite.result }}" = success
-          test "${{ needs.workbench-continue.result }}" = success
+          test "${{ needs.changes.result }}" = success
+          ui_build=$([ "${{ needs.changes.outputs.ui_suite }}" = true ] || [ "${{ needs.changes.outputs.workbench_continue }}" = true ] && echo true || echo false)
+          req() { case "$2:$3" in true:success|false:skipped) ;; *) echo "FAIL $1 selected=$2 result=$3"; exit 1;; esac; }
+          req product-ui-build "$ui_build" "${{ needs.product-ui-build.result }}"
+          req product-ui-suite "${{ needs.changes.outputs.ui_suite }}" "${{ needs.product-ui-suite.result }}"
+          req workbench-continue "${{ needs.changes.outputs.workbench_continue }}" "${{ needs.workbench-continue.result }}"
+          req replay "${{ needs.changes.outputs.replay }}" "${{ needs.replay.result }}"
+          req browser-extension "${{ needs.changes.outputs.browser_extension }}" "${{ needs.browser-extension.result }}"
 
   browser-extension:
     name: browser-extension
+    needs: [changes]
+    if: needs.changes.outputs.browser_extension == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
