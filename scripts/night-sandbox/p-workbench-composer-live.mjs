@@ -6,6 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zh from '../../apps/librechat/client/src/locales/zh-Hans/translation.json' with { type: 'json' };
 import { shot } from './lib.mjs';
+import { interceptSync } from './p-workbench-failpaths-live.mjs';
 import { expectFailedLoads } from './p-workbench-projects-live.mjs';
 import {
   checkRemoval, openOther, runChecks, runLive, uploadName, watchStatuses,
@@ -45,11 +46,11 @@ export async function upload(page, url, name, uploads) {
   return form;
 }
 
-async function attachAndRemove(page, filesUrl, uploads, home, capture, row) {
-  const paste = row.name === 'pasteImage';
+async function attachAndRemove(page, filesUrl, uploads, field, capture, row, authorization) {
+  const paste = row.name !== 'drop';
   const url = paste ? filesUrl + '/images' : filesUrl;
-  await home.focus();
-  const { form, fileId } = await receiveUpload(page, url, uploads, () => home.evaluate(async (input, paste) => {
+  await field.focus();
+  const { form, fileId } = await receiveUpload(page, url, uploads, () => field.evaluate(async (input, paste) => {
     const data = new DataTransfer();
     if (paste) {
       const png = await new Promise(resolve => document.createElement('canvas').toBlob(resolve));
@@ -78,6 +79,8 @@ async function attachAndRemove(page, filesUrl, uploads, home, capture, row) {
   ]);
   await checkRemoval(fileId, removed);
   await chip.waitFor({ state: 'detached' });
+  const files = await listFiles(page, filesUrl, authorization);
+  assert.ok(!files.some(file => file.file_id === fileId));
 }
 
 // Resume a browser-only conversation. Leave its stream pending until navigation.
@@ -160,25 +163,31 @@ export function trackUploads(page, filesUrl, uploads) {
   });
 }
 
+async function listFiles(page, url, authorization) {
+  const response = await page.request.get(url, { headers: { authorization } });
+  assert.ok(response.ok());
+  return response.json();
+}
+
 export async function removeUploads(page, filesUrl, authorization, uploads) {
   if (!uploads.size) return;
-  const get = async url => {
-    const response = await page.request.get(url, { headers: { authorization } });
-    assert.ok(response.ok());
-    return response.json();
-  };
   // A navigation can already have removed some chips and their files.
   const entries = [...uploads.values()];
   const tempIds = new Set(entries.map(({ form }) => form.get('file_id')));
   const ids = new Set(entries.map(entry => entry.fileId).filter(Boolean));
   const ours = file => ids.has(file.file_id) || tempIds.has(file.temp_file_id);
-  const files = (await get(filesUrl)).filter(ours);
+  const files = (await listFiles(page, filesUrl, authorization)).filter(ours);
   for (const file of files) ids.add(file.file_id);
   const results = await Promise.allSettled(files.map(file =>
     removeUpload(page, filesUrl, authorization, file)));
   // The DELETE route can return success even when storage deletion failed.
-  assert.ok(!(await get(filesUrl)).some(ours));
+  assert.ok(!(await listFiles(page, filesUrl, authorization)).some(ours));
   assert.ok(results.every(result => result.status === 'fulfilled'));
+}
+
+export function prepareComposer(page, base) {
+  page.context().setDefaultTimeout(120_000);
+  return interceptSync(page, base);
 }
 
 export async function checkComposer(page, base, capture, errors, token) {
@@ -193,6 +202,8 @@ export async function checkComposer(page, base, capture, errors, token) {
   const desktop = page.viewportSize();
   const filesUrl = base + '/api/files';
   const uploads = new Map();
+  const authorization = 'Bearer ' + token;
+  const transfer = (row, field) => attachAndRemove(page, filesUrl, uploads, field, capture, row, authorization);
   await page.route(base + '/api/agents/chat**', route => {
     if (route.request().method() !== 'POST') return route.fallback();
     errors.push('unexpected chat submission');
@@ -258,8 +269,8 @@ export async function checkComposer(page, base, capture, errors, token) {
         await page.unroute(filesUrl, fail);
       }
     },
-    pasteImage: row => attachAndRemove(page, filesUrl, uploads, home, capture, row),
-    drop: row => attachAndRemove(page, filesUrl, uploads, home, capture, row),
+    pasteImage: row => transfer(row, home),
+    drop: row => transfer(row, home),
     async plan(row) {
       await page.goto(base + '/c/new');
       await home.waitFor();
@@ -280,20 +291,26 @@ export async function checkComposer(page, base, capture, errors, token) {
       assert.equal(await pressed(plan), 'false');
     },
     running: row => runningButtons(page, base, statusFor, capture, row),
+    chatPasteImage: row => transfer(row, page.locator('#prompt-textarea')),
     // Mobile collapses the history sidebar, so switch conversations first.
     async mobile() {
       const viewport = { width: 390, height: 844 };
       await page.setViewportSize(viewport);
       await page.goto(base + '/c/new');
+      const controls = [home, page.getByTestId('composer-plus'), page.getByTestId('send-button')];
+      const checkBounds = async () => {
+        for (const control of controls) {
+          const box = await control.boundingBox();
+          assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width &&
+            box.y + box.height <= viewport.height);
+        }
+      };
+      await checkBounds();
       await home.click();
       await home.fill('备课');
       assert.equal(await home.inputValue(), '备课');
-      for (const control of [home, page.getByTestId('composer-plus'), page.getByTestId('send-button')]) {
-        const box = await control.boundingBox();
-        assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width &&
-          box.y + box.height <= viewport.height);
-        await control.click({ trial: true });
-      }
+      await checkBounds();
+      for (const control of controls) await control.click({ trial: true });
     },
     async uploads(row) {
       // runChecks captures mobile.png before restoring the desktop viewport.
@@ -318,7 +335,7 @@ export async function checkComposer(page, base, capture, errors, token) {
     },
   }, capture, async () => {
     try {
-      await removeUploads(page, filesUrl, 'Bearer ' + token, uploads);
+      await removeUploads(page, filesUrl, authorization, uploads);
     } finally {
       await page.evaluate(value => {
         if (value == null) localStorage.removeItem('pico:modelMode');
@@ -330,6 +347,8 @@ export async function checkComposer(page, base, capture, errors, token) {
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
-  runLive(page => page.context().setDefaultTimeout(120_000), (page, base, out, token, errors) =>
-    checkComposer(page, base, filename => shot(page, path.join(out, filename), { allowSmall: true }), errors, token));
+  runLive(prepareComposer, async (page, base, out, token, errors, ready) => {
+    await ready;
+    return checkComposer(page, base, filename => shot(page, path.join(out, filename), { allowSmall: true }), errors, token);
+  });
 }
