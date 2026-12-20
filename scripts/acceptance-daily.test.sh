@@ -3,7 +3,7 @@
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'chmod -R u+rX "$tmp/rootfs" 2>/dev/null || true; rm -rf "$tmp"' EXIT
 export HOME=$tmp PATH="$tmp/bin:$PATH" ACCEPT_OUT_ROOT="$tmp/ops/pico-acceptance"
 export PICO_DEPLOY_LOCK=$tmp/deploy.lock PICO_ACCEPT_LOCK=$tmp/pico-acceptance.lock PICO_EDU_ACCEPT_LOCK=$tmp/.edu-core/acceptance.lock
 edu=$tmp/edu-core
@@ -78,6 +78,10 @@ if [[ $1 == inspect ]]; then
   echo c0ffee
   exit
 fi
+if [[ $1 == exec ]]; then
+  [[ $* == "exec pico-librechat-1 test -f /app/client/pico-css-expected.css" && -z ${UNAVAILABLE:-} && -z ${NO_EXPECTED_CSS:-} ]]
+  exit $?
+fi
 if [[ $1 == rm ]]; then
   echo "$*" >>"$HOME/rms"
   exit 0
@@ -118,8 +122,8 @@ echo "原始报错 $ACCEPT_PASSWORD_DRILL_T701" >&2
 touch "$out/shot.png"
 case "$*" in
   *p-workbench-css-cascade.mjs*)
-    [[ -d ${modules%%,*}/postcss ]]
-    [[ -z $expected_css || ( -f $expected_css && $* == *"-e PICO_EXPECTED_CSS=/acc/pico-css-expected.css"* ) ]]
+    [[ -n ${HOST_UNREADABLE_ROOTFS:-} || -d ${modules%%,*}/postcss ]]
+    [[ -z $expected_css || ( ( -n ${HOST_UNREADABLE_ROOTFS:-} || -f $expected_css ) && $* == *"-e PICO_EXPECTED_CSS=/acc/pico-css-expected.css"* ) ]]
     for file in package.json postcss.config.cjs tailwind.config.cjs vite.config.ts scripts/picoCssExpected.mjs; do
       [[ -f $tree/apps/librechat/client/$file ]]
     done
@@ -129,7 +133,7 @@ case "$*" in
       exit 1
     fi ;;
   *p-workbench-ui-live.mjs*)
-    [[ -d ${modules%%,*}/sse.js ]] ;;
+    [[ -n ${HOST_UNREADABLE_ROOTFS:-} || -d ${modules%%,*}/sse.js ]] ;;
   *p-workbench-i18n.mjs*)
     if [[ -n ${DIAG:-} ]]; then
       echo "Error: FAIL browser=fr stored=en-US expected=en-US" >&2
@@ -324,17 +328,17 @@ STOPPED=1 run "$sample" 1
 check '容器根目录不在挂载表（已停），同样记没跑到' '
   [[ ! -e $tmp/calls && $(grep -c "^没跑到 .*取不到 LibreChat 容器目录$" "$report") == 3 ]]'
 reset_run
-run "$sample" 0
-check '每项只读挂上生产依赖与预编译预期 CSS，不再挂 client/node_modules 或 .vite-temp' '
+chmod 000 "$tmp/rootfs"
+HOST_UNREADABLE_ROOTFS=1 run "$sample" 0
+chmod 700 "$tmp/rootfs"
+check '宿主不可 stat /var/lib/docker 时仍经 docker exec 挂上生产依赖与预编译预期 CSS，不再挂 client/node_modules 或 .vite-temp' '
   [[ $(grep -c "^PASS p-workbench-" "$report") == 3 ]] &&
   [[ $(grep -cF "type=bind,src=$app/node_modules,dst=/acc/src/apps/librechat/node_modules,readonly" "$tmp/calls") == 3 ]] &&
   [[ $(grep -cF "type=bind,src=$app/client/pico-css-expected.css,dst=/acc/pico-css-expected.css,readonly" "$tmp/calls") == 3 ]] &&
   [[ $(grep -cF -- "-e PICO_EXPECTED_CSS=/acc/pico-css-expected.css" "$tmp/calls") == 3 ]] &&
   ! grep -Eq "client/node_modules|\.vite-temp" "$tmp/calls"'
 reset_run
-mv "$app/client/pico-css-expected.css" "$app/client/pico-css-expected.css.bak"
-run "$ok" 0
-mv "$app/client/pico-css-expected.css.bak" "$app/client/pico-css-expected.css"
+NO_EXPECTED_CSS=1 run "$ok" 0
 check '反例：旧镜像缺 pico-css-expected.css 时不挂无效文件、不传 PICO_EXPECTED_CSS，不拖挂其他检查' '
   grep -q "^PASS alpha" "$report" &&
   ! grep -Fq "pico-css-expected.css" "$tmp/calls" &&

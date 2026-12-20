@@ -117,7 +117,7 @@ cid=$(docker inspect -f '{{.Id}}' pico-librechat-1) &&
   app=$(findmnt -rn -t overlay -o TARGET | grep "/$cid$")/app || app=
 mkdir -p "$tree/apps/librechat/node_modules"
 expected_css_args=()
-if [[ -n $app && -f "$app/client/pico-css-expected.css" ]]; then
+if [[ -n $app ]] && docker exec pico-librechat-1 test -f /app/client/pico-css-expected.css 2>/dev/null; then
   expected_css_args=(
     --mount "type=bind,src=$app/client/pico-css-expected.css,dst=/acc/pico-css-expected.css,readonly"
     -e PICO_EXPECTED_CSS=/acc/pico-css-expected.css
