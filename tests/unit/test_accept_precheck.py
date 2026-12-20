@@ -78,3 +78,75 @@ def test_precheck_matrix_and_review_regressions(tmp_path: Path) -> None:
         assert _run(tmp_path, repo, cd, p1, md_in, card=9).returncode == want
     for r, t, prs_in, want in ((repo, {"ok": True, "git_sha": base}, p1, 1), (repo, {"ok": True, "git_sha": "0" * 40}, p1, 2), (tmp_path / "no-git", None, p1, 2), (repo, None, [], 1), (repo, "{bad", p1, 2)):
         assert _run(tmp_path, r, cd, prs_in, _md(9), t, 9).returncode == want
+
+
+def test_precheck_tracks_script_renames_and_distinguishes_deletions(tmp_path: Path) -> None:
+    (repo := tmp_path / "repo-rename").mkdir()
+    subprocess.check_call(["git", "init", "-q", "-b", "main"], cwd=repo)
+    body_live = "\n".join(f"const step{i} = {i};" for i in range(1, 12)) + "\n"
+    body_mock = "\n".join(f"test('case {i}', () => expect({i}).toBe({i}));" for i in range(1, 12)) + "\n"
+    _commit(repo, {"AGENTS.md": AGENTS, ".github/workflows/ci.yml": CI_BASE, "scripts/acceptance-daily.txt": DAILY}, "base")
+
+    # 1. 改脚本后后续 PR 改名到未登记新名 -> 明确拦截并指向新路径（含同 PR 直接改名）
+    c1 = _commit(repo, {"scripts/night-sandbox/p-temp-live.mjs": body_live}, "add p-temp-live")
+    c2 = _commit(repo, {"scripts/night-sandbox/p-temp-live.mjs": None, "scripts/night-sandbox/p-unreg-live.mjs": body_live}, "mv to unreg")
+    r1 = _run(tmp_path, repo, c2, [_pr(201, c1, "2026-12-20T01:00:00Z")], _md(1894), card=1894)
+    assert r1.returncode == 1 and "p-unreg-live.mjs" in r1.stdout
+    r1_same = _run(tmp_path, repo, c2, [_pr(2011, c2, "2026-12-20T01:05:00Z")], _md(1894), card=1894)
+    assert r1_same.returncode == 1 and "p-unreg-live.mjs" in r1_same.stdout
+
+    # 1b. 多步连续改名链（并经合并提交）仍追到最终新名，登记且有合入后 PASS（评论或整跑）才放行
+    subprocess.check_call(["git", "checkout", "-q", "-b", "rename-branch"], cwd=repo)
+    _commit(repo, {"scripts/night-sandbox/p-unreg-live.mjs": None, "scripts/night-sandbox/p-workbench-rename-live.mjs": body_live + "// tweak\n"}, "mv to reg")
+    subprocess.check_call(["git", "checkout", "-q", "main"], cwd=repo)
+    _commit(repo, {"docs/unrelated.md": "x\n"}, "main advance")
+    subprocess.check_call(["git", "merge", "-q", "--no-ff", "rename-branch", "-m", "merge rename"], cwd=repo, env=GENV)
+    c3 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=GENV, text=True).strip()
+    p_chain = [_pr(201, c1, "2026-12-20T01:00:00Z"), _pr(202, c3, "2026-12-20T02:00:00Z")]
+    # 仅有改名前旧名评论 -> 拦截；补上改名后新名合入后 PASS -> 放行（验收条 3）
+    assert _run(tmp_path, repo, c3, p_chain, _md(1815, "", ("2026-12-20T01:30:00Z", "p-temp-live → PASS")), card=1815).returncode == 1
+    assert _run(tmp_path, repo, c3, p_chain, _md(1815, "", ("2026-12-20T01:30:00Z", "p-workbench-rename-live → PASS")), card=1815).returncode == 1
+    r3 = _run(tmp_path, repo, c3, p_chain, _md(1815, "", ("2026-12-20T02:10:00Z", "p-workbench-rename-live → 5/5 PASS")), card=1815)
+    assert r3.returncode == 0 and "p-workbench-rename-live" in r3.stdout
+    # 跨卡改名（c3 不在 AP_ACCEPT_PRS）：改名前的每日整跑不放行，包含改名提交的整跑才放行
+    dd = tmp_path / "daily-rename/20261220-070000-daily"
+    dd.mkdir(parents=True)
+    (dd / "summary.txt").write_text(f"PASS p-workbench-rename-live · #1815\nacceptance 1/1 PASS · {c1}\n", "utf-8")
+    assert _run(tmp_path, repo, c3, [_pr(201, c1, "2026-12-20T01:00:00Z")], _md(1815), card=1815, ddir=dd.parent).returncode == 1
+    (dd / "summary.txt").write_text(f"PASS p-workbench-rename-live · #1815\nacceptance 1/1 PASS · {c3}\n", "utf-8")
+    assert _run(tmp_path, repo, c3, [_pr(201, c1, "2026-12-20T01:00:00Z")], _md(1815), card=1815, ddir=dd.parent).returncode == 0
+
+    # 2. 改脚本后后续 PR 改名移出 scripts/night-sandbox/p-*.mjs -> 明确拦截（不静默跳过）
+    c4 = _commit(repo, {"scripts/night-sandbox/p-escape-live.mjs": body_live + "// esc\n"}, "add escape")
+    c5 = _commit(repo, {"scripts/night-sandbox/p-escape-live.mjs": None, "scripts/night-sandbox/manual/p-escape-live.mjs": body_live + "// esc\n"}, "move to manual")
+    r2_follow = _run(tmp_path, repo, c5, [_pr(203, c4, "2026-12-20T03:00:00Z")], _md(1894), card=1894)
+    assert r2_follow.returncode == 1 and "scripts/night-sandbox/manual/p-escape-live.mjs" in r2_follow.stdout
+    assert "免界面浏览器核验" not in r2_follow.stdout
+    # 单 PR 直接改名移出也要拦截
+    r2_direct = _run(tmp_path, repo, c5, [_pr(204, c5, "2026-12-20T03:10:00Z")], _md(1894), card=1894)
+    assert r2_direct.returncode == 1 and "scripts/night-sandbox/manual/p-escape-live.mjs" in r2_direct.stdout
+    # 改名为 .test.mjs 伪装单测同样拦截
+    c6 = _commit(repo, {"scripts/night-sandbox/p-fake-live.mjs": body_live + "// fake\n"}, "add fake")
+    c7 = _commit(repo, {"scripts/night-sandbox/p-fake-live.mjs": None, "scripts/night-sandbox/p-fake-live.test.mjs": body_live + "// fake\n"}, "mv to test")
+    r2_test = _run(tmp_path, repo, c7, [_pr(205, c6, "2026-12-20T04:00:00Z")], _md(1894), card=1894)
+    assert r2_test.returncode == 1 and "p-fake-live.test.mjs" in r2_test.stdout
+
+    # 2b. MOCK_RE 改名追踪：改名到未接入 CI 的新 spec -> 拦截；改名到已接入 CI 的 spec -> 放行；移出 mock 目录 -> 拦截
+    c8 = _commit(repo, {"apps/librechat/e2e/specs/mock/tmp-case.spec.ts": body_mock}, "add mock")
+    c9 = _commit(repo, {"apps/librechat/e2e/specs/mock/tmp-case.spec.ts": None, "apps/librechat/e2e/specs/mock/unwired-case.spec.ts": body_mock}, "mv mock unwired")
+    r_m1 = _run(tmp_path, repo, c9, [_pr(206, c8, "2026-12-20T05:00:00Z")], _md(1894), card=1894)
+    assert r_m1.returncode == 1 and "unwired-case.spec.ts" in r_m1.stdout
+    c10 = _commit(repo, {"apps/librechat/e2e/specs/mock/unwired-case.spec.ts": None, "apps/librechat/e2e/specs/mock/pico-ux-visual-chat.spec.ts": body_mock}, "mv mock wired")
+    assert _run(tmp_path, repo, c10, [_pr(206, c8, "2026-12-20T05:00:00Z")], _md(1894), card=1894).returncode == 0
+    c11 = _commit(repo, {"apps/librechat/e2e/specs/mock/pico-ux-visual-chat.spec.ts": None, "apps/librechat/e2e/specs/other/pico-ux-visual-chat.spec.ts": body_mock}, "mv mock out")
+    r_m2 = _run(tmp_path, repo, c11, [_pr(206, c8, "2026-12-20T05:00:00Z")], _md(1894), card=1894)
+    assert r_m2.returncode == 1 and "apps/librechat/e2e/specs/other/pico-ux-visual-chat.spec.ts" in r_m2.stdout
+
+    # 4. 真实删除废弃检查脚本（非改名）-> 正常跳过（含后续删除与单 PR 删除）
+    c12 = _commit(repo, {"scripts/night-sandbox/p-obsolete-live.mjs": body_live + "// obsolete\n"}, "add obsolete")
+    c13 = _commit(repo, {"scripts/night-sandbox/p-obsolete-live.mjs": None}, "del obsolete")
+    assert _run(tmp_path, repo, c13, [_pr(207, c12, "2026-12-20T06:00:00Z")], _md(1894), card=1894).returncode == 0
+    assert _run(tmp_path, repo, c13, [_pr(208, c13, "2026-12-20T06:05:00Z")], _md(1894), card=1894).returncode == 0
+    # 移出后再真实删除 -> 终点已不存在，正常跳过
+    c14 = _commit(repo, {"scripts/night-sandbox/manual/p-escape-live.mjs": None}, "del escaped")
+    assert _run(tmp_path, repo, c14, [_pr(203, c4, "2026-12-20T03:00:00Z")], _md(1894), card=1894).returncode == 0
