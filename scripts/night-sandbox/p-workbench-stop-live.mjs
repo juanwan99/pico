@@ -53,6 +53,27 @@ export function injectedDiagnostic(injected, { text, url }) {
 // 假的一轮只接本会话的续发；新会话或别的会话一律拦下，不留清单外的数据。
 export const sameTurn = (body, id) => !!id && body?.conversationId === id;
 
+// 只匹配主帧重新加载提交后新发出的响应，忽略 reload 前旧页面仍在途的同 URL 响应（#1886）。
+export async function reloadAndWaitResponse(page, predicate) {
+  let navigated = false;
+  const fresh = new WeakSet();
+  const mainFrame = page.mainFrame();
+  const onNavigated = frame => { if (frame === mainFrame) navigated = true; };
+  const onRequest = request => { if (navigated) fresh.add(request); };
+  page.on('framenavigated', onNavigated);
+  page.on('request', onRequest);
+  try {
+    const [response] = await Promise.all([
+      page.waitForResponse(res => fresh.has(res.request()) && predicate(res)),
+      page.reload(),
+    ]);
+    return response;
+  } finally {
+    page.off('framenavigated', onNavigated);
+    page.off('request', onRequest);
+  }
+}
+
 async function stopChecks(page, base, out, token, errors) {
   const created = new Set();
   const bar = page.getByTestId('task-run-bar');
@@ -151,9 +172,7 @@ async function stopChecks(page, base, out, token, errors) {
     },
     async reload(row) {
       assert.ok(id);
-      const [response] = await Promise.all([
-        page.waitForResponse(res => res.url() === base + '/api/messages/' + id), page.reload(),
-      ]);
+      const response = await reloadAndWaitResponse(page, res => res.url() === base + '/api/messages/' + id);
       assert.ok(response.ok());
       const messages = await response.json();
       row.saved = messages.length;

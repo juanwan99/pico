@@ -516,3 +516,50 @@ test('createAuthSync handles non-JSON HTTP 200 and 302 redirects without SyntaxE
     sync.dispose();
   }
 });
+
+test('createAuthSync settles navigation-aborted pending refresh without hanging waitForIdle', async () => {
+  const page = new EventEmitter();
+  const mainFrame = { name: 'main' };
+  const subFrame = { name: 'sub' };
+  page.mainFrame = () => mainFrame;
+  const tokenHeaders = { authorization: 'Bearer initial-jwt' };
+  const sync = live.createAuthSync(page, 'https://pico.test', tokenHeaders);
+
+  const abortedReq = { method: () => 'POST', url: () => 'https://pico.test/api/auth/refresh' };
+  page.emit('request', abortedReq);
+
+  let idleResolved = false;
+  const idle = sync.waitForIdle().then(() => { idleResolved = true; });
+  // Subframe navigation does not settle the main frame's in-flight refresh.
+  page.emit('framenavigated', subFrame);
+  await Promise.resolve();
+  assert.equal(idleResolved, false);
+
+  // Main frame navigation discards an unanswered pre-navigation refresh so cleanup never hangs.
+  page.emit('framenavigated', mainFrame);
+  await idle;
+  assert.equal(idleResolved, true);
+
+  // An in-flight refresh whose response already arrived keeps waiting for body parsing to update headers.
+  const okReq = { method: () => 'POST', url: () => 'https://pico.test/api/auth/refresh' };
+  let finishBody;
+  const bodyPromise = new Promise((resolve) => { finishBody = resolve; });
+  page.emit('request', okReq);
+  page.emit('response', {
+    request: () => okReq,
+    ok: () => true,
+    text: () => bodyPromise,
+  });
+  let okResolved = false;
+  const okIdle = sync.waitForIdle().then(() => { okResolved = true; });
+  page.emit('requestfinished', okReq);
+  await Promise.resolve();
+  assert.equal(okResolved, false);
+  finishBody(JSON.stringify({ token: 'parsed-jwt' }));
+  await okIdle;
+  assert.equal(tokenHeaders.authorization, 'Bearer parsed-jwt');
+
+  sync.dispose();
+  assert.equal(page.listenerCount('framenavigated'), 0);
+  assert.equal(page.listenerCount('requestfinished'), 0);
+});
