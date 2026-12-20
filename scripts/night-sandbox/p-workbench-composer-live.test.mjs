@@ -115,9 +115,15 @@ async function exercise(t, fault = '', initial = 'pico-deep') {
           if (fault === 'sync') fetch('/api/pico/task-conversations/sync', { method: 'POST' });
           const modeKey = 'pico:modelMode';
           const input = document.querySelector('textarea');
+          const plus = document.querySelector('[data-testid=composer-plus]');
           const send = document.querySelector('[data-testid=send-button]');
           send.onclick = () => { throw Error('unexpected click'); };
-          input.oninput = () => send.disabled = !input.value || fault === 'mobile-disabled';
+          const syncButtons = () => {
+            send.disabled = !input.value || fault === 'mobile-disabled';
+            if (fault === 'mobile-plus-blocked') plus.disabled = window.innerWidth <= 390 && !input.value;
+          };
+          syncButtons();
+          input.oninput = syncButtons;
           if (fault === 'mobile-clipped') {
             document.head.insertAdjacentHTML('beforeend',
               '<style>@media(max-width:390px){textarea{margin-left:350px}}</style>');
@@ -299,7 +305,7 @@ for (const [fault, check] of [
   ['retained-once', 'pasteImage'], ['mobile-below', 'mobile'],
   ['no-drop', 'drop'], ['drop-stuck', 'drop'], ['drop-not-deleted', 'drop'],
   ['no-send', 'running'], ['no-stop', 'running'],
-  ['mobile-clipped', 'mobile'], ['mobile-disabled', 'mobile'],
+  ['mobile-clipped', 'mobile'], ['mobile-disabled', 'mobile'], ['mobile-plus-blocked', 'mobile'],
 ]) {
   test(fault + ' fails ' + check + ' and still cleans up', async t => {
     const { report } = await exercise(t, fault);

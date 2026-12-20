@@ -297,7 +297,8 @@ export async function checkComposer(page, base, capture, errors, token) {
       const viewport = { width: 390, height: 844 };
       await page.setViewportSize(viewport);
       await page.goto(base + '/c/new');
-      const controls = [home, page.getByTestId('composer-plus'), page.getByTestId('send-button')];
+      const plus = page.getByTestId('composer-plus');
+      const controls = [home, plus, page.getByTestId('send-button')];
       const checkBounds = async () => {
         for (const control of controls) {
           const box = await control.boundingBox();
@@ -306,6 +307,7 @@ export async function checkComposer(page, base, capture, errors, token) {
         }
       };
       await checkBounds();
+      await plus.click({ trial: true });
       await home.click();
       await home.fill('备课');
       assert.equal(await home.inputValue(), '备课');
