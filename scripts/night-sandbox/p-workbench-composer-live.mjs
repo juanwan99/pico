@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /** #1728 / #1670 · drill teacher, two existing conversations, no messages. */
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import zh from '../../apps/librechat/client/src/locales/zh-Hans/translation.json' with { type: 'json' };
 import { shot } from './lib.mjs';
+import { expectFailedLoads } from './p-workbench-projects-live.mjs';
 import {
   checkRemoval, openOther, runChecks, runLive, uploadName, watchStatuses,
 } from './p-workbench-ui-live.mjs';
@@ -16,10 +18,15 @@ async function pick(page, name, text) {
   await chooser.setFiles({ name, mimeType: 'text/plain', buffer: Buffer.from(text) });
 }
 
-export async function upload(page, url, name, uploads) {
+function uploadForm(request) {
+  const headers = { 'content-type': request.headers()['content-type'] };
+  return new Response(request.postDataBuffer(), { headers }).formData();
+}
+
+async function receiveUpload(page, url, uploads, attach) {
   const [request] = await Promise.all([
     page.waitForRequest(req => req.url() === url && req.method() === 'POST'),
-    pick(page, name, 'Pico'),
+    attach(),
   ]);
   assert.ok((await request.response())?.ok());
   const entry = uploads.get(request);
@@ -27,10 +34,87 @@ export async function upload(page, url, name, uploads) {
   entry.fileId = (await uploadedFile(entry.response)).file_id;
   assert.ok(entry.fileId);
   assert.deepEqual(form.getAll('message_file'), ['true']);
+  return entry;
+}
+
+export async function upload(page, url, name, uploads) {
+  const { form } = await receiveUpload(page, url, uploads, () => pick(page, name, 'Pico'));
   const chip = page.getByTestId('composer-attached-file').filter({ hasText: name });
   await chip.waitFor();
   await chip.locator('.spinner').waitFor({ state: 'hidden' });
   return form;
+}
+
+async function attachAndRemove(page, filesUrl, uploads, home, capture, row) {
+  const paste = row.name === 'pasteImage';
+  const url = paste ? filesUrl + '/images' : filesUrl;
+  await home.focus();
+  const { form, fileId } = await receiveUpload(page, url, uploads, () => home.evaluate(async (input, paste) => {
+    const data = new DataTransfer();
+    if (paste) {
+      const png = await new Promise(resolve => document.createElement('canvas').toBlob(resolve));
+      data.items.add(new File([png], 'image.png', { type: png.type }));
+      input.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }));
+    } else {
+      data.items.add(new File(['Pico'], 'drop.log', { type: 'text/plain' }));
+      for (const type of ['dragenter', 'dragover', 'drop']) {
+        input.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: data }));
+      }
+    }
+  }, paste));
+  const file = form.get('file');
+  assert.ok(file.size > 0);
+  if (paste) assert.equal(file.type, 'image/png');
+  else assert.equal(file.name, 'drop.log');
+  const chip = page.getByTestId('composer-attached-file').and(page.locator(`[data-filename="${file.name}"]`));
+  await chip.waitFor();
+  await chip.locator('.spinner, circle[stroke-dashoffset]').waitFor({ state: 'hidden' });
+  row.attachment = row.name + '-attached.png';
+  await capture(row.attachment);
+  row.step = 'remove';
+  const [removed] = await Promise.all([
+    page.waitForResponse(res => res.url() === filesUrl && res.request().method() === 'DELETE'),
+    chip.getByRole('button', { name: zh.com_ui_attach_remove }).click(),
+  ]);
+  await checkRemoval(fileId, removed);
+  await chip.waitFor({ state: 'detached' });
+}
+
+// Resume a browser-only conversation. Leave its stream pending until navigation.
+async function runningButtons(page, base, statusFor, capture, row) {
+  const conversationId = randomUUID();
+  const message = { conversationId, messageId: randomUUID(), isCreatedByUser: true,
+    parentMessageId: '00000000-0000-0000-0000-000000000000', sender: 'User', text: '备课' };
+  const reply = json => route => route.fulfill({ json });
+  await page.route(base + '/api/convos/' + conversationId,
+    reply({ conversationId, title: message.text, endpoint: 'openAI', model: 'pico-fast' }));
+  await page.route(base + '/api/messages/' + conversationId, reply([message]));
+  await page.route(base + '/api/share/link/' + conversationId, reply({ conversationId, success: false }));
+  await page.route(url => url.pathname === '/api/agents/tools/calls' &&
+    url.searchParams.get('conversationId') === conversationId, reply([]));
+  const query = '?conversation_id=' + conversationId;
+  await page.route(base + '/api/pico/v1/tasks' + query, reply({ tasks: [] }));
+  await page.route(base + '/api/pico/v1/artifacts' + query, reply({ artifacts: [] }));
+  await page.route(base + '/api/pico/v1/usage/points' + query, reply({ turns: [] }));
+  await page.route(base + '/api/agents/chat/status/' + conversationId, reply({ active: true, streamId: conversationId }));
+  const stream = base + '/api/agents/chat/stream/' + conversationId + '?resume=true';
+  await page.route(stream, () => {}); // Navigation cancels the pending GET.
+  await Promise.all([
+    page.waitForRequest(stream),
+    page.goto(base + '/c/' + conversationId, { waitUntil: 'domcontentloaded' }),
+  ]);
+  assert.equal((await statusFor(conversationId)).active, true);
+  const stop = page.getByTestId('stop-generation-button');
+  const input = page.getByTestId('text-input');
+  await stop.click({ trial: true });
+  row.step = 'send';
+  await input.fill('补充');
+  await page.getByTestId('during-run-send-button').click({ trial: true });
+  row.send = 'running-send.png';
+  await capture(row.send);
+  row.step = 'stop';
+  await input.clear();
+  await stop.click({ trial: true });
 }
 
 async function uploadedFile(response) {
@@ -62,8 +146,7 @@ export function trackUploads(page, filesUrl, uploads) {
   return page.route(filesUrl, async route => {
     const request = route.request();
     if (request.method() !== 'POST') return route.continue();
-    const headers = { 'content-type': request.headers()['content-type'] };
-    const form = await new Response(request.postDataBuffer(), { headers }).formData();
+    const form = await uploadForm(request);
     if (!form.get('file_id')) return route.abort();
     const entry = { form };
     uploads.set(request, entry);
@@ -107,9 +190,16 @@ export async function checkComposer(page, base, capture, errors, token) {
   const pressed = button => button.getAttribute('aria-pressed');
   const items = page.getByTestId('sidebar-task-history').getByTestId('convo-item');
   const statusFor = watchStatuses(page, base);
+  const desktop = page.viewportSize();
   const filesUrl = base + '/api/files';
   const uploads = new Map();
+  await page.route(base + '/api/agents/chat**', route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    errors.push('unexpected chat submission');
+    return route.abort();
+  });
   await trackUploads(page, filesUrl, uploads);
+  await trackUploads(page, filesUrl + '/images', uploads);
 
   return runChecks({
     async empty(row) {
@@ -145,7 +235,34 @@ export async function checkComposer(page, base, capture, errors, token) {
       assert.equal(await pressed(button), 'true');
       assert.equal(await stored(), target);
     },
+    async uploadFailure() {
+      const fail = route => route.request().method() === 'POST'
+        ? route.fulfill({ status: 500, json: { message: 'com_error_files_upload' } })
+        : route.fallback();
+      await page.route(filesUrl, fail);
+      try {
+        await expectFailedLoads(page, errors, filesUrl, 500, async () => {
+          const [response] = await Promise.all([
+            page.waitForResponse(res => res.url() === filesUrl && res.request().method() === 'POST'),
+            pick(page, 'failed.log', 'Pico'),
+          ]);
+          assert.equal(response.status(), 500);
+          const form = await uploadForm(response.request());
+          assert.equal(form.get('file').name, 'failed.log');
+          assert.ok(form.get('file').size > 0);
+          await response.finished();
+        });
+        await page.getByText(zh.com_error_files_upload, { exact: true }).first().waitFor();
+        assert.equal(await page.getByTestId('composer-attached-file').count(), 0);
+      } finally {
+        await page.unroute(filesUrl, fail);
+      }
+    },
+    pasteImage: row => attachAndRemove(page, filesUrl, uploads, home, capture, row),
+    drop: row => attachAndRemove(page, filesUrl, uploads, home, capture, row),
     async plan(row) {
+      await page.goto(base + '/c/new');
+      await home.waitFor();
       row.step = 'A';
       await openOther(page, base, items, statusFor);
       await plan.click();
@@ -162,7 +279,25 @@ export async function checkComposer(page, base, capture, errors, token) {
       await home.waitFor();
       assert.equal(await pressed(plan), 'false');
     },
+    running: row => runningButtons(page, base, statusFor, capture, row),
+    // Mobile collapses the history sidebar, so switch conversations first.
+    async mobile() {
+      const viewport = { width: 390, height: 844 };
+      await page.setViewportSize(viewport);
+      await page.goto(base + '/c/new');
+      await home.click();
+      await home.fill('备课');
+      assert.equal(await home.inputValue(), '备课');
+      for (const control of [home, page.getByTestId('composer-plus'), page.getByTestId('send-button')]) {
+        const box = await control.boundingBox();
+        assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= viewport.width &&
+          box.y + box.height <= viewport.height);
+        await control.click({ trial: true });
+      }
+    },
     async uploads(row) {
+      // runChecks captures mobile.png before restoring the desktop viewport.
+      await page.setViewportSize(desktop);
       row.step = 'first';
       await page.goto(base + '/c/new');
       await home.waitFor();
