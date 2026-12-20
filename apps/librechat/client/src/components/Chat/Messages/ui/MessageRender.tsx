@@ -14,7 +14,7 @@ import { useLocalize, useMessageActions, useContentMetadata } from '~/hooks';
 import PlaceholderRow from '~/components/Chat/Messages/ui/PlaceholderRow';
 import SiblingSwitch from '~/components/Chat/Messages/SiblingSwitch';
 import HoverButtons from '~/components/Chat/Messages/HoverButtons';
-import MessageIcon from '~/components/Chat/Messages/MessageIcon';
+import PicoMessageIcon from '~/components/Chat/Messages/PicoMessageIcon';
 import SubRow from '~/components/Chat/Messages/SubRow';
 import { MessageContext } from '~/Providers';
 import store from '~/store';
@@ -176,7 +176,7 @@ const MessageRender = memo(function MessageRender({
       {!hasParallelContent && (
         <div className="relative flex flex-shrink-0 flex-col items-center">
           <div className="flex h-6 w-6 items-center justify-center rounded-full">
-            <MessageIcon iconData={iconData} assistant={assistant} agent={agent} />
+            <PicoMessageIcon iconData={iconData} assistant={assistant} agent={agent} />
           </div>
         </div>
       )}
