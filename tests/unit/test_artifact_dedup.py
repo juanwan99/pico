@@ -431,10 +431,12 @@ async def test_summary_normalizes_titles_in_first_seen_order(ledger, titles, exp
 async def test_failed_attempt_salvages_only_when_final(
     ledger, monkeypatch, tmp_path, models, live, primary_error, failure_at,
 ):
+    from app import db
     from pico_orchestrator import brain_ha, provider
     from pico_orchestrator.true_pi import runner, runtime
 
     factory, principal = ledger
+    monkeypatch.setattr(db, "session_factory", lambda: factory)
     if primary_error == "wall-stop":
         from pico_orchestrator import run_caps
 

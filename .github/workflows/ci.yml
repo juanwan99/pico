@@ -63,10 +63,12 @@ jobs:
           pytest -q tests/security
 
       - name: Unit tests
-        run: pytest -q tests/unit
+        run: |
+          echo "Available CPUs: $(nproc)"
+          pytest -n auto --dist loadfile --durations=20 tests/unit
 
       - name: Integration tests
-        run: pytest -q tests/integration
+        run: pytest -n auto --dist loadfile --durations=20 tests/integration
 
       - name: Model hello (optional — honest BLOCKED without secret)
         env:
