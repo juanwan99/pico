@@ -171,12 +171,11 @@ jobs:
       - name: Build client
         run: npm run build:client
 
-      - name: Install Playwright Chromium
-        run: npx playwright install --with-deps --only-shell chromium
-
       - name: Workbench composer and uploads (mock, including P5 agent upload)
+        env:
+          E2E_CHROMIUM_CHANNEL: chrome
         run: >
-          npx playwright test --config=e2e/playwright.config.mock.ts --reporter=list
+          npx playwright test --config=e2e/playwright.config.mock.ts --reporter=list --retries=0
           pico-ux-plus-attach pico-ux-composer-type-icon pico-ux-visual-chat
 
       # Owner 2026-08-23 A: Pico-named client tests that are currently green.
