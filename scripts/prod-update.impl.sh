@@ -725,6 +725,7 @@ fi
 # docker-compose.host.yml PORT=18088; override via LIBRECHAT_URL when needed.
 LC_URL="${LIBRECHAT_URL:-http://127.0.0.1:18088}"
 UI_LOGIN_CODE="000"
+UI_READY=0
 UI_READY_ATTEMPTS=60
 echo "[pico] UI readiness: waiting for ${LC_URL}/login HTTP 200 (${UI_READY_ATTEMPTS} attempts, 1s interval)"
 for attempt in $(seq 1 "$UI_READY_ATTEMPTS"); do
@@ -732,6 +733,7 @@ for attempt in $(seq 1 "$UI_READY_ATTEMPTS"); do
     curl -s -o /dev/null -w "%{http_code}" --max-time 1 \
       "${LC_URL}/login"
   )" && [ "$UI_LOGIN_CODE" = "200" ]; then
+    UI_READY=1
     echo "[pico] UI ready attempt=${attempt}/${UI_READY_ATTEMPTS}"
     break
   fi
@@ -740,7 +742,7 @@ for attempt in $(seq 1 "$UI_READY_ATTEMPTS"); do
     sleep 1
   fi
 done
-if [ "$UI_LOGIN_CODE" != "200" ]; then
+if [ "$UI_READY" != 1 ]; then
   echo "[pico] FATAL: UI /login did not become ready after ${UI_READY_ATTEMPTS} attempts; last_status=${UI_LOGIN_CODE:-000}" >&2
   exit 7
 fi

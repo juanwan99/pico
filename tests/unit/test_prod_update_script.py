@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import select
+import shlex
 import shutil
 import socket
 import subprocess
@@ -791,6 +792,19 @@ def test_prod_update_refuses_dirty_worktree(tmp_path: Path) -> None:
     assert "[pico] done" not in result.stdout
 
 
+def test_prod_update_rejects_partial_login_200(tmp_path: Path) -> None:
+    production, sha = _production_checkout(tmp_path)
+    bin_dir = _fake_runtime(tmp_path)
+    curl = bin_dir / "curl"
+    curl.write_text(
+        curl.read_text().replace("*/login) printf '%s' '200'", "*/login) echo 200; exit 18")
+    )
+    result = _run_prod_update(production, sha, bin_dir)
+    assert result.returncode == 7
+    assert "last_status=200" in result.stderr
+    assert "[pico] done" not in result.stdout
+
+
 def test_prod_update_refuses_login_http_404(tmp_path: Path) -> None:
     production, sha = _production_checkout(tmp_path)
     bin_dir = _fake_runtime(tmp_path, login_code="404")
@@ -1161,7 +1175,7 @@ def test_prod_update_queued_release_uses_latest_main(tmp_path: Path) -> None:
     flock = shutil.which("flock")
     if not flock:
         pytest.skip("flock not installed")
-    production, sha = _production_checkout(tmp_path)
+    production, _ = _production_checkout(tmp_path)
     bin_dir = _fake_runtime(tmp_path)
     # Notify the holder when the deploy actually reaches flock.
     signal = tmp_path / "waiting"
@@ -1172,26 +1186,41 @@ def test_prod_update_queued_release_uses_latest_main(tmp_path: Path) -> None:
         f'  echo waiting > "{signal}"\nfi\nexec {flock} "$@"\n'
     )
     wrapper.chmod(0o755)
-    with ThreadPoolExecutor(max_workers=1) as pool, (tmp_path / "deploy.lock").open("a") as holder:
-        fcntl.flock(holder, fcntl.LOCK_EX)
-        with os.fdopen(os.open(signal, os.O_RDWR | os.O_NONBLOCK), "rb") as reader:
-            future = pool.submit(_run_prod_update, production, sha, bin_dir, "--latest")
-            assert select.select([reader], [], [], 10)[0]
-            tip = _advance_origin_main(tmp_path, production)
-            assert not future.done()
-        fcntl.flock(holder, fcntl.LOCK_UN)
-        result = future.result(timeout=30)
-    assert result.returncode == 0, result.stderr
-    assert f"deploying: {tip}" in result.stdout
-    assert _run("git", "rev-parse", "HEAD", cwd=production).stdout.strip() == tip
-
-
-def test_prod_update_automatic_ship_keeps_ssh_alive() -> None:
     ship = next(
         line for line in (ROOT / "AGENTS.md").read_text().splitlines() if line.startswith("SHIP:")
     )
     assert "ServerAliveInterval=30" in ship and "ServerAliveCountMax=6" in ship
-    assert "prod-update.sh --latest" in ship
+    command = shlex.split(shlex.split(ship)[-1])
+    assert command[:2] == ["bash", "/opt/pico/scripts/prod-update.sh"]
+    assert command[2:] == ["--latest"]
+    with ThreadPoolExecutor(max_workers=2) as pool, (tmp_path / "deploy.lock").open("a") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with os.fdopen(os.open(signal, os.O_RDWR | os.O_NONBLOCK), "rb") as reader:
+            queued = []
+            for _ in range(2):
+                queued.append(pool.submit(_run_prod_update, production, "", bin_dir, *command[2:]))
+                assert select.select([reader], [], [], 10)[0]
+                assert reader.readline() == b"waiting\n"
+            tip = _advance_origin_main(tmp_path, production)
+            assert all(not future.done() for future in queued)
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        for future in queued:
+            result = future.result(timeout=30)
+            assert result.returncode == 0, result.stderr
+            assert f"deploying: {tip}" in result.stdout
+    assert _run("git", "rev-parse", "HEAD", cwd=production).stdout.strip() == tip
+    assert f"sha={tip}" in (tmp_path / "deploy.lock").read_text()
+
+
+def test_prod_update_holder_identified_before_fetch(tmp_path: Path) -> None:
+    production, sha = _production_checkout(tmp_path)
+    lock = tmp_path / "deploy.lock"
+    lock.write_text("pid=previous")
+    _run("git", "remote", "set-url", "origin", str(tmp_path / "absent"), cwd=production)
+    result = _run_prod_update(production, sha, _fake_runtime(tmp_path), "--latest")
+    assert result.returncode != 0
+    assert "sha=latest" in lock.read_text()
+    assert "pid=previous" not in lock.read_text()
 
 
 def test_prod_update_lock_is_released_after_deploy(tmp_path: Path) -> None:

@@ -90,7 +90,7 @@
 
 E2E-PATHS: services/api/app/ services/orchestrator/ services/true_pi_bridge/ scripts/prod-update.sh scripts/prod-update.impl.sh scripts/e2e-smoke.sh scripts/apply-gateway-nginx.sh docker-compose.host.yml Dockerfile.pico-api.true-pi Dockerfile.pico-api librechat.yaml .github/workflows/
 E2E-SMOKE: bash scripts/e2e-smoke.sh --prod
-SHIP: ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 ecs 'git -C /opt/pico fetch origin main && PICO_DEPLOY_SHA=$(git -C /opt/pico rev-parse refs/remotes/origin/main) bash /opt/pico/scripts/prod-update.sh --latest'
+SHIP: ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=6 ecs 'bash /opt/pico/scripts/prod-update.sh --latest'
 
 审完后后台收口：`bin/ap-land <PR 号或地址> --issue <卡号或地址> --head <审过的 40 位 SHA> [--receipt <回执文件>] [--accept] >收口日志 2>&1 &`
 

@@ -18,6 +18,7 @@ fi
 # Single-flight per host. Two windows deploying at once left half-recreated
 # `Created` containers and a compose name conflict (2026-09-13, #994 stage 0).
 # fd 9 is inherited by the exec'd impl, so the lock lives until the deploy ends.
+holder=
 LOCK_FILE="${PICO_DEPLOY_LOCK:-/tmp/pico-prod-update.lock}"
 if command -v flock >/dev/null 2>&1; then
   exec 9>>"$LOCK_FILE"
@@ -27,6 +28,9 @@ if command -v flock >/dev/null 2>&1; then
     echo "[pico] 已等待发版锁 1800 秒，仍未拿到锁。" >&2
     exit 5
   fi
+  holder="user=$(id -un) since=$(date -Is)"
+  if [[ ${1:-} == --latest ]]; then DEPLOY_SHA=latest; fi
+  echo "pid=$$ sha=$DEPLOY_SHA $holder" >"$LOCK_FILE"
 else
   echo "[pico] WARN flock not found — no single-flight guard on this host" >&2
 fi
@@ -91,10 +95,9 @@ fi
 if [[ ${1:-} == --latest ]]; then
   DEPLOY_SHA="$MAIN_SHA"
   export PICO_DEPLOY_SHA="$DEPLOY_SHA"
-fi
-
-if command -v flock >/dev/null 2>&1; then
-  echo "pid=$$ sha=$DEPLOY_SHA user=$(id -un 2>/dev/null || echo ?) since=$(date -Is)" >"$LOCK_FILE"
+  if [[ -n ${holder:-} ]]; then
+    echo "pid=$$ sha=$DEPLOY_SHA $holder" >"$LOCK_FILE"
+  fi
 fi
 
 if ! git cat-file -e "${DEPLOY_SHA}^{commit}" 2>/dev/null; then
