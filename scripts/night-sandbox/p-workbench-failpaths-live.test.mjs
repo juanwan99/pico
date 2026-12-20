@@ -14,7 +14,7 @@ test('daily #1799 and the manual command use the same drill teacher as the workb
 });
 
 // The broken page shows the notices but loses drafts and saves, misreports empty results,
-// drops instructions, changes a binding line, leaks or hides errors and uses the old titles.
+// drops instructions, changes a binding line, leaks or hides errors and mistakes the placeholder for a saved title.
 const workspace = `
   <textarea id="draft" placeholder="发布与项目相关的留言"></textarea><button id="publish">发布</button>
   <div id="notes"></div>
@@ -72,9 +72,21 @@ const chat = `
   <div id="project-landing-select"></div><textarea id="pico-wb-home-input"></textarea>
   <button id="send">发送</button><div class="agent-turn"><div role="alert" id="bubble"></div></div>
   <div data-testid="chat-title" id="header"></div><div data-testid="sidebar-task-history">
+    <div data-testid="convo-item"><button id="otherMenu"></button><span data-testid="convo-title" id="other"></span></div>
     <div data-testid="convo-item"><button id="menu"></button><span data-testid="convo-title" id="side"></span></div>
   </div><div id="toast"></div>
+  <button id="toggle" data-testid="result-panel-toggle">结果区</button>
+  <div id="banner" data-testid="result-status-banner" hidden></div>
+  <input hidden data-testid="chat-title-input" id="draft">
+  <button hidden role="menuitem" id="rename">重命名</button>
+  <input hidden aria-label="新对话标题" id="sidebarDraft">
   <script>
+    fetch('/api/convos?projectId=unassigned').then(r => r.json()).then(({conversations: [chat]}) => {
+      otherMenu.id = 'conversation-menu-' + chat.conversationId;
+      other.textContent = chat.title;
+      other.onclick = () => header.textContent = '新对话';
+      side.onclick = () => header.textContent = side.textContent;
+    });
     const project = new URLSearchParams(location.search).get('projectId');
     if (project) fetch('/api/projects/' + project).then(r => r.json()).then(p =>
       document.querySelector('#project-landing-select').textContent = p.name);
@@ -109,7 +121,8 @@ const chat = `
       const tasks = '/api/pico/v1/tasks';
       const binding = post(tasks + '/rebind-conversation', {from_conversation_id: pending, to_conversation_id: conversationId});
       const list = async id => (await fetch(tasks + '?conversation_id=' + id)).json();
-      if (!(await list(conversationId)).tasks.length) await list(pending);
+      const [task] = (await list(conversationId)).tasks;
+      if (!task) await list(pending);
       await binding;
       history.replaceState({}, '', '/c/' + conversationId);
       menu.id = 'conversation-menu-' + conversationId;
@@ -117,8 +130,22 @@ const chat = `
       post('/api/convos/update', {arg:{conversationId, title}}).then(r => {
         if (r.status !== 500) return;
         toast.textContent = '对话标题没存上，已改回未命名，可点标题重新命名';
-        header.textContent = broken ? '新对话' : '未命名';
-        side.textContent = broken ? 'New Chat' : '未命名';
+        header.textContent = side.textContent = '未命名';
+        let saved = broken ? '未命名' : '';
+        toggle.onclick = () => {
+          banner.hidden = false;
+          banner.textContent = saved || task.title;
+        };
+        header.onclick = () => { draft.hidden = false; draft.value = saved; };
+        draft.onkeydown = e => { if (e.key === 'Escape') draft.hidden = true; };
+        document.getElementById('conversation-menu-' + conversationId).onclick = () => rename.hidden = false;
+        rename.onclick = () => { sidebarDraft.hidden = false; sidebarDraft.value = saved; };
+        sidebarDraft.onkeydown = async e => {
+          if (e.key !== 'Enter') return;
+          const res = await post('/api/convos/update', {arg:{conversationId, title:sidebarDraft.value}});
+          saved = banner.textContent = (await res.json()).title;
+          sidebarDraft.hidden = true;
+        };
       });
       const sse = await (await fetch('/api/agents/chat/stream/' + conversationId)).text();
       const raw = JSON.parse(sse.split('event: error\\ndata: ')[1]).error;
@@ -157,6 +184,7 @@ for (const broken of [false, true]) {
       'nullBinding', 'invalidBinding', 'validBinding', 'longError', 'objectError', 'titleSave',
     ]);
     for (const row of report.checks) assert.equal(row.status, broken ? 'FAIL' : 'PASS', JSON.stringify(row));
+    if (broken) assert.equal(report.checks.at(-1).step, 'task-title');
     assert.equal(report.exitCode, Number(broken));
   });
 }

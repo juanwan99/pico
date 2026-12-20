@@ -1,11 +1,26 @@
 import { RecoilRoot } from 'recoil';
 import { MemoryRouter } from 'react-router-dom';
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, fireEvent, renderHook, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Constants, QueryKeys, request } from 'librechat-data-provider';
 import type { EventSubmission, TConversation } from 'librechat-data-provider';
 import { findConversationInInfinite } from '~/utils';
+import ChatTitleEditor from '~/components/Chat/ChatTitleEditor';
+import Convo from '~/components/Conversations/Convo';
+import { usePicoChatViewState } from '~/hooks/Pico/usePicoChatViewState';
 import useEventHandlers from '../useEventHandlers';
+
+jest.mock('~/components/Conversations/ConvoOptions', () => ({ ConvoOptions: () => null }));
+jest.mock('~/components/Conversations/ConversationEndpointIcon', () => () => null);
+jest.mock('~/hooks', () => ({
+  useNavigateToConvo: () => ({}),
+  useLocalize: () => (key: string) => key,
+  useShiftKey: () => false,
+}));
+jest.mock('~/hooks/Pico/usePicoTaskLedger', () => ({
+  usePicoTaskLedger: () => ({ task: { title: '课时计划原名' }, events: [], artifacts: [] }),
+  processStepLines: () => [],
+}));
 
 const mockShowToast = jest.fn();
 jest.mock('@librechat/client', () => ({
@@ -52,11 +67,20 @@ describe('first-turn title write-back', () => {
       setCompleted: jest.fn(),
       setShowStopButton: jest.fn(),
     };
-    const { result } = renderHook(() => useEventHandlers(helpers), {
+    let displayed: TConversation | undefined;
+    const { result, rerender } = renderHook(() => useEventHandlers(helpers), {
       wrapper: ({ children }) => (
         <QueryClientProvider client={client}>
           <RecoilRoot>
-            <MemoryRouter>{children}</MemoryRouter>
+            <MemoryRouter>
+              {children}
+              {displayed && (
+                <>
+                  <ChatTitleEditor conversationId={displayed.conversationId} title={displayed.title} />
+                  <Convo conversation={displayed} retainView={jest.fn()} toggleNav={jest.fn()} />
+                </>
+              )}
+            </MemoryRouter>
           </RecoilRoot>
         </QueryClientProvider>
       ),
@@ -78,7 +102,11 @@ describe('first-turn title write-back', () => {
     const sidebarTitle = () =>
       findConversationInInfinite(client.getQueryData(sidebar), conversationId)?.title;
     const cachedTitle = () => client.getQueryData<TConversation>(cached)?.title;
-    return { state, sidebarTitle, cachedTitle, client };
+    const show = (conversation: TConversation) => {
+      displayed = conversation;
+      rerender();
+    };
+    return { state, sidebarTitle, cachedTitle, client, show };
   };
 
   const updates = (post: jest.SpyInstance) =>
@@ -117,10 +145,47 @@ describe('first-turn title write-back', () => {
       }),
     );
     expect(updates(post)).toHaveLength(1);
-    expect(sidebarTitle()).toBe('未命名');
-    expect(state.conversation.title).toBe('未命名');
+    expect(sidebarTitle()).toBe('New Chat');
+    expect(state.conversation.title).toBe('New Chat');
     // The next turn reads its title from this cache: it must not bring the snippet back.
-    expect(cachedTitle()).toBe('未命名');
+    expect(cachedTitle()).toBe('New Chat');
+  });
+
+  it('keeps the task name in the result panel after a failed title write', async () => {
+    jest.spyOn(request, 'post').mockRejectedValue(new Error('502 Bad Gateway'));
+    const { state } = await runCreated();
+    const { result } = renderHook(() =>
+      usePicoChatViewState({ conversationId, isSubmitting: false, chatHelpers: state }),
+    );
+    const { taskTitle, ledger } = result.current;
+    expect(taskTitle || ledger.task?.title).toBe('课时计划原名');
+  });
+
+  it('shows the placeholder only for the failed chat after switching away and back', async () => {
+    jest.spyOn(request, 'post').mockRejectedValue(new Error('502 Bad Gateway'));
+    const { state, show } = await runCreated();
+    show(state.conversation);
+    expect(screen.getByTestId('chat-title')).toHaveTextContent('未命名');
+    expect(screen.getByTestId('convo-title')).toHaveTextContent('未命名');
+    show({ ...state.conversation, conversationId: 'other', title: 'New Chat' });
+    expect(screen.getByTestId('chat-title')).toHaveTextContent('新对话');
+    expect(screen.getByTestId('convo-title')).toHaveTextContent('New Chat');
+    show({ ...state.conversation, title: 'New Chat' });
+    expect(screen.getByTestId('chat-title')).toHaveTextContent('未命名');
+    expect(screen.getByTestId('convo-title')).toHaveTextContent('未命名');
+  });
+
+  it.each(['chat-title', 'convo-title'])('edits the real title from %s', async (id) => {
+    jest.spyOn(request, 'post').mockRejectedValue(new Error('502 Bad Gateway'));
+    const { state, show } = await runCreated();
+    const edit = id === 'chat-title' ? fireEvent.click : fireEvent.doubleClick;
+    show(state.conversation);
+    edit(screen.getByTestId(id));
+    expect(screen.getByRole('textbox')).toHaveValue('');
+    fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Escape' });
+    show({ ...state.conversation, title: '未命名' });
+    edit(screen.getByTestId(id));
+    expect(screen.getByRole('textbox')).toHaveValue('未命名');
   });
 
   it('stays unnamed when the early write fails before created', async () => {
@@ -131,20 +196,20 @@ describe('first-turn title write-back', () => {
       status: 'error',
     });
     // created comes after the failure: it must not bring the unsaved snippet back.
-    expect(state.conversation.title).toBe('未命名');
-    expect(sidebarTitle()).toBe('未命名');
-    expect(cachedTitle()).toBe('未命名');
+    expect(state.conversation.title).toBe('New Chat');
+    expect(sidebarTitle()).toBe('New Chat');
+    expect(cachedTitle()).toBe('New Chat');
     expect(updates(post)).toHaveLength(1);
   });
 
-  it('keeps a name given while the write was pending and says nothing when it then fails', async () => {
+  it.each(['三班课时计划', '未命名'])('keeps the manual name %s when a pending write fails', async (title) => {
     let fail: (error: Error) => void = () => undefined;
     const post = jest
       .spyOn(request, 'post')
       .mockImplementation(() => new Promise((_resolve, reject) => (fail = reject)));
     const { state, sidebarTitle, cachedTitle, client } = await runCreated();
     await waitFor(() => expect(updates(post)).toHaveLength(1));
-    const renamed = <C extends object>(c: C) => ({ ...c, title: '三班课时计划' });
+    const renamed = <C extends object>(c: C) => ({ ...c, title });
     client.setQueryData(cached, renamed);
     client.setQueryData(sidebar, (data: { pages: { conversations: TConversation[] }[] }) => ({
       ...data,
@@ -152,9 +217,9 @@ describe('first-turn title write-back', () => {
     }));
     state.conversation = renamed(state.conversation);
     await act(async () => fail(new Error('502 Bad Gateway')));
-    expect(sidebarTitle()).toBe('三班课时计划');
-    expect(cachedTitle()).toBe('三班课时计划');
-    expect(state.conversation.title).toBe('三班课时计划');
+    expect(sidebarTitle()).toBe(title);
+    expect(cachedTitle()).toBe(title);
+    expect(state.conversation.title).toBe(title);
     expect(mockShowToast).not.toHaveBeenCalled();
   });
 });
