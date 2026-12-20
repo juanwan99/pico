@@ -329,6 +329,38 @@ class P0StabilityAdversarialTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIs(same_batch, outer)
         self.assertTrue(outer.is_closed and tp_runner._SCOPED_HTTP_CLIENT.get() is None)
 
+    async def test_land_outputs_accepts_str_key_with_isolated_scope(self) -> None:
+        seen_outer: list[tp_runner._ScopedHttpClient] = []
+
+        async def fake_list(key: object) -> dict[str, dict[str, object]]:
+            self.assertEqual(key, "ws-a")
+            scoped = tp_runner._SCOPED_HTTP_CLIENT.get()
+            assert scoped is not None
+            seen_outer.append(scoped)
+            self.assertEqual(scoped.owner_key, "outputs:ws-a")
+            async with tp_runner._runner_http_client(owner_key="outputs:ws-b") as other:
+                self.assertIsNot(other, scoped.client)
+            self.assertTrue(other.is_closed and not scoped.client.is_closed)
+            return {"outputs/report.md": {"sha256": "h1", "mtime": 100.0, "size": 2}}
+
+        async def fake_fetch(key: object, path: str) -> bytes:
+            self.assertEqual((key, path), ("ws-a", "outputs/report.md"))
+            return b"ok"
+
+        class Store:
+            async def write(self, _principal: object, *, title: str, content: bytes, kind: str) -> dict[str, str]:
+                return {"artifact_id": "a1", "title": title, "kind": kind}
+
+        with (
+            mock.patch.object(tp_runner, "list_outputs", side_effect=fake_list),
+            mock.patch.object(tp_runner, "fetch_output", side_effect=fake_fetch),
+        ):
+            results = await tp_runner.land_outputs(
+                key="ws-a", before={}, since=0.0, artifact_store=Store(), principal=None,  # type: ignore[arg-type]
+            )
+        self.assertEqual(len(results), 1)
+        self.assertTrue(seen_outer[0].client.is_closed and tp_runner._SCOPED_HTTP_CLIENT.get() is None)
+
 
 if __name__ == "__main__":
     unittest.main()

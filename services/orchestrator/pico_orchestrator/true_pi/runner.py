@@ -68,6 +68,10 @@ _SCOPED_HTTP_CLIENT: ContextVar[_ScopedHttpClient | None] = ContextVar(
 )
 
 
+def _workspace_owner_key(kind: str, key: WorkspaceKey | str) -> str:
+    return f"{kind}:{key if isinstance(key, str) else key.path()}"
+
+
 def _can_reuse_scoped_client(
     current: _ScopedHttpClient | None,
     loop: asyncio.AbstractEventLoop,
@@ -479,7 +483,9 @@ class RunnerTransport(SubprocessTransport):
         if not self.runner.attachments:
             return
 
-        async with runner_http_client_scope(owner_key=f"upload:{self.runner.key.path()}") as client:
+        async with runner_http_client_scope(
+            owner_key=_workspace_owner_key("upload", self.runner.key)
+        ) as client:
             for name, data in self.runner.attachments:
                 resp = await _put_workspace_file(
                     client, self.runner.key, f"attachments/{_safe_name(name)}", data
@@ -727,7 +733,9 @@ async def attach_generated_image_path(
     artifact_id = result["artifact_id"]
     path = f"work/generated/{artifact_id}.{kind}"
     try:
-        async with _runner_http_client(owner_key=f"stage:{entry.workspace_key.path()}") as client:
+        async with _runner_http_client(
+            owner_key=_workspace_owner_key("stage", entry.workspace_key)
+        ) as client:
             resp = await _put_workspace_file(
                 client, entry.workspace_key, path, data, run_id=entry.run_id
             )
@@ -751,7 +759,7 @@ async def list_outputs(key: WorkspaceKey, *, allow_busy: bool = False) -> dict[s
     Run snapshots and landing wait for an idle workspace. Upload suggestions
     can list the active box while it runs.
     """
-    async with _runner_http_client(owner_key=f"outputs:{key.path()}") as client:
+    async with _runner_http_client(owner_key=_workspace_owner_key("outputs", key)) as client:
         for attempt in range(40):
             resp = await client.get(
                 f"{runner_url()}/v1/ws/{key.path()}/outputs",
@@ -773,7 +781,7 @@ class RunnerOutputNotFound(TruePiClientError):
 
 
 async def fetch_output(key: WorkspaceKey, path: str) -> bytes:
-    async with _runner_http_client(owner_key=f"outputs:{key.path()}") as client:
+    async with _runner_http_client(owner_key=_workspace_owner_key("outputs", key)) as client:
         resp = await client.get(
             f"{runner_url()}/v1/ws/{key.path()}/file",
             params={"path": path},
@@ -811,7 +819,7 @@ async def land_outputs(
         zip_with_utf8_flag,
     )
 
-    async with runner_http_client_scope(owner_key=f"outputs:{key.path()}"):
+    async with runner_http_client_scope(owner_key=_workspace_owner_key("outputs", key)):
         after = await list_outputs(key)
         results: list[tuple[str, dict[str, Any]]] = []
         for path, row in sorted(after.items()):
