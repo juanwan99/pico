@@ -27,7 +27,10 @@ describe('useSyncPicoTaskConversations', () => {
     mockSync.mockReset().mockResolvedValue({ created: 0 });
   });
 
-  afterEach(() => client.clear());
+  afterEach(() => {
+    delete window.__lcRumPush;
+    client.clear();
+  });
 
   function mount() {
     return renderHook(useSyncPicoTaskConversations, {
@@ -75,14 +78,23 @@ describe('useSyncPicoTaskConversations', () => {
     expect(mockSync).toHaveBeenCalledTimes(3);
   });
 
-  it('invalidates conversations created before a focus sync failed while mounted', async () => {
-    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+  it.each([
+    { created: 0, checkList: expectUnchanged },
+    { created: 2, checkList: expectInvalidated },
+  ])('reports HTTP 500 on focus with created=$created (#1819)', async ({ created, checkList }) => {
+    const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    const rum = jest.fn();
+    window.__lcRumPush = rum;
+    const failure = new PicoHttpError('sync failed', created, 500);
     mount();
-    mockSync.mockRejectedValueOnce(new PicoHttpError('partial', 2));
+    mockSync.mockRejectedValueOnce(failure);
     await act(async () => {
       window.dispatchEvent(new Event('focus'));
     });
-    expectInvalidated();
+    expect(error).toHaveBeenCalledWith('Pico task conversation sync failed', failure);
+    expect(rum).toHaveBeenCalledTimes(1);
+    expect(rum).toHaveBeenCalledWith('pico-task-conversation-sync-error');
+    checkList();
   });
 
   it('reports an ordinary focus failure without invalidating or leaking a rejection', async () => {
@@ -117,7 +129,6 @@ describe('useSyncPicoTaskConversations', () => {
     expect(error).not.toHaveBeenCalled();
     expect(rum).not.toHaveBeenCalled();
     expectUnchanged();
-    delete window.__lcRumPush;
   });
 
   it('still reports a failure that is not caused by leaving the page', async () => {
@@ -132,7 +143,6 @@ describe('useSyncPicoTaskConversations', () => {
     window.dispatchEvent(new Event('pagehide'));
     expect(error).toHaveBeenCalledWith('Pico task conversation sync failed', offline);
     expect(rum).toHaveBeenCalledWith('pico-task-conversation-sync-error');
-    delete window.__lcRumPush;
   });
 
   it('syncs again after the page comes back from the back-forward cache', async () => {
