@@ -60,19 +60,18 @@ export const useAutoSave = ({
   const status = useStreamStatus(_conversationId ?? undefined, false);
   const [currentTextId, setCurrentTextId] = useState<string | null>(null);
   const pendingOwner = useRef<string | null | undefined>(null);
-  const sameOwner =
-    pendingOwner.current === _conversationId ||
-    (pendingOwner.current === Constants.NEW_CONVO &&
-      getMessagesConversationId(getMessages(Constants.NEW_CONVO) ?? []) === _conversationId);
+  const assignedFirstTurn =
+    pendingOwner.current === Constants.NEW_CONVO && _conversationId !== Constants.NEW_CONVO &&
+    getMessagesConversationId(getMessages(Constants.NEW_CONVO) ?? []) === _conversationId;
+  const sameOwner = pendingOwner.current === _conversationId || assignedFirstTurn;
   // A reload of /c/new has no submission and cannot reopen the previous first turn.
   const owner = _conversationId === Constants.NEW_CONVO ? submission?.clientRequestId : _conversationId;
   const pendingId = owner ? `${Constants.PENDING_CONVO}:${owner}` : null;
   // Navigation drops isSubmitting too. Only a run-end event settles a live stream.
   // On return, open the scoped draft first, then migrate it if the job ended offline.
   const onPending = pendingId != null && currentTextId === pendingId;
-  const ended = sameOwner
-    ? runEnd?.conversationId === _conversationId
-    : !status.isFetching && status.data?.active === false;
+  const runEndedHere = runEnd?.conversationId === _conversationId;
+  const ended = sameOwner ? runEndedHere : !status.isFetching && status.data?.active === false;
   const reopenPending = saveDrafts && !isSubmitting && pendingId != null && !onPending &&
     currentTextId !== _conversationId &&
     localStorage.getItem(LocalStorageKeys.TEXT_DRAFT + pendingId) != null;
@@ -91,16 +90,20 @@ export const useAutoSave = ({
 
   const [currentConversationId, setCurrentConversationId] = useState<string | null>(null);
   const wasPending = currentConversationId?.startsWith(`${Constants.PENDING_CONVO}:`);
-  const onPendingFiles = wasPending && (currentConversationId === pendingId ||
-    (sameOwner && _conversationId !== Constants.NEW_CONVO));
+  // A resumed stream can replace another without an intervening idle render.
+  // Only first-turn assignment can change the key of the same file draft.
+  const onPendingFiles = wasPending && (currentConversationId === pendingId || assignedFirstTurn);
   const reopenFiles = saveDrafts && pendingId && !onPendingFiles &&
     currentConversationId !== _conversationId &&
     localStorage.getItem(LocalStorageKeys.FILES_DRAFT + pendingId) != null;
   // On return the old idle status is still visible while messages revalidate.
-  const filesEnded = sameOwner
-    ? ended || (!isSubmitting && hasStreamStartFailed(getMessages(_conversationId)?.at(-1)))
-    : ended && status.isFetchedAfterMount && status.isSuccess;
-  const usePendingFiles = isSubmitting ? usePending : (onPendingFiles && !filesEnded) || reopenFiles;
+  const endedOffline = !sameOwner && ended && status.isFetchedAfterMount && status.isSuccess;
+  const filesEnded = runEndedHere || endedOffline ||
+    (sameOwner && !isSubmitting && hasStreamStartFailed(getMessages(_conversationId)?.at(-1)));
+  // A batched reconnect can confirm the destination before the old submit flag clears.
+  const submittingHere = submission?.conversation?.conversationId === _conversationId;
+  const usePendingFiles = reopenFiles ||
+    (isSubmitting ? submittingHere || usePending || onPendingFiles : onPendingFiles && !filesEnded);
   const conversationId = draftId ?? (usePendingFiles && pendingId ? pendingId : _conversationId);
 
   // Axios retains the start callback even if navigation unmounts /c/new first.

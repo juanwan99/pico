@@ -633,6 +633,87 @@ describe('useAutoSave — concurrent conversations (#1607)', () => {
   const pendingFiles = LocalStorageKeys.FILES_DRAFT + Constants.PENDING_CONVO;
   const filesA = LocalStorageKeys.FILES_DRAFT + 'chat-a';
 
+  it.each(['before', 'after', 'batched'])(
+    'reopens C’s own pending files when switching B → running A → C (A cleanup=%s)',
+    (cleanup) => {
+      const gamma = { file_id: 'gamma', bytes: 1 };
+      (useGetFiles as jest.Mock).mockReturnValue({ data: [...uploads, gamma] });
+      const tab = openTab('chat-b');
+      tab.type('', uploads[1]);
+      for (const [id, file] of [['chat-a', uploads[0]], ['chat-c', gamma]] as const) {
+        mockRequestId = undefined;
+        tab.show(Constants.NEW_CONVO, false);
+        mockRequestId = 'request-' + id;
+        tab.show(Constants.NEW_CONVO, true);
+        mockGetMessages.mockReturnValue([{ conversationId: id }]);
+        tab.show(id, true);
+        tab.type('', file);
+      }
+      mockRequestId = undefined;
+      tab.show('chat-b', false);
+      expect(tab.fileIds()).toEqual(['beta']);
+      reconnectA(tab);
+      expect(tab.fileIds()).toEqual(['alpha']);
+
+      mockResumeId = undefined;
+      mockStreamStatus = { isFetching: true };
+      if (cleanup === 'before') tab.show('chat-a', false);
+      tab.show('chat-c', cleanup !== 'before');
+      if (cleanup === 'after') tab.show('chat-c', false);
+      expect(tab.fileIds()).toEqual(['gamma']);
+      mockStreamStatus = { data: { active: true }, isFetching: false };
+      mockResumeId = 'chat-c';
+      tab.show('chat-c', true);
+      expect(tab.fileIds()).toEqual(['gamma']);
+      expect(localStorage.getItem(pendingFiles + ':chat-c')).toBe('["gamma"]');
+      expect(localStorage.getItem(pendingFiles + ':chat-a')).toBe('["alpha"]');
+      expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'chat-c')).toBeNull();
+      mockResumeId = 'chat-a';
+      tab.show('chat-a', true);
+      expect(tab.fileIds()).toEqual(['alpha']);
+      mockResumeId = 'chat-c';
+      tab.show('chat-c', true);
+      expect(tab.fileIds()).toEqual(['gamma']);
+      tab.finish('chat-c');
+      expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'chat-c')).toBe('["gamma"]');
+      expect(localStorage.getItem(pendingFiles + ':chat-c')).toBeNull();
+      expect(localStorage.getItem(pendingFiles + ':chat-a')).toBe('["alpha"]');
+    },
+  );
+
+  it.each([false, true])(
+    'keeps the first file added after a batched A → C reconnect (navigation first=%s)',
+    (navigationFirst) => {
+      const gamma = { file_id: 'gamma', bytes: 1 };
+      (useGetFiles as jest.Mock).mockReturnValue({ data: [...uploads, gamma] });
+      const tab = openTab(Constants.NEW_CONVO);
+      mockRequestId = 'request-c';
+      tab.send();
+      mockGetMessages.mockReturnValue([{ conversationId: 'chat-c' }]);
+      tab.show('chat-c', true);
+      mockRequestId = undefined;
+      reconnectA(tab);
+      tab.type('', uploads[0]);
+
+      // A's cleanup and C's resume never render an idle frame.
+      if (navigationFirst) tab.show('chat-c', true);
+      mockResumeId = 'chat-c';
+      tab.show('chat-c', true);
+      expect(tab.fileIds()).toEqual([]);
+      tab.type('', gamma);
+      const pending = localStorage.getItem(pendingFiles + ':chat-c');
+      tab.finish('chat-c');
+      mockResumeId = undefined;
+      tab.show('chat-b', false);
+      tab.show('chat-c', false);
+      expect(tab.fileIds()).toEqual(['gamma']);
+      expect(pending).toBe('["gamma"]');
+      expect(localStorage.getItem(pendingFiles + ':chat-c')).toBeNull();
+      expect(localStorage.getItem(LocalStorageKeys.FILES_DRAFT + 'chat-c')).toBe('["gamma"]');
+      expect(localStorage.getItem(pendingFiles + ':chat-a')).toBe('["alpha"]');
+    },
+  );
+
   async function leaveFirstTurn(lateReply = true) {
     localStorage.setItem(LocalStorageKeys.FILES_DRAFT + 'chat-b', '["beta"]');
     const tab = openTab(Constants.NEW_CONVO);
