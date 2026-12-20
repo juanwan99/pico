@@ -1,10 +1,12 @@
 import { RecoilRoot, useRecoilValue } from 'recoil';
 import { MemoryRouter } from 'react-router-dom';
-import { act, renderHook } from '@testing-library/react';
+import { act, render, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { Constants, QueryKeys, request } from 'librechat-data-provider';
+import { Constants, ErrorTypes, QueryKeys, ViolationTypes, request } from 'librechat-data-provider';
 import type { EventSubmission, TMessage } from 'librechat-data-provider';
 import type { TResData } from '~/common';
+import ChatError from '~/components/Messages/Content/Error';
+import translation from '~/locales/zh-Hans/translation.json';
 import { startupConfigKey } from '~/data-provider';
 import { markStreamStartFailedMetadata } from '~/utils/messages';
 import { STREAM_START_FAILURE_TEXT } from '~/utils/picoSse';
@@ -79,6 +81,33 @@ describe('Pico stream start failures', () => {
 
   const text = '{"message":"请求被拒绝"}';
   const marked = markStreamStartFailedMetadata({ source: 'server' });
+
+  it.each([
+    {
+      denial: { type: ViolationTypes.MESSAGE_LIMIT, max: 12, windowInMinutes: 5, limiter: 'user' },
+      copy: 'You hit the message limit. You have a cap of 12 messages per 5 minutes.',
+    },
+    {
+      denial: { type: ViolationTypes.BAN },
+      copy: 'Your account has been temporarily banned due to violations of our service.',
+    },
+    { denial: { type: ErrorTypes.MODERATION }, copy: translation.com_error_moderation },
+    { denial: { type: 'unrecognized' }, copy: STREAM_START_FAILURE_TEXT },
+  ])('renders the denial from SSE text for $denial.type', async ({ denial, copy }) => {
+    const { submission, helpers, wrapper, checkMessages } = setup();
+    const text = JSON.stringify(denial);
+    const error = { error: true, final: true, text };
+    jest.spyOn(request, 'post').mockResolvedValue(
+      'event: message\ndata: {"created":true}\n\n' +
+        `event: error\ndata: ${JSON.stringify(error)}\n\n`,
+    );
+    renderHook(() => useResumableSSE(submission, helpers), { wrapper });
+    await waitFor(() => expect(helpers.setMessages).toHaveBeenCalled());
+    const response = helpers.setMessages.mock.calls[0][0].at(-1);
+    const { container } = render(<ChatError text={response.text} />);
+    expect(container.textContent).toBe(copy);
+    checkMessages(copy === STREAM_START_FAILURE_TEXT ? copy : text, markStreamStartFailedMetadata());
+  });
 
   it.each([
     { metadata: marked, expected: '请求被拒绝' },

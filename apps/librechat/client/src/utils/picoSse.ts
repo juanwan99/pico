@@ -1,3 +1,5 @@
+import { ErrorTypes, ViolationTypes } from 'librechat-data-provider';
+
 /** Split an SSE text buffer into `data:` JSON events + the unfinished tail (#1215). */
 export function splitSseEvents<T>(buf: string): { events: T[]; rest: string } {
   const events: T[] = [];
@@ -95,5 +97,21 @@ export function picoStreamStartFailureText(errorData?: unknown): string {
         ? parseErrorPayload(errorData)
         : parseSSEErrorData(errorData) ?? errorData;
   }
-  return getSSEErrorText(payload) ?? STREAM_START_FAILURE_TEXT;
+  const text = getSSEErrorText(payload);
+  if (text != null) {
+    return text;
+  }
+  // denyRequest puts a serialized denial in SSE text. The error component needs
+  // the full payload to localize it and interpolate fields such as the rate limit.
+  if (payload && typeof payload === 'object') {
+    const { code, type } = payload as Record<string, unknown>;
+    const key = code || type;
+    if (
+      Object.values<unknown>(ViolationTypes).includes(key) ||
+      Object.values<unknown>(ErrorTypes).includes(key)
+    ) {
+      return JSON.stringify(payload);
+    }
+  }
+  return STREAM_START_FAILURE_TEXT;
 }
