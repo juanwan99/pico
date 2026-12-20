@@ -13,22 +13,47 @@ test('daily #1799 and the manual command use the same drill teacher as the workb
   assert.ok(read('AGENTS.md').includes(cmd.replace(' --out /out', '')));
 });
 
-// Drive the real interceptors and assertions offline. The broken page still shows all the
-// expected notices but drops drafts, claims there are no files, leaks JSON and keeps a stale title.
+// The broken page shows the notices but loses drafts and saves, misreports empty results,
+// drops instructions, changes a binding line, leaks or hides errors and uses the old titles.
 const workspace = `
-  <textarea placeholder="发布与项目相关的留言"></textarea><button id="publish">发布</button>
+  <textarea id="draft" placeholder="发布与项目相关的留言"></textarea><button id="publish">发布</button>
+  <div id="notes"></div>
+  <textarea id="instruction" placeholder="例如：回答使用中文，优先生成表格…"></textarea>
+  <button id="saveInstruction">保存指令</button>
+  <button>计划</button><div data-testid="plan-col-doing"><span id="card">备课</span>
+    <button id="pause">已暂停</button></div><div id="paused" data-testid="plan-col-paused"></div>
+  <button>新建文件夹</button><input id="folder" placeholder="文件夹名称"><button id="create">创建</button>
   <p id="toast"></p><button id="assets">资产</button><button id="retry">从任务收集产物</button>
   <div id="list"></div><p id="notice"></p>
   <script>
     fetch('/api/pico/task-conversations/sync', {method: 'POST'});
-    publish.onclick = () => {
-      const draft = document.querySelector('textarea');
-      try { localStorage.setItem('pico:projectNotes:' + location.pathname.split('/').pop(), draft.value); }
+    const pid = location.pathname.split('/').pop();
+    const chats = fetch('/api/convos?projectId=' + pid).then(r => r.json());
+    function save(field, value) {
+      try { localStorage.setItem('pico:project' + field + ':' + pid, value); }
       catch (e) {
         if (e.name !== 'QuotaExceededError') throw e;
         toast.textContent = '没存上：浏览器存储写不进（可能已满或被禁用）';
-        if (broken) draft.value = '';
+        setTimeout(() => toast.textContent = '', 500);
+        return false;
       }
+      if (broken) localStorage.removeItem('pico:project' + field + ':' + pid);
+      return true;
+    }
+    publish.onclick = () => {
+      if (save('Notes', JSON.stringify([{text: draft.value}]))) {
+        notes.innerHTML = '<div data-testid="workspace-note-item"><p>' + draft.value + '</p></div>';
+        draft.value = '';
+      } else if (broken) draft.value = '';
+    };
+    saveInstruction.onclick = () => save('Instruction', instruction.value);
+    pause.onclick = async () => {
+      const id = (await chats).conversations[0].conversationId;
+      if (save('Plan', JSON.stringify({[id]: 'paused'}))) paused.append(card);
+    };
+    create.onclick = () => {
+      if (save('AssetFolders', JSON.stringify([folder.value])))
+        list.innerHTML += '<div data-testid="workspace-asset-row"><span>' + folder.value + '</span></div>';
     };
     assets.onclick = retry.onclick = async () => {
       const url = '/api/pico/v1/tasks';
@@ -55,7 +80,22 @@ const chat = `
       document.querySelector('#project-landing-select').textContent = p.name);
     send.onclick = async () => {
       const input = document.querySelector('textarea');
-      try { if (project) localStorage.getItem('pico:projectInstruction:' + project); }
+      let text = input.value;
+      try {
+        if (project) {
+          const instruction = localStorage.getItem('pico:projectInstruction:' + project);
+          const raw = localStorage.getItem('pico:projectBindings:' + project);
+          const lines = ['【项目上下文（可审计）】', '项目指令：' + instruction];
+          if (raw !== 'null' && raw !== '{bad') {
+            const {expert, skill, connector} = JSON.parse(raw);
+            lines.push('绑定专家：' + expert + '（仅作为角色与方法偏好，不授予额外权限）',
+              '绑定技能：' + skill + '（仅作为任务方法提示，不代表已执行）',
+              '绑定连接器：' + connector + '（仅作为受限上下文；不得视为已连接、已授权或可调用工具）');
+            if (broken) lines[2] += ' ';
+          } else if (broken) lines.pop();
+          text = [...lines, '仅可使用本会话中已真实配置并授权的工具；不得根据以上名称臆造工具调用或访问能力。', text].join('\\n');
+        }
+      }
       catch (e) {
         if (e.name !== 'SecurityError') throw e;
         alert('浏览器存储读不出来，项目指令等上下文拼不上，这条没发出去，可调整浏览器设置后重发。');
@@ -64,7 +104,7 @@ const chat = `
       }
       const post = (url, body) => fetch(url, {method: 'POST', body: JSON.stringify(body)});
       const title = input.value;
-      const {conversationId} = await (await post('/api/agents/chat/agents', {text:title})).json();
+      const {conversationId} = await (await post('/api/agents/chat/agents', {text})).json();
       const pending = 'pending_' + crypto.randomUUID();
       const tasks = '/api/pico/v1/tasks';
       const binding = post(tasks + '/rebind-conversation', {from_conversation_id: pending, to_conversation_id: conversationId});
@@ -77,17 +117,20 @@ const chat = `
       post('/api/convos/update', {arg:{conversationId, title}}).then(r => {
         if (r.status !== 500) return;
         toast.textContent = '对话标题没存上，已改回未命名，可点标题重新命名';
-        header.textContent = '新对话';
-        if (!broken) side.textContent = 'New Chat';
+        header.textContent = broken ? '新对话' : '未命名';
+        side.textContent = broken ? 'New Chat' : '未命名';
       });
       const sse = await (await fetch('/api/agents/chat/stream/' + conversationId)).text();
       const raw = JSON.parse(sse.split('event: error\\ndata: ')[1]).error;
-      bubble.textContent = JSON.parse(raw).error.message + (broken ? raw : '');
+      const message = JSON.parse(raw).error.message;
+      bubble.textContent = message.length > 200
+        ? (broken ? '服务暂时出错，请稍后重试。' : message.slice(0, 199) + '…')
+        : message + (broken && !project ? raw : '');
     };
   </script>`;
 
 for (const broken of [false, true]) {
-  test(broken ? 'rejects each misleading result' : 'all five injected failures and retry are observed', async t => {
+  test(broken ? 'rejects each misleading result' : 'checks failures, retries and exact project prefixes', async t => {
     const { checkFailpaths, interceptSync } = await import('./p-workbench-failpaths-live.mjs');
     const browser = await loadPlaywright().chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
     t.after(() => browser.close());
@@ -109,7 +152,10 @@ for (const broken of [false, true]) {
     await interceptSync(page, base);
     const report = await checkFailpaths(page, base, async () => {}, errors);
     assert.deepEqual([leaks, errors], [[], []]);
-    assert.equal(report.checks.length, 5);
+    assert.deepEqual(report.checks.map(row => row.name), [
+      'noteWrite', 'detailRetry', 'instructionWrite', 'planWrite', 'folderWrite', 'storageRead',
+      'nullBinding', 'invalidBinding', 'validBinding', 'longError', 'objectError', 'titleSave',
+    ]);
     for (const row of report.checks) assert.equal(row.status, broken ? 'FAIL' : 'PASS', JSON.stringify(row));
     assert.equal(report.exitCode, Number(broken));
   });
