@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
 import {
-  cleanStop, connectionCopy, devNote, errorFree, errorStream, faults, injectedDiagnostic, quotedButtons, sameTurn,
-  savedStop, startFailureCopy, startReply,
+  cleanStop, connectionCopy, devNote, errorFree, errorStream, faults, injectedDiagnostic, quotedButtons,
+  reloadAndWaitResponse, sameTurn, savedStop, startFailureCopy, startReply,
 } from './p-workbench-stop-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-stop-live.mjs', import.meta.url));
@@ -119,4 +120,67 @@ test('only the injected URL and failure kind is discounted, once each; app error
   }
   assert.ok(injectedDiagnostic([['https://x/c', faults.forbiddenStart.logged]],
     { text: 'Failed to load resource: the server responded with a status of 403 (Forbidden)', url: 'https://x/c' }));
+});
+
+test('reloadAndWaitResponse ignores stale pre-reload responses and captures only post-navigation requests', async () => {
+  const page = new EventEmitter();
+  const mainFrame = { name: 'main' };
+  const subFrame = { name: 'sub' };
+  page.mainFrame = () => mainFrame;
+  page.waitForResponse = (predicate) => new Promise((resolve) => {
+    const onResp = (res) => {
+      if (predicate(res)) {
+        page.off('response', onResp);
+        resolve(res);
+      }
+    };
+    page.on('response', onResp);
+  });
+
+  const staleReq = { url: () => 'https://pico.test/api/messages/c1' };
+  const spaReq = { url: () => 'https://pico.test/api/messages/c1' };
+  const freshReq = { url: () => 'https://pico.test/api/messages/c1' };
+  const docNavReq = { isNavigationRequest: () => true, frame: () => mainFrame, url: () => 'https://pico.test/c/c1' };
+  const staleRes = {
+    url: () => 'https://pico.test/api/messages/c1',
+    request: () => staleReq,
+    ok: () => true,
+    json: async () => { throw new Error('Protocol error: No resource with given identifier found'); },
+  };
+  const spaRes = {
+    url: () => 'https://pico.test/api/messages/c1',
+    request: () => spaReq,
+    ok: () => true,
+    json: async () => [{ isCreatedByUser: false, stale: true }],
+  };
+  const freshRes = {
+    url: () => 'https://pico.test/api/messages/c1',
+    request: () => freshReq,
+    ok: () => true,
+    json: async () => [{ isCreatedByUser: false }],
+  };
+
+  // Pre-reload in-flight request started before reload() is called.
+  page.emit('request', staleReq);
+  page.reload = async () => {
+    // Subframe navigation and SPA pushState must not unlock matching before the document reloads.
+    page.emit('framenavigated', subFrame);
+    page.emit('framenavigated', mainFrame);
+    page.emit('request', spaReq);
+    page.emit('response', spaRes);
+    // Stale response arrives mid-reload (or even after main-frame commit) and must be ignored.
+    page.emit('response', staleRes);
+    page.emit('response', { request: () => docNavReq, status: () => 304 });
+    page.emit('framenavigated', mainFrame);
+    page.emit('response', staleRes);
+    // New document issues its own /api/messages/c1 after cross-document reload commits.
+    page.emit('request', freshReq);
+    page.emit('response', freshRes);
+  };
+
+  const got = await reloadAndWaitResponse(page, res => res.url() === 'https://pico.test/api/messages/c1');
+  assert.equal(got, freshRes);
+  assert.equal(page.listenerCount('response'), 0);
+  assert.equal(page.listenerCount('framenavigated'), 0);
+  assert.equal(page.listenerCount('request'), 0);
 });

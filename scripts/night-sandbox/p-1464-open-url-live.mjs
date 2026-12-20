@@ -78,6 +78,16 @@ export function createAuthSync(page, base, headers) {
   const waitingForNext = [];
   let seenRefreshes = 0;
   let activeManualRefresh = null;
+  let pendingDocCommit = false;
+
+  const isMainDocNavigation = (request) => (
+    typeof request?.isNavigationRequest === 'function'
+    && request.isNavigationRequest()
+    && (typeof page.mainFrame !== 'function' || typeof request.frame !== 'function' || request.frame() === page.mainFrame())
+  );
+  const commitsDocument = (status) => (
+    status !== 204 && status !== 205 && !(status >= 300 && status < 400 && status !== 304)
+  );
 
   const notifyNext = () => {
     for (const fn of waitingForNext.splice(0)) fn();
@@ -88,7 +98,7 @@ export function createAuthSync(page, base, headers) {
     seenRefreshes += 1;
     let done;
     const promise = new Promise((resolve) => { done = resolve; });
-    const entry = { promise, done };
+    const entry = { promise, done, hasResponse: false };
     pending.set(request, entry);
     notifyNext();
     return entry;
@@ -105,8 +115,14 @@ export function createAuthSync(page, base, headers) {
   };
   const onResponse = (response) => {
     const request = response.request();
+    if (isMainDocNavigation(request)) {
+      const status = typeof response.status === 'function' ? response.status() : 200;
+      if (commitsDocument(status)) pendingDocCommit = true;
+      return;
+    }
     if (!isAuthRefreshRequest(request, base)) return;
-    registerPending(request);
+    const entry = registerPending(request);
+    entry.hasResponse = true;
     void (async () => {
       if (response.ok()) {
         const raw = await response.text().catch(() => '');
@@ -118,10 +134,27 @@ export function createAuthSync(page, base, headers) {
   const onRequestFailed = (request) => {
     if (isAuthRefreshRequest(request, base)) settleRequest(request);
   };
+  const onRequestFinished = (request) => {
+    if (!isAuthRefreshRequest(request, base)) return;
+    const entry = pending.get(request);
+    if (entry && !entry.hasResponse) settleRequest(request);
+  };
+  const onFrameNavigated = (frame) => {
+    if (typeof page.mainFrame === 'function' && frame !== page.mainFrame()) return;
+    const url = typeof frame?.url === 'function' ? String(frame.url()) : '';
+    const isSpecialDoc = url === 'about:blank' || url.startsWith('chrome-error://');
+    if (!pendingDocCommit && !isSpecialDoc) return;
+    pendingDocCommit = false;
+    for (const [request, entry] of Array.from(pending.entries())) {
+      if (!entry.hasResponse) settleRequest(request);
+    }
+  };
 
   page.on('request', onRequest);
   page.on('response', onResponse);
   page.on('requestfailed', onRequestFailed);
+  page.on('requestfinished', onRequestFinished);
+  page.on('framenavigated', onFrameNavigated);
 
   const waitForIdle = async () => {
     while (pending.size) {
@@ -170,6 +203,8 @@ export function createAuthSync(page, base, headers) {
     page.off('request', onRequest);
     page.off('response', onResponse);
     page.off('requestfailed', onRequestFailed);
+    page.off('requestfinished', onRequestFinished);
+    page.off('framenavigated', onFrameNavigated);
     for (const request of Array.from(pending.keys())) settleRequest(request);
     notifyNext();
   };
