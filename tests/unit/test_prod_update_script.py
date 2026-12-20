@@ -1195,8 +1195,9 @@ def _ship_runtime(tmp_path: Path) -> Path:
     ssh.write_text(
         '#!/usr/bin/env bash\n'
         'touch "$PICO_ROOT/../ssh-called"\n'
-        '[[ "$*" == "-o ServerAliveInterval=30 -o ServerAliveCountMax=6 ecs "* ]] || exit 1\n'
-        'shift 5\n'
+        '[[ "$*" == "-S none -o ServerAliveInterval=30 -o ServerAliveCountMax=6 ecs "* ]] '
+        '|| exit 1\n'
+        'shift 7\n'
         'command="$*"\n'
         'exec bash -c "${command//\\/opt\\/pico/$PICO_ROOT}"\n'
     )
