@@ -7,7 +7,7 @@ trap 'rm -rf "$tmp"' EXIT
 export HOME=$tmp PATH="$tmp/bin:$PATH" ACCEPT_OUT_ROOT="$tmp/ops/pico-acceptance"
 export PICO_DEPLOY_LOCK=$tmp/deploy.lock PICO_ACCEPT_LOCK=$tmp/pico-acceptance.lock PICO_EDU_ACCEPT_LOCK=$tmp/.edu-core/acceptance.lock
 edu=$tmp/edu-core
-mkdir -p "$tmp"/{bin,.edu-core,repo/scripts,repo/apps/librechat/client/src} \
+mkdir -p "$tmp"/{bin,.edu-core,repo/scripts,repo/apps/librechat/client/src,repo/apps/librechat/client/scripts} \
   "$edu"/{deploy/acceptance,tests/acceptance}
 touch "$edu"/deploy/acceptance/Dockerfile "$edu"/tests/acceptance/package{,-lock}.json
 echo 'ACCEPT_PASSWORD_DRILL_T701="offline=secret"' >"$edu/.env"
@@ -16,9 +16,11 @@ cp "$root/scripts/edu-accept-lock.sh" "$tmp/repo/scripts/"
 git init -q "$tmp/repo"
 cd "$tmp/repo"
 echo live >apps/librechat/client/src/probe
+touch apps/librechat/client/scripts/picoCssExpected.mjs
 touch apps/librechat/client/{package.json,postcss.config.cjs,tailwind.config.cjs,vite.config.ts}
 app=$tmp/rootfs/c0ffee/app
-mkdir -p "$app/node_modules/sse.js" "$app/client/node_modules/"{postcss,.vite-temp}
+mkdir -p "$app/node_modules/"{sse.js,postcss} "$app/client"
+printf '/* pico-css-sha256: %064d */\n.pico-wb-sidebar{font-size:14px}\n' 0 >"$app/client/pico-css-expected.css"
 fail=0
 check() {
   if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi
@@ -91,17 +93,21 @@ if [[ -z ${EDU_LOCK_BUSY:-} ]] && ! flock -n "$PICO_EDU_ACCEPT_LOCK" true; then 
 if ( : >&6 ) 2>/dev/null; then exit 7; fi
 # 返修 2：检查容器用自己的桥接网络（看不到主机网卡变动），不用主机网络、不预加载代理。
 [[ $* == *" --network bridge "* && $* != *"--network host"* && $* != *NODE_OPTIONS* ]] || exit 7
+# pruned LibreChat 镜像不再含 client/node_modules 与 .vite-temp。
+[[ $* != *"client/node_modules"* && $* != *".vite-temp"* ]] || exit 7
+expected_css=
 for arg; do
   case $arg in
     type=bind,src=*,dst=/acc/src,readonly) tree=${arg#*src=}; tree=${tree%%,*} ;;
     type=bind,src=*,dst=/out) out=${arg#*src=}; out=${out%%,*} ;;
     type=bind,src=*,dst=/acc/src/apps/librechat/node_modules,readonly) modules=${arg#*src=} ;;
-    type=bind,src=*,dst=/acc/src/apps/librechat/client/node_modules,readonly) client=${arg#*src=} ;;
+    type=bind,src=*,dst=/acc/pico-css-expected.css,readonly) expected_css=${arg#*src=}; expected_css=${expected_css%%,*} ;;
   esac
 done
 # 只读挂载点须已在源码树里，docker 不能在只读的 /acc/src 下建目录。
-[[ -d $tree/apps/librechat/node_modules && -d $tree/apps/librechat/client/node_modules ]]
+[[ -d $tree/apps/librechat/node_modules && ! -e $tree/apps/librechat/client/node_modules ]]
 [[ $(cat "$tree/apps/librechat/client/src/probe") == live ]]
+[[ -f $tree/apps/librechat/client/scripts/picoCssExpected.mjs ]]
 [[ "$ACCEPT_PASSWORD_DRILL_T701" == offline=secret && "$EDU_SMOKE_PASSWORD" == offlinepassword= ]]
 if [[ $* == *startup.mjs* ]]; then
   echo "docker: Error response from daemon: No such image: edu-core-acceptance" >&2
@@ -112,10 +118,9 @@ echo "原始报错 $ACCEPT_PASSWORD_DRILL_T701" >&2
 touch "$out/shot.png"
 case "$*" in
   *p-workbench-css-cascade.mjs*)
-    # Vite 写临时配置的内存盘挂在只读依赖目录里，挂载点须已在镜像中。
-    [[ -d ${client%%,*}/postcss && -d ${client%%,*}/.vite-temp ]]
-    [[ $* == *"type=tmpfs,dst=/acc/src/apps/librechat/client/node_modules/.vite-temp,tmpfs-mode=1777"* ]]
-    for file in package.json postcss.config.cjs tailwind.config.cjs vite.config.ts; do
+    [[ -d ${modules%%,*}/postcss ]]
+    [[ -z $expected_css || ( -f $expected_css && $* == *"-e PICO_EXPECTED_CSS=/acc/pico-css-expected.css"* ) ]]
+    for file in package.json postcss.config.cjs tailwind.config.cjs vite.config.ts scripts/picoCssExpected.mjs; do
       [[ -f $tree/apps/librechat/client/$file ]]
     done
     if [[ -n ${DIAG:-} ]]; then
@@ -320,10 +325,20 @@ check '容器根目录不在挂载表（已停），同样记没跑到' '
   [[ ! -e $tmp/calls && $(grep -c "^没跑到 .*取不到 LibreChat 容器目录$" "$report") == 3 ]]'
 reset_run
 run "$sample" 0
-check '每项只读挂上容器两层依赖目录，客户端配置随源码解出' '
+check '每项只读挂上生产依赖与预编译预期 CSS，不再挂 client/node_modules 或 .vite-temp' '
   [[ $(grep -c "^PASS p-workbench-" "$report") == 3 ]] &&
   [[ $(grep -cF "type=bind,src=$app/node_modules,dst=/acc/src/apps/librechat/node_modules,readonly" "$tmp/calls") == 3 ]] &&
-  [[ $(grep -cF "type=bind,src=$app/client/node_modules,dst=/acc/src/apps/librechat/client/node_modules,readonly" "$tmp/calls") == 3 ]]'
+  [[ $(grep -cF "type=bind,src=$app/client/pico-css-expected.css,dst=/acc/pico-css-expected.css,readonly" "$tmp/calls") == 3 ]] &&
+  [[ $(grep -cF -- "-e PICO_EXPECTED_CSS=/acc/pico-css-expected.css" "$tmp/calls") == 3 ]] &&
+  ! grep -Eq "client/node_modules|\.vite-temp" "$tmp/calls"'
+reset_run
+mv "$app/client/pico-css-expected.css" "$app/client/pico-css-expected.css.bak"
+run "$ok" 0
+mv "$app/client/pico-css-expected.css.bak" "$app/client/pico-css-expected.css"
+check '反例：旧镜像缺 pico-css-expected.css 时不挂无效文件、不传 PICO_EXPECTED_CSS，不拖挂其他检查' '
+  grep -q "^PASS alpha" "$report" &&
+  ! grep -Fq "pico-css-expected.css" "$tmp/calls" &&
+  ! grep -Fq "PICO_EXPECTED_CSS" "$tmp/calls"'
 startup='image · #106 · node startup.mjs'
 for code in 125 126 127; do
   reset_run

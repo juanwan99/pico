@@ -97,7 +97,7 @@ on_signal() {
 trap cleanup EXIT
 trap on_signal INT TERM
 client=apps/librechat/client
-git -C "$root" archive "$rev" scripts "$client"/{src,package.json,postcss.config.cjs,tailwind.config.cjs,vite.config.ts} |
+git -C "$root" archive "$rev" scripts "$client"/{src,scripts,package.json,postcss.config.cjs,tailwind.config.cjs,vite.config.ts} |
   tar -x -C "$tree"
 checks=$(awk 'NF && $1 !~ /^#/ { gsub(/[[:blank:]]+·[[:blank:]]+/, "\t"); print }' \
   "$tree/scripts/acceptance-daily.txt")
@@ -110,12 +110,19 @@ expected_total=$(wc -l <<<"$checks")
 # 同 edu-core scripts/acceptance.sh 的镜像标签。检查在 /acc/src 下，直接用 /acc/node_modules。
 acc=$edu/tests/acceptance
 tag=$(cat "$edu/deploy/acceptance/Dockerfile" "$acc/package.json" "$acc/package-lock.json" | sha256sum | cut -c1-12)
-# ECS 的 npm ci 在 LibreChat 镜像内做。持锁期间不换容器，由 docker 守护进程只读挂入它的依赖目录。
+# ECS 的 npm ci 在 LibreChat 镜像内做。持锁期间不换容器，由 docker 守护进程只读挂入它的生产依赖目录。
 # containerd 存储的 inspect 没有 MergedDir，按容器 ID 从挂载表取它的根目录；容器停了就取不到。
-# Vite 读配置要在 client/node_modules/.vite-temp 写临时文件（镜像构建时已建），只给它挂内存盘。
+# pruned 镜像不含 client/node_modules，预期 Pico CSS 在镜像构建阶段预编译并带源码摘要头。
 cid=$(docker inspect -f '{{.Id}}' pico-librechat-1) &&
   app=$(findmnt -rn -t overlay -o TARGET | grep "/$cid$")/app || app=
-mkdir -p "$tree/apps/librechat/node_modules" "$tree/$client/node_modules"
+mkdir -p "$tree/apps/librechat/node_modules"
+expected_css_args=()
+if [[ -n $app && -f "$app/client/pico-css-expected.css" ]]; then
+  expected_css_args=(
+    --mount "type=bind,src=$app/client/pico-css-expected.css,dst=/acc/pico-css-expected.css,readonly"
+    -e PICO_EXPECTED_CSS=/acc/pico-css-expected.css
+  )
+fi
 
 # 同 edu-core 的 env_val，只读演练号登录会用到的键。docker -e 只传键名。
 passwords=()
@@ -176,8 +183,7 @@ while IFS=$'\t' read -r name cards cmd; do
     --user "$(id -u):$(id -g)" -e HOME=/tmp -w /acc/src \
     --mount "type=bind,src=$tree,dst=/acc/src,readonly" \
     --mount "type=bind,src=$app/node_modules,dst=/acc/src/apps/librechat/node_modules,readonly" \
-    --mount "type=bind,src=$app/client/node_modules,dst=/acc/src/$client/node_modules,readonly" \
-    --mount "type=tmpfs,dst=/acc/src/$client/node_modules/.vite-temp,tmpfs-mode=1777" \
+    "${expected_css_args[@]}" \
     --mount "type=bind,src=$out/$name,dst=/out" \
     -e PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/local/bin/chromium "${passwords[@]}" \
     "edu-core-acceptance:$tag" nice -n 10 sh -c "exec $cmd" 6>&- >"$raw" 2>&1 &
