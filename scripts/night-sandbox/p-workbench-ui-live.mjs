@@ -8,10 +8,9 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
-import { createAuthSync } from './p-1464-open-url-live.mjs';
 import { sanitizeHar } from '../pico_deep_eval_browser_lib.mjs';
 import {
-  ROOT, eduPassword, ensureDir, gotoRetry, loadPlaywright, loginWithEdu, messageInput, observeSse, shot, writeJson,
+  ROOT, createAuthSync, eduPassword, ensureDir, gotoRetry, loadPlaywright, loginWithEdu, messageInput, observeSse, shot, writeJson,
 } from './lib.mjs';
 
 const homeInput = '#pico-wb-home-input';

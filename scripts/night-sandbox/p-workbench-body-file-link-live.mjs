@@ -10,9 +10,8 @@ import {
 } from '../../apps/librechat/client/src/utils/picoLatestArtifacts.ts';
 import { PICO_PENDING_PREVIEW_EVENT } from '../../apps/librechat/client/src/utils/picoOpenInPane.ts';
 import {
-  ROOT, eduPassword, loadPlaywright, loginWithEdu, sendPrompt, shot, writeJson,
+  ROOT, createAuthSync, eduPassword, loadPlaywright, loginWithEdu, sendPrompt, shot, writeJson,
 } from './lib.mjs';
-import { createAuthSync } from './p-1464-open-url-live.mjs';
 import {
   acquireAccount, deleteCreated, openChat, prepareCleanup, runChecks, successfulSubmission,
 } from './p-workbench-ui-live.mjs';
