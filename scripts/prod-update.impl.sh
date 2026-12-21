@@ -19,6 +19,83 @@ if [ "$CURRENT_SHA" != "$DEPLOY_SHA" ]; then
   exit 2
 fi
 
+run_e2e_smoke() {
+  local smoke="$ROOT/scripts/e2e-smoke.sh"
+  local prev_sha="${PICO_PREV_SHA:-}"
+  if [ -z "$prev_sha" ]; then
+    prev_sha="$(git rev-parse --verify -q 'HEAD@{1}' 2>/dev/null || true)"
+  fi
+  echo "[pico] e2e smoke:"
+  if [ ! -f "$smoke" ]; then
+    echo "[pico] FATAL: $smoke missing — this SHA is not a valid deploy tree" >&2
+    exit 16
+  fi
+  if ! PICO_SMOKE_EXPECT_SHA="$CURRENT_SHA" bash "$smoke" --prod; then
+    echo "[pico] FATAL: e2e smoke failed — deploy of $CURRENT_SHA is NOT good" >&2
+    echo "[pico] rollback: PICO_DEPLOY_SHA=${prev_sha:-<previous-main-sha>} bash /opt/pico/scripts/prod-update.sh (pre-migration SHA: see docs/OPS-PICO-API-HANDOFF.md)" >&2
+    exit 16
+  fi
+  echo "[pico] e2e smoke ok"
+}
+
+live_matches_target() {
+  local target="$1"
+  local api_base="${PICO_SMOKE_API:-http://127.0.0.1:18765}"
+  local pub_base="${PICO_SMOKE_PUBLIC:-https://pico.aivia.asia}"
+  local tip_proxy="${PICO_SMOKE_TIP_PROXY-http://127.0.0.1:7893}"
+  local -a tip_args=()
+  [ -n "$tip_proxy" ] && tip_args=(-x "$tip_proxy")
+  local work h_body t_body h_code t_code rc=0
+  work="$(mktemp -d)"
+  h_body="$work/health"
+  t_body="$work/tip"
+  h_code="$(curl -sS -o "$h_body" -w '%{http_code}' --max-time 5 "$api_base/health" 2>/dev/null)" || h_code=000
+  t_code="$(curl -sS -o "$t_body" -w '%{http_code}' --max-time 10 "${tip_args[@]}" "$pub_base/api/pico/tip" 2>/dev/null)" || t_code=000
+  python3 - "$h_code" "$h_body" "$t_code" "$t_body" "$target" <<'PY' || rc=1
+import json, sys
+h_code, h_path, t_code, t_path, target = sys.argv[1:6]
+if h_code != "200" or t_code != "200":
+    print(f"[pico] live check miss: health_http={h_code} tip_http={t_code}", file=sys.stderr)
+    raise SystemExit(1)
+try:
+    health = json.load(open(h_path, encoding="utf-8"))
+    tip = json.load(open(t_path, encoding="utf-8"))
+except (OSError, json.JSONDecodeError) as exc:
+    print(f"[pico] live check miss: invalid json ({exc})", file=sys.stderr)
+    raise SystemExit(1)
+h_ok = (
+    isinstance(health, dict)
+    and health.get("ok") is True
+    and health.get("service") == "pico-api"
+    and health.get("git_sha") == target
+    and health.get("revision") == target
+)
+t_ok = (
+    isinstance(tip, dict)
+    and tip.get("ok") is True
+    and tip.get("git_sha") == target
+    and tip.get("revision") == target
+)
+if not (h_ok and t_ok):
+    raise SystemExit(1)
+PY
+  rm -rf "$work"
+  return "$rc"
+}
+
+# pico#1899 (B): queued --latest releases whose MAIN_SHA is already served by both
+# loopback /health and public /api/pico/tip skip build, acceptance locks and recreate,
+# while still running the read-only production E2E smoke gate. Explicit SHA / rollback
+# never takes this path.
+if [ "${PICO_DEPLOY_LATEST:-0}" = "1" ] && [ "$CURRENT_SHA" = "${PICO_MAIN_SHA:-}" ]; then
+  if live_matches_target "$CURRENT_SHA"; then
+    echo "[pico] already live at $CURRENT_SHA (health & tip exact match) — skipping build/locks/recreate"
+    run_e2e_smoke
+    echo "[pico] done — already live at $CURRENT_SHA (no-op)"
+    exit 0
+  fi
+fi
+
 # Preserve secrets: change only the deployment setting passed to this function.
 stamp_env() {
   local key="$1" value="$2"
@@ -761,22 +838,7 @@ fi
 # E2E smoke gate (#1095, agent-policy §1): the read-only key flows must pass
 # against the tree just deployed, or this deploy is a failure. Same command
 # AGENTS.md registers as E2E-SMOKE. Rollback = redeploy the previous main SHA.
-SMOKE="$ROOT/scripts/e2e-smoke.sh"
-PREV_SHA="${PICO_PREV_SHA:-}"
-if [ -z "$PREV_SHA" ]; then
-  PREV_SHA="$(git rev-parse --verify -q 'HEAD@{1}' 2>/dev/null || true)"
-fi
-echo "[pico] e2e smoke:"
-if [ ! -f "$SMOKE" ]; then
-  echo "[pico] FATAL: $SMOKE missing — this SHA is not a valid deploy tree" >&2
-  exit 16
-fi
-if ! PICO_SMOKE_EXPECT_SHA="$CURRENT_SHA" bash "$SMOKE" --prod; then
-  echo "[pico] FATAL: e2e smoke failed — deploy of $CURRENT_SHA is NOT good" >&2
-  echo "[pico] rollback: PICO_DEPLOY_SHA=${PREV_SHA:-<previous-main-sha>} bash /opt/pico/scripts/prod-update.sh (pre-migration SHA: see docs/OPS-PICO-API-HANDOFF.md)" >&2
-  exit 16
-fi
-echo "[pico] e2e smoke ok"
+run_e2e_smoke
 
 echo "[pico] edge cache warmup:"
 (

@@ -9,6 +9,8 @@ set -euo pipefail
 ROOT="${PICO_ROOT:-/opt/pico}"
 COMPOSE_FILE="${COMPOSE_FILE:-docker-compose.host.yml}"
 DEPLOY_SHA="${PICO_DEPLOY_SHA:-}"
+export PICO_DEPLOY_LATEST=0
+export PICO_MAIN_SHA=""
 
 if [[ ${1:-} != --latest && ! "$DEPLOY_SHA" =~ ^[0-9a-f]{40}$ ]]; then
   echo "[pico] BLOCKED: PICO_DEPLOY_SHA must be a full 40-character commit SHA" >&2
@@ -95,6 +97,8 @@ fi
 if [[ ${1:-} == --latest ]]; then
   DEPLOY_SHA="$MAIN_SHA"
   export PICO_DEPLOY_SHA="$DEPLOY_SHA"
+  export PICO_DEPLOY_LATEST=1
+  export PICO_MAIN_SHA="$MAIN_SHA"
   if [[ -n ${holder:-} ]]; then
     echo "pid=$$ sha=$DEPLOY_SHA $holder" >"$LOCK_FILE"
   fi
