@@ -749,6 +749,27 @@ test('switching out rejects messages from a third conversation even at the corre
   await assert.rejects(openChat(page, base, 'target', click), assert.AssertionError);
 });
 
+test('live turn keeps its optimistic user-id placeholder beside the server response id', async t => {
+  const page = await localPage(t, '<div class="message-render" id="old"></div>');
+  await page.route('**/api/messages/target', route => route.fulfill({
+    json: [{ messageId: 'user-1' }, { messageId: 'server-response' }],
+  }));
+  await page.route('**/api/agents/chat/status/target', route => route.fulfill({
+    json: {
+      active: true,
+      resumeState: { userMessage: { messageId: 'user-1' }, responseMessageId: 'server-response' },
+    },
+  }));
+  const statusFor = watchStatuses(page, base);
+  const click = () => page.evaluate(async () => {
+    history.pushState({}, '', '/c/target');
+    await Promise.all([fetch('/api/agents/chat/status/target'), fetch('/api/messages/target')]);
+    document.body.innerHTML =
+      '<div class="message-render" id="user-1"></div><div class="message-render" id="user-1_"></div>';
+  });
+  await openChat(page, base, 'target', click, { statusFor });
+});
+
 test('empty project view requires successful empty page query, not sidebar data', async t => {
   const page = await localPage(t, '<button aria-label="全部项目">全部项目</button><main data-testid="projects-view"></main>');
   let result;
