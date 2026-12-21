@@ -1702,9 +1702,12 @@ def test_prod_update_nonimage_fastpath_concurrent_readonly_and_dirty(tmp_path: P
     (bin_dir / "flock").write_text(f'#!/bin/sh\n[ "$*" = "-w 300 8" ] && echo w > "{sig}"\n[ "$*" = "-w 1800 9" ] && exec {flock} -w 0 9\nexec {flock} "$@"\n'); (bin_dir / "flock").chmod(0o755)
     with ThreadPoolExecutor(max_workers=2) as pool, (tmp_path / "proof.lock").open("a") as holder:
         fcntl.flock(holder, fcntl.LOCK_EX)
-        with os.fdopen(os.open(sig, os.O_RDWR | os.O_NONBLOCK), "rb") as rd:
+        with os.fdopen(os.open(sig, os.O_RDWR | os.O_NONBLOCK), "rb", buffering=0) as rd:
             futs = [pool.submit(_run_prod_update, prod, "", bin_dir, "--latest") for _ in range(2)]
-            assert all(select.select([rd], [], [], 10)[0] and rd.readline() == b"w\n" for _ in range(2))
+            got = b""
+            while len(got) < 4 and select.select([rd], [], [], 10)[0]:
+                got += rd.read(4 - len(got)) or b""
+            assert got == b"w\nw\n"
             d2 = _commit_main(tmp_path, prod, [("w", "docs/b.md", "2\n")], "d2")
         fcntl.flock(holder, fcntl.LOCK_UN)
         assert all(f.result(timeout=30).returncode == 0 for f in futs)
