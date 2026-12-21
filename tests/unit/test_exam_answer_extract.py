@@ -2119,3 +2119,192 @@ async def test_exam_read_body_on_the_wire_to_new_api(
         else:
             assert body["thinking"] == {"type": "enabled" if thinking else "disabled"}
             assert "reasoning_effort" not in body and "extra_body" not in body
+
+
+# ---------------------------------------------------------------- edu-core#10720
+
+
+def test_paper_new_material_blocks_continued_attach_and_backward_hang():
+    """edu-core#10720: page 9 has Q66; page 10 starts a new non-continued material
+    (no material_for) followed by number 0 continued=true -> never merge into Q66
+    and never hang the new material onto the earlier Q66."""
+    p9 = _paper_page(9, [{"number": 66, "type": "short_answer", "score": 15, "stem": "第一节 应用文"}])
+    p10 = _paper_page(
+        10,
+        [
+            {"kind": "material", "material": "第二节 续写故事正文"},
+            {"number": 0, "continued": True, "type": "short_answer", "stem": "Paragraph 1: ...\nParagraph 2: ..."},
+        ],
+    )
+    result = ex._finish("pages", [p9, p10], [{"ok": True}, {"ok": True}], [], "", {}, {}, task="paper")
+    by_no = {q["number"]: q for q in result["questions"]}
+    assert sorted(by_no) == [66]
+    assert by_no[66]["stem"] == "第一节 应用文"
+    assert by_no[66]["material_id"] is None
+    assert len(result["materials"]) == 1
+    assert result["materials"][0]["material_for"] == []
+    assert "Paragraph 1" in result["materials"][0]["material"]
+
+    # Cross-page: page 9 ends on a new material, page 10 starts with number 0 -> merged into that material
+    p9_mat = _paper_page(
+        9,
+        [
+            {"number": 66, "type": "short_answer", "score": 15, "stem": "第一节 应用文"},
+            {"kind": "material", "material": "第二节 续写故事"},
+        ],
+    )
+    p10_zero = _paper_page(10, [{"number": 0, "continued": True, "type": "short_answer", "stem": "Paragraph 1"}])
+    cross = ex._finish("pages", [p9_mat, p10_zero], [{"ok": True}, {"ok": True}], [], "", {}, {}, task="paper")
+    assert cross["questions"][0]["stem"] == "第一节 应用文"
+    assert cross["questions"][0]["material_id"] is None
+    assert cross["materials"][0]["material_for"] == []
+    assert "Paragraph 1" in cross["materials"][0]["material"]
+
+    # Multi-question passage split across pages where model mislabels page-top tail as number 0
+    p3 = _paper_page(
+        3,
+        [
+            {"number": 15, "type": "single_choice", "stem": "第15题"},
+            {"kind": "material", "material": "阅读文章前半段"},
+        ],
+    )
+    p4 = _paper_page(
+        4,
+        [
+            {"number": 0, "continued": True, "type": "short_answer", "stem": "阅读文章后半段"},
+            {"number": 16, "type": "single_choice", "stem": "第16题"},
+        ],
+    )
+    passage = ex._finish("pages", [p3, p4], [{"ok": True}, {"ok": True}], [], "", {}, {}, task="paper")
+    by_p = {q["number"]: q for q in passage["questions"]}
+    assert by_p[15]["stem"] == "第15题" and by_p[15]["material_id"] is None
+    assert by_p[16]["material_id"] == "M1"
+    assert "阅读文章前半段" in passage["materials"][0]["material"]
+    assert "阅读文章后半段" in passage["materials"][0]["material"]
+
+
+def test_collect_materials_never_hangs_open_material_onto_prior_question():
+    """Even if a later page mislabels an item with an earlier question number, an open
+    material without material_for must only claim questions first seen after it."""
+    p9 = _paper_page(9, [{"number": 66, "type": "short_answer", "stem": "第一节"}])
+    p10 = _paper_page(
+        10,
+        [
+            {"kind": "material", "material": "新材料"},
+            {"number": 66, "type": "short_answer", "stem": "误标成 66"},
+            {"number": 67, "type": "short_answer", "stem": "新题 67"},
+        ],
+    )
+    questions = ex.merge_items([p9, p10])
+    mats = ex.collect_materials([p9, p10], questions)
+    by_no = {q["number"]: q for q in questions}
+    assert mats[0]["material_for"] == [67]
+    assert by_no[66]["material_id"] is None
+    assert by_no[67]["material_id"] == "M1"
+
+
+def test_gap_owner_survives_prior_material_but_not_same_page_new_material():
+    """An unread page clears last_kind so _gap_owner still works after a page ending on material,
+    but a new non-continued material on the current page still blocks number 0 after it."""
+    p1 = _paper_page(1, [{"kind": "material", "material": "阅读甲"}, {"number": 14, "type": "single_choice", "stem": "A"}])
+    p1_mat = _paper_page(1, [{"number": 14, "type": "single_choice", "stem": "A"}, {"kind": "material", "material": "阅读乙"}])
+    p3_top = _paper_page(
+        3,
+        [
+            {"number": 0, "continued": True, "type": "short_answer", "stem": "（3）续"},
+            {"number": 18, "type": "short_answer", "stem": "（1）新题"},
+        ],
+    )
+    got = ex.attach_continued([p1_mat, [], p3_top], [True, False, True], [14, 17, 18])
+    assert [i["number"] for i in got[2]] == [17, 18]
+
+    p3_after_mat = _paper_page(
+        3,
+        [
+            {"kind": "material", "material": "新材料"},
+            {"number": 0, "continued": True, "type": "short_answer", "stem": "不该挂 17"},
+            {"number": 18, "type": "short_answer", "stem": "新题 18"},
+        ],
+    )
+    blocked = ex.attach_continued([p1, [], p3_after_mat], [True, False, True], [14, 17, 18])
+    assert [i["number"] for i in blocked[2] if not ex.is_material(i)] == [18]
+
+
+@pytest.mark.asyncio
+async def test_read_halves_blocks_number_zero_after_material():
+    """Safety split: if the top half ends on a new material, a leading number 0 on the
+    bottom half must not merge into the top half's earlier question."""
+    calls: list = []
+    top = json.dumps([
+        {"number": 66, "type": "short_answer", "stem": "第一节"},
+        {"kind": "material", "material": "第二节材料"},
+    ])
+    bottom = json.dumps([
+        {"number": 0, "continued": True, "type": "short_answer", "stem": "Paragraph 1"},
+    ])
+    result = await ex.extract_pages([_ink_page(_BANDS)], task="paper", complete=_halves_stub(top, bottom, calls))
+    by_no = {q["number"]: q for q in result["questions"]}
+    assert by_no[66]["stem"] == "第一节"
+    assert by_no[66]["material_id"] is None
+    assert "Paragraph 1" in result["materials"][0]["material"]
+
+
+@pytest.mark.asyncio
+async def test_read_halves_keeps_number_zero_after_continued_top_material():
+    """Safety split on page 2: top half holds a continued page-top question tail (material continued=true,
+    edu-core#3627), bottom half starts with number 0 (remaining options) -> both continue page 1's Q7."""
+    calls: list = []
+    p1 = _page(1)
+    p2 = {**_ink_page(_BANDS), "page": 2}
+    top = json.dumps([{"kind": "material", "continued": True, "material": "A. 选项A\nB. 选项B"}])
+    bottom = json.dumps([
+        {"number": 0, "continued": True, "type": "single_choice", "stem": "C. 选项C\nD. 选项D"},
+        {"number": 8, "type": "single_choice", "stem": "物理第8题"},
+    ])
+    halves = _halves_stub(top, bottom, calls)
+
+    async def complete(messages, **kw):
+        img = next(p for p in messages[-1]["content"] if p["type"] == "image")
+        if base64.b64decode(img["data_b64"]) == b"1":
+            return json.dumps([{"number": 7, "type": "single_choice", "stem": "物理第7题前半"}])
+        return await halves(messages, **kw)
+
+    result = await ex.extract_pages([p1, p2], task="paper", complete=complete)
+    by_no = {q["number"]: q for q in result["questions"]}
+    assert "A. 选项A" in by_no[7]["stem"] and "C. 选项C" in by_no[7]["stem"] and "D. 选项D" in by_no[7]["stem"]
+    assert by_no[8]["stem"] == "物理第8题"
+
+
+@pytest.mark.asyncio
+async def test_paper_page_prompt_carries_roster_and_handles_empty_roster():
+    p = ex.load_prompts(task="paper")
+    assert "{{roster}}" in p["user_page"]
+    assert "{{roster}}" in p["user_text"]
+    assert "单道题" in p["system"] or "多道题共用" in p["system"]
+
+    roster = (
+        "66 short_answer score=15 section=第四部分 写作 第一节\n"
+        "67 short_answer score=25 section=第四部分 写作 第二节"
+    )
+    calls: list = []
+    responses = {
+        9: json.dumps([{"number": 66, "type": "short_answer", "score": 15, "stem": "第一节 应用文"}]),
+        10: json.dumps([{"number": 67, "type": "short_answer", "score": 25, "stem": "第二节 读后续写"}]),
+    }
+    res = await ex.extract_pages(
+        [_page(9), _page(10)], task="paper", roster=roster, complete=_stub(responses, calls)
+    )
+    assert [q["number"] for q in res["questions"]] == [66, 67]
+    for msg in calls:
+        text = msg[-1]["content"][0]["text"]
+        assert "66 short_answer score=15 section=第四部分 写作 第一节" in text
+        assert "67 short_answer score=25 section=第四部分 写作 第二节" in text
+
+    empty_calls: list = []
+    single = await ex.extract_pages(
+        [_page(1)], task="paper", roster="", complete=_stub({1: responses[9]}, empty_calls)
+    )
+    assert [q["number"] for q in single["questions"]] == [66]
+    sent = empty_calls[0][-1]["content"][0]["text"]
+    assert "按试卷全部作答" not in sent
+    assert "{{roster}}" not in sent
