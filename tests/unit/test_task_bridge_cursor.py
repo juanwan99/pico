@@ -228,7 +228,7 @@ def test_task_summaries_batch_codes_from_status_events(client, count):
             continue
         assert set(summary) == {
             "id", "status", "cancel_requested", "model", "error", "user_message",
-            "created_at", "started_at", "ended_at", "code",
+            "created_at", "started_at", "ended_at", "seen_at", "code",
         }
         assert (summary["status"], summary["code"]) == mixed.get(
             task["id"], ("failed", "output.truncated")
