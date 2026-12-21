@@ -10,6 +10,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateRawSync } from 'node:zlib';
 import zh from '../../apps/librechat/client/src/locales/zh-Hans/translation.json' with { type: 'json' };
+import {
+  conversationFiles, normalizeArtifactLinkName,
+} from '../../apps/librechat/client/src/utils/picoLatestArtifacts.ts';
 import { createAuthSync, sendPrompt, shot } from './lib.mjs';
 import { removeUploads, trackUploads } from './p-workbench-composer-live.mjs';
 import {
@@ -200,7 +203,7 @@ export async function checkOfficePreview(page, base, token, capture, errors) {
       await preview.getByRole('button', { name: copy.closePreview }).click();
       await preview.waitFor({ state: 'hidden' });
     }
-    const artifact = byName.get(item.name);
+    const artifact = byName.get(normalizeArtifactLinkName(item.name));
     assert.ok(artifact, item.name);
     const previewUrl = base + '/api/pico/v1/artifacts/' + encodeURIComponent(artifact.id) + '/content?preview=1';
     const [response] = await Promise.all([
@@ -234,11 +237,10 @@ export async function checkOfficePreview(page, base, token, capture, errors) {
       await auth.waitForIdle();
       const res = await page.request.get(base + '/api/pico/v1/artifacts?conversation_id=' + encodeURIComponent(convoId), { headers });
       assert.ok(res.ok());
-      byName = new Map();
-      for (const a of (await res.json()).artifacts) {
-        if (!['kb_text', 'edu_excerpt'].includes(a.kind) && !byName.has(a.title)) byName.set(a.title, a);
-      }
-      for (const item of fixtures) assert.ok(byName.has(item.name), item.name);
+      const { artifacts } = await res.json();
+      assert.ok(Array.isArray(artifacts));
+      byName = conversationFiles([], artifacts).byFilename;
+      for (const item of fixtures) assert.ok(byName.has(normalizeArtifactLinkName(item.name)), item.name);
       row.step = 'links';
       const replyText = fixtures.map(item => `- **${item.name}**`).join('\n');
       const match = url => url.origin === base && url.pathname === '/api/messages/' + convoId;
