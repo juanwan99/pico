@@ -198,9 +198,19 @@ jobs:
           cache-dependency-path: apps/librechat/package-lock.json
 
       - &librechat-install
-        name: Install
-        working-directory: apps/librechat
-        run: npm ci --legacy-peer-deps
+        name: LibreChat node_modules (verified cache)
+        uses: ./.github/actions/ci-cache
+        with:
+          kind: librechat-npm
+          root: apps/librechat
+          path: |
+            apps/librechat/node_modules
+            apps/librechat/api/node_modules
+            apps/librechat/client/node_modules
+            apps/librechat/packages/api/node_modules
+            apps/librechat/packages/client/node_modules
+            apps/librechat/packages/data-provider/node_modules
+            apps/librechat/packages/data-schemas/node_modules
 
       - name: Build workspace packages
         working-directory: apps/librechat
