@@ -9,7 +9,9 @@ import os
 import platform
 import re
 import resource
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -297,87 +299,177 @@ def _ensure(kind: str, root: Path, repo: Path, gh_output: str | None) -> int:
     return 0
 
 
+def _check_str_map(val: object, label: str) -> dict[str, str]:
+    if not isinstance(val, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in val.items()):
+        raise ValueError(f"{label} env must be string map")
+    return val
+
+
 def _load_parallel_spec(spec_arg: str, repo: Path) -> list[dict]:
-    raw = sys.stdin.read() if spec_arg == "-" else Path(spec_arg).read_text("utf-8")
-    data = json.loads(raw)
+    data = json.loads(sys.stdin.read() if spec_arg == "-" else Path(spec_arg).read_text("utf-8"))
     if not isinstance(data, list) or not data:
         raise ValueError("parallel spec must be a non-empty JSON list")
     lanes, seen_cwds, seen_names = [], {}, set()
     for lane in data:
-        if not isinstance(lane, dict) or not isinstance(lane.get("name"), str) or not lane["name"].strip():
-            raise ValueError("lane requires non-empty string name")
-        if lane["name"] in seen_names:
-            raise ValueError(f"duplicate lane name: {lane['name']!r}")
-        seen_names.add(lane["name"])
-        steps_raw = lane.get("steps")
-        if not isinstance(steps_raw, list) or not steps_raw:
-            raise ValueError(f"lane {lane['name']!r} requires non-empty steps")
-        lane_env = lane.get("env") or {}
-        if not isinstance(lane_env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in lane_env.items()):
-            raise ValueError(f"lane {lane['name']!r} env must be string map")
-        lane_cwds, steps = set(), []
-        for step in steps_raw:
-            if not isinstance(step, dict) or not isinstance(step.get("name"), str) or not step["name"].strip():
-                raise ValueError(f"step in {lane['name']!r} requires non-empty string name")
-            cmd = step.get("cmd")
-            if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
-                raise ValueError(f"step {step['name']!r} requires non-empty string cmd list")
-            step_env = step.get("env") or {}
-            if not isinstance(step_env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in step_env.items()):
-                raise ValueError(f"step {step['name']!r} env must be string map")
+        lname = lane.get("name") if isinstance(lane, dict) else None
+        if not isinstance(lname, str) or not lname.strip() or lname in seen_names or not isinstance(lane.get("steps"), list) or not lane["steps"]:
+            raise ValueError(f"invalid or duplicate lane: {lname!r}")
+        seen_names.add(lname)
+        lane_env, lane_cwds, steps = _check_str_map(lane.get("env") or {}, f"lane {lname!r}"), set(), []
+        for step in lane["steps"]:
+            sname = step.get("name") if isinstance(step, dict) else None
+            cmd = (shlex.split(step["cmd"]) if isinstance(step.get("cmd"), str) else step.get("cmd")) if isinstance(step, dict) else None
+            if not isinstance(sname, str) or not sname.strip() or not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
+                raise ValueError(f"invalid step in {lname!r}: {sname!r}")
             cwd = (repo / str(step.get("cwd", lane.get("cwd", ".")))).resolve()
             if not cwd.is_dir():
-                raise FileNotFoundError(f"missing cwd for {lane['name']}/{step['name']}: {cwd}")
+                raise FileNotFoundError(f"missing cwd for {lname}/{sname}: {cwd}")
             if cwd in seen_cwds:
-                raise ValueError(f"cwd conflict between lanes {seen_cwds[cwd]!r} and {lane['name']!r}: {cwd}")
+                raise ValueError(f"cwd conflict between lanes {seen_cwds[cwd]!r} and {lname!r}: {cwd}")
             lane_cwds.add(cwd)
-            steps.append({"name": step["name"], "cmd": cmd, "cwd": cwd, "env": {**lane_env, **step_env}})
-        for cwd in lane_cwds:
-            seen_cwds[cwd] = lane["name"]
-        lanes.append({"name": lane["name"], "steps": steps})
+            steps.append({"name": sname, "cmd": cmd, "cwd": cwd, "env": {**lane_env, **_check_str_map(step.get("env") or {}, f"step {sname!r}")}})
+        seen_cwds.update(dict.fromkeys(lane_cwds, lname))
+        lanes.append({"name": lname, "steps": steps})
     return lanes
+
+
+def _tree_rss_mb(root_pid: int) -> float:
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+    children, rss_kb = {}, {}
+    for ent in proc.iterdir():
+        if not ent.name.isdigit():
+            continue
+        try:
+            txt = (ent / "status").read_text("utf-8", errors="ignore")
+        except OSError:  # swallow-ok: transient /proc entry vanished
+            continue
+        pid = int(ent.name)
+        for ln in txt.splitlines():
+            if ln.startswith("PPid:"):
+                children.setdefault(int(ln.split()[1]), []).append(pid)
+            elif ln.startswith("VmRSS:"):
+                rss_kb[pid] = int(ln.split()[1])
+    total, stack, seen = 0, list(children.get(root_pid, ())), set()
+    while stack:
+        if (pid := stack.pop()) not in seen:
+            seen.add(pid)
+            total += rss_kb.get(pid, 0)
+            stack.extend(children.get(pid, ()))
+    return total / 1024.0
 
 
 def _run_parallel(spec_arg: str, repo: Path) -> int:
     lanes = _load_parallel_spec(spec_arg, repo)
     results: list[list[dict]] = [[] for _ in lanes]
-    t_all = time.monotonic()
+    started, active = {}, {}
+    lock, stop_ev, wake_ev, interrupted, t_all = threading.Lock(), threading.Event(), threading.Event(), [0], time.monotonic()
+
+    def _terminate_active() -> None:
+        with lock:
+            procs = [p for p in active.values() if p.poll() is None]
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            live = [p for p in procs if p.poll() is None]
+            for p in live:
+                try:
+                    os.killpg(p.pid, sig)
+                except OSError:  # swallow-ok: process group already exited
+                    pass
+            end = time.monotonic() + (0.5 if sig == signal.SIGTERM and live else 0.0)
+            while time.monotonic() < end and any(p.poll() is None for p in live):
+                time.sleep(0.02)
+
     with tempfile.TemporaryDirectory(prefix="pico-ci-par-") as tmp:
         tmp_dir = Path(tmp)
 
         def _worker(idx: int, lane: dict) -> None:
-            for si, step in enumerate(lane["steps"]):
-                log_p = tmp_dir / f"lane-{idx}-step-{si}.log"
-                t0 = time.monotonic()
-                env = {**os.environ, **step["env"]}
-                try:
-                    with log_p.open("wb") as fh:
-                        proc = subprocess.run(step["cmd"], cwd=step["cwd"], env=env, stdout=fh, stderr=subprocess.STDOUT, check=False)
-                    rc = proc.returncode if proc.returncode >= 0 else 128 + (-proc.returncode)
-                except OSError as exc:
-                    log_p.write_text(f"exec error: {exc}\n", encoding="utf-8")
-                    rc = 127
-                results[idx].append({"name": step["name"], "cwd": step["cwd"], "rc": rc, "elapsed": time.monotonic() - t0, "log": log_p})
-                if rc != 0:
-                    break
+            cur_name, cur_cwd, t0 = lane["name"], repo, time.monotonic()
+            try:
+                for si, step in enumerate(lane["steps"]):
+                    if stop_ev.is_set():
+                        break
+                    cur_name, cur_cwd, t0 = step["name"], step["cwd"], time.monotonic()
+                    log_p, log_ref, rc, err, proc = tmp_dir / f"lane-{idx}-step-{si}.log", None, 1, "", None
+                    try:
+                        with log_p.open("wb") as fh:
+                            log_ref = log_p
+                            with lock:
+                                if stop_ev.is_set():
+                                    break
+                                proc = subprocess.Popen(step["cmd"], cwd=cur_cwd, env={**os.environ, **step["env"]}, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+                                active[proc.pid], started[(idx, si)] = proc, {"name": cur_name, "cwd": cur_cwd, "t0": t0, "log": log_p}
+                            raw_rc = proc.wait()
+                        rc = raw_rc if raw_rc >= 0 else 128 + (-raw_rc)
+                    except OSError as exc:
+                        rc, err = 127, f"exec error: {exc}\n"
+                    finally:
+                        if proc is not None:
+                            with lock:
+                                active.pop(proc.pid, None)
+                    with lock:
+                        results[idx].append({"name": cur_name, "cwd": cur_cwd, "rc": rc, "elapsed": time.monotonic() - t0, "log": log_ref, "err": err})
+                        started.pop((idx, si), None)
+                    if rc != 0:
+                        break
+            except Exception as exc:  # noqa: BLE001
+                with lock:
+                    results[idx].append({"name": cur_name, "cwd": cur_cwd, "rc": 1, "elapsed": time.monotonic() - t0, "log": None, "err": f"worker error: {type(exc).__name__}: {exc}\n"})
+            finally:
+                wake_ev.set()
 
-        threads = [threading.Thread(target=_worker, args=(i, lane)) for i, lane in enumerate(lanes)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        first_fail, parts = 0, []
-        for lane, res_list in zip(lanes, results):
-            for r in res_list:
-                print(f"=== [{lane['name']}] {r['name']} rc={r['rc']} wall={r['elapsed']:.2f}s cwd={r['cwd']} ===", flush=True)
-                sys.stdout.write(r["log"].read_text("utf-8", errors="replace"))
-                sys.stdout.flush()
-                parts.append(f"{lane['name']}/{r['name']}=rc:{r['rc']}:{r['elapsed']:.2f}s")
-                if r["rc"] != 0 and first_fail == 0:
-                    first_fail = r["rc"]
-    rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    peak_mb = rss / (1024 * 1024 if sys.platform == "darwin" else 1024)
-    print(f"parallel-summary wall={time.monotonic() - t_all:.2f}s cpus={os.cpu_count()} peak_rss_mb={peak_mb:.1f} {' '.join(parts)}", flush=True)
+        prev_sigs = {}
+        if threading.current_thread() is threading.main_thread():
+            def _on_sig(signum, _frame):
+                interrupted[0] = interrupted[0] or (128 + signum)
+                stop_ev.set()
+                wake_ev.set()
+            prev_sigs = {s: signal.signal(s, _on_sig) for s in (signal.SIGINT, signal.SIGTERM)}
+        peak_mb, threads = 0.0, [threading.Thread(target=_worker, args=(i, lane)) for i, lane in enumerate(lanes)]
+        try:
+            for t in threads:
+                t.start()
+            while any(t.is_alive() for t in threads) and not stop_ev.is_set():
+                peak_mb = max(peak_mb, _tree_rss_mb(os.getpid()))
+                wake_ev.wait(0.1)
+                wake_ev.clear()
+        except KeyboardInterrupt:
+            interrupted[0] = interrupted[0] or 130
+            stop_ev.set()
+        finally:
+            if stop_ev.is_set():
+                _terminate_active()
+            for t in threads:
+                t.join(timeout=5.0)
+            for s, h in prev_sigs.items():
+                signal.signal(s, h)
+            first_fail, parts = interrupted[0], []
+            with lock:
+                snap_res = [list(r) for r in results]
+                for (li, _si), st in sorted(started.items()):
+                    snap_res[li].append({"name": st["name"], "cwd": st["cwd"], "rc": interrupted[0] or 1, "elapsed": time.monotonic() - st["t0"], "log": st["log"], "err": "(interrupted)\n"})
+            for lane, res_list in zip(lanes, snap_res):
+                lane_failed = False
+                for r in res_list:
+                    print(f"=== [{lane['name']}] {r['name']} rc={r['rc']} wall={r['elapsed']:.2f}s cwd={r['cwd']} ===", flush=True)
+                    if r["log"] is not None:
+                        try:
+                            sys.stdout.write(r["log"].read_text("utf-8", errors="replace"))
+                        except OSError as exc:
+                            sys.stdout.write(f"log read error: {exc}\n")
+                            r["rc"] = r["rc"] or 1
+                    if r["err"]:
+                        sys.stdout.write(r["err"])
+                    sys.stdout.flush()
+                    parts.append(f"{lane['name']}/{r['name']}=rc:{r['rc']}:{r['elapsed']:.2f}s")
+                    if r["rc"] != 0:
+                        lane_failed, first_fail = True, first_fail or r["rc"]
+                if not lane_failed and len(res_list) != len(lane["steps"]):
+                    print(f"=== [{lane['name']}] incomplete: ran {len(res_list)}/{len(lane['steps'])} steps ===", flush=True)
+                    parts.append(f"{lane['name']}=incomplete:{len(res_list)}/{len(lane['steps'])}")
+                    first_fail = first_fail or 1
+            ru_mb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+            print(f"parallel-summary wall={time.monotonic() - t_all:.2f}s cpus={os.cpu_count()} peak_rss_mb={max(peak_mb, ru_mb):.1f} {' '.join(parts)}", flush=True)
     return first_fail
 
 
