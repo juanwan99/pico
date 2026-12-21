@@ -190,8 +190,8 @@ def look_read_call(tool: str, args: Mapping[str, Any]) -> bool:
 
 _INLINE_WRITE_RE = re.compile(
     r"\bwriteFile(?:Sync)?\s*\(|\bwrite_(?:text|bytes)\s*\("
-    r"|\bopen\s*\((?:'[^']*'|\"[^\"]*\"|\([^)]*\)|[^;()'\"])*(?:,\s*|\bmode\s*=\s*)['\"][rbt]*[wax+][rwxabt+]*['\"]"
-    r"|\.\s*open\s*\(\s*(?:mode\s*=\s*)?['\"][rbt]*[wax+][rwxabt+]*['\"]|\.(?:save|to_excel|to_csv|to_html)\s*\("
+    r"|\bopen\s*\((?:'[^']*'|\"[^\"]*\"|\([^)]*\)|[^;()'\"])*(?:,\s*|\bmode\s*=\s*)\\?['\"][rbt]*[wax+][rwxabt+]*\\?['\"]"
+    r"|\.\s*open\s*\(\s*(?:mode\s*=\s*)?\\?['\"][rbt]*[wax+][rwxabt+]*\\?['\"]|\.(?:save(?:fig)?|to_excel|to_csv|to_html)\s*\("
 )
 _HEREDOC_OP_RE = re.compile(
     r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\([A-Za-z0-9_.-]+)|([A-Za-z0-9_.-]+))"
@@ -204,19 +204,20 @@ _HARMLESS_REDIR_RE = re.compile(r"[0-9&]*>>?\|?(?:&(?:[0-9]+|-)|\s*[^\s;|&)]+)|<
 _CMD_SPLIT_RE = re.compile(r"&&|\|\||;|\||\n|\$\(|\(|`|(?<![>&])&(?![>&])")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SHORT_I_RE = re.compile(r"^-[A-Za-z]*i")
+_INTERP_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|node(?:js)?)$")
+_PLACEHOLDER_RE = re.compile(r"__[QH](\d+)__")
 
 
-def _strip_shell_payload(command: str) -> str:
-    """Drop heredoc bodies and quoted text so shell checks ignore inline code."""
-    out: list[str] = []
-    cur: list[str] = []
-    pending: list[tuple[str, bool]] = []
-    quote, qbuf = "", []
+def _strip_shell_payload(command: str) -> tuple[str, list[str]]:
+    """Replace heredoc bodies and quoted strings with placeholders and return them."""
+    out, cur, payloads, pending, quote, qbuf = [], [], [], [], "", []
     for line in command.replace("\r\n", "\n").split("\n"):
         if not quote and pending:
-            delim, strip_tabs = pending[0]
+            delim, strip_tabs, hid = pending[0]
             if (line.lstrip("\t") if strip_tabs else line) == delim:
                 pending.pop(0)
+            else:
+                payloads[hid] += line + "\n"
             continue
         i, n = 0, len(line)
         while i < n:
@@ -226,7 +227,10 @@ def _strip_shell_payload(command: str) -> str:
                     qbuf.append(line[i + 1])
                     i += 2
                 elif ch == quote:
-                    cur.append("/dev/null" if "".join(qbuf) == "/dev/null" else "__Q__")
+                    text = "".join(qbuf)
+                    cur.append("/dev/null" if text == "/dev/null" else f"__Q{len(payloads)}__")
+                    if text != "/dev/null":
+                        payloads.append(text)
                     quote, qbuf, i = "", [], i + 1
                 else:
                     qbuf.append(ch)
@@ -239,8 +243,10 @@ def _strip_shell_payload(command: str) -> str:
             elif ch in "'\"":
                 quote, qbuf, i = ch, [], i + 1
             elif line[i : i + 2] == "<<" and line[i : i + 3] != "<<<" and (m := _HEREDOC_OP_RE.match(line, i)):
-                pending.append((m.group(2) or m.group(3) or m.group(4) or m.group(5) or "", bool(m.group(1))))
-                cur.append(" ")
+                hid = len(payloads)
+                payloads.append("")
+                pending.append((m.group(2) or m.group(3) or m.group(4) or m.group(5) or "", bool(m.group(1)), hid))
+                cur.append(f" __H{hid}__ ")
                 i = m.end()
             else:
                 cur.append(ch)
@@ -250,18 +256,14 @@ def _strip_shell_payload(command: str) -> str:
         else:
             out.append("".join(cur))
             cur = []
-    if cur:
-        out.append("".join(cur))
-    return "\n".join(out)
+    return "\n".join(out + (["".join(cur)] if cur else [])), payloads
 
 
 def bash_writes_file(command: str) -> bool:
     """True when a bash command writes or modifies a file (mirror of look-cap.ts)."""
     if not command or not command.strip():
         return False
-    if _INLINE_WRITE_RE.search(command):
-        return True
-    stripped = _strip_shell_payload(command)
+    stripped, payloads = _strip_shell_payload(command)
     if _STDOUT_REDIR_RE.search(stripped):
         return True
     for seg in _CMD_SPLIT_RE.split(_HARMLESS_REDIR_RE.sub(" ", stripped)):
@@ -274,7 +276,13 @@ def bash_writes_file(command: str) -> bool:
         cmd, args = tokens[idx].rsplit("/", 1)[-1], tokens[idx + 1 :]
         if cmd in {"cp", "mv", "patch"}:
             return True
-        if cmd in {"sed", "perl"}:
+        if _INTERP_RE.match(cmd) and (
+            "__H" in seg
+            or (cmd.startswith("python") and any(a == "-c" or a.startswith("-c__Q") for a in args))
+            or (cmd.startswith("node") and any(a in {"-e", "-p", "-pe", "-ep", "--eval", "--print"} or a.startswith(("-e__Q", "-p__Q", "--eval=", "--print=")) for a in args))
+        ) and _INLINE_WRITE_RE.search(_PLACEHOLDER_RE.sub(lambda m: payloads[int(m.group(1))], seg)):
+            return True
+        elif cmd in {"sed", "perl"}:
             opts = args[: args.index("--")] if "--" in args else args
             if any(_SHORT_I_RE.match(a) or (cmd == "sed" and (a == "--in-place" or a.startswith("--in-place="))) for a in opts):
                 return True

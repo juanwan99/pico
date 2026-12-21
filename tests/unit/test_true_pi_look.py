@@ -263,50 +263,38 @@ async def test_no_cap_steer_within_the_cap(monkeypatch: pytest.MonkeyPatch) -> N
 
 _BASH_WRITE_TRUE = [
     "cat << 'EOF' > /workspace/work/gen.js\nconsole.log(1)\nEOF",
-    "echo hi >> /workspace/outputs/a.html",
-    "echo hi 1> /workspace/outputs/a.html",
-    "cmd &> /workspace/work/out.log",
-    "sed -i 's/foo/bar/g' /workspace/outputs/a.html",
-    "sed --in-place 's/foo/bar/g' /workspace/outputs/a.html",
-    "perl -pi -e 's/foo/bar/g' /workspace/outputs/a.html",
-    "echo hi | tee /workspace/outputs/a.html",
-    "cp /workspace/work/a.html /workspace/outputs/a.html",
-    "mv /workspace/work/a.html /workspace/outputs/a.html",
-    "patch -p1 < /workspace/work/fix.diff",
-    "dd if=/workspace/work/a.bin of=/workspace/outputs/b.bin",
+    "echo hi >> /workspace/outputs/a.html", "echo hi 1> /workspace/outputs/a.html", "cmd &> /workspace/work/out.log",
+    "sed -i 's/foo/bar/g' /workspace/outputs/a.html", "sed --in-place 's/foo/bar/g' /workspace/outputs/a.html",
+    "perl -pi -e 's/foo/bar/g' /workspace/outputs/a.html", "echo hi | tee /workspace/outputs/a.html",
+    "cp /workspace/work/a.html /workspace/outputs/a.html", "mv /workspace/work/a.html /workspace/outputs/a.html",
+    "patch -p1 < /workspace/work/fix.diff", "dd if=/workspace/work/a.bin of=/workspace/outputs/b.bin",
     'node -e \'const fs = require("fs"); fs.writeFileSync("/workspace/outputs/a.html", html);\'',
     'node -e \'require("fs/promises").writeFile("/workspace/outputs/a.html", "x")\'',
     "python3 -c \"open('/workspace/outputs/a.html', 'w').write('x')\"",
+    'python3 -c "open(\\"/workspace/outputs/a.html\\", \\"w\\").write(\'x\')"',
     "python3 -c \"open('/workspace/outputs/a.html', 'r+').write('x')\"",
     "python3 -c \"Path('/workspace/outputs/a.html').write_text('x')\"",
     "python3 -c \"Path('/workspace/outputs/a.bin').write_bytes(b'x')\"",
     "python3 - << 'EOF'\nwith open('/workspace/outputs/a.html', mode='w') as f:\n    f.write('ok')\nEOF",
     "python3 -c \"doc.save('/workspace/outputs/a.docx')\"",
+    "python3 -c \"import matplotlib.pyplot as plt; plt.savefig('/workspace/outputs/c.png')\"",
     "python3 -c \"df.to_excel('/workspace/outputs/a.xlsx')\"",
-    "python3 -c \"df.to_csv('/workspace/outputs/a.csv')\"",
-    "python3 -c \"df.to_html('/workspace/outputs/a.html')\"",
+    "python3 -c \"df.to_csv('/workspace/outputs/a.csv')\"", "python3 -c \"df.to_html('/workspace/outputs/a.html')\"",
 ]
 _BASH_WRITE_FALSE = [
-    "pdftoppm -r 90 -png -f 2 -l 2 a.pdf p",
-    "soffice --headless --convert-to pdf --outdir /workspace/work a.docx",
-    "node /workspace/attachments/tool.mjs shot pg2 2>/dev/null",
-    'ls -la /workspace/outputs 2>/dev/null || echo "not exist"',
-    'cat /workspace/work/a.html 2>&1 | grep "<div>"',
-    'python3 -c "for x in range(10): print(x > 5)"',
+    "pdftoppm -r 90 -png -f 2 -l 2 a.pdf p", "soffice --headless --convert-to pdf --outdir /workspace/work a.docx",
+    "node /workspace/attachments/tool.mjs shot pg2 2>/dev/null", 'ls -la /workspace/outputs 2>/dev/null || echo "not exist"',
+    'cat /workspace/work/a.html 2>&1 | grep "<div>"', 'python3 -c "for x in range(10): print(x > 5)"',
     'node -e "const arr = [1, 2]; console.log(arr.filter(x => x > 1))"',
     "python3 -c \"open('/workspace/work/a.html', 'r').read()\"",
+    'python3 -c "open(\\"/workspace/work/a.html\\", \\"r\\").read()"',
     "python3 - << 'EOF'\nif 5 > 3:\n    print('ok')\nEOF",
-    "echo hi > /dev/null",
-    "echo hi >> /dev/null",
-    "echo hi 1>&2",
-    "cmd >&2",
-    "cmd 2> /workspace/work/err.log",
-    "echo hi | tee /dev/null",
-    "echo hi | tee /dev/null 2>/dev/null",
-    "sed -n '1,10p' /workspace/work/a.html",
-    "dd if=/workspace/work/a.bin of=/dev/null",
-    "grep cp /workspace/work/a.html",
-    "",
+    "echo hi > /dev/null", "echo hi >> /dev/null", "echo hi 1>&2", "cmd >&2",
+    "cmd 2> /workspace/work/err.log", "echo hi | tee /dev/null", "echo hi | tee /dev/null 2>/dev/null",
+    "sed -n '1,10p' /workspace/work/a.html", "dd if=/workspace/work/a.bin of=/dev/null",
+    "grep cp /workspace/work/a.html", 'grep -n "doc.save(" /workspace/work/build.py',
+    'grep -n "writeFileSync(" /workspace/work/gen.js', 'python3 /workspace/work/check.py --pattern "doc.save("',
+    'grep -n "doc.save(" /workspace/work/build.py && python3 -c "print(1)"', "",
 ]
 
 
@@ -316,13 +304,12 @@ def test_bash_writes_file_matches_python_and_look_cap_ts() -> None:
     from pico_orchestrator.true_pi.runner import LOOK_CAP_TEXT
 
     cases = [(c, True) for c in _BASH_WRITE_TRUE] + [(c, False) for c in _BASH_WRITE_FALSE]
-    cmds = [c for c, _ in cases]
     for cmd, want in cases:
         assert bash_writes_file(cmd) is want, f"python mismatch for {cmd!r}"
     ts = Path(look_cap_extension_path()).read_text(encoding="utf-8")
     js = re.sub(r"^import type [^\n]+\n", "", ts, flags=re.MULTILINE)
     js = re.sub(r"\s+as\s+Record<string,\s*unknown>", "", js).replace("new Set<string>()", "new Set()")
-    js = re.sub(r":\s*(?:ExtensionAPI|Record<string,\s*unknown>|string\[\]|\[string,\s*boolean\]\[\]|string|boolean|number)", "", js)
+    js = re.sub(r":\s*(?:ExtensionAPI|Record<string,\s*unknown>|\[string,\s*string\[\]\]|\[string,\s*boolean,\s*number\]\[\]|string\[\]|string|boolean|number)", "", js)
     js_url = "data:text/javascript;base64," + base64.b64encode(js.encode("utf-8")).decode("ascii")
     driver = (
         f"import ext, {{ bashWritesFile }} from {json.dumps(js_url)};\n"
@@ -333,17 +320,13 @@ def test_bash_writes_file_matches_python_and_look_cap_ts() -> None:
         "process.stdout.write(JSON.stringify({ out: cmds.map(bashWritesFile), capped }));\n"
     )
     seq = [
-        ["r1", "read", {"path": "/workspace/work/look/p-1.png"}],
-        ["b0", "bash", {"command": _BASH_WRITE_FALSE[1]}],
-        ["b0b", "bash", {}],
-        ["r2", "read", {"path": "/workspace/work/look/p-2.png"}],
-        ["b1", "bash", {"command": _BASH_WRITE_TRUE[0]}],
-        ["r3", "read", {"path": "/workspace/work/look/p-3.png"}],
-        ["b2", "bash", {"command": _BASH_WRITE_TRUE[12]}],
-        ["r4", "read", {"path": "/workspace/work/look/p-4.png"}],
+        ["r1", "read", {"path": "/workspace/work/look/p-1.png"}], ["b0", "bash", {"command": _BASH_WRITE_FALSE[1]}],
+        ["b0b", "bash", {}], ["r2", "read", {"path": "/workspace/work/look/p-2.png"}],
+        ["b1", "bash", {"command": _BASH_WRITE_TRUE[0]}], ["r3", "read", {"path": "/workspace/work/look/p-3.png"}],
+        ["b2", "bash", {"command": _BASH_WRITE_TRUE[12]}], ["r4", "read", {"path": "/workspace/work/look/p-4.png"}],
         ["att", "read", {"path": "/workspace/attachments/note.jpg"}],
     ]
-    data = json.loads(subprocess.run(["node", "--input-type=module", "-e", driver], input=json.dumps({"cmds": cmds, "seq": seq}), text=True, capture_output=True, check=True).stdout)
+    data = json.loads(subprocess.run(["node", "--input-type=module", "-e", driver], input=json.dumps({"cmds": [c for c, _ in cases], "seq": seq}), text=True, capture_output=True, check=True).stdout)
     for (cmd, want), ts_got in zip(cases, data["out"], strict=True):
         assert ts_got is want, f"ts mismatch for {cmd!r}: got={ts_got}"
     state = EventMapState()
@@ -359,14 +342,10 @@ async def test_steers_once_when_bash_writes_hit_third_round(monkeypatch: pytest.
 
     transport = FakeTransport(
         scripted=_script(
-            _call("b1", "bash", {"command": _BASH_WRITE_TRUE[0]}),
-            _call("r1", "read", {"path": "/workspace/work/look/p-1.png"}),
-            _call("b_ro", "bash", {"command": _BASH_WRITE_FALSE[2]}),
-            _call("r2", "read", {"path": "/workspace/work/look/p-2.png"}),
-            _call("b2", "bash", {"command": _BASH_WRITE_TRUE[12]}),
-            _call("r3", "read", {"path": "/workspace/work/look/p-3.png"}),
-            _call("b3", "bash", {"command": _BASH_WRITE_TRUE[4]}),
-            _call("r4", "read", {"path": "/workspace/work/look/p-4.png"}),
+            _call("b1", "bash", {"command": _BASH_WRITE_TRUE[0]}), _call("r1", "read", {"path": "/workspace/work/look/p-1.png"}),
+            _call("b_ro", "bash", {"command": _BASH_WRITE_FALSE[2]}), _call("r2", "read", {"path": "/workspace/work/look/p-2.png"}),
+            _call("b2", "bash", {"command": _BASH_WRITE_TRUE[12]}), _call("r3", "read", {"path": "/workspace/work/look/p-3.png"}),
+            _call("b3", "bash", {"command": _BASH_WRITE_TRUE[4]}), _call("r4", "read", {"path": "/workspace/work/look/p-4.png"}),
         )
     )
     events = await _run(monkeypatch, transport)
