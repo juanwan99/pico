@@ -667,7 +667,13 @@ async function checkRenderedMessages(page, previous, messages, statusFor, id) {
   if (statusFor && rendered.some(messageId => !target.has(messageId))) {
     const { active, resumeState } = await statusFor(id);
     if (active && resumeState) {
-      target.add(resumeState.userMessage?.messageId);
+      const userId = resumeState.userMessage?.messageId;
+      if (userId) {
+        target.add(userId);
+        // The resumed client can keep the optimistic `${userId}_` placeholder
+        // until the server's response id sync replaces it.
+        target.add(`${userId}_`);
+      }
       target.add(resumeState.responseMessageId);
     }
   }
