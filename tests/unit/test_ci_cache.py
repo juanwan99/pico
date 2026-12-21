@@ -5,6 +5,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -31,7 +32,7 @@ def _run(*args: str, repo: Path = ROOT, env: dict[str, str] | None = None) -> su
 
 def _fake_repo(base: Path) -> Path:
     base.mkdir(parents=True, exist_ok=True)
-    (base / "requirements.txt").write_text("fastapi>=0.115,<1\n", encoding="utf-8")
+    (base / "requirements.txt").write_text("# api\n\nfastapi[all]>=0.115,<1 ; python_version > '3' # x\n", encoding="utf-8")
     (base / "requirements-dev.txt").write_text("-r requirements.txt\nruff==0.16.1 # lint\n", encoding="utf-8")
     pi_cfg = base / "services/orchestrator/pico_orchestrator/true_pi/config.py"
     pi_cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -98,6 +99,9 @@ def _fake_librechat_nm(lc: Path, *, jest_ver: str = "30.2.0", jest_rc: int = 0, 
     link.symlink_to("../../packages/api")
     for sub in ("api", "client"):
         (lc / sub / "node_modules/x").mkdir(parents=True, exist_ok=True)
+    for k in ("node_modules/jest", "node_modules/vite", "api/node_modules/dep-a", "client/node_modules/dep-b"):
+        (lc / k).mkdir(parents=True, exist_ok=True)
+        (lc / k / "package.json").write_text("{}", encoding="utf-8")
     _mk_bin(nm / ".bin/jest", f"echo {jest_ver}; exit {jest_rc}")
     _mk_bin(nm / ".bin/vite", f"echo 8.1.6; exit {vite_rc}")
     _mk_bin(nm / ".bin/playwright", "echo 1.56.1")
@@ -112,7 +116,8 @@ def _fake_pw(root: Path, rev: str, *, shell_name: str = "headless_shell", rc: in
     _mk_bin(root / f"chromium_headless_shell-{rev}/chrome-linux/{shell_name}", f"echo Shell; exit {rc}")
 
 
-def _fake_venv(root: Path, *, pip_check_rc: int = 0) -> Path:
+def _fake_venv(root: Path, *, pip_check_rc: int = 0, ruff_out: str = "ruff 0.16.1",
+               dists: tuple[tuple[str, str], ...] = (("fastapi", "0.115.0"), ("ruff", "0.16.1"))) -> Path:
     (root / "bin").mkdir(parents=True, exist_ok=True)
     exe = os.path.realpath(sys.executable)
     for n in ("python", "python3"):
@@ -123,7 +128,10 @@ def _fake_venv(root: Path, *, pip_check_rc: int = 0) -> Path:
     (sp / "pip").mkdir(exist_ok=True)
     (sp / "pip" / "__init__.py").write_text("", encoding="utf-8")
     (sp / "pip" / "__main__.py").write_text(f"import sys\nsys.exit({pip_check_rc})\n", encoding="utf-8")
-    for name, out in (("ruff", "ruff 0.16.1"), ("pytest", "pytest 8.4.2")):
+    for name, ver in dists:
+        (sp / f"{name}-{ver}.dist-info").mkdir()
+        (sp / f"{name}-{ver}.dist-info/METADATA").write_text(f"Metadata-Version: 2.1\nName: {name}\nVersion: {ver}\n", encoding="utf-8")
+    for name, out in (("ruff", ruff_out), ("pytest", "pytest 8.4.2")):
         p = root / "bin" / name
         p.write_text(f"#!/usr/bin/env bash\necho '{out}'\n", encoding="utf-8")
         p.chmod(0o755)
@@ -144,6 +152,46 @@ def test_env_key_tracks_lockfiles_epoch_and_rejects_missing(tmp_path: Path) -> N
     (repo / "requirements.txt").write_text("fastapi>=0.116,<1\n", encoding="utf-8")
     assert json.loads(_run("env-key", "--kind", "python", repo=repo, env=e1).stdout)["key"] != spec["key"]
     assert _run("env-key", "--kind", "python", repo=tmp_path / "empty").returncode != 0
+
+
+def test_restore_keys_pr_reuses_older_main_cache_until_lock_changes(tmp_path: Path) -> None:
+    repo, out = _fake_repo(tmp_path / "repo"), tmp_path / "gh.out"
+
+    def keys(ref: str, day: str = "2026-12-21") -> tuple[dict[str, str], list[str]]:
+        out.write_text("", encoding="utf-8")
+        p = _run("env-key", "--kind", "python", "--ref", ref, "--github-output", str(out), repo=repo, env={**os.environ, "PICO_CI_CACHE_EPOCH": day})
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout), re.search(r"^restore_keys<<EOF\n(.*?)\nEOF$", out.read_text("utf-8"), re.DOTALL | re.MULTILINE).group(1).split("\n")
+
+    (main, main_keys), (_, pr_keys) = keys("refs/heads/main"), keys("refs/pull/1932/merge")
+    assert main_keys == [f"{main['key']}-"]  # main misses daily, so the scheduled run refreshes the shared cache.
+    assert pr_keys == [*main_keys, main["fallback_prefix"]] and f"{main['fallback_prefix']}2026-12-21" == main["key"]
+    # Before main's daily run, a PR still matches yesterday's main cache; main itself does not.
+    saved_yesterday = f"{keys('refs/heads/main', '2026-12-20')[0]['key']}-1-1"
+    assert saved_yesterday.startswith(pr_keys[1]) and not saved_yesterday.startswith(main_keys[0])
+    # Any lockfile change misses every older cache.
+    (repo / "requirements.txt").write_text("fastapi>=0.116,<1\n", encoding="utf-8")
+    assert not any(saved_yesterday.startswith(k) for k in keys("refs/pull/1932/merge")[1])
+
+
+def test_unreadable_cache_dir_is_wiped_and_reinstalled(tmp_path: Path, monkeypatch) -> None:
+    mod, repo = _load_mod(), _fake_repo(tmp_path / "repo")
+    monkeypatch.setenv("GITHUB_ENV", str(tmp_path / "env"))
+    monkeypatch.setattr(mod, "_install", lambda _k, root, _r: _fake_pi(root))
+    for label, rel in (("nested", "node_modules/bad"), ("root", ".")):
+        pi, out = tmp_path / label, tmp_path / f"{label}.out"
+        _fake_pi(pi)
+        (pi / "node_modules/bad/deep").mkdir(parents=True)
+        (pi / "node_modules/bad/deep/f").write_text("x", encoding="utf-8")
+        try:
+            for d in (pi / "node_modules/bad/deep", pi / rel):
+                d.chmod(0o000)
+            p = _run("verify", "--kind", "pi", "--root", str(pi), repo=repo)
+            assert p.returncode == 1 and "cache-verify FAIL [pi]: unreadable cache entry: " in p.stderr, p.stderr
+            assert mod._ensure("pi", pi, repo, str(out)) == 0 and out.read_text("utf-8") == "installed=true\n"
+            assert not (pi / "node_modules/bad").exists()
+        finally:  # Let pytest remove tmp_path even when an assertion failed.
+            subprocess.run(["chmod", "-R", "u+rwX", str(pi)], check=True)
 
 
 def test_verify_and_ensure_without_meta_or_hardcoded_imports(tmp_path: Path, monkeypatch) -> None:
@@ -182,6 +230,52 @@ def test_verify_and_ensure_without_meta_or_hardcoded_imports(tmp_path: Path, mon
     broken = tmp_path / "broken-venv"
     (broken / "junk").mkdir(parents=True)
     assert _run("ensure", "--kind", "python", "--root", str(broken), repo=repo, env={**env, "PIP_NO_INDEX": "1"}).returncode != 0
+
+
+def test_python_probe_requires_declared_deps_tools_and_pins(tmp_path: Path, monkeypatch) -> None:
+    mod, repo = _load_mod(), _fake_repo(tmp_path / "repo")
+    reqs = mod._req_specs(ROOT / "requirements-dev.txt")
+    assert {"fastapi", "ruff", "uvicorn", "pyjwt", "sqlalchemy", "pytest", "pytest-xdist", "playwright", "pypdfium2"} <= set(reqs) and all(reqs.values())
+    assert mod._req_specs(repo / "requirements-dev.txt") == {"fastapi": [(">=", "0.115"), ("<", "1")], "ruff": [("==", "0.16.1")]}
+    # Real empty venv: pip check passes but nothing declared is installed -> fail, ensure wipes and reinstalls.
+    empty, out = tmp_path / "empty-venv", tmp_path / "out"
+    subprocess.run([sys.executable, "-m", "venv", str(empty)], check=True)
+    assert _run("verify", "--kind", "python", "--root", str(empty), repo=repo).returncode == 1
+    monkeypatch.setattr(mod, "_install_python", lambda root, _repo: _fake_venv(root))
+    for k in ("GITHUB_PATH", "GITHUB_ENV"):
+        monkeypatch.setenv(k, str(tmp_path / k))
+    assert mod._ensure("python", empty, repo, str(out)) == 0 and "installed=true\n" in out.read_text("utf-8")
+    ok = tmp_path / "ok-normalized"
+    _fake_venv(ok, dists=(("FastAPI", "0.120.0"), ("ruff", "0.16.1")))
+    assert _run("verify", "--kind", "python", "--root", str(ok), repo=repo).returncode == 0
+    for label, kw, drop in (("no-ruff", {}, "bin/ruff"), ("no-pytest", {}, "bin/pytest"),
+                            ("no-fastapi", {"dists": (("ruff", "0.16.1"),)}, None),
+                            ("fastapi-1.0", {"dists": (("fastapi", "1.0.0"), ("ruff", "0.16.1"))}, None),
+                            ("ruff-bin-0.15", {"ruff_out": "ruff 0.15.0"}, None),
+                            ("ruff-dist-0.15", {"dists": (("fastapi", "0.115.0"), ("ruff", "0.15.0"))}, None)):
+        _fake_venv(tmp_path / label, **kw)
+        if drop:
+            (tmp_path / label / drop).unlink()
+        assert _run("verify", "--kind", "python", "--root", str(tmp_path / label), repo=repo).returncode == 1, label
+
+
+def test_cache_subtree_taint_without_false_positives(tmp_path: Path) -> None:
+    mod, repo = _load_mod(), _fake_repo(tmp_path / "repo")
+    venv, lc, pi, pw = tmp_path / "venv", repo / "apps/librechat", tmp_path / "pi", tmp_path / "pw"
+    sp = _fake_venv(venv)
+    for rel in ("certifi/cacert.pem", "pkg/__pycache__/m.cpython-312.pyc", "pkg/.env.example"):
+        (sp / rel).parent.mkdir(parents=True, exist_ok=True)
+        (sp / rel).write_text("x", encoding="utf-8")
+    _fake_librechat_nm(lc), _fake_pi(pi), _fake_pw(pw, "1194")
+    for kind, root, rel in (("python", venv, "lib/.env"), ("python", venv, "lib/x/.env.local"),
+                            ("librechat-npm", lc, "api/node_modules/x/.env"), ("pi", pi, "node_modules/.env"),
+                            ("pi", pi, "node_modules/a/id_rsa"), ("pi", pi, "node_modules/a/s.sqlite"),
+                            ("playwright-librechat", pw, "chromium-1194/storageState.json")):
+        assert mod._verify(kind, root, repo, False) == 0, kind
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text("x", encoding="utf-8")
+        assert _run("verify", "--kind", kind, "--root", str(root), repo=repo).returncode == 1, rel
+        (root / rel).unlink()
 
 
 def test_pi_and_playwright_caches(tmp_path: Path, monkeypatch) -> None:
@@ -263,6 +357,10 @@ def test_librechat_npm_cache(tmp_path: Path, monkeypatch) -> None:
     assert _run("env-key", "--kind", "librechat-npm", repo=tmp_path / "empty").returncode != 0
     _fake_librechat_nm(lc)
     assert mod._verify("librechat-npm", lc, repo, False) == 0
+    # Package recorded in .package-lock.json but missing on disk must fail verify.
+    shutil.rmtree(lc / "api/node_modules/dep-a")
+    assert _run("verify", "--kind", "librechat-npm", "--root", str(lc), repo=repo).returncode == 1
+    _fake_librechat_nm(lc)
     # Missing required nested package in .package-lock.json must fail verify.
     nm_lock_p = lc / "node_modules/.package-lock.json"
     nm_data = json.loads(nm_lock_p.read_text("utf-8"))
@@ -308,10 +406,13 @@ def test_ci_workflow_action_and_paths_contract() -> None:
     paths_res = json.loads(subprocess.run([sys.executable, str(ROOT / "scripts/ci-paths.py"), "--event", "pull_request", "--repo", str(ROOT), "--from-stdin"], input="M\tapps/librechat/package-lock.json\n", capture_output=True, text=True, check=True).stdout)
     assert paths_res["python"] is True
     assert "uses: actions/cache@v4" not in yml
-    for tok in ("scripts/ci-cache.py env-key", "actions/cache/restore@v4", "restore-keys:", "scripts/ci-cache.py ensure", "inputs.root || inputs.path", "actions/cache/save@v4", "${{ github.run_id }}-${{ github.run_attempt }}", "working-directory: ${{ github.workspace }}"):
+    for tok in ("scripts/ci-cache.py env-key", "actions/cache/restore@v4", '--ref "${{ github.ref }}"', "restore-keys: ${{ steps.key.outputs.restore_keys }}", "scripts/ci-cache.py ensure", "inputs.root || inputs.path", "actions/cache/save@v4", "${{ github.run_id }}-${{ github.run_attempt }}", "working-directory: ${{ github.workspace }}"):
         assert tok in act, tok
     # Corrupt cache hit that fell back to fresh install must still save under a fresh generation key.
     assert "cache-hit != 'true'" not in act
+    # Only main writes the shared cache; one key per run (no per-job duplicates).
+    assert "if: steps.ensure.outputs.installed == 'true' && github.ref == 'refs/heads/main'" in act
+    assert "github.job" not in act and act.count("key: ${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}") == 2
     for rel in ("M\tscripts/ci-cache.py\n", "M\t.github/actions/ci-cache/action.yml\n"):
         assert all(json.loads(subprocess.check_output([sys.executable, str(ROOT / "scripts/ci-paths.py"), "--from-stdin"], input=rel, cwd=ROOT, text=True)).values()), rel
 
@@ -322,7 +423,7 @@ def _run_parallel(spec: object, repo: Path) -> subprocess.CompletedProcess[str]:
 
 def test_run_parallel_isolation_failure_and_workflow_spec(tmp_path: Path, monkeypatch) -> None:
     repo = tmp_path / "repo"
-    for d in ("dir_a", "dir_b", "dir_c"):
+    for d in ("dir_a", "dir_b", "dir_c", "dir_a/sub"):
         (repo / d).mkdir(parents=True)
     a_rdy, b_rdy = tmp_path / "a.ready", tmp_path / "b.ready"
     barrier = (
@@ -373,9 +474,13 @@ def test_run_parallel_isolation_failure_and_workflow_spec(tmp_path: Path, monkey
         pass
 
     coll = _run_parallel([{"name": "l1", "cwd": "dir_a", "steps": [{"name": "s1", "cmd": [sys.executable, "-c", f"open({str(hit)!r},'w').write('1')"]}]}, {"name": "l2", "cwd": "dir_a", "steps": [{"name": "s2", "cmd": [sys.executable, "-c", f"open({str(hit)!r},'w').write('2')"]}]}], repo)
-    assert coll.returncode != 0 and "cwd conflict" in coll.stderr and not hit.exists()
-    for bad in ("[]", "{bad", [{"name": "empty", "cwd": "dir_a", "steps": []}], [{"name": "miss", "cwd": "no_such_dir", "steps": [{"name": "s", "cmd": ["true"]}]}], [{"name": "nobin", "cwd": "dir_a", "steps": [{"name": "s", "cmd": ["__no_such_pico_ci_bin__"]}]}]):
+    assert coll.returncode == 1 and "cwd conflict" in coll.stderr and not hit.exists()
+    # Only identical cwds conflict; layered parent/child cwds (apps/librechat vs its client/api) are allowed.
+    nested = _run_parallel([{"name": "p", "cwd": "dir_a", "steps": [{"name": "s1", "cmd": ["true"]}]}, {"name": "c", "cwd": "dir_a/sub", "steps": [{"name": "s2", "cmd": ["true"]}]}], repo)
+    assert nested.returncode == 0, nested.stderr
+    for bad in ("[]", "{bad", [{"name": "empty", "cwd": "dir_a", "steps": []}], [{"name": "miss", "cwd": "no_such_dir", "steps": [{"name": "s", "cmd": ["true"]}]}]):
         assert _run_parallel(bad, repo).returncode != 0
+    assert _run_parallel([{"name": "nobin", "cwd": "dir_a", "steps": [{"name": "s", "cmd": ["__no_such_pico_ci_bin__"]}]}], repo).returncode == 127
 
     yml = (ROOT / ".github/workflows/ci.yml").read_text("utf-8")
     assert _load_mod(ROOT / "scripts/accept-precheck.py").required_ci_entries(yml) == ({"pico-ux-plus-attach", "pico-ux-composer-type-icon", "pico-ux-visual-chat"}, {"p-workbench-continue-local.mjs"})
