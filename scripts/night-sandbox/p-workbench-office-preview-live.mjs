@@ -1,12 +1,20 @@
 #!/usr/bin/env node
 /**
- * #1901 · Office 预览截断提示夹具与 iframe 断言（PPT 超 24 页、XLSX 超 40 行/16 列与多工作表及反例）。
- * 现网浏览器执行流与每日清单登记见步 2 PR。
+ * #1901 · Office 预览截断提示（PPT 超 24 页、XLSX 超 40 行/16 列与多工作表及反例）。
+ * 演练号建纯文本会话，经输入区上传真 OOXML 写入账本；仅改写消息正文列表以便点开原件链接，
+ * 产物账本与 /content?preview=1 走现网真预览并核对右栏 artifact-office-iframe。结束删上传与会话。
  */
 import assert from 'node:assert/strict';
 import { realpathSync } from 'node:fs';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateRawSync } from 'node:zlib';
+import zh from '../../apps/librechat/client/src/locales/zh-Hans/translation.json' with { type: 'json' };
+import { createAuthSync, sendPrompt, shot } from './lib.mjs';
+import { removeUploads, trackUploads } from './p-workbench-composer-live.mjs';
+import {
+  checkRemoval, deleteCreated, runChecks, runLive, successfulSubmission,
+} from './p-workbench-ui-live.mjs';
 
 const MIME_PPTX = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
 const MIME_XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
@@ -145,7 +153,134 @@ export async function assertPreviewFrame(frame, rawHtml, expect) {
   for (const needle of expect.exclude) assert.ok(!text.includes(needle), `unexpected: ${needle}`);
 }
 
+export async function checkOfficePreview(page, base, token, capture, errors) {
+  const filesUrl = base + '/api/files';
+  const initial = 'Bearer ' + token;
+  const headers = { authorization: initial };
+  const auth = createAuthSync(page, base, headers);
+  const created = new Set();
+  const uploads = new Map();
+  const byKey = key => fixtures.find(item => item.key === key);
+  const panel = page.getByTestId('result-panel');
+  const preview = panel.getByTestId('artifact-pane-preview');
+  const buttonFor = name => page.locator('.agent-turn .message-content button[data-testid="pico-artifact-file-link"]')
+    .filter({ hasText: name }).first();
+  let convoId, byName, msgRoute;
+  await trackUploads(page, filesUrl, uploads);
+
+  async function uploadFixture(item) {
+    const [request] = await Promise.all([
+      page.waitForRequest(req => req.url() === filesUrl && req.method() === 'POST'),
+      page.waitForEvent('filechooser').then(ch => ch.setFiles({ name: item.name, mimeType: item.mime, buffer: item.build() })),
+      page.getByTestId('composer-plus').click(),
+    ]);
+    assert.ok((await request.response())?.ok());
+    const entry = uploads.get(request);
+    assert.equal(entry.form.get('conversationId'), convoId);
+    const ct = entry.response.headers()['content-type'] || '';
+    const body = ct.startsWith('text/event-stream')
+      ? JSON.parse((await entry.response.text()).match(/^event:data\nid:.*\ndata:(.+)$/m)[1])
+      : await entry.response.json();
+    entry.fileId = body.file_id;
+    const chip = page.getByTestId('composer-attached-file').and(page.locator(`[data-filename="${item.name}"]`));
+    await chip.waitFor();
+    await chip.locator('.spinner, circle[stroke-dashoffset]').waitFor({ state: 'hidden' });
+    const [removed] = await Promise.all([
+      page.waitForResponse(res => res.url() === filesUrl && res.request().method() === 'DELETE'),
+      chip.getByRole('button', { name: zh.com_ui_attach_remove }).click(),
+    ]);
+    await checkRemoval(entry.fileId, removed);
+    await chip.waitFor({ state: 'detached' });
+  }
+
+  async function openAndAssert(item, row, shotName) {
+    assert.ok(byName, 'setup failed');
+    row.step = item.key;
+    if (await preview.isVisible()) {
+      await preview.getByRole('button', { name: copy.closePreview }).click();
+      await preview.waitFor({ state: 'hidden' });
+    }
+    const artifact = byName.get(item.name);
+    assert.ok(artifact, item.name);
+    const previewUrl = base + '/api/pico/v1/artifacts/' + encodeURIComponent(artifact.id) + '/content?preview=1';
+    const [response] = await Promise.all([
+      page.waitForResponse(res => res.url() === previewUrl),
+      buttonFor(item.name).click(),
+    ]);
+    assert.equal(response.status(), 200);
+    assert.equal(response.headers()['x-pico-preview'], 'office-content-box');
+    const rawHtml = await response.text();
+    await panel.waitFor();
+    await preview.locator('p').first().getByText(item.name, { exact: true }).waitFor();
+    assert.equal(await preview.getAttribute('data-kind'), 'office');
+    const iframe = preview.getByTestId('artifact-office-iframe');
+    await iframe.waitFor();
+    const frame = iframe.contentFrame();
+    await frame.locator('.stage').waitFor();
+    await assertPreviewFrame(frame, rawHtml, item.expect);
+    if (shotName) await capture(shotName);
+  }
+
+  return runChecks({
+    async setup(row) {
+      row.step = 'chat';
+      await page.locator('#pico-wb-home-input').waitFor();
+      convoId = await successfulSubmission(page, () => sendPrompt(page, '请只用纯文本回复一句“收到”，不要生成文件。'), created);
+      await page.waitForURL(base + '/c/' + convoId);
+      await page.getByTestId('task-run-bar').getByText(/^已完成/).waitFor({ timeout: 180_000 });
+      await page.getByTestId('stop-generation-button').waitFor({ state: 'hidden' });
+      for (const item of fixtures) { row.step = 'upload-' + item.key; await uploadFixture(item); }
+      row.step = 'ledger';
+      await auth.waitForIdle();
+      const res = await page.request.get(base + '/api/pico/v1/artifacts?conversation_id=' + encodeURIComponent(convoId), { headers });
+      assert.ok(res.ok());
+      byName = new Map();
+      for (const a of (await res.json()).artifacts) {
+        if (!['kb_text', 'edu_excerpt'].includes(a.kind) && !byName.has(a.title)) byName.set(a.title, a);
+      }
+      for (const item of fixtures) assert.ok(byName.has(item.name), item.name);
+      row.step = 'links';
+      const replyText = fixtures.map(item => `- **${item.name}**`).join('\n');
+      const match = url => url.origin === base && url.pathname === '/api/messages/' + convoId;
+      const handle = async route => {
+        if (route.request().method() !== 'GET') return route.fallback();
+        const reqHeaders = { ...route.request().headers() };
+        delete reqHeaders['if-none-match'];
+        delete reqHeaders['if-modified-since'];
+        const real = await route.fetch({ headers: reqHeaders });
+        if (!real.ok()) return route.fulfill({ response: real });
+        const messages = await real.json();
+        const idx = messages.findLastIndex(m => !m.isCreatedByUser);
+        assert.ok(idx >= 0);
+        await route.fulfill({ status: real.status(), json: messages.with(idx, {
+          ...messages[idx], text: replyText, content: [{ type: 'text', text: replyText }],
+        }) });
+      };
+      await page.route(match, handle);
+      msgRoute = () => page.unroute(match, handle);
+      await page.reload({ waitUntil: 'domcontentloaded' });
+      for (const item of fixtures) await buttonFor(item.name).waitFor();
+    },
+    pptxTruncation: async row => { await openAndAssert(byKey('ppt25'), row, 'pptx-25.png'); await openAndAssert(byKey('ppt24'), row); },
+    xlsxBoundaries: async row => { for (const k of ['xls40x16', 'xlsTrailEmpty', 'xlsEmpty']) await openAndAssert(byKey(k), row); },
+    xlsxTruncationAndSheets: async row => {
+      await openAndAssert(byKey('xls17Cols'), row);
+      await openAndAssert(byKey('xls41Rows3Sheets'), row, 'xlsx-41r3s.png');
+      await openAndAssert(byKey('xls2Sheets'), row);
+    },
+  }, capture, async () => {
+    try {
+      await msgRoute?.();
+      await page.unroute(filesUrl);
+      if (created.size || uploads.size) await auth.refreshHeaders(initial);
+      await removeUploads(page, filesUrl, headers.authorization, uploads);
+    } finally {
+      try { await deleteCreated(page.request, base, headers, created); } finally { auth.dispose(); }
+    }
+  }, errors);
+}
+
 if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
-  console.error('p-workbench-office-preview-live: 现网浏览器执行流将在 #1901 步 2 PR 合入，当前仅导出夹具与 iframe 断言');
-  process.exitCode = 1;
+  runLive(page => page.setDefaultTimeout(120_000), (page, base, out, token, errors) =>
+    checkOfficePreview(page, base, token, filename => shot(page, path.join(out, filename), { allowSmall: true }), errors));
 }
