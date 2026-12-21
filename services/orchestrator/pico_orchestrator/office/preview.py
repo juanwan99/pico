@@ -11,6 +11,7 @@ import hashlib
 import html
 import io
 from collections.abc import Callable, Iterator
+from itertools import zip_longest
 from typing import Any
 
 from pico_orchestrator.artifact_types import is_valid_ooxml_package
@@ -406,25 +407,47 @@ def _shape_html(shape: Any) -> str:
     return "<br>".join(lines)
 
 
+def _cell_nonempty(cell: Any) -> bool:
+    return cell is not None and str(cell).strip() != ""
+
+
 def _xlsx_html(raw: bytes) -> str:
     from openpyxl import load_workbook
 
     wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    wb_raw = None
     try:
+        wb_raw = load_workbook(io.BytesIO(raw), read_only=True, data_only=False)
         sheet_count = len(wb.sheetnames)
         sheet = wb.active
+        raw_sheet = wb_raw[sheet.title]
         rows: list[list[str]] = []
         truncated = False
-        for i, row in enumerate(sheet.iter_rows(values_only=True)):
+        for i, (row, raw_row) in enumerate(
+            zip_longest(
+                sheet.iter_rows(values_only=True),
+                raw_sheet.iter_rows(values_only=True),
+                fillvalue=(),
+            )
+        ):
             if i >= _MAX_XLSX_ROWS:
-                truncated = True
-                break
-            if len(row) > _MAX_XLSX_COLS and any(
-                c is not None and str(c).strip() != "" for c in row[_MAX_XLSX_COLS:]
+                if (
+                    truncated
+                    or any(_cell_nonempty(c) for c in row)
+                    or any(_cell_nonempty(c) for c in raw_row)
+                ):
+                    truncated = True
+                    break
+                continue
+            if not truncated and (
+                any(_cell_nonempty(c) for c in row[_MAX_XLSX_COLS:])
+                or any(_cell_nonempty(c) for c in raw_row[_MAX_XLSX_COLS:])
             ):
                 truncated = True
             rows.append(["" if c is None else str(c) for c in row[:_MAX_XLSX_COLS]])
     finally:
+        if wb_raw is not None:
+            wb_raw.close()
         wb.close()
     body = _html_table(rows) if rows else "<p>空表</p>"
     notes: list[str] = []

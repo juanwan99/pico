@@ -177,3 +177,50 @@ def test_xlsx_preview_truncation_and_multisheet_notices():
     assert "本文件共 3 张表，这里只显示当前一张" in html_multi
     assert "只显示前 40 行、16 列，完整内容请下载" in html_multi
     assert "<script" not in html_multi.lower()
+
+
+def test_xlsx_preview_formula_and_styled_empty_rows():
+    from openpyxl import Workbook
+    from openpyxl.styles import Border, Side
+
+    thin = Side(style="thin")
+
+    # 40 rows of data + styled empty rows 41..45 must NOT report truncation.
+    wb_styled = Workbook()
+    ws_styled = wb_styled.active
+    for r in range(40):
+        ws_styled.append([f"r{r}c{c}" for c in range(16)])
+    for r in range(41, 46):
+        ws_styled.cell(row=r, column=1).border = Border(left=thin)
+    buf = io.BytesIO()
+    wb_styled.save(buf)
+    html_styled = preview_office_html(buf.getvalue(), ".xlsx")
+    assert "只显示前 40 行、16 列，完整内容请下载" not in html_styled
+
+    # Styled empty row 41 followed by real data on row 42 MUST report truncation.
+    ws_styled.cell(row=42, column=1, value="row-42")
+    buf2 = io.BytesIO()
+    wb_styled.save(buf2)
+    html_row42 = preview_office_html(buf2.getvalue(), ".xlsx")
+    assert "row-42" not in html_row42
+    assert "只显示前 40 行、16 列，完整内容请下载" in html_row42
+
+    # Uncached formula in col 17 (openpyxl without Excel recalc) MUST report truncation.
+    wb_formula = Workbook()
+    ws_formula = wb_formula.active
+    ws_formula.append([*(f"v{c}" for c in range(16)), "=SUM(A1:A2)"])
+    buf3 = io.BytesIO()
+    wb_formula.save(buf3)
+    html_formula = preview_office_html(buf3.getvalue(), ".xlsx")
+    assert "只显示前 40 行、16 列，完整内容请下载" in html_formula
+
+    # Uncached formula on row 41 MUST also report truncation.
+    wb_formula_r41 = Workbook()
+    ws_f41 = wb_formula_r41.active
+    for r in range(40):
+        ws_f41.append([f"r{r}"])
+    ws_f41.cell(row=41, column=1, value="=COUNT(A1:A40)")
+    buf4 = io.BytesIO()
+    wb_formula_r41.save(buf4)
+    html_f41 = preview_office_html(buf4.getvalue(), ".xlsx")
+    assert "只显示前 40 行、16 列，完整内容请下载" in html_f41
