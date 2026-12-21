@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -219,4 +221,101 @@ def test_agent_safety_checks_kimi_runtime_yaml() -> None:
     assert "pico-kimi-runtime.yaml" in checked
     assert body["proof"]["dangerous_off"] is True
     assert "pico-kimi-runtime.yaml" in body["proof"]["agent_file"]
+
+
+def test_release_proof_overrides_git_sha_when_base_matches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base_sha = "a" * 40
+    doc_sha = "b" * 40
+    proof = tmp_path / "proof.json"
+    proof.write_text(
+        json.dumps({"base_sha": base_sha, "release_sha": doc_sha}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("PICO_GIT_SHA", base_sha)
+    monkeypatch.setenv("PICO_RELEASE_PROOF_PATH", str(proof))
+
+    client = TestClient(app)
+    for path in ("/health", "/v1/meta/tip", "/v1/meta/version"):
+        r = client.get(path)
+        assert r.status_code == 200, (path, r.text)
+        body = r.json()
+        assert body["git_sha"] == doc_sha, path
+        assert body["revision"] == doc_sha, path
+
+
+@pytest.mark.parametrize(
+    ("env_sha", "proof_kind"),
+    [
+        ("a" * 40, "missing"),
+        ("a" * 40, "is_dir"),
+        ("a" * 40, "empty"),
+        ("a" * 40, "corrupt_json"),
+        ("a" * 40, "json_list"),
+        ("a" * 40, "missing_fields"),
+        ("a" * 40, "base_mismatch"),
+        ("a" * 40, "short_release_sha"),
+        ("a" * 40, "upper_release_sha"),
+        ("a" * 40, "oversized"),
+        ("unknown", "valid_for_a"),
+        ("a" * 7, "valid_for_short"),
+    ],
+)
+def test_release_proof_fails_closed_on_invalid_or_mismatched_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, env_sha: str, proof_kind: str,
+) -> None:
+    proof = tmp_path / "proof.json"
+    if proof_kind == "is_dir":
+        proof.mkdir()
+    elif proof_kind == "empty":
+        proof.write_text("", encoding="utf-8")
+    elif proof_kind == "corrupt_json":
+        proof.write_text("{not-json", encoding="utf-8")
+    elif proof_kind == "json_list":
+        proof.write_text("[]", encoding="utf-8")
+    elif proof_kind == "missing_fields":
+        proof.write_text(json.dumps({"base_sha": env_sha}), encoding="utf-8")
+    elif proof_kind == "base_mismatch":
+        proof.write_text(
+            json.dumps({"base_sha": "c" * 40, "release_sha": "b" * 40}), encoding="utf-8"
+        )
+    elif proof_kind == "short_release_sha":
+        proof.write_text(
+            json.dumps({"base_sha": env_sha, "release_sha": "b" * 12}), encoding="utf-8"
+        )
+    elif proof_kind == "upper_release_sha":
+        proof.write_text(
+            json.dumps({"base_sha": env_sha, "release_sha": "B" * 40}), encoding="utf-8"
+        )
+    elif proof_kind == "oversized":
+        proof.write_text(
+            json.dumps({"base_sha": env_sha, "release_sha": "b" * 40, "pad": "x" * 5000}),
+            encoding="utf-8",
+        )
+    elif proof_kind == "valid_for_a":
+        proof.write_text(
+            json.dumps({"base_sha": "a" * 40, "release_sha": "b" * 40}), encoding="utf-8"
+        )
+    elif proof_kind == "valid_for_short":
+        proof.write_text(
+            json.dumps({"base_sha": env_sha, "release_sha": "b" * 40}), encoding="utf-8"
+        )
+
+    monkeypatch.setenv("PICO_GIT_SHA", env_sha)
+    monkeypatch.setenv("PICO_RELEASE_PROOF_PATH", str(proof))
+
+    client = TestClient(app)
+    for path in ("/health", "/v1/meta/tip", "/v1/meta/version"):
+        r = client.get(path)
+        assert r.status_code == 200, (path, proof_kind, r.text)
+        body = r.json()
+        assert body["git_sha"] == env_sha, (path, proof_kind)
+        assert body["revision"] == env_sha, (path, proof_kind)
+
+
+def test_compose_mounts_release_proof_dir_readonly() -> None:
+    text = (ROOT / "docker-compose.host.yml").read_text(encoding="utf-8")
+    assert "PICO_RELEASE_PROOF_PATH: /run/pico-release/proof.json" in text
+    assert "${PICO_RELEASE_PROOF_DIR_HOST:-./data/pico-release}:/run/pico-release:ro" in text
 

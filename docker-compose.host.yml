@@ -72,6 +72,7 @@ services:
       PICO_ALLOWED_MODELS: ${PICO_ALLOWED_MODELS:?set PICO_ALLOWED_MODELS}
       PICO_OPENAI_PROXY_KEY: ${PICO_OPENAI_PROXY_KEY:?set a strong internal proxy key}
       PICO_GIT_SHA: ${PICO_GIT_SHA:-unknown}
+      PICO_RELEASE_PROOF_PATH: /run/pico-release/proof.json
       # Durable Kimi Session sandboxes (not ephemeral container /tmp)
       PICO_PI_AGENT_RUNTIME: "${PICO_PI_AGENT_RUNTIME:-1}"
       PICO_LEGACY_KIMI_AGENT_RUNTIME: "${PICO_LEGACY_KIMI_AGENT_RUNTIME:-0}"
@@ -149,6 +150,7 @@ services:
       - ${PICO_SANDBOX_DISK_HOST:-./data/teacher-disks}:/var/lib/pico/teacher-disks
       - ./.env:/app/.env:ro
       - ${PICO_OFFICE_SOCK_HOST:-./data/pico-office-sock}:/run/pico-office
+      - ${PICO_RELEASE_PROOF_DIR_HOST:-./data/pico-release}:/run/pico-release:ro
     depends_on:
       - mongo
       - meilisearch
