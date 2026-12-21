@@ -40,7 +40,7 @@ def _is_guarded(path: str, guarded: frozenset[str]) -> bool:
 
 
 def classify_path(path: str, guarded: frozenset[str]) -> set[str]:
-    if path == "scripts/ci-paths.py":
+    if path in {"scripts/ci-paths.py", "scripts/ci-cache.py"}:
         return set(KEYS)
     if (path.startswith("docs/") or "/" not in path) and (path.startswith("docs/contracts/") or _is_guarded(path, guarded)):
         return {"python"}

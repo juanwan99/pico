@@ -63,11 +63,12 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-chromium-${{ runner.os }}-${{ hashFiles('requirements-dev.txt') }}
 
-      - name: Install dependencies
+      - name: Python venv (verified cache)
         if: needs.changes.outputs.python == 'true'
-        run: |
-          python -m pip install -U pip
-          pip install -r requirements-dev.txt
+        uses: ./.github/actions/ci-cache
+        with:
+          kind: python
+          path: ~/.cache/pico-py-venv
 
       - name: Install Chromium (cache miss only)
         if: needs.changes.outputs.python == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'
@@ -149,10 +150,11 @@ jobs:
           node-version: &node22 "22"
 
       - &replay-deps
-        name: Install dependencies
-        run: |
-          python -m pip install -U pip
-          pip install -r requirements-dev.txt
+        name: Python venv (verified cache)
+        uses: ./.github/actions/ci-cache
+        with:
+          kind: python
+          path: ~/.cache/pico-py-venv
 
       - &replay-pi
         name: Install the pinned Pi (version from true_pi/config.py)
