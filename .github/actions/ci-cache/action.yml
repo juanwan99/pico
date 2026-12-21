@@ -10,14 +10,13 @@ runs:
     - id: key
       shell: bash
       working-directory: ${{ github.workspace }}
-      run: python3 scripts/ci-cache.py env-key --kind "${{ inputs.kind }}" --github-output "$GITHUB_OUTPUT"
+      run: python3 scripts/ci-cache.py env-key --kind "${{ inputs.kind }}" --ref "${{ github.ref }}" --github-output "$GITHUB_OUTPUT"
     - id: restore
       uses: actions/cache/restore@v4
       with:
         path: ${{ inputs.path }}
         key: ${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
-        restore-keys: |
-          ${{ steps.key.outputs.key }}-
+        restore-keys: ${{ steps.key.outputs.restore_keys }}
     - id: ensure
       shell: bash
       working-directory: ${{ github.workspace }}

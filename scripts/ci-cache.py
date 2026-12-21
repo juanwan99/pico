@@ -146,7 +146,7 @@ def _spec(kind: str, repo: Path) -> dict[str, str]:
     else:
         raise ValueError(f"unknown kind: {kind}")
     key = f"pico-{kind}-v1-{os_id}-{arch}-{tool_ver}-{lock_h[:16]}-{epoch}"
-    return {"kind": kind, "os_id": os_id, "arch": arch, "tool_ver": tool_ver, "lock_sha256": lock_h, "epoch": epoch, "key": key}
+    return {"kind": kind, "os_id": os_id, "arch": arch, "tool_ver": tool_ver, "lock_sha256": lock_h, "epoch": epoch, "key": key, "fallback_prefix": key.removesuffix(epoch)}
 
 
 def _req_specs(path: Path) -> dict[str, list[tuple[str, str]]]:
@@ -187,10 +187,13 @@ def _raise(exc: OSError) -> None:
 def _check_clean(root: Path) -> str | None:
     if not root.is_dir():
         return "cache dir missing"
-    for cur, dirs, files in os.walk(root, onerror=_raise, followlinks=False):
-        bad = next((n for n in (*dirs, *files) if _tainted(n, cur == str(root))), None)
-        if bad:
-            return f"disallowed cache entry: {Path(cur) / bad}"
+    try:
+        for cur, dirs, files in os.walk(root, onerror=_raise, followlinks=False):
+            bad = next((n for n in (*dirs, *files) if _tainted(n, cur == str(root))), None)
+            if bad:
+                return f"disallowed cache entry: {Path(cur) / bad}"
+    except OSError as exc:
+        return f"unreadable cache entry: {exc}"
     return None
 
 
@@ -301,6 +304,21 @@ def _probe_kind(kind: str, root: Path, repo: Path) -> str | None:
     return None
 
 
+def _rmtree(root: Path) -> None:
+    retried: set[str] = set()
+
+    def _retry(_func, path, exc: OSError) -> None:
+        if str(path) in retried:
+            raise exc
+        retried.add(str(path))
+        for d in (os.path.dirname(path), path):
+            if (is_dir := os.path.isdir(d) and not os.path.islink(d)) and (mode := os.stat(d).st_mode) & 0o700 != 0o700:
+                os.chmod(d, mode | 0o700)
+        shutil.rmtree(path, onexc=_retry) if is_dir else os.unlink(path)
+
+    shutil.rmtree(root, onexc=_retry)
+
+
 def _clean_target(kind: str, root: Path, repo: Path) -> None:
     if kind == "librechat-npm":
         _, ws_dirs, _ = _librechat_layout(repo)
@@ -308,14 +326,17 @@ def _clean_target(kind: str, root: Path, repo: Path) -> None:
             if d.is_symlink() or d.is_file():
                 d.unlink()
             elif d.exists():
-                shutil.rmtree(d)
+                _rmtree(d)
     elif root.exists():
-        shutil.rmtree(root)
+        _rmtree(root)
 
 
 def _verify(kind: str, root: Path, repo: Path, clean_on_fail: bool) -> int:
     spec = _spec(kind, repo)
-    err = _probe_kind(kind, root, repo)
+    try:
+        err = _probe_kind(kind, root, repo)
+    except OSError as exc:  # _spec already read the repo lockfiles, so the cache itself is damaged.
+        err = f"unreadable cache entry: {exc}"
     if err:
         print(f"cache-verify FAIL [{kind}]: {err}", file=sys.stderr)
         if clean_on_fail:
@@ -553,7 +574,7 @@ def _run_parallel(spec_arg: str, repo: Path) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=("env-key", "verify", "ensure", "run-parallel"))
-    for f, k in (("--kind", {}), ("--repo", {"default": "."}), ("--root", {}), ("--spec", {}), ("--github-output", {}), ("--clean-on-fail", {"action": "store_true"})):
+    for f, k in (("--kind", {}), ("--repo", {"default": "."}), ("--root", {}), ("--spec", {}), ("--github-output", {}), ("--ref", {}), ("--clean-on-fail", {"action": "store_true"})):
         ap.add_argument(f, **k)
     ns = ap.parse_args()
     try:
@@ -567,6 +588,9 @@ def main() -> int:
         if ns.cmd == "env-key":
             spec = _spec(ns.kind, repo)
             _append(ns.github_output, f"key={spec['key']}")
+            # main only reuses today's cache so its daily run refreshes it; others may fall back to older days.
+            restore = [f"{spec['key']}-", *([] if ns.ref == "refs/heads/main" else [spec["fallback_prefix"]])]
+            _append(ns.github_output, "\n".join(["restore_keys<<EOF", *restore, "EOF"]))
             print(json.dumps(spec, sort_keys=True))
             return 0
         if not ns.root:

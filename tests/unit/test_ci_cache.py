@@ -154,6 +154,46 @@ def test_env_key_tracks_lockfiles_epoch_and_rejects_missing(tmp_path: Path) -> N
     assert _run("env-key", "--kind", "python", repo=tmp_path / "empty").returncode != 0
 
 
+def test_restore_keys_pr_reuses_older_main_cache_until_lock_changes(tmp_path: Path) -> None:
+    repo, out = _fake_repo(tmp_path / "repo"), tmp_path / "gh.out"
+
+    def keys(ref: str, day: str = "2026-12-21") -> tuple[dict[str, str], list[str]]:
+        out.write_text("", encoding="utf-8")
+        p = _run("env-key", "--kind", "python", "--ref", ref, "--github-output", str(out), repo=repo, env={**os.environ, "PICO_CI_CACHE_EPOCH": day})
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout), re.search(r"^restore_keys<<EOF\n(.*?)\nEOF$", out.read_text("utf-8"), re.DOTALL | re.MULTILINE).group(1).split("\n")
+
+    (main, main_keys), (_, pr_keys) = keys("refs/heads/main"), keys("refs/pull/1932/merge")
+    assert main_keys == [f"{main['key']}-"]  # main misses daily, so the scheduled run refreshes the shared cache.
+    assert pr_keys == [*main_keys, main["fallback_prefix"]] and f"{main['fallback_prefix']}2026-12-21" == main["key"]
+    # Before main's daily run, a PR still matches yesterday's main cache; main itself does not.
+    saved_yesterday = f"{keys('refs/heads/main', '2026-12-20')[0]['key']}-1-1"
+    assert saved_yesterday.startswith(pr_keys[1]) and not saved_yesterday.startswith(main_keys[0])
+    # Any lockfile change misses every older cache.
+    (repo / "requirements.txt").write_text("fastapi>=0.116,<1\n", encoding="utf-8")
+    assert not any(saved_yesterday.startswith(k) for k in keys("refs/pull/1932/merge")[1])
+
+
+def test_unreadable_cache_dir_is_wiped_and_reinstalled(tmp_path: Path, monkeypatch) -> None:
+    mod, repo = _load_mod(), _fake_repo(tmp_path / "repo")
+    monkeypatch.setenv("GITHUB_ENV", str(tmp_path / "env"))
+    monkeypatch.setattr(mod, "_install", lambda _k, root, _r: _fake_pi(root))
+    for label, rel in (("nested", "node_modules/bad"), ("root", ".")):
+        pi, out = tmp_path / label, tmp_path / f"{label}.out"
+        _fake_pi(pi)
+        (pi / "node_modules/bad/deep").mkdir(parents=True)
+        (pi / "node_modules/bad/deep/f").write_text("x", encoding="utf-8")
+        try:
+            for d in (pi / "node_modules/bad/deep", pi / rel):
+                d.chmod(0o000)
+            p = _run("verify", "--kind", "pi", "--root", str(pi), repo=repo)
+            assert p.returncode == 1 and "cache-verify FAIL [pi]: unreadable cache entry: " in p.stderr, p.stderr
+            assert mod._ensure("pi", pi, repo, str(out)) == 0 and out.read_text("utf-8") == "installed=true\n"
+            assert not (pi / "node_modules/bad").exists()
+        finally:  # Let pytest remove tmp_path even when an assertion failed.
+            subprocess.run(["chmod", "-R", "u+rwX", str(pi)], check=True)
+
+
 def test_verify_and_ensure_without_meta_or_hardcoded_imports(tmp_path: Path, monkeypatch) -> None:
     mod, repo, venv = _load_mod(), _fake_repo(tmp_path / "repo"), tmp_path / "venv"
     assert not hasattr(mod, "PY_IMPORTS") and not hasattr(mod, "META_NAME")
@@ -195,8 +235,7 @@ def test_verify_and_ensure_without_meta_or_hardcoded_imports(tmp_path: Path, mon
 def test_python_probe_requires_declared_deps_tools_and_pins(tmp_path: Path, monkeypatch) -> None:
     mod, repo = _load_mod(), _fake_repo(tmp_path / "repo")
     reqs = mod._req_specs(ROOT / "requirements-dev.txt")
-    assert reqs["ruff"] == [("==", "0.16.1")] and reqs["fastapi"] == [(">=", "0.115"), ("<", "1")]
-    assert {"uvicorn", "pyjwt", "sqlalchemy", "pytest", "pytest-xdist", "playwright", "pypdfium2"} <= set(reqs)
+    assert {"fastapi", "ruff", "uvicorn", "pyjwt", "sqlalchemy", "pytest", "pytest-xdist", "playwright", "pypdfium2"} <= set(reqs) and all(reqs.values())
     assert mod._req_specs(repo / "requirements-dev.txt") == {"fastapi": [(">=", "0.115"), ("<", "1")], "ruff": [("==", "0.16.1")]}
     # Real empty venv: pip check passes but nothing declared is installed -> fail, ensure wipes and reinstalls.
     empty, out = tmp_path / "empty-venv", tmp_path / "out"
@@ -367,7 +406,7 @@ def test_ci_workflow_action_and_paths_contract() -> None:
     paths_res = json.loads(subprocess.run([sys.executable, str(ROOT / "scripts/ci-paths.py"), "--event", "pull_request", "--repo", str(ROOT), "--from-stdin"], input="M\tapps/librechat/package-lock.json\n", capture_output=True, text=True, check=True).stdout)
     assert paths_res["python"] is True
     assert "uses: actions/cache@v4" not in yml
-    for tok in ("scripts/ci-cache.py env-key", "actions/cache/restore@v4", "restore-keys:", "scripts/ci-cache.py ensure", "inputs.root || inputs.path", "actions/cache/save@v4", "${{ github.run_id }}-${{ github.run_attempt }}", "working-directory: ${{ github.workspace }}"):
+    for tok in ("scripts/ci-cache.py env-key", "actions/cache/restore@v4", '--ref "${{ github.ref }}"', "restore-keys: ${{ steps.key.outputs.restore_keys }}", "scripts/ci-cache.py ensure", "inputs.root || inputs.path", "actions/cache/save@v4", "${{ github.run_id }}-${{ github.run_attempt }}", "working-directory: ${{ github.workspace }}"):
         assert tok in act, tok
     # Corrupt cache hit that fell back to fresh install must still save under a fresh generation key.
     assert "cache-hit != 'true'" not in act
