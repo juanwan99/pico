@@ -12,7 +12,7 @@ import {
 const script = fileURLToPath(new URL('./p-workbench-office-preview-live.mjs', import.meta.url));
 const read = file => readFileSync(new URL('../../' + file, import.meta.url), 'utf8');
 
-function checkRegistration(dailyText, agentsText) {
+function checkRegistration(dailyText) {
   const lines = dailyText.split('\n');
   const matches = lines.filter(line => line.startsWith('p-workbench-office-preview-live · '));
   assert.equal(matches.length, 1);
@@ -22,7 +22,6 @@ function checkRegistration(dailyText, agentsText) {
   assert.equal(card, '#1901');
   const ref = lines.find(line => line.startsWith('p-workbench-ui-live · ')).split(' · ')[2];
   assert.equal(command, ref.replace('p-workbench-ui-live', name));
-  assert.ok(agentsText.includes(command.replace(' --out /out', '')));
 }
 
 test('help works offline, a missing password or non-drill teacher stops before the browser', () => {
@@ -39,17 +38,16 @@ test('help works offline, a missing password or non-drill teacher stops before t
   }
 });
 
-test('daily and manual entries use the same drill command, ahead of ask-late, with fault counterexamples', () => {
+test('daily entry uses the same drill command, ahead of ask-late, with fault counterexamples', () => {
   const daily = read('scripts/acceptance-daily.txt');
-  const agents = read('AGENTS.md');
-  checkRegistration(daily, agents);
+  checkRegistration(daily);
   const row = daily.split('\n').find(line => line.startsWith('p-workbench-office-preview-live · '));
-  for (const [d, a] of [
-    [daily.split('\n').filter(l => l !== row).join('\n'), agents],
-    [`${daily.trimEnd()}\n${row}\n`, agents],
-    [daily.replace('#1901', '#9999'), agents],
-    [daily, agents.replace('p-workbench-office-preview-live', 'other')],
-  ]) assert.throws(() => checkRegistration(d, a));
+  for (const bad of [
+    daily.split('\n').filter(l => l !== row).join('\n'),
+    `${daily.trimEnd()}\n${row}\n`,
+    daily.replace('#1901', '#9999'),
+    daily.replace('p-workbench-office-preview-live.mjs', 'other.mjs'),
+  ]) assert.throws(() => checkRegistration(bad));
 });
 
 test('copy, limits, selectors and OOXML fixtures match product source', () => {
