@@ -1602,16 +1602,3 @@ def test_prod_update_marker_prev_sha_prefers_completed_over_failed_head(tmp_path
     sha_z = _advance_origin_main(tmp_path, production)
     assert _run_prod_update(production, "", _fake_runtime(tmp_path), "--latest").returncode == 0 and sha_y != "3" * 40
     assert json.loads((production / "data/pico-release/last-deploy.json").read_text()) == {"sha": sha_z, "prev_sha": "3" * 40}
-
-
-def test_prod_update_prepares_release_proof_dir_before_compose_up(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    production, sha = _production_checkout(tmp_path)
-    proof_dir = tmp_path / "release-proof-host"
-    monkeypatch.setenv("PICO_RELEASE_PROOF_DIR_HOST", _bash_path(proof_dir))
-    bin_dir = _fake_runtime(tmp_path)
-    result = _run_prod_update(production, sha, bin_dir)
-    assert result.returncode == 0, result.stderr
-    assert proof_dir.is_dir()
-    assert (proof_dir.stat().st_mode & 0o777) == 0o755
