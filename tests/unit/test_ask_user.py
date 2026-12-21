@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "services" / "api"))
 sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
 from pico_orchestrator.ask_user import ASK_TIMEOUT_SEC, answer, cancel, park, pending
@@ -349,3 +350,186 @@ assert.notEqual(tools.web_search.executionMode, "sequential");
         env={"PICO_TRUE_PI_TOOL_URL": "http://localhost", "PICO_TRUE_PI_TOOL_TOKEN": "test"},
         check=True,
     )
+
+
+async def test_park_emits_free_text_default_and_plan_select_sets_false() -> None:
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind: str, payload: dict) -> None:
+        events.append((kind, payload))
+        if kind == "ui.prompt.begin":
+            assert answer("run-ft-default", "随便写")
+
+    res = await park("run-ft-default", "方向？", ["横版", "竖版"], emit, timeout=1)
+    assert res == {"ok": True, "answer": "随便写", "question": "方向？"}
+    assert events[0][1]["free_text"] is True
+
+    from pico_orchestrator.run_types import RunCaps
+    from pico_orchestrator.true_pi.client import FakeTransport
+    from pico_orchestrator.true_pi.runtime import run_true_pi_agent
+
+    class _P:
+        school_id, membership_id, scopes = "school-a", "member-a", ["ai:run"]
+
+    plan_events: list[tuple[str, dict]] = []
+
+    async def plan_emit(kind: str, payload: dict) -> None:
+        plan_events.append((kind, payload))
+        if kind == "ui.prompt.begin":
+            assert pending("run-plan-ft")["free_text"] is False
+            assert answer("run-plan-ft", "确认执行")
+
+    class _PlanSelectTransport(FakeTransport):
+        async def send(self, command):
+            await super().send(command)
+            if command.get("type") == "prompt" and getattr(self, "ui_select", None):
+                assert await self.ui_select("计划好了，下一步？", ["确认执行", "先不执行"]) == "确认执行"
+
+    done = {"role": "assistant", "content": [{"type": "text", "text": "好了"}]}
+    transport = _PlanSelectTransport(
+        scripted=[
+            {"type": "agent_start"},
+            {"type": "turn_start"},
+            {"type": "message_end", "message": done},
+            {"type": "turn_end", "message": done},
+            {"type": "agent_end", "willRetry": False, "messages": []},
+        ]
+    )
+
+    async def no_cancel() -> bool:
+        return False
+
+    await run_true_pi_agent(
+        prompt="做计划",
+        principal=_P(),
+        emit=plan_emit,
+        is_cancelled=no_cancel,
+        caps=RunCaps(min_artifacts=0, max_seconds=5, plan_on=True),
+        transport=transport,
+        run_id="run-plan-ft",
+    )
+    begins = [p for k, p in plan_events if k == "ui.prompt.begin"]
+    assert len(begins) == 1 and begins[0]["free_text"] is False
+
+
+async def test_ask_answer_endpoint_enforces_free_text_false_and_preserves_counterexamples(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from app import db as dbmod
+    from app.db import RunRow, TaskRow, append_event, init_db, new_id, session_factory
+    from app.main import app
+    from app.settings import get_settings
+    from httpx import ASGITransport, AsyncClient
+    from pico_orchestrator import ask_user
+
+    monkeypatch.setenv("PICO_DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'ask1902.db'}")
+    get_settings.cache_clear()
+    dbmod._engine = None
+    dbmod._Session = None
+    await init_db()
+    factory = session_factory()
+
+    async def make_run(status: str = "running") -> str:
+        async with factory() as s:
+            t = TaskRow(id=new_id(), school_id="school-a", membership_id="member-a", title="t")
+            r = RunRow(id=new_id(), task_id=t.id, status=status, prompt="p")
+            s.add_all((t, r))
+            await s.commit()
+            return r.id
+
+    async def post(rid: str, text: str, *, member: str = "member-a", event_id: str | None = None):
+        hdrs = {"Authorization": "Bearer pico-dev", "X-Pico-Membership-Id": member}
+        body = {"answer": text, **({"event_id": event_id} if event_id is not None else {})}
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
+            return await c.post(f"/v1/runs/{rid}/ask-answer", json=body, headers=hdrs)
+
+    try:
+        # 1. Plan confirm (free_text=False): invalid free text -> 422 without consuming; valid option -> 200
+        rid = await make_run()
+        begin_id: list[str] = []
+
+        async def db_emit(kind: str, payload: dict) -> None:
+            async with factory() as s:
+                row = await append_event(s, rid, kind, payload)
+                if kind == "ui.prompt.begin":
+                    begin_id.append(row.id)
+
+        task = asyncio.create_task(
+            park(rid, "计划好了，下一步？", ["确认执行", "先不执行"], db_emit, timeout=2, require_answer=True, free_text=False)
+        )
+        for _ in range(50):
+            if pending(rid) and begin_id:
+                break
+            await asyncio.sleep(0.01)
+        bad1 = await post(rid, "帮我顺便改下标题")
+        assert bad1.status_code == 422 and bad1.json() == {"detail": "这一问只能从选项里选"}
+        assert pending(rid) is not None
+        bad2 = await post(rid, "随便填", event_id=begin_id[0])
+        assert bad2.status_code == 422 and bad2.json() == {"detail": "这一问只能从选项里选"}
+        assert pending(rid) is not None
+        ok = await post(rid, "确认执行", event_id=begin_id[0])
+        assert ok.status_code == 200 and ok.json() == {"ok": True, "run_id": rid}
+        assert (await task) == {"ok": True, "answer": "确认执行", "question": "计划好了，下一步？"}
+
+        # 2. Tool ask (free_text=True): custom free text -> 200 and passed verbatim
+        rid_ft = await make_run()
+        ft_task = asyncio.create_task(park(rid_ft, "风格？", ["简洁", "详细"], None, timeout=2))
+        for _ in range(50):
+            if pending(rid_ft):
+                break
+            await asyncio.sleep(0.01)
+        ft_ok = await post(rid_ft, "按高三复习口径")
+        assert ft_ok.status_code == 200
+        assert (await ft_task)["answer"] == "按高三复习口径"
+
+        # 3. Late-answer path: free_text=False rejects invalid (422) without invoking sink; legacy missing free_text allows free text
+        rid_late = await make_run()
+        delivered: list[str] = []
+
+        async def sink(_begin, chosen: str) -> None:
+            delivered.append(chosen)
+
+        ask_user.register_late_sink(rid_late, sink, lock=asyncio.Lock())
+        try:
+            async with factory() as s:
+                await append_event(s, rid_late, "ui.prompt.begin", {"text": "选一步", "options": ["甲", "乙"], "free_text": False})
+                await append_event(s, rid_late, "ui.prompt.end", {"waiting": False, "pending": True})
+            late_bad = await post(rid_late, "丙")
+            assert late_bad.status_code == 422 and late_bad.json() == {"detail": "这一问只能从选项里选"}
+            assert delivered == []
+            late_ok = await post(rid_late, "甲")
+            assert late_ok.status_code == 200 and late_ok.json()["late"] is True
+            assert delivered == ["甲"]
+
+            rid_legacy = await make_run()
+            legacy_got: list[str] = []
+
+            async def legacy_sink(_b, chosen: str) -> None:
+                legacy_got.append(chosen)
+
+            ask_user.register_late_sink(rid_legacy, legacy_sink, lock=asyncio.Lock())
+            try:
+                async with factory() as s:
+                    await append_event(s, rid_legacy, "ui.prompt.begin", {"text": "旧事件", "options": ["A", "B"]})
+                    await append_event(s, rid_legacy, "ui.prompt.end", {"waiting": False, "pending": True})
+                leg_ok = await post(rid_legacy, "旧版自填文字")
+                assert leg_ok.status_code == 200 and legacy_got == ["旧版自填文字"]
+            finally:
+                ask_user.unregister_late_sink(rid_legacy)
+        finally:
+            ask_user.unregister_late_sink(rid_late)
+
+        # 4. Counterexamples: empty -> 409 no pending question; finished -> 409; other user / cross-school -> 404
+        rid_empty = await make_run()
+        r_empty = await post(rid_empty, "任意")
+        assert r_empty.status_code == 409 and r_empty.json()["detail"] == "no pending question"
+        rid_done = await make_run(status="succeeded")
+        assert (await post(rid_done, "任意")).status_code == 409
+        assert (await post(rid_empty, "任意", member="member-b")).status_code == 404
+        assert (await post(rid_empty, "任意", member="school-b:member-a")).status_code == 404
+    finally:
+        if dbmod._engine is not None:
+            await dbmod._engine.dispose()
+        dbmod._engine = None
+        dbmod._Session = None
+        get_settings.cache_clear()

@@ -2359,7 +2359,14 @@ async def answer_ask_user(
     if not answer:
         raise HTTPException(status_code=409, detail="no pending question")
 
-    def answer_waiting() -> dict:
+    def ensure_allowed(q_info: dict | None) -> None:
+        if q_info is not None and q_info.get("free_text") is False:
+            options = q_info.get("options") or []
+            if answer not in options:
+                raise HTTPException(status_code=422, detail="这一问只能从选项里选")
+
+    def answer_waiting(q_info: dict | None) -> dict:
+        ensure_allowed(q_info)
         if not ask_user.answer(run_id, answer):
             raise HTTPException(status_code=409, detail="这问已经答过了")
         return {"ok": True, "run_id": run_id}
@@ -2378,16 +2385,17 @@ async def answer_ask_user(
     if waiting is not None:
         # Older mobile clients submit only the answer.
         if body.event_id is None:
-            return answer_waiting()
+            return answer_waiting(waiting)
         # Never hold the receipt lock across a live lookup. If the wait expires
         # during the read, join the timeout writer below and recheck the same ID.
         _, end = await current_question()
         if waiting is ask_user.pending(run_id) and end is None:
-            return answer_waiting()
+            return answer_waiting(waiting)
 
     async with ask_user.late_sink(run_id) as send:
         begin, end = await current_question()
         if ask_user.pending(run_id) is None and end and send is not None:
+            ensure_allowed(begin.payload)
             await send(begin, answer)
             return {"ok": True, "run_id": run_id, "late": True}
     raise HTTPException(status_code=409, detail="no pending question")

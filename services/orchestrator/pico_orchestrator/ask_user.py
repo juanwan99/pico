@@ -185,6 +185,7 @@ async def park(
     *,
     timeout: float = ASK_TIMEOUT_SEC,
     require_answer: bool = False,
+    free_text: bool = True,
     disconnect: asyncio.Task[None] | None = None,
 ) -> dict[str, Any]:
     q = (question or "").strip()[:_MAX_Q]
@@ -194,20 +195,21 @@ async def park(
     if len(opts) < 2:
         return {"ok": False, "error": "need at least two options"}
     async with _PARK_LOCKS.setdefault(run_id, asyncio.Lock()):
-        return await _park(run_id, q, opts, emit, timeout, require_answer, disconnect)
+        return await _park(run_id, q, opts, emit, timeout, require_answer, free_text, disconnect)
 
 
 async def _park(
     run_id: str, q: str, opts: list[str], emit: Any, timeout: float, require_answer: bool,
-    disconnect: asyncio.Task[None] | None,
+    free_text: bool, disconnect: asyncio.Task[None] | None,
 ) -> dict[str, Any]:
     loop = asyncio.get_running_loop()
     fut: asyncio.Future[str] = loop.create_future()
+    allow_free_text = bool(free_text)
     # Pi can ask again before the preceding steer ack. Its receipt must
     # precede this begin or it would close the new question on replay.
     async with late_sink(run_id):
         _PENDING[run_id] = fut
-        _QUESTIONS[run_id] = {"question": q, "options": opts}
+        _QUESTIONS[run_id] = {"question": q, "options": opts, "free_text": allow_free_text}
     try:
         if emit is not None:
             await emit(
@@ -216,6 +218,7 @@ async def _park(
                     "source": "true-pi",
                     "waiting": True,
                     "require_answer": require_answer,
+                    "free_text": allow_free_text,
                     "text": q,
                     "options": opts,
                 },
