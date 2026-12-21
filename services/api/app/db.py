@@ -111,6 +111,7 @@ class RunRow(Base):
     request_message_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
     task: Mapped[TaskRow] = relationship(back_populates="runs")
@@ -410,6 +411,12 @@ def _normalize_url(url: str) -> str:
     return url
 
 
+_BACKFILL_SEEN_AT_SQL = (
+    "UPDATE runs SET seen_at = COALESCE(ended_at, created_at) "
+    "WHERE status IN ('succeeded', 'failed', 'cancelled') AND seen_at IS NULL"
+)
+
+
 def _migrate_sqlite_sync(conn) -> None:
     run_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(runs)")}
     if "owner_id" not in run_columns:
@@ -417,6 +424,16 @@ def _migrate_sqlite_sync(conn) -> None:
 
     if "request_message_id" not in run_columns:
         conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN request_message_id TEXT")
+
+    if "seen_at" not in run_columns:
+        # Python sqlite3 autocommits DDL unless an explicit transaction is open;
+        # acquire a write lock first so ADD COLUMN and backfill are atomic and race-safe.
+        if not conn.connection.driver_connection.in_transaction:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        run_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(runs)")}
+        if "seen_at" not in run_columns:
+            conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN seen_at DATETIME")
+            conn.exec_driver_sql(_BACKFILL_SEEN_AT_SQL)
 
     run_indexes = {row[1] for row in conn.exec_driver_sql("PRAGMA index_list(runs)")}
     if _RUNS_TERMINAL_DONE_AT.name not in run_indexes:
@@ -549,6 +566,24 @@ def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
     cursor.close()
 
 
+async def _migrate_postgres_seen_at(conn) -> None:
+    await conn.exec_driver_sql(
+        "SELECT pg_advisory_xact_lock(hashtext('pico_runs_seen_at_v1'))"
+    )
+    has_seen_at = (
+        await conn.execute(
+            text(
+                "SELECT 1 FROM information_schema.columns "
+                "WHERE table_schema = current_schema() "
+                "AND table_name = 'runs' AND column_name = 'seen_at'"
+            )
+        )
+    ).first()
+    if has_seen_at is None:
+        await conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN seen_at TIMESTAMP")
+        await conn.exec_driver_sql(_BACKFILL_SEEN_AT_SQL)
+
+
 async def init_db() -> None:
     global _engine, _Session, _engine_url
     settings = get_settings()
@@ -580,6 +615,7 @@ async def init_db() -> None:
             await conn.exec_driver_sql(
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_message_id TEXT"
             )
+            await _migrate_postgres_seen_at(conn)
     _engine_url = url
 
 

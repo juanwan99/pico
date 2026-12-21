@@ -38,7 +38,7 @@ except ImportError:
     pass
 
 import app.workbench_daily as workbench_daily  # noqa: PLR0402
-from app import conversations_route, run_service, task_create, usage_page
+from app import conversations_route, run_seen, run_service, task_create, usage_page
 from app.auth import (
     Principal,
     issue_test_token,
@@ -267,6 +267,7 @@ app.include_router(desk_bridge_router)
 app.include_router(usage_page.router)
 app.include_router(workbench_daily.router)
 app.include_router(conversations_route.router)
+app.include_router(run_seen.router)
 
 
 # ----- meta / auth -----
@@ -1719,6 +1720,7 @@ def _run_dict(r) -> dict:
         "cancel_requested": bool(r.cancel_requested),
         "started_at": r.started_at.isoformat() if r.started_at else None,
         "ended_at": r.ended_at.isoformat() if r.ended_at else None,
+        "seen_at": r.seen_at.isoformat() if r.seen_at else None,
         "token_usage": public_run_usage_blob(raw_usage if isinstance(raw_usage, dict) else {}),
     }
 
@@ -1876,6 +1878,7 @@ async def tasks(
                 "created_at": run.created_at.isoformat(),
                 "started_at": run.started_at.isoformat() if run.started_at else None,
                 "ended_at": run.ended_at.isoformat() if run.ended_at else None,
+                "seen_at": run.seen_at.isoformat() if run.seen_at else None,
             }
         else:
             item["latest_run"] = None
