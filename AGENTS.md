@@ -42,7 +42,7 @@
 - 改 Python 里的工具说明 Pi 看不见，要改 `pico-gateway-tools.ts` / SYSTEM.md（§14 / §31）。
 - `LedgerArtifactStore.read` 要传 `title=`（§30）；办公测试用 `PICO_OFFICE_URL=embedded`，生产禁用（§48）。
 - git SHA 不当 Docker build-arg（§15）；同机只能一个 prod-update（flock，§97）；生产容器不继承宿主代理（§96）。
-- 大表迁移：`init_db()` / `_migrate_sqlite_sync()` / `_migrate_postgres*()` 严禁对 `runs` `tasks` `events` `usage_events` 做同步全表 `UPDATE`（现网 `pico.db` >5GB / 40 万行，超 `health_at` 40s 且长持 SQLite 写锁，堵死蓝绿发版，#1929）。动前先在 ECS 只读核行数与荷载，优先 O(1) DDL + 水位线或离线小批；`tests/unit/test_db_migration_guard.py` 守门，按主键单行除外，确需豁免行尾写 `# large-table-update-ok: <原因>`。
+- 大表迁移：`init_db()` / `_migrate_sqlite_sync()` / `_migrate_postgres*()` 严禁对 `runs` `tasks` `events` `usage_events` 做同步全表 `UPDATE`（现网 `pico.db` >5GB / 40 万行，超 `health_at` 40s 且长持 SQLite 写锁，堵死蓝绿发版，#1929）。动前先在 ECS 只读核行数与荷载，优先 O(1) DDL + 水位线或离线小批；`tests/unit/test_db_migration_guard.py` 守门（裸 SQL、Core `update(RunRow)`、被它们引用的同文件函数都扫），按主键单行除外，确需豁免在该语句或 SQL 常量行尾写 `# large-table-update-ok: <原因>`。
 - 吞错：`catch_guard.py` 挡新改行里的空 except / 不记原因就 return·continue；确有理由行尾写 `# swallow-ok: <原因>`。
 
 ## 每日整跑清单
