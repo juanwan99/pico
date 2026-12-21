@@ -576,12 +576,14 @@ def collect_materials(
 ) -> list[dict[str, Any]]:
     """Reading order → materials with ids; tag each question with the material it rests on.
 
-    A material without material_for owns the questions after it until the next material.
+    A material without material_for owns the questions first seen after it until the next
+    material — never hanging backward onto a question already seen earlier.
     The same material_for seen twice (one passage re-read on two pages) is one material.
     """
     out: list[dict[str, Any]] = []
     by_key: dict[tuple[int, ...], dict[str, Any]] = {}
     open_mat: dict[str, Any] | None = None
+    seen_q: set[int] = set()
     for batch in batches:
         for item in batch:
             if is_material(item):
@@ -602,8 +604,12 @@ def collect_materials(
                 if key:
                     by_key[key] = mat
                 open_mat = None if key else mat
-            elif open_mat is not None and item["number"] not in open_mat["material_for"]:
-                open_mat["material_for"].append(item["number"])
+            else:
+                num = item["number"]
+                if open_mat is not None and num > 0 and num not in seen_q:
+                    open_mat["material_for"].append(num)
+                if num > 0:
+                    seen_q.add(num)
     by_no = {q["number"]: q for q in questions}
     for mat in out:
         mat["material_for"] = sorted(set(mat["material_for"]))
@@ -778,6 +784,8 @@ def attach_continued(
                 # or a question read after it, that tail was dropped. It continues the last question.
                 item = _question_tail(item, batch)
             if item["number"] == 0:
+                if last_kind == "material":
+                    continue
                 owner = _gap_owner(batches, idx, pos, last, order) if gap else last
                 if owner:
                     item = _renumber_continued({**item, "number": owner}, seen.get(owner, 0))
@@ -799,6 +807,7 @@ def attach_continued(
         if ok is not None and idx < len(ok) and not ok[idx]:
             gap = True
             last_mat = None
+            last_kind = ""
         out.append(kept)
     return out
 
@@ -1475,7 +1484,11 @@ async def _complete_with_retry(
 
 def _fill_user_template(template: str, *, subject: str, text: str = "", roster: str = "") -> str:
     # page tags steer which page is asked; the model never sees them (text reads have no pages)
-    table = _ROSTER_PAGES_RE.sub("", roster or "").strip() or "（无题号表，按试卷全部作答）"
+    cleaned = _ROSTER_PAGES_RE.sub("", roster or "").strip()
+    empty_hint = (
+        "（无题号表，按卷面顺序录）" if "不要做题" in (template or "") else "（无题号表，按试卷全部作答）"
+    )
+    table = cleaned or empty_hint
     return (
         (template or "")
         .replace("{{subject}}", subject)
@@ -1811,16 +1824,23 @@ async def extract_pages(
         # with the top unread its owner is unknown, so it is dropped (as across pages).
         items = list(top or [])
         last = max((i["number"] for i in items if not is_material(i)), default=0)
+        after_mat = bool(items) and is_material(items[-1])
         for item in bottom or []:
             if is_material(item):
                 # a continued material stays continued: attach_continued joins it to the
                 # top half's material, or drops it when the top half is unread
                 if not (item["continued"] and top is None):
                     items.append(item)
+                if not item["continued"]:
+                    after_mat = True
                 continue
-            if item["number"] == 0 and top is None:
+            if item["number"] == 0:
+                if top is None or after_mat:
+                    continue
+                items.append({**item, "number": last} if last else item)
                 continue
-            items.append({**item, "number": last} if item["number"] == 0 and last else item)
+            after_mat = False
+            items.append(item)
         missing = "".join(name for name, part in (("上", top), ("下", bottom)) if part is None)
         if missing and page.get("text"):
             # A half the brain still refuses: read the page from its PDF text layer instead (一模 5,
