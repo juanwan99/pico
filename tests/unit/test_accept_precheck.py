@@ -20,13 +20,14 @@ DAILY = "".join(f"{n} · {c} · node scripts/night-sandbox/{n}.mjs\n" for n, c i
 GENV = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@e", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@e"}
 
 
-def _commit(repo: Path, files: dict[str, str | None], msg: str) -> str:
+def _commit(repo: Path, files: dict[str, str | None], msg: str, date: str | None = None) -> str:
     for rel, content in files.items():
         p = repo / rel
         p.unlink() if content is None else (p.parent.mkdir(parents=True, exist_ok=True), p.write_text(content, "utf-8"))
-    subprocess.check_call(["git", "add", "-A"], cwd=repo, env=GENV)
-    subprocess.check_call(["git", "commit", "-q", "-m", msg], cwd=repo, env=GENV)
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=GENV, text=True).strip()
+    env = GENV if date is None else {**GENV, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+    subprocess.check_call(["git", "add", "-A"], cwd=repo, env=env)
+    subprocess.check_call(["git", "commit", "-q", "-m", msg], cwd=repo, env=env)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env, text=True).strip()
 
 
 def _pr(n: int, oid: str, ts: str) -> dict:
@@ -150,3 +151,77 @@ def test_precheck_tracks_script_renames_and_distinguishes_deletions(tmp_path: Pa
     # 移出后再真实删除 -> 终点已不存在，正常跳过
     c14 = _commit(repo, {"scripts/night-sandbox/manual/p-escape-live.mjs": None}, "del escaped")
     assert _run(tmp_path, repo, c14, [_pr(203, c4, "2026-12-20T03:00:00Z")], _md(1894), card=1894).returncode == 0
+
+
+def _merge(repo: Path, branch: str, msg: str, date: str) -> str:
+    env = {**GENV, "GIT_AUTHOR_DATE": date, "GIT_COMMITTER_DATE": date}
+    subprocess.check_call(["git", "merge", "-q", "--no-ff", branch, "-m", msg], cwd=repo, env=env)
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env, text=True).strip()
+
+
+def test_precheck_rename_review_regressions(tmp_path: Path, monkeypatch) -> None:
+    import importlib.util
+    import io
+    from contextlib import redirect_stdout
+
+    (repo := tmp_path / "repo-rev").mkdir()
+    subprocess.check_call(["git", "init", "-q", "-b", "main"], cwd=repo)
+    live = "\n".join(f"const step{i} = {i};" for i in range(1, 12)) + "\n"
+    _commit(repo, {"AGENTS.md": AGENTS, ".github/workflows/ci.yml": CI_BASE, "scripts/acceptance-daily.txt": DAILY}, "base", "2026-12-20T00:00:00Z")
+
+    # R1: --no-ff 合并提交只看相对第一父 diff，不漏第二父的未登记脚本/界面改动
+    subprocess.check_call(["git", "checkout", "-q", "-b", "doc-only"], cwd=repo)
+    _commit(repo, {"docs/only.md": "hello\n"}, "doc only", "2026-12-20T00:10:00Z")
+    subprocess.check_call(["git", "checkout", "-q", "main"], cwd=repo)
+    _commit(repo, {"scripts/night-sandbox/p-main-only-live.mjs": live, "apps/librechat/client/src/mainOnly.tsx": "export {}\n"}, "main", "2026-12-20T00:20:00Z")
+    m_doc = _merge(repo, "doc-only", "merge doc-only", "2026-12-20T00:30:00Z")
+    r_m = _run(tmp_path, repo, m_doc, [_pr(301, m_doc, "2026-12-20T00:30:00Z")], _md(1894), card=1894)
+    assert r_m.returncode == 0 and "免界面浏览器核验" in r_m.stdout
+
+    # R2: track_oid != oid 更新时间门槛（跨卡取 max(mts, track_ct)；同卡取该 PR mergedAt）
+    c_add = _commit(repo, {"scripts/night-sandbox/p-cross-live.mjs": live + "// r2\n"}, "add", "2026-12-20T10:00:00Z")
+    c_ren = _commit(repo, {"scripts/night-sandbox/p-cross-live.mjs": None, "scripts/night-sandbox/p-workbench-rename-live.mjs": live + "// r2\n"}, "ren", "2026-12-20T12:00:00Z")
+    for prs_in, ts_bad, ts_ok in (([_pr(302, c_add, "2026-12-20T10:00:00Z")], "2026-12-20T11:00:00Z", "2026-12-20T12:05:00Z"), ([_pr(302, c_add, "2026-12-20T10:00:00Z"), _pr(303, c_ren, "2026-12-20T13:00:00Z")], "2026-12-20T12:30:00Z", "2026-12-20T13:05:00Z")):
+        assert _run(tmp_path, repo, c_ren, prs_in, _md(1815, "", (ts_bad, "p-workbench-rename-live → 5/5 PASS")), card=1815).returncode == 1
+        assert _run(tmp_path, repo, c_ren, prs_in, _md(1815, "", (ts_ok, "p-workbench-rename-live → 5/5 PASS")), card=1815).returncode == 0
+
+    # R3: ui_t 合并保留 max(cut, uts) 与更新的 track_oid（旧 UI 提交的较晚 mergedAt 不覆盖 track_oid）
+    c_ui = _commit(repo, {"apps/librechat/client/src/r3.tsx": "export {}\n"}, "ui", "2026-12-20T13:10:00Z")
+    c_sc = _commit(repo, {"scripts/night-sandbox/p-r3-old-live.mjs": live + "// r3\n"}, "sc", "2026-12-20T13:20:00Z")
+    c_r3 = _commit(repo, {"scripts/night-sandbox/p-r3-old-live.mjs": None, "scripts/night-sandbox/p-workbench-composer-live.mjs": live + "// r3\n"}, "r3", "2026-12-20T13:30:00Z")
+    (dd := tmp_path / "daily-r3/20261220-150000-daily").mkdir(parents=True)
+    p_r3 = [_pr(304, c_ui, "2026-12-20T14:00:00Z"), _pr(305, c_sc, "2026-12-20T13:20:00Z")]
+    (dd / "summary.txt").write_text(f"PASS p-workbench-composer-live · #1728\nacceptance 1/1 PASS · {c_ui}\n", "utf-8")
+    assert _run(tmp_path, repo, c_r3, p_r3, _md(1728), card=1728, ddir=dd.parent).returncode == 1
+    assert _run(tmp_path, repo, c_r3, p_r3, _md(1728, "", ("2026-12-20T13:45:00Z", "p-workbench-composer-live → 5/5 PASS")), card=1728).returncode == 1
+    assert _run(tmp_path, repo, c_r3, p_r3, _md(1728, "", ("2026-12-20T14:05:00Z", "p-workbench-composer-live → 5/5 PASS")), card=1728).returncode == 0
+    (dd / "summary.txt").write_text(f"PASS p-workbench-composer-live · #1728\nacceptance 1/1 PASS · {c_r3}\n", "utf-8")
+    assert _run(tmp_path, repo, c_r3, p_r3, _md(1728), card=1728, ddir=dd.parent).returncode == 0
+
+    # R4a: oid 不在 head 第一父链时走 git diff -M oid head 追踪改名与删除
+    for br, f1, f2, want, needle in (("side-track", "scripts/night-sandbox/p-side-live.mjs", "scripts/night-sandbox/p-side-unreg-live.mjs", 1, "p-side-unreg-live.mjs"), ("side-del", "scripts/night-sandbox/p-sdel-live.mjs", None, 0, "")):
+        subprocess.check_call(["git", "checkout", "-q", "-b", br], cwd=repo)
+        cs = _commit(repo, {f1: live + f"// {br}\n"}, f"{br} add", "2026-12-20T15:00:00Z")
+        _commit(repo, {f1: None, **({f2: live + f"// {br}\n"} if f2 else {})}, f"{br} step", "2026-12-20T15:10:00Z")
+        subprocess.check_call(["git", "checkout", "-q", "main"], cwd=repo)
+        _commit(repo, {f"docs/{br}.md": "1\n"}, f"main {br}", "2026-12-20T15:15:00Z")
+        hm = _merge(repo, br, f"merge {br}", "2026-12-20T15:20:00Z")
+        rs = _run(tmp_path, repo, hm, [_pr(306, cs, "2026-12-20T15:00:00Z")], _md(1894), card=1894)
+        assert rs.returncode == want and (not needle or (needle in rs.stdout and "免界面浏览器核验" not in rs.stdout))
+
+    # R4b: 非 D 缺失不静默跳过，必须拦截且不输出免检
+    spec = importlib.util.spec_from_file_location("accept_precheck_mod", SCRIPT)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    orig_has = mod.git_has
+    monkeypatch.setattr(mod, "git_has", lambda r, rev, p: False if p == "scripts/night-sandbox/p-workbench-rename-live.mjs" else orig_has(r, rev, p))
+    (tmp_path / "p.json").write_text(json.dumps([_pr(302, c_add, "2026-12-20T10:00:00Z")]), "utf-8")
+    (tmp_path / "c.md").write_text(_md(1815), "utf-8")
+    (tmp_path / "t.json").write_text(json.dumps({"ok": True, "git_sha": c_ren}), "utf-8")
+    for k, v in (("AP_ACCEPT_HEAD", c_ren), ("AP_ACCEPT_PRS", str(tmp_path / "p.json")), ("AP_ACCEPT_CARD_MD", str(tmp_path / "c.md")), ("AP_ACCEPT_CARD", "https://example.test/issues/1815"), ("ACCEPT_PRECHECK_GIT_DIR", str(repo)), ("ACCEPT_PRECHECK_TIP_JSON", str(tmp_path / "t.json"))):
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("ACCEPT_PRECHECK_DAILY_DIR", raising=False)
+    with redirect_stdout(buf := io.StringIO()):
+        rc = mod.run_precheck()
+    assert rc == 1 and "不存在" in buf.getvalue() and "免界面浏览器核验" not in buf.getvalue()
