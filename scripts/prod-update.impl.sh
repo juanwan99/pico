@@ -19,6 +19,66 @@ if [ "$CURRENT_SHA" != "$DEPLOY_SHA" ]; then
   exit 2
 fi
 
+pico_now_ms() {
+  if [ -n "${EPOCHREALTIME:-}" ]; then
+    local raw="${EPOCHREALTIME/./}"
+    printf '%s\n' "${raw:0:13}"
+  else
+    printf '%s\n' "$((SECONDS * 1000))"
+  fi
+}
+
+DEPLOY_START_MS="$(pico_now_ms)"
+DEPLOY_MODE="full"
+CURRENT_PHASE="init"
+ACTIVE_PHASE=""
+PHASE_START_MS="$DEPLOY_START_MS"
+T_precheck_ms=0
+T_build_core_ms=0
+T_build_runner_ms=0
+T_accept_lock_ms=0
+T_drain_ms=0
+T_handoff_api_ms=0
+T_up_services_ms=0
+T_probes_ms=0
+T_smoke_ms=0
+T_warmup_ms=0
+HEALTH_FILE=""
+
+phase_begin() {
+  CURRENT_PHASE="$1"
+  ACTIVE_PHASE="$1"
+  PHASE_START_MS="$(pico_now_ms)"
+}
+
+phase_end() {
+  local name="$1" now elapsed var
+  now="$(pico_now_ms)"
+  elapsed=$((now - PHASE_START_MS))
+  if [ "$elapsed" -lt 0 ]; then elapsed=0; fi
+  var="T_${name}_ms"
+  printf -v "$var" '%s' "$elapsed"
+  ACTIVE_PHASE=""
+}
+
+on_impl_exit() {
+  local rc=$? now total elapsed st="ok"
+  if [ -n "${HEALTH_FILE:-}" ]; then
+    rm -f "$HEALTH_FILE"
+  fi
+  if [ "$rc" -ne 0 ]; then st="fail"; fi
+  now="$(pico_now_ms)"
+  if [ -n "$ACTIVE_PHASE" ]; then
+    elapsed=$((now - PHASE_START_MS))
+    if [ "$elapsed" -lt 0 ]; then elapsed=0; fi
+    printf -v "T_${ACTIVE_PHASE}_ms" '%s' "$elapsed"
+  fi
+  total=$((now - DEPLOY_START_MS))
+  if [ "$total" -lt 0 ]; then total=0; fi
+  echo "[pico] timings: mode=${DEPLOY_MODE} status=${st} exit_code=${rc} last_phase=${CURRENT_PHASE} precheck_ms=${T_precheck_ms} build_core_ms=${T_build_core_ms} build_runner_ms=${T_build_runner_ms} accept_lock_ms=${T_accept_lock_ms} drain_ms=${T_drain_ms} handoff_api_ms=${T_handoff_api_ms} up_services_ms=${T_up_services_ms} probes_ms=${T_probes_ms} smoke_ms=${T_smoke_ms} warmup_ms=${T_warmup_ms} total_ms=${total}"
+}
+trap on_impl_exit EXIT
+
 DEPLOY_MARKER="${PICO_DEPLOY_MARKER:-$ROOT/data/pico-release/last-deploy.json}"
 RELEASE_PROOF="${PICO_RELEASE_PROOF:-$ROOT/data/pico-release/proof.json}"
 RELEASE_PROOF_LOCK="${PICO_RELEASE_PROOF_LOCK:-/tmp/pico-release-proof.lock}"
@@ -138,8 +198,11 @@ PY
 }
 
 if [ "${PICO_DEPLOY_LATEST:-0}" = "1" ] && [ "$CURRENT_SHA" = "${PICO_MAIN_SHA:-}" ] && live_matches_target "$CURRENT_SHA"; then
+  DEPLOY_MODE="noop"
   echo "[pico] already live at $CURRENT_SHA (marker, health & tip match) — skipping build/locks/recreate"
+  phase_begin smoke
   run_e2e_smoke fastpath
+  phase_end smoke
   echo "[pico] done — already live at $CURRENT_SHA (no-op)"
   exit 0
 fi
@@ -330,9 +393,13 @@ precheck_base_images() {
     exit 13
   fi
 }
+phase_begin precheck
 precheck_base_images
+phase_end precheck
 
+phase_begin build_core
 docker compose -f "$COMPOSE_FILE" build pico-api librechat pico-sandbox pico-office
+phase_end build_core
 
 # Card #1093 workspace boxes: only when .env arms the runner. Host prerequisites
 # (runsc runtime, pico-ws network) are root work in scripts/pi-runner-host-setup.sh;
@@ -348,7 +415,9 @@ if [ -f .env ] && grep -Eq '^PICO_RUNNER_TOKEN=.{24,}' .env; then
     echo "[pico] FATAL: PICO_RUNNER_TOKEN set but docker network pico-ws missing — run: sudo bash scripts/pi-runner-host-setup.sh" >&2
     exit 15
   fi
+  phase_begin build_runner
   docker compose -f "$COMPOSE_FILE" build pi-runner pi-workspace
+  phase_end build_runner
 fi
 
 # Teacher runs are owned by the pico-api process. Wait first: poll the live
@@ -378,8 +447,11 @@ DRAIN_WAIT_S="${PICO_DEPLOY_DRAIN_WAIT_S:-900}"
 # Strict lock order (fd 9 deploy -> fd 6 pico acceptance -> fd 7 edu acceptance):
 # wait for Pico daily checks and edu-core acceptance before drain + recreate (#1886, edu-core#4735).
 . "$ROOT/scripts/edu-accept-lock.sh"
+phase_begin accept_lock
 pico_accept_lock_take || exit $?
 edu_accept_lock_take || exit $?
+phase_end accept_lock
+phase_begin drain
 DRAIN_POLL_S=5
 inflight="$(inflight_runs_now)"
 if [ "$inflight" -gt 0 ]; then
@@ -396,6 +468,7 @@ if [ "$inflight" -gt 0 ]; then
     echo "[pico] inflight_runs=0 after ${waited}s — recreating"
   fi
 fi
+phase_end drain
 
 health_identity() {
   local port="$1"
@@ -658,12 +731,14 @@ print(json.load(sys.stdin)["services"]["pico-api"]["image"])
 }
 
 HEALTH_FILE="$(mktemp)"
-trap 'rm -f "$HEALTH_FILE"' EXIT
 LISTENER_DIR="$ROOT/data/pico-api-listener"
+phase_begin handoff_api
 clear_release_proof
 deploy_pico_api
+phase_end handoff_api
 
 # Dependencies that name pico-api must not trigger a second Compose convergence.
+phase_begin up_services
 docker compose -f "$COMPOSE_FILE" up -d --no-deps mongo librechat pico-sandbox pico-office meilisearch pico-edu-gw-host edu-pico-gw
 if [ "$RUNNER_ON" = "1" ]; then
   # Recreates only when runner code/config changed; boxes of a restarted
@@ -681,9 +756,12 @@ if [ "$RUNNER_ON" = "1" ]; then
   fi
   echo "[pico] pi-runner ok"
 fi
+phase_end up_services
 
 echo "[pico] ps:"
 docker compose -f "$COMPOSE_FILE" ps
+
+phase_begin probes
 
 # pico-office must answer over its unix socket, or the office write path is
 # down (pico-api fails closed; it never runs scripts in-process). Fake-green guard.
@@ -884,13 +962,17 @@ if command -v ss >/dev/null 2>&1; then
   fi
   echo "[pico] listen check: 18765 not on 0.0.0.0 (ok)"
 fi
+phase_end probes
 
 # E2E smoke gate (#1095, agent-policy §1): the read-only key flows must pass
 # against the tree just deployed, or this deploy is a failure. Same command
 # AGENTS.md registers as E2E-SMOKE. Rollback = redeploy the previous main SHA.
+phase_begin smoke
 run_e2e_smoke
+phase_end smoke
 
 echo "[pico] edge cache warmup:"
+phase_begin warmup
 (
   . "$ROOT/scripts/pico-first-screen-assets.sh"
   public_login="$(mktemp)"
@@ -900,6 +982,7 @@ echo "[pico] edge cache warmup:"
   get_public_page "$public_base" /login "$public_login" 10 "${proxy_args[@]}"
   fetch_first_screen_bundles "$public_base" "$public_login" warm "${proxy_args[@]}"
 )
+phase_end warmup
 
 write_deploy_marker "$CURRENT_SHA" "${PICO_PREV_SHA:-}"
 
