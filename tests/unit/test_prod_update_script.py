@@ -6,6 +6,8 @@ import select
 import shutil
 import socket
 import subprocess
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -1747,3 +1749,115 @@ def test_prod_update_nonimage_fastpath_smoke_fail_and_rollback(tmp_path: Path, h
         h = json.loads(subprocess.check_output(["curl", "-sS", "http://127.0.0.1:18765/health"], env=env, text=True))
         tout = tmp_path / "tip.json"; subprocess.check_call(["curl", "-sS", "-o", str(tout), "https://pico.aivia.asia/api/pico/tip"], env=env)
         t = json.loads(tout.read_text()); assert h["git_sha"] == h["revision"] == t["git_sha"] == t["revision"] == base
+
+
+def _parse_timings(stdout: str) -> dict[str, str]:
+    lines = [ln for ln in stdout.splitlines() if ln.startswith("[pico] timings:")]
+    assert len(lines) == 1, f"expected 1 timings line, got {lines!r}\n{stdout}"
+    parts: dict[str, str] = {}
+    for tok in lines[0].removeprefix("[pico] timings:").strip().split():
+        k, _, v = tok.partition("=")
+        parts[k] = v
+    return parts
+
+
+def test_prod_update_records_stage_timings_on_full_deploy(tmp_path: Path) -> None:
+    fcntl, flock = pytest.importorskip("fcntl"), shutil.which("flock")
+    real_sleep = shutil.which("sleep")
+    if not flock or not real_sleep:
+        pytest.skip("flock or sleep not installed")
+    prod, target = _production_checkout(tmp_path)
+    bin_dir = _fake_runtime(tmp_path, inflight_health_polls=1)
+    docker_bin = bin_dir / "docker"
+    docker_src = docker_bin.read_text(encoding="utf-8")
+    build_arm = '  "compose "*" build "*)\n'
+    assert build_arm in docker_src
+    docker_bin.write_text(
+        docker_src.replace(build_arm, f'{build_arm}    {real_sleep} 0.12\n', 1),
+        encoding="utf-8",
+    )
+    docker_bin.chmod(0o755)
+    sleep_bin = bin_dir / "sleep"
+    sleep_bin.write_text(
+        f'#!/bin/sh\n[ "$1" = "5" ] && exec {real_sleep} 0.12\nexit 0\n',
+        encoding="utf-8",
+    )
+    sleep_bin.chmod(0o755)
+
+    # Hold pico acceptance lock until after build finishes so accept_lock_ms captures real queue wait.
+    accept_lock = prod.parent / "pico-acceptance.lock"
+    built_marker = bin_dir / "built"
+    with open(accept_lock, "a", encoding="utf-8") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        def _release() -> None:
+            deadline = time.monotonic() + 10.0
+            while not built_marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.20)
+            fcntl.flock(holder.fileno(), fcntl.LOCK_UN)
+
+        t_rel = threading.Thread(target=_release, daemon=True)
+        t_rel.start()
+        try:
+            res = _run_prod_update(prod, target, bin_dir)
+        finally:
+            t_rel.join(timeout=5)
+    assert res.returncode == 0, res.stderr
+    t = _parse_timings(res.stdout)
+    assert t["status"] == "ok" and t["exit_code"] == "0" and t["mode"] == "full"
+    for key in (
+        "precheck_ms",
+        "build_core_ms",
+        "build_runner_ms",
+        "accept_lock_ms",
+        "drain_ms",
+        "handoff_api_ms",
+        "up_services_ms",
+        "probes_ms",
+        "smoke_ms",
+        "warmup_ms",
+        "total_ms",
+    ):
+        assert key in t and t[key].isdigit(), f"bad {key} in {t}"
+    assert int(t["build_core_ms"]) >= 100
+    assert int(t["accept_lock_ms"]) >= 80
+    assert int(t["drain_ms"]) >= 100
+    assert int(t["total_ms"]) >= int(t["build_core_ms"]) + int(t["drain_ms"])
+
+
+def test_prod_update_records_stage_timings_on_failure_without_changing_exit_code(
+    tmp_path: Path,
+) -> None:
+    prod, target = _production_checkout(tmp_path)
+    bin_dir = _fake_runtime(tmp_path, smoke_models_http="500")
+    res = _run_prod_update(prod, target, bin_dir)
+    assert res.returncode == 16
+    t = _parse_timings(res.stdout)
+    assert t["status"] == "fail" and t["exit_code"] == "16" and t["last_phase"] == "smoke"
+    assert int(t["total_ms"]) >= 0 and int(t["smoke_ms"]) >= 0
+
+
+def test_prod_update_records_stage_timings_on_early_precheck_failure(tmp_path: Path) -> None:
+    prod, _ = _production_checkout(tmp_path)
+    target = _with_dockerfile(prod, "node:24.16.0-alpine")
+    bin_dir = _fake_runtime(tmp_path)
+    (bin_dir / "base-image-missing").write_text("1\n")
+    (bin_dir / "pull-fails").write_text("1\n")
+    res = _run_prod_update(prod, target, bin_dir)
+    assert res.returncode == 13
+    t = _parse_timings(res.stdout)
+    assert t["status"] == "fail" and t["exit_code"] == "13" and t["last_phase"] == "precheck"
+    assert int(t["build_core_ms"]) == 0 and int(t["total_ms"]) >= int(t["precheck_ms"])
+
+
+def test_prod_update_records_stage_timings_on_idempotent_fast_exit(tmp_path: Path) -> None:
+    prod, target = _production_checkout(tmp_path)
+    _write_deploy_marker(prod, target)
+    bin_dir = _fake_runtime(tmp_path, running_api_sha=target, proof_aware_live=True)
+    res = _run_prod_update(prod, "", bin_dir, "--latest")
+    assert res.returncode == 0, res.stderr
+    t = _parse_timings(res.stdout)
+    assert t["status"] == "ok" and t["exit_code"] == "0" and t["mode"] == "noop"
+    assert int(t["smoke_ms"]) >= 0 and int(t["total_ms"]) >= int(t["smoke_ms"])
+
