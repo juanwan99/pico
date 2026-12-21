@@ -38,7 +38,7 @@ if sha == "":
         raise SystemExit(0)
     prev = old["prev_sha"] if ok(old.get("prev_sha")) else ""
 else:
-    prev = next((c for c in (prev_arg, old.get("sha"), old.get("prev_sha")) if ok(c) and c != sha), "")
+    prev = next((c for c in (old.get("sha"), old.get("prev_sha"), prev_arg) if ok(c) and c != sha), "")
 marker.parent.mkdir(parents=True, exist_ok=True)
 fd, tmp = tempfile.mkstemp(dir=marker.parent, prefix=".last-deploy.")
 try:

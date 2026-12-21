@@ -1594,3 +1594,11 @@ def test_prod_update_second_queued_latest_hits_idempotent_fast_exit(tmp_path: Pa
     second = _run_prod_update(production, "", bin_dir, "--latest")
     assert second.returncode == 0 and "already live" in second.stdout and "smoke 12/12 PASS (prod)" in second.stdout
     assert not (bin_dir / "built").exists() and not (bin_dir / "docker-commands").exists()
+
+
+def test_prod_update_marker_prev_sha_prefers_completed_over_failed_head(tmp_path: Path) -> None:
+    production, sha_y = _production_checkout(tmp_path)
+    _write_deploy_marker(production, "3" * 40)
+    sha_z = _advance_origin_main(tmp_path, production)
+    assert _run_prod_update(production, "", _fake_runtime(tmp_path), "--latest").returncode == 0 and sha_y != "3" * 40
+    assert json.loads((production / "data/pico-release/last-deploy.json").read_text()) == {"sha": sha_z, "prev_sha": "3" * 40}
