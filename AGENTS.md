@@ -86,6 +86,8 @@
 
 工作台追问迟答验收（#1606：追问真等 3 分钟超时后卡片转迟答、任务条不显示「在等你选」、点选后步骤框回执与 run.steer、成品在，整轮约 10 分钟，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话）运行 `node scripts/night-sandbox/p-workbench-ask-late-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
+工作台 Office 预览截断提示验收（#1901：PPT 25 页/24 页边界、XLSX 超 40 行与超 16 列非空、40×16/尾列全空/空表反例、多工作表与单表反例、无脚本注入，仅建校演练校，口令见 docs/UPSTREAM.md #1733，仅改写消息正文列已上传文件名链接，产物与 `/content?preview=1` 走现网真预览，结束时删除本次上传与会话）运行 `node scripts/night-sandbox/p-workbench-office-preview-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。离线反例运行 `node --test scripts/night-sandbox/p-workbench-office-preview-live.test.mjs`。
+
 ## E2E 过门登记（`ap-check` 机读，格式固定，每条独占一行）
 
 命中下列路径的 PR，回执附 `E2E: <命令> → <结果> @<环境>`；`prod-update` 末尾跑同一条冒烟，失败即部署失败（#1095）。
