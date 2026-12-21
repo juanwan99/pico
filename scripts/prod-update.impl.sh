@@ -19,10 +19,54 @@ if [ "$CURRENT_SHA" != "$DEPLOY_SHA" ]; then
   exit 2
 fi
 
+DEPLOY_MARKER="${PICO_DEPLOY_MARKER:-$ROOT/data/pico-release/last-deploy.json}"
+
+write_deploy_marker() {
+  python3 - "$DEPLOY_MARKER" "$1" "${2:-}" <<'PY'
+import json, os, re, sys, tempfile
+from pathlib import Path
+marker, sha, prev_arg = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+ok = lambda s: isinstance(s, str) and bool(re.match(r"^[0-9a-f]{40}$", s))
+try:
+    old = json.loads(marker.read_text(encoding="utf-8"))
+    if not isinstance(old, dict):
+        old = {}
+except (OSError, json.JSONDecodeError):
+    old = {}
+if sha == "":
+    if old.get("sha") != prev_arg:
+        raise SystemExit(0)
+    prev = old["prev_sha"] if ok(old.get("prev_sha")) else ""
+else:
+    prev = next((c for c in (prev_arg, old.get("sha"), old.get("prev_sha")) if ok(c) and c != sha), "")
+marker.parent.mkdir(parents=True, exist_ok=True)
+fd, tmp = tempfile.mkstemp(dir=marker.parent, prefix=".last-deploy.")
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump({"sha": sha, "prev_sha": prev}, fh, sort_keys=True)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, marker)
+except BaseException:
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    raise
+PY
+}
+
 run_e2e_smoke() {
-  local smoke="$ROOT/scripts/e2e-smoke.sh"
-  local prev_sha="${PICO_PREV_SHA:-}"
-  if [ -z "$prev_sha" ]; then
+  local mode="${1:-full}" smoke="$ROOT/scripts/e2e-smoke.sh" prev_sha="${PICO_PREV_SHA:-}"
+  if [ "$mode" = "fastpath" ]; then
+    prev_sha="$(python3 - "$DEPLOY_MARKER" "$CURRENT_SHA" <<'PY'
+import json, re, sys
+from pathlib import Path
+try:
+    v = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8")).get("prev_sha", "")
+except (OSError, json.JSONDecodeError, AttributeError):
+    v = ""
+print(v if isinstance(v, str) and re.match(r"^[0-9a-f]{40}$", v) and v != sys.argv[2] else "")
+PY
+)"
+  elif [ -z "$prev_sha" ]; then
     prev_sha="$(git rev-parse --verify -q 'HEAD@{1}' 2>/dev/null || true)"
   fi
   echo "[pico] e2e smoke:"
@@ -32,69 +76,57 @@ run_e2e_smoke() {
   fi
   if ! PICO_SMOKE_EXPECT_SHA="$CURRENT_SHA" bash "$smoke" --prod; then
     echo "[pico] FATAL: e2e smoke failed — deploy of $CURRENT_SHA is NOT good" >&2
-    echo "[pico] rollback: PICO_DEPLOY_SHA=${prev_sha:-<previous-main-sha>} bash /opt/pico/scripts/prod-update.sh (pre-migration SHA: see docs/OPS-PICO-API-HANDOFF.md)" >&2
+    if [ "$mode" = "fastpath" ] && [ -z "$prev_sha" ]; then
+      echo "[pico] rollback: no distinct prior deployed SHA recorded; check git log before running PICO_DEPLOY_SHA=<previous-main-sha> bash /opt/pico/scripts/prod-update.sh" >&2
+    else
+      echo "[pico] rollback: PICO_DEPLOY_SHA=${prev_sha:-<previous-main-sha>} bash /opt/pico/scripts/prod-update.sh (pre-migration SHA: see docs/OPS-PICO-API-HANDOFF.md)" >&2
+    fi
     exit 16
   fi
   echo "[pico] e2e smoke ok"
 }
 
 live_matches_target() {
-  local target="$1"
-  local api_base="${PICO_SMOKE_API:-http://127.0.0.1:18765}"
-  local pub_base="${PICO_SMOKE_PUBLIC:-https://pico.aivia.asia}"
-  local tip_proxy="${PICO_SMOKE_TIP_PROXY-http://127.0.0.1:7893}"
+  local target="$1" api_base="${PICO_SMOKE_API:-http://127.0.0.1:18765}" pub_base="${PICO_SMOKE_PUBLIC:-https://pico.aivia.asia}"
+  local tip_proxy="${PICO_SMOKE_TIP_PROXY-http://127.0.0.1:7893}" work h_code t_code rc=0
   local -a tip_args=()
   [ -n "$tip_proxy" ] && tip_args=(-x "$tip_proxy")
-  local work h_body t_body h_code t_code rc=0
   work="$(mktemp -d)"
-  h_body="$work/health"
-  t_body="$work/tip"
-  h_code="$(curl -sS -o "$h_body" -w '%{http_code}' --max-time 5 "$api_base/health" 2>/dev/null)" || h_code=000
-  t_code="$(curl -sS -o "$t_body" -w '%{http_code}' --max-time 10 "${tip_args[@]}" "$pub_base/api/pico/tip" 2>/dev/null)" || t_code=000
-  python3 - "$h_code" "$h_body" "$t_code" "$t_body" "$target" <<'PY' || rc=1
+  h_code="$(curl -sS -o "$work/h" -w '%{http_code}' --max-time 5 "$api_base/health" 2>/dev/null)" || h_code=000
+  t_code="$(curl -sS -o "$work/t" -w '%{http_code}' --max-time 10 "${tip_args[@]}" "$pub_base/api/pico/tip" 2>/dev/null)" || t_code=000
+  python3 - "$h_code" "$work/h" "$t_code" "$work/t" "$target" "$DEPLOY_MARKER" <<'PY' || rc=1
 import json, sys
-h_code, h_path, t_code, t_path, target = sys.argv[1:6]
+h_code, h_path, t_code, t_path, target, m_path = sys.argv[1:7]
 if h_code != "200" or t_code != "200":
     print(f"[pico] live check miss: health_http={h_code} tip_http={t_code}", file=sys.stderr)
     raise SystemExit(1)
 try:
-    health = json.load(open(h_path, encoding="utf-8"))
-    tip = json.load(open(t_path, encoding="utf-8"))
+    health = json.loads(open(h_path, encoding="utf-8").read())
+    tip = json.loads(open(t_path, encoding="utf-8").read())
+    marker = json.loads(open(m_path, encoding="utf-8").read())
 except (OSError, json.JSONDecodeError) as exc:
-    print(f"[pico] live check miss: invalid json ({exc})", file=sys.stderr)
+    print(f"[pico] live check miss: {exc}", file=sys.stderr)
     raise SystemExit(1)
-h_ok = (
-    isinstance(health, dict)
-    and health.get("ok") is True
-    and health.get("service") == "pico-api"
-    and health.get("git_sha") == target
-    and health.get("revision") == target
-)
-t_ok = (
-    isinstance(tip, dict)
-    and tip.get("ok") is True
-    and tip.get("git_sha") == target
-    and tip.get("revision") == target
-)
-if not (h_ok and t_ok):
+if not (
+    isinstance(health, dict) and health.get("ok") is True and health.get("service") == "pico-api"
+    and health.get("git_sha") == target and health.get("revision") == target
+    and isinstance(tip, dict) and tip.get("ok") is True
+    and tip.get("git_sha") == target and tip.get("revision") == target
+    and isinstance(marker, dict) and marker.get("sha") == target
+):
     raise SystemExit(1)
 PY
   rm -rf "$work"
   return "$rc"
 }
 
-# pico#1899 (B): queued --latest releases whose MAIN_SHA is already served by both
-# loopback /health and public /api/pico/tip skip build, acceptance locks and recreate,
-# while still running the read-only production E2E smoke gate. Explicit SHA / rollback
-# never takes this path.
-if [ "${PICO_DEPLOY_LATEST:-0}" = "1" ] && [ "$CURRENT_SHA" = "${PICO_MAIN_SHA:-}" ]; then
-  if live_matches_target "$CURRENT_SHA"; then
-    echo "[pico] already live at $CURRENT_SHA (health & tip exact match) — skipping build/locks/recreate"
-    run_e2e_smoke
-    echo "[pico] done — already live at $CURRENT_SHA (no-op)"
-    exit 0
-  fi
+if [ "${PICO_DEPLOY_LATEST:-0}" = "1" ] && [ "$CURRENT_SHA" = "${PICO_MAIN_SHA:-}" ] && live_matches_target "$CURRENT_SHA"; then
+  echo "[pico] already live at $CURRENT_SHA (marker, health & tip match) — skipping build/locks/recreate"
+  run_e2e_smoke fastpath
+  echo "[pico] done — already live at $CURRENT_SHA (no-op)"
+  exit 0
 fi
+write_deploy_marker "" "$CURRENT_SHA"
 
 # Preserve secrets: change only the deployment setting passed to this function.
 stamp_env() {
@@ -850,6 +882,8 @@ echo "[pico] edge cache warmup:"
   get_public_page "$public_base" /login "$public_login" 10 "${proxy_args[@]}"
   fetch_first_screen_bundles "$public_base" "$public_login" warm "${proxy_args[@]}"
 )
+
+write_deploy_marker "$CURRENT_SHA" "${PICO_PREV_SHA:-}"
 
 # Long-run continuity (edu-core#5337 · long-haul E1 resume / E3 stop): the last
 # 7 days of the ledger. Report only — never fails the deploy.

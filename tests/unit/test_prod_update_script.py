@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import select
 import shutil
@@ -1482,127 +1483,114 @@ def test_prod_update_normalizes_compose_api_names(
         )
 
 
+def _write_deploy_marker(production: Path, sha: str, prev_sha: str = "") -> None:
+    p = production / "data/pico-release/last-deploy.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"sha": sha, "prev_sha": prev_sha}), encoding="utf-8")
+
+
+def _live_bodies(sha: str) -> tuple[str, str]:
+    base = f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}"'
+    return base + ',"backend_port":18769,"true_pi_binary_available":true}', base + "}"
+
+
 def test_prod_update_latest_idempotent_skips_build_and_accept_locks_but_runs_smoke(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """pico#1899 B: --latest with live health & tip == MAIN_SHA skips build/locks/recreate."""
     fcntl = pytest.importorskip("fcntl")
     if shutil.which("flock") is None:
         pytest.skip("flock not installed")
     production, sha = _production_checkout(tmp_path)
-    health_json = (
-        f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}",'
-        '"backend_port":18769,"true_pi_binary_available":true}'
-    )
-    tip_json = f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}"}}'
-    bin_dir = _fake_runtime(tmp_path, live_health_body=health_json, live_tip_body=tip_json)
-    edu_lock = production.parent / "no-edu-core" / "acceptance.lock"
+    _write_deploy_marker(production, sha)
+    h, t = _live_bodies(sha)
+    bin_dir = _fake_runtime(tmp_path, live_health_body=h, live_tip_body=t)
+    edu_lock = production.parent / "no-edu-core/acceptance.lock"
     edu_lock.parent.mkdir()
-    pico_lock = production.parent / "pico-acceptance.lock"
     monkeypatch.setenv("PICO_EDU_ACCEPT_LOCK_WAIT_MIN", "0")
     monkeypatch.setenv("PICO_ACCEPT_LOCK_WAIT_S", "0")
-
-    with open(edu_lock, "a") as eh, open(pico_lock, "a") as ph:
+    with open(edu_lock, "a") as eh, open(production.parent / "pico-acceptance.lock", "a") as ph:
         fcntl.flock(eh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(ph.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         result = _run_prod_update(production, "", bin_dir, "--latest")
-
     assert result.returncode == 0, result.stderr
-    assert "already live" in result.stdout
+    assert "already live" in result.stdout and "[pico] e2e smoke ok" in result.stdout
     assert "smoke 12/12 PASS (prod)" in result.stdout
-    assert "[pico] e2e smoke ok" in result.stdout
-    assert not (bin_dir / "built").exists()
-    assert not (bin_dir / "docker-commands").exists()
+    assert not (bin_dir / "built").exists() and not (bin_dir / "docker-commands").exists()
 
 
-@pytest.mark.parametrize(
-    ("health_body", "health_http", "tip_body", "tip_http"),
-    [
-        # health matches but tip is stale
-        ("MATCH", "200", "STALE", "200"),
-        # tip matches but health is stale
-        ("STALE", "200", "MATCH", "200"),
-        # health matches but tip returns 502
-        ("MATCH", "200", '{"ok":false}', "502"),
-        # tip matches but health is unreachable
-        ("", "000", "MATCH", "200"),
-        # revision field missing or mismatched -> fail-closed full deploy
-        ("NO_REV", "200", "MATCH", "200"),
-        ("MATCH", "200", "NO_REV", "200"),
-    ],
-)
-def test_prod_update_latest_falls_back_to_full_deploy_on_probe_mismatch(
-    tmp_path: Path, health_body: str, health_http: str, tip_body: str, tip_http: str,
+@pytest.mark.parametrize(("hb", "hh", "tb", "th", "mk"), [
+    ("M", "200", "S", "200", "M"), ("S", "200", "M", "200", "M"), ("M", "200", '{"ok":false}', "502", "M"),
+    ("", "000", "M", "200", "M"), ("N", "200", "M", "200", "M"), ("M", "200", "N", "200", "M"),
+    ("M", "200", "M", "200", "NONE"), ("M", "200", "M", "200", "S"),
+])
+def test_prod_update_latest_falls_back_to_full_deploy_on_probe_or_marker_mismatch(
+    tmp_path: Path, hb: str, hh: str, tb: str, th: str, mk: str,
 ) -> None:
     production, sha = _production_checkout(tmp_path)
     other = "0" * 40
-    bodies = {
-        "MATCH": f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}"}}',
-        "STALE": f'{{"ok":true,"service":"pico-api","git_sha":"{other}","revision":"{other}"}}',
-        "NO_REV": f'{{"ok":true,"service":"pico-api","git_sha":"{sha}"}}',
+    if mk in ("M", "S"):
+        _write_deploy_marker(production, sha if mk == "M" else other)
+    b = {
+        "M": f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}"}}',
+        "S": f'{{"ok":true,"service":"pico-api","git_sha":"{other}","revision":"{other}"}}',
+        "N": f'{{"ok":true,"service":"pico-api","git_sha":"{sha}"}}',
     }
-    bin_dir = _fake_runtime(
-        tmp_path,
-        live_health_body=bodies.get(health_body, health_body),
-        live_health_http=health_http,
-        live_tip_body=bodies.get(tip_body, tip_body),
-        live_tip_http=tip_http,
-    )
+    bin_dir = _fake_runtime(tmp_path, live_health_body=b.get(hb, hb), live_health_http=hh, live_tip_body=b.get(tb, tb), live_tip_http=th)
     result = _run_prod_update(production, "", bin_dir, "--latest")
     assert result.returncode == 0, result.stderr
-    assert (bin_dir / "built").exists()
-    assert f"health.git_sha exact match: {sha}" in result.stdout
+    assert (bin_dir / "built").exists() and f"health.git_sha exact match: {sha}" in result.stdout
+
+
+def test_prod_update_half_failed_redeploy_blocks_later_latest_fast_exit(tmp_path: Path) -> None:
+    production, sha = _production_checkout(tmp_path)
+    _write_deploy_marker(production, sha, "1" * 40)
+    h, t = _live_bodies(sha)
+    b1, b2 = tmp_path / "b1", tmp_path / "b2"
+    b1.mkdir()
+    b2.mkdir()
+    assert _run_prod_update(production, sha, _fake_runtime(b1, live_health_body=h, live_tip_body=t, edu_gw_down=True)).returncode == 14
+    ok_bin = _fake_runtime(b2, live_health_body=h, live_tip_body=t)
+    retry = _run_prod_update(production, "", ok_bin, "--latest")
+    assert retry.returncode == 0, retry.stderr
+    assert (ok_bin / "built").exists() and "already live" not in retry.stdout
 
 
 def test_prod_update_explicit_sha_or_rollback_never_fast_exits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Explicit PICO_DEPLOY_SHA (same SHA or rollback) must always run full deploy."""
     production, sha = _production_checkout(tmp_path)
-    health_json = f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}"}}'
-    tip_json = f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}"}}'
-    bin_dir = _fake_runtime(tmp_path, live_health_body=health_json, live_tip_body=tip_json)
-    # Even if caller leaked PICO_DEPLOY_LATEST=1 into env, bootstrap without --latest clears it.
+    _write_deploy_marker(production, sha)
+    h, t = _live_bodies(sha)
+    bin_dir = _fake_runtime(tmp_path, live_health_body=h, live_tip_body=t)
     monkeypatch.setenv("PICO_DEPLOY_LATEST", "1")
     result = _run_prod_update(production, sha, bin_dir)
     assert result.returncode == 0, result.stderr
-    assert (bin_dir / "built").exists()
-    assert "already live" not in result.stdout
+    assert (bin_dir / "built").exists() and "already live" not in result.stdout
 
 
-def test_prod_update_latest_idempotent_fails_with_16_when_smoke_fails(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prior", ["2" * 40, ""])
+def test_prod_update_latest_idempotent_fails_with_16_and_safe_rollback_hint(
+    tmp_path: Path, prior: str,
+) -> None:
     production, sha = _production_checkout(tmp_path)
-    health_json = f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}"}}'
-    tip_json = f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}"}}'
-    bin_dir = _fake_runtime(
-        tmp_path,
-        live_health_body=health_json,
-        live_tip_body=tip_json,
-        smoke_models_http="500",
-    )
+    _write_deploy_marker(production, sha, prior)
+    h, t = _live_bodies(sha)
+    bin_dir = _fake_runtime(tmp_path, live_health_body=h, live_tip_body=t, smoke_models_http="500")
     result = _run_prod_update(production, "", bin_dir, "--latest")
-    assert result.returncode == 16
-    assert "e2e smoke failed" in result.stderr
-    assert not (bin_dir / "built").exists()
+    assert result.returncode == 16 and "e2e smoke failed" in result.stderr and not (bin_dir / "built").exists()
+    assert f"PICO_DEPLOY_SHA={sha}" not in result.stderr and (not prior or f"PICO_DEPLOY_SHA={prior}" in result.stderr)
 
 
 def test_prod_update_second_queued_latest_hits_idempotent_fast_exit(tmp_path: Path) -> None:
-    production, _old_sha = _production_checkout(tmp_path)
+    production, old_sha = _production_checkout(tmp_path)
     tip = _advance_origin_main(tmp_path, production)
     bin_dir = _fake_runtime(tmp_path, track_live_sha=True)
-
     first = _run_prod_update(production, "", bin_dir, "--latest")
-    assert first.returncode == 0, first.stderr
-    assert (bin_dir / "built").exists()
-    assert f"health.git_sha exact match: {tip}" in first.stdout
-
+    assert first.returncode == 0 and (bin_dir / "built").exists() and f"health.git_sha exact match: {tip}" in first.stdout
+    assert json.loads((production / "data/pico-release/last-deploy.json").read_text()) == {"sha": tip, "prev_sha": old_sha}
     (bin_dir / "built").unlink()
     if (bin_dir / "docker-commands").exists():
         (bin_dir / "docker-commands").unlink()
-
     second = _run_prod_update(production, "", bin_dir, "--latest")
-    assert second.returncode == 0, second.stderr
-    assert "already live" in second.stdout
-    assert "smoke 12/12 PASS (prod)" in second.stdout
-    assert not (bin_dir / "built").exists()
-    assert not (bin_dir / "docker-commands").exists()
+    assert second.returncode == 0 and "already live" in second.stdout and "smoke 12/12 PASS (prod)" in second.stdout
+    assert not (bin_dir / "built").exists() and not (bin_dir / "docker-commands").exists()
