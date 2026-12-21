@@ -19,11 +19,12 @@ fi
 
 try_nonimage_fastpath() {
   [ -d "$ROOT" ] || return 99
-  if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=normal 2>/dev/null || true)" ]; then
+  local fp_py probe_out base_sha health_sha proof_lock st="" rc=0
+  if ! st="$(git -C "$ROOT" status --porcelain --untracked-files=normal)"; then return 2; fi
+  if [ -n "$st" ]; then
     echo "[pico] BLOCKED: production worktree has local changes; inspect them before deploy" >&2
     git -C "$ROOT" status --short >&2; return 2
   fi
-  local fp_py probe_out base_sha health_sha proof_lock rc=0
   fp_py="$(mktemp)"
   cat >"$fp_py" <<'PY'
 import json, os, re, subprocess, sys, tempfile
@@ -55,8 +56,7 @@ def run_smoke(root, tgt):
     return sm.is_file() and subprocess.run(["bash", str(sm), "--prod"], env={**os.environ, "PICO_SMOKE_EXPECT_SHA": tgt}, check=False).returncode == 0
 def fail_smoke(tgt, prev, note):
     hint = f"PICO_DEPLOY_SHA={prev}" if ok(prev) and prev != tgt else "PICO_DEPLOY_SHA=<previous-main-sha>"
-    print(f"[pico] FATAL: e2e smoke failed in non-image fastpath — {note}\n[pico] rollback: {hint} bash /opt/pico/scripts/prod-update.sh", file=sys.stderr)
-    raise SystemExit(16)
+    print(f"[pico] FATAL: e2e smoke failed in non-image fastpath — {note}\n[pico] rollback: {hint} bash /opt/pico/scripts/prod-update.sh", file=sys.stderr); raise SystemExit(16)
 mode, root = sys.argv[1], Path(sys.argv[2])
 proof_p = Path(os.environ.get("PICO_RELEASE_PROOF") or (root / "data/pico-release/proof.json"))
 marker_p = Path(os.environ.get("PICO_DEPLOY_MARKER") or (root / "data/pico-release/last-deploy.json"))
@@ -64,15 +64,15 @@ if mode == "probe":
     ps = run(["docker", "compose", "-f", sys.argv[3], "ps", "--quiet", "pico-api"], cwd=root)
     cids = [ln.strip() for ln in (ps.stdout or "").splitlines() if ln.strip()]
     if ps.returncode != 0 or len(cids) != 1: skip(f"running pico-api count={len(cids)}")
-    ins = run(["docker", "inspect", cids[0], "--format", "{{json .State.Running}}|{{json .Config.Env}}|{{json .Mounts}}"])
-    parts = (ins.stdout or "").strip().split("|", 2)
-    if ins.returncode != 0 or len(parts) != 3: skip("docker inspect failed")
-    try: running, envs, mounts = (json.loads(x) for x in parts)
+    ins = run(["docker", "inspect", cids[0], "--format", "{{json .}}"])
+    try: obj = json.loads(ins.stdout or "") if ins.returncode == 0 else None
     except json.JSONDecodeError as e: skip(f"inspect json: {e}")
+    if not isinstance(obj, dict): skip("docker inspect failed")
+    running, envs, mounts = (obj.get("State") or {}).get("Running"), (obj.get("Config") or {}).get("Env"), obj.get("Mounts")
     emap = dict(e.split("=", 1) for e in (envs or []) if isinstance(e, str) and "=" in e)
     bsha, exp_dir = emap.get("PICO_GIT_SHA", ""), os.path.realpath(str(proof_p.parent))
     if running is not True or not ok(bsha) or emap.get("PICO_RELEASE_PROOF_PATH") != "/run/pico-release/proof.json": skip("container env/state")
-    if not any(isinstance(m, dict) and m.get("Destination") == "/run/pico-release" and (not m.get("Source") or os.path.realpath(str(m["Source"])) == exp_dir) for m in (mounts or [])): skip("container mount")
+    if not any(isinstance(m, dict) and m.get("Destination") == "/run/pico-release" and m.get("Source") and os.path.realpath(str(m["Source"])) == exp_dir for m in (mounts or [])): skip("container mount")
     api, pub = os.environ.get("PICO_SMOKE_API") or "http://127.0.0.1:18765", os.environ.get("PICO_SMOKE_PUBLIC") or "https://pico.aivia.asia"
     proxy = os.environ["PICO_SMOKE_TIP_PROXY"] if "PICO_SMOKE_TIP_PROXY" in os.environ else "http://127.0.0.1:7893"
     with tempfile.TemporaryDirectory() as td:
@@ -91,8 +91,7 @@ bsha, hsha = sys.argv[3], sys.argv[4]
 specs = (run(["git", "config", "--get-all", "remote.origin.fetch"], cwd=root).stdout or "").splitlines()
 if not any(s.lstrip("+") in ("refs/heads/main:refs/remotes/origin/main", "refs/heads/*:refs/remotes/origin/*") for s in specs): skip("origin fetch refspec")
 if run(["git", "fetch", "--no-write-fetch-head", "origin", "refs/heads/main:refs/pico-release/origin-main"], cwd=root).returncode != 0: skip("git fetch failed")
-rev = run(["git", "rev-parse", "--verify", "refs/pico-release/origin-main^{commit}"], cwd=root)
-tgt = (rev.stdout or "").strip()
+rev = run(["git", "rev-parse", "--verify", "refs/pico-release/origin-main^{commit}"], cwd=root); tgt = (rev.stdout or "").strip()
 if rev.returncode != 0 or not ok(tgt): skip("invalid target sha")
 anc = lambda a, b: run(["git", "merge-base", "--is-ancestor", a, b], cwd=root).returncode == 0
 if not (anc(bsha, tgt) and anc(hsha, tgt)): skip("non-monotonic target")
@@ -101,15 +100,13 @@ except OSError as e: skip(f"read proof: {e}")
 cur, mk = (rjson(proof_p, 4096) if orig is not None else None), (rjson(marker_p) or {})
 cur_rel = cur.get("release_sha") if (cur and cur.get("base_sha") == bsha and ok(cur.get("release_sha"))) else None
 if cur_rel and not anc(cur_rel, tgt): skip("proof ahead of target")
-if mk.get("sha") != (cur_rel or bsha): skip("state changed under lock")
+if mk.get("sha") != (cur_rel or bsha) or (run(["git", "rev-parse", "HEAD"], cwd=root).stdout or "").strip() not in (bsha, hsha): skip("state changed under lock")
 if tgt == hsha or (cur_rel == tgt and mk.get("sha") == tgt):
     if not run_smoke(root, tgt): fail_smoke(tgt, mk.get("prev_sha", ""), "live state unchanged")
     print(f"[pico] e2e smoke ok\n[pico] done — non-image fastpath already live at {tgt}"); raise SystemExit(0)
 diff = run(["git", "diff", "--name-status", "-z", "-M", bsha, tgt], cwd=root, text=False)
 if diff.returncode != 0: skip("git diff failed")
-toks = diff.stdout.split(b"\x00")
-if toks and toks[-1] == b"": toks.pop()
-paths, i = [], 0
+toks = diff.stdout.split(b"\x00"); (toks.pop() if toks and toks[-1] == b"" else None); paths, i = [], 0
 try:
     while i < len(toks):
         st = toks[i].decode("utf-8"); i += 1
@@ -132,13 +129,10 @@ try: awrite(marker_p, json.dumps({"sha": tgt, "prev_sha": prev}, sort_keys=True)
 except OSError as e: print(f"[pico] FATAL: failed to write deploy marker: {e}", file=sys.stderr); raise SystemExit(18)
 print(f"[pico] e2e smoke ok\n[pico] done — non-image fastpath live at {tgt} (base {bsha})")
 PY
-  probe_out="$(python3 "$fp_py" probe "$ROOT" "$COMPOSE_FILE")" || rc=$?
-  [ "$rc" -eq 0 ] || { rm -f "$fp_py"; return "$rc"; }
-  read -r base_sha health_sha <<<"$probe_out"; proof_lock="${PICO_RELEASE_PROOF_LOCK:-/tmp/pico-release-proof.lock}"
-  mkdir -p "$(dirname "$proof_lock")"; rc=0
-  ( if command -v flock >/dev/null 2>&1; then exec 8>>"$proof_lock"; flock -w "${PICO_RELEASE_PROOF_LOCK_WAIT_S:-120}" 8 || { echo "[pico] fastpath skip: proof lock busy" >&2; exit 99; }; fi
-    python3 "$fp_py" apply "$ROOT" "$base_sha" "$health_sha" ) || rc=$?
-  rm -f "$fp_py"; return "$rc"
+  probe_out="$(python3 "$fp_py" probe "$ROOT" "$COMPOSE_FILE")" || rc=$?; [ "$rc" -eq 0 ] || { rm -f "$fp_py"; return "$rc"; }
+  read -r base_sha health_sha <<<"$probe_out"; proof_lock="${PICO_RELEASE_PROOF_LOCK:-/tmp/pico-release-proof.lock}"; mkdir -p "$(dirname "$proof_lock")"; rc=0
+  ( if command -v flock >/dev/null 2>&1; then exec 8>>"$proof_lock"; flock -w "${PICO_RELEASE_PROOF_LOCK_WAIT_S:-300}" 8 || { echo "[pico] fastpath skip: proof lock busy" >&2; exit 99; }; fi
+    python3 "$fp_py" apply "$ROOT" "$base_sha" "$health_sha" ) || rc=$?; rm -f "$fp_py"; return "$rc"
 }
 if [[ ${1:-} == --latest && -z "${PICO_DEPLOY_SHA:-}" ]]; then
   fp_rc=0; try_nonimage_fastpath || fp_rc=$?; case "$fp_rc" in 0) exit 0 ;; 2|16|18) exit "$fp_rc" ;; esac
