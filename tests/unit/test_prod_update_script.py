@@ -105,6 +105,8 @@ def _fake_runtime(
     live_tip_body: str | None = None,
     live_tip_http: str = "200",
     track_live_sha: bool = False,
+    running_api_sha: str | None = None, running_api_count: int = 1, running_api_mount: str | None = None,
+    running_api_proof_env: str | None = "/run/pico-release/proof.json", proof_aware_live: bool = False,
 ) -> Path:
     """Install fake docker/ss/curl. Login returns only the HTTP status body (curl -w).
 
@@ -159,6 +161,23 @@ def _fake_runtime(
         (bin_dir / "live-tip-http").write_text(live_tip_http)
     if track_live_sha:
         (bin_dir / "track-live-sha").touch()
+    if running_api_sha is not None:
+        (bin_dir / "running-api-ids").write_text("".join(f"api-{i}\n" for i in range(running_api_count)))
+        envs = [f"PICO_GIT_SHA={running_api_sha}", "PIPE_SECRET=a|b|c"] + ([f"PICO_RELEASE_PROOF_PATH={running_api_proof_env}"] if running_api_proof_env is not None else [])
+        mounts = [{"Destination": "/run/pico-release", "Source": running_api_mount}] if running_api_mount is not None else []
+        (bin_dir / "running-api-inspect").write_text(json.dumps({"State": {"Running": True}, "Config": {"Env": envs}, "Mounts": mounts}) + "\n")
+        (bin_dir / "live-base-sha").write_text(running_api_sha)
+    if proof_aware_live:
+        (bin_dir / "proof-aware-live").touch()
+        (bin_dir / "eval-live-sha").write_text(
+            "#!/usr/bin/env python3\nimport json, os, re, sys\nfrom pathlib import Path\n"
+            "h = Path(__file__).resolve().parent; b = (h / 'live-base-sha').read_text().strip() if (h / 'live-base-sha').exists() else os.environ.get('PICO_GIT_SHA', '')\n"
+            "p = Path(os.environ.get('PICO_RELEASE_PROOF') or Path(os.environ.get('PICO_ROOT', '')) / 'data/pico-release/proof.json'); s = b\n"
+            "if re.fullmatch(r'[0-9a-f]{40}', b) and p.is_file() and 0 < p.stat().st_size <= 4096:\n"
+            "    try: d = json.loads(p.read_text(encoding='utf-8'))\n"
+            "    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e: d = None; print(e, file=sys.stderr)\n"
+            "    if isinstance(d, dict) and d.get('base_sha') == b and re.fullmatch(r'[0-9a-f]{40}', str(d.get('release_sha', ''))): s = d['release_sha']\nprint(s)\n"
+        )
     (bin_dir / "docker").write_text(
         "#!/usr/bin/env bash\n"
         'here="$(cd "$(dirname "$0")" && pwd)"\n'
@@ -184,6 +203,8 @@ def _fake_runtime(
         '  "compose "*" ps --quiet pico-api-listener")\n'
         '    if [ -s "$here/old-api-port" ]; then echo listener; fi\n'
         '    exit 0 ;;\n'
+        '  "compose "*" ps --quiet pico-api") [ -f "$here/running-api-ids" ] && cat "$here/running-api-ids"; exit 0 ;;\n'
+        '  "inspect "*"{{json .}}"*) [ -f "$here/running-api-inspect" ] && cat "$here/running-api-inspect" || exit 1; exit 0 ;;\n'
         '  "compose "*" config --format json pico-api")\n'
         '    echo \'{"services":{"pico-api":{"image":"pico-api:fixture"}}}\'; exit 0 ;;\n'
         '  "compose "*" config --hash pico-api") echo "pico-api current"; exit 0 ;;\n'
@@ -201,8 +222,8 @@ def _fake_runtime(
         f'    echo "true sha256:current {"current" if api_unchanged else "previous"}"; exit 0 ;;\n'
         '  "inspect --format "*"config-hash"*" new-api") echo "true sha256:current current"; exit 0 ;;\n'
         '  "compose "*" up -d --no-deps "*)\n'
-        '    if [ -f "$here/track-live-sha" ] && [ -n "${PICO_GIT_SHA:-}" ]; then\n'
-        '      printf "%s" "$PICO_GIT_SHA" >"$here/live-sha"\n'
+        '    if [ -n "${PICO_GIT_SHA:-}" ] && { [ -f "$here/track-live-sha" ] || [ -f "$here/proof-aware-live" ]; }; then\n'
+        '      printf "%s" "$PICO_GIT_SHA" >"$here/live-sha"; printf "%s" "$PICO_GIT_SHA" >"$here/live-base-sha"\n'
         '    fi\n'
         '    exit 0 ;;\n'
         '  "compose "*" up --no-start "*" pico-api")\n'
@@ -219,7 +240,7 @@ def _fake_runtime(
         '    exit 0 ;;\n'
         '  "exec new-api curl "*)\n'
         '    if [ -f "$here/interrupted" ] && [ "$(cat "$here/interrupted")" = created ]; then exit 7; fi\n'
-        '    sha="$PICO_GIT_SHA"\n'
+        '    sha="$PICO_GIT_SHA"; [ -f "$here/proof-aware-live" ] && { printf "%s" "$PICO_GIT_SHA" >"$here/live-base-sha"; sha="$("$here/eval-live-sha")"; }\n'
         f'    case "{candidate_health}" in\n'
         '      down) exit 7 ;;\n'
         '      wrong-sha) sha=previous ;;\n'
@@ -234,7 +255,8 @@ def _fake_runtime(
         '  "run "*"edu-pico-gw:18765/health"*)\n'
         '    : >"$here/edu-gw-probed"\n'
         '    if [ -f "$here/edu-gw-down" ]; then exit 1; fi\n'
-        '    printf \'{"ok":true,"git_sha":"%s"}\' "$PICO_GIT_SHA"\n'
+        '    gw_sha="$PICO_GIT_SHA"; [ -f "$here/proof-aware-live" ] && gw_sha="$("$here/eval-live-sha")"\n'
+        '    printf \'{"ok":true,"git_sha":"%s"}\' "$gw_sha"\n'
         "    exit 0 ;;\n"
         '  "rm new-api"|"rm -f new-api")\n'
         f'    if [ {int(candidate_rm_fail)} = 1 ]; then echo "candidate rm failed" >&2; exit 1; fi\n'
@@ -318,6 +340,10 @@ def _fake_runtime(
         '    if [[ "$format" == *%header* ]]; then printf \'\\t%s\' "$cached"; fi ;;\n'
         "  */health)\n"
         "    here=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
+        "    if [ -f \"$here/proof-aware-live\" ]; then\n"
+        "      s=\"$(\"$here/eval-live-sha\")\"; hb=\"$(printf '{\"ok\":true,\"service\":\"pico-api\",\"git_sha\":\"%s\",\"revision\":\"%s\",\"backend_port\":18769,\"true_pi_binary_available\":true}' \"$s\" \"$s\")\"\n"
+        "      if [ -n \"$out_file\" ]; then printf '%s' \"$hb\" >\"$out_file\"; printf '200'; else printf '%s' \"$hb\"; fi; exit 0\n"
+        "    fi\n"
         "    if [ -f \"$here/live-health-body\" ] && [ -z \"${PICO_GIT_SHA:-}\" ]; then\n"
         "      code=\"$(cat \"$here/live-health-http\")\"\n"
         "      if [ -n \"$out_file\" ]; then cp \"$here/live-health-body\" \"$out_file\"; printf '%s' \"$code\";\n"
@@ -389,6 +415,10 @@ def _fake_runtime(
         + login_body
         # ---- E2E smoke gate endpoints (scripts/e2e-smoke.sh --prod) ----
         + "  */api/pico/tip)\n"
+        "    if [ -f \"$here/proof-aware-live\" ]; then\n"
+        "      s=\"$(\"$here/eval-live-sha\")\"; [ -n \"$out_file\" ] && printf '{\"ok\":true,\"service\":\"pico-api\",\"git_sha\":\"%s\",\"revision\":\"%s\"}' \"$s\" \"$s\" >\"$out_file\"\n"
+        "      if [[ \"$format\" == *time_total* ]]; then printf '200 0.1'; else printf '200'; fi; exit 0\n"
+        "    fi\n"
         "    if [ -f \"$here/live-tip-body\" ] && [ -z \"${PICO_GIT_SHA:-}\" ]; then\n"
         "      code=\"$(cat \"$here/live-tip-http\")\"\n"
         "      if [ -n \"$out_file\" ]; then cp \"$here/live-tip-body\" \"$out_file\"; printf '%s' \"$code\";\n"
@@ -473,6 +503,7 @@ def _run_deploy(
             "PICO_DEPLOY_SHA": sha,
             # Never share the host lock with a real deploy on this machine.
             "PICO_DEPLOY_LOCK": _bash_path(production.parent / "deploy.lock"),
+            "PICO_RELEASE_PROOF_LOCK": _bash_path(production.parent / "proof.lock"),
             "PICO_ACCEPT_LOCK": _bash_path(production.parent / "pico-acceptance.lock"),
             # Nor the edu-core acceptance lock (edu-core#4735): a fixture dir, absent → skip.
             "PICO_EDU_ACCEPT_LOCK": _bash_path(production.parent / "no-edu-core" / "acceptance.lock"),
@@ -1483,6 +1514,11 @@ def test_prod_update_normalizes_compose_api_names(
         )
 
 
+def _no_docker_mutations(bin_dir: Path) -> bool:
+    p = bin_dir / "docker-commands"
+    return not p.exists() or all(c.startswith(("compose -f docker-compose.host.yml ps --quiet pico-api", "inspect ")) for c in p.read_text().splitlines())
+
+
 def _write_deploy_marker(production: Path, sha: str, prev_sha: str = "") -> None:
     p = production / "data/pico-release/last-deploy.json"
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -1515,7 +1551,7 @@ def test_prod_update_latest_idempotent_skips_build_and_accept_locks_but_runs_smo
     assert result.returncode == 0, result.stderr
     assert "already live" in result.stdout and "[pico] e2e smoke ok" in result.stdout
     assert "smoke 12/12 PASS (prod)" in result.stdout
-    assert not (bin_dir / "built").exists() and not (bin_dir / "docker-commands").exists()
+    assert not (bin_dir / "built").exists() and _no_docker_mutations(bin_dir)
 
 
 @pytest.mark.parametrize(("hb", "hh", "tb", "th", "mk"), [
@@ -1593,7 +1629,7 @@ def test_prod_update_second_queued_latest_hits_idempotent_fast_exit(tmp_path: Pa
         (bin_dir / "docker-commands").unlink()
     second = _run_prod_update(production, "", bin_dir, "--latest")
     assert second.returncode == 0 and "already live" in second.stdout and "smoke 12/12 PASS (prod)" in second.stdout
-    assert not (bin_dir / "built").exists() and not (bin_dir / "docker-commands").exists()
+    assert not (bin_dir / "built").exists() and _no_docker_mutations(bin_dir)
 
 
 def test_prod_update_marker_prev_sha_prefers_completed_over_failed_head(tmp_path: Path) -> None:
@@ -1602,3 +1638,109 @@ def test_prod_update_marker_prev_sha_prefers_completed_over_failed_head(tmp_path
     sha_z = _advance_origin_main(tmp_path, production)
     assert _run_prod_update(production, "", _fake_runtime(tmp_path), "--latest").returncode == 0 and sha_y != "3" * 40
     assert json.loads((production / "data/pico-release/last-deploy.json").read_text()) == {"sha": sha_z, "prev_sha": "3" * 40}
+
+
+def _commit_main(tmp_path: Path, prod: Path, ops: list[tuple[str, str, str]], tag: str) -> str:
+    up = tmp_path / f"up-{tag}"
+    _run("git", "clone", "--branch", "main", _run("git", "remote", "get-url", "origin", cwd=prod).stdout.strip(), str(up), cwd=tmp_path)
+    _run("git", "config", "user.email", "ci@pico.local", cwd=up); _run("git", "config", "user.name", "Pico CI", cwd=up)
+    for op, a, b in ops:
+        (up / (a if op == "w" else b)).parent.mkdir(parents=True, exist_ok=True)
+        (up / a).write_text(b, encoding="utf-8") if op == "w" else _run("git", "mv", a, b, cwd=up)
+    _run("git", "add", "-A", cwd=up); _run("git", "commit", "-m", tag, cwd=up); _run("git", "push", "origin", "main", cwd=up)
+    return _run("git", "rev-parse", "HEAD", cwd=up).stdout.strip()
+
+def _fastpath_fixture(tmp_path: Path, **rt_kw) -> tuple[Path, str, Path]:
+    prod, base = _production_checkout(tmp_path); rel = prod / "data/pico-release"; rel.mkdir(parents=True, exist_ok=True); _write_deploy_marker(prod, base)
+    return prod, base, _fake_runtime(tmp_path, **{"running_api_sha": base, "running_api_mount": _bash_path(rel), "proof_aware_live": True, **rt_kw})
+
+@pytest.mark.parametrize("path", [
+    "docs/guide.md", ".github/workflows/ci.yml", "tests/unit/test_demo.py", "scripts/night-sandbox/probe.sh",
+    "scripts/acceptance-daily.txt", "scripts/ci-foo.py", "scripts/accept-precheck.py", "scripts/catch_guard.py",
+])
+def test_prod_update_nonimage_fastpath_bypasses_all_locks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    fcntl, flock = pytest.importorskip("fcntl"), shutil.which("flock")
+    if not flock: pytest.skip("flock not installed")
+    prod, base, bin_dir = _fastpath_fixture(tmp_path); tip = _commit_main(tmp_path, prod, [("w", path, "x\n")], "wl")
+    (bin_dir / "flock").write_text(f'#!/bin/sh\n[ "$*" = "-w 1800 9" ] && exec {flock} -w 0 9\nexec {flock} "$@"\n'); (bin_dir / "flock").chmod(0o755)
+    edu_lock = prod.parent / "no-edu-core/acceptance.lock"; edu_lock.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("PICO_ACCEPT_LOCK_WAIT_S", "0"); monkeypatch.setenv("PICO_EDU_ACCEPT_LOCK_WAIT_MIN", "0")
+    with open(prod.parent / "deploy.lock", "a") as dl, open(prod.parent / "pico-acceptance.lock", "a") as pl, open(edu_lock, "a") as el:
+        for h in (dl, pl, el): fcntl.flock(h.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        res = _run_prod_update(prod, "", bin_dir, "--latest")
+    proof = prod / "data/pico-release/proof.json"
+    assert res.returncode == 0 and not (bin_dir / "built").exists() and _no_docker_mutations(bin_dir) and not (prod / ".git/FETCH_HEAD").exists(), res.stderr
+    assert _run("git", "rev-parse", "HEAD", cwd=prod).stdout.strip() == base and (proof.stat().st_mode & 0o777) == 0o644 and "smoke 12/12 PASS (prod)" in res.stdout
+    assert json.loads(proof.read_text()) == {"base_sha": base, "release_sha": tip} and json.loads((prod / "data/pico-release/last-deploy.json").read_text()) == {"sha": tip, "prev_sha": base}
+
+@pytest.mark.parametrize(("case", "ops", "rt_kw", "explicit"), [
+    ("mixed", [("w", "docs/a.md", "1\n"), ("w", "services/api/x.py", "1\n")], {}, False), ("agents", [("w", "AGENTS.md", "1\n")], {}, False), ("readme", [("w", "README.md", "1\n")], {}, False),
+    ("rt_md", [("w", "services/orchestrator/system.md", "1\n")], {}, False), ("backup", [("w", "scripts/backup-pico.sh", "1\n")], {}, False), ("mv_out", [("mv", "docs/s.md", "services/moved.md")], {}, False),
+    ("mv_in", [("mv", "services/s.md", "docs/m.md")], {}, False), ("prior_code", [("w", "services/api/x.py", "1\n")], {}, False), ("no_marker", [("w", "docs/a.md", "1\n")], {}, False),
+    ("no_mount", [("w", "docs/a.md", "1\n")], {"running_api_mount": None}, False), ("empty_src", [("w", "docs/a.md", "1\n")], {"running_api_mount": ""}, False),
+    ("no_env", [("w", "docs/a.md", "1\n")], {"running_api_proof_env": None}, False), ("two_ctr", [("w", "docs/a.md", "1\n")], {"running_api_count": 2}, False), ("explicit", [("w", "docs/a.md", "1\n")], {}, True),
+])
+def test_prod_update_nonimage_fastpath_rejections(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, ops: list[tuple[str, str, str]], rt_kw: dict, explicit: bool) -> None:
+    prod, base = _production_checkout(tmp_path)
+    if case in ("mv_out", "mv_in"):
+        base = _commit_main(tmp_path, prod, [("w", "docs/s.md", "s\n"), ("w", "services/s.md", "s\n")], "seed")
+        _run("git", "fetch", "origin", "main", cwd=prod); _run("git", "checkout", "--detach", base, cwd=prod)
+    rel = prod / "data/pico-release"; rel.mkdir(parents=True, exist_ok=True)
+    if case != "no_marker": _write_deploy_marker(prod, base)
+    bin_dir = _fake_runtime(tmp_path, **{"running_api_sha": base, "running_api_mount": _bash_path(rel), "proof_aware_live": True, **rt_kw})
+    tip = _commit_main(tmp_path, prod, ops, "c1")
+    if case == "prior_code": tip = _commit_main(tmp_path, prod, [("w", "docs/after.md", "d\n")], "c2")
+    if explicit: monkeypatch.setenv("PICO_DEPLOY_LATEST", "1")
+    res = _run_prod_update(prod, tip, bin_dir) if explicit else _run_prod_update(prod, "", bin_dir, "--latest")
+    assert res.returncode == 0 and (bin_dir / "built").exists() and _run("git", "rev-parse", "HEAD", cwd=prod).stdout.strip() == tip, res.stderr
+
+def test_prod_update_nonimage_fastpath_concurrent_readonly_and_dirty(tmp_path: Path) -> None:
+    fcntl, flock = pytest.importorskip("fcntl"), shutil.which("flock")
+    if not flock: pytest.skip("flock not installed")
+    prod, base, bin_dir = _fastpath_fixture(tmp_path); d1 = _commit_main(tmp_path, prod, [("w", "docs/a.md", "1\n")], "d1")
+    sig = tmp_path / "pw"; os.mkfifo(sig)
+    (bin_dir / "flock").write_text(f'#!/bin/sh\n[ "$*" = "-w 300 8" ] && echo w > "{sig}"\n[ "$*" = "-w 1800 9" ] && exec {flock} -w 0 9\nexec {flock} "$@"\n'); (bin_dir / "flock").chmod(0o755)
+    with ThreadPoolExecutor(max_workers=2) as pool, (tmp_path / "proof.lock").open("a") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        with os.fdopen(os.open(sig, os.O_RDWR | os.O_NONBLOCK), "rb") as rd:
+            futs = [pool.submit(_run_prod_update, prod, "", bin_dir, "--latest") for _ in range(2)]
+            assert all(select.select([rd], [], [], 10)[0] and rd.readline() == b"w\n" for _ in range(2))
+            d2 = _commit_main(tmp_path, prod, [("w", "docs/b.md", "2\n")], "d2")
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        assert all(f.result(timeout=30).returncode == 0 for f in futs)
+    rel = prod / "data/pico-release"
+    assert not (bin_dir / "built").exists() and json.loads((rel / "proof.json").read_text()) == {"base_sha": base, "release_sha": d2}
+    _run("git", "update-ref", "refs/heads/main", d1, cwd=tmp_path / "origin.git"); _run("git", "update-ref", "-d", "refs/pico-release/origin-main", cwd=prod)
+    (bin_dir / "flock").write_text(f'#!/bin/sh\n[ "$*" = "-w 1800 9" ] && exec {flock} -w 0 9\nexec {flock} "$@"\n')
+    with (tmp_path / "deploy.lock").open("a") as dl:
+        fcntl.flock(dl, fcntl.LOCK_EX | fcntl.LOCK_NB); reg = _run_prod_update(prod, "", bin_dir, "--latest")
+    assert reg.returncode == 5 and "non-monotonic" in reg.stderr and json.loads((rel / "proof.json").read_text()) == {"base_sha": base, "release_sha": d2}
+    st_latest = _run_prod_update(prod, "", bin_dir, "--latest")
+    assert st_latest.returncode == 5 and "newer than" in st_latest.stderr and json.loads((rel / "proof.json").read_text())["release_sha"] == d2
+    (bin_dir / "built").unlink(); _run("git", "update-ref", "refs/heads/main", d2, cwd=tmp_path / "origin.git"); _commit_main(tmp_path, prod, [("w", "docs/c.md", "3\n")], "d3")
+    _run("git", "fetch", "origin", "main", cwd=prod); _run("git", "checkout", "--detach", d1, cwd=prod)
+    with (tmp_path / "deploy.lock").open("a") as dl:
+        fcntl.flock(dl, fcntl.LOCK_EX | fcntl.LOCK_NB); mid = _run_prod_update(prod, "", bin_dir, "--latest")
+    assert mid.returncode == 5 and "state changed under lock" in mid.stderr and json.loads((rel / "proof.json").read_text())["release_sha"] == d2
+    _run("git", "checkout", "--detach", base, cwd=prod); rel.chmod(0o555)
+    try: ro = _run_prod_update(prod, "", bin_dir, "--latest")
+    finally: rel.chmod(0o755)
+    assert ro.returncode == 18 and not (bin_dir / "built").exists() and not list(rel.glob(".proof.*")) and json.loads((rel / "proof.json").read_text())["release_sha"] == d2
+    (prod / "dirty.txt").write_text("x\n"); assert _run_prod_update(prod, "", bin_dir, "--latest").returncode == 2
+    (prod / "dirty.txt").unlink(); (prod / ".git/index").write_bytes(b"bad"); assert _run_prod_update(prod, "", bin_dir, "--latest").returncode == 2
+
+@pytest.mark.parametrize("had_prior", [False, True])
+def test_prod_update_nonimage_fastpath_smoke_fail_and_rollback(tmp_path: Path, had_prior: bool) -> None:
+    prod, base, ok_bin = _fastpath_fixture(tmp_path); prior = _commit_main(tmp_path, prod, [("w", "docs/p.md", "p\n")], "p") if had_prior else base
+    if had_prior: assert _run_prod_update(prod, "", ok_bin, "--latest").returncode == 0
+    target = _commit_main(tmp_path, prod, [("w", "docs/f.md", "f\n")], "f"); bad = tmp_path / "bad"; bad.mkdir()
+    bad_bin = _fake_runtime(bad, running_api_sha=base, running_api_mount=_bash_path(prod / "data/pico-release"), proof_aware_live=True, smoke_models_http="500")
+    res = _run_prod_update(prod, "", bad_bin, "--latest"); proof = prod / "data/pico-release/proof.json"
+    assert res.returncode == 16 and not (bad_bin / "built").exists() and f"PICO_DEPLOY_SHA={target}" not in res.stderr and json.loads((prod / "data/pico-release/last-deploy.json").read_text())["sha"] == prior
+    assert (json.loads(proof.read_text()) == {"base_sha": base, "release_sha": prior}) if had_prior else (not proof.exists())
+    if had_prior:
+        rb = _run_prod_update(prod, base, ok_bin); assert rb.returncode == 0 and not proof.exists() and f"health.git_sha exact match: {base}" in rb.stdout
+        env = {**os.environ, "PATH": f"{_bash_path(ok_bin)}{os.pathsep}{os.environ['PATH']}", "PICO_ROOT": _bash_path(prod)}
+        h = json.loads(subprocess.check_output(["curl", "-sS", "http://127.0.0.1:18765/health"], env=env, text=True))
+        tout = tmp_path / "tip.json"; subprocess.check_call(["curl", "-sS", "-o", str(tout), "https://pico.aivia.asia/api/pico/tip"], env=env)
+        t = json.loads(tout.read_text()); assert h["git_sha"] == h["revision"] == t["git_sha"] == t["revision"] == base

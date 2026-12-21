@@ -20,6 +20,23 @@ if [ "$CURRENT_SHA" != "$DEPLOY_SHA" ]; then
 fi
 
 DEPLOY_MARKER="${PICO_DEPLOY_MARKER:-$ROOT/data/pico-release/last-deploy.json}"
+RELEASE_PROOF="${PICO_RELEASE_PROOF:-$ROOT/data/pico-release/proof.json}"
+RELEASE_PROOF_LOCK="${PICO_RELEASE_PROOF_LOCK:-/tmp/pico-release-proof.lock}"
+clear_release_proof() {
+  [ -e "$RELEASE_PROOF" ] || return 0
+  mkdir -p "$(dirname "$RELEASE_PROOF_LOCK")"
+  ( if command -v flock >/dev/null 2>&1; then exec 8>>"$RELEASE_PROOF_LOCK"; flock -w "${PICO_RELEASE_PROOF_LOCK_WAIT_S:-300}" 8 || { echo "[pico] FATAL: release proof lock timeout" >&2; exit 5; }; fi
+    python3 - "$RELEASE_PROOF" "$DEPLOY_SHA" "${PICO_DEPLOY_LATEST:-0}" "$ROOT" <<'PY'
+import json, os, re, subprocess, sys; p, d, latest, root = sys.argv[1:5]
+if latest == "1" and os.path.isfile(p):
+    try: rel = (json.loads(open(p, encoding="utf-8").read()) or {}).get("release_sha", "")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, AttributeError): rel = ""
+    if isinstance(rel, str) and re.fullmatch(r"[0-9a-f]{40}", rel) and rel != d and subprocess.run(["git", "merge-base", "--is-ancestor", d, rel], cwd=root, check=False).returncode == 0:
+        print(f"[pico] BLOCKED: release proof {rel} is newer than {d}; rerun --latest", file=sys.stderr); raise SystemExit(5)
+if os.path.exists(p): os.unlink(p)
+PY
+  )
+}
 
 write_deploy_marker() {
   python3 - "$DEPLOY_MARKER" "$1" "${2:-}" <<'PY'
@@ -643,6 +660,7 @@ print(json.load(sys.stdin)["services"]["pico-api"]["image"])
 HEALTH_FILE="$(mktemp)"
 trap 'rm -f "$HEALTH_FILE"' EXIT
 LISTENER_DIR="$ROOT/data/pico-api-listener"
+clear_release_proof
 deploy_pico_api
 
 # Dependencies that name pico-api must not trigger a second Compose convergence.
