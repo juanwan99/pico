@@ -41,9 +41,13 @@ def _fake_repo(base: Path) -> Path:
     lock = {
         "name": "LibreChat", "lockfileVersion": 3, "packages": {
             "": {"name": "LibreChat"},
+            "api": {"name": "@librechat/backend"},
+            "client": {"name": "@librechat/frontend"},
+            "packages/api": {"name": "@librechat/api"},
             "node_modules/jest": {"version": "30.2.0"},
             "node_modules/vite": {"version": "8.1.6"},
             "node_modules/playwright-core": {"version": "1.56.1"},
+            "node_modules/opt-only": {"version": "1.0.0", "optional": True},
             "node_modules/@librechat/api": {"resolved": "packages/api", "link": True},
             "api/node_modules/dep-a": {"version": "1.0.0"},
             "client/node_modules/dep-b": {"version": "2.0.0"},
@@ -247,9 +251,27 @@ def test_librechat_npm_cache(tmp_path: Path, monkeypatch) -> None:
     (lc / "package-lock.json").write_text(old_lock + "\n", encoding="utf-8")
     assert json.loads(_run("env-key", "--kind", "librechat-npm", repo=repo, env=e1).stdout)["key"] != k_lc
     (lc / "package-lock.json").write_text(old_lock, encoding="utf-8")
+    for ws_rel in ("api/package.json", "packages/api/package.json"):
+        ws_pj = lc / ws_rel
+        orig_ws = ws_pj.read_text("utf-8")
+        ws_pj.write_text(orig_ws + "\n", encoding="utf-8")
+        assert json.loads(_run("env-key", "--kind", "librechat-npm", repo=repo, env=e1).stdout)["key"] != k_lc
+        ws_pj.write_text(orig_ws, encoding="utf-8")
     assert _run("env-key", "--kind", "librechat-npm", repo=tmp_path / "empty").returncode != 0
     _fake_librechat_nm(lc)
     assert mod._verify("librechat-npm", lc, repo, False) == 0
+    # Missing required nested package in .package-lock.json must fail verify.
+    nm_lock_p = lc / "node_modules/.package-lock.json"
+    nm_data = json.loads(nm_lock_p.read_text("utf-8"))
+    del nm_data["packages"]["api/node_modules/dep-a"]
+    nm_lock_p.write_text(json.dumps(nm_data), encoding="utf-8")
+    assert mod._verify("librechat-npm", lc, repo, False) != 0
+    # Non-dict JSON root or non-dict package entry must fail verify & clean without AttributeError.
+    for bad_json in ("null", "[]", '{"lockfileVersion":3,"packages":{"node_modules/jest":"bad"}}'):
+        _fake_librechat_nm(lc)
+        nm_lock_p.write_text(bad_json, encoding="utf-8")
+        assert mod._verify("librechat-npm", lc, repo, True) != 0
+        assert not (lc / "node_modules").exists() and (lc / "package.json").is_file()
     _fake_librechat_nm(lc, jest_ver="29.0.0")
     assert mod._verify("librechat-npm", lc, repo, False) != 0
     _fake_librechat_nm(lc, vite_rc=1)
@@ -276,9 +298,12 @@ def test_ci_workflow_action_and_paths_contract() -> None:
     yml, act = (ROOT / ".github/workflows/ci.yml").read_text("utf-8"), (ROOT / ".github/actions/ci-cache/action.yml").read_text("utf-8")
     for tok in ("name: python-lint-test", "name: product-ui-librechat-shell", "name: product-ui-tests", "./.github/actions/ci-cache", "kind: python", "kind: pi", "kind: librechat-npm", "root: apps/librechat", "kind: playwright-py", "kind: playwright-librechat", "kind: playwright-ext", "pytest -n auto --dist loadfile --durations=20 tests/unit", "pytest -n auto --dist loadfile --durations=20 tests/integration", "pytest -q tests/security", "pytest -q tests/replay", "node scripts/night-sandbox/p-workbench-continue-local.mjs"):
         assert tok in yml, tok
+    assert (ROOT / "apps/librechat/package-lock.json").is_file()
     _, ws_dirs, _ = _load_mod()._librechat_layout(ROOT)
     for sub in ("apps/librechat/node_modules", *(f"apps/librechat/{d}/node_modules" for d in ws_dirs)):
         assert sub in yml, sub
+    paths_res = json.loads(subprocess.run([sys.executable, str(ROOT / "scripts/ci-paths.py"), "--event", "pull_request", "--repo", str(ROOT), "--from-stdin"], input="M\tapps/librechat/package-lock.json\n", capture_output=True, text=True, check=True).stdout)
+    assert paths_res["python"] is True
     assert "uses: actions/cache@v4" not in yml
     for tok in ("scripts/ci-cache.py env-key", "actions/cache/restore@v4", "restore-keys:", "scripts/ci-cache.py ensure", "inputs.root || inputs.path", "actions/cache/save@v4", "${{ github.run_id }}-${{ github.run_attempt }}", "working-directory: ${{ github.workspace }}"):
         assert tok in act, tok

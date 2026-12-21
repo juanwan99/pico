@@ -18,7 +18,6 @@ TAINT_NAMES = frozenset({".env", "storageState.json", "junit.xml", "__pycache__"
 TAINT_SUFFIXES = (".pem", ".key", ".p12", ".sqlite", ".db")
 PI_CFG_REL = "services/orchestrator/pico_orchestrator/true_pi/config.py"
 PW_NODE_DIRS = {"playwright-librechat": "apps/librechat", "playwright-ext": "apps/browser-extension"}
-LIBRECHAT_CORE_PKGS = ("node_modules/jest", "node_modules/vite", "node_modules/playwright-core")
 
 
 def _os_id() -> str:
@@ -104,7 +103,9 @@ def _spec(kind: str, repo: Path) -> dict[str, str]:
         lock_h, epoch = _hash_files(repo, (PI_CFG_REL,), extra=pkg.encode() + b"\0"), daily
         tool_ver = f"node{_cmd_ver(['node', '-v'])}-npm{_cmd_ver(['npm', '-v'])}"
     elif kind == "librechat-npm":
-        lock_h, epoch = _hash_files(repo, ("apps/librechat/package.json", "apps/librechat/package-lock.json")), locked
+        lock_data, _, ws_links = _librechat_layout(repo)
+        ws_roots = sorted({*ws_links.values(), *(k for k, v in (lock_data.get("packages") or {}).items() if k and "node_modules/" not in k and isinstance(v, dict))})
+        lock_h, epoch = _hash_files(repo, ("apps/librechat/package.json", "apps/librechat/package-lock.json", *(f"apps/librechat/{d}/package.json" for d in ws_roots))), locked
         tool_ver = f"node{_cmd_ver(['node', '-v'])}-npm{_cmd_ver(['npm', '-v'])}"
     elif kind in ("playwright-py", *PW_NODE_DIRS):
         rel = "requirements-dev.txt" if kind == "playwright-py" else f"{PW_NODE_DIRS[kind]}/package-lock.json"
@@ -166,15 +167,23 @@ def _probe_librechat(root: Path, repo: Path) -> str | None:
         nm_lock = json.loads(nm_lock_p.read_text("utf-8"))
     except ValueError as exc:
         return f"invalid .package-lock.json: {exc}"
-    lock_pkgs, nm_pkgs = lock_data.get("packages") or {}, nm_lock.get("packages") or {}
+    if not isinstance(nm_lock, dict):
+        return "invalid .package-lock.json: root must be object"
+    lock_pkgs, nm_pkgs = lock_data.get("packages") or {}, nm_lock.get("packages")
     if nm_lock.get("lockfileVersion") != lock_data.get("lockfileVersion") or not isinstance(nm_pkgs, dict) or not nm_pkgs:
         return "node_modules lockfileVersion mismatch or empty"
-    for k in LIBRECHAT_CORE_PKGS:
-        if k in lock_pkgs and nm_pkgs.get(k, {}).get("version") != lock_pkgs[k].get("version"):
-            return f"package version mismatch: {k}"
+    for k, v in lock_pkgs.items():
+        if "node_modules/" not in k or not isinstance(v, dict) or v.get("optional") or v.get("devOptional") or v.get("link") or not v.get("version"):
+            continue
+        got = nm_pkgs.get(k)
+        if not isinstance(got, dict) or got.get("version") != v["version"]:
+            return f"missing or mismatched package: {k}"
     for k, v in nm_pkgs.items():
-        if k in lock_pkgs and lock_pkgs[k].get("version") and v.get("version") != lock_pkgs[k].get("version"):
-            return f"nested version mismatch: {k}"
+        if not isinstance(v, dict):
+            return f"invalid package entry: {k}"
+        lv = lock_pkgs.get(k)
+        if isinstance(lv, dict) and lv.get("version") and v.get("version") != lv["version"]:
+            return f"installed version mismatch: {k}"
     for rel_link, target_rel in ws_links.items():
         lp, tp = root / rel_link, root / target_rel
         if not lp.exists() or os.path.realpath(lp) != os.path.realpath(tp):
