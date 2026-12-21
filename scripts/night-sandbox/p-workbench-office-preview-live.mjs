@@ -4,6 +4,8 @@
  * 现网浏览器执行流与每日清单登记见步 2 PR。
  */
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { crc32, deflateRawSync } from 'node:zlib';
 
 const MIME_PPTX = 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
@@ -141,4 +143,9 @@ export async function assertPreviewFrame(frame, rawHtml, expect) {
   const text = await frame.locator('body').innerText();
   for (const needle of expect.include) assert.ok(text.includes(needle), `missing: ${needle}`);
   for (const needle of expect.exclude) assert.ok(!text.includes(needle), `unexpected: ${needle}`);
+}
+
+if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+  console.error('p-workbench-office-preview-live: 现网浏览器执行流将在 #1901 步 2 PR 合入，当前仅导出夹具与 iframe 断言');
+  process.exitCode = 1;
 }

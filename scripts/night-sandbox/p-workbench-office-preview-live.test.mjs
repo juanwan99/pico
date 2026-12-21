@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { loadPlaywright } from './lib.mjs';
 import {
   assertPreviewFrame, buildPptx, buildXlsx, copy, fixtures,
@@ -11,11 +13,14 @@ const read = file => readFileSync(new URL('../../' + file, import.meta.url), 'ut
 test('copy, limits, selectors and OOXML fixtures match product source', () => {
   const previewPy = read('services/orchestrator/pico_orchestrator/office/preview.py');
   const panelTsx = read('apps/librechat/client/src/components/Chat/ResultPanel.tsx');
+  const limit = name => previewPy.match(new RegExp(`^${name} = (\\d+)$`, 'm'))?.[1];
+  const [maxSlides, maxRows, maxCols] = ['_MAX_SLIDES', '_MAX_XLSX_ROWS', '_MAX_XLSX_COLS'].map(limit);
+  assert.ok(maxSlides && maxRows && maxCols);
   for (const text of [
-    '_MAX_SLIDES = 24', '_MAX_XLSX_ROWS = 40', '_MAX_XLSX_COLS = 16', "class='deck-note'", "class='preview-note'",
-    '共 {total_slides} 页，这里只显示前 {_MAX_SLIDES} 页，完整内容请下载',
-    '只显示前 {_MAX_XLSX_ROWS} 行、{_MAX_XLSX_COLS} 列，完整内容请下载',
-    '本文件共 {sheet_count} 张表，这里只显示当前一张', '<p>空表</p>',
+    `<aside class='deck-note'>${copy.pptxNote('{total_slides}').replace(maxSlides, '{_MAX_SLIDES}')}</aside>`,
+    `<p class='preview-note'>${copy.xlsxTrunc.replace(maxRows, '{_MAX_XLSX_ROWS}').replace(maxCols, '{_MAX_XLSX_COLS}')}</p>`,
+    `<p class='preview-note'>${copy.xlsxSheets('{sheet_count}')}</p>`,
+    `<p>${copy.emptySheet}</p>`,
   ]) assert.ok(previewPy.includes(text), text);
   for (const text of ['data-testid="result-panel"', 'data-testid="artifact-pane-preview"',
     "data-testid={officePreview ? 'artifact-office-iframe' : 'artifact-html-iframe'}", copy.closePreview]) {
@@ -27,6 +32,10 @@ test('copy, limits, selectors and OOXML fixtures match product source', () => {
   for (const item of fixtures) assert.equal(item.build().subarray(0, 2).toString('ascii'), 'PK', item.key);
   assert.ok(buildPptx(25).includes('ppt/slides/slide25.xml'));
   assert.ok(buildXlsx([['总表', [['a']]], ['附表一', [['b']]], ['附表二', [['c']]]]).includes('xl/worksheets/sheet3.xml'));
+  const script = fileURLToPath(new URL('./p-workbench-office-preview-live.mjs', import.meta.url));
+  const cli = spawnSync(process.execPath, [script, '--bad-arg'], { encoding: 'utf8' });
+  assert.equal(cli.status, 1);
+  assert.match(cli.stderr, /步 2 PR/);
 });
 
 test('real Chromium iframe assertions pass valid HTML and catch missing, false-positive or script-injected HTML', async () => {
