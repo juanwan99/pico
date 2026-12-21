@@ -426,8 +426,14 @@ def _migrate_sqlite_sync(conn) -> None:
         conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN request_message_id TEXT")
 
     if "seen_at" not in run_columns:
-        conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN seen_at DATETIME")
-        conn.exec_driver_sql(_BACKFILL_SEEN_AT_SQL)
+        # Python sqlite3 autocommits DDL unless an explicit transaction is open;
+        # acquire a write lock first so ADD COLUMN and backfill are atomic and race-safe.
+        if not conn.connection.driver_connection.in_transaction:
+            conn.exec_driver_sql("BEGIN IMMEDIATE")
+        run_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(runs)")}
+        if "seen_at" not in run_columns:
+            conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN seen_at DATETIME")
+            conn.exec_driver_sql(_BACKFILL_SEEN_AT_SQL)
 
     run_indexes = {row[1] for row in conn.exec_driver_sql("PRAGMA index_list(runs)")}
     if _RUNS_TERMINAL_DONE_AT.name not in run_indexes:
