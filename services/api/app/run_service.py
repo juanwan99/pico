@@ -87,9 +87,15 @@ def _allow_inflight_to_finish() -> None:
     _cancel_on_shutdown_tasks.discard(asyncio.current_task())
 
 
-def cancel_shutdown_runs() -> set[asyncio.Task[Any]]:
+def cancel_shutdown_runs(
+    *, loop: asyncio.AbstractEventLoop | None = None
+) -> set[asyncio.Task[Any]]:
     """Cancel workspace execution at SIGTERM, before the server closes its listener."""
-    pending = {t for t in _cancel_on_shutdown_tasks if not t.done()}
+    pending = {
+        t
+        for t in _cancel_on_shutdown_tasks
+        if not t.done() and (loop is None or t.get_loop() is loop)
+    }
     for task in pending:
         if not task.cancelling():
             task.cancel()
@@ -104,11 +110,12 @@ async def drain_inflight_runs(
     Does not invent a second worker OS: only awaits tasks already scheduled
     in this event loop, then callers should reconcile any still-open ledger rows.
     """
-    pending = {t for t in _inflight_run_tasks if not t.done()}
+    loop = asyncio.get_running_loop()
+    pending = {t for t in _inflight_run_tasks if not t.done() and t.get_loop() is loop}
     if not pending:
         return {"waited": 0, "remaining": 0, "timed_out": 0}
     # The signal hook may already have cancelled execution; await its checkpoint once.
-    shutdown_tasks = cancel_shutdown_runs() if cancel_shutdown_tasks else set()
+    shutdown_tasks = cancel_shutdown_runs(loop=loop) if cancel_shutdown_tasks else set()
     if shutdown_tasks:
         for result in await asyncio.gather(*shutdown_tasks, return_exceptions=True):
             if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):

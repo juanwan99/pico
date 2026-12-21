@@ -81,3 +81,58 @@ async def test_drain_inflight_times_out_and_cancels() -> None:
     assert result["remaining"] == 1
     with pytest.raises(asyncio.CancelledError):
         await t
+
+
+def test_real_drain_inflight_ignores_foreign_loop_tasks() -> None:
+    """pico#1907: drain_inflight_runs must only await/cancel tasks on the running loop."""
+    from app import run_service
+
+    other = asyncio.new_event_loop()
+    foreign_normal = other.create_task(asyncio.sleep(30))
+    foreign_shutdown = other.create_task(asyncio.sleep(30))
+    run_service._track_inflight(foreign_normal)
+    run_service._track_inflight(foreign_shutdown, cancel_on_shutdown=True)
+    try:
+        async def _check() -> None:
+            for cancel_shutdown in (False, True):
+                res = await asyncio.wait_for(
+                    run_service.drain_inflight_runs(
+                        timeout_s=5.0, cancel_shutdown_tasks=cancel_shutdown
+                    ),
+                    timeout=0.5,
+                )
+                assert res == {"waited": 0, "remaining": 0, "timed_out": 0}
+
+        asyncio.run(_check())
+        assert not foreign_normal.cancelled() and not foreign_shutdown.cancelled()
+    finally:
+        for t in (foreign_normal, foreign_shutdown):
+            t.cancel()
+        other.run_until_complete(
+            asyncio.gather(foreign_normal, foreign_shutdown, return_exceptions=True)
+        )
+        other.close()
+
+
+@pytest.fixture
+def _verify_inflight_drained_after_loop():
+    done: list[bool] = []
+    yield done
+    from app import run_service
+
+    assert done == [True]
+    assert not run_service._inflight_run_tasks
+
+
+@pytest.mark.asyncio
+async def test_async_test_drains_tracked_task_before_loop_close(
+    _verify_inflight_drained_after_loop: list[bool],
+) -> None:
+    """pico#1907: tracked fire-and-forget tasks finish before pytest-asyncio closes the loop."""
+    from app import run_service
+
+    async def bg() -> None:
+        await asyncio.sleep(0.02)
+        _verify_inflight_drained_after_loop.append(True)
+
+    run_service._track_inflight(asyncio.create_task(bg()))
