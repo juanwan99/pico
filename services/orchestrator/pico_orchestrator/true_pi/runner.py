@@ -188,6 +188,114 @@ def look_read_call(tool: str, args: Mapping[str, Any]) -> bool:
     return path.lower().endswith(_IMAGE_EXT) and "/attachments/" not in path
 
 
+_INLINE_WRITE_RE = re.compile(
+    r"\bwriteFile(?:Sync)?\s*\(|\bwrite_(?:text|bytes)\s*\("
+    r"|\bopen\s*\((?:'[^']*'|\"[^\"]*\"|\([^)]*\)|[^;()'\"])*(?:,\s*|\bmode\s*=\s*)\\?['\"][rbt]*[wax+][rwxabt+]*\\?['\"]"
+    r"|\.\s*open\s*\(\s*(?:mode\s*=\s*)?\\?['\"][rbt]*[wax+][rwxabt+]*\\?['\"]|\.(?:save(?:fig)?|to_excel|to_csv|to_html)\s*\("
+)
+_HEREDOC_OP_RE = re.compile(
+    r"<<(-?)[ \t]*(?:'([^'\n]+)'|\"([^\"\n]+)\"|\\([A-Za-z0-9_.-]+)|([A-Za-z0-9_.-]+))"
+)
+_STDOUT_REDIR_RE = re.compile(
+    r"(?:(?:^|[\s;|&(])(?:1|&)|(?:^|[^0-9<>&]))(?:>>|>\||>(?![>|]))"
+    r"(?!&(?:[0-9]+|-)(?:$|[\s;|&)]))(?!\s*/dev/null(?:$|[\s;|&)]))\s*(?=[^\s;|&)])"
+)
+_HARMLESS_REDIR_RE = re.compile(r"[0-9&]*>>?\|?(?:&(?:[0-9]+|-)|\s*[^\s;|&)]+)|<+\s*[^\s;|&)]+")
+_CMD_SPLIT_RE = re.compile(r"&&|\|\||;|\||\n|\$\(|\(|`|(?<![>&])&(?![>&])")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHORT_I_RE = re.compile(r"^-[A-Za-z]*i")
+_INTERP_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|node(?:js)?)$")
+_PLACEHOLDER_RE = re.compile(r"__[QH](\d+)__")
+
+
+def _strip_shell_payload(command: str) -> tuple[str, list[str]]:
+    """Replace heredoc bodies and quoted strings with placeholders and return them."""
+    out, cur, payloads, pending, quote, qbuf = [], [], [], [], "", []
+    for line in command.replace("\r\n", "\n").split("\n"):
+        if not quote and pending:
+            delim, strip_tabs, hid = pending[0]
+            if (line.lstrip("\t") if strip_tabs else line) == delim:
+                pending.pop(0)
+            else:
+                payloads[hid] += line + "\n"
+            continue
+        i, n = 0, len(line)
+        while i < n:
+            ch = line[i]
+            if quote:
+                if quote == '"' and ch == "\\" and i + 1 < n:
+                    qbuf.append(line[i + 1])
+                    i += 2
+                elif ch == quote:
+                    text = "".join(qbuf)
+                    cur.append("/dev/null" if text == "/dev/null" else f"__Q{len(payloads)}__")
+                    if text != "/dev/null":
+                        payloads.append(text)
+                    quote, qbuf, i = "", [], i + 1
+                else:
+                    qbuf.append(ch)
+                    i += 1
+            elif ch == "\\" and i + 1 < n:
+                cur.append("_")
+                i += 2
+            elif ch == "#" and (i == 0 or line[i - 1] in " \t"):
+                break
+            elif ch in "'\"":
+                quote, qbuf, i = ch, [], i + 1
+            elif line[i : i + 2] == "<<" and line[i : i + 3] != "<<<" and (m := _HEREDOC_OP_RE.match(line, i)):
+                hid = len(payloads)
+                payloads.append("")
+                pending.append((m.group(2) or m.group(3) or m.group(4) or m.group(5) or "", bool(m.group(1)), hid))
+                cur.append(f" __H{hid}__ ")
+                i = m.end()
+            else:
+                cur.append(ch)
+                i += 1
+        if quote:
+            qbuf.append("\n")
+        else:
+            out.append("".join(cur))
+            cur = []
+    return "\n".join(out + (["".join(cur)] if cur else [])), payloads
+
+
+def bash_writes_file(command: str) -> bool:
+    """True when a bash command writes or modifies a file (mirror of look-cap.ts)."""
+    if not command or not command.strip():
+        return False
+    stripped, payloads = _strip_shell_payload(command)
+    if _STDOUT_REDIR_RE.search(stripped):
+        return True
+    for seg in _CMD_SPLIT_RE.split(_HARMLESS_REDIR_RE.sub(" ", stripped)):
+        tokens = seg.split()
+        idx = 0
+        while idx < len(tokens) and (_ENV_ASSIGN_RE.match(tokens[idx]) or tokens[idx] in {"command", "env"}):
+            idx += 1
+        if idx >= len(tokens):
+            continue
+        cmd, args = tokens[idx].rsplit("/", 1)[-1], tokens[idx + 1 :]
+        if cmd in {"cp", "mv", "patch"}:
+            return True
+        if _INTERP_RE.match(cmd) and (
+            "__H" in seg
+            or (cmd.startswith("python") and any(a == "-c" or a.startswith("-c__Q") for a in args))
+            or (cmd.startswith("node") and any(a in {"-e", "-p", "-pe", "-ep", "--eval", "--print"} or a.startswith(("-e__Q", "-p__Q", "--eval=", "--print=")) for a in args))
+        ) and _INLINE_WRITE_RE.search(_PLACEHOLDER_RE.sub(lambda m: payloads[int(m.group(1))], seg)):
+            return True
+        elif cmd in {"sed", "perl"}:
+            opts = args[: args.index("--")] if "--" in args else args
+            if any(_SHORT_I_RE.match(a) or (cmd == "sed" and (a == "--in-place" or a.startswith("--in-place="))) for a in opts):
+                return True
+        elif cmd == "tee":
+            dd = args.index("--") if "--" in args else len(args)
+            targets = [a for a in args[:dd] if not (a.startswith("-") and len(a) > 1)] + args[dd + 1 :]
+            if any(a not in {"/dev/null", "-"} for a in targets):
+                return True
+        elif cmd == "dd" and any(a.startswith("of=") and a != "of=/dev/null" for a in args):
+            return True
+    return False
+
+
 # Gateway tools the workspace makes redundant (same job, done in the box).
 BOX_HIDDEN_TOOLS = frozenset({"sandbox_office_lib", "workspace_write_file"})
 # Never a teacher deliverable. Scripts are: coding sits beside office (v3.1),
