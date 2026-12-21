@@ -255,14 +255,6 @@ jobs:
           name: librechat-dist
           path: apps/librechat
 
-      - name: Workbench composer and uploads (mock, including P5 agent upload)
-        working-directory: apps/librechat
-        env:
-          E2E_CHROMIUM_CHANNEL: chrome
-        run: >
-          npx playwright test --config=e2e/playwright.config.mock.ts --reporter=list --retries=0
-          pico-ux-plus-attach pico-ux-composer-type-icon pico-ux-visual-chat
-
       # Owner 2026-08-23 A: Pico-named client tests that are currently green.
       # Full client jest (313 suites) = 29 failed / 90 failed: zh-Hans vs
       # upstream English UI tests + stale Pico copy. Not fixed in this card.
@@ -270,21 +262,55 @@ jobs:
       # picoSandboxSession.test.ts. usePicoTaskLedger.spec.tsx is green again and runs (#1792).
       # packages/api jest dropped: 312 files hung past 15min (run 32644669520 cancelled).
       # This card is a UI door, not an api-package door.
-      - name: Client jest (Pico target suite)
-        working-directory: apps/librechat/client
-        env:
-          NODE_ENV: development
-          NODE_OPTIONS: --max-old-space-size=4096
-        run: >
-          npx jest --ci --coverage=false
-          --testPathPatterns='src/hooks/Pico/|src/utils/__tests__/pico|src/components/Chat/__tests__/MainDeliveryStrip|src/components/Chat/__tests__/ResultPanel|src/components/Chat/__tests__/SandboxWebPane|src/components/Chat/__tests__/PaneChatDock|src/components/Chat/__tests__/Landing.composer|src/components/Chat/__tests__/ChatTitleEditor|src/components/Chat/__tests__/PointsBar|src/components/Chat/__tests__/TurnPointsFooter|src/components/Chat/__tests__/RunTimeline|src/components/Chat/__tests__/PicoAskBar|src/components/Chat/__tests__/TaskRunBar|src/components/Chat/RunLoadingIndicator|src/components/Chat/__tests__/MemoryStrip|src/components/Workbench/GatewayAdminPage|src/data-provider/pico/api.test|src/components/Conversations/ConvoLink.test|src/hooks/Messages/__tests__/useSubmitMessage|src/hooks/Input/useAutoSave|src/hooks/SSE/__tests__/useEventHandlers.titleSave|src/components/Projects/__tests__/ProjectWorkspace'
-          --testPathIgnorePatterns='Pico/usePicoTaskLedger\.cancel|picoSandboxSession\.test'
-
-      - name: Pico proxy jest (preview=1 allowlist)
-        working-directory: apps/librechat/api
-        env:
-          NODE_ENV: test
-        run: npx jest --ci --coverage=false --testPathPatterns='server/routes/pico.test|server/services/picoSteer.test|server/services/picoTaskConversation.test'
+      # pico#1859 step 3: run Playwright mock (cwd apps/librechat, 1 worker) in parallel
+      # with Client + Proxy Jest (cwds apps/librechat/client & api, 2 workers); every
+      # test pattern, env var, and failure exit code is preserved identically.
+      - name: Playwright mock and Jest suites (parallel)
+        run: |
+          python3 scripts/ci-cache.py run-parallel --spec - <<'PICO_SUITE_EOF'
+          [
+            {
+              "name": "playwright-mock",
+              "cwd": "apps/librechat",
+              "env": {"E2E_CHROMIUM_CHANNEL": "chrome"},
+              "steps": [
+                {
+                  "name": "Workbench composer and uploads (mock, including P5 agent upload)",
+                  "cmd": [
+                    "npx", "playwright", "test",
+                    "--config=e2e/playwright.config.mock.ts",
+                    "--reporter=list", "--retries=0",
+                    "pico-ux-plus-attach", "pico-ux-composer-type-icon", "pico-ux-visual-chat"
+                  ]
+                }
+              ]
+            },
+            {
+              "name": "jest-suites",
+              "steps": [
+                {
+                  "name": "Client jest (Pico target suite)",
+                  "cwd": "apps/librechat/client",
+                  "env": {"NODE_ENV": "development", "NODE_OPTIONS": "--max-old-space-size=4096"},
+                  "cmd": [
+                    "npx", "jest", "--ci", "--coverage=false",
+                    "--testPathPatterns=src/hooks/Pico/|src/utils/__tests__/pico|src/components/Chat/__tests__/MainDeliveryStrip|src/components/Chat/__tests__/ResultPanel|src/components/Chat/__tests__/SandboxWebPane|src/components/Chat/__tests__/PaneChatDock|src/components/Chat/__tests__/Landing.composer|src/components/Chat/__tests__/ChatTitleEditor|src/components/Chat/__tests__/PointsBar|src/components/Chat/__tests__/TurnPointsFooter|src/components/Chat/__tests__/RunTimeline|src/components/Chat/__tests__/PicoAskBar|src/components/Chat/__tests__/TaskRunBar|src/components/Chat/RunLoadingIndicator|src/components/Chat/__tests__/MemoryStrip|src/components/Workbench/GatewayAdminPage|src/data-provider/pico/api.test|src/components/Conversations/ConvoLink.test|src/hooks/Messages/__tests__/useSubmitMessage|src/hooks/Input/useAutoSave|src/hooks/SSE/__tests__/useEventHandlers.titleSave|src/components/Projects/__tests__/ProjectWorkspace",
+                    "--testPathIgnorePatterns=Pico/usePicoTaskLedger\\.cancel|picoSandboxSession\\.test"
+                  ]
+                },
+                {
+                  "name": "Pico proxy jest (preview=1 allowlist)",
+                  "cwd": "apps/librechat/api",
+                  "env": {"NODE_ENV": "test"},
+                  "cmd": [
+                    "npx", "jest", "--ci", "--coverage=false",
+                    "--testPathPatterns=server/routes/pico.test|server/services/picoSteer.test|server/services/picoTaskConversation.test"
+                  ]
+                }
+              ]
+            }
+          ]
+          PICO_SUITE_EOF
 
   workbench-continue:
     needs: [changes, product-ui-build]

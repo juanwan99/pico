@@ -8,9 +8,13 @@ import json
 import os
 import platform
 import re
+import resource
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -293,14 +297,104 @@ def _ensure(kind: str, root: Path, repo: Path, gh_output: str | None) -> int:
     return 0
 
 
+def _load_parallel_spec(spec_arg: str, repo: Path) -> list[dict]:
+    raw = sys.stdin.read() if spec_arg == "-" else Path(spec_arg).read_text("utf-8")
+    data = json.loads(raw)
+    if not isinstance(data, list) or not data:
+        raise ValueError("parallel spec must be a non-empty JSON list")
+    lanes, seen_cwds, seen_names = [], {}, set()
+    for lane in data:
+        if not isinstance(lane, dict) or not isinstance(lane.get("name"), str) or not lane["name"].strip():
+            raise ValueError("lane requires non-empty string name")
+        if lane["name"] in seen_names:
+            raise ValueError(f"duplicate lane name: {lane['name']!r}")
+        seen_names.add(lane["name"])
+        steps_raw = lane.get("steps")
+        if not isinstance(steps_raw, list) or not steps_raw:
+            raise ValueError(f"lane {lane['name']!r} requires non-empty steps")
+        lane_env = lane.get("env") or {}
+        if not isinstance(lane_env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in lane_env.items()):
+            raise ValueError(f"lane {lane['name']!r} env must be string map")
+        lane_cwds, steps = set(), []
+        for step in steps_raw:
+            if not isinstance(step, dict) or not isinstance(step.get("name"), str) or not step["name"].strip():
+                raise ValueError(f"step in {lane['name']!r} requires non-empty string name")
+            cmd = step.get("cmd")
+            if not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
+                raise ValueError(f"step {step['name']!r} requires non-empty string cmd list")
+            step_env = step.get("env") or {}
+            if not isinstance(step_env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in step_env.items()):
+                raise ValueError(f"step {step['name']!r} env must be string map")
+            cwd = (repo / str(step.get("cwd", lane.get("cwd", ".")))).resolve()
+            if not cwd.is_dir():
+                raise FileNotFoundError(f"missing cwd for {lane['name']}/{step['name']}: {cwd}")
+            if cwd in seen_cwds:
+                raise ValueError(f"cwd conflict between lanes {seen_cwds[cwd]!r} and {lane['name']!r}: {cwd}")
+            lane_cwds.add(cwd)
+            steps.append({"name": step["name"], "cmd": cmd, "cwd": cwd, "env": {**lane_env, **step_env}})
+        for cwd in lane_cwds:
+            seen_cwds[cwd] = lane["name"]
+        lanes.append({"name": lane["name"], "steps": steps})
+    return lanes
+
+
+def _run_parallel(spec_arg: str, repo: Path) -> int:
+    lanes = _load_parallel_spec(spec_arg, repo)
+    results: list[list[dict]] = [[] for _ in lanes]
+    t_all = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="pico-ci-par-") as tmp:
+        tmp_dir = Path(tmp)
+
+        def _worker(idx: int, lane: dict) -> None:
+            for si, step in enumerate(lane["steps"]):
+                log_p = tmp_dir / f"lane-{idx}-step-{si}.log"
+                t0 = time.monotonic()
+                env = {**os.environ, **step["env"]}
+                try:
+                    with log_p.open("wb") as fh:
+                        proc = subprocess.run(step["cmd"], cwd=step["cwd"], env=env, stdout=fh, stderr=subprocess.STDOUT, check=False)
+                    rc = proc.returncode if proc.returncode >= 0 else 128 + (-proc.returncode)
+                except OSError as exc:
+                    log_p.write_text(f"exec error: {exc}\n", encoding="utf-8")
+                    rc = 127
+                results[idx].append({"name": step["name"], "cwd": step["cwd"], "rc": rc, "elapsed": time.monotonic() - t0, "log": log_p})
+                if rc != 0:
+                    break
+
+        threads = [threading.Thread(target=_worker, args=(i, lane)) for i, lane in enumerate(lanes)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        first_fail, parts = 0, []
+        for lane, res_list in zip(lanes, results):
+            for r in res_list:
+                print(f"=== [{lane['name']}] {r['name']} rc={r['rc']} wall={r['elapsed']:.2f}s cwd={r['cwd']} ===", flush=True)
+                sys.stdout.write(r["log"].read_text("utf-8", errors="replace"))
+                sys.stdout.flush()
+                parts.append(f"{lane['name']}/{r['name']}=rc:{r['rc']}:{r['elapsed']:.2f}s")
+                if r["rc"] != 0 and first_fail == 0:
+                    first_fail = r["rc"]
+    rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    peak_mb = rss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+    print(f"parallel-summary wall={time.monotonic() - t_all:.2f}s cpus={os.cpu_count()} peak_rss_mb={peak_mb:.1f} {' '.join(parts)}", flush=True)
+    return first_fail
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("env-key", "verify", "ensure"))
-    for f, k in (("--kind", {"required": True}), ("--repo", {"default": "."}), ("--root", {}), ("--github-output", {}), ("--clean-on-fail", {"action": "store_true"})):
+    ap.add_argument("cmd", choices=("env-key", "verify", "ensure", "run-parallel"))
+    for f, k in (("--kind", {}), ("--repo", {"default": "."}), ("--root", {}), ("--spec", {}), ("--github-output", {}), ("--clean-on-fail", {"action": "store_true"})):
         ap.add_argument(f, **k)
     ns = ap.parse_args()
     try:
         repo = Path(ns.repo).expanduser().resolve()
+        if ns.cmd == "run-parallel":
+            if not ns.spec:
+                raise ValueError("--spec is required for run-parallel")
+            return _run_parallel(ns.spec, repo)
+        if not ns.kind:
+            raise ValueError("--kind is required")
         if ns.cmd == "env-key":
             spec = _spec(ns.kind, repo)
             _append(ns.github_output, f"key={spec['key']}")

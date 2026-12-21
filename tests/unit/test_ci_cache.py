@@ -311,3 +311,93 @@ def test_ci_workflow_action_and_paths_contract() -> None:
     assert "cache-hit != 'true'" not in act
     for rel in ("M\tscripts/ci-cache.py\n", "M\t.github/actions/ci-cache/action.yml\n"):
         assert all(json.loads(subprocess.check_output([sys.executable, str(ROOT / "scripts/ci-paths.py"), "--from-stdin"], input=rel, cwd=ROOT, text=True)).values()), rel
+
+
+def _run_parallel(spec: object, repo: Path) -> subprocess.CompletedProcess[str]:
+    payload = spec if isinstance(spec, str) else json.dumps(spec)
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "run-parallel", "--repo", str(repo), "--spec", "-"],
+        input=payload, capture_output=True, text=True, check=False,
+    )
+
+
+def test_run_parallel_isolation_failure_and_workflow_spec(tmp_path: Path) -> None:
+    import re
+    import time
+
+    repo = tmp_path / "repo"
+    for d in ("dir_a", "dir_b", "dir_c"):
+        (repo / d).mkdir(parents=True)
+    # 1) Parallel speedup + cwd/env isolation + full output & resource summary.
+    t0 = time.monotonic()
+    ok = _run_parallel([
+        {"name": "lane-a", "cwd": "dir_a", "env": {"LANE_MARK": "A"}, "steps": [
+            {"name": "a1", "cmd": [sys.executable, "-c", "import os,time;time.sleep(0.25);print('A',os.getcwd(),os.getenv('LANE_MARK'),os.getenv('OTHER_MARK'))"]}
+        ]},
+        {"name": "lane-b", "steps": [
+            {"name": "b1", "cwd": "dir_b", "env": {"OTHER_MARK": "B"}, "cmd": [sys.executable, "-c", "import os,time;time.sleep(0.25);print('B1',os.getcwd(),os.getenv('LANE_MARK'),os.getenv('OTHER_MARK'))"]},
+            {"name": "b2", "cwd": "dir_c", "env": {"OTHER_MARK": "C"}, "cmd": [sys.executable, "-c", "import os;print('B2',os.getcwd(),os.getenv('OTHER_MARK'))"]},
+        ]},
+    ], repo)
+    wall = time.monotonic() - t0
+    assert ok.returncode == 0, ok.stderr
+    assert wall < 0.45, f"expected parallel wall < 0.45s, got {wall:.2f}s"
+    assert f"A {repo / 'dir_a'} A None" in ok.stdout
+    assert f"B1 {repo / 'dir_b'} None B" in ok.stdout and f"B2 {repo / 'dir_c'} C" in ok.stdout
+    assert "parallel-summary" in ok.stdout and "peak_rss_mb=" in ok.stdout
+
+    # 2) Single-side failure propagation (both directions) & stop-on-step-fail within lane.
+    marker = tmp_path / "should_not_exist"
+    fail_b = _run_parallel([
+        {"name": "ok-a", "cwd": "dir_a", "steps": [{"name": "a", "cmd": [sys.executable, "-c", "print('OK_A')"]}]},
+        {"name": "bad-b", "steps": [
+            {"name": "b1", "cwd": "dir_b", "cmd": [sys.executable, "-c", "print('FAIL_B1'); raise SystemExit(7)"]},
+            {"name": "b2", "cwd": "dir_c", "cmd": [sys.executable, "-c", f"open({str(marker)!r},'w').write('x')"]},
+        ]},
+    ], repo)
+    assert fail_b.returncode == 7 and "OK_A" in fail_b.stdout and "FAIL_B1" in fail_b.stdout and not marker.exists()
+    fail_a = _run_parallel([
+        {"name": "bad-a", "cwd": "dir_a", "steps": [{"name": "a", "cmd": [sys.executable, "-c", "print('FAIL_A'); raise SystemExit(5)"]}]},
+        {"name": "ok-b", "cwd": "dir_b", "steps": [{"name": "b", "cmd": [sys.executable, "-c", "print('OK_B')"]}]},
+    ], repo)
+    assert fail_a.returncode == 5 and "FAIL_A" in fail_a.stdout and "OK_B" in fail_a.stdout
+
+    # 3) Cross-lane cwd collision rejected before executing any command.
+    hit = tmp_path / "collision_ran"
+    coll = _run_parallel([
+        {"name": "l1", "cwd": "dir_a", "steps": [{"name": "s1", "cmd": [sys.executable, "-c", f"open({str(hit)!r},'w').write('1')"]}]},
+        {"name": "l2", "cwd": "dir_a", "steps": [{"name": "s2", "cmd": [sys.executable, "-c", f"open({str(hit)!r},'w').write('2')"]}]},
+    ], repo)
+    assert coll.returncode != 0 and "cwd conflict" in coll.stderr and not hit.exists()
+
+    # 4) Empty / malformed / missing cwd / missing binary all fail non-zero.
+    for bad in ("[]", "{bad", [{"name": "empty", "cwd": "dir_a", "steps": []}],
+                [{"name": "miss", "cwd": "no_such_dir", "steps": [{"name": "s", "cmd": ["true"]}]}],
+                [{"name": "nobin", "cwd": "dir_a", "steps": [{"name": "s", "cmd": ["__no_such_pico_ci_bin__"]}]}]):
+        assert _run_parallel(bad, repo).returncode != 0
+
+    # 5) Real ci.yml product-ui-suite parallel spec preserves all 3 suites with disjoint cwds.
+    yml = (ROOT / ".github/workflows/ci.yml").read_text("utf-8")
+    m = re.search(r"run-parallel --spec - <<'PICO_SUITE_EOF'\n(.*?)\n\s*PICO_SUITE_EOF", yml, re.DOTALL)
+    assert m is not None, "product-ui-suite must invoke ci-cache.py run-parallel"
+    lanes = json.loads(m.group(1))
+    assert len(lanes) == 2
+    seen_cwds: set[Path] = set()
+    cmds_joined = []
+    for lane in lanes:
+        lane_cwds: set[Path] = set()
+        for step in lane["steps"]:
+            cwd = (ROOT / step.get("cwd", lane.get("cwd", "."))).resolve()
+            assert cwd.is_dir(), cwd
+            lane_cwds.add(cwd)
+            cmds_joined.append(" ".join(step["cmd"]))
+        assert not (seen_cwds & lane_cwds), f"cross-lane cwd conflict: {seen_cwds & lane_cwds}"
+        seen_cwds |= lane_cwds
+    joined = "\n".join(cmds_joined)
+    for tok in (
+        "e2e/playwright.config.mock.ts", "--retries=0", "pico-ux-plus-attach", "pico-ux-composer-type-icon", "pico-ux-visual-chat",
+        "src/hooks/Pico/", "src/components/Projects/__tests__/ProjectWorkspace",
+        r"Pico/usePicoTaskLedger\.cancel|picoSandboxSession\.test",
+        "server/routes/pico.test|server/services/picoSteer.test|server/services/picoTaskConversation.test",
+    ):
+        assert tok in joined, tok
