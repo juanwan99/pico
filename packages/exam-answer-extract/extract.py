@@ -785,6 +785,11 @@ def attach_continued(
                 item = _question_tail(item, batch)
             if item["number"] == 0:
                 if last_kind == "material":
+                    if last_mat is not None:
+                        tail = (item.get("stem") or item.get("answer") or "").strip()
+                        if tail:
+                            last_mat["material"] = _merge_text(last_mat["material"], tail)
+                        last_mat["figures"] += item.get("figures") or []
                     continue
                 owner = _gap_owner(batches, idx, pos, last, order) if gap else last
                 if owner:
@@ -1824,7 +1829,7 @@ async def extract_pages(
         # with the top unread its owner is unknown, so it is dropped (as across pages).
         items = list(top or [])
         last = max((i["number"] for i in items if not is_material(i)), default=0)
-        after_mat = bool(items) and is_material(items[-1])
+        after_mat = bool(items) and is_material(items[-1]) and not items[-1]["continued"]
         for item in bottom or []:
             if is_material(item):
                 # a continued material stays continued: attach_continued joins it to the
@@ -1835,9 +1840,9 @@ async def extract_pages(
                     after_mat = True
                 continue
             if item["number"] == 0:
-                if top is None or after_mat:
+                if top is None:
                     continue
-                items.append({**item, "number": last} if last else item)
+                items.append({**item, "number": last} if (last and not after_mat) else item)
                 continue
             after_mat = False
             items.append(item)

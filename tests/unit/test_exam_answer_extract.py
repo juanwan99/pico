@@ -2143,8 +2143,9 @@ def test_paper_new_material_blocks_continued_attach_and_backward_hang():
     assert by_no[66]["material_id"] is None
     assert len(result["materials"]) == 1
     assert result["materials"][0]["material_for"] == []
+    assert "Paragraph 1" in result["materials"][0]["material"]
 
-    # Cross-page: page 9 ends on a new material, page 10 starts with number 0
+    # Cross-page: page 9 ends on a new material, page 10 starts with number 0 -> merged into that material
     p9_mat = _paper_page(
         9,
         [
@@ -2157,6 +2158,29 @@ def test_paper_new_material_blocks_continued_attach_and_backward_hang():
     assert cross["questions"][0]["stem"] == "第一节 应用文"
     assert cross["questions"][0]["material_id"] is None
     assert cross["materials"][0]["material_for"] == []
+    assert "Paragraph 1" in cross["materials"][0]["material"]
+
+    # Multi-question passage split across pages where model mislabels page-top tail as number 0
+    p3 = _paper_page(
+        3,
+        [
+            {"number": 15, "type": "single_choice", "stem": "第15题"},
+            {"kind": "material", "material": "阅读文章前半段"},
+        ],
+    )
+    p4 = _paper_page(
+        4,
+        [
+            {"number": 0, "continued": True, "type": "short_answer", "stem": "阅读文章后半段"},
+            {"number": 16, "type": "single_choice", "stem": "第16题"},
+        ],
+    )
+    passage = ex._finish("pages", [p3, p4], [{"ok": True}, {"ok": True}], [], "", {}, {}, task="paper")
+    by_p = {q["number"]: q for q in passage["questions"]}
+    assert by_p[15]["stem"] == "第15题" and by_p[15]["material_id"] is None
+    assert by_p[16]["material_id"] == "M1"
+    assert "阅读文章前半段" in passage["materials"][0]["material"]
+    assert "阅读文章后半段" in passage["materials"][0]["material"]
 
 
 def test_collect_materials_never_hangs_open_material_onto_prior_question():
@@ -2222,6 +2246,33 @@ async def test_read_halves_blocks_number_zero_after_material():
     by_no = {q["number"]: q for q in result["questions"]}
     assert by_no[66]["stem"] == "第一节"
     assert by_no[66]["material_id"] is None
+    assert "Paragraph 1" in result["materials"][0]["material"]
+
+
+@pytest.mark.asyncio
+async def test_read_halves_keeps_number_zero_after_continued_top_material():
+    """Safety split on page 2: top half holds a continued page-top question tail (material continued=true,
+    edu-core#3627), bottom half starts with number 0 (remaining options) -> both continue page 1's Q7."""
+    calls: list = []
+    p1 = _page(1)
+    p2 = {**_ink_page(_BANDS), "page": 2}
+    top = json.dumps([{"kind": "material", "continued": True, "material": "A. 选项A\nB. 选项B"}])
+    bottom = json.dumps([
+        {"number": 0, "continued": True, "type": "single_choice", "stem": "C. 选项C\nD. 选项D"},
+        {"number": 8, "type": "single_choice", "stem": "物理第8题"},
+    ])
+    halves = _halves_stub(top, bottom, calls)
+
+    async def complete(messages, **kw):
+        img = next(p for p in messages[-1]["content"] if p["type"] == "image")
+        if base64.b64decode(img["data_b64"]) == b"1":
+            return json.dumps([{"number": 7, "type": "single_choice", "stem": "物理第7题前半"}])
+        return await halves(messages, **kw)
+
+    result = await ex.extract_pages([p1, p2], task="paper", complete=complete)
+    by_no = {q["number"]: q for q in result["questions"]}
+    assert "A. 选项A" in by_no[7]["stem"] and "C. 选项C" in by_no[7]["stem"] and "D. 选项D" in by_no[7]["stem"]
+    assert by_no[8]["stem"] == "物理第8题"
 
 
 @pytest.mark.asyncio
