@@ -85,6 +85,9 @@ html,body{margin:0;background:var(--stage);color:var(--ink);
 .slide th{background:#eef3f6;font-weight:650}
 .slide img{width:100%;height:100%;object-fit:cover;display:block}
 .kicker{font-size:11px;letter-spacing:.08em;color:var(--muted);margin:0}
+.deck-note{width:min(960px,100%);background:var(--paper);border:1px solid #ddd;
+  border-radius:6px;padding:16px 20px;font-size:13px;color:var(--muted);line-height:1.5}
+.preview-note{font-size:13px;color:var(--muted);margin:12px 0 0;line-height:1.5}
 """
 
 
@@ -219,6 +222,7 @@ def _pptx_html(raw: bytes) -> str:
     from pptx.enum.shapes import MSO_SHAPE_TYPE
 
     prs = Presentation(io.BytesIO(raw))
+    total_slides = len(prs.slides)
     sw = float(prs.slide_width or 12192000)
     sh = float(prs.slide_height or 6858000)
     cards: list[str] = []
@@ -279,6 +283,10 @@ def _pptx_html(raw: bytes) -> str:
             "<figure class='deck-card'><p class='kicker'>第 1 页</p>"
             "<section class='slide' aria-label='第 1 页'>"
             "<div class='box' style='left:8%;top:40%'>空演示文稿</div></section></figure>"
+        )
+    elif total_slides > _MAX_SLIDES:
+        cards.append(
+            f"<aside class='deck-note'>共 {total_slides} 页，这里只显示前 {_MAX_SLIDES} 页，完整内容请下载</aside>"
         )
     return _wrap("".join(cards), "PPT 内容框")
 
@@ -403,13 +411,30 @@ def _xlsx_html(raw: bytes) -> str:
 
     wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
     try:
+        sheet_count = len(wb.sheetnames)
         sheet = wb.active
         rows: list[list[str]] = []
+        truncated = False
         for i, row in enumerate(sheet.iter_rows(values_only=True)):
             if i >= _MAX_XLSX_ROWS:
+                truncated = True
                 break
+            if len(row) > _MAX_XLSX_COLS and any(
+                c is not None and str(c).strip() != "" for c in row[_MAX_XLSX_COLS:]
+            ):
+                truncated = True
             rows.append(["" if c is None else str(c) for c in row[:_MAX_XLSX_COLS]])
     finally:
         wb.close()
     body = _html_table(rows) if rows else "<p>空表</p>"
-    return _wrap(f"<article class='page'><p class='kicker'>工作表</p>{body}</article>", "表格 内容框")
+    notes: list[str] = []
+    if truncated:
+        notes.append(
+            f"<p class='preview-note'>只显示前 {_MAX_XLSX_ROWS} 行、{_MAX_XLSX_COLS} 列，完整内容请下载</p>"
+        )
+    if sheet_count > 1:
+        notes.append(f"<p class='preview-note'>本文件共 {sheet_count} 张表，这里只显示当前一张</p>")
+    return _wrap(
+        f"<article class='page'><p class='kicker'>工作表</p>{body}{''.join(notes)}</article>",
+        "表格 内容框",
+    )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import sys
 from pathlib import Path
 
@@ -87,3 +88,92 @@ def test_preview_doc_name_with_ooxml_bytes_renders():
     html = preview_office_html(raw, ".doc")
     assert "春游名单" in html
     assert "class='page'" in html or 'class="page"' in html
+
+
+def _make_pptx(slide_count: int) -> bytes:
+    from pptx import Presentation
+
+    prs = Presentation()
+    blank = prs.slide_layouts[6]
+    for idx in range(slide_count):
+        slide = prs.slides.add_slide(blank)
+        box = slide.shapes.add_textbox(100000, 100000, 4000000, 1000000)
+        box.text_frame.text = f"幻灯片-{idx + 1}"
+    buf = io.BytesIO()
+    prs.save(buf)
+    return buf.getvalue()
+
+
+def _make_xlsx(sheets: list[tuple[str, list[list[object]]]]) -> bytes:
+    from openpyxl import Workbook
+
+    wb = Workbook()
+    first = True
+    for name, rows in sheets:
+        ws = wb.active if first else wb.create_sheet(title=name)
+        ws.title = name
+        first = False
+        for row in rows:
+            ws.append(row)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
+
+
+def test_pptx_preview_truncation_notice_and_boundary():
+    html24 = preview_office_html(_make_pptx(24), ".pptx")
+    assert html24.count("aria-label='第 ") == 24
+    assert "完整内容请下载" not in html24
+    assert "幻灯片-24" in html24
+
+    html25 = preview_office_html(_make_pptx(25), ".pptx")
+    assert html25.count("aria-label='第 ") == 24
+    assert "幻灯片-24" in html25
+    assert "幻灯片-25" not in html25
+    assert "共 25 页，这里只显示前 24 页，完整内容请下载" in html25
+    assert "<script" not in html25.lower()
+
+
+def test_xlsx_preview_truncation_and_multisheet_notices():
+    exact_rows = [[f"r{r}c{c}" for c in range(16)] for r in range(40)]
+    html_exact = preview_office_html(_make_xlsx([("Sheet1", exact_rows)]), ".xlsx")
+    assert "只显示前 40 行、16 列，完整内容请下载" not in html_exact
+    assert "本文件共" not in html_exact
+
+    # Empty sheet keeps 空表 and does not report truncation.
+    html_empty = preview_office_html(_make_xlsx([("Sheet1", [])]), ".xlsx")
+    assert "空表" in html_empty
+    assert "只显示前 40 行、16 列" not in html_empty
+    assert "本文件共" not in html_empty
+
+    # >16 columns with trailing empty cells must NOT report truncation.
+    trailing_empty = [[*(f"c{c}" for c in range(16)), None, "", "   "] for _ in range(5)]
+    html_trail = preview_office_html(_make_xlsx([("Sheet1", trailing_empty)]), ".xlsx")
+    assert "只显示前 40 行、16 列，完整内容请下载" not in html_trail
+
+    # >40 rows reports truncation and only renders 40 rows.
+    rows41 = [[f"row-{r}"] for r in range(41)]
+    html_r41 = preview_office_html(_make_xlsx([("Sheet1", rows41)]), ".xlsx")
+    assert "row-39" in html_r41 and "row-40" not in html_r41
+    assert "只显示前 40 行、16 列，完整内容请下载" in html_r41
+    assert "本文件共" not in html_r41
+
+    # >16 non-empty columns (including falsy 0) reports truncation and clips at 16 cols.
+    cols17 = [[*(f"v{c}" for c in range(16)), "col17-hidden"]]
+    html_c17 = preview_office_html(_make_xlsx([("Sheet1", cols17)]), ".xlsx")
+    assert "v15" in html_c17 and "col17-hidden" not in html_c17
+    assert "只显示前 40 行、16 列，完整内容请下载" in html_c17
+    html_c17_zero = preview_office_html(_make_xlsx([("Sheet1", [[*(f"v{c}" for c in range(16)), 0]])]), ".xlsx")
+    assert "只显示前 40 行、16 列，完整内容请下载" in html_c17_zero
+
+    # Multi-sheet workbook without truncation shows only sheet count; with truncation shows both.
+    html_two = preview_office_html(_make_xlsx([("主表", [["a"]]), ("副表", [["b"]])]), ".xlsx")
+    assert "本文件共 2 张表，这里只显示当前一张" in html_two
+    assert "只显示前 40 行、16 列" not in html_two
+    html_multi = preview_office_html(
+        _make_xlsx([("总表", rows41), ("附表一", [["x"]]), ("附表二", [["y"]])]),
+        ".xlsx",
+    )
+    assert "本文件共 3 张表，这里只显示当前一张" in html_multi
+    assert "只显示前 40 行、16 列，完整内容请下载" in html_multi
+    assert "<script" not in html_multi.lower()
