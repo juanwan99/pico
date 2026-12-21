@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import select
 import shutil
@@ -99,6 +100,11 @@ def _fake_runtime(
     api_unchanged: bool = False,
     old_api_name: str = "/pico-pico-api-1",
     new_api_name: str = "/pico-pico-api-2",
+    live_health_body: str | None = None,
+    live_health_http: str = "200",
+    live_tip_body: str | None = None,
+    live_tip_http: str = "200",
+    track_live_sha: bool = False,
 ) -> Path:
     """Install fake docker/ss/curl. Login returns only the HTTP status body (curl -w).
 
@@ -145,6 +151,14 @@ def _fake_runtime(
         (bin_dir / "candidate-created").touch()
         if interrupted == "needs-rename":
             (bin_dir / "old-api-removed").touch()
+    if live_health_body is not None:
+        (bin_dir / "live-health-body").write_text(live_health_body)
+        (bin_dir / "live-health-http").write_text(live_health_http)
+    if live_tip_body is not None:
+        (bin_dir / "live-tip-body").write_text(live_tip_body)
+        (bin_dir / "live-tip-http").write_text(live_tip_http)
+    if track_live_sha:
+        (bin_dir / "track-live-sha").touch()
     (bin_dir / "docker").write_text(
         "#!/usr/bin/env bash\n"
         'here="$(cd "$(dirname "$0")" && pwd)"\n'
@@ -186,6 +200,11 @@ def _fake_runtime(
         '  "inspect --format "*"config-hash"*" old-api")\n'
         f'    echo "true sha256:current {"current" if api_unchanged else "previous"}"; exit 0 ;;\n'
         '  "inspect --format "*"config-hash"*" new-api") echo "true sha256:current current"; exit 0 ;;\n'
+        '  "compose "*" up -d --no-deps "*)\n'
+        '    if [ -f "$here/track-live-sha" ] && [ -n "${PICO_GIT_SHA:-}" ]; then\n'
+        '      printf "%s" "$PICO_GIT_SHA" >"$here/live-sha"\n'
+        '    fi\n'
+        '    exit 0 ;;\n'
         '  "compose "*" up --no-start "*" pico-api")\n'
         '    : >"$here/candidate-created"\n'
         '    rm -f "$here/interrupted"\n'
@@ -299,6 +318,19 @@ def _fake_runtime(
         '    if [[ "$format" == *%header* ]]; then printf \'\\t%s\' "$cached"; fi ;;\n'
         "  */health)\n"
         "    here=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
+        "    if [ -f \"$here/live-health-body\" ] && [ -z \"${PICO_GIT_SHA:-}\" ]; then\n"
+        "      code=\"$(cat \"$here/live-health-http\")\"\n"
+        "      if [ -n \"$out_file\" ]; then cp \"$here/live-health-body\" \"$out_file\"; printf '%s' \"$code\";\n"
+        "      else cat \"$here/live-health-body\"; fi\n"
+        "      [ \"$code\" = \"000\" ] && exit 7\n"
+        "      exit 0\n"
+        "    fi\n"
+        "    if [ -f \"$here/track-live-sha\" ] && [ -z \"${PICO_GIT_SHA:-}\" ]; then\n"
+        "      live_sha=\"$(cat \"$here/live-sha\" 2>/dev/null || echo old)\"\n"
+        "      hb=\"$(printf '{\"ok\":true,\"service\":\"pico-api\",\"git_sha\":\"%s\",\"revision\":\"%s\",\"backend_port\":18769,\"true_pi_binary_available\":true}' \"$live_sha\" \"$live_sha\")\"\n"
+        "      if [ -n \"$out_file\" ]; then printf '%s' \"$hb\" >\"$out_file\"; printf '200'; else printf '%s' \"$hb\"; fi\n"
+        "      exit 0\n"
+        "    fi\n"
         "    inflight_field=\"\"\n"
         "    if [ -f \"$here/inflight-polls\" ]; then\n"
         "      read -r left <\"$here/inflight-polls\"\n"
@@ -357,6 +389,19 @@ def _fake_runtime(
         + login_body
         # ---- E2E smoke gate endpoints (scripts/e2e-smoke.sh --prod) ----
         + "  */api/pico/tip)\n"
+        "    if [ -f \"$here/live-tip-body\" ] && [ -z \"${PICO_GIT_SHA:-}\" ]; then\n"
+        "      code=\"$(cat \"$here/live-tip-http\")\"\n"
+        "      if [ -n \"$out_file\" ]; then cp \"$here/live-tip-body\" \"$out_file\"; printf '%s' \"$code\";\n"
+        "      else cat \"$here/live-tip-body\"; fi\n"
+        "      [ \"$code\" = \"000\" ] && exit 7\n"
+        "      exit 0\n"
+        "    fi\n"
+        "    if [ -f \"$here/track-live-sha\" ] && [ -z \"${PICO_GIT_SHA:-}\" ]; then\n"
+        "      live_sha=\"$(cat \"$here/live-sha\" 2>/dev/null || echo old)\"\n"
+        "      [ -n \"$out_file\" ] && printf '{\"ok\":true,\"service\":\"pico-api\",\"git_sha\":\"%s\",\"revision\":\"%s\"}' \"$live_sha\" \"$live_sha\" >\"$out_file\"\n"
+        "      if [[ \"$format\" == *time_total* ]]; then printf '200 0.1'; else printf '200'; fi\n"
+        "      exit 0\n"
+        "    fi\n"
         "    [ -n \"$out_file\" ] && printf '{\"ok\":true,\"git_sha\":\"%s\"}' \"$PICO_GIT_SHA\" >\"$out_file\"\n"
         "    if [[ \"$format\" == *time_total* ]]; then printf '200 0.1'; else printf '200'; fi ;;\n"
         "  */api/config)\n"
@@ -1436,3 +1481,124 @@ def test_prod_update_normalizes_compose_api_names(
         assert commands.index(f"rename {rename} pico-pico-api-1") < commands.index(
             "compose -f docker-compose.host.yml config --format json pico-api"
         )
+
+
+def _write_deploy_marker(production: Path, sha: str, prev_sha: str = "") -> None:
+    p = production / "data/pico-release/last-deploy.json"
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"sha": sha, "prev_sha": prev_sha}), encoding="utf-8")
+
+
+def _live_bodies(sha: str) -> tuple[str, str]:
+    base = f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}"'
+    return base + ',"backend_port":18769,"true_pi_binary_available":true}', base + "}"
+
+
+def test_prod_update_latest_idempotent_skips_build_and_accept_locks_but_runs_smoke(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fcntl = pytest.importorskip("fcntl")
+    if shutil.which("flock") is None:
+        pytest.skip("flock not installed")
+    production, sha = _production_checkout(tmp_path)
+    _write_deploy_marker(production, sha)
+    h, t = _live_bodies(sha)
+    bin_dir = _fake_runtime(tmp_path, live_health_body=h, live_tip_body=t)
+    edu_lock = production.parent / "no-edu-core/acceptance.lock"
+    edu_lock.parent.mkdir()
+    monkeypatch.setenv("PICO_EDU_ACCEPT_LOCK_WAIT_MIN", "0")
+    monkeypatch.setenv("PICO_ACCEPT_LOCK_WAIT_S", "0")
+    with open(edu_lock, "a") as eh, open(production.parent / "pico-acceptance.lock", "a") as ph:
+        fcntl.flock(eh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(ph.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = _run_prod_update(production, "", bin_dir, "--latest")
+    assert result.returncode == 0, result.stderr
+    assert "already live" in result.stdout and "[pico] e2e smoke ok" in result.stdout
+    assert "smoke 12/12 PASS (prod)" in result.stdout
+    assert not (bin_dir / "built").exists() and not (bin_dir / "docker-commands").exists()
+
+
+@pytest.mark.parametrize(("hb", "hh", "tb", "th", "mk"), [
+    ("M", "200", "S", "200", "M"), ("S", "200", "M", "200", "M"), ("M", "200", '{"ok":false}', "502", "M"),
+    ("", "000", "M", "200", "M"), ("N", "200", "M", "200", "M"), ("M", "200", "N", "200", "M"),
+    ("M", "200", "M", "200", "NONE"), ("M", "200", "M", "200", "S"),
+])
+def test_prod_update_latest_falls_back_to_full_deploy_on_probe_or_marker_mismatch(
+    tmp_path: Path, hb: str, hh: str, tb: str, th: str, mk: str,
+) -> None:
+    production, sha = _production_checkout(tmp_path)
+    other = "0" * 40
+    if mk in ("M", "S"):
+        _write_deploy_marker(production, sha if mk == "M" else other)
+    b = {
+        "M": f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}"}}',
+        "S": f'{{"ok":true,"service":"pico-api","git_sha":"{other}","revision":"{other}"}}',
+        "N": f'{{"ok":true,"service":"pico-api","git_sha":"{sha}"}}',
+    }
+    bin_dir = _fake_runtime(tmp_path, live_health_body=b.get(hb, hb), live_health_http=hh, live_tip_body=b.get(tb, tb), live_tip_http=th)
+    result = _run_prod_update(production, "", bin_dir, "--latest")
+    assert result.returncode == 0, result.stderr
+    assert (bin_dir / "built").exists() and f"health.git_sha exact match: {sha}" in result.stdout
+
+
+def test_prod_update_half_failed_redeploy_blocks_later_latest_fast_exit(tmp_path: Path) -> None:
+    production, sha = _production_checkout(tmp_path)
+    _write_deploy_marker(production, sha, "1" * 40)
+    h, t = _live_bodies(sha)
+    b1, b2 = tmp_path / "b1", tmp_path / "b2"
+    b1.mkdir()
+    b2.mkdir()
+    assert _run_prod_update(production, sha, _fake_runtime(b1, live_health_body=h, live_tip_body=t, edu_gw_down=True)).returncode == 14
+    ok_bin = _fake_runtime(b2, live_health_body=h, live_tip_body=t)
+    retry = _run_prod_update(production, "", ok_bin, "--latest")
+    assert retry.returncode == 0, retry.stderr
+    assert (ok_bin / "built").exists() and "already live" not in retry.stdout
+
+
+def test_prod_update_explicit_sha_or_rollback_never_fast_exits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    production, sha = _production_checkout(tmp_path)
+    _write_deploy_marker(production, sha)
+    h, t = _live_bodies(sha)
+    bin_dir = _fake_runtime(tmp_path, live_health_body=h, live_tip_body=t)
+    monkeypatch.setenv("PICO_DEPLOY_LATEST", "1")
+    result = _run_prod_update(production, sha, bin_dir)
+    assert result.returncode == 0, result.stderr
+    assert (bin_dir / "built").exists() and "already live" not in result.stdout
+
+
+@pytest.mark.parametrize("prior", ["2" * 40, ""])
+def test_prod_update_latest_idempotent_fails_with_16_and_safe_rollback_hint(
+    tmp_path: Path, prior: str,
+) -> None:
+    production, sha = _production_checkout(tmp_path)
+    _write_deploy_marker(production, sha, prior)
+    h, t = _live_bodies(sha)
+    bin_dir = _fake_runtime(tmp_path, live_health_body=h, live_tip_body=t, smoke_models_http="500")
+    result = _run_prod_update(production, "", bin_dir, "--latest")
+    assert result.returncode == 16 and "e2e smoke failed" in result.stderr and not (bin_dir / "built").exists()
+    assert f"PICO_DEPLOY_SHA={sha}" not in result.stderr and (not prior or f"PICO_DEPLOY_SHA={prior}" in result.stderr)
+
+
+def test_prod_update_second_queued_latest_hits_idempotent_fast_exit(tmp_path: Path) -> None:
+    production, old_sha = _production_checkout(tmp_path)
+    tip = _advance_origin_main(tmp_path, production)
+    bin_dir = _fake_runtime(tmp_path, track_live_sha=True)
+    first = _run_prod_update(production, "", bin_dir, "--latest")
+    assert first.returncode == 0 and (bin_dir / "built").exists() and f"health.git_sha exact match: {tip}" in first.stdout
+    assert json.loads((production / "data/pico-release/last-deploy.json").read_text()) == {"sha": tip, "prev_sha": old_sha}
+    (bin_dir / "built").unlink()
+    if (bin_dir / "docker-commands").exists():
+        (bin_dir / "docker-commands").unlink()
+    second = _run_prod_update(production, "", bin_dir, "--latest")
+    assert second.returncode == 0 and "already live" in second.stdout and "smoke 12/12 PASS (prod)" in second.stdout
+    assert not (bin_dir / "built").exists() and not (bin_dir / "docker-commands").exists()
+
+
+def test_prod_update_marker_prev_sha_prefers_completed_over_failed_head(tmp_path: Path) -> None:
+    production, sha_y = _production_checkout(tmp_path)
+    _write_deploy_marker(production, "3" * 40)
+    sha_z = _advance_origin_main(tmp_path, production)
+    assert _run_prod_update(production, "", _fake_runtime(tmp_path), "--latest").returncode == 0 and sha_y != "3" * 40
+    assert json.loads((production / "data/pico-release/last-deploy.json").read_text()) == {"sha": sha_z, "prev_sha": "3" * 40}
