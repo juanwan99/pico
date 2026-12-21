@@ -12,11 +12,17 @@ runs:
       run: python3 scripts/ci-cache.py env-key --kind "${{ inputs.kind }}" --github-output "$GITHUB_OUTPUT"
     - id: restore
       uses: actions/cache/restore@v4
-      with: { path: "${{ inputs.path }}", key: "${{ steps.key.outputs.key }}" }
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ steps.key.outputs.key }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+        restore-keys: |
+          ${{ steps.key.outputs.key }}-
     - id: ensure
       shell: bash
       working-directory: ${{ github.workspace }}
       run: python3 scripts/ci-cache.py ensure --kind "${{ inputs.kind }}" --root "${{ inputs.path }}" --github-output "$GITHUB_OUTPUT"
-    - if: steps.ensure.outputs.installed == 'true' && steps.restore.outputs.cache-hit != 'true'
+    - if: steps.ensure.outputs.installed == 'true'
       uses: actions/cache/save@v4
-      with: { path: "${{ inputs.path }}", key: "${{ steps.key.outputs.key }}" }
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ steps.key.outputs.key }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}

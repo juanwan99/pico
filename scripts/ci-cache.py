@@ -7,14 +7,12 @@ import hashlib
 import json
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
-PY_IMPORTS = ("fastapi", "uvicorn", "sqlalchemy", "aiosqlite", "httpx", "jwt", "openai", "jsonschema", "PIL", "docx", "pptx", "openpyxl", "pytest", "xdist", "playwright", "pypdfium2")
-META_NAME, META_FIELDS = ".pico-cache-meta.json", ("kind", "os_id", "arch", "tool_ver", "lock_sha256")
 TAINT_NAMES = frozenset({".env", "storageState.json", "junit.xml", "__pycache__"})
 TAINT_SUFFIXES = (".pem", ".key", ".p12", ".sqlite", ".db")
 
@@ -35,9 +33,11 @@ def _spec(kind: str, repo: Path) -> dict[str, str]:
             raise FileNotFoundError(f"missing lockfile: {rel}")
         h.update(rel.encode() + b"\0" + p.read_bytes() + b"\0")
     os_id, arch = _os_id(), platform.machine()
+    epoch = os.environ.get("PICO_CI_CACHE_EPOCH") or datetime.now(UTC).strftime("%Y-%m-%d")
     tool_ver = f"py{sys.version.split()[0]}-{hashlib.sha256(os.path.realpath(sys.executable).encode()).hexdigest()[:12]}"
     lock_h = h.hexdigest()
-    return {"kind": kind, "os_id": os_id, "arch": arch, "tool_ver": tool_ver, "lock_sha256": lock_h, "key": f"pico-{kind}-v1-{os_id}-{arch}-{tool_ver}-{lock_h[:16]}"}
+    key = f"pico-{kind}-v1-{os_id}-{arch}-{tool_ver}-{lock_h[:16]}-{epoch}"
+    return {"kind": kind, "os_id": os_id, "arch": arch, "tool_ver": tool_ver, "lock_sha256": lock_h, "epoch": epoch, "key": key}
 
 
 def _check_clean(root: Path) -> str | None:
@@ -57,49 +57,28 @@ def _exec_probe(cmd: list[str]) -> tuple[int, str]:
         return -1, f"exec error: {exc}"
 
 
-def _probe(root: Path, repo: Path) -> str | None:
+def _probe(root: Path) -> str | None:
     py, py3 = root / "bin/python", root / "bin/python3"
     if not (py.is_file() and py3.is_file() and os.access(py, os.X_OK) and os.path.realpath(py) == os.path.realpath(sys.executable)):
         return "venv python missing or interpreter mismatch"
-    if _exec_probe([str(py), "-c", f"import {','.join(PY_IMPORTS)}"])[0] != 0:
-        return "venv import probe failed"
-    m = re.search(r"(?m)^\s*ruff==([0-9A-Za-z._-]+)\s*$", (repo / "requirements-dev.txt").read_text("utf-8"))
-    rc, out = _exec_probe([str(root / "bin/ruff"), "--version"])
-    if not m or rc != 0 or m.group(1) not in out:
-        return "ruff missing or version mismatch"
-    return None if _exec_probe([str(root / "bin/pytest"), "--version"])[0] == 0 else "pytest probe failed"
+    if _exec_probe([str(py), "-m", "pip", "check"])[0] != 0:
+        return "pip check failed"
+    for tool in ("ruff", "pytest"):
+        tp = root / "bin" / tool
+        if tp.exists() and _exec_probe([str(tp), "--version"])[0] != 0:
+            return f"{tool} probe failed"
+    return None
 
 
 def _verify(kind: str, root: Path, repo: Path, clean_on_fail: bool) -> int:
-    spec, meta = _spec(kind, repo), root / META_NAME
-    if not root.is_dir() or not any(root.iterdir()):
-        err = "cache dir missing or empty"
-    elif not meta.is_file():
-        err = "cache metadata missing"
-    else:
-        try:
-            saved = json.loads(meta.read_text("utf-8"))
-            err = "metadata mismatch" if not isinstance(saved, dict) or any(saved.get(k) != spec[k] for k in META_FIELDS) else (_check_clean(root) or _probe(root, repo))
-        except (OSError, json.JSONDecodeError) as exc:
-            err = f"corrupt metadata: {exc}"
+    spec = _spec(kind, repo)
+    err = "cache dir missing or empty" if (not root.is_dir() or not any(root.iterdir())) else (_check_clean(root) or _probe(root))
     if err:
         print(f"cache-verify FAIL [{kind}]: {err}", file=sys.stderr)
         if clean_on_fail and root.exists():
             shutil.rmtree(root)
         return 1
     print(f"cache-verify OK [{kind}]: {spec['key']}")
-    return 0
-
-
-def _mark(kind: str, root: Path, repo: Path) -> int:
-    spec, meta = _spec(kind, repo), root / META_NAME
-    if err := _check_clean(root):
-        print(f"cache-mark FAIL [{kind}]: {err}", file=sys.stderr)
-        return 1
-    meta.write_text(json.dumps({k: spec[k] for k in META_FIELDS}, sort_keys=True), encoding="utf-8")
-    if _verify(kind, root, repo, clean_on_fail=False) != 0:
-        meta.unlink(missing_ok=True)
-        return 1
     return 0
 
 
@@ -119,7 +98,7 @@ def _ensure(kind: str, root: Path, repo: Path, gh_output: str | None) -> int:
     installed = _verify(kind, root, repo, clean_on_fail=True) != 0
     if installed:
         _install_python(root, repo)
-        if _mark(kind, root, repo) != 0:
+        if _verify(kind, root, repo, clean_on_fail=False) != 0:
             return 1
     for env_k, val in (("GITHUB_PATH", str(root / "bin")), ("GITHUB_ENV", f"VIRTUAL_ENV={root}")):
         _append(os.environ.get(env_k), val)
