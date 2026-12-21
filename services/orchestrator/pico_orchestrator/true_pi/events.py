@@ -21,6 +21,7 @@ from pico_orchestrator.true_pi.config import RUNTIME_LABEL
 from pico_orchestrator.true_pi.runner import (
     LOOK_MAX_PICTURES,
     LOOK_MAX_ROUNDS,
+    bash_writes_file,
     look_read_call,
     visual_output_call,
 )
@@ -112,7 +113,9 @@ class EventMapState:
 
     def look_call(self, tool: str, args: dict[str, Any]) -> None:
         """Count a look the way true_pi_bridge/look-cap.ts does (keep identical)."""
-        if tool in {"write", "edit"}:
+        if tool in {"write", "edit"} or (
+            tool == "bash" and bash_writes_file(str(args.get("command") or ""))
+        ):
             self.look_changed = True
             return
         if not look_read_call(tool, args):
