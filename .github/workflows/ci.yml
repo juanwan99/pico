@@ -55,14 +55,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Cache Playwright Chromium
-        if: needs.changes.outputs.python == 'true'
-        id: playwright-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('requirements-dev.txt') }}
-
       - name: Python venv (verified cache)
         if: needs.changes.outputs.python == 'true'
         uses: ./.github/actions/ci-cache
@@ -70,9 +62,12 @@ jobs:
           kind: python
           path: ~/.cache/pico-py-venv
 
-      - name: Install Chromium (cache miss only)
-        if: needs.changes.outputs.python == 'true' && steps.playwright-cache.outputs.cache-hit != 'true'
-        run: python -m playwright install chromium
+      - name: Playwright Chromium (verified cache)
+        if: needs.changes.outputs.python == 'true'
+        uses: ./.github/actions/ci-cache
+        with:
+          kind: playwright-py
+          path: ~/.cache/ms-playwright
 
       - name: Ruff
         if: needs.changes.outputs.python == 'true'
@@ -157,12 +152,11 @@ jobs:
           path: ~/.cache/pico-py-venv
 
       - &replay-pi
-        name: Install the pinned Pi (version from true_pi/config.py)
-        run: |
-          pkg=$(PYTHONPATH=services/orchestrator python -c \
-            "from pico_orchestrator.true_pi.config import pinned_package; print(pinned_package())")
-          npm i --prefix "$RUNNER_TEMP/pi" --no-audit --no-fund "$pkg"
-          echo "PICO_TRUE_PI_BIN=$RUNNER_TEMP/pi/node_modules/.bin/pi" >> "$GITHUB_ENV"
+        name: Pinned Pi (verified cache)
+        uses: ./.github/actions/ci-cache
+        with:
+          kind: pi
+          path: ~/.cache/pico-true-pi
 
       - name: Replay tests
         run: pytest -q tests/replay
@@ -296,9 +290,11 @@ jobs:
       - *replay-pi
       - *librechat-install
       - *librechat-dist
-      - name: Install Playwright Chromium
-        working-directory: apps/librechat
-        run: npx playwright install chromium
+      - name: Playwright Chromium (verified cache)
+        uses: ./.github/actions/ci-cache
+        with:
+          kind: playwright-librechat
+          path: ~/.cache/ms-playwright
       - name: Workbench continuation and mobile handoff (local model)
         run: node scripts/night-sandbox/p-workbench-continue-local.mjs
 
@@ -343,16 +339,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Cache Playwright Chromium
-        id: browser-playwright-cache
-        uses: actions/cache@v4
+      - name: Playwright Chromium (verified cache)
+        uses: ./.github/actions/ci-cache
         with:
+          kind: playwright-ext
           path: ~/.cache/ms-playwright
-          key: browser-extension-playwright-${{ runner.os }}-${{ hashFiles('apps/browser-extension/package-lock.json') }}
-
-      - name: Install Chromium (cache miss only)
-        if: steps.browser-playwright-cache.outputs.cache-hit != 'true'
-        run: npx playwright install chromium
 
       - name: Build
         run: npm run build
