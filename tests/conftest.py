@@ -7,6 +7,7 @@ Production compose pins the unix socket instead; never ship "embedded".
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -77,3 +78,78 @@ def _not_shutting_down():
     run_resume._shutting_down = False
     yield
     run_resume._shutting_down = False
+
+
+def _drain_loop_inflight(loop: asyncio.AbstractEventLoop) -> None:
+    if loop.is_closed():
+        return
+    run_service = sys.modules.get("app.run_service")
+    if run_service is None:
+        return
+
+    def _loop_tasks() -> set[asyncio.Task]:
+        return {
+            t
+            for t in (run_service._inflight_run_tasks | run_service._cancel_on_shutdown_tasks)
+            if not t.done() and t.get_loop() is loop
+        }
+
+    if not _loop_tasks():
+        return
+
+    async def _drain() -> None:
+        deadline = loop.time() + 5.0
+        while pending := _loop_tasks():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                return
+            shutdown = {t for t in pending if t in run_service._cancel_on_shutdown_tasks}
+            if shutdown:
+                for t in shutdown:
+                    t.cancel()
+                await asyncio.gather(*shutdown, return_exceptions=True)
+                continue
+            _, still = await asyncio.wait(pending, timeout=remaining)
+            if still:
+                for t in still:
+                    t.cancel()
+                await asyncio.gather(*still, return_exceptions=True)
+                return
+
+    loop.run_until_complete(_drain())
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_fixture_setup(fixturedef: pytest.FixtureDef):
+    """pico#1907: drain tracked background tasks before pytest-asyncio closes the loop."""
+    outcome = yield
+    if outcome.excinfo is not None or "event_loop" not in fixturedef.argname:
+        return
+    loop = outcome.get_result()
+    if isinstance(loop, asyncio.AbstractEventLoop):
+        fixturedef.addfinalizer(lambda: _drain_loop_inflight(loop))
+
+
+@pytest.fixture(autouse=True)
+def _no_leaked_inflight_tasks():
+    """pico#1907: never let a closed-loop tracked task survive into the next test."""
+    yield
+    run_service = sys.modules.get("app.run_service")
+    if run_service is None:
+        return
+    leaked = [
+        t
+        for t in (run_service._inflight_run_tasks | run_service._cancel_on_shutdown_tasks)
+        if not t.done()
+    ]
+    if not leaked:
+        return
+    for t in leaked:
+        run_service._inflight_run_tasks.discard(t)
+        run_service._cancel_on_shutdown_tasks.discard(t)
+        if not t.get_loop().is_closed():
+            t.cancel()
+    raise AssertionError(f"test leaked {len(leaked)} tracked inflight task(s): {leaked!r}")
