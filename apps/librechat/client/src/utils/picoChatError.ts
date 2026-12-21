@@ -16,7 +16,7 @@ export function humanizeChatErrorText(raw: string): string {
     return '本次回复中断，可能是服务维护、重启或连接断开。请刷新查看任务状态，需要的话再发一次。';
   }
   if (low.includes('econnreset') || low.includes('socket hang up') || low.includes('network error')) {
-    return '网络中断，任务可能未跑完。请刷新查看侧栏状态，必要时点「重新运行」。';
+    return '网络中断，任务可能未跑完。请刷新查看侧栏状态，需要的话再发一次。';
   }
   if (
     low.includes('an error occurred while processing') ||
