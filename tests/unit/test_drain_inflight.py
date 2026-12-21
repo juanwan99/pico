@@ -84,7 +84,7 @@ async def test_drain_inflight_times_out_and_cancels() -> None:
 
 
 def test_real_drain_inflight_ignores_foreign_loop_tasks() -> None:
-    """pico#1907: drain_inflight_runs must only await/cancel tasks on the running loop."""
+    """pico#1907: drain_inflight_runs and cancel_shutdown_runs only touch the running loop."""
     from app import run_service
 
     other = asyncio.new_event_loop()
@@ -103,6 +103,17 @@ def test_real_drain_inflight_ignores_foreign_loop_tasks() -> None:
                 )
                 assert res == {"waited": 0, "remaining": 0, "timed_out": 0}
 
+            assert run_service.cancel_shutdown_runs(loop=asyncio.get_running_loop()) == set()
+
+            local_shutdown = asyncio.create_task(asyncio.sleep(30))
+            run_service._track_inflight(local_shutdown, cancel_on_shutdown=True)
+            res = await asyncio.wait_for(
+                run_service.drain_inflight_runs(timeout_s=5.0, cancel_shutdown_tasks=True),
+                timeout=0.5,
+            )
+            assert res == {"waited": 1, "remaining": 0, "timed_out": 0}
+            assert local_shutdown.cancelled()
+
         asyncio.run(_check())
         assert not foreign_normal.cancelled() and not foreign_shutdown.cancelled()
     finally:
@@ -116,23 +127,52 @@ def test_real_drain_inflight_ignores_foreign_loop_tasks() -> None:
 
 @pytest.fixture
 def _verify_inflight_drained_after_loop():
-    done: list[bool] = []
+    done: list[str] = []
     yield done
     from app import run_service
 
-    assert done == [True]
+    assert done
     assert not run_service._inflight_run_tasks
 
 
 @pytest.mark.asyncio
 async def test_async_test_drains_tracked_task_before_loop_close(
-    _verify_inflight_drained_after_loop: list[bool],
+    _verify_inflight_drained_after_loop: list[str],
 ) -> None:
     """pico#1907: tracked fire-and-forget tasks finish before pytest-asyncio closes the loop."""
     from app import run_service
 
     async def bg() -> None:
         await asyncio.sleep(0.02)
-        _verify_inflight_drained_after_loop.append(True)
+        _verify_inflight_drained_after_loop.append("bg")
 
     run_service._track_inflight(asyncio.create_task(bg()))
+
+
+@pytest.fixture
+def _verify_chained_inflight_drained_after_loop():
+    done: list[str] = []
+    yield done
+    from app import run_service
+
+    assert done == ["first", "chained"]
+    assert not run_service._inflight_run_tasks
+
+
+@pytest.mark.asyncio
+async def test_async_test_drains_chained_tracked_task_before_loop_close(
+    _verify_chained_inflight_drained_after_loop: list[str],
+) -> None:
+    """pico#1907: a tracked task spawning another tracked task during teardown is also drained."""
+    from app import run_service
+
+    async def chained() -> None:
+        await asyncio.sleep(0.02)
+        _verify_chained_inflight_drained_after_loop.append("chained")
+
+    async def first() -> None:
+        await asyncio.sleep(0.02)
+        _verify_chained_inflight_drained_after_loop.append("first")
+        run_service._track_inflight(asyncio.create_task(chained()))
+
+    run_service._track_inflight(asyncio.create_task(first()))

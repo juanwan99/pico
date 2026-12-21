@@ -86,26 +86,38 @@ def _drain_loop_inflight(loop: asyncio.AbstractEventLoop) -> None:
     run_service = sys.modules.get("app.run_service")
     if run_service is None:
         return
-    pending = {t for t in run_service._inflight_run_tasks if not t.done() and t.get_loop() is loop}
-    if not pending:
+
+    def _loop_tasks() -> set[asyncio.Task]:
+        return {
+            t
+            for t in (run_service._inflight_run_tasks | run_service._cancel_on_shutdown_tasks)
+            if not t.done() and t.get_loop() is loop
+        }
+
+    if not _loop_tasks():
         return
 
     async def _drain() -> None:
-        shutdown = {
-            t for t in run_service._cancel_on_shutdown_tasks if t in pending and not t.done()
-        }
-        for t in shutdown:
-            t.cancel()
-        if shutdown:
-            await asyncio.gather(*shutdown, return_exceptions=True)
-        rest = {t for t in pending - shutdown if not t.done()}
-        if not rest:
-            return
-        _, still = await asyncio.wait(rest, timeout=5.0)
-        for t in still:
-            t.cancel()
-        if still:
-            await asyncio.gather(*still, return_exceptions=True)
+        deadline = loop.time() + 5.0
+        while pending := _loop_tasks():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                for t in pending:
+                    t.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                return
+            shutdown = {t for t in pending if t in run_service._cancel_on_shutdown_tasks}
+            if shutdown:
+                for t in shutdown:
+                    t.cancel()
+                await asyncio.gather(*shutdown, return_exceptions=True)
+                continue
+            _, still = await asyncio.wait(pending, timeout=remaining)
+            if still:
+                for t in still:
+                    t.cancel()
+                await asyncio.gather(*still, return_exceptions=True)
+                return
 
     loop.run_until_complete(_drain())
 
