@@ -1,4 +1,4 @@
-"""Tests for scripts/ci-cache.py and CI verified caches (pico#1859 steps 1-2a)."""
+"""Tests for scripts/ci-cache.py and CI verified caches (pico#1859 steps 1-2)."""
 from __future__ import annotations
 
 import importlib.util
@@ -33,11 +33,28 @@ def _fake_repo(base: Path) -> Path:
     pi_cfg = base / "services/orchestrator/pico_orchestrator/true_pi/config.py"
     pi_cfg.parent.mkdir(parents=True, exist_ok=True)
     pi_cfg.write_text('PINNED_PI_PACKAGE = "@earendil-works/pi-coding-agent@0.84.4"\n', encoding="utf-8")
-    for sub, ver, rev in (("apps/librechat", "1.56.1", "1194"), ("apps/browser-extension", "1.66.0", "1259")):
-        root = base / sub
-        root.mkdir(parents=True, exist_ok=True)
-        (root / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {"node_modules/playwright-core": {"version": ver}}}), encoding="utf-8")
-        pw = root / "node_modules/playwright-core"
+    lc = base / "apps/librechat"
+    for rel in ("api", "client", "packages/api"):
+        (lc / rel).mkdir(parents=True, exist_ok=True)
+        (lc / rel / "package.json").write_text('{"name":"ws","version":"1.0.0"}\n', encoding="utf-8")
+    (lc / "package.json").write_text('{"name":"LibreChat","version":"0.8.7"}\n', encoding="utf-8")
+    lock = {
+        "name": "LibreChat", "lockfileVersion": 3, "packages": {
+            "": {"name": "LibreChat"},
+            "node_modules/jest": {"version": "30.2.0"},
+            "node_modules/vite": {"version": "8.1.6"},
+            "node_modules/playwright-core": {"version": "1.56.1"},
+            "node_modules/@librechat/api": {"resolved": "packages/api", "link": True},
+            "api/node_modules/dep-a": {"version": "1.0.0"},
+            "client/node_modules/dep-b": {"version": "2.0.0"},
+        },
+    }
+    (lc / "package-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+    ext = base / "apps/browser-extension"
+    ext.mkdir(parents=True, exist_ok=True)
+    (ext / "package-lock.json").write_text('{"name":"ext","lockfileVersion":3,"packages":{"node_modules/playwright-core":{"version":"1.66.0"}}}\n', encoding="utf-8")
+    for sub, ver, rev in ((lc, "1.56.1", "1194"), (ext, "1.66.0", "1259")):
+        pw = sub / "node_modules/playwright-core"
         pw.mkdir(parents=True, exist_ok=True)
         (pw / "package.json").write_text(json.dumps({"name": "playwright-core", "version": ver}), encoding="utf-8")
         (pw / "browsers.json").write_text(json.dumps({"browsers": [{"name": "chromium", "revision": rev}, {"name": "chromium-headless-shell", "revision": rev}]}), encoding="utf-8")
@@ -55,6 +72,32 @@ def _fake_pi(root: Path, ver: str = "0.84.4", rc: int = 0) -> None:
     pkg.mkdir(parents=True, exist_ok=True)
     (pkg / "package.json").write_text(json.dumps({"name": "@earendil-works/pi-coding-agent", "version": ver}), encoding="utf-8")
     _mk_bin(root / "node_modules/.bin/pi", f"echo {ver}; exit {rc}")
+
+
+def _fake_librechat_nm(lc: Path, *, jest_ver: str = "30.2.0", jest_rc: int = 0, vite_rc: int = 0) -> None:
+    nm = lc / "node_modules"
+    nm.mkdir(parents=True, exist_ok=True)
+    (nm / ".package-lock.json").write_text(json.dumps({
+        "lockfileVersion": 3, "packages": {
+            "node_modules/jest": {"version": jest_ver}, "node_modules/vite": {"version": "8.1.6"},
+            "node_modules/playwright-core": {"version": "1.56.1"},
+            "api/node_modules/dep-a": {"version": "1.0.0"}, "client/node_modules/dep-b": {"version": "2.0.0"},
+        },
+    }), encoding="utf-8")
+    link = nm / "@librechat/api"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink() or link.exists():
+        link.unlink()
+    link.symlink_to("../../packages/api")
+    for sub in ("api", "client"):
+        (lc / sub / "node_modules/x").mkdir(parents=True, exist_ok=True)
+    _mk_bin(nm / ".bin/jest", f"echo {jest_ver}; exit {jest_rc}")
+    _mk_bin(nm / ".bin/vite", f"echo 8.1.6; exit {vite_rc}")
+    _mk_bin(nm / ".bin/playwright", "echo 1.56.1")
+    pw = nm / "playwright-core"
+    pw.mkdir(parents=True, exist_ok=True)
+    (pw / "package.json").write_text('{"name":"playwright-core","version":"1.56.1"}', encoding="utf-8")
+    (pw / "browsers.json").write_text('{"browsers":[{"name":"chromium","revision":"1194"},{"name":"chromium-headless-shell","revision":"1194"}]}', encoding="utf-8")
 
 
 def _fake_pw(root: Path, rev: str, *, shell_name: str = "headless_shell", rc: int = 0) -> None:
@@ -195,12 +238,49 @@ def test_pi_and_playwright_caches(tmp_path: Path, monkeypatch) -> None:
         assert mod._ensure(kind, bad_pw, repo, None) != 0
 
 
+def test_librechat_npm_cache(tmp_path: Path, monkeypatch) -> None:
+    mod, repo = _load_mod(), _fake_repo(tmp_path / "repo")
+    lc, e1 = repo / "apps/librechat", {**os.environ, "PICO_CI_CACHE_EPOCH": "2026-12-21"}
+    k_lc = json.loads(_run("env-key", "--kind", "librechat-npm", repo=repo, env=e1).stdout)["key"]
+    assert json.loads(_run("env-key", "--kind", "librechat-npm", repo=repo, env={**e1, "PICO_CI_CACHE_EPOCH": "2026-12-22"}).stdout)["key"] != k_lc
+    old_lock = (lc / "package-lock.json").read_text("utf-8")
+    (lc / "package-lock.json").write_text(old_lock + "\n", encoding="utf-8")
+    assert json.loads(_run("env-key", "--kind", "librechat-npm", repo=repo, env=e1).stdout)["key"] != k_lc
+    (lc / "package-lock.json").write_text(old_lock, encoding="utf-8")
+    assert _run("env-key", "--kind", "librechat-npm", repo=tmp_path / "empty").returncode != 0
+    _fake_librechat_nm(lc)
+    assert mod._verify("librechat-npm", lc, repo, False) == 0
+    _fake_librechat_nm(lc, jest_ver="29.0.0")
+    assert mod._verify("librechat-npm", lc, repo, False) != 0
+    _fake_librechat_nm(lc, vite_rc=1)
+    assert mod._verify("librechat-npm", lc, repo, False) != 0
+    _fake_librechat_nm(lc)
+    (lc / "node_modules/@librechat/api").unlink()
+    assert mod._verify("librechat-npm", lc, repo, False) != 0
+    _fake_librechat_nm(lc)
+    (lc / "api/node_modules/.env").write_text("SECRET=1\n", encoding="utf-8")
+    assert mod._verify("librechat-npm", lc, repo, True) != 0
+    assert not (lc / "node_modules").exists() and not (lc / "api/node_modules").exists()
+    assert (lc / "package.json").is_file() and (lc / "api/package.json").is_file()
+    out_lc = tmp_path / "out_lc"
+    monkeypatch.setattr(mod, "_install", lambda k, r, _repo: _fake_librechat_nm(r) if k == "librechat-npm" else None)
+    assert mod._ensure("librechat-npm", lc, repo, str(out_lc)) == 0 and "installed=true\n" in out_lc.read_text("utf-8")
+    assert mod._ensure("librechat-npm", lc, repo, str(out_lc)) == 0 and "installed=false\n" in out_lc.read_text("utf-8")
+    # Missing/corrupted install with offline npm ci fails non-zero and preserves source files.
+    (lc / "node_modules/.package-lock.json").write_text("{bad", encoding="utf-8")
+    assert _run("ensure", "--kind", "librechat-npm", "--root", str(lc), repo=repo, env={**e1, "npm_config_offline": "true", "npm_config_cache": str(tmp_path / "empty-npm")}).returncode != 0
+    assert (lc / "package.json").is_file()
+
+
 def test_ci_workflow_action_and_paths_contract() -> None:
     yml, act = (ROOT / ".github/workflows/ci.yml").read_text("utf-8"), (ROOT / ".github/actions/ci-cache/action.yml").read_text("utf-8")
-    for tok in ("name: python-lint-test", "name: product-ui-librechat-shell", "name: product-ui-tests", "./.github/actions/ci-cache", "kind: python", "kind: pi", "kind: playwright-py", "kind: playwright-librechat", "kind: playwright-ext", "pytest -n auto --dist loadfile --durations=20 tests/unit", "pytest -n auto --dist loadfile --durations=20 tests/integration", "pytest -q tests/security", "pytest -q tests/replay", "node scripts/night-sandbox/p-workbench-continue-local.mjs"):
+    for tok in ("name: python-lint-test", "name: product-ui-librechat-shell", "name: product-ui-tests", "./.github/actions/ci-cache", "kind: python", "kind: pi", "kind: librechat-npm", "root: apps/librechat", "kind: playwright-py", "kind: playwright-librechat", "kind: playwright-ext", "pytest -n auto --dist loadfile --durations=20 tests/unit", "pytest -n auto --dist loadfile --durations=20 tests/integration", "pytest -q tests/security", "pytest -q tests/replay", "node scripts/night-sandbox/p-workbench-continue-local.mjs"):
         assert tok in yml, tok
+    _, ws_dirs, _ = _load_mod()._librechat_layout(ROOT)
+    for sub in ("apps/librechat/node_modules", *(f"apps/librechat/{d}/node_modules" for d in ws_dirs)):
+        assert sub in yml, sub
     assert "uses: actions/cache@v4" not in yml
-    for tok in ("scripts/ci-cache.py env-key", "actions/cache/restore@v4", "restore-keys:", "scripts/ci-cache.py ensure", "actions/cache/save@v4", "${{ github.run_id }}-${{ github.run_attempt }}", "working-directory: ${{ github.workspace }}"):
+    for tok in ("scripts/ci-cache.py env-key", "actions/cache/restore@v4", "restore-keys:", "scripts/ci-cache.py ensure", "inputs.root || inputs.path", "actions/cache/save@v4", "${{ github.run_id }}-${{ github.run_attempt }}", "working-directory: ${{ github.workspace }}"):
         assert tok in act, tok
     # Corrupt cache hit that fell back to fresh install must still save under a fresh generation key.
     assert "cache-hit != 'true'" not in act

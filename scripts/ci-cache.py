@@ -18,6 +18,7 @@ TAINT_NAMES = frozenset({".env", "storageState.json", "junit.xml", "__pycache__"
 TAINT_SUFFIXES = (".pem", ".key", ".p12", ".sqlite", ".db")
 PI_CFG_REL = "services/orchestrator/pico_orchestrator/true_pi/config.py"
 PW_NODE_DIRS = {"playwright-librechat": "apps/librechat", "playwright-ext": "apps/browser-extension"}
+LIBRECHAT_CORE_PKGS = ("node_modules/jest", "node_modules/vite", "node_modules/playwright-core")
 
 
 def _os_id() -> str:
@@ -52,6 +53,17 @@ def _pi_pkg(repo: Path) -> tuple[str, str, str]:
     if not sep or not name or not ver:
         raise ValueError(f"unpinned pi package: {pkg}")
     return pkg, name, ver
+
+
+def _librechat_layout(repo: Path) -> tuple[dict, list[str], dict[str, str]]:
+    p = repo / "apps/librechat/package-lock.json"
+    if not p.is_file():
+        raise FileNotFoundError("missing lockfile: apps/librechat/package-lock.json")
+    data = json.loads(p.read_text("utf-8"))
+    pkgs = data.get("packages") or {}
+    ws_dirs = sorted({k.split("/node_modules/")[0] for k, v in pkgs.items() if "/node_modules/" in k and not k.startswith("node_modules/") and not v.get("optional")})
+    ws_links = {k: v["resolved"] for k, v in pkgs.items() if k.startswith("node_modules/") and v.get("link") and v.get("resolved")}
+    return data, ws_dirs, ws_links
 
 
 def _venv_py() -> str:
@@ -90,6 +102,9 @@ def _spec(kind: str, repo: Path) -> dict[str, str]:
     elif kind == "pi":
         pkg, _, _ = _pi_pkg(repo)
         lock_h, epoch = _hash_files(repo, (PI_CFG_REL,), extra=pkg.encode() + b"\0"), daily
+        tool_ver = f"node{_cmd_ver(['node', '-v'])}-npm{_cmd_ver(['npm', '-v'])}"
+    elif kind == "librechat-npm":
+        lock_h, epoch = _hash_files(repo, ("apps/librechat/package.json", "apps/librechat/package-lock.json")), locked
         tool_ver = f"node{_cmd_ver(['node', '-v'])}-npm{_cmd_ver(['npm', '-v'])}"
     elif kind in ("playwright-py", *PW_NODE_DIRS):
         rel = "requirements-dev.txt" if kind == "playwright-py" else f"{PW_NODE_DIRS[kind]}/package-lock.json"
@@ -136,7 +151,43 @@ def _find_exe(base: Path, names: tuple[str, ...]) -> Path | None:
     return next((p for p in base.rglob("*") if p.name in names and p.is_file() and os.access(p, os.X_OK)), None) if base.is_dir() else None
 
 
+def _probe_librechat(root: Path, repo: Path) -> str | None:
+    lock_data, ws_dirs, ws_links = _librechat_layout(repo)
+    nm_dirs = [root / "node_modules", *(root / d / "node_modules" for d in ws_dirs)]
+    for d in nm_dirs:
+        if not d.is_dir() or not any(d.iterdir()):
+            return f"missing or empty: {d}"
+        if err := _check_clean(d):
+            return err
+    nm_lock_p = root / "node_modules/.package-lock.json"
+    if not nm_lock_p.is_file():
+        return "missing node_modules/.package-lock.json"
+    try:
+        nm_lock = json.loads(nm_lock_p.read_text("utf-8"))
+    except ValueError as exc:
+        return f"invalid .package-lock.json: {exc}"
+    lock_pkgs, nm_pkgs = lock_data.get("packages") or {}, nm_lock.get("packages") or {}
+    if nm_lock.get("lockfileVersion") != lock_data.get("lockfileVersion") or not isinstance(nm_pkgs, dict) or not nm_pkgs:
+        return "node_modules lockfileVersion mismatch or empty"
+    for k in LIBRECHAT_CORE_PKGS:
+        if k in lock_pkgs and nm_pkgs.get(k, {}).get("version") != lock_pkgs[k].get("version"):
+            return f"package version mismatch: {k}"
+    for k, v in nm_pkgs.items():
+        if k in lock_pkgs and lock_pkgs[k].get("version") and v.get("version") != lock_pkgs[k].get("version"):
+            return f"nested version mismatch: {k}"
+    for rel_link, target_rel in ws_links.items():
+        lp, tp = root / rel_link, root / target_rel
+        if not lp.exists() or os.path.realpath(lp) != os.path.realpath(tp):
+            return f"broken workspace link: {rel_link}"
+    for tool in ("jest", "vite", "playwright"):
+        if _exec_probe([str(root / "node_modules/.bin" / tool), "--version"])[0] != 0:
+            return f"{tool} probe failed"
+    return None
+
+
 def _probe_kind(kind: str, root: Path, repo: Path) -> str | None:
+    if kind == "librechat-npm":
+        return _probe_librechat(root, repo)
     if not root.is_dir() or not any(root.iterdir()):
         return "cache dir missing or empty"
     if err := _check_clean(root):
@@ -163,13 +214,25 @@ def _probe_kind(kind: str, root: Path, repo: Path) -> str | None:
     return None
 
 
+def _clean_target(kind: str, root: Path, repo: Path) -> None:
+    if kind == "librechat-npm":
+        _, ws_dirs, _ = _librechat_layout(repo)
+        for d in [root / "node_modules", *(root / sub / "node_modules" for sub in ws_dirs)]:
+            if d.is_symlink() or d.is_file():
+                d.unlink()
+            elif d.exists():
+                shutil.rmtree(d)
+    elif root.exists():
+        shutil.rmtree(root)
+
+
 def _verify(kind: str, root: Path, repo: Path, clean_on_fail: bool) -> int:
     spec = _spec(kind, repo)
     err = _probe_kind(kind, root, repo)
     if err:
         print(f"cache-verify FAIL [{kind}]: {err}", file=sys.stderr)
-        if clean_on_fail and root.exists():
-            shutil.rmtree(root)
+        if clean_on_fail:
+            _clean_target(kind, root, repo)
         return 1
     print(f"cache-verify OK [{kind}]: {spec['key']}")
     return 0
@@ -194,6 +257,8 @@ def _install(kind: str, root: Path, repo: Path) -> None:
         pkg, _, _ = _pi_pkg(repo)
         root.mkdir(parents=True, exist_ok=True)
         subprocess.run(["npm", "i", "--prefix", str(root), "--no-audit", "--no-fund", pkg], check=True)
+    elif kind == "librechat-npm":
+        subprocess.run(["npm", "ci", "--legacy-peer-deps"], cwd=root, check=True)
     elif kind == "playwright-py":
         root.mkdir(parents=True, exist_ok=True)
         subprocess.run([_venv_py(), "-m", "playwright", "install", "chromium"], env={**os.environ, "PLAYWRIGHT_BROWSERS_PATH": str(root)}, check=True)
