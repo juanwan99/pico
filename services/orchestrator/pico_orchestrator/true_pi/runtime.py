@@ -1070,6 +1070,7 @@ async def _run_true_pi_once(
                     labels,
                     emit,
                     require_answer=True,
+                    free_text=False,
                 )
                 if parked.get("ok"):
                     chosen = str(parked.get("answer") or "").strip()
