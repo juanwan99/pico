@@ -205,6 +205,12 @@ EDU_GW_SOCK="${PICO_EDU_GW_SOCK_HOST:-$ROOT/data/pico-edu-gw-sock}"
 mkdir -p "$EDU_GW_SOCK"
 chmod 1777 "$EDU_GW_SOCK" 2>/dev/null || true
 
+# Verified release proof bind (#1864). Pre-create as ops:755 before compose up
+# so dockerd does not auto-create root:755 and block later atomic proof writes.
+RELEASE_PROOF_DIR="${PICO_RELEASE_PROOF_DIR_HOST:-$ROOT/data/pico-release}"
+mkdir -p "$RELEASE_PROOF_DIR"
+chmod 755 "$RELEASE_PROOF_DIR"
+
 # 2026-09-15 the bridge was hand-run (`docker run`) to restore edu after the
 # dockerd restart. Compose owns it from this SHA on: a same-named container
 # without our compose label would make `up` fail with a name conflict, so

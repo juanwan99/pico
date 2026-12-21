@@ -289,8 +289,12 @@ class TokenResponse(BaseModel):
 
 
 
-def _resolve_git_sha() -> str:
-    """Best-effort code identity for version self-proof."""
+_GIT_SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+_RELEASE_PROOF_MAX_BYTES = 4096
+
+
+def _resolve_base_git_sha() -> str:
+    """Actual running image/checkout SHA before any verified release proof."""
     import os
     import subprocess
 
@@ -308,6 +312,38 @@ def _resolve_git_sha() -> str:
         return out.strip()
     except (OSError, subprocess.SubprocessError):
         return "unknown"
+
+
+def _read_verified_release_sha(base_sha: str) -> str | None:
+    """Return release_sha from read-only proof JSON only when bound to base_sha."""
+    import os
+
+    proof_env = (os.environ.get("PICO_RELEASE_PROOF_PATH") or "").strip()
+    if not proof_env or not _GIT_SHA40_RE.fullmatch(base_sha):
+        return None
+    path = Path(proof_env)
+    if not path.is_file():
+        return None
+    try:
+        st = path.stat()
+        if st.st_size == 0 or st.st_size > _RELEASE_PROOF_MAX_BYTES:
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        logger.warning("release proof ignored (%s): %s", proof_env, exc)
+        return None
+    if not isinstance(data, dict) or data.get("base_sha") != base_sha:
+        return None
+    release_sha = data.get("release_sha")
+    if not isinstance(release_sha, str) or not _GIT_SHA40_RE.fullmatch(release_sha):
+        return None
+    return release_sha
+
+
+def _resolve_git_sha() -> str:
+    """Best-effort code identity for version self-proof (with verified release proof)."""
+    base_sha = _resolve_base_git_sha()
+    return _read_verified_release_sha(base_sha) or base_sha
 
 
 def _resolve_default_runtime(settings: Settings) -> str | None:
@@ -344,11 +380,12 @@ async def health(request: Request, settings: Settings = Depends(get_settings)) -
     kimi_canary = settings.kimi_agent_canary_membership_count
     kimi_batch = (settings.pico_kimi_agent_canary_batch or "").strip()
     server = request.scope.get("server")
+    sha = _resolve_git_sha()
     body: dict = {
         "ok": True,
         "service": "pico-api",
-        "git_sha": _resolve_git_sha(),
-        "revision": _resolve_git_sha(),
+        "git_sha": sha,
+        "revision": sha,
         "backend_port": server[1] if server else None,
         "edu_mode": settings.pico_edu_mode,
         # Product default multi-step kernel (HANDOFF-WB-PI / true-Pi phase-2)
@@ -442,11 +479,12 @@ async def meta_version(settings: Settings = Depends(get_settings)) -> dict:
     librechat = _ROOT / "apps" / "librechat" / "package.json"
     product_ui = "librechat" if librechat.is_file() else "missing"
     cfg = resolve_provider()
+    sha = _resolve_git_sha()
     return {
         "ok": True,
         "service": "pico-api",
-        "git_sha": _resolve_git_sha(),
-        "revision": _resolve_git_sha(),
+        "git_sha": sha,
+        "revision": sha,
         "api_version": app.version,
         "product_ui": product_ui,
         "product_ui_ok": product_ui == "librechat",
