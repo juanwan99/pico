@@ -1,4 +1,4 @@
-"""Tests for scripts/ci-cache.py and CI Python venv caching (pico#1859 step 1)."""
+"""Tests for scripts/ci-cache.py and CI verified caches (pico#1859 steps 1-2a)."""
 from __future__ import annotations
 
 import importlib.util
@@ -30,7 +30,36 @@ def _fake_repo(base: Path) -> Path:
     base.mkdir(parents=True, exist_ok=True)
     (base / "requirements.txt").write_text("fastapi>=0.115,<1\n", encoding="utf-8")
     (base / "requirements-dev.txt").write_text("-r requirements.txt\nruff==0.16.1 # lint\n", encoding="utf-8")
+    pi_cfg = base / "services/orchestrator/pico_orchestrator/true_pi/config.py"
+    pi_cfg.parent.mkdir(parents=True, exist_ok=True)
+    pi_cfg.write_text('PINNED_PI_PACKAGE = "@earendil-works/pi-coding-agent@0.84.4"\n', encoding="utf-8")
+    for sub, ver, rev in (("apps/librechat", "1.56.1", "1194"), ("apps/browser-extension", "1.66.0", "1259")):
+        root = base / sub
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "package-lock.json").write_text(json.dumps({"lockfileVersion": 3, "packages": {"node_modules/playwright-core": {"version": ver}}}), encoding="utf-8")
+        pw = root / "node_modules/playwright-core"
+        pw.mkdir(parents=True, exist_ok=True)
+        (pw / "package.json").write_text(json.dumps({"name": "playwright-core", "version": ver}), encoding="utf-8")
+        (pw / "browsers.json").write_text(json.dumps({"browsers": [{"name": "chromium", "revision": rev}, {"name": "chromium-headless-shell", "revision": rev}]}), encoding="utf-8")
     return base
+
+
+def _mk_bin(path: Path, body: str = "echo ok") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f"#!/usr/bin/env bash\n{body}\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
+def _fake_pi(root: Path, ver: str = "0.84.4", rc: int = 0) -> None:
+    pkg = root / "node_modules/@earendil-works/pi-coding-agent"
+    pkg.mkdir(parents=True, exist_ok=True)
+    (pkg / "package.json").write_text(json.dumps({"name": "@earendil-works/pi-coding-agent", "version": ver}), encoding="utf-8")
+    _mk_bin(root / "node_modules/.bin/pi", f"echo {ver}; exit {rc}")
+
+
+def _fake_pw(root: Path, rev: str, *, shell_name: str = "headless_shell", rc: int = 0) -> None:
+    _mk_bin(root / f"chromium-{rev}/chrome-linux/chrome", f"echo Chromium; exit {rc}")
+    _mk_bin(root / f"chromium_headless_shell-{rev}/chrome-linux/{shell_name}", f"echo Shell; exit {rc}")
 
 
 def _fake_venv(root: Path, *, pip_check_rc: int = 0) -> Path:
@@ -105,10 +134,72 @@ def test_verify_and_ensure_without_meta_or_hardcoded_imports(tmp_path: Path, mon
     assert _run("ensure", "--kind", "python", "--root", str(broken), repo=repo, env={**env, "PIP_NO_INDEX": "1"}).returncode != 0
 
 
+def test_pi_and_playwright_caches(tmp_path: Path, monkeypatch) -> None:
+    mod, repo = _load_mod(), _fake_repo(tmp_path / "repo")
+    # 1) Pinned Pi: key tracks version/epoch/missing, verify catches mismatch/taint/broken bin, ensure installs & exports bin.
+    e1 = {**os.environ, "PICO_CI_CACHE_EPOCH": "2026-12-21"}
+    k_pi = json.loads(_run("env-key", "--kind", "pi", repo=repo, env=e1).stdout)["key"]
+    assert json.loads(_run("env-key", "--kind", "pi", repo=repo, env={**e1, "PICO_TRUE_PI_PACKAGE": "@earendil-works/pi-coding-agent@0.85.0"}).stdout)["key"] != k_pi
+    assert _run("env-key", "--kind", "pi", repo=tmp_path / "empty").returncode != 0
+    pi_root = tmp_path / "pi"
+    _fake_pi(pi_root)
+    assert mod._verify("pi", pi_root, repo, False) == 0
+    _fake_pi(pi_root, ver="0.84.3")
+    assert mod._verify("pi", pi_root, repo, False) != 0
+    _fake_pi(pi_root, rc=1)
+    assert mod._verify("pi", pi_root, repo, False) != 0
+    (pi_root / ".env").write_text("K=1\n", encoding="utf-8")
+    assert mod._verify("pi", pi_root, repo, True) != 0 and not pi_root.exists()
+    out_pi, env_pi = tmp_path / "out_pi", tmp_path / "env_pi"
+    monkeypatch.setenv("GITHUB_ENV", str(env_pi))
+    monkeypatch.setattr(mod, "_install", lambda kind, root, _r: _fake_pi(root) if kind == "pi" else None)
+    assert mod._ensure("pi", pi_root, repo, str(out_pi)) == 0
+    assert "installed=true\n" in out_pi.read_text("utf-8") and f"PICO_TRUE_PI_BIN={pi_root / 'node_modules/.bin/pi'}\n" in env_pi.read_text("utf-8")
+    assert mod._ensure("pi", pi_root, repo, str(out_pi)) == 0 and "installed=false\n" in out_pi.read_text("utf-8")
+    # Offline fallback install failure propagates non-zero for pi.
+    assert _run("ensure", "--kind", "pi", "--root", str(tmp_path / "pi-offline"), repo=repo, env={**e1, "npm_config_offline": "true", "npm_config_cache": str(tmp_path / "empty-npm")}).returncode != 0
+    # 2) Playwright (py / librechat / ext): revision key, both chromium + headless_shell probes, clean & fallback.
+    py_pw_json = tmp_path / "py_browsers.json"
+    py_pw_json.write_text(json.dumps({"browsers": [{"name": "chromium", "revision": "1259"}, {"name": "chromium-headless-shell", "revision": "1259"}]}), encoding="utf-8")
+    monkeypatch.setattr(mod, "_pw_py_info", lambda: ("1.63.0", py_pw_json))
+    for kind, rev, sname in (("playwright-py", "1259", "chrome-headless-shell"), ("playwright-librechat", "1194", "headless_shell"), ("playwright-ext", "1259", "chrome-headless-shell")):
+        spec = mod._spec(kind, repo)
+        assert f"c{rev}-hs{rev}" in spec["key"]
+        lock_p = repo / ("requirements-dev.txt" if kind == "playwright-py" else f"{mod.PW_NODE_DIRS[kind]}/package-lock.json")
+        old_lock = lock_p.read_text("utf-8")
+        lock_p.write_text(old_lock + "\n", encoding="utf-8")
+        assert mod._spec(kind, repo)["key"] != spec["key"]
+        lock_p.write_text(old_lock, encoding="utf-8")
+        pw_root = tmp_path / f"pw-{kind}"
+        assert mod._verify(kind, pw_root, repo, False) != 0
+        _fake_pw(pw_root, rev, shell_name=sname)
+        assert mod._verify(kind, pw_root, repo, False) == 0
+        (pw_root / "leak.sqlite").write_text("x", encoding="utf-8")
+        assert mod._verify(kind, pw_root, repo, False) != 0
+        (pw_root / "leak.sqlite").unlink()
+        wrong_rev = tmp_path / f"wrong-{kind}"
+        _fake_pw(wrong_rev, "9999", shell_name=sname)
+        assert mod._verify(kind, wrong_rev, repo, False) != 0
+        half_pw = tmp_path / f"half-{kind}"
+        _mk_bin(half_pw / f"chromium-{rev}/chrome-linux/chrome", "echo Chromium")
+        assert mod._verify(kind, half_pw, repo, False) != 0
+        _fake_pw(pw_root, rev, shell_name=sname, rc=1)
+        out_pw, env_pw = tmp_path / f"out-{kind}", tmp_path / f"env-{kind}"
+        monkeypatch.setenv("GITHUB_ENV", str(env_pw))
+        monkeypatch.setattr(mod, "_install", lambda _k, r, _repo, _rev=rev, _sn=sname: _fake_pw(r, _rev, shell_name=_sn))
+        assert mod._ensure(kind, pw_root, repo, str(out_pw)) == 0
+        assert "installed=true\n" in out_pw.read_text("utf-8") and f"PLAYWRIGHT_BROWSERS_PATH={pw_root}\n" in env_pw.read_text("utf-8")
+        # Install returning unverified state fails non-zero.
+        bad_pw = tmp_path / f"bad-{kind}"
+        monkeypatch.setattr(mod, "_install", lambda _k, r, _repo: r.mkdir(parents=True, exist_ok=True))
+        assert mod._ensure(kind, bad_pw, repo, None) != 0
+
+
 def test_ci_workflow_action_and_paths_contract() -> None:
     yml, act = (ROOT / ".github/workflows/ci.yml").read_text("utf-8"), (ROOT / ".github/actions/ci-cache/action.yml").read_text("utf-8")
-    for tok in ("name: python-lint-test", "name: product-ui-librechat-shell", "name: product-ui-tests", "./.github/actions/ci-cache", "kind: python", "pytest -n auto --dist loadfile --durations=20 tests/unit", "pytest -n auto --dist loadfile --durations=20 tests/integration", "pytest -q tests/security", "pytest -q tests/replay", "node scripts/night-sandbox/p-workbench-continue-local.mjs"):
+    for tok in ("name: python-lint-test", "name: product-ui-librechat-shell", "name: product-ui-tests", "./.github/actions/ci-cache", "kind: python", "kind: pi", "kind: playwright-py", "kind: playwright-librechat", "kind: playwright-ext", "pytest -n auto --dist loadfile --durations=20 tests/unit", "pytest -n auto --dist loadfile --durations=20 tests/integration", "pytest -q tests/security", "pytest -q tests/replay", "node scripts/night-sandbox/p-workbench-continue-local.mjs"):
         assert tok in yml, tok
+    assert "uses: actions/cache@v4" not in yml
     for tok in ("scripts/ci-cache.py env-key", "actions/cache/restore@v4", "restore-keys:", "scripts/ci-cache.py ensure", "actions/cache/save@v4", "${{ github.run_id }}-${{ github.run_attempt }}", "working-directory: ${{ github.workspace }}"):
         assert tok in act, tok
     # Corrupt cache hit that fell back to fresh install must still save under a fresh generation key.
