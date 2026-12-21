@@ -4,16 +4,19 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/ci-cache.py"
 
 
-def _load_mod():
-    spec = importlib.util.spec_from_file_location("_ci_cache_mod", SCRIPT)
+def _load_mod(path: Path = SCRIPT):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -311,3 +314,79 @@ def test_ci_workflow_action_and_paths_contract() -> None:
     assert "cache-hit != 'true'" not in act
     for rel in ("M\tscripts/ci-cache.py\n", "M\t.github/actions/ci-cache/action.yml\n"):
         assert all(json.loads(subprocess.check_output([sys.executable, str(ROOT / "scripts/ci-paths.py"), "--from-stdin"], input=rel, cwd=ROOT, text=True)).values()), rel
+
+
+def _run_parallel(spec: object, repo: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, str(SCRIPT), "run-parallel", "--repo", str(repo), "--spec", "-"], input=spec if isinstance(spec, str) else json.dumps(spec), capture_output=True, text=True, check=False)
+
+
+def test_run_parallel_isolation_failure_and_workflow_spec(tmp_path: Path, monkeypatch) -> None:
+    repo = tmp_path / "repo"
+    for d in ("dir_a", "dir_b", "dir_c"):
+        (repo / d).mkdir(parents=True)
+    a_rdy, b_rdy = tmp_path / "a.ready", tmp_path / "b.ready"
+    barrier = (
+        "import os,pathlib,sys,time;me,peer,mb,tag=sys.argv[1:5];buf=bytearray(int(mb)*1024*1024);"
+        "buf[::4096]=b'x'*len(buf[::4096]);pathlib.Path(me).write_text('1');end=time.monotonic()+5.0\n"
+        "while not pathlib.Path(peer).exists():\n if time.monotonic()>end: raise SystemExit(2)\n time.sleep(0.02)\n"
+        "time.sleep(0.2);print(tag,os.getcwd(),os.getenv('LANE_MARK'),os.getenv('OTHER_MARK'),len(buf))"
+    )
+    ok = _run_parallel([{"name": "lane-a", "cwd": "dir_a", "env": {"LANE_MARK": "A"}, "steps": [{"name": "a1", "cmd": [sys.executable, "-c", barrier, str(a_rdy), str(b_rdy), "40", "A"]}]}, {"name": "lane-b", "steps": [
+        {"name": "b1", "cwd": "dir_b", "env": {"OTHER_MARK": "B"}, "cmd": [sys.executable, "-c", barrier, str(b_rdy), str(a_rdy), "40", "B1"]},
+        {"name": "b2", "cwd": "dir_c", "env": {"OTHER_MARK": "C"}, "cmd": f"{sys.executable} -c \"import os;print('B2',os.getcwd(),os.getenv('OTHER_MARK'))\""},
+    ]}], repo)
+    assert ok.returncode == 0 and f"A {repo / 'dir_a'} A None" in ok.stdout and f"B1 {repo / 'dir_b'} None B" in ok.stdout and f"B2 {repo / 'dir_c'} C" in ok.stdout
+    rss_m = re.search(r"parallel-summary .*peak_rss_mb=([0-9.]+)", ok.stdout)
+    assert rss_m and float(rss_m.group(1)) >= 70.0, ok.stdout[-300:]
+
+    marker, hit = tmp_path / "should_not_exist", tmp_path / "collision_ran"
+    fail_b = _run_parallel([{"name": "ok-a", "cwd": "dir_a", "steps": [{"name": "a", "cmd": [sys.executable, "-c", "print('OK_A')"]}]}, {"name": "bad-b", "steps": [{"name": "b1", "cwd": "dir_b", "cmd": [sys.executable, "-c", "print('FAIL_B1'); raise SystemExit(7)"]}, {"name": "b2", "cwd": "dir_c", "cmd": [sys.executable, "-c", f"open({str(marker)!r},'w').write('x')"]}]}], repo)
+    assert fail_b.returncode == 7 and "OK_A" in fail_b.stdout and "FAIL_B1" in fail_b.stdout and not marker.exists()
+    fail_a = _run_parallel([{"name": "bad-a", "cwd": "dir_a", "steps": [{"name": "a", "cmd": [sys.executable, "-c", "print('FAIL_A'); raise SystemExit(5)"]}]}, {"name": "ok-b", "cwd": "dir_b", "steps": [{"name": "b", "cmd": [sys.executable, "-c", "print('OK_B')"]}]}], repo)
+    assert fail_a.returncode == 5 and "FAIL_A" in fail_a.stdout and "OK_B" in fail_a.stdout
+
+    mod, spec_f, orig_open = _load_mod(), tmp_path / "enospc.json", Path.open
+    spec_f.write_text(json.dumps([{"name": "l1", "cwd": "dir_a", "steps": [{"name": "s1", "cmd": [sys.executable, "-c", "print('OK')"]}]}, {"name": "l2", "cwd": "dir_b", "steps": [{"name": "s2", "cmd": [sys.executable, "-c", "print('OK2')"]}]}]), "utf-8")
+    for err_cls in (OSError, RuntimeError):
+        monkeypatch.setattr(Path, "open", lambda self, *a, _e=err_cls, **kw: (_ for _ in ()).throw(_e("boom")) if "lane-1-step-0.log" in str(self) else orig_open(self, *a, **kw))
+        assert mod._run_parallel(str(spec_f), repo) != 0
+    monkeypatch.undo()
+
+    child_pid_f, sig_spec_f = tmp_path / "grandchild.pid", tmp_path / "sig.json"
+    gc_py = f"import os,pathlib,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);pathlib.Path({str(child_pid_f)!r}).write_text(str(os.getpid()));time.sleep(30)"
+    hang_py = f"import subprocess,sys,time;subprocess.Popen([sys.executable,'-c',{gc_py!r}]);print('PARTIAL_LOG_VISIBLE',flush=True);time.sleep(30)"
+    sig_spec_f.write_text(json.dumps([{"name": "hang", "cwd": "dir_a", "steps": [{"name": "s1", "cmd": [sys.executable, "-c", hang_py]}]}]), "utf-8")
+    proc = subprocess.Popen([sys.executable, str(SCRIPT), "run-parallel", "--repo", str(repo), "--spec", str(sig_spec_f)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    end = time.monotonic() + 5.0
+    while not (child_pid_f.exists() and child_pid_f.read_text("utf-8").strip()) and time.monotonic() < end:
+        time.sleep(0.02)
+    gpid = int(child_pid_f.read_text("utf-8").strip())
+    proc.send_signal(signal.SIGINT)
+    proc.send_signal(signal.SIGTERM)
+    out, _ = proc.communicate(timeout=5)
+    assert proc.returncode != 0 and "PARTIAL_LOG_VISIBLE" in out
+    try:
+        os.kill(gpid, 0)
+        os.kill(gpid, signal.SIGKILL)
+        raise AssertionError(f"grandchild {gpid} survived SIGTERM")
+    except OSError:  # swallow-ok: grandchild exited after process-group SIGTERM
+        pass
+
+    coll = _run_parallel([{"name": "l1", "cwd": "dir_a", "steps": [{"name": "s1", "cmd": [sys.executable, "-c", f"open({str(hit)!r},'w').write('1')"]}]}, {"name": "l2", "cwd": "dir_a", "steps": [{"name": "s2", "cmd": [sys.executable, "-c", f"open({str(hit)!r},'w').write('2')"]}]}], repo)
+    assert coll.returncode != 0 and "cwd conflict" in coll.stderr and not hit.exists()
+    for bad in ("[]", "{bad", [{"name": "empty", "cwd": "dir_a", "steps": []}], [{"name": "miss", "cwd": "no_such_dir", "steps": [{"name": "s", "cmd": ["true"]}]}], [{"name": "nobin", "cwd": "dir_a", "steps": [{"name": "s", "cmd": ["__no_such_pico_ci_bin__"]}]}]):
+        assert _run_parallel(bad, repo).returncode != 0
+
+    yml = (ROOT / ".github/workflows/ci.yml").read_text("utf-8")
+    assert _load_mod(ROOT / "scripts/accept-precheck.py").required_ci_entries(yml) == ({"pico-ux-plus-attach", "pico-ux-composer-type-icon", "pico-ux-visual-chat"}, {"p-workbench-continue-local.mjs"})
+    lanes = json.loads(re.search(r"run-parallel --spec - <<'PICO_SUITE_EOF'\n(.*?)\n\s*PICO_SUITE_EOF", yml, re.DOTALL).group(1))
+    assert len(lanes) == 2
+    seen_cwds, cmds = set(), []
+    for lane in lanes:
+        lane_cwds = {(ROOT / s.get("cwd", lane.get("cwd", "."))).resolve() for s in lane["steps"]}
+        assert all(c.is_dir() for c in lane_cwds) and not (seen_cwds & lane_cwds)
+        seen_cwds |= lane_cwds
+        cmds.extend(s["cmd"] if isinstance(s["cmd"], str) else " ".join(s["cmd"]) for s in lane["steps"])
+    joined = "\n".join(cmds)
+    for tok in ("e2e/playwright.config.mock.ts", "--retries=0", "pico-ux-plus-attach", "pico-ux-composer-type-icon", "pico-ux-visual-chat", "src/hooks/Pico/", "src/components/Projects/__tests__/ProjectWorkspace", r"Pico/usePicoTaskLedger\.cancel|picoSandboxSession\.test", "server/routes/pico.test|server/services/picoSteer.test|server/services/picoTaskConversation.test"):
+        assert tok in joined, tok

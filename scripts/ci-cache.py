@@ -8,9 +8,15 @@ import json
 import os
 import platform
 import re
+import resource
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -293,14 +299,197 @@ def _ensure(kind: str, root: Path, repo: Path, gh_output: str | None) -> int:
     return 0
 
 
+def _check_str_map(val: object, label: str) -> dict[str, str]:
+    if not isinstance(val, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in val.items()):
+        raise ValueError(f"{label} env must be string map")
+    return val
+
+
+def _load_parallel_spec(spec_arg: str, repo: Path) -> list[dict]:
+    data = json.loads(sys.stdin.read() if spec_arg == "-" else Path(spec_arg).read_text("utf-8"))
+    if not isinstance(data, list) or not data:
+        raise ValueError("parallel spec must be a non-empty JSON list")
+    lanes, seen_cwds, seen_names = [], {}, set()
+    for lane in data:
+        lname = lane.get("name") if isinstance(lane, dict) else None
+        if not isinstance(lname, str) or not lname.strip() or lname in seen_names or not isinstance(lane.get("steps"), list) or not lane["steps"]:
+            raise ValueError(f"invalid or duplicate lane: {lname!r}")
+        seen_names.add(lname)
+        lane_env, lane_cwds, steps = _check_str_map(lane.get("env") or {}, f"lane {lname!r}"), set(), []
+        for step in lane["steps"]:
+            sname = step.get("name") if isinstance(step, dict) else None
+            cmd = (shlex.split(step["cmd"]) if isinstance(step.get("cmd"), str) else step.get("cmd")) if isinstance(step, dict) else None
+            if not isinstance(sname, str) or not sname.strip() or not isinstance(cmd, list) or not cmd or not all(isinstance(c, str) and c for c in cmd):
+                raise ValueError(f"invalid step in {lname!r}: {sname!r}")
+            cwd = (repo / str(step.get("cwd", lane.get("cwd", ".")))).resolve()
+            if not cwd.is_dir():
+                raise FileNotFoundError(f"missing cwd for {lname}/{sname}: {cwd}")
+            if cwd in seen_cwds:
+                raise ValueError(f"cwd conflict between lanes {seen_cwds[cwd]!r} and {lname!r}: {cwd}")
+            lane_cwds.add(cwd)
+            steps.append({"name": sname, "cmd": cmd, "cwd": cwd, "env": {**lane_env, **_check_str_map(step.get("env") or {}, f"step {sname!r}")}})
+        seen_cwds.update(dict.fromkeys(lane_cwds, lname))
+        lanes.append({"name": lname, "steps": steps})
+    return lanes
+
+
+def _tree_rss_mb(root_pid: int) -> float:
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+    children, rss_kb = {}, {}
+    for ent in proc.iterdir():
+        if not ent.name.isdigit():
+            continue
+        try:
+            txt = (ent / "status").read_text("utf-8", errors="ignore")
+        except OSError:  # swallow-ok: transient /proc entry vanished
+            continue
+        pid = int(ent.name)
+        for ln in txt.splitlines():
+            if ln.startswith("PPid:"):
+                children.setdefault(int(ln.split()[1]), []).append(pid)
+            elif ln.startswith("VmRSS:"):
+                rss_kb[pid] = int(ln.split()[1])
+    total, stack, seen = 0, list(children.get(root_pid, ())), set()
+    while stack:
+        if (pid := stack.pop()) not in seen:
+            seen.add(pid)
+            total += rss_kb.get(pid, 0)
+            stack.extend(children.get(pid, ()))
+    return total / 1024.0
+
+
+def _pg_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except OSError as exc:
+        return not isinstance(exc, ProcessLookupError)
+
+
+def _run_parallel(spec_arg: str, repo: Path) -> int:
+    lanes = _load_parallel_spec(spec_arg, repo)
+    results: list[list[dict]] = [[] for _ in lanes]
+    started, active = {}, {}
+    lock, interrupted, t_all = threading.Lock(), [0], time.monotonic()
+
+    def _terminate_active() -> None:
+        with lock:
+            entries = list(active.items())
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            live = [(pg, pr) for pg, pr in entries if pr.poll() is None or _pg_alive(pg)]
+            for pg, _pr in live:
+                try:
+                    os.killpg(pg, sig)
+                except OSError:  # swallow-ok: process group already exited
+                    pass
+            end = time.monotonic() + (0.5 if live else 0.0)
+            while time.monotonic() < end and any(pr.poll() is None or _pg_alive(pg) for pg, pr in live):
+                time.sleep(0.02)
+
+    with tempfile.TemporaryDirectory(prefix="pico-ci-par-") as tmp:
+        def _worker(idx: int, lane: dict) -> None:
+            cur_name, cur_cwd, t0 = lane["name"], repo, time.monotonic()
+            try:
+                for si, step in enumerate(lane["steps"]):
+                    if interrupted[0]:
+                        break
+                    cur_name, cur_cwd, t0 = step["name"], step["cwd"], time.monotonic()
+                    log_p, log_ref, rc, err, proc = Path(tmp) / f"lane-{idx}-step-{si}.log", None, 1, "", None
+                    try:
+                        with log_p.open("wb") as fh:
+                            log_ref = log_p
+                            with lock:
+                                if interrupted[0]:
+                                    break
+                                proc = subprocess.Popen(step["cmd"], cwd=cur_cwd, env={**os.environ, **step["env"]}, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
+                                active[proc.pid], started[(idx, si)] = proc, {"name": cur_name, "cwd": cur_cwd, "t0": t0, "log": log_p}
+                            raw_rc = proc.wait()
+                        rc = raw_rc if raw_rc >= 0 else 128 + (-raw_rc)
+                    except OSError as exc:
+                        rc, err = 127, f"exec error: {exc}\n"
+                    finally:
+                        if proc is not None:
+                            with lock:
+                                if not interrupted[0]:
+                                    active.pop(proc.pid, None)
+                    with lock:
+                        results[idx].append({"name": cur_name, "cwd": cur_cwd, "rc": rc, "elapsed": time.monotonic() - t0, "log": log_ref, "err": err})
+                        started.pop((idx, si), None)
+                    if rc != 0:
+                        break
+            except Exception as exc:  # noqa: BLE001
+                with lock:
+                    results[idx].append({"name": cur_name, "cwd": cur_cwd, "rc": 1, "elapsed": time.monotonic() - t0, "log": None, "err": f"worker error: {type(exc).__name__}: {exc}\n"})
+
+        prev_sigs = {}
+        if threading.current_thread() is threading.main_thread():
+            def _on_sig(signum, _frame):
+                interrupted[0] = interrupted[0] or (128 + signum)
+            prev_sigs = {s: signal.signal(s, _on_sig) for s in (signal.SIGINT, signal.SIGTERM)}
+        peak_mb, threads = 0.0, [threading.Thread(target=_worker, args=(i, lane)) for i, lane in enumerate(lanes)]
+        try:
+            for t in threads:
+                t.start()
+            while any(t.is_alive() for t in threads) and not interrupted[0]:
+                peak_mb = max(peak_mb, _tree_rss_mb(os.getpid()))
+                time.sleep(0.1)
+        except KeyboardInterrupt:
+            interrupted[0] = interrupted[0] or 130
+        finally:
+            try:
+                if interrupted[0]:
+                    _terminate_active()
+                for t in threads:
+                    t.join(timeout=5.0)
+                first_fail, parts = interrupted[0], []
+                with lock:
+                    snap_res = [list(r) for r in results]
+                    for (li, _si), st in sorted(started.items()):
+                        snap_res[li].append({"name": st["name"], "cwd": st["cwd"], "rc": interrupted[0] or 1, "elapsed": time.monotonic() - st["t0"], "log": st["log"], "err": "(interrupted)\n"})
+                for lane, res_list in zip(lanes, snap_res):
+                    lane_failed = False
+                    for r in res_list:
+                        print(f"=== [{lane['name']}] {r['name']} rc={r['rc']} wall={r['elapsed']:.2f}s cwd={r['cwd']} ===", flush=True)
+                        if r["log"] is not None:
+                            try:
+                                sys.stdout.write(r["log"].read_text("utf-8", errors="replace"))
+                            except OSError as exc:
+                                sys.stdout.write(f"log read error: {exc}\n")
+                                r["rc"] = r["rc"] or 1
+                        if r["err"]:
+                            sys.stdout.write(r["err"])
+                        sys.stdout.flush()
+                        parts.append(f"{lane['name']}/{r['name']}=rc:{r['rc']}:{r['elapsed']:.2f}s")
+                        if r["rc"] != 0:
+                            lane_failed, first_fail = True, first_fail or r["rc"]
+                    if not lane_failed and len(res_list) != len(lane["steps"]):
+                        print(f"=== [{lane['name']}] incomplete: ran {len(res_list)}/{len(lane['steps'])} steps ===", flush=True)
+                        parts.append(f"{lane['name']}=incomplete:{len(res_list)}/{len(lane['steps'])}")
+                        first_fail = first_fail or 1
+                ru_mb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+                print(f"parallel-summary wall={time.monotonic() - t_all:.2f}s cpus={os.cpu_count()} peak_rss_mb={max(peak_mb, ru_mb):.1f} {' '.join(parts)}", flush=True)
+            finally:
+                for s, h in prev_sigs.items():
+                    signal.signal(s, h)
+    return first_fail
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("env-key", "verify", "ensure"))
-    for f, k in (("--kind", {"required": True}), ("--repo", {"default": "."}), ("--root", {}), ("--github-output", {}), ("--clean-on-fail", {"action": "store_true"})):
+    ap.add_argument("cmd", choices=("env-key", "verify", "ensure", "run-parallel"))
+    for f, k in (("--kind", {}), ("--repo", {"default": "."}), ("--root", {}), ("--spec", {}), ("--github-output", {}), ("--clean-on-fail", {"action": "store_true"})):
         ap.add_argument(f, **k)
     ns = ap.parse_args()
     try:
         repo = Path(ns.repo).expanduser().resolve()
+        if ns.cmd == "run-parallel":
+            if not ns.spec:
+                raise ValueError("--spec is required for run-parallel")
+            return _run_parallel(ns.spec, repo)
+        if not ns.kind:
+            raise ValueError("--kind is required")
         if ns.cmd == "env-key":
             spec = _spec(ns.kind, repo)
             _append(ns.github_output, f"key={spec['key']}")
