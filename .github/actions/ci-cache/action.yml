@@ -15,15 +15,16 @@ runs:
       uses: actions/cache/restore@v4
       with:
         path: ${{ inputs.path }}
-        key: ${{ steps.key.outputs.key }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: ${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
         restore-keys: |
           ${{ steps.key.outputs.key }}-
     - id: ensure
       shell: bash
       working-directory: ${{ github.workspace }}
       run: python3 scripts/ci-cache.py ensure --kind "${{ inputs.kind }}" --root "${{ inputs.root || inputs.path }}" --github-output "$GITHUB_OUTPUT"
-    - if: steps.ensure.outputs.installed == 'true'
+    # PRs only reuse main's shared cache; misses fall back to ensure's fresh install.
+    - if: steps.ensure.outputs.installed == 'true' && github.ref == 'refs/heads/main'
       uses: actions/cache/save@v4
       with:
         path: ${{ inputs.path }}
-        key: ${{ steps.key.outputs.key }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+        key: ${{ steps.key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}

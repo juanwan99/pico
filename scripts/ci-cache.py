@@ -20,8 +20,33 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-TAINT_NAMES = frozenset({".env", "storageState.json", "junit.xml", "__pycache__"})
-TAINT_SUFFIXES = (".pem", ".key", ".p12", ".sqlite", ".db")
+TAINT_NAMES = frozenset({".env", "storageState.json", "junit.xml"})
+TAINT_PREFIXES = ("id_rsa", "id_ed25519")
+TAINT_SUFFIXES = (".p12", ".sqlite", ".db")
+# Top level only: real venvs ship site-packages/**/__pycache__ and certifi/cacert.pem.
+TOP_ONLY_SUFFIXES = (".pem", ".key")
+ENV_TEMPLATE_SUFFIXES = (".example", ".sample", ".template")
+REQ_OPS = ("==", "!=", ">=", "<=", ">", "<")
+# Runs inside the cached venv (stdlib only): argv[1] = {"name": [[op, version], ...]}.
+REQ_CHECK_PY = r"""
+import importlib.metadata as md, json, operator as o, re, sys
+OPS = {"==": o.eq, "!=": o.ne, ">=": o.ge, "<=": o.le, ">": o.gt, "<": o.lt}
+def key(v):
+    m = re.fullmatch(r"v?(\d+(?:\.\d+)*)[-_.]?(.*)", v.strip().lower())
+    if not m:
+        raise SystemExit(f"unparsable version: {v}")
+    rel = [int(x) for x in m.group(1).split(".")]
+    while rel and rel[-1] == 0:
+        rel.pop()
+    return rel, 0 if re.match(r"(dev|a|b|c|rc|alpha|beta|pre|preview)\d*", m.group(2)) else 1, m.group(2)
+norm = lambda n: re.sub(r"[-_.]+", "-", n).lower()
+have = {norm(d.metadata["Name"]): d.version for d in md.distributions() if d.metadata["Name"]}
+bad = [f"{n} not installed" for n in json.loads(sys.argv[1]) if n not in have]
+bad += [f"{n} {have[n]} !{op}{want}" for n, specs in json.loads(sys.argv[1]).items() if n in have
+        for op, want in specs if not OPS[op](key(have[n]), key(want))]
+print("; ".join(bad))
+sys.exit(1 if bad else 0)
+"""
 PI_CFG_REL = "services/orchestrator/pico_orchestrator/true_pi/config.py"
 PW_NODE_DIRS = {"playwright-librechat": "apps/librechat", "playwright-ext": "apps/browser-extension"}
 
@@ -124,11 +149,49 @@ def _spec(kind: str, repo: Path) -> dict[str, str]:
     return {"kind": kind, "os_id": os_id, "arch": arch, "tool_ver": tool_ver, "lock_sha256": lock_h, "epoch": epoch, "key": key}
 
 
+def _req_specs(path: Path) -> dict[str, list[tuple[str, str]]]:
+    out: dict[str, list[tuple[str, str]]] = {}
+    for raw in path.read_text("utf-8").splitlines():
+        ln = raw.split("#", 1)[0].split(";", 1)[0].strip()
+        if ln.startswith("-r"):
+            for name, specs in _req_specs(path.parent / ln[2:].strip()).items():
+                out.setdefault(name, []).extend(specs)
+            continue
+        if not ln:
+            continue
+        m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]*\])?\s*(.*)", ln)
+        if not m:
+            raise ValueError(f"unsupported requirement line in {path.name}: {raw}")
+        specs = []
+        for part in filter(None, (x.strip() for x in m.group(2).split(","))):
+            op = next((o for o in REQ_OPS if part.startswith(o)), None)
+            if not op or not part[len(op):].strip():
+                raise ValueError(f"unsupported version spec in {path.name}: {raw}")
+            specs.append((op, part[len(op):].strip()))
+        out.setdefault(re.sub(r"[-_.]+", "-", m.group(1)).lower(), []).extend(specs)
+    return out
+
+
+def _tainted(name: str, top: bool) -> bool:
+    if name in TAINT_NAMES or name.startswith(TAINT_PREFIXES) or name.endswith(TAINT_SUFFIXES):
+        return True
+    if name.startswith(".env."):
+        return top or not name.endswith(ENV_TEMPLATE_SUFFIXES)
+    return top and (name == "__pycache__" or name.endswith(TOP_ONLY_SUFFIXES))
+
+
+def _raise(exc: OSError) -> None:
+    raise exc
+
+
 def _check_clean(root: Path) -> str | None:
     if not root.is_dir():
         return "cache dir missing"
-    bad = next((e for e in root.iterdir() if e.name in TAINT_NAMES or e.name.startswith((".env.", "id_rsa", "id_ed25519")) or e.name.endswith(TAINT_SUFFIXES)), None)
-    return f"disallowed cache entry: {bad}" if bad else None
+    for cur, dirs, files in os.walk(root, onerror=_raise, followlinks=False):
+        bad = next((n for n in (*dirs, *files) if _tainted(n, cur == str(root))), None)
+        if bad:
+            return f"disallowed cache entry: {Path(cur) / bad}"
+    return None
 
 
 def _exec_probe(cmd: list[str]) -> tuple[int, str]:
@@ -141,16 +204,23 @@ def _exec_probe(cmd: list[str]) -> tuple[int, str]:
         return -1, f"exec error: {exc}"
 
 
-def _probe(root: Path) -> str | None:
+def _probe(root: Path, repo: Path) -> str | None:
     py, py3 = root / "bin/python", root / "bin/python3"
     if not (py.is_file() and py3.is_file() and os.access(py, os.X_OK) and os.path.realpath(py) == os.path.realpath(sys.executable)):
         return "venv python missing or interpreter mismatch"
     if _exec_probe([str(py), "-m", "pip", "check"])[0] != 0:
         return "pip check failed"
+    reqs = _req_specs(repo / "requirements-dev.txt")
+    rc, out = _exec_probe([str(py), "-c", REQ_CHECK_PY, json.dumps(reqs)])
+    if rc != 0:
+        return f"requirements not satisfied: {out.strip()}"
     for tool in ("ruff", "pytest"):
-        tp = root / "bin" / tool
-        if tp.exists() and _exec_probe([str(tp), "--version"])[0] != 0:
-            return f"{tool} probe failed"
+        rc, out = _exec_probe([str(root / "bin" / tool), "--version"])
+        if rc != 0:
+            return f"{tool} probe failed: {out.strip()}"
+        for op, want in reqs.get(tool, []):
+            if op == "==" and not re.search(rf"(?<![\w.]){re.escape(want)}(?![\w.])", out):
+                return f"{tool} --version is not pinned {want}: {out.strip()}"
     return None
 
 
@@ -184,6 +254,8 @@ def _probe_librechat(root: Path, repo: Path) -> str | None:
         got = nm_pkgs.get(k)
         if not isinstance(got, dict) or got.get("version") != v["version"]:
             return f"missing or mismatched package: {k}"
+        if not ((root / k).is_dir() and (root / k / "package.json").is_file()):
+            return f"package missing on disk: {k}"
     for k, v in nm_pkgs.items():
         if not isinstance(v, dict):
             return f"invalid package entry: {k}"
@@ -208,7 +280,7 @@ def _probe_kind(kind: str, root: Path, repo: Path) -> str | None:
     if err := _check_clean(root):
         return err
     if kind == "python":
-        return _probe(root)
+        return _probe(root, repo)
     if kind == "pi":
         _, name, ver = _pi_pkg(repo)
         pj = root / "node_modules" / name / "package.json"
@@ -324,6 +396,8 @@ def _load_parallel_spec(spec_arg: str, repo: Path) -> list[dict]:
             cwd = (repo / str(step.get("cwd", lane.get("cwd", ".")))).resolve()
             if not cwd.is_dir():
                 raise FileNotFoundError(f"missing cwd for {lname}/{sname}: {cwd}")
+            # Only identical cwds conflict across lanes; layered dirs are allowed on purpose
+            # (Playwright in apps/librechat vs Jest in apps/librechat/client and /api).
             if cwd in seen_cwds:
                 raise ValueError(f"cwd conflict between lanes {seen_cwds[cwd]!r} and {lname!r}: {cwd}")
             lane_cwds.add(cwd)
