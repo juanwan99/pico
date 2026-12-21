@@ -20,6 +20,13 @@ if [ "$CURRENT_SHA" != "$DEPLOY_SHA" ]; then
 fi
 
 DEPLOY_MARKER="${PICO_DEPLOY_MARKER:-$ROOT/data/pico-release/last-deploy.json}"
+RELEASE_PROOF="${PICO_RELEASE_PROOF:-$ROOT/data/pico-release/proof.json}"
+RELEASE_PROOF_LOCK="${PICO_RELEASE_PROOF_LOCK:-/tmp/pico-release-proof.lock}"
+clear_release_proof() {
+  [ -e "$RELEASE_PROOF" ] || return 0
+  mkdir -p "$(dirname "$RELEASE_PROOF_LOCK")"
+  ( if command -v flock >/dev/null 2>&1; then exec 8>>"$RELEASE_PROOF_LOCK"; flock -w "${PICO_RELEASE_PROOF_LOCK_WAIT_S:-120}" 8 || { echo "[pico] FATAL: release proof lock timeout" >&2; exit 5; }; fi; rm -f "$RELEASE_PROOF" )
+}
 
 write_deploy_marker() {
   python3 - "$DEPLOY_MARKER" "$1" "${2:-}" <<'PY'
@@ -643,6 +650,7 @@ print(json.load(sys.stdin)["services"]["pico-api"]["image"])
 HEALTH_FILE="$(mktemp)"
 trap 'rm -f "$HEALTH_FILE"' EXIT
 LISTENER_DIR="$ROOT/data/pico-api-listener"
+clear_release_proof
 deploy_pico_api
 
 # Dependencies that name pico-api must not trigger a second Compose convergence.
