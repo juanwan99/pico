@@ -148,6 +148,57 @@ def non_smoke_e2e(agents: str, body: str) -> list[str]:
     return want
 
 
+def _check_kind(path: str) -> tuple[str, str] | None:
+    if (ml := LIVE_RE.match(path)) and not path.endswith(".test.mjs"):
+        return ("live", ml.group(1))
+    return ("mock", mm.group(1)) if (mm := MOCK_RE.match(path)) else None
+
+
+def _parse_z_commits(raw: str) -> list[tuple[str, float, list[str], list[tuple[str, str, str | None]]]]:
+    commits, cur_oid, cur_ct, cur_parents, cur_ops, toks, i = [], "", 0.0, [], [], raw.split("\0"), 0
+    while i < len(toks):
+        st = toks[i].lstrip("\n")
+        if not st:
+            i += 1
+            continue
+        if st.startswith("COMMIT:"):
+            if cur_oid or cur_ops:
+                commits.append((cur_oid, cur_ct, cur_parents, cur_ops))
+            parts = st[7:].split(":", 2)
+            cur_oid = parts[0]
+            cur_ct = float(parts[1]) if len(parts) > 1 and parts[1] else 0.0
+            cur_parents = parts[2].split() if len(parts) > 2 and parts[2] else []
+            cur_ops, i = [], i + 1
+            continue
+        need = 3 if st[:1] in ("R", "C") else 2
+        if i + need > len(toks):
+            raise ReadError(f"git --name-status -z 输出截断：{st!r}")
+        cur_ops.append((st[:1], toks[i + 1], toks[i + 2] if need == 3 else None))
+        i += need
+    if cur_oid or cur_ops:
+        commits.append((cur_oid, cur_ct, cur_parents, cur_ops))
+    return commits
+
+
+def _follow_to_head(
+    commits: list[tuple[str, float, list[str], list[tuple[str, str, str | None]]]],
+    path: str,
+    start_oid: str,
+    start_ct: float,
+) -> tuple[str | None, str, float]:
+    cur, last_oid, last_ct = path, start_oid, start_ct
+    for cid, ct, _, ops in commits:
+        for op, p1, p2 in ops:
+            if p1 != cur:
+                continue
+            if op == "R" and p2 is not None:
+                cur, last_oid, last_ct = p2, cid or last_oid, ct if cid else last_ct
+                break
+            if op == "D":
+                return None, cid or last_oid, ct if cid else last_ct
+    return cur, last_oid, last_ct
+
+
 def run_precheck() -> int:
     repo, head, ddir = os.environ.get("ACCEPT_PRECHECK_GIT_DIR", "."), os.environ.get("AP_ACCEPT_HEAD", "").strip(), os.environ.get("ACCEPT_PRECHECK_DAILY_DIR")
     git(repo, "rev-parse", "--git-dir")
@@ -165,26 +216,80 @@ def run_precheck() -> int:
     mc = re.search(r"(\d+)$", os.environ.get("AP_ACCEPT_CARD", "")) or re.search(r"#(\d+)", card_md[:80])
     card_num, ok, miss, live = (mc.group(1) if mc else ""), [], [], read_tip()
     (ok if (has_live := is_anc(repo, head, live)) else miss).append(f"运行版本 {live[:12]} {'包含' if has_live else '不包含'}合入提交 {head[:12]}")
-    ui_t, ch_live, ch_mock, latest = [], {}, set(), 0.0
+    ui_t, ch_live, ch_mock, escaped, missing_paths, latest = [], {}, set(), {}, {}, 0.0
+    parsed_prs: list[tuple[str, float]] = []
     for pr in prs:
         try:
-            oid, mts = pr["mergeCommit"]["oid"], utc_ts(pr["mergedAt"])
+            parsed_prs.append((pr["mergeCommit"]["oid"], utc_ts(pr["mergedAt"])))
         except (KeyError, TypeError) as exc:
             raise ReadError(f"PR 记录缺字段：{exc}") from exc
+    pr_mts: dict[str, float] = {}
+    for oid, mts in parsed_prs:
+        pr_mts[oid] = max(pr_mts.get(oid, -1.0), mts)
+    follow_cache: dict[str, list[tuple[str, float, list[str], list[tuple[str, str, str | None]]]]] = {}
+    for oid, mts in parsed_prs:
         if not is_anc(repo, oid, head):
             miss.append(f"合入版本 {head[:12]} 不包含 PR 提交 {oid[:12]}")
             continue
         latest = max(latest, mts)
-        for path in git(repo, "diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--first-parent", "--root", "-M", "--diff-filter=AMRD", oid).stdout.splitlines():
-            if UI_RE.match(path) and not TEST_RE.search(path):
+        parsed = _parse_z_commits(git(repo, "diff-tree", "--no-commit-id", "--name-status", "-z", "-r", "--diff-merges=first-parent", "--root", "-M", oid).stdout)
+        pr_ops = [op for _, _, _, ops in parsed for op in ops]
+        tracked: list[tuple[str, str, str]] = []
+        for op, p1, p2 in pr_ops:
+            if any(p and UI_RE.match(p) and not TEST_RE.search(p) for p in (p1, p2)):
                 ui_t.append((mts, oid))
-            if (ml := LIVE_RE.match(path)) and not path.endswith(".test.mjs") and git_has(repo, head, path) and mts >= ch_live.get(ml.group(1), (-1.0, ""))[0]:
-                ch_live[ml.group(1)] = (mts, oid)
-            if (mm := MOCK_RE.match(path)) and git_has(repo, head, path):
-                ch_mock.add(mm.group(1))
-    if not ui_t and not ch_live and not ch_mock:
+            if op == "D":
+                continue
+            if op == "R" and p2 is not None:
+                if k1 := _check_kind(p1):
+                    tracked.append((p1, k1[0], p2))
+                elif k2 := _check_kind(p2):
+                    tracked.append((p2, k2[0], p2))
+            else:
+                target = p2 if op == "C" and p2 is not None else p1
+                if k := _check_kind(target):
+                    tracked.append((target, k[0], target))
+        if tracked:
+            if oid not in follow_cache:
+                if oid == head:
+                    follow_cache[oid] = []
+                else:
+                    log_commits = _parse_z_commits(
+                        git(repo, "log", "--first-parent", "--reverse", "--diff-merges=first-parent", "-M", "--name-status", "-z", "--format=%x00COMMIT:%H:%ct:%P%x00", f"{oid}..{head}").stdout
+                    )
+                    if log_commits and log_commits[0][2] and log_commits[0][2][0] == oid:
+                        follow_cache[oid] = log_commits
+                    else:
+                        head_ct = float(git(repo, "show", "-s", "--format=%ct", head).stdout.strip())
+                        diff_parsed = _parse_z_commits(git(repo, "diff", "--name-status", "-z", "-M", oid, head).stdout)
+                        diff_ops = [op for _, _, _, ops in diff_parsed for op in ops]
+                        follow_cache[oid] = [(head, head_ct, [], diff_ops)]
+            for orig_path, orig_kind, start_path in tracked:
+                final_path, track_oid, track_ct = _follow_to_head(follow_cache[oid], start_path, oid, mts)
+                if final_path is None:
+                    continue
+                if not git_has(repo, head, final_path):
+                    missing_paths.setdefault(final_path, orig_path)
+                    continue
+                fk = _check_kind(final_path)
+                if fk and fk[0] == orig_kind:
+                    if orig_kind == "live":
+                        eff_ts = max(mts, pr_mts.get(track_oid, track_ct)) if track_oid != oid else mts
+                        if prev := ch_live.get(fk[1]):
+                            ch_live[fk[1]] = (max(prev[0], eff_ts), track_oid if is_anc(repo, prev[1], track_oid) else prev[1])
+                        else:
+                            ch_live[fk[1]] = (eff_ts, track_oid)
+                    else:
+                        ch_mock.add(fk[1])
+                else:
+                    escaped.setdefault(final_path, orig_path)
+    if not ui_t and not ch_live and not ch_mock and not escaped and not missing_paths:
         ok.append("本次未改界面源码或浏览器检查脚本，按适用范围免界面浏览器核验")
     else:
+        for final_path, orig_path in sorted(escaped.items()):
+            miss.append(f"浏览器检查脚本 {orig_path} 已改名移出检查路径为 {final_path}（不可借改名跳过登记检查）")
+        for final_path, orig_path in sorted(missing_paths.items()):
+            miss.append(f"浏览器检查脚本 {orig_path} 追踪路径 {final_path} 在 {head[:12]} 中不存在（未见删除记录）")
         d_rows = [(p[0], set(re.findall(r"#(\d+)", p[1])), (m.group(1) if (m := re.search(r"scripts/night-sandbox/(p-[\w.-]+\.mjs)\b", p[2])) else "")) for raw in (git_show(repo, head, "scripts/acceptance-daily.txt") or "").splitlines() if len(p := [x.strip() for x in raw.strip().split("·", 2)]) == 3 and not p[0].startswith("#")]
         ci_specs, ci_scripts = required_ci_entries(git_show(repo, head, ".github/workflows/ci.yml", required=True) or "")
         d_names, targets = {r[0] for r in d_rows}, {}
@@ -200,7 +305,7 @@ def run_precheck() -> int:
                 miss.append(f"界面改动未登记浏览器检查：#{card_num or '?'} 不在每日清单或必过 CI")
             for n, _, sc in (own if (own := [r for r in c_daily if r[1] == {card_num}]) or targets else c_daily):
                 targets.setdefault(n, (uts, uoid, sc))
-            targets = {n: ((uts, uoid, sc) if uts > cut else (cut, o, sc)) for n, (cut, o, sc) in targets.items()}
+            targets = {n: (max(cut, uts), uoid if is_anc(repo, o, uoid) else o, sc) for n, (cut, o, sc) in targets.items()}
         for name, (cut, oid, sc) in sorted(targets.items()):
             p = comment_ok(cmts, cut, (name, sc)) or daily_ok(repo, ddir, name, oid)
             (ok if p else miss).append(f"浏览器检查 {name} {'已登记且有合入后通过证据' if p else '缺合入后现网通过证据'}")
