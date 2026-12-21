@@ -95,6 +95,14 @@ export function newerTurn(messages, [userId, replyId]) {
 export const refused = ({ error, enabled, posts }, saved) => error === '没送出去，再点一次' && enabled === true &&
   posts === 0 && !saved.some(message => message.isCreatedByUser && message.text === '继续');
 
+export async function finishContinue(page, cleanup) {
+  try {
+    await cleanup();
+  } finally {
+    await page.unrouteAll({ behavior: 'ignoreErrors' });
+  }
+}
+
 async function continueChecks(page, base, out, token, errors) {
   const created = new Set();
   const bar = page.getByTestId('task-run-bar');
@@ -225,7 +233,8 @@ async function continueChecks(page, base, out, token, errors) {
       }
     },
   };
-  return runChecks(actions, capture, prepareCleanup(page, base, token, created), errors);
+  const cleanup = prepareCleanup(page, base, token, created);
+  return runChecks(actions, capture, () => finishContinue(page, cleanup), errors);
 }
 
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {

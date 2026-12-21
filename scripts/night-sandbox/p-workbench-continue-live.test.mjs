@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
-import { barOk, cases, fakeEvents, newerTurn, real, refused, rewriteLedger } from './p-workbench-continue-live.mjs';
+import { barOk, cases, fakeEvents, finishContinue, newerTurn, real, refused, rewriteLedger } from './p-workbench-continue-live.mjs';
 
 const script = fileURLToPath(new URL('./p-workbench-continue-live.mjs', import.meta.url));
 const source = file => readFileSync(new URL('../../' + file, import.meta.url), 'utf8');
@@ -143,4 +143,17 @@ test('a refused send shows the hint, keeps the button and saves nothing', () => 
     [{ enabled: false }, saved], [{ posts: 1 }, saved], [{}, [...saved, { isCreatedByUser: true, text: '继续' }]]]) {
     assert.equal(refused({ ...ok, ...patch }, messages), false, JSON.stringify(patch));
   }
+});
+
+test('live cleanup unroutes all handlers after deleting even when cleanup fails', async () => {
+  const calls = [];
+  const page = { unrouteAll: async options => calls.push(options) };
+  await finishContinue(page, async () => calls.push('cleanup'));
+  assert.deepEqual(calls, ['cleanup', { behavior: 'ignoreErrors' }]);
+  calls.length = 0;
+  await assert.rejects(finishContinue(page, async () => {
+    calls.push('cleanup');
+    throw new Error('cleanup failed');
+  }), /cleanup failed/);
+  assert.deepEqual(calls, ['cleanup', { behavior: 'ignoreErrors' }]);
 });
