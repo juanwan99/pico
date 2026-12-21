@@ -86,7 +86,8 @@ test('developer notes are caught, teacher copy is not', () => {
 });
 
 test('buttons named in a bubble are extracted for the page check', () => {
-  assert.deepEqual(quotedButtons(faults.network.copy), ['重新运行']);
+  assert.deepEqual(quotedButtons('必要时点「重新运行」或「重试」'), ['重新运行', '重试']);
+  assert.deepEqual(quotedButtons(faults.network.copy), []);
   assert.deepEqual(quotedButtons(faults.interrupt.copy), []);
 });
 

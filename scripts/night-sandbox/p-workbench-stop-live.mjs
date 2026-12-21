@@ -16,7 +16,7 @@ export const startFailureCopy = source('utils/picoSse.ts').match(/STREAM_START_F
 // stream / start：浏览器层真断本轮流、起始请求真断网或真回 403；logged 是 Chromium 为这次注入记的诊断。
 export const faults = {
   interrupt: { frame: 'terminated', copy: '本次回复中断，可能是服务维护、重启或连接断开。请刷新查看任务状态，需要的话再发一次。' },
-  network: { frame: 'network error', copy: '网络中断，任务可能未跑完。请刷新查看侧栏状态，必要时点「重新运行」。' },
+  network: { frame: 'network error', copy: '网络中断，任务可能未跑完。请刷新查看侧栏状态，需要的话再发一次。' },
   forbidden: { frame: '403 status code (no body)', copy: '这次没完成。请再发一次。' },
   drop: { stream: 'connectionclosed', logged: 'net::ERR_CONNECTION_CLOSED', copy: connectionCopy },
   offlineStart: { start: 'internetdisconnected', logged: 'net::ERR_INTERNET_DISCONNECTED', copy: startFailureCopy },
@@ -201,7 +201,10 @@ async function stopChecks(page, base, out, token, errors) {
       await fakeTurn(row, faults.interrupt);
       assert.deepEqual(row.missingButtons, []);
     },
-    network: row => fakeTurn(row, faults.network),
+    async network(row) {
+      await fakeTurn(row, faults.network);
+      assert.deepEqual(row.missingButtons, []);
+    },
     forbidden: row => fakeTurn(row, faults.forbidden),
     drop: row => fakeTurn(row, faults.drop),
     offlineStart: row => fakeTurn(row, faults.offlineStart),
