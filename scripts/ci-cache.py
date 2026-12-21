@@ -360,42 +360,48 @@ def _tree_rss_mb(root_pid: int) -> float:
     return total / 1024.0
 
 
+def _pg_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except OSError as exc:
+        return not isinstance(exc, ProcessLookupError)
+
+
 def _run_parallel(spec_arg: str, repo: Path) -> int:
     lanes = _load_parallel_spec(spec_arg, repo)
     results: list[list[dict]] = [[] for _ in lanes]
     started, active = {}, {}
-    lock, stop_ev, wake_ev, interrupted, t_all = threading.Lock(), threading.Event(), threading.Event(), [0], time.monotonic()
+    lock, interrupted, t_all = threading.Lock(), [0], time.monotonic()
 
     def _terminate_active() -> None:
         with lock:
-            procs = [p for p in active.values() if p.poll() is None]
+            entries = list(active.items())
         for sig in (signal.SIGTERM, signal.SIGKILL):
-            live = [p for p in procs if p.poll() is None]
-            for p in live:
+            live = [(pg, pr) for pg, pr in entries if pr.poll() is None or _pg_alive(pg)]
+            for pg, _pr in live:
                 try:
-                    os.killpg(p.pid, sig)
+                    os.killpg(pg, sig)
                 except OSError:  # swallow-ok: process group already exited
                     pass
-            end = time.monotonic() + (0.5 if sig == signal.SIGTERM and live else 0.0)
-            while time.monotonic() < end and any(p.poll() is None for p in live):
+            end = time.monotonic() + (0.5 if live else 0.0)
+            while time.monotonic() < end and any(pr.poll() is None or _pg_alive(pg) for pg, pr in live):
                 time.sleep(0.02)
 
     with tempfile.TemporaryDirectory(prefix="pico-ci-par-") as tmp:
-        tmp_dir = Path(tmp)
-
         def _worker(idx: int, lane: dict) -> None:
             cur_name, cur_cwd, t0 = lane["name"], repo, time.monotonic()
             try:
                 for si, step in enumerate(lane["steps"]):
-                    if stop_ev.is_set():
+                    if interrupted[0]:
                         break
                     cur_name, cur_cwd, t0 = step["name"], step["cwd"], time.monotonic()
-                    log_p, log_ref, rc, err, proc = tmp_dir / f"lane-{idx}-step-{si}.log", None, 1, "", None
+                    log_p, log_ref, rc, err, proc = Path(tmp) / f"lane-{idx}-step-{si}.log", None, 1, "", None
                     try:
                         with log_p.open("wb") as fh:
                             log_ref = log_p
                             with lock:
-                                if stop_ev.is_set():
+                                if interrupted[0]:
                                     break
                                 proc = subprocess.Popen(step["cmd"], cwd=cur_cwd, env={**os.environ, **step["env"]}, stdout=fh, stderr=subprocess.STDOUT, start_new_session=True)
                                 active[proc.pid], started[(idx, si)] = proc, {"name": cur_name, "cwd": cur_cwd, "t0": t0, "log": log_p}
@@ -406,7 +412,8 @@ def _run_parallel(spec_arg: str, repo: Path) -> int:
                     finally:
                         if proc is not None:
                             with lock:
-                                active.pop(proc.pid, None)
+                                if not interrupted[0]:
+                                    active.pop(proc.pid, None)
                     with lock:
                         results[idx].append({"name": cur_name, "cwd": cur_cwd, "rc": rc, "elapsed": time.monotonic() - t0, "log": log_ref, "err": err})
                         started.pop((idx, si), None)
@@ -415,61 +422,57 @@ def _run_parallel(spec_arg: str, repo: Path) -> int:
             except Exception as exc:  # noqa: BLE001
                 with lock:
                     results[idx].append({"name": cur_name, "cwd": cur_cwd, "rc": 1, "elapsed": time.monotonic() - t0, "log": None, "err": f"worker error: {type(exc).__name__}: {exc}\n"})
-            finally:
-                wake_ev.set()
 
         prev_sigs = {}
         if threading.current_thread() is threading.main_thread():
             def _on_sig(signum, _frame):
                 interrupted[0] = interrupted[0] or (128 + signum)
-                stop_ev.set()
-                wake_ev.set()
             prev_sigs = {s: signal.signal(s, _on_sig) for s in (signal.SIGINT, signal.SIGTERM)}
         peak_mb, threads = 0.0, [threading.Thread(target=_worker, args=(i, lane)) for i, lane in enumerate(lanes)]
         try:
             for t in threads:
                 t.start()
-            while any(t.is_alive() for t in threads) and not stop_ev.is_set():
+            while any(t.is_alive() for t in threads) and not interrupted[0]:
                 peak_mb = max(peak_mb, _tree_rss_mb(os.getpid()))
-                wake_ev.wait(0.1)
-                wake_ev.clear()
+                time.sleep(0.1)
         except KeyboardInterrupt:
             interrupted[0] = interrupted[0] or 130
-            stop_ev.set()
         finally:
-            if stop_ev.is_set():
-                _terminate_active()
-            for t in threads:
-                t.join(timeout=5.0)
-            for s, h in prev_sigs.items():
-                signal.signal(s, h)
-            first_fail, parts = interrupted[0], []
-            with lock:
-                snap_res = [list(r) for r in results]
-                for (li, _si), st in sorted(started.items()):
-                    snap_res[li].append({"name": st["name"], "cwd": st["cwd"], "rc": interrupted[0] or 1, "elapsed": time.monotonic() - st["t0"], "log": st["log"], "err": "(interrupted)\n"})
-            for lane, res_list in zip(lanes, snap_res):
-                lane_failed = False
-                for r in res_list:
-                    print(f"=== [{lane['name']}] {r['name']} rc={r['rc']} wall={r['elapsed']:.2f}s cwd={r['cwd']} ===", flush=True)
-                    if r["log"] is not None:
-                        try:
-                            sys.stdout.write(r["log"].read_text("utf-8", errors="replace"))
-                        except OSError as exc:
-                            sys.stdout.write(f"log read error: {exc}\n")
-                            r["rc"] = r["rc"] or 1
-                    if r["err"]:
-                        sys.stdout.write(r["err"])
-                    sys.stdout.flush()
-                    parts.append(f"{lane['name']}/{r['name']}=rc:{r['rc']}:{r['elapsed']:.2f}s")
-                    if r["rc"] != 0:
-                        lane_failed, first_fail = True, first_fail or r["rc"]
-                if not lane_failed and len(res_list) != len(lane["steps"]):
-                    print(f"=== [{lane['name']}] incomplete: ran {len(res_list)}/{len(lane['steps'])} steps ===", flush=True)
-                    parts.append(f"{lane['name']}=incomplete:{len(res_list)}/{len(lane['steps'])}")
-                    first_fail = first_fail or 1
-            ru_mb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
-            print(f"parallel-summary wall={time.monotonic() - t_all:.2f}s cpus={os.cpu_count()} peak_rss_mb={max(peak_mb, ru_mb):.1f} {' '.join(parts)}", flush=True)
+            try:
+                if interrupted[0]:
+                    _terminate_active()
+                for t in threads:
+                    t.join(timeout=5.0)
+                first_fail, parts = interrupted[0], []
+                with lock:
+                    snap_res = [list(r) for r in results]
+                    for (li, _si), st in sorted(started.items()):
+                        snap_res[li].append({"name": st["name"], "cwd": st["cwd"], "rc": interrupted[0] or 1, "elapsed": time.monotonic() - st["t0"], "log": st["log"], "err": "(interrupted)\n"})
+                for lane, res_list in zip(lanes, snap_res):
+                    lane_failed = False
+                    for r in res_list:
+                        print(f"=== [{lane['name']}] {r['name']} rc={r['rc']} wall={r['elapsed']:.2f}s cwd={r['cwd']} ===", flush=True)
+                        if r["log"] is not None:
+                            try:
+                                sys.stdout.write(r["log"].read_text("utf-8", errors="replace"))
+                            except OSError as exc:
+                                sys.stdout.write(f"log read error: {exc}\n")
+                                r["rc"] = r["rc"] or 1
+                        if r["err"]:
+                            sys.stdout.write(r["err"])
+                        sys.stdout.flush()
+                        parts.append(f"{lane['name']}/{r['name']}=rc:{r['rc']}:{r['elapsed']:.2f}s")
+                        if r["rc"] != 0:
+                            lane_failed, first_fail = True, first_fail or r["rc"]
+                    if not lane_failed and len(res_list) != len(lane["steps"]):
+                        print(f"=== [{lane['name']}] incomplete: ran {len(res_list)}/{len(lane['steps'])} steps ===", flush=True)
+                        parts.append(f"{lane['name']}=incomplete:{len(res_list)}/{len(lane['steps'])}")
+                        first_fail = first_fail or 1
+                ru_mb = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
+                print(f"parallel-summary wall={time.monotonic() - t_all:.2f}s cpus={os.cpu_count()} peak_rss_mb={max(peak_mb, ru_mb):.1f} {' '.join(parts)}", flush=True)
+            finally:
+                for s, h in prev_sigs.items():
+                    signal.signal(s, h)
     return first_fail
 
 

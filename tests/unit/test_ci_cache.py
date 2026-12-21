@@ -331,13 +331,10 @@ def test_run_parallel_isolation_failure_and_workflow_spec(tmp_path: Path, monkey
         "while not pathlib.Path(peer).exists():\n if time.monotonic()>end: raise SystemExit(2)\n time.sleep(0.02)\n"
         "time.sleep(0.2);print(tag,os.getcwd(),os.getenv('LANE_MARK'),os.getenv('OTHER_MARK'),len(buf))"
     )
-    ok = _run_parallel([
-        {"name": "lane-a", "cwd": "dir_a", "env": {"LANE_MARK": "A"}, "steps": [{"name": "a1", "cmd": [sys.executable, "-c", barrier, str(a_rdy), str(b_rdy), "40", "A"]}]},
-        {"name": "lane-b", "steps": [
-            {"name": "b1", "cwd": "dir_b", "env": {"OTHER_MARK": "B"}, "cmd": [sys.executable, "-c", barrier, str(b_rdy), str(a_rdy), "40", "B1"]},
-            {"name": "b2", "cwd": "dir_c", "env": {"OTHER_MARK": "C"}, "cmd": f"{sys.executable} -c \"import os;print('B2',os.getcwd(),os.getenv('OTHER_MARK'))\""},
-        ]},
-    ], repo)
+    ok = _run_parallel([{"name": "lane-a", "cwd": "dir_a", "env": {"LANE_MARK": "A"}, "steps": [{"name": "a1", "cmd": [sys.executable, "-c", barrier, str(a_rdy), str(b_rdy), "40", "A"]}]}, {"name": "lane-b", "steps": [
+        {"name": "b1", "cwd": "dir_b", "env": {"OTHER_MARK": "B"}, "cmd": [sys.executable, "-c", barrier, str(b_rdy), str(a_rdy), "40", "B1"]},
+        {"name": "b2", "cwd": "dir_c", "env": {"OTHER_MARK": "C"}, "cmd": f"{sys.executable} -c \"import os;print('B2',os.getcwd(),os.getenv('OTHER_MARK'))\""},
+    ]}], repo)
     assert ok.returncode == 0 and f"A {repo / 'dir_a'} A None" in ok.stdout and f"B1 {repo / 'dir_b'} None B" in ok.stdout and f"B2 {repo / 'dir_c'} C" in ok.stdout
     rss_m = re.search(r"parallel-summary .*peak_rss_mb=([0-9.]+)", ok.stdout)
     assert rss_m and float(rss_m.group(1)) >= 70.0, ok.stdout[-300:]
@@ -356,13 +353,15 @@ def test_run_parallel_isolation_failure_and_workflow_spec(tmp_path: Path, monkey
     monkeypatch.undo()
 
     child_pid_f, sig_spec_f = tmp_path / "grandchild.pid", tmp_path / "sig.json"
-    hang_py = f"import pathlib,subprocess,sys,time;p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(30)']);print('PARTIAL_LOG_VISIBLE',flush=True);pathlib.Path({str(child_pid_f)!r}).write_text(str(p.pid));time.sleep(30)"
+    gc_py = f"import os,pathlib,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);pathlib.Path({str(child_pid_f)!r}).write_text(str(os.getpid()));time.sleep(30)"
+    hang_py = f"import subprocess,sys,time;subprocess.Popen([sys.executable,'-c',{gc_py!r}]);print('PARTIAL_LOG_VISIBLE',flush=True);time.sleep(30)"
     sig_spec_f.write_text(json.dumps([{"name": "hang", "cwd": "dir_a", "steps": [{"name": "s1", "cmd": [sys.executable, "-c", hang_py]}]}]), "utf-8")
     proc = subprocess.Popen([sys.executable, str(SCRIPT), "run-parallel", "--repo", str(repo), "--spec", str(sig_spec_f)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     end = time.monotonic() + 5.0
-    while not child_pid_f.exists() and time.monotonic() < end:
+    while not (child_pid_f.exists() and child_pid_f.read_text("utf-8").strip()) and time.monotonic() < end:
         time.sleep(0.02)
     gpid = int(child_pid_f.read_text("utf-8").strip())
+    proc.send_signal(signal.SIGINT)
     proc.send_signal(signal.SIGTERM)
     out, _ = proc.communicate(timeout=5)
     assert proc.returncode != 0 and "PARTIAL_LOG_VISIBLE" in out
