@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from contextlib import asynccontextmanager, contextmanager, suppress
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
 
@@ -38,7 +39,7 @@ except ImportError:
     pass
 
 import app.workbench_daily as workbench_daily  # noqa: PLR0402
-from app import conversations_route, run_service, task_create, usage_page
+from app import conversations_route, run_seen, run_service, task_create, usage_page
 from app.auth import (
     Principal,
     issue_test_token,
@@ -56,6 +57,7 @@ from app.db import (
     EventRow,
     RunRow,
     WorkspaceRow,
+    get_runs_seen_at_cutoff,
     get_session,
     init_db,
     lock_sqlite_writer,
@@ -267,6 +269,7 @@ app.include_router(desk_bridge_router)
 app.include_router(usage_page.router)
 app.include_router(workbench_daily.router)
 app.include_router(conversations_route.router)
+app.include_router(run_seen.router)
 
 
 # ----- meta / auth -----
@@ -1657,7 +1660,7 @@ async def run_automation_once(
     return {
         "automation": _auto_dict(automation),
         "task": _task_dict(task),
-        "run": _run_dict(run),
+        "run": _run_dict(run, seen_cutoff=await get_runs_seen_at_cutoff(session)),
     }
 
 
@@ -1700,9 +1703,10 @@ def _task_dict(t) -> dict:
     }
 
 
-def _run_dict(r) -> dict:
+def _run_dict(r, *, seen_cutoff: datetime | None = None) -> dict:
     from app.usage_ledger import public_run_usage_blob
 
+    seen_at = run_seen.effective_seen_at(r, seen_cutoff)
     try:
         raw_usage = json.loads(r.token_usage_json or "{}")
     except json.JSONDecodeError:
@@ -1719,6 +1723,7 @@ def _run_dict(r) -> dict:
         "cancel_requested": bool(r.cancel_requested),
         "started_at": r.started_at.isoformat() if r.started_at else None,
         "ended_at": r.ended_at.isoformat() if r.ended_at else None,
+        "seen_at": seen_at.isoformat() if seen_at else None,
         "token_usage": public_run_usage_blob(raw_usage if isinstance(raw_usage, dict) else {}),
     }
 
@@ -1803,7 +1808,8 @@ async def create_task(
         body.upload_ids,
         conversation_id=body.conversation_id,
     )
-    return {"task": _task_dict(task), "run": _run_dict(run)}
+    cutoff = await get_runs_seen_at_cutoff(session)
+    return {"task": _task_dict(task), "run": _run_dict(run, seen_cutoff=cutoff)}
 
 
 @app.get("/v1/tasks")
@@ -1835,6 +1841,7 @@ async def tasks(
             detail={"code": "task.invalid_cursor", "message": "无效的分页游标"},
         ) from None
     latest = await run_service.latest_runs_for_tasks(session, [t.id for t in rows])
+    cutoff = await get_runs_seen_at_cutoff(session)
     failed_run_ids = [run.id for run in latest.values() if run.status == "failed"]
     succeeded_run_ids = [run.id for run in latest.values() if run.status == "succeeded"]
     codes = {}
@@ -1865,6 +1872,7 @@ async def tasks(
             user_msg = None
             if run.status == "failed" and run.error:
                 user_msg = user_message_for_error(run.error)
+            seen_at = run_seen.effective_seen_at(run, cutoff)
             item["latest_run"] = {
                 "id": run.id,
                 "status": run.status,
@@ -1876,6 +1884,7 @@ async def tasks(
                 "created_at": run.created_at.isoformat(),
                 "started_at": run.started_at.isoformat() if run.started_at else None,
                 "ended_at": run.ended_at.isoformat() if run.ended_at else None,
+                "seen_at": seen_at.isoformat() if seen_at else None,
             }
         else:
             item["latest_run"] = None
@@ -2230,7 +2239,8 @@ async def list_task_runs(
     if not task:
         raise HTTPException(status_code=404, detail="task not found")
     runs = await run_service.list_runs_for_task(session, task_id)
-    return {"runs": [_run_dict(r) for r in runs]}
+    cutoff = await get_runs_seen_at_cutoff(session)
+    return {"runs": [_run_dict(r, seen_cutoff=cutoff) for r in runs]}
 
 
 @app.get("/v1/runs/{run_id}")
@@ -2242,7 +2252,7 @@ async def get_run(
     run = await run_service.get_run_for_principal(session, run_id, principal)
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
-    return {"run": _run_dict(run)}
+    return {"run": _run_dict(run, seen_cutoff=await get_runs_seen_at_cutoff(session))}
 
 
 @app.post("/v1/runs/{run_id}/cancel")
@@ -2275,7 +2285,7 @@ async def cancel_run(
     # Event allocation may roll the session back on a concurrent seq collision,
     # expiring ORM attributes.  Snapshot the response before appending events so
     # cancellation still returns its durable terminal state.
-    run_payload = _run_dict(result.run)
+    run_payload = _run_dict(result.run, seen_cutoff=await get_runs_seen_at_cutoff(session))
     cancelled_run_id = run_payload["id"]
     # The stream must see the committed stop before its parked Future wakes.
     cancel_ask(cancelled_run_id)
@@ -2310,11 +2320,12 @@ async def cancel_task_active_runs(
     if not task:
         raise HTTPException(status_code=404, detail="task not found")
     results = await run_service.cancel_active_runs_for_task(session, task_id)
+    cutoff = await get_runs_seen_at_cutoff(session)
     runs = []
     for result in results:
         # See cancel_run: append_event can expire ORM state after a SQLite
         # sequence collision, so never serialize result.run after event writes.
-        run_payload = _run_dict(result.run)
+        run_payload = _run_dict(result.run, seen_cutoff=cutoff)
         cancelled_run_id = run_payload["id"]
         cancel_ask(cancelled_run_id)
         if result.request_recorded:
@@ -2418,7 +2429,7 @@ async def retry_run(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     await run_service.start_run_background(retry.id, principal)
     return {
-        "run": _run_dict(retry),
+        "run": _run_dict(retry, seen_cutoff=await get_runs_seen_at_cutoff(session)),
         "retried_from_run_id": source_run.id,
     }
 

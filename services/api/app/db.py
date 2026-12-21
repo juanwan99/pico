@@ -111,6 +111,7 @@ class RunRow(Base):
     request_message_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     ended_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    seen_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow)
 
     task: Mapped[TaskRow] = relationship(back_populates="runs")
@@ -358,6 +359,16 @@ class UserModelEndpointRow(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow, onupdate=_utcnow)
 
 
+class SchemaMetaRow(Base):
+    __tablename__ = "schema_meta"
+
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    value: Mapped[str] = mapped_column(Text)
+
+
+# Runs that ended before the seen_at upgrade count as seen; rows are never backfilled (#1926).
+RUNS_SEEN_AT_CUTOFF_KEY = "runs_seen_at_cutoff"
+
 _engine = None
 _Session: async_sessionmaker[AsyncSession] | None = None
 _engine_url: str | None = None
@@ -410,6 +421,46 @@ def _normalize_url(url: str) -> str:
     return url
 
 
+def _migrate_sqlite_seen_at(conn) -> None:
+    # sqlite3 autocommits DDL unless a transaction is open: lock, recheck, and commit
+    # right away so the index / event scans that follow never hold the write lock.
+    conn.exec_driver_sql("BEGIN IMMEDIATE")
+    if "seen_at" not in {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(runs)")}:
+        conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN seen_at DATETIME")
+        conn.exec_driver_sql(
+            "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+        )
+        conn.execute(
+            text("INSERT OR IGNORE INTO schema_meta (key, value) VALUES (:k, :v)"),
+            {"k": RUNS_SEEN_AT_CUTOFF_KEY, "v": _utcnow().isoformat()},
+        )
+    conn.exec_driver_sql("COMMIT")
+
+
+async def _migrate_postgres_seen_at(conn) -> None:
+    await conn.exec_driver_sql("SELECT pg_advisory_xact_lock(hashtext('pico_runs_seen_at_v1'))")
+    found = await conn.exec_driver_sql(
+        "SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() "
+        "AND table_name = 'runs' AND column_name = 'seen_at'"
+    )
+    if found.first() is None:
+        await conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN seen_at TIMESTAMP")
+        await conn.execute(
+            text(
+                "INSERT INTO schema_meta (key, value) VALUES (:k, :v) ON CONFLICT (key) DO NOTHING"
+            ),
+            {"k": RUNS_SEEN_AT_CUTOFF_KEY, "v": _utcnow().isoformat()},
+        )
+
+
+async def get_runs_seen_at_cutoff(session: AsyncSession) -> datetime | None:
+    row = await session.get(SchemaMetaRow, RUNS_SEEN_AT_CUTOFF_KEY)
+    if row is None:
+        return None
+    cutoff = datetime.fromisoformat(row.value)
+    return cutoff.astimezone(UTC).replace(tzinfo=None) if cutoff.tzinfo else cutoff
+
+
 def _migrate_sqlite_sync(conn) -> None:
     run_columns = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(runs)")}
     if "owner_id" not in run_columns:
@@ -417,6 +468,9 @@ def _migrate_sqlite_sync(conn) -> None:
 
     if "request_message_id" not in run_columns:
         conn.exec_driver_sql("ALTER TABLE runs ADD COLUMN request_message_id TEXT")
+
+    if "seen_at" not in run_columns:
+        _migrate_sqlite_seen_at(conn)
 
     run_indexes = {row[1] for row in conn.exec_driver_sql("PRAGMA index_list(runs)")}
     if _RUNS_TERMINAL_DONE_AT.name not in run_indexes:
@@ -580,6 +634,7 @@ async def init_db() -> None:
             await conn.exec_driver_sql(
                 "ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_message_id TEXT"
             )
+            await _migrate_postgres_seen_at(conn)
     _engine_url = url
 
 
