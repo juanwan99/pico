@@ -352,6 +352,55 @@ assert.notEqual(tools.web_search.executionMode, "sequential");
     )
 
 
+def test_parallel_page_changes_are_recorded_in_the_order_written(tmp_path: Path) -> None:
+    """#1968: three changes in one turn; the first is slowest and the second is refused."""
+    import shutil
+    import subprocess
+
+    import pytest
+    from test_lazy_page_hands import _HOOKS, BRIDGE, _node_strips_types
+
+    if not _node_strips_types():
+        pytest.skip("needs node >= 22.18 (type stripping)")
+    hooks = tmp_path / "hooks.mjs"
+    hooks.write_text(_HOOKS)
+    script = tmp_path / "changes.mjs"
+    script.write_text("""
+import { register } from "node:module";
+import assert from "node:assert/strict";
+register(process.argv[2]);
+const bridge = await import(process.argv[3]);
+const tools = {};
+bridge.default({ on() {}, registerTool(t) { tools[t.name] = t; } });
+const recorded = [];
+let asked = false;
+globalThis.fetch = async (_, init) => {
+  const { tool, arguments: args } = JSON.parse(init.body);
+  // A page change must not wait behind a question the user has yet to answer.
+  if (tool === "ask_user") { asked = true; return new Promise(() => {}); }
+  await new Promise((done) => setTimeout(done, args.idempotency_key === "rows" ? 60 : 5));
+  recorded.push(args.idempotency_key);
+  if (args.idempotency_key === "bad") return Response.json({ ok: false, error: "refused" }, { status: 400 });
+  return Response.json({ ok: true, result: { staged: 1 } });
+};
+void tools.ask_user.execute("q", { question: "?", options: ["A", "B"] });
+const ended = await Promise.allSettled(["rows", "bad", "save"].map((key) =>
+  tools.propose_page_mutation.execute(key, { affordance_id: key, summary: key, idempotency_key: key })));
+await new Promise((done) => setTimeout(done, 0));
+assert.equal(asked, true);
+assert.deepEqual(recorded, ["rows", "bad", "save"]);
+assert.equal(ended[0].status, "fulfilled");
+assert.equal(ended[2].status, "fulfilled");
+assert.notEqual(tools.propose_page_mutation.executionMode, "sequential");
+process.exit(0);
+""")
+    subprocess.run(
+        [shutil.which("node"), str(script), hooks.as_uri(), BRIDGE.as_uri()],
+        env={"PICO_TRUE_PI_TOOL_URL": "http://localhost", "PICO_TRUE_PI_TOOL_TOKEN": "test"},
+        check=True,
+    )
+
+
 async def test_park_emits_free_text_default_and_plan_select_sets_false() -> None:
     events: list[tuple[str, dict]] = []
 
