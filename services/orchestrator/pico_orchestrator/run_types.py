@@ -43,6 +43,8 @@ class RunCaps:
     # Explicit request choice; None keeps the lane's existing wire level.
     # False must remain distinct from the default fast/sidebar thinking_on=False.
     thinking_override: bool | None = None
+    # The level the request named (edu-core#11560): Gemini gets it as is, on every lane.
+    thinking_level: str = ""
     # Teacher-toggled plan-mode for this turn only. Never default --plan.
     plan_on: bool = False
     # Lane labels for receipts. ui_model is pico-fast/pico-deep; backend_model

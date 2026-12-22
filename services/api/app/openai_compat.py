@@ -984,14 +984,16 @@ def _thinking_override(reasoning_effort: str | None) -> bool | None:
     return None
 
 
-def _caps_with_request_thinking(caps: Any, override: bool | None) -> Any:
+def _caps_with_request_thinking(caps: Any, override: bool | None, effort: str | None = None) -> Any:
     """Keep the explicit request choice alongside the lane boolean (Pi path).
-    The sidebar rule still applies its fast lane without losing explicit off."""
+    The sidebar rule still applies its fast lane without losing explicit off
+    or the named level."""
     if override is None:
         return caps
     from dataclasses import replace as _dc_replace
 
-    return _dc_replace(caps, thinking_on=override, thinking_override=override)
+    level = str(effort or "").strip().lower() if override else ""
+    return _dc_replace(caps, thinking_on=override, thinking_override=override, thinking_level=level)
 
 
 def _direct_thinking(*, json_only: bool, override: bool | None) -> bool | None:
@@ -1005,7 +1007,8 @@ def _direct_thinking(*, json_only: bool, override: bool | None) -> bool | None:
 
 def _caps_with_sidebar_thinking(caps: Any, *, edu_sidebar: bool) -> Any:
     """Edu rail only paints `content`, so it keeps the fast lane boolean.
-    Explicit none/off remains in thinking_override; absent keeps Pi's low level.
+    Explicit none/off remains in thinking_override and a named level in
+    thinking_level; absent keeps Pi's low level.
     """
     if not edu_sidebar or not getattr(caps, "thinking_on", False):
         return caps
@@ -1490,6 +1493,7 @@ async def _run_and_collect(
     page_affordances: list[dict[str, Any]] | None = None,
     page_title: str = "",
     thinking_override: bool | None = None,
+    reasoning_effort: str | None = None,
 ) -> Any:
     from pico_orchestrator.llm_file_pass import remember_turn_files
     from pico_orchestrator.runtime import run_agent_runtime
@@ -1516,7 +1520,7 @@ async def _run_and_collect(
     )
     # Dual-mode: Pico 快速 / Pico 深度 set their own steps/tokens/thinking.
     caps = _caps_with_dual_mode(caps, model, trial_model=trial_model)
-    caps = _caps_with_request_thinking(caps, thinking_override)
+    caps = _caps_with_request_thinking(caps, thinking_override, reasoning_effort)
     caps = _caps_with_sidebar(caps, edu_sidebar=edu_sidebar, box_turn=box_turn)
     caps = _caps_with_plan(caps, plan_on)
     caps = _caps_with_images(caps, images)
@@ -2610,6 +2614,7 @@ async def chat_completions(
                     page_affordances=page_affordances,
                     page_title=page_title,
                     thinking_override=thinking_override,
+                    reasoning_effort=body.reasoning_effort,
                 ))
             if await _client_gone_first(request, work, run_id, grace=_CLIENT_GONE_GRACE_S):
                 gone = None
@@ -3071,7 +3076,7 @@ async def chat_completions(
                     )
                 # Stream path must apply the same dual-mode policy as non-stream.
                 caps = _caps_with_dual_mode(caps, model, trial_model=trial_model)
-                caps = _caps_with_request_thinking(caps, thinking_override)
+                caps = _caps_with_request_thinking(caps, thinking_override, body.reasoning_effort)
                 caps = _caps_with_sidebar(caps, edu_sidebar=edu_sidebar, box_turn=box_turn)
                 caps = _caps_with_plan(caps, plan_on)
                 caps = _caps_with_images(caps, turn_images)

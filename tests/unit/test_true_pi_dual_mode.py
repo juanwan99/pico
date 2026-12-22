@@ -444,6 +444,7 @@ async def test_request_thinking_runtime_wire(
     caps = _caps_with_request_thinking(
         RunCaps(thinking_on=deep, backend_model=model, edu_sidebar=entry == "sidebar"),
         _thinking_override(body.reasoning_effort),
+        body.reasoning_effort,
     )
     caps = _caps_with_sidebar(
         caps, edu_sidebar=entry != "workbench", box_turn=entry == "sidebar_box",
@@ -456,6 +457,7 @@ async def test_request_thinking_runtime_wire(
         fake = FakeTransport(scripted=[{"type": "agent_start"}, {"type": "agent_end"}],
                              assistant_text="正常回答")
         fake.prepare_agent_home = real.prepare_agent_home
+        fake.thinking_level = real.thinking_level
         return fake
 
     cfg = ProviderConfig(name="deepseek", api_key="test-only",
@@ -466,8 +468,11 @@ async def test_request_thinking_runtime_wire(
     monkeypatch.setattr(runtime, "persist_memory_dir", lambda **kw: None)
     monkeypatch.setattr(runtime, "want_plan_mode_extension", lambda **kw: False)
 
-    async def emit(_kind: str, _payload: dict[str, Any]) -> None:
-        pass
+    receipts: list[Any] = []
+
+    async def emit(kind: str, payload: dict[str, Any]) -> None:
+        if kind == "run.model":
+            receipts.append(payload["thinking_level"])
 
     result = await runtime._run_true_pi_once(
         prompt="普通请求", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
@@ -480,7 +485,10 @@ async def test_request_thinking_runtime_wire(
     if entry == "sidebar":
         thinking_on = False
     level = "off" if effort in {"none", "off"} else "high" if thinking_on else "low"
-    # Full argv snapshot: no field / named levels must remain byte-for-byte stable.
+    if effort in {"low", "medium", "high"} and model.startswith("gemini"):
+        level = effort  # edu-core#11560: a named level is Gemini's level, the sidebar's too
+    assert receipts == [level]
+    # Full argv snapshot: no field / GPT / DeepSeek must remain byte-for-byte stable.
     assert transport.spawn_command() == [
         "pi", "--mode", "rpc", "--no-builtin-tools", "--no-context-files",
         "--no-extensions", "--session-dir", str(tmp_path), "--provider", "openai",
