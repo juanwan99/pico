@@ -22,7 +22,7 @@ from pico_orchestrator.usage_parse import (
     parse_usage_blob,
     usage_extra_bits,
 )
-from sqlalchemy import and_, case, func, or_, select, tuple_
+from sqlalchemy import and_, case, func, or_, select, text, tuple_, union
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -1574,6 +1574,27 @@ def _parse_since(since: str | None) -> datetime | None:
         ) from exc
 
 
+def _usage_ids_released_since(floor: datetime):
+    """Candidate ids for release_at >= floor, read from the two time indexes.
+
+    release_at spans two tables, so filtering on it alone walks every usage row
+    and its run (prompts included) on each poll.
+    """
+    def usage_of(*run_conditions):
+        runs = select(RunRow.id).where(*run_conditions)
+        return select(UsageEventRow.id).where(UsageEventRow.run_id.in_(runs))
+
+    return union(
+        select(UsageEventRow.id).where(UsageEventRow.created_at >= floor),
+        # Literal statuses: SQLite matches the partial index ix_runs_terminal_done_at by text.
+        usage_of(
+            text("runs.status IN ('succeeded','failed','cancelled')"),
+            func.coalesce(RunRow.ended_at, RunRow.created_at) >= floor,
+        ),
+        usage_of(RunRow.status == "paused", RunRow.ended_at >= floor),
+    )
+
+
 async def export_usage_events(
     session: AsyncSession,
     *,
@@ -1610,6 +1631,7 @@ async def export_usage_events(
             )
         q = q.where(UsageEventRow.kind == kind_n)
     since_dt = _parse_since(since)
+    floor = since_dt
     if since_dt is not None:
         q = q.where(release_at >= since_dt)
     after = (after_id or "").strip()
@@ -1625,6 +1647,10 @@ async def export_usage_events(
             # and moves forward again. Replayed events retain their ids.
             anchor_at = min(since_dt, released) if since_dt is not None else created
             q = q.where(tuple_(release_at, UsageEventRow.id) > tuple_(anchor_at, after))
+            if floor is None:
+                floor = created
+    if floor is not None:
+        q = q.where(UsageEventRow.id.in_(_usage_ids_released_since(floor)))
     q = q.order_by(release_at.asc(), UsageEventRow.id.asc()).limit(cap + 1)
     rows = list((await session.execute(q)).all())
     has_more = len(rows) > cap
