@@ -865,6 +865,8 @@ def test_1882_sidebar_hint_and_direct_notes_enforce_snapshot_and_solo_undo() -> 
     assert "撤销" in SIDEBAR_PAGE_HANDS_HINT and "单独提出" in SIDEBAR_PAGE_HANDS_HINT
     assert "混在同一批" in SIDEBAR_PAGE_HANDS_HINT
     assert "互斥方案" in SIDEBAR_PAGE_HANDS_HINT and "先问清楚" in SIDEBAR_PAGE_HANDS_HINT
+    # #1968: 一句话改几处要一轮提完；提一条等一条，每条多问一轮模型
+    assert "同一轮" in SIDEBAR_PAGE_HANDS_HINT and "别提一条等一条" in SIDEBAR_PAGE_HANDS_HINT
     for forbidden in ("card:undo", "card.tune", "答题卡", "填空"):
         assert forbidden not in SIDEBAR_PAGE_HANDS_HINT
 

@@ -253,16 +253,20 @@ function jumpEndsTurn(pi: ExtensionAPI) {
 export default function (pi: ExtensionAPI) {
   lazyPageHands(pi);
   const jumpEnds = jumpEndsTurn(pi);
-  // Pi's sequential mode blocks the whole batch. Only the next question
-  // needs to wait before starting its HTTP request.
-  let askReady = Promise.resolve();
-  async function askGateway(args: Record<string, unknown>, signal?: AbortSignal) {
-    const previous = askReady;
+  // Pi's sequential mode blocks the whole batch. Only the next question, or the
+  // next page change (recorded in the order written), waits before its request.
+  const ready = new Map<ToolName, Promise<void>>([
+    ["ask_user", Promise.resolve()],
+    ["propose_page_mutation", Promise.resolve()],
+  ]);
+  async function callInOrder(name: ToolName, args: Record<string, unknown>, signal?: AbortSignal) {
+    const previous = ready.get(name);
+    if (!previous) return callGateway(name, args, signal);
     const { promise, resolve } = Promise.withResolvers<void>();
-    askReady = promise;
+    ready.set(name, promise);
     await previous;
     try {
-      return await callGateway("ask_user", args, signal);
+      return await callGateway(name, args, signal);
     } finally {
       resolve();
     }
@@ -332,9 +336,7 @@ export default function (pi: ExtensionAPI) {
       async execute(toolCallId, params, signal) {
         const batch = workspaceBatch?.calls.has(toolCallId) ? workspaceBatch : undefined;
         const args = (params || {}) as Record<string, unknown>;
-        const out = name === "ask_user"
-          ? await askGateway(args, signal)
-          : await callGateway(name, args, signal);
+        const out = await callInOrder(name, args, signal);
         if (name === "enter_workspace" && batch) {
           batch.entries.delete(toolCallId);
           if (out.ok || !batch.entries.size) batch.settle(out.ok);
