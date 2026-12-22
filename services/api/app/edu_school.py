@@ -68,8 +68,9 @@ _UUID_RE = re.compile(
     re.IGNORECASE,
 )
 _PAGE_EXT = {"html", "htm"}
-_MATERIAL_EXT = {"docx", "doc", "xlsx", "xls", "pdf"}
-_SKIP_EXT = {"pptx", "ppt", "png", "jpg", "jpeg", "gif", "webp"}
+_IMAGE_EXT = {"png", "jpg", "jpeg", "gif", "webp"}
+# Same list as edu picoLand.js MATERIAL_MIME (edu-core#11553); edu still decides size and rights.
+_MATERIAL_EXT = {"docx", "doc", "xlsx", "xls", "pptx", "ppt", "pdf"} | _IMAGE_EXT
 _BOOKKEEPING = {"回复摘要", "summary", "run summary", "工具产物"}
 
 
@@ -107,10 +108,8 @@ def classify_land_kind(filename: str, kind: str = "") -> str | None:
     k = str(kind or "").strip().lower()
     if k in {"page", "html", "htm"} or ext in _PAGE_EXT:
         return "page"
-    if k in {"material", "docx", "doc", "xlsx", "xls", "pdf"} or ext in _MATERIAL_EXT:
+    if k == "material" or k in _MATERIAL_EXT or ext in _MATERIAL_EXT:
         return "material"
-    if k in _SKIP_EXT or ext in _SKIP_EXT:
-        return "skip"
     return None
 
 
@@ -1113,15 +1112,13 @@ async def land_generated_artifact(
     if not name or name in _BOOKKEEPING:
         return {"ok": False, "landed": False, "code": "kind_skip"}
     kind = classify_land_kind(name)
-    if kind == "skip":
-        return {"ok": False, "landed": False, "code": "kind_skip"}
     if kind is None:
         return {
             "ok": False,
             "landed": False,
             "code": "kind_skip",
-            "error": "这份不进学校场（只网页/Word/Excel/PDF）",
-            "user_message": "这份不进学校场（只网页/Word/Excel/PDF）。还留在我的文件。",
+            "error": "这份不进学校场（只收网页、Word、Excel、PPT、PDF、图片）",
+            "user_message": "这份不进学校场（只收网页、Word、Excel、PPT、PDF、图片）。还留在我的文件。",
         }
     target_field = sanitize_field_id(field_id)
     if not target_field:

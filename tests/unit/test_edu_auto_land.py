@@ -1,7 +1,7 @@
 """#1175 PR-3: run done + conversation bound to a school field → grey draft.
 
-No bound field → nothing leaves Pico. edu failure → ledger event, run stays
-succeeded. Bookkeeping / images never land.
+No bound field → nothing leaves Pico, one ledger line. edu failure → ledger
+event, run stays succeeded. Bookkeeping never lands; images only when named.
 """
 
 from __future__ import annotations
@@ -204,6 +204,43 @@ def test_bound_field_lands_page_only_as_copy(client, monkeypatch) -> None:
     assert "通知.html" in [row["title"] for row in listed.json()["artifacts"]]
 
 
+def test_ppt_and_pdf_land_images_wait_to_be_named(client, monkeypatch) -> None:
+    from app.db import ArtifactRow, new_id, session_factory
+
+    sent: list[dict] = []
+
+    async def fake_call(*_a, body=None, **_k):
+        sent.append(dict(body or {}))
+        return {"ok": True, "landed": True, "kind": "material", "id": EDU_ID, "configured": True}
+
+    monkeypatch.setattr("app.edu_school._edu_call", fake_call)
+    task_id, run_id = _seed(bound=True)
+
+    async def _more() -> None:
+        async with session_factory()() as session:
+            for title in ("课件.pptx", "讲义.PDF", "封面.JPG"):
+                session.add(
+                    ArtifactRow(
+                        id=new_id(),
+                        task_id=task_id,
+                        run_id=run_id,
+                        kind=title.rsplit(".", 1)[-1].lower(),
+                        title=title,
+                        inline="x",
+                        content_encoding="utf8",
+                    )
+                )
+            await session.commit()
+
+    asyncio.run(_more())
+    _land(run_id)
+    assert {(b["filename"], b["kind"]) for b in sent} == {
+        ("通知.html", "page"),
+        ("课件.pptx", "material"),
+        ("讲义.PDF", "material"),
+    }
+
+
 def test_no_bound_field_touches_nothing(client, monkeypatch) -> None:
     async def boom(*_a, **_k):
         raise AssertionError("edu must not be called without a bound field")
@@ -211,7 +248,9 @@ def test_no_bound_field_touches_nothing(client, monkeypatch) -> None:
     monkeypatch.setattr("app.edu_school._edu_call", boom)
     _, run_id = _seed(bound=False)
     assert _land(run_id) == []
-    assert _events(run_id) == []
+    [(kind, payload)] = _events(run_id)  # one honest line, nothing sent
+    assert kind == "artifact.land_skipped"
+    assert payload == {"skipped": 1, "titles": ["通知.html"], "reason": "没选场，没存进学校"}
 
 
 def test_failed_run_does_not_land(client, monkeypatch) -> None:

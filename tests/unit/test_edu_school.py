@@ -225,7 +225,9 @@ def test_classify_land_kind_routes_html_and_office() -> None:
     assert classify_land_kind("报告.docx") == "material"
     assert classify_land_kind("通知.pdf") == "material"
     assert classify_land_kind("表.xlsx") == "material"
-    assert classify_land_kind("图.png") == "skip"
+    for ext in ("pptx", "ppt", "png", "jpg", "jpeg", "gif", "webp"):
+        assert classify_land_kind(f"成品.{ext}") == "material"
+        assert classify_land_kind("", ext) == "material"
     assert classify_land_kind("笔记.txt") is None
     assert sanitize_field_id("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
     assert sanitize_field_id("nope") == ""
