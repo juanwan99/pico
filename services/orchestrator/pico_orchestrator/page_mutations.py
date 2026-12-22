@@ -396,23 +396,28 @@ class PageMutationBook:
 
     def change_proposal(self) -> dict[str, Any] | None:
         """Pico ledger row (contracts/change-handoff.md). None when nothing staged."""
-        if not self.mutations:
+        if not self.mutations and not self.proposal_actions:
             return None
         title = f"页内改动提案 · {self.page_title}" if self.page_title else "页内改动提案"
         labels = [str(m.get("label") or m.get("affordanceId")) for m in self.mutations]
+        labels += [str(a.get("summary") or a.get("command")) for a in self.proposal_actions]
         summary = "；".join(labels[:8])
         if len(labels) > 8:
             summary += f"；…共 {len(labels)} 条"
+        payload = {
+            "domain": "page",
+            "action": "mutations",
+            "page_title": self.page_title,
+            "mutations": list(self.mutations),
+        }
+        call = self.proposal_call()
+        if call:
+            payload["proposal_call"] = call
         return {
             "proposal": {
                 "title": title[:200],
                 "summary": summary[:1000],
-                "payload": {
-                    "domain": "page",
-                    "action": "mutations",
-                    "page_title": self.page_title,
-                    "mutations": list(self.mutations),
-                },
+                "payload": payload,
                 "status": "proposed",
             }
         }

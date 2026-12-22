@@ -434,6 +434,77 @@ async def test_sidebar_cancel_after_proposal(client, monkeypatch, cancel):
         assert "已跳转" in response.text
 
 
+@pytest.mark.parametrize("stream", [True, False])
+async def test_proposal_call_only_with_empty_text_is_not_empty_response(
+    client, monkeypatch, stream
+):
+    call = {"tool": "propose_page_mutation", "actions": [{"idempotency_key": "k1"}]}
+
+    async def propose(**_kwargs):
+        return RunResult(status="succeeded", final_text="", proposal_call=call)
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", propose)
+    response = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "pico-fast",
+            "stream": stream,
+            "messages": [
+                {"role": "system", "content": openai_compat.EDU_SIDEBAR_MARK},
+                {"role": "user", "content": "提交课程"},
+            ],
+            "metadata": {"affordances": [{"id": "button:submit"}]},
+        },
+    )
+    assert response.status_code == 200
+    body = _sse_payloads(response)[-1] if stream else response.json()
+    assert body["pico_proposal_call"] == call and body["pico_mutations"] == []
+    assert FAIL_CODES["pi.empty_response"].text not in response.text
+    assert "pico_error" not in response.text
+    async with db_mod.session_factory()() as session:
+        assert await session.scalar(select(db_mod.RunRow.status)) == "succeeded"
+
+
+@pytest.mark.parametrize("stream", [True, False])
+async def test_failed_turn_does_not_leak_proposal_call_or_mutations(
+    client, monkeypatch, stream
+):
+    call = {"tool": "propose_page_mutation", "actions": [{"idempotency_key": "k1"}]}
+
+    async def failed_with_proposal(**_kwargs):
+        return RunResult(
+            status="failed",
+            final_text="",
+            error="delivery self check failed",
+            code="delivery.self_check",
+            page_mutations=[{"affordanceId": "button:submit", "params": {}}],
+            proposal_call=call,
+        )
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", failed_with_proposal)
+    response = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "pico-fast",
+            "stream": stream,
+            "messages": [
+                {"role": "system", "content": openai_compat.EDU_SIDEBAR_MARK},
+                {"role": "user", "content": "提交课程"},
+            ],
+            "metadata": {"affordances": [{"id": "button:submit"}]},
+        },
+    )
+    if stream:
+        assert response.status_code == 200
+        payloads = _sse_payloads(response)
+        assert _error_chunks(response)
+        assert all("pico_proposal_call" not in p for p in payloads)
+        assert payloads[-1]["pico_mutations"] == []
+    else:
+        assert response.status_code == 502
+        assert "pico_proposal_call" not in response.json()
+
+
 def _responses(monkeypatch, events):
     cfg = provider.ProviderConfig("deepseek", "test", "", "gpt-test")
     monkeypatch.setattr(provider, "resolve_provider", lambda: cfg)

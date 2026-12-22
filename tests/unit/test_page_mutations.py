@@ -567,6 +567,27 @@ def test_change_proposal_shape_matches_handoff_contract() -> None:
     assert prop["payload"]["domain"] == "page"
     assert prop["payload"]["mutations"][0]["affordanceId"] == "cell:c1:mon:3"
     assert "周一第3节" in prop["summary"]
+    # 旧单条：payload 不多出新键
+    assert set(prop["payload"]) == {"domain", "action", "page_title", "mutations"}
+
+
+def test_change_proposal_covers_batch_actions() -> None:
+    book = _action_book()
+    book.propose({"actions": [_click(), _fill()]})
+    prop = book.change_proposal()["proposal"]
+    assert prop["summary"] == "提交课程；填写课程"
+    assert prop["payload"]["mutations"] == []
+    assert prop["payload"]["proposal_call"] == {"tool": TOOL_NAME, "actions": [_click(), _fill()]}
+
+    # 新旧并存：先旧后新，合计超 8 条照旧截断
+    book.propose({"affordance_id": "nav:home"})
+    book.propose({"actions": [_click(f"more-{i}") for i in range(6)]})
+    prop = book.change_proposal()["proposal"]
+    assert prop["summary"] == "；".join(
+        ["首页", "提交课程", "填写课程", *["提交课程"] * 5, "…共 9 条"]
+    )
+    assert [m["affordanceId"] for m in prop["payload"]["mutations"]] == ["nav:home"]
+    assert prop["payload"]["proposal_call"] == book.proposal_call()
 
 
 def test_gateway_hand_fails_closed_without_a_page() -> None:
@@ -612,6 +633,126 @@ def test_compat_caps_and_envelope() -> None:
     assert _mutations_envelope(AFFORDANCES, [{"affordanceId": "x"}]) == {
         "pico_mutations": [{"affordanceId": "x"}]
     }
+    call = {"tool": TOOL_NAME, "actions": [_click()]}
+    assert _mutations_envelope(AFFORDANCES, None, call) == {
+        "pico_mutations": [],
+        "pico_proposal_call": call,
+    }
+    assert _mutations_envelope([], None, call) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "calls,count",
+    [
+        ([{"actions": [_click(), _fill()]}], 2),
+        ([{"affordance_id": "nav:home"}, {"actions": [_click()]}], 2),
+        ([{"affordance_id": "nav:home"}], 1),
+    ],
+    ids=["batch", "both", "legacy"],
+)
+async def test_true_pi_result_carries_proposal_call(monkeypatch, calls, count) -> None:
+    from pico_orchestrator.true_pi.client import FakeTransport, scripted_open_domain_success
+    from pico_orchestrator.true_pi.runtime import run_true_pi_agent
+
+    book = _action_book()
+    for args in calls:
+        book.propose(args)
+    monkeypatch.setattr(page_mutations, "PageMutationBook", lambda *_a, **_k: book)
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind: str, payload: dict) -> None:
+        events.append((kind, payload))
+
+    result = await run_true_pi_agent(
+        prompt="提交课程",
+        principal=_P(),
+        emit=emit,
+        is_cancelled=_no,
+        caps=RunCaps(max_seconds=30, max_steps=8, page_affordances=book.affordances),
+        transport=FakeTransport(scripted=scripted_open_domain_success(), assistant_text="已拟好。"),
+        run_id="pm-2",
+    )
+    assert result.status == "succeeded"
+    assert result.proposal_call == book.proposal_call()
+    assert result.page_mutations == book.mutations
+    assert result.change_proposal == book.change_proposal()
+    assert [p["count"] for k, p in events if k == "page.mutations"] == [count]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "calls,expect_ok",
+    [
+        ([{"actions": [_click()]}], True),
+        ([{"affordance_id": "nav:home"}], True),
+        ([], False),
+    ],
+    ids=["batch-empty-text", "legacy-empty-text", "nothing-empty-text"],
+)
+async def test_true_pi_proposal_only_without_writes_or_text(
+    monkeypatch, calls, expect_ok
+) -> None:
+    from pico_orchestrator.true_pi.client import FakeTransport
+    from pico_orchestrator.true_pi.runtime import run_true_pi_agent
+
+    book = _action_book()
+    for args in calls:
+        book.propose(args)
+    monkeypatch.setattr(page_mutations, "PageMutationBook", lambda *_a, **_k: book)
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind: str, payload: dict) -> None:
+        events.append((kind, payload))
+
+    turn_content = (
+        [{"type": "toolCall", "id": "p1", "name": TOOL_NAME, "arguments": calls[0]}]
+        if calls
+        else [{"type": "toolCall", "id": "r1", "name": "workspace_read_file", "arguments": {}}]
+    )
+    scripted = [
+        {"type": "agent_start"},
+        {"type": "turn_start"},
+        *(
+            [
+                {
+                    "type": "tool_execution_start",
+                    "toolName": TOOL_NAME,
+                    "toolCallId": "p1",
+                    "args": calls[0],
+                },
+                {
+                    "type": "tool_execution_end",
+                    "toolName": TOOL_NAME,
+                    "toolCallId": "p1",
+                    "isError": False,
+                    "result": {"content": [{"type": "text", "text": '{"staged":1}'}]},
+                },
+            ]
+            if calls
+            else []
+        ),
+        {"type": "turn_end", "toolResults": [], "message": {"role": "assistant", "content": turn_content}},
+        {"type": "agent_end", "willRetry": False, "messages": []},
+    ]
+    result = await run_true_pi_agent(
+        prompt="提交课程",
+        principal=_P(),
+        emit=emit,
+        is_cancelled=_no,
+        caps=RunCaps(max_seconds=30, max_steps=8, page_affordances=book.affordances),
+        transport=FakeTransport(scripted=scripted, assistant_text=""),
+        run_id="pm-empty",
+    )
+    if expect_ok:
+        assert result.status == "succeeded"
+        assert result.final_text == ""
+        assert result.proposal_call == book.proposal_call()
+        assert result.page_mutations == book.mutations
+        assert [p["count"] for k, p in events if k == "page.mutations"] == [1]
+    else:
+        assert result.status == "failed" and result.code == "pi.empty_response"
+        assert result.proposal_call is None
 
 
 @pytest.mark.asyncio
@@ -643,6 +784,7 @@ async def test_true_pi_run_widens_hands_only_with_a_page() -> None:
     assert TOOL_NAME not in visible_plain
     assert plain.page_mutations is None
     assert plain.change_proposal is None
+    assert plain.proposal_call is None
 
     paged, visible_paged = await _run(
         RunCaps(
@@ -657,6 +799,7 @@ async def test_true_pi_run_widens_hands_only_with_a_page() -> None:
     # Scripted run never called the hand: empty list is the honest answer.
     assert paged.page_mutations == []
     assert paged.change_proposal is None
+    assert paged.proposal_call is None
 
 
 async def _no() -> bool:
