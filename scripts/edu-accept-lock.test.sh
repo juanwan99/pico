@@ -25,10 +25,20 @@ mkdir "$T/.edu-core"
 L="$T/.edu-core/acceptance-groups/pico.lock"
 out="$(take "$L")"; check "group never used → made and held" 0 $? "$out" "HELD8"
 
-# The default path is the one edu-core's checks share; acceptance.lock stays free (#1858).
-out="$(HOME="$T" PICO_DEPLOY_SHA=abc bash -c ". '$ROOT/scripts/edu-accept-lock.sh'; edu_accept_lock_take && ! flock -n '$L' true && echo ONLY_GROUP; ls '$T/.edu-core'" 2>&1)"
-check "default lock is the pico group" 0 $? "$out" "ONLY_GROUP"
-grep -q '^acceptance.lock' <<<"$out" && { echo "FAIL touched acceptance.lock"; fail=1; }
+# The default path is the one edu-core's checks share; acceptance.lock is only joined shared,
+# so other checks still get in while a deploy holds it (#1858).
+A="$T/.edu-core/acceptance.lock"
+out="$(HOME="$T" PICO_DEPLOY_SHA=abc bash -c ". '$ROOT/scripts/edu-accept-lock.sh'; edu_accept_lock_take && ! flock -n -s '$L' true && flock -n -s '$A' true && ! flock -n '$A' true && echo ONLY_GROUP" 2>&1)"
+check "default: pico group alone, whole-host lock shared" 0 $? "$out" "ONLY_GROUP"
+
+flock "$A" sleep 2 >/dev/null 2>&1 & sleep 0.3
+t0=$SECONDS; take "$L" >"$T/out" 2>&1 & deploy=$!; sleep 0.7
+[ -z "$(for q in /proc/[0-9]*; do [ "$q/fd/8" -ef "$A" ] && echo "$q"; done)" ] && echo "ok   not queued on acceptance.lock" || { echo "FAIL queued on acceptance.lock"; fail=1; }
+wait $deploy; check "full run owns the host → polls, then held" 0 $? "$(cat "$T/out")" "HELD8"
+[ $((SECONDS - t0)) -ge 2 ] && echo "ok   waited for the full run" || { echo "FAIL did not wait for the full run"; fail=1; }
+flock "$A" sleep 100 >/dev/null 2>&1 & holder=$!; sleep 0.3
+out="$(PICO_EDU_ACCEPT_LOCK_WAIT_MIN=0 take "$L")"; check "full run past the wait → BLOCKED rc 17" 17 $? "$out" "owns the host"
+pkill -P $holder 2>/dev/null; kill $holder 2>/dev/null; wait $holder 2>/dev/null
 
 flock -s "$L" sleep 3 >/dev/null 2>&1 & flock -s "$L" sleep 1 >/dev/null 2>&1 & sleep 0.3
 t0=$SECONDS; out="$(take "$L")"; rc=$?

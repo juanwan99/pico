@@ -3,15 +3,19 @@
 # edu-core check is asking Pico turned that check red (edu-core#4696 → #4735). Those checks
 # hold ~/.edu-core/acceptance-groups/pico.lock shared (edu-core scripts/acceptance.sh, #11558),
 # so the deploy takes just that lock exclusively before drain + recreate and holds it to the
-# end (fd 8, closed on exit). Checks that never ask Pico keep running, and waiting here holds
-# nobody back — unlike ~/.edu-core/acceptance.lock, where a waiter stopped every check (#1858).
+# end (fd 8, closed on exit). Runs that own the whole host (nightly full run, library batches)
+# take ~/.edu-core/acceptance.lock exclusively and no group, so the deploy also joins that lock
+# shared (fd 7). Join by polling `flock -n -s`, never `flock -w`: a waiter there stops every
+# check (#1858). Checks that never ask Pico keep running, and waiting here holds nobody back.
 # No retry, no skip on timeout: past the wait we stop before touching containers.
 # Host without ~/.edu-core: no-op.
 edu_accept_lock_take() {
   local lock="${PICO_EDU_ACCEPT_LOCK:-$HOME/.edu-core/acceptance-groups/pico.lock}"
+  local host_dir; host_dir="$(dirname "$(dirname "$lock")")"
   local wait_min="${PICO_EDU_ACCEPT_LOCK_WAIT_MIN:-30}"
-  if [ ! -d "$(dirname "$(dirname "$lock")")" ]; then
-    echo "[pico] edu-core acceptance lock: $(dirname "$(dirname "$lock")") absent — skip"
+  local deadline=$((SECONDS + wait_min * 60))
+  if [ ! -d "$host_dir" ]; then
+    echo "[pico] edu-core acceptance lock: $host_dir absent — skip"
     return 0
   fi
   mkdir -p "$(dirname "$lock")"
@@ -23,6 +27,14 @@ edu_accept_lock_take() {
       return 17
     fi
   fi
+  exec 7>>"$host_dir/acceptance.lock"
+  until flock -n -s 7; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "[pico] BLOCKED: a full edu-core run still owns the host after ${wait_min}m ($host_dir/acceptance.lock); containers untouched" >&2
+      return 17
+    fi
+    sleep 3
+  done
   echo "[pico] edu-core pico group lock held"
 }
 
