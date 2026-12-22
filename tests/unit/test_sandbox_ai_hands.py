@@ -137,6 +137,7 @@ class FakeFormPage:
         self.waited: list[tuple[str, str, float]] = []
         self.closed = False
         self.dialogs: list[str] = []
+        self.password_refs: list[str] = []
         self.second_tab = ""
         self.tab_calls: list[tuple[str, int]] = []
         self.hovered: list[str] = []
@@ -210,6 +211,15 @@ class FakeFormPage:
         out, self.dialogs = self.dialogs, []
         return out
 
+    def take_password_refs(self) -> list[str]:
+        out, self.password_refs = self.password_refs, []
+        return out
+
+    def _fill(self, ref: str, value: str) -> None:
+        self.fields[ref] = value
+        if self._info(ref)["type"] == "password":
+            self.password_refs.append(ref)
+
     async def tabs(self, action: str, index: int) -> list[dict[str, Any]]:
         self.tab_calls.append((action, index))
         rows = [{"index": 0, "url": self._url, "title": "", "current": True}]
@@ -220,7 +230,7 @@ class FakeFormPage:
     async def fill_form(self, fields: list[dict[str, Any]]) -> None:
         for field in fields:
             self._info(field["ref"])
-            self.fields[field["ref"]] = str(field["value"])
+            self._fill(field["ref"], str(field["value"]))
 
     async def upload_files(self, ref: str, files: list[tuple[str, str, bytes]]) -> None:
         self._info(ref)
@@ -276,7 +286,7 @@ class FakeFormPage:
 
     async def type_ref(self, ref: str, text: str, *, submit: bool, slowly: bool = False) -> None:
         self._info(ref)
-        self.fields[ref] = text
+        self._fill(ref, text)
         if submit:
             self.keys.append("Enter")
 
@@ -1190,6 +1200,13 @@ async def test_real_chromium_snapshot_refs_fill_select_and_handoff() -> None:
         # pico#1320: a password or code the teacher gave goes in like any value.
         await hands.type_ref(ref_of("密码"), "pw-from-chat", submit=False)
         await hands.type_ref(ref_of("验证码"), "677294", submit=False)
+        assert hands.take_password_refs() == [ref_of("密码")]
+        with pytest.raises(ToolError):
+            await hands.fill_form(
+                [{"ref": ref_of("密码"), "value": "pw-from-chat"}, {"ref": "e999", "value": "x"}]
+            )
+        assert hands.take_password_refs() == [ref_of("密码")]
+        assert hands.take_password_refs() == []
         assert await page.locator("input[name=pwd]").input_value() == "pw-from-chat"
         assert await page.locator("input[name=code]").input_value() == "677294"
         typed_snap = await hands.snapshot()

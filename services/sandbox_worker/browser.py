@@ -301,6 +301,8 @@ class BrowserHands(Protocol):
 
     def take_dialogs(self) -> list[str]: ...
 
+    def take_password_refs(self) -> list[str]: ...
+
     async def fill_form(self, fields: list[dict[str, Any]]) -> None: ...
 
     async def upload_files(self, ref: str, files: list[tuple[str, str, bytes]]) -> None: ...
@@ -694,6 +696,7 @@ class PlaywrightPage:
         self._rate_limit: tuple[float, str] | None = None
         # Values the AI typed into boxes; masked on box lines in snapshots (pico#1320).
         self._typed: list[str] = []
+        self._password_refs: list[str] = []
         self._pages: dict[Any, _NavigationFailure] = {}
         self._watch(page, initial_failure)
         for existing in context.pages:
@@ -871,6 +874,11 @@ class PlaywrightPage:
 
     def take_dialogs(self) -> list[str]:
         out, self._dialogs = self._dialogs, []
+        return out
+
+    def take_password_refs(self) -> list[str]:
+        """Password boxes filled since the last call: which ones, never what."""
+        out, self._password_refs = self._password_refs, []
         return out
 
     async def _tab_rows(self) -> list[dict[str, Any]]:
@@ -1215,6 +1223,8 @@ class PlaywrightPage:
                 await loc.press_sequentially(text, timeout=5_000 + 50 * len(text))
             else:
                 await loc.fill(text, timeout=5_000)
+            if info.get("type") == "password":
+                self._password_refs.append(ref)
             if submit:
                 await loc.press("Enter", timeout=5_000)
         except PlaywrightError as exc:
@@ -1253,6 +1263,8 @@ class PlaywrightPage:
                     entered = [text]
                     self._typed.append(text)
                     await loc.fill(text, timeout=5_000)
+                    if kind == "password":
+                        self._password_refs.append(ref)
             except PlaywrightError as exc:
                 raise await self._action_error(
                     exc,

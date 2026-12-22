@@ -121,7 +121,10 @@ def _tool_http(exc: ToolError) -> HTTPException:
         status = 503
     else:
         status = 400
-    return HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})
+    detail: dict[str, Any] = {"code": exc.code, "message": exc.message}
+    if exc.password_refs:
+        detail["password_refs"] = list(exc.password_refs)
+    return HTTPException(status_code=status, detail=detail)
 
 
 @app.get("/health")

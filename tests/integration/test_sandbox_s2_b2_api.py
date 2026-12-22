@@ -363,6 +363,7 @@ def test_takeover_hold_refuses_ai_hands_until_handed_back(client, monkeypatch) -
     monkeypatch.setattr(_FakePage, "snapshot", snapshot, raising=False)
     monkeypatch.setattr(_FakePage, "tabs", tabs, raising=False)
     monkeypatch.setattr(_FakePage, "take_dialogs", lambda self: [], raising=False)
+    monkeypatch.setattr(_FakePage, "take_password_refs", lambda self: [], raising=False)
     owner = _headers(client, "member-a")
     outsider = _headers(client, "member-b")
     opened = _invoke(client, owner, "sandbox_browser_open", {"url": "https://example.com/"})

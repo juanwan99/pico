@@ -263,6 +263,8 @@ class ExternalBrowserPage(ExternalBrowserSession):
                 await page.keyboard.type(char)
         op = type_chars() if slowly else t.fill(text, timeout=5_000)
         await self._run(op, page, "无法输入文字", [text], frame=frame, field=t)
+        if info.get("type") == "password":
+            self._password_refs.append(ref)
         if submit:
             await self._run(t.press("Enter", timeout=5_000), page, "无法输入文字", [text],
                             key="Enter", control=t)
@@ -294,6 +296,8 @@ class ExternalBrowserPage(ExternalBrowserSession):
                                 control=loc if chk else None, frame=frame,
                                 field=None if tag == "select" else loc)
                 done.append(ref)
+                if kind == "password":
+                    self._password_refs.append(ref)
             except ToolError as exc:
                 msg = f"第 {idx + 1} 格（{ref}）停止，前 {len(done)} 格已完成：{exc.message}"
                 raise ExternalBatchError(exc.code, msg, completed_refs=done,
