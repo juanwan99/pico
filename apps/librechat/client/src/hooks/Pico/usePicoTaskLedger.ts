@@ -112,15 +112,17 @@ export function nextClockSkewMs(previous: number | null, measured: number): numb
 
 /**
  * The local-clock instant equivalent to `run.started_at`, corrected by the
- * server/local clock skew (#1967). `null` while queued, finished, or before
+ * server/local clock skew (#1967). `null` while queued (the run row is already
+ * `running` with a `started_at` while it waits for a slot), finished, or before
  * the first `server_now` — the caller then shows its default text instead of
  * a walking clock.
  */
 export function elapsedStartAtMsFor(
   run: PicoRun | null,
+  events: PicoRunEvent[],
   clockSkewMs: number | null,
 ): number | null {
-  if (!isActiveRun(run) || !run?.started_at || clockSkewMs == null) {
+  if (!isActiveRun(run) || !run?.started_at || clockSkewMs == null || queueLine(events)) {
     return null;
   }
   const startedMs = parseNaiveUtcMillis(run.started_at);
@@ -1295,8 +1297,8 @@ export function usePicoTaskLedger(
     quietRef.current = { key: quietKey, at: Date.now() };
   }
   const elapsedStartAtMs = useMemo(
-    () => elapsedStartAtMsFor(run, clockSkewMs),
-    [run, clockSkewMs],
+    () => elapsedStartAtMsFor(run, events, clockSkewMs),
+    [run, events, clockSkewMs],
   );
 
   return {

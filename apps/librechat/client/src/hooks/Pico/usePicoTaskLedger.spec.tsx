@@ -1782,14 +1782,21 @@ describe('continue across ledger updates (#1607)', () => {
 
   it('corrects the start instant by the clock skew, immune to a skewed local clock (#1967)', () => {
     const active = { ...run, status: 'running', started_at: '2026-12-14T10:00:00' };
-    expect(elapsedStartAtMsFor(null, 0)).toBeNull();
-    expect(elapsedStartAtMsFor(run, 0)).toBeNull(); // run has already succeeded
-    expect(elapsedStartAtMsFor({ ...active, started_at: undefined }, 0)).toBeNull();
-    expect(elapsedStartAtMsFor(active, null)).toBeNull();
+    expect(elapsedStartAtMsFor(null, [], 0)).toBeNull();
+    expect(elapsedStartAtMsFor(run, [], 0)).toBeNull(); // run has already succeeded
+    expect(elapsedStartAtMsFor({ ...active, started_at: undefined }, [], 0)).toBeNull();
+    expect(elapsedStartAtMsFor(active, [], null)).toBeNull();
     const startedMs = Date.parse('2026-12-14T10:00:00Z');
     // A clock 10 min fast reads server_now 10 min behind Date.now(); skew absorbs it.
     const teacherClockFastMs = -10 * 60_000;
-    expect(elapsedStartAtMsFor(active, teacherClockFastMs)).toBe(startedMs - teacherClockFastMs);
+    expect(elapsedStartAtMsFor(active, [], teacherClockFastMs)).toBe(
+      startedMs - teacherClockFastMs,
+    );
+    // Waiting for a slot: already `running` with a started_at, but nothing has run yet.
+    const queued = { id: 'q1', run_id: active.id, seq: 1, type: 'run.queued', payload: { ahead: 2 } };
+    expect(elapsedStartAtMsFor(active, [queued], 0)).toBeNull();
+    const begun = { ...queued, id: 'q2', seq: 2, payload: { started: true } };
+    expect(elapsedStartAtMsFor(active, [queued, begun], 0)).toBe(startedMs);
   });
 
   it('counts steps done, and writes nothing at zero (#1967)', () => {

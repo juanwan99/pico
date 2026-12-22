@@ -41,7 +41,7 @@ export function checkBar(state, text, buttons, disabled) {
     assert.deepEqual(buttons, ['继续生成', '重新运行']);
     assert.deepEqual(disabled, [], '暂停时主次按钮都应可点');
   } else if (state === 'starting' || state === 'running') {
-    assert.match(text, state === 'starting' ? /云端继续中/ : /云端运行中/);
+    assert.match(text, state === 'starting' ? /云端继续中/ : /已用 /);
     assert.deepEqual(buttons, ['停止任务']);
   } else if (state === 'done') {
     assert.match(text, /已完成/);
@@ -286,7 +286,7 @@ async function main() {
     step = '2 原对话继续生成';
     await bar.getByTestId('task-continue-button').click();
     await page.locator('.user-turn').getByText('继续', { exact: true }).waitFor();
-    await bar.getByText(/云端运行中/).waitFor();
+    await bar.getByText(/已用 /).waitFor();
     await verifyBar('running');
     const [active] = ledger(db, id);
     await snap('04-continuing');
