@@ -1,40 +1,15 @@
-# 总管 Bot（已停定时）
+# 总管 Bot（ARCHIVED · 已退役）
 
 ```
 DOC: docs/CONTROLLER-BOT.md
-STATUS: OFF — 定时空转已停；只留 workflow_dispatch
-DATE: 2026-09-05
+STATUS: ARCHIVED · 已退役，仅供考古
+SUPERSEDED_BY: AGENTS.md（协作流程只认它指向的正本 TASK-POLICY.md；审查走 ap-review，合入与收口走 ap-land）
+VOID_NOTE: 原脚本 scripts/controller_bot.py 与手动 workflow .github/workflows/controller-bot.yml 已于 pico#1940 删除；「CI 绿 + 黄/FAST 可自动合 main」「手动 Run workflow 代合」一律作废。
 ```
 
-## 1. 解决什么问题
+**禁止任何绕过独立审的自动合入路径**，包括恢复本脚本、另写定时或手动触发的代合 workflow。
 
-定时 poll 已停（空转写 #475、黄档默代合）。脚本仍在 `scripts/controller_bot.py`，只许 `workflow_dispatch`，默认 dry_run、不合 PR。
+## 历史
 
-## 2. 会做什么 / 不会做什么
-
-| 做 | 不做 |
-|----|------|
-| 扫 open PR | 不写 edu-cloud |
-| CI 绿 + 黄/FAST（或 docs）→ **可自动合 main** | 不自动合 **RISK:红** |
-| 在 PR / 日志 Issue 评论 `## CONTROLLER-BOT` | **不部署生产**（仍 E3） |
-| 创建/更新 `[controller-bot] poll log` Issue | 不打印密钥 |
-| | 不替代验证窗 ## TEST REPORT |
-
-## 3. 开关
-
-| 变量 | 含义 |
-|------|------|
-| `workflow_dispatch` | 手动跑一轮；默认 dry_run、不合 PR |
-| `CONTROLLER_DRY_RUN=1` | 本地只打印 |
-
-定时已关。需要代合时手动 Run workflow，并显式把 auto_merge 设为 true、dry_run 设为 false。
-
-## 4. 本地只打印
-
-```bash
-export GITHUB_TOKEN=ghp_xxx
-export CONTROLLER_DRY_RUN=1
-python scripts/controller_bot.py poll
-```
-
-禁止再挂 ECS cron。需要代合用 GitHub 手动 Run workflow。  
+它曾定时扫 open PR，对 CI 绿的黄档 / 文档 PR 自动合 `main`，并在 PR 和日志 Issue（#475）写评论。
+2026-09-05 因空转写 #475、黄档默代合停掉定时，只留手动触发；pico#1940 连脚本带 workflow 一起删除。原文与用法见 git 历史。
