@@ -85,6 +85,9 @@ class Session:
     run_id: str
     key: WorkspaceKey
     proc: asyncio.subprocess.Process
+    # The pico-api that started this run: only it knows the run. The shared 18765 may be
+    # another one by now (a release hands over while runs are going).
+    api_port: int
     started: float = field(default_factory=time.monotonic)
     proxy_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(PROXY_PER_RUN))
     proxy_waiting: int = 0
@@ -251,6 +254,7 @@ class Runner:
         env = filter_env(spec.get("env"))
         with_memory = bool(spec.get("memory"))
         mask = set(spec.get("mask") or ())
+        api_port = int(spec["api_port"])
         member_dir = self.settings.workspace_root / key.school / key.member
         cap = self.settings.member_max_mb * 1024 * 1024
         member_used, _ = await asyncio.to_thread(fsafe.usage, [member_dir], stop_after_bytes=cap)
@@ -262,7 +266,7 @@ class Runner:
         # Once granted, spawning finishes even if the client leaves: a cancel
         # inside docker run / workspace writes would leave an uncounted box.
         spawn = asyncio.ensure_future(
-            self._spawn(run_id, key, pi_args, env, with_memory, spec.get("files"), mask, waiter)
+            self._spawn(run_id, key, pi_args, env, with_memory, spec.get("files"), mask, api_port, waiter)
         )
         try:
             return await asyncio.shield(spawn)
@@ -286,6 +290,7 @@ class Runner:
         with_memory: bool,
         files: dict[str, str] | None,
         mask: set[str],
+        api_port: int,
         waiter: Waiter,
     ) -> Session:
         async with self.lock:
@@ -317,7 +322,7 @@ class Runner:
             finally:
                 # docker reads --env-file before the container starts.
                 asyncio.get_running_loop().call_later(10.0, _unlink_quiet, env_path)
-            session = Session(run_id=run_id, key=key, proc=proc, mask=mask)
+            session = Session(run_id=run_id, key=key, proc=proc, api_port=api_port, mask=mask)
             # The held slot becomes this session in one step under the lock.
             self.granted.remove(waiter)
             self.sessions[run_id] = session
@@ -795,7 +800,7 @@ def build_proxy_app(runner: Runner) -> FastAPI:
         headers = {k: v for k, v in request.headers.items() if k.lower() in _PROXY_KEEP}
         headers["x-pico-runner-token"] = settings.token
         # Query strings are dropped: no allowed path needs one.
-        target = f"{settings.upstream}/internal/ws-proxy/{lane}/{run_id}/{path}"
+        target = f"http://127.0.0.1:{session.api_port}/internal/ws-proxy/{lane}/{run_id}/{path}"
         try:
             upstream = client.build_request(request.method, target, headers=headers, content=body)
             ok, resp = await _await_or_disconnect(

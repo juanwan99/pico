@@ -288,7 +288,6 @@ services:
     network_mode: host
     environment:
       PICO_RUNNER_TOKEN: ${PICO_RUNNER_TOKEN:-}
-      PICO_RUNNER_UPSTREAM: http://127.0.0.1:18765
       PICO_RUNNER_WS_ROOT: /var/lib/pico/workspaces
       PICO_RUNNER_IMAGE: pico-workspace:v1
       PICO_RUNNER_NETWORK: pico-ws

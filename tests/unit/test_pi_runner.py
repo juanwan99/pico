@@ -600,7 +600,7 @@ def test_member_quota_blocks_new_box(tmp_path: Path) -> None:
     member = tmp_path / "ws" / S / M / "d"
     member.mkdir(parents=True)
     (member / "big").write_bytes(b"x" * 8192)
-    spec = {"run_id": "r1", "key": {"school": S, "member": M, "conv": C}, "args": ["--mode", "rpc"]}
+    spec = {"run_id": "r1", "key": {"school": S, "member": M, "conv": C}, "args": ["--mode", "rpc"], "api_port": 18769}
     with pytest.raises(PolicyError) as exc:
         asyncio.run(runner.start(spec))
     assert exc.value.code == "runner.member_quota"

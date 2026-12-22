@@ -33,6 +33,7 @@ from typing import Any
 import httpx
 
 from pico_orchestrator import upstream
+from pico_orchestrator.llm_file_pass import api_port
 from pico_orchestrator.true_pi.client import (
     PI_AGENT_HOME_ENV,
     PI_MODELS_JSON,
@@ -657,6 +658,7 @@ class RunnerTransport(SubprocessTransport):
                     "files": self._seed,
                     "memory": self.runner.with_memory,
                     "mask": sorted(self.runner.mask),
+                    "api_port": int(api_port()),
                 }
             )
         )

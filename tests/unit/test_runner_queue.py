@@ -213,7 +213,7 @@ async def test_client_leaving_mid_spawn_stops_the_box(tmp_path: Path, monkeypatc
 
     monkeypatch.setattr(runner, "_spawn", slow_spawn)
     monkeypatch.setattr(runner, "stop", fake_stop)
-    spec = {"run_id": "r1", "key": {"school": A, "member": "e" * 32, "conv": "1" * 32}, "args": ["--mode", "rpc"]}
+    spec = {"run_id": "r1", "key": {"school": A, "member": "e" * 32, "conv": "1" * 32}, "args": ["--mode", "rpc"], "api_port": 18769}
     t = asyncio.create_task(runner.start(spec))
     await asyncio.sleep(0.01)
     t.cancel()
@@ -264,16 +264,18 @@ def _start(run_id: str, school: str, conv: str) -> str:
             "run_id": run_id,
             "key": {"school": school, "member": "e" * 32, "conv": conv * 32},
             "args": ["--mode", "rpc"],
+            "api_port": 18769,
         }
     )
 
 
 def test_second_box_waits_in_line_then_runs(wired) -> None:
-    _runner, client = wired
+    runner, client = wired
     h = {"x-pico-runner-token": TOKEN}
     with client.websocket_connect("/v1/session", headers=h) as one:
         one.send_text(_start("r1", A, "1"))
         assert json.loads(one.receive_text())["type"] == "ready"
+        assert runner.sessions["r1"].api_port == 18769
         with client.websocket_connect("/v1/session", headers=h) as two:
             two.send_text(_start("r2", B, "2"))
             assert json.loads(two.receive_text()) == {"type": "queued", "ahead": 0}

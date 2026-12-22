@@ -208,7 +208,7 @@ up() {
 
   docker run -d --name "ruler-$name-runner" --network host --memory 1536m --cpus 1 --read-only --tmpfs /tmp:size=64m \
     -v /var/run/docker.sock:/var/run/docker.sock -v "$D/ws:$D/ws" -v "$D/pi_runner:/app/services/pi_runner:ro" \
-    -e PICO_RUNNER_TOKEN="$rtok" -e PICO_RUNNER_UPSTREAM="http://127.0.0.1:$API" -e PICO_RUNNER_WS_ROOT="$D/ws" \
+    -e PICO_RUNNER_TOKEN="$rtok" -e PICO_RUNNER_WS_ROOT="$D/ws" \
     -e PICO_RUNNER_IMAGE="pico-workspace:$LABEL" -e PICO_RUNNER_NETWORK="$NET" -e PICO_RUNNER_RUNTIME=runsc \
     -e PICO_RUNNER_CONTROL_PORT="$CTL" -e PICO_RUNNER_PROXY_HOST=127.0.0.1 -e PICO_RUNNER_PROXY_PORT="$PX" \
     -e PICO_RUNNER_MAX_SESSIONS="${PICO_RULER_RUNNER_MAX_SESSIONS:-2}" \

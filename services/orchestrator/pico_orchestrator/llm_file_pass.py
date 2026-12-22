@@ -105,12 +105,16 @@ def forget_turn_files(run_id: str) -> None:
     _TURN.pop(str(run_id or "").strip(), None)
 
 
+def api_port() -> str:
+    """This process's own port. While a release hands over, two APIs sit behind 18765 and
+    each knows only the runs it started."""
+    port = os.environ.get("PICO_API_BACKEND_PORT") or os.environ.get("PICO_API_PORT") or ""
+    return port.strip() or "18765"
+
+
 def pass_base_url(run_id: str, *, port: str | None = None) -> str:
-    listen = (
-        port or os.environ.get("PICO_API_BACKEND_PORT") or os.environ.get("PICO_API_PORT") or "18765"
-    ).strip() or "18765"
     rid = str(run_id or "").strip()
-    return f"http://127.0.0.1:{listen}/internal/llm-pass/{rid}/v1"
+    return f"http://127.0.0.1:{port or api_port()}/internal/llm-pass/{rid}/v1"
 
 
 def _as_content_list(content: object) -> list[dict[str, object]]:

@@ -60,7 +60,6 @@ def _env_int(name: str, default: int) -> int:
 @dataclass(frozen=True)
 class RunnerSettings:
     token: str
-    upstream: str = "http://127.0.0.1:18765"
     workspace_root: Path = Path("/var/lib/pico/workspaces")
     image: str = "pico-workspace:v1"
     network: str = "pico-ws"
@@ -113,7 +112,6 @@ class RunnerSettings:
             raise PolicyError("runner.runtime", f"refusing runtime {runtime!r}; boxes need runsc")
         return cls(
             token=token,
-            upstream=os.environ.get("PICO_RUNNER_UPSTREAM", "http://127.0.0.1:18765").rstrip("/"),
             workspace_root=Path(
                 os.environ.get("PICO_RUNNER_WS_ROOT", "/var/lib/pico/workspaces")
             ),

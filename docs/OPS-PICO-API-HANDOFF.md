@@ -1,6 +1,6 @@
 # Pico API 发版交接（#1474）
 
-在 `/opt/pico` 按现有方式运行 `prod-update.sh`。edu 继续经原来的两跳 socat 接入。第二跳、LibreChat、pi-runner 和发版探针继续连 `127.0.0.1:18765`。Nginx stream 持有这个 loopback 监听，API 在 loopback 的 18769、18770 之间交接。
+在 `/opt/pico` 按现有方式运行 `prod-update.sh`。edu 继续经原来的两跳 socat 接入。第二跳、LibreChat 和发版探针继续连 `127.0.0.1:18765`。Nginx stream 持有这个 loopback 监听，API 在 loopback 的 18769、18770 之间交接。
 
 Linux 在关闭 `SO_REUSEPORT` 的旧监听 socket 时，默认会丢掉握手中及 accept 队列里的连接。因此这里用 Nginx 的原生平滑重载。HUP 由新 worker 继承监听，旧 worker 停止接受新连接，并继续服务已经接受的 TCP 连接。stream 转发保留 HTTP、SSE、WebSocket 和 TCP 半关闭语义。 [Linux 内核文档](https://docs.kernel.org/networking/ip-sysctl.html#tcp-migrate-req) · [Nginx 重载文档](https://nginx.org/en/docs/control.html)
 
@@ -24,4 +24,4 @@ Linux 在关闭 `SO_REUSEPORT` 的旧监听 socket 时，默认会丢掉握手�
 | Automation 定时任务 | 后台锁持有者启动 scheduler。旧实例先停 scheduler，再排空本进程在飞 run，最后释放锁。候选在等锁期间正常响应 HTTP。 |
 | KB reindex | 全库入口共享排队锁，保留重复增量请求的已在跑回执和重复强刷的 409。全库和会员重建还共享 Meili 写锁。索引准备和文档批次的写入都在提交与状态轮询处分开。取消时等当前提交拿到 `taskUid` 即释放锁，下一次重建沿用 Meili 的待处理任务检查。发版在旧容器退出后调用现有 reindex 入口。 |
 | 请求触发的工作 | REST、聊天、手动 automation 和 durable job 从各自收到的请求创建 run。文件投影和交付归档仍由对应请求或 run 触发。它们继续写原账本，由 SQLite 串行提交。 |
-| Pi 模型调用中的附件 | `true_pi/runtime.py` 调用 `llm_file_pass.pass_base_url()` 生成直连地址。盒内请求经 runner 进入 `ws_llm()`，再用同一地址发起进程内回环调用。这个地址优先使用 `PICO_API_BACKEND_PORT`，让旧 API 在交接期间继续从自己的内存读到附件原件。runner 进入 Pico 仍使用 18765。 |
+| Pi 模型调用中的附件 | `true_pi/runtime.py` 调用 `llm_file_pass.pass_base_url()` 生成直连地址。盒内请求经 runner 进入 `ws_llm()`，再用同一地址发起进程内回环调用。这个地址优先使用 `PICO_API_BACKEND_PORT`，让旧 API 在交接期间继续从自己的内存读到附件原件。runner 送模型和工具调用也不走 18765：开活那一帧带着本实例的端口，哪个实例开的活就回哪个（#1988）。发版先换 pico-api、后换 runner；要退回 #1988 之前的版本，也挑没有活在跑的时候，旧 pico-api 不带端口，新 runner 开不了活。 |

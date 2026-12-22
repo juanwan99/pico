@@ -8,6 +8,7 @@ import json
 import socket
 import sys
 from collections.abc import AsyncIterator
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -26,6 +27,7 @@ from app import llm_pass_router as lp
 from app import ws_proxy_router as wpr
 from pi_runner import app as pi_app
 from pi_runner.policy import RunnerSettings
+from pico_orchestrator import llm_file_pass as lfp
 from pico_orchestrator import upstream
 from pico_orchestrator.true_pi.runner import ProxyEntry, register_proxy, unregister_proxy
 from pico_orchestrator.true_pi.tool_server import ToolServer
@@ -132,10 +134,10 @@ async def _proxy_stack(
     async with _serve_asgi(api_app) as api_url:
         settings = RunnerSettings(
             token=RUNNER_TOKEN,
-            upstream=api_url,
             workspace_root=tmp_path / "ws",
             min_free_mb=0,
         )
+        monkeypatch.setenv("PICO_API_BACKEND_PORT", api_url.rsplit(":", 1)[1])
         runner = pi_app.Runner(settings)
         async with _serve_asgi(pi_app.build_proxy_app(runner)) as proxy_url:
             port = int(proxy_url.rsplit(":", 1)[1])
@@ -180,7 +182,9 @@ def _attach_run(
     llm_upstream: str = "http://127.0.0.1:1/v1",
     slots: int = 1,
 ) -> tuple[SimpleNamespace, ProxyEntry]:
-    session = SimpleNamespace(proxy_slots=asyncio.Semaphore(slots), proxy_waiting=0)
+    session = SimpleNamespace(
+        proxy_slots=asyncio.Semaphore(slots), proxy_waiting=0, api_port=int(lfp.api_port())
+    )
     runner.sessions[run_id] = session  # type: ignore[assignment]
     entry = ProxyEntry(
         run_id=run_id,
@@ -204,6 +208,33 @@ async def _read_http_request(reader: asyncio.StreamReader) -> None:
             cl = int(line.split(":", 1)[1].strip())
     if cl:
         await reader.readexactly(cl)
+
+
+async def test_a_run_goes_back_to_the_api_that_started_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release hands over with runs going: two APIs, each knows only its own runs."""
+
+    async def api(name: bytes, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await _read_http_request(reader)
+        writer.write(_http_reply("200 OK", "text/plain", name))
+        await writer.drain()
+        writer.close()
+
+    old = await asyncio.start_server(partial(api, b"old"), "127.0.0.1", 0)
+    new = await asyncio.start_server(partial(api, b"new"), "127.0.0.1", 0)
+    async with old, new, _proxy_stack(tmp_path, monkeypatch) as (runner, proxy_url, _):
+        for run_id, srv in (("run-old", old), ("run-new", new)):
+            monkeypatch.setenv("PICO_API_BACKEND_PORT", str(srv.sockets[0].getsockname()[1]))
+            _attach_run(runner, run_id)
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            said = [
+                (await client.post(f"{proxy_url}/{path}", json={})).text
+                for path in ("l/run-old/v1/responses", "l/run-new/v1/responses", "t/run-old/v1/tool")
+            ]
+        unregister_proxy("run-old")
+        unregister_proxy("run-new")
+    assert said == ["old", "new", "old"]
 
 
 async def test_tool_disconnect_before_headers_cancels_tool_server_and_releases_slot(
@@ -284,7 +315,7 @@ async def test_llm_disconnect_before_first_byte_releases_entry_and_relay_slots(
         async with _proxy_stack(tmp_path, monkeypatch) as (runner, proxy_url, port):
             if via_llm_pass:
                 monkeypatch.setattr(lp, "_upstream_v1", lambda _s: f"http://127.0.0.1:{llm_port}/v1")
-                target_up = f"{runner.settings.upstream}/internal/llm-pass/{run_id}/v1"
+                target_up = lfp.pass_base_url(run_id)
             else:
                 target_up = f"http://127.0.0.1:{llm_port}/v1"
             session, entry = _attach_run(runner, run_id, llm_upstream=target_up)
