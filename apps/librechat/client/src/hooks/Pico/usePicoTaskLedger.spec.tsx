@@ -13,14 +13,17 @@ import {
   composeProcessHint,
   computeRunStatusLabel,
   continueKindForRun,
+  elapsedStartAtMsFor,
   friendlyFailureLabel,
   lastProcessStep,
   mapRawRunErrorToUserMessage,
   mergePolledRun,
+  nextClockSkewMs,
   pauseCodeForRun,
   pickPreferredRun,
   pickPreferredTaskRuns,
   recoveryTaskCandidates,
+  stepCountLabel,
   usePicoTaskLedger,
   verifyLatestRunForContinue,
 } from './usePicoTaskLedger';
@@ -169,6 +172,17 @@ describe('workbench Chinese progress (T-AGENT-FACE-V1)', () => {
     expect(
       computeRunStatusLabel({ id: 'r1', task_id: 't1', status: 'succeeded' }, true, [], events),
     ).toBe('已完成');
+  });
+
+  it('says 已完成 · 用时 … in naive-UTC, not the browser zone (#1967)', () => {
+    const run = {
+      id: 'r1',
+      task_id: 't1',
+      status: 'succeeded',
+      started_at: '2026-12-14T06:00:00',
+      ended_at: '2026-12-14T09:02:00',
+    };
+    expect(computeRunStatusLabel(run, false, [])).toBe('已完成 · 用时 3 小时 2 分');
   });
 
   it('labels compaction.end as 已压缩 and ui.prompt as 在等你选', () => {
@@ -489,6 +503,35 @@ describe('usePicoTaskLedger', () => {
         });
         await waitFor(() => expect(mockedListRuns).toHaveBeenCalledTimes(tick + 2));
       }
+    } finally {
+      unmount();
+      jest.useRealTimers();
+    }
+  });
+
+  it('walks the clock off server_now, immune to a skewed local clock, stable through jitter (#1967)', async () => {
+    jest.useFakeTimers();
+    // Teacher's clock reads 10min fast; the run truly started 10min before server "now".
+    jest.setSystemTime(new Date('2026-12-14T10:10:00Z'));
+    mockedListTasks.mockResolvedValue({
+      tasks: [{ id: 'task-clock', title: '长任务', conversation_id: 'conversation-clock' }],
+    });
+    mockedGetTask.mockResolvedValue({ task: { id: 'task-clock', title: '长任务' }, artifacts: [] });
+    mockedListRuns.mockResolvedValue({
+      runs: [{ id: 'run-clock', task_id: 'task-clock', status: 'running', started_at: '2026-12-14T09:50:00' }],
+    });
+    mockedListEvents.mockResolvedValue({ events: [], server_now: '2026-12-14T10:00:00' });
+    const { result, unmount } = renderHook(() => usePicoTaskLedger('conversation-clock', false));
+    try {
+      await waitFor(() => expect(result.current.elapsedStartAtMs).not.toBeNull());
+      expect(Math.abs(Date.now() - result.current.elapsedStartAtMs! - 10 * 60_000)).toBeLessThan(2000);
+      const firstStart = result.current.elapsedStartAtMs;
+      mockedListEvents.mockResolvedValue({ events: [], server_now: '2026-12-14T10:00:01' });
+      await act(async () => {
+        jest.advanceTimersByTime(2000);
+      });
+      await waitFor(() => expect(mockedListEvents.mock.calls.length).toBeGreaterThanOrEqual(2));
+      expect(result.current.elapsedStartAtMs).toBe(firstStart);
     } finally {
       unmount();
       jest.useRealTimers();
@@ -1728,6 +1771,35 @@ describe('continue across ledger updates (#1607)', () => {
       ],
     });
     await expect(verifyLatestRunForContinue('conversation', run)).resolves.toBe('stale');
+  });
+
+  it('keeps the skew unless a fresh reading is off by 2s or more (#1967)', () => {
+    expect(nextClockSkewMs(null, 500)).toBe(500);
+    expect(nextClockSkewMs(500, 1900)).toBe(500);
+    expect(nextClockSkewMs(500, 2600)).toBe(2600);
+    expect(nextClockSkewMs(500, -1600)).toBe(-1600);
+  });
+
+  it('corrects the start instant by the clock skew, immune to a skewed local clock (#1967)', () => {
+    const active = { ...run, status: 'running', started_at: '2026-12-14T10:00:00' };
+    expect(elapsedStartAtMsFor(null, 0)).toBeNull();
+    expect(elapsedStartAtMsFor(run, 0)).toBeNull(); // run has already succeeded
+    expect(elapsedStartAtMsFor({ ...active, started_at: undefined }, 0)).toBeNull();
+    expect(elapsedStartAtMsFor(active, null)).toBeNull();
+    const startedMs = Date.parse('2026-12-14T10:00:00Z');
+    // A clock 10 min fast reads server_now 10 min behind Date.now(); skew absorbs it.
+    const teacherClockFastMs = -10 * 60_000;
+    expect(elapsedStartAtMsFor(active, teacherClockFastMs)).toBe(startedMs - teacherClockFastMs);
+  });
+
+  it('counts steps done, and writes nothing at zero (#1967)', () => {
+    expect(stepCountLabel([])).toBeNull();
+    expect(
+      stepCountLabel([
+        { id: 'e1', run_id: 'r1', seq: 1, type: 'tool.call', payload: { tool: 'write' } },
+        { id: 'e2', run_id: 'r1', seq: 2, type: 'tool.result', payload: { tool: 'write' } },
+      ]),
+    ).toBe('已做 1 步');
   });
 
   it('reads a retry’s pause code from its own events', async () => {

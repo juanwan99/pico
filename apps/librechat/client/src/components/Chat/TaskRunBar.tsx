@@ -25,6 +25,7 @@ function TaskRunBar({
   confirmingLabel,
   processHint,
   waitingAsk,
+  elapsedStartAtMs,
 }: {
   isSubmitting: boolean;
   completedLabel?: string | null;
@@ -32,6 +33,8 @@ function TaskRunBar({
   statusLabel?: string | null;
   processHint?: string | null;
   waitingAsk?: boolean;
+  /** Local-clock instant the run started, server-clock corrected (#1967). */
+  elapsedStartAtMs?: number | null;
   canCancel?: boolean;
   cancelling?: boolean;
   onCancel?: () => void;
@@ -190,6 +193,7 @@ function TaskRunBar({
         <>
           <RunLoadingIndicator
             label={continuing && isSubmitting && !completedLabel ? statusLabel ?? undefined : undefined}
+            elapsedStartAtMs={elapsedStartAtMs}
             className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]"
           />
           <button

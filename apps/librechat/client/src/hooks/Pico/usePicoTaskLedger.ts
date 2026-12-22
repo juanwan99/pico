@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   cancelPicoRun,
   cancelPicoTaskActiveRuns,
@@ -23,6 +23,7 @@ import {
   normalizeArtifactLinkName,
 } from '~/utils/picoLatestArtifacts';
 import { liveAskEvent } from '~/utils/picoAskPrompt';
+import { humanDuration, parseNaiveUtcMillis } from '~/utils/picoDuration';
 import { workbenchToolResultLine, workbenchToolStepLine } from '~/utils/picoWorkbenchProgress';
 import { teacherSafe } from '~/utils/picoTeacherText';
 
@@ -49,6 +50,13 @@ export type PicoLedgerState = {
   eventsError: string | null;
   /** Live one-line process for the task bar while a run is active. */
   processHint: string | null;
+  /**
+   * Local-clock instant equivalent to `run.started_at`, server-clock
+   * corrected (#1967). `null` while queued, finished, or before the first
+   * `server_now` is read — the task bar then shows its default text instead
+   * of a walking clock.
+   */
+  elapsedStartAtMs: number | null;
   loading: boolean;
   error: string | null;
   refresh: () => void;
@@ -88,6 +96,35 @@ export function ledgerPollMode(opts: {
 
 function isActiveRun(run: PicoRun | null | undefined): boolean {
   return Boolean(run && ACTIVE_RUN_STATUSES.has(run.status));
+}
+
+/**
+ * Keep the remembered server/local clock skew unless a fresh read is off by
+ * 2s or more (#1967): poll-to-poll network jitter alone must never make the
+ * task bar's elapsed seconds jump backward.
+ */
+const CLOCK_SKEW_JITTER_MS = 2000;
+export function nextClockSkewMs(previous: number | null, measured: number): number {
+  return previous == null || Math.abs(measured - previous) >= CLOCK_SKEW_JITTER_MS
+    ? measured
+    : previous;
+}
+
+/**
+ * The local-clock instant equivalent to `run.started_at`, corrected by the
+ * server/local clock skew (#1967). `null` while queued, finished, or before
+ * the first `server_now` — the caller then shows its default text instead of
+ * a walking clock.
+ */
+export function elapsedStartAtMsFor(
+  run: PicoRun | null,
+  clockSkewMs: number | null,
+): number | null {
+  if (!isActiveRun(run) || !run?.started_at || clockSkewMs == null) {
+    return null;
+  }
+  const startedMs = parseNaiveUtcMillis(run.started_at);
+  return startedMs == null ? null : startedMs - clockSkewMs;
 }
 
 function lastRunStatusPayload(
@@ -574,6 +611,16 @@ export function queueLine(events: PicoRunEvent[]): string | null {
   return ahead > 0 ? `排队中 · 前面还有 ${ahead} 个任务` : '排队中 · 马上轮到你';
 }
 
+/**
+ * 「已做 9 步」prefix for a long activity that never turned on 「先计划」
+ * (#1967). Same step count as the rolling 「处理过程」 box; never a total or
+ * a percentage. Zero steps writes nothing yet.
+ */
+export function stepCountLabel(events: PicoRunEvent[]): string | null {
+  const n = processStepLines(events).length;
+  return n > 0 ? `已做 ${n} 步` : null;
+}
+
 export function composeProcessHint(
   run: PicoRun | null,
   events: PicoRunEvent[],
@@ -595,16 +642,15 @@ export function composeProcessHint(
     if (queue) {
       return [cloud, queue].join(' · ');
     }
+    const stepCount = stepCountLabel(events);
     const thinking = thinkingLine(events, quietMs);
     if (thinking) {
-      return [cloud, runtime, thinking].filter(Boolean).join(' · ');
+      return [cloud, stepCount, runtime, thinking].filter(Boolean).join(' · ');
     }
     if (step) {
-      return [cloud, runtime, step].filter(Boolean).join(' · ');
+      return [cloud, stepCount, runtime, step].filter(Boolean).join(' · ');
     }
-    return runtime
-      ? `${cloud} · ${runtime} · 正在检索或作答`
-      : `${cloud} · 正在检索或作答`;
+    return [cloud, stepCount, runtime, '正在检索或作答'].filter(Boolean).join(' · ');
   }
   if (!run && !runtime && !step) {
     return null;
@@ -664,10 +710,14 @@ export function computeRunStatusLabel(
   if (run?.status === 'succeeded') {
     const runtime = runtimeHint(events);
     let base = '已完成';
-    if (run.started_at && run.ended_at) {
-      const ms = Date.parse(run.ended_at) - Date.parse(run.started_at);
-      if (!Number.isNaN(ms) && ms > 0) {
-        base = `已完成 ${Math.max(1, Math.round(ms / 1000))}s`;
+    // Ledger timestamps are naive UTC; parseNaiveUtcMillis (not bare
+    // Date.parse) reads them as UTC regardless of the browser's zone.
+    const startedMs = parseNaiveUtcMillis(run.started_at);
+    const endedMs = parseNaiveUtcMillis(run.ended_at);
+    if (startedMs != null && endedMs != null) {
+      const ms = endedMs - startedMs;
+      if (ms > 0) {
+        base = `已完成 · 用时 ${humanDuration(ms / 1000)}`;
       }
     }
     const artN = downloadableArtifactCount(artifacts);
@@ -719,6 +769,8 @@ export function usePicoTaskLedger(
   const [eventsStatus, setEventsStatus] = useState<EventsLoadStatus>('idle');
   const [eventsError, setEventsError] = useState<string | null>(null);
   const [{ artifacts, byFilename }, setFiles] = useState(() => conversationFiles([]));
+  // Server/local clock skew from the events endpoint's server_now (#1967).
+  const [clockSkewMs, setClockSkewMs] = useState<number | null>(null);
   const linkHistory = useRef<{
     key: string;
     request: Promise<ArtifactLinkHistory>;
@@ -1151,6 +1203,11 @@ export function usePicoTaskLedger(
           phase.status = 'loaded';
           setEventsStatus('loaded');
           setEventsError(null);
+          const serverNowMs = parseNaiveUtcMillis(eventsRes.server_now);
+          if (serverNowMs != null) {
+            const measured = serverNowMs - Date.now();
+            setClockSkewMs((previous) => nextClockSkewMs(previous, measured));
+          }
         } catch (error) {
           if (!superseded()) {
             reportEventsError(error);
@@ -1237,6 +1294,10 @@ export function usePicoTaskLedger(
   if (quietRef.current.key !== quietKey) {
     quietRef.current = { key: quietKey, at: Date.now() };
   }
+  const elapsedStartAtMs = useMemo(
+    () => elapsedStartAtMsFor(run, clockSkewMs),
+    [run, clockSkewMs],
+  );
 
   return {
     task,
@@ -1244,6 +1305,7 @@ export function usePicoTaskLedger(
     events,
     artifacts,
     byFilename,
+    elapsedStartAtMs,
     statusLabel: computeRunStatusLabel(run, isSubmitting, artifacts, events, { eventsStatus }),
     cloudStatusLabel: computeRunStatusLabel(run, false, artifacts, events, { eventsStatus }),
     continueKind: eventsStatus === 'loaded' ? continueKindForRun(run, events) : null,

@@ -100,6 +100,13 @@ def test_events_and_stream_after_seq_cursor(client):
     assert [e["seq"] for e in client.get("/v1/runs/r-1/events?after_seq=1", headers=owner).json()["events"]] == [2, 3]
     assert client.get("/v1/runs/r-1/events?after_seq=3", headers=owner).json()["events"] == []
 
+    # server_now (#1967): lets the task bar clock-correct instead of trusting
+    # the teacher's own machine clock; naive UTC isoformat, same as _run_dict.
+    before = datetime.now(UTC).replace(tzinfo=None)
+    server_now = datetime.fromisoformat(client.get("/v1/runs/r-1/events", headers=owner).json()["server_now"])
+    after = datetime.now(UTC).replace(tzinfo=None)
+    assert before <= server_now <= after
+
     sse1 = _parse_sse(client.get("/v1/runs/r-1/stream?after_seq=1", headers=owner).text)
     assert [(e.get("event"), e.get("id")) for e in sse1] == [
         ("step.note", "2"), ("message.final", "3"), ("stream.end", None),

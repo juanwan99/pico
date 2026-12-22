@@ -18,7 +18,7 @@ describe('thinkingLine / composeProcessHint quiet stretch', () => {
   it('keeps the last step under 10s, then says thinking with seconds', () => {
     expect(composeProcessHint(running, afterTool, 9_000)).not.toMatch(/正在思考/);
     expect(composeProcessHint(running, afterTool, 25_400)).toBe(
-      '云端继续中 · 正在思考 · 已 25 秒',
+      '云端继续中 · 已做 1 步 · 正在思考 · 已 25 秒',
     );
   });
 

@@ -284,6 +284,7 @@ export function PicoChatTaskBar({
       ? '在等你选'
       : ledger.processHint || (isSubmitting ? '正在检索或作答' : null),
     waitingAsk,
+    elapsedStartAtMs: ledger.elapsedStartAtMs,
   };
   return (
     <>
