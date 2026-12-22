@@ -356,3 +356,36 @@ def test_hook_never_raises(client, monkeypatch) -> None:
     _, run_id = _seed(bound=True)
     _hook(run_id)  # must not raise
     assert _run_status(run_id) == "succeeded"
+
+
+def test_same_bytes_already_there_are_not_sent_again(client, monkeypatch) -> None:
+    calls: list[str] = []
+
+    async def fake_call(*_a, body=None, **_k):
+        calls.append(body["filename"])
+        return {"ok": True, "landed": True, "kind": "page", "id": EDU_ID, "configured": True}
+
+    monkeypatch.setattr("app.edu_school._edu_call", fake_call)
+    _, run_id = _seed(bound=True)
+    first = _land(run_id)
+    assert _land(run_id) == first and calls == ["通知.html"]
+    assert [t for t, _ in _events(run_id)] == ["artifact.landed"]
+
+
+def test_over_twenty_megabytes_is_said_and_never_sent(client, monkeypatch) -> None:
+    from app.auth import Principal
+    from app.edu_school import LAND_MAX_MB, land_generated_artifact
+
+    async def boom(*_a, **_k):
+        raise AssertionError("an oversized file must not be uploaded")
+
+    monkeypatch.setattr("app.edu_school._edu_call", boom)
+    person = Principal(
+        school_id="school-a", membership_id="m-edu", scopes=[], iss="t", aud="pico-api", exp=0, raw={}
+    )
+    out = asyncio.run(
+        land_generated_artifact(
+            person, title="录像课.pptx", content=b"x" * (LAND_MAX_MB * 1024 * 1024 + 1), field_id=FIELD
+        )
+    )
+    assert out["landed"] is False and out["code"] == "file_too_large" and "20MB" in out["error"]
