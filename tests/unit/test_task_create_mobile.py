@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import sqlite3
+from types import SimpleNamespace
 from uuid import UUID
 
 import pytest
@@ -110,7 +111,7 @@ def test_task_schema_migrates_existing_rows(client):
 
 
 @pytest.mark.parametrize(
-    "invalid", ["other-member", "other-school", "non-image", "missing", "bound", "nine"]
+    "invalid", ["other-member", "other-school", "missing", "nine"]
 )
 def test_invalid_upload_rejects_whole_task(client, invalid):
     headers = _headers()
@@ -118,9 +119,7 @@ def test_invalid_upload_rejects_whole_task(client, invalid):
     invalid_ids = {
         "other-member": lambda: [_upload(client, _headers(member="teacher-b"))],
         "other-school": lambda: [_upload(client, _headers(school="school-b"))],
-        "non-image": lambda: [_upload(client, headers, "notes.txt")],
         "missing": lambda: ["missing-upload-id"],
-        "bound": lambda: [_upload(client, {**headers, "X-Conversation-Id": "desktop-conversation"})],
         "nine": lambda: [_upload(client, headers, f"photo-{i}.png") for i in range(8)],
     }[invalid]()
     before = _tasks(client, headers)
@@ -149,6 +148,41 @@ def test_eight_photos_are_all_bound(client):
     assert cid
     items = client.get("/v1/artifacts", headers=headers, params={"conversation_id": cid})
     assert {item["id"] for item in items.json()["artifacts"]} == set(ids)
+
+
+def test_sidebar_files_go_along_and_stay_in_the_sidebar(client):
+    """edu-core#11554: 侧栏问过的附件（表格、文字都算）交给工作台，两边各留一份。"""
+    from pico_orchestrator.true_pi import runner
+
+    headers = _headers()
+    sidebar = {**headers, "X-Conversation-Id": "sidebar-conversation"}
+    asked = _upload(client, sidebar, "错题.csv")
+    fresh = _upload(client, headers, "说明.txt")
+
+    def hand_over():
+        response = client.post(
+            "/v1/tasks", headers=headers, json={"prompt": "整理", "source": "mobile", "upload_ids": [asked, fresh]}
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["task"]["conversation_id"]
+
+    def files(cid):
+        items = client.get("/v1/artifacts", headers=headers, params={"conversation_id": cid}).json()["artifacts"]
+        return {item["title"]: item["id"] for item in items}
+
+    first, second = hand_over(), hand_over()
+    assert files("sidebar-conversation") == {"错题.csv": asked}
+    assert files(first)["说明.txt"] == fresh
+    ids = {files(cid)["错题.csv"] for cid in (first, second)} | {asked}
+    assert len(ids) == 3, "交几次都带得过去，互不抢"
+
+    seen = {}
+    principal = SimpleNamespace(school_id="school-a", membership_id="teacher-a")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runner, "runner_enabled", lambda _member: True)
+        patch.setattr(runner, "remember_conversation_files", lambda _m, cid, got: seen.update({cid: dict(got)}))
+        client.portal.call(run_service.mobile_turn_caps, SimpleNamespace(), principal, second)
+    assert seen[second] == {"错题.csv": b"notes", "说明.txt": b"notes"}
 
 
 def test_upload_requires_mobile_source(client):

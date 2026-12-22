@@ -644,7 +644,7 @@ async def start_run_background(run_id: str, principal: Principal) -> None:
 
 
 async def mobile_turn_caps(caps: Any, principal: Principal, conversation_id: str) -> Any:
-    """A mobile conversation's photos: images for the model, files for the workspace box.
+    """A mobile conversation's uploads: images for the model, every file for the workspace box.
 
     Rebuilt every time the turn starts, first run and restart resume (#1133) alike.
     """
@@ -653,15 +653,15 @@ async def mobile_turn_caps(caps: Any, principal: Principal, conversation_id: str
     from pico_orchestrator.vision import apply_images_to_caps
 
     from app.edu_files import images_from_upload_rows, workspace_files_from_rows
-    from app.task_create import mobile_photo_rows
+    from app.task_create import mobile_upload_rows
 
     async with session_factory()() as session:
-        photos = await mobile_photo_rows(session, principal, conversation_id)
-        images = await images_from_upload_rows(session, photos)
+        uploads = await mobile_upload_rows(session, principal, conversation_id)
+        images = await images_from_upload_rows(session, uploads)
         caps = apply_images_to_caps(caps, images)
         if runner_enabled(principal.membership_id):
             files = await workspace_files_from_rows(
-                session, photos, max_total=len(photos) * MAX_BYTES
+                session, uploads, max_total=len(uploads) * MAX_BYTES
             )
             remember_conversation_files(principal.membership_id, conversation_id, files)
     return caps
