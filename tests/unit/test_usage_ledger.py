@@ -564,6 +564,64 @@ async def test_legacy_cursor_on_released_run_does_not_skip_another_teacher(usage
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cursor", ["since", "after_id", "both"])
+async def test_export_poll_reads_only_recent_rows_through_time_indexes(usage_db, cursor):
+    from app import db as dbmod
+    from app.db import RunRow, TaskRow, session_factory
+    from app.usage_ledger import export_usage_events
+    from sqlalchemy import event
+
+    t = datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)
+    old = t - timedelta(days=3)
+    # name: (status, run ended_at, usage created_at); no run when status is None
+    rows = {
+        "anchor": ("succeeded", t, t),
+        "ended-late": ("failed", t + timedelta(seconds=5), old),
+        "paused-late": ("paused", t + timedelta(seconds=6), old),
+        "written-late": ("succeeded", old, t + timedelta(seconds=7)),
+        "no-run": (None, None, t + timedelta(seconds=8)),
+        "old-run": ("succeeded", old, old),
+        "old-paused": ("paused", old, old),
+        "no-end": ("cancelled", None, old),
+        "still-running": ("running", None, t + timedelta(seconds=9)),
+        "old-no-run": (None, None, old),
+    }
+    async with session_factory()() as session:
+        session.add(TaskRow(id="t", school_id="s", membership_id="m"))
+        for name, (status, ended, created) in rows.items():
+            if status:
+                session.add(RunRow(id=name, task_id="t", status=status, ended_at=ended, created_at=old))
+            session.add(UsageEventRow(id=name, idempotency_key=name, school_id="s", membership_id="m",
+                kind="llm", run_id=name if status else None, created_at=created))
+        await session.commit()
+
+    statements = []
+    def capture(_conn, _cursor, sql, params, _context, _many):
+        statements.append((sql, params))
+    engine = dbmod._engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        async with session_factory()() as session:
+            page = await export_usage_events(session, **{
+                "since": {"since": t.isoformat()},
+                "after_id": {"after_id": "anchor"},
+                "both": {"since": t.isoformat(), "after_id": "anchor"},
+            }[cursor])
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    expected = ["ended-late", "paused-late", "written-late", "no-run"]
+    assert [e["id"] for e in page["events"]] == (["anchor"] if cursor == "since" else []) + expected
+
+    plan = []
+    async with dbmod._engine.connect() as conn:
+        for sql, params in statements:
+            plan += [r[3] for r in await conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+    assert not any(step.startswith(("SCAN usage_events", "SCAN runs")) for step in plan), plan
+    assert any("ix_usage_events_created_at (created_at>?)" in step for step in plan), plan
+    assert any("ix_runs_terminal_done_at (status=? AND <expr>>?)" in step for step in plan), plan
+
+
+@pytest.mark.asyncio
 async def test_review1_final_outcome_is_atomic_before_export(usage_db, monkeypatch):
     from types import SimpleNamespace
 
