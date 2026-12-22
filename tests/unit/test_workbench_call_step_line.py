@@ -28,6 +28,7 @@ from pico_orchestrator.workbench_progress import workbench_call_step_line
         ("bash", {"command": "ls -la /workspace /workspace/outputs"}, "正在执行：ls -la outputs"),
         ("web_search", {"query": "课后服务 政策"}, "正在检索：课后服务 政策"),
         ("kb_search", {"query": "观察与记录", "limit": 10}, "正在查材料：观察与记录"),
+        ("edu_query", {"id": "school.timetable"}, "正在查学校数据"),
         ("web_fetch", {"url": "https://www.moe.gov.cn/a/b.html"}, "正在阅读网页：moe.gov.cn"),
         ("generate_html_document", {"title": "家长指引", "body": "<p/>"}, "正在写网页：家长指引"),
         ("sandbox_document_open", {"filename": "教案.docx"}, "正在打开文档：教案.docx"),

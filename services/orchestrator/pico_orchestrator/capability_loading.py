@@ -67,7 +67,8 @@ PAGE_HAND_TOOLS: tuple[str, ...] = tuple(
 
 # Same gateway, not registered unless a hung skill lists them — or, for
 # propose_page_mutation, the edu page in view reported affordances (#975);
-# for the school read-only queries (edu_agent_tools), the run is the edu sidebar (#1342).
+# for the school read-only queries (edu_agent_tools), the run is the edu sidebar (#1342)
+# or a default workbench turn of a school member (#1952).
 EXTENDED_TOOLS: tuple[str, ...] = (
     "enter_workspace",
     "publish_html_page",
