@@ -15,7 +15,7 @@ check() {  # check <name> <want-rc> <got-rc> <out> <grep>
   fi
 }
 take() {  # run in a child shell like the impl does
-  PICO_EDU_ACCEPT_LOCK="$1" PICO_EDU_ACCEPT_LOCK_WAIT_MIN="${2:-90}" PICO_DEPLOY_SHA=abc \
+  PICO_EDU_ACCEPT_LOCK="$1" PICO_DEPLOY_SHA=abc \
     bash -c ". '$ROOT/scripts/edu-accept-lock.sh'; edu_accept_lock_take; rc=\$?; [ \$rc -eq 0 ] && flock -n 8 && echo HELD8; exit \$rc" 2>&1
 }
 
@@ -28,7 +28,7 @@ grep -q " pico-deploy abc$" "$L.owner" && echo "ok   owner pico-deploy" || { ech
 echo "x ship-queue sha" >"$L.owner"
 flock "$L" sleep 3 >/dev/null 2>&1 & sleep 0.3
 t0=$SECONDS; out="$(take "$L")"; rc=$?
-check "busy → waits, then held" 0 $rc "$out" "waiting up to"
+check "busy → waits 10 minutes at most, then held" 0 $rc "$out" "waiting up to 10m"
 [ $((SECONDS - t0)) -ge 2 ] && echo "ok   waited for holder" || { echo "FAIL did not wait"; fail=1; }
 
 # edu-core lets new checks in on shared locks and only holds them back for a waiter it
