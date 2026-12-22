@@ -502,6 +502,13 @@ def gemini_thinking_wire(effort: str | None) -> dict[str, object]:
     return {"extra_body": {"google": {"thinking_config": {"thinking_level": level}}}}
 
 
+def gemini_sent_level(model: str, effort: str | None) -> str:
+    """The thinking_level a Gemini chat call leaves with; "" when the effort is unknown."""
+    level = _GEMINI_THINKING_LEVEL.get(str(effort or "").strip().lower(), "")
+    minimal_ok = model.strip().lower().startswith(("gemini-3.5-flash", "gemini-3-flash"))
+    return "low" if level == "minimal" and not minimal_ok else level
+
+
 def should_circuit_break(
     *,
     tool_exec_count: int,

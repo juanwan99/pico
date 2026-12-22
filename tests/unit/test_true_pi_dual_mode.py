@@ -444,6 +444,7 @@ async def test_request_thinking_runtime_wire(
     caps = _caps_with_request_thinking(
         RunCaps(thinking_on=deep, backend_model=model, edu_sidebar=entry == "sidebar"),
         _thinking_override(body.reasoning_effort),
+        body.reasoning_effort,
     )
     caps = _caps_with_sidebar(
         caps, edu_sidebar=entry != "workbench", box_turn=entry == "sidebar_box",
@@ -456,6 +457,7 @@ async def test_request_thinking_runtime_wire(
         fake = FakeTransport(scripted=[{"type": "agent_start"}, {"type": "agent_end"}],
                              assistant_text="正常回答")
         fake.prepare_agent_home = real.prepare_agent_home
+        fake.sent_thinking_level = real.sent_thinking_level
         return fake
 
     cfg = ProviderConfig(name="deepseek", api_key="test-only",
@@ -466,8 +468,11 @@ async def test_request_thinking_runtime_wire(
     monkeypatch.setattr(runtime, "persist_memory_dir", lambda **kw: None)
     monkeypatch.setattr(runtime, "want_plan_mode_extension", lambda **kw: False)
 
-    async def emit(_kind: str, _payload: dict[str, Any]) -> None:
-        pass
+    receipts: list[Any] = []
+
+    async def emit(kind: str, payload: dict[str, Any]) -> None:
+        if kind == "run.model":
+            receipts.append(payload["thinking_level"])
 
     result = await runtime._run_true_pi_once(
         prompt="普通请求", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
@@ -480,7 +485,9 @@ async def test_request_thinking_runtime_wire(
     if entry == "sidebar":
         thinking_on = False
     level = "off" if effort in {"none", "off"} else "high" if thinking_on else "low"
-    # Full argv snapshot: no field / named levels must remain byte-for-byte stable.
+    if effort in {"low", "medium", "high"} and model.startswith("gemini"):
+        level = effort  # edu-core#11560: a named level is Gemini's level, the sidebar's too
+    # Full argv snapshot: no field / GPT / DeepSeek must remain byte-for-byte stable.
     assert transport.spawn_command() == [
         "pi", "--mode", "rpc", "--no-builtin-tools", "--no-context-files",
         "--no-extensions", "--session-dir", str(tmp_path), "--provider", "openai",
@@ -491,14 +498,15 @@ async def test_request_thinking_runtime_wire(
     model_entry = block["models"][0]
     if model.startswith("gpt"):
         assert block["api"] == "openai-responses"
-        assert model_entry["thinkingLevelMap"][level] == (
+        assert receipts == [model_entry["thinkingLevelMap"][level]] == [
             "none" if level == "off" else "medium"
-        )
+        ]
     elif model.startswith("gemini"):
         assert block["api"] == "openai-completions"
         effort_wire = model_entry["thinkingLevelMap"][level]
         payload = json.dumps({"model": model, "reasoning_effort": effort_wire}).encode()
         upstream = json.loads(gemini_thinking_body("chat/completions", payload))
+        assert receipts == [upstream["extra_body"]["google"]["thinking_config"]["thinking_level"]]
         minimal_supported = model.lower().startswith(("gemini-3.5-flash", "gemini-3-flash"))
         assert upstream == {
             "model": model, "reasoning_effort": "none" if level == "off" else level,
@@ -511,6 +519,7 @@ async def test_request_thinking_runtime_wire(
         # off is deliberately absent from its enabled-level map.
         assert model_entry["compat"]["thinkingFormat"] == "deepseek"
         assert "off" not in model_entry["thinkingLevelMap"]
+        assert receipts == [level]
         assert model_entry["thinkingLevelMap"] == {
             "minimal": "low", "low": "low", "medium": "high",
             "high": "high", "xhigh": "max",

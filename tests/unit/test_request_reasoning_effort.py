@@ -59,9 +59,9 @@ def test_pi_caps_honor_request_and_sidebar_still_wins() -> None:
     assert _caps_with_request_thinking(fast, None) is fast
     assert _caps_with_request_thinking(deep, False).thinking_on is False
     assert _caps_with_request_thinking(fast, True).thinking_on is True
-    # A sidebar turn only paints content: a request "medium" cannot turn it on.
-    rail = _caps_with_sidebar_thinking(_caps_with_request_thinking(fast, True), edu_sidebar=True)
-    assert rail.thinking_on is False
+    # A sidebar turn stays on the fast lane but keeps the level it named (edu-core#11560).
+    rail = _caps_with_sidebar_thinking(_caps_with_request_thinking(fast, True, "Medium"), edu_sidebar=True)
+    assert (rail.thinking_on, rail.thinking_level) == (False, "medium")
 
 
 def test_fast_lane_thinks_low_on_both_wires() -> None:
@@ -257,5 +257,6 @@ async def test_request_effort_reaches_pi_in_both_api_modes(
     assert caps.thinking_override is (
         False if effort in {"none", "off"} else None if trial or effort is None else True
     )
+    assert caps.thinking_level == (effort if caps.thinking_override else "")
     if trial:
         assert caps.backend_model == "gpt-5.6-sol"

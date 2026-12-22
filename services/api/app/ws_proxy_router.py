@@ -27,7 +27,7 @@ import httpx
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 from pico_orchestrator import upstream
-from pico_orchestrator.provider import gemini_thinking_wire, is_gemini_model
+from pico_orchestrator.provider import gemini_sent_level, is_gemini_model
 from pico_orchestrator.true_pi.runner import proxy_entry, runner_token
 
 from app.loopback import request_on_loopback_socket
@@ -479,11 +479,6 @@ def is_llm_pass(target: str) -> bool:
     return "/internal/llm-pass/" in target
 
 
-def _gemini_supports_minimal(model: str) -> bool:
-    normalized = model.strip().lower()
-    return normalized.startswith(("gemini-3.5-flash", "gemini-3-flash"))
-
-
 def gemini_thinking_body(path: str, body: bytes) -> bytes:
     """Pi's ``reasoning_effort`` on a Gemini chat call, also as the level New API forwards.
 
@@ -503,14 +498,10 @@ def gemini_thinking_body(path: str, body: bytes) -> bytes:
     google = (extra.get("google") or {}) if isinstance(extra, dict) else None
     if not isinstance(google, dict) or "thinking_config" in google:
         return body
-    wire = gemini_thinking_wire(payload.get("reasoning_effort"))
-    if not wire:
+    level = gemini_sent_level(str(payload.get("model") or ""), payload.get("reasoning_effort"))
+    if not level:
         return body
-    config = wire["extra_body"]["google"]["thinking_config"]
-    if config["thinking_level"] == "minimal" and not _gemini_supports_minimal(
-        str(payload.get("model") or "")
-    ):
-        config = {"thinking_level": "low"}
+    config = {"thinking_level": level}
     payload["extra_body"] = {**extra, "google": {**google, "thinking_config": config}}
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
