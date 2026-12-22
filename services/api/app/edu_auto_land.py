@@ -3,8 +3,8 @@ drafts in the school field the conversation is bound to.
 
 Thin adapter over the existing ``membership/land`` call (app.edu_school):
 
-* The only switch is ``edu_named_bind.field_id`` — the teacher picked the
-  field in the workbench materials bar, or edu's 「去办」 handed it over.
+* The only switch is ``edu_named_bind.field_id`` — the teacher named the field
+  in the conversation (``edu_save_to_field``), or edu's 「去办」 handed it over.
   No bound field → nothing leaves Pico, one ledger line says so; Pico never
   guesses a destination.
 * Images only land when the person names them: a run's illustrations must not
@@ -19,6 +19,7 @@ Thin adapter over the existing ``membership/land`` call (app.edu_school):
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 from typing import Any
 
@@ -26,7 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.auth import Principal
-from app.db import ArtifactRow, RunRow, TaskRow, append_event
+from app.db import ArtifactRow, EventRow, RunRow, TaskRow, append_event
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +41,69 @@ AUTO_LAND_SCOPES = ["ai:read", "ai:run"]
 MAX_ARTIFACTS_PER_RUN = 20
 
 
-def _is_page(title: str, kind: str) -> bool:
-    return kind in {"html", "htm", "page"} or title.lower().endswith((".html", ".htm"))
+async def land_and_record(
+    session: AsyncSession,
+    run_id: str,
+    principal: Principal,
+    *,
+    title: str,
+    inline: str | None,
+    encoding: str | None,
+    field_id: str,
+    conversation_id: str,
+    artifact_id: str = "",
+    task_id: str = "",
+) -> dict[str, Any]:
+    """Land one file (as the ledger stores it) and write its event. The same bytes under the
+    same name go to one field once per run: saved when the teacher named it
+    (edu_save_to_field), then met again when the run ends."""
+    from app.artifact_store import decode_artifact_payload
+    from app.edu_school import land_generated_artifact
+
+    payload: dict[str, Any] = {
+        "artifact_id": artifact_id,
+        "title": title,
+        "field_id": field_id,
+        "mode": "copy",
+    }
+    try:
+        raw = decode_artifact_payload(inline, encoding)
+        payload["sha256"] = hashlib.sha256(raw).hexdigest()
+        landed_before = await session.scalars(
+            select(EventRow).where(EventRow.run_id == run_id, EventRow.type == LANDED_EVENT)
+        )
+        for row in landed_before:
+            if all(row.payload.get(key) == payload[key] for key in ("field_id", "title", "sha256")):
+                return row.payload
+        outcome = await land_generated_artifact(
+            principal,
+            title=title,
+            content=raw,
+            field_id=field_id,
+            conversation_id=conversation_id,
+            artifact_id=artifact_id,
+            task_id=task_id,
+            session=session,
+        )
+    except Exception as exc:  # one bad artifact must not stop the rest
+        logger.exception("land failed for artifact %s in run %s", artifact_id, run_id)
+        outcome = {
+            "ok": False,
+            "landed": False,
+            "code": "auto_land.error",
+            "error": str(exc)[:200],
+        }
+    landed = outcome.get("landed") is True
+    payload["landed"] = landed
+    payload["code"] = str(outcome.get("code") or ("landed" if landed else "edu.land_failed"))
+    if landed:
+        payload["edu_id"] = outcome.get("id")
+        payload["kind"] = outcome.get("kind") or ""
+        payload["zone"] = outcome.get("zone") or "draft"
+    else:
+        payload["error"] = str(outcome.get("error") or outcome.get("user_message") or "")[:300]
+    await append_event(session, run_id, LANDED_EVENT if landed else FAILED_EVENT, payload)
+    return payload
 
 
 async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[dict[str, Any]]:
@@ -51,12 +113,10 @@ async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[di
     run's terminal status is committed; it opens its own transactions so the
     edu round-trip never holds a write lock (#1135).
     """
-    from app.artifact_store import decode_artifact_payload
     from app.edu_school import (
         _BOOKKEEPING,
         _IMAGE_EXT,
         classify_land_kind,
-        land_generated_artifact,
         load_named_field_id,
     )
 
@@ -114,46 +174,20 @@ async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[di
     )
     results: list[dict[str, Any]] = []
     for artifact in candidates[:MAX_ARTIFACTS_PER_RUN]:
-        title = str(artifact.title or "").strip()
-        kind = str(artifact.kind or "").strip().lower()
-        payload: dict[str, Any] = {
-            "artifact_id": artifact.id,
-            "title": title,
-            "field_id": field_id,
-            "mode": "copy",
-        }
-        try:
-            raw = decode_artifact_payload(artifact.inline, artifact.content_encoding)
-            content: str | bytes = raw.decode("utf-8") if _is_page(title, kind) else raw
-            outcome = await land_generated_artifact(
+        results.append(
+            await land_and_record(
+                session,
+                run.id,
                 principal,
-                title=title,
-                content=content,
+                title=str(artifact.title or "").strip(),
+                inline=artifact.inline,
+                encoding=artifact.content_encoding,
                 field_id=field_id,
                 conversation_id=convo,
                 artifact_id=artifact.id,
                 task_id=str(task.id),
-                session=session,
             )
-        except Exception as exc:  # one bad artifact must not stop the rest
-            logger.exception("auto land failed for artifact %s", artifact.id)
-            outcome = {
-                "ok": False,
-                "landed": False,
-                "code": "auto_land.error",
-                "error": str(exc)[:200],
-            }
-        landed = outcome.get("landed") is True
-        payload["landed"] = landed
-        payload["code"] = str(outcome.get("code") or ("landed" if landed else "edu.land_failed"))
-        if landed:
-            payload["edu_id"] = outcome.get("id")
-            payload["kind"] = outcome.get("kind") or ""
-            payload["zone"] = outcome.get("zone") or "draft"
-        else:
-            payload["error"] = str(outcome.get("error") or outcome.get("user_message") or "")[:300]
-        await append_event(session, run.id, LANDED_EVENT if landed else FAILED_EVENT, payload)
-        results.append(payload)
+        )
     dropped = candidates[MAX_ARTIFACTS_PER_RUN:]
     if dropped:
         # Honest ledger: say which ones did not go, instead of silently stopping.

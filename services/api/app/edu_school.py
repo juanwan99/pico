@@ -71,6 +71,8 @@ _PAGE_EXT = {"html", "htm"}
 _IMAGE_EXT = {"png", "jpg", "jpeg", "gif", "webp"}
 # Same list as edu picoLand.js MATERIAL_MIME (edu-core#11553); edu still decides size and rights.
 _MATERIAL_EXT = {"docx", "doc", "xlsx", "xls", "pptx", "ppt", "pdf"} | _IMAGE_EXT
+# One file in a school field; edu refuses more, and past ~24 MB the upload never arrives.
+LAND_MAX_MB = 20
 _BOOKKEEPING = {"回复摘要", "summary", "run summary", "工具产物"}
 
 
@@ -1144,6 +1146,15 @@ async def land_generated_artifact(
         payload["body_html"] = content if isinstance(content, str) else content.decode("utf-8")
     else:
         raw = content if isinstance(content, bytes) else str(content).encode("utf-8")
+        if len(raw) > LAND_MAX_MB * 1024 * 1024:
+            too_large = f"文件太大，学校的场单份最多收 {LAND_MAX_MB}MB"
+            return {
+                "ok": False,
+                "landed": False,
+                "code": "file_too_large",
+                "error": too_large,
+                "user_message": f"{too_large}。这份还留在我的文件。",
+            }
         payload["content_b64"] = base64.b64encode(raw).decode("ascii")
     named: list[str] = []
     if session is not None:
