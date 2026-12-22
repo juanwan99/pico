@@ -2317,6 +2317,20 @@ def _workspace_handlers(
             if action == "press_key" and not body["key"]:
                 raise ToolError("tool.invalid_arguments", "key 必须是非空字符串")
 
+            async def _mask_ask(password_refs: Any) -> None:
+                if not password_refs or not run_id:
+                    return
+                from app.ask_mask import mask_ask
+
+                fields = body.get("fields") or [{"ref": body["ref"], "value": body["text"]}]
+                try:
+                    await mask_ask(
+                        run_id, [str(f["value"] or "") for f in fields if f["ref"] in password_refs]
+                    )
+                except Exception:
+                    # The page is already filled: the teacher's turn goes on.
+                    logger.exception("mask ask failed run_id=%s", run_id)
+
             async def _emit(ok: bool, extra: dict[str, Any]) -> None:
                 duration_ms = int((time.perf_counter() - started) * 1000)
                 await emit_sandbox_usage(
@@ -2340,9 +2354,11 @@ def _workspace_handlers(
                 )
                 if not isinstance(out, dict):
                     raise ToolError("sandbox.unavailable", "隔离沙箱返回异常")
+                await _mask_ask(out.pop("password_refs", None))
                 await _emit(True, {"workspace_id": out.get("workspace_id") or ws})
                 return _password_fact(out)
             except ToolError as exc:
+                await _mask_ask(exc.password_refs)
                 await _emit(False, {"error_code": exc.code})
                 if action == "file_upload" and exc.code == "sandbox.file_not_found":
                     raise await upload_file_not_found(exc, upload_artifacts, run_id) from exc

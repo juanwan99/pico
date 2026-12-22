@@ -8,6 +8,9 @@ from typing import Any, Protocol
 
 
 class ToolError(Exception):
+    # Password boxes the browser filled before it failed: ref only, never the value.
+    password_refs: tuple[str, ...] = ()
+
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code

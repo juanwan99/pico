@@ -43,7 +43,9 @@ def _raise_detail(resp: httpx.Response) -> None:
     except ValueError as exc:
         raise ToolError(code, message) from exc
     detail = body.get("detail") if isinstance(body, dict) else None
+    password_refs: list[str] = []
     if isinstance(detail, dict):
+        password_refs = detail.get("password_refs") or []
         code = str(detail.get("code") or code)
         message = str(detail.get("message") or message)
     elif isinstance(detail, str) and detail.strip():
@@ -56,7 +58,9 @@ def _raise_detail(resp: httpx.Response) -> None:
             f"{'.'.join(map(str, item['loc']))} {item['msg']}" for item in detail
         )
         message = f"隔离沙箱参数不合法：{fields}"
-    raise ToolError(code, message)
+    error = ToolError(code, message)
+    error.password_refs = tuple(password_refs)
+    raise error
 
 
 def _transport_error(exc: httpx.RequestError) -> ToolError:

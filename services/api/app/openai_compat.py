@@ -1131,12 +1131,14 @@ async def _finalize_run(
     """Return the ledger outcome, including a stop that won the terminal update."""
     from sqlalchemy import case, select, update
 
+    from app.ask_mask import mask_values, take_typed
     from app.db import ArtifactRow, ChangeProposalRow, EventRow, TaskRow, _utcnow
     from app.run_service import _allow_inflight_to_finish, _json_dict, _skill_s7_payload
 
     terminal = ("succeeded", "failed", "cancelled")
     if status not in terminal:
         raise ValueError(f"invalid terminal run status: {status}")
+    typed = take_typed(run_id)
 
     _allow_inflight_to_finish()
     factory = session_factory()
@@ -1429,6 +1431,7 @@ async def _finalize_run(
                             school_id=task_row.school_id,
                             membership_id=task_row.membership_id,
                         )
+                    payload = {k: mask_values(v, typed) for k, v in payload.items()}
                     await append_event(session, run_id, "message.final", payload, commit=False)
 
         await session.commit()

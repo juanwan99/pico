@@ -86,6 +86,7 @@ class ExternalBrowserSession:
         self._disconnected, self._needs_reread, self._waiting_reason = False, False, ""
         self._dialogs, self._typed, self.refs, self.page_token = [], [], _b.RefBook(), 0
         self._target, self._pws, self._navigating = None, [], False
+        self._password_refs: list[str] = []
         self._ctxs, self._watched, self._nav = set(), set(), {}
         self._inflight, self._bg, self._interrupt = set(), set(), asyncio.Event()
         self._open_pages()
@@ -286,6 +287,9 @@ class ExternalBrowserSession:
 
     def take_dialogs(self) -> list[str]:
         out, self._dialogs = self._dialogs, []
+        return out
+    def take_password_refs(self) -> list[str]:
+        out, self._password_refs = self._password_refs, []
         return out
     async def title(self) -> str:
         self._guard()

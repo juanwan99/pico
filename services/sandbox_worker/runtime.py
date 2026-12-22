@@ -958,6 +958,8 @@ class SandboxRuntime:
                 message += "".join(f"页面弹窗「{d}」，已点确定。" for d in extra.get("dialogs", []))
                 if page_file_meta:
                     extra.update(page_file_meta)
+                if password_refs := hands.take_password_refs():
+                    extra["password_refs"] = password_refs
                 if verb == "page_fn":
                     extra["page_result"] = page_result
                 return self._public_meta(
@@ -967,7 +969,11 @@ class SandboxRuntime:
                     **loading,
                     **extra,
                 )
+            except ToolError as exc:
+                exc.password_refs = tuple(hands.take_password_refs())
+                raise
             finally:
+                hands.take_password_refs()  # A crash must not leave them to the next page.
                 session.last_used = time.time()
 
     def _upload_payload(

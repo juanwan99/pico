@@ -768,6 +768,7 @@ async def run_to_end(
     from pico_orchestrator.capability_loading import resolve_visible_tools
     from pico_orchestrator.runtime import run_agent_runtime
 
+    from app.ask_mask import mask_values, take_typed
     from app.delivery_gate import mark_turn_writers, turn_writers
     from app.run_resume import should_defer_to_reconcile
 
@@ -824,8 +825,11 @@ async def run_to_end(
             return
         await fail_run(run_id, principal, exc)
         return
+    finally:
+        typed = take_typed(run_id)
     if result.status == "failed" and await should_defer_to_reconcile(run_id):
         return
+    result.final_text = mask_values(result.final_text, typed)
     await _finish_run(run_id, principal, result, is_mobile=is_mobile)
 
 
