@@ -24,4 +24,4 @@ Linux 在关闭 `SO_REUSEPORT` 的旧监听 socket 时，默认会丢掉握手�
 | Automation 定时任务 | 后台锁持有者启动 scheduler。旧实例先停 scheduler，再排空本进程在飞 run，最后释放锁。候选在等锁期间正常响应 HTTP。 |
 | KB reindex | 全库入口共享排队锁，保留重复增量请求的已在跑回执和重复强刷的 409。全库和会员重建还共享 Meili 写锁。索引准备和文档批次的写入都在提交与状态轮询处分开。取消时等当前提交拿到 `taskUid` 即释放锁，下一次重建沿用 Meili 的待处理任务检查。发版在旧容器退出后调用现有 reindex 入口。 |
 | 请求触发的工作 | REST、聊天、手动 automation 和 durable job 从各自收到的请求创建 run。文件投影和交付归档仍由对应请求或 run 触发。它们继续写原账本，由 SQLite 串行提交。 |
-| Pi 模型调用中的附件 | `true_pi/runtime.py` 调用 `llm_file_pass.pass_base_url()` 生成直连地址。盒内请求经 runner 进入 `ws_llm()`，再用同一地址发起进程内回环调用。这个地址优先使用 `PICO_API_BACKEND_PORT`，让旧 API 在交接期间继续从自己的内存读到附件原件。runner 送模型和工具调用也不走 18765：开活那一帧带着本实例的端口，哪个实例开的活就回哪个（#1988）。 |
+| Pi 模型调用中的附件 | `true_pi/runtime.py` 调用 `llm_file_pass.pass_base_url()` 生成直连地址。盒内请求经 runner 进入 `ws_llm()`，再用同一地址发起进程内回环调用。这个地址优先使用 `PICO_API_BACKEND_PORT`，让旧 API 在交接期间继续从自己的内存读到附件原件。runner 送模型和工具调用也不走 18765：开活那一帧带着本实例的端口，哪个实例开的活就回哪个（#1988）。发版先换 pico-api、后换 runner；要退回 #1988 之前的版本，也挑没有活在跑的时候，旧 pico-api 不带端口，新 runner 开不了活。 |
