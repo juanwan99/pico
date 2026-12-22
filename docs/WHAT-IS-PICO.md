@@ -33,14 +33,14 @@ TRUTH: 本页「是/不是/现状/目标」；代码与 DEPLOYED/TEST REPORT 可
 | 维度 | 定义 |
 |------|------|
 | **品类** | **通用 LLM**（用法对齐 Grok）+ 任务型工作台壳（对话 + 可挂载工具办事 + 产物账本）；办公与编程等复杂任务并列（业主 2026-09-30 · TRUTH-FREEZE P0e）；办事程度对标 WorkBuddy 六条；不做代码 IDE，不碰生产机宿主 shell，不自制 jail |
-| **用户** | 教师/管理者等（学校场景），先独立可试用 |
+| **用户** | 教师/管理者等（学校场景）；可从 edu-core 带票免登进工作台 |
 | **壳** | **`apps/librechat`（MIT）** 中文工作台；禁止回潮 web/nextchat/workbench；禁止拆闭源 WorkBuddy |
 | **智能** | **统一 New API**（现网聊天 = `openai-responses`，出图 = 同一网关 Gemini 渠道；见 EXPERIENCE §34；槽位名仍 `DEEPSEEK_*` / `PICO_IMAGE_GATEWAY_*`）。对外身份只叫 Pico。禁止厂牌直连再造核 |
 | **编排** | **默认真 Pi RPC**（`health.default_runtime=pi-true`）；hosted `pi_runtime` / Kimi Agent = 遗产回滚 |
 | **过程真源** | **Pico 唯一 AI 账本**：Task / Run / Event / Artifact / Change(S7)… |
 | **计量** | New API 管渠道/密钥/统计；Pico 记 `usage_events` 并派生积分；**不做钱** |
 | **控制面** | 租户/membership、工具白名单、停止、重试、技能策略、限流与安全门 |
-| **与 edu** | **Pico = AI 过程真源**；**edu = 业务数据真源**（钱/钱包/学籍）。edu 钱包只拉 Pico export，禁止另接模型第二账。真联调后置；**禁止写 edu-cloud / edu-core** |
+| **与 edu** | **Pico = AI 过程真源**；**edu = 业务数据真源**（钱/钱包/学籍）。edu 钱包只拉 Pico export，禁止另接模型第二账。本仓负责 AI 执行与用量账本，已通过委托票与 edu-core 接通（`docs/contracts/delegated-auth.md`），学校数据拿票走 edu BFF 接口。隔离只在代码归属：**禁止写 edu-cloud / edu-core** 两仓 |
 
 **用户可感知的成功：**  
 打开公网工作台 → 登录 → 下任务 → 看到过程 → 拿到产物 → 能停、能找回、失败能再试 → 状态不撒谎。
@@ -161,7 +161,7 @@ HTML 仍 generate_html_document                    ⚠️ 捷径还在；不是�
 | 日用可靠 + 交付语义 | 已收口（假绿门 / 人包 / 续改） |
 | WorkBuddy 程度（六条） | 业主 YES @ 2026-08-26 |
 | 办公计算机（隔离容器完整 Python · 删 jail） | **现行主线** #959 |
-| edu 所有 AI 入口走 Pico（清单核实 · cutover） | 待 edu 侧清单 |
+| edu AI 入口走 Pico | 已接通；入口与账别清单见 edu-core `docs/PICO.md`「AI 功能总表」 |
 | 像素终局 | 后置 |
 
 ---

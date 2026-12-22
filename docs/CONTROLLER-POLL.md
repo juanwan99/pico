@@ -4,7 +4,7 @@
 DOC: docs/CONTROLLER-POLL.md
 STATUS: ARCHIVED · 旧协作约定，仅供考古，不作派工依据
 SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
-VOID_NOTE: 总管「主动轮询 GitHub」、按「docs/EXECUTION-QUEUE.md」「docs/VALIDATION-QUEUE.md」派工及「默认 false」的旧上下文约定均作废；正文原样留作历史，不作现行协作规范。
+VOID_NOTE: 总管「主动轮询 GitHub」、按「docs/EXECUTION-QUEUE.md」「docs/VALIDATION-QUEUE.md」派工及「默认 false」的旧上下文约定均作废；正文留作历史（只更新了 7×24 退役一句），不作现行协作规范。
 ROLE: ① 总管
 ```
 
@@ -20,7 +20,7 @@ ROLE: ① 总管
 ## 节奏
 
 - **对话总管限制：** 聊天回合才醒。
-**7×24 已停：** [`docs/CONTROLLER-BOT.md`](./CONTROLLER-BOT.md) 定时空转已关；只留手动 `workflow_dispatch`。
+- **7×24 已退役：** 原脚本与手动 workflow 已随 pico#1940 删除（见 [`docs/CONTROLLER-BOT.md`](./CONTROLLER-BOT.md)）；审查与合入只走 `AGENTS.md`（`ap-review` / `ap-land`）。
 - 对话仍在时：业主一问或间隙即轮询推进  
 - 目标：被唤醒后 **立即** poll → 合/派/收口  
 - 真源仍是 GitHub，不靠聊天记忆  

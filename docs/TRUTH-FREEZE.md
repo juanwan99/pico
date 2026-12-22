@@ -50,7 +50,7 @@ RELATED: docs/HANDOFF-WB-PI.md → docs/DIRECTION-NOW.md（北极星）→ docs/
 | P2 | **不是** 网盘 / 教务 SaaS / 成绩主库 / 自托管大模型默认 / Dify 门脸终局 / 场景考卷对标 / 定向猜任务的办公机器人 |
 | P3 | 用户成功 = 公网登录 → 开放派活 → 多步过程可见 → 真产物 → 能停、能找回、同会话可改 → 状态诚实 |
 | P4 | 壳 = **`apps/librechat`（MIT）**；禁止回潮 web/nextchat/workbench；禁止拆闭源 WorkBuddy |
-| P5 | 与 edu：Pico = **AI 过程真源**；edu-core = **业务事实真源**（钱/钱包/学籍）；对接后置；**禁止写 edu-cloud / edu-core**；**禁止 Agent 写成绩/教务库**。计量合同见 P0f / C11 / `USAGE-LEDGER.md` |
+| P5 | 与 edu：Pico = **AI 过程真源**；edu-core = **业务事实真源**（钱/钱包/学籍）；两边已接通：edu-core 签委托票、经 BFF 调 Pico，Pico 拿票走 BFF 接口，不直连 edu 库；本仓只是代码归属边界，**禁止写 edu-cloud / edu-core** 两仓；**禁止 Agent 写成绩/教务库**。计量合同见 P0f / C11 / `USAGE-LEDGER.md` |
 
 ### 1.2 架构四层
 
@@ -93,11 +93,11 @@ RELATED: docs/HANDOFF-WB-PI.md → docs/DIRECTION-NOW.md（北极星）→ docs/
 
 | # | 冻结句 |
 |---|--------|
-| W0 | **工作法**：本窗合一。GitHub Issue/PR/SHA/CI + 公网 tip = 唯一真源。发版目录只有 `/opt/pico`（只 prod-update）；ECS 的 `/home/ops/pico` 不是发版目录，禁止从它 compose/build（#1186）。卫生=对账。禁止主管/执行者日常编制、mailbox、ECS 第二账本。真源：AGENTS 文首 |
+| W0 | **工作法**：派工、审查、合入、验收只认 `AGENTS.md` 指向的正本 `TASK-POLICY.md`（旧「本窗合一」已作废）。GitHub Issue/PR/SHA/CI + 公网 tip = 唯一真源。发版目录只有 `/opt/pico`（只 prod-update）；ECS 的 `/home/ops/pico` 不是发版目录，禁止从它 compose/build（#1186）。卫生=对账。禁止主管/执行者日常编制、mailbox、ECS 第二账本 |
 | W1 | 只写 `juanwan99/pico`（产品主仓） |
 | W2 | 禁 PROXY=1；禁打印密钥 |
-| W3 | 本窗端到端（STAGE-PACKAGE）；旧窗1/2/4 与主管/执行者仅历史别名；无自动 E1 派工 |
-| W4 | CLAIM-WB / 全球产品 PASS 不代签；DEPLOYED ≠ 产品 PASS；禁假绿 CLAIM。绿档本窗对账后关卡 |
+| W3 | 每张 PR 都要独立审（`ap-review`），经 `ap-land` 合入、发版，再按正本到目标环境独立验收（`ap-accept`；快道例外见正本 §2）；旧窗1/2/4 与主管/执行者仅历史别名；无自动 E1 派工 |
+| W4 | CLAIM-WB / 全球产品 PASS 不代签；DEPLOYED ≠ 产品 PASS；禁假绿 CLAIM。验收通过才关卡 |
 | W5 | aivia-workbench = 非产品主仓；Dify/场景卷 ≠ WB 程度完成 |
 
 ### 1.6 多仓（只读认知 · 不写 edu）
@@ -105,7 +105,7 @@ RELATED: docs/HANDOFF-WB-PI.md → docs/DIRECTION-NOW.md（北极星）→ docs/
 ```text
 Pico     → 产品主仓 · AI 执行与账本 · 门脸
 aivia    → 过渡参考/水管（已降级）
-edu-core → 教育业务事实（后置）
+edu-core → 教育业务事实（已接通 · 委托票 + BFF）
 edu-cloud→ 现网服役/对账（非本仓工作区）
 ```
 

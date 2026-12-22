@@ -1,9 +1,11 @@
-# M5 API / 合同检查清单（Pico 视角）
+# M5 API / 合同检查清单（ARCHIVED · Pico 侧旧阶段适配历史）
 
 ```
 DOC: docs/M5-API-CHECKLIST.md
-STATUS: CHECKLIST
-PAIR: docs/M5-INTEGRATION-RUNBOOK.md
+STATUS: ARCHIVED · 旧 M5 适配阶段历史，仅供查阅，不作接线、授权或上线依据
+SUPERSEDED_BY: edu-core/docs/PICO.md（北极星正本与学校接口）· docs/contracts/delegated-auth.md（鉴权合同）；学校工具现物见 services/orchestrator/pico_orchestrator/edu_agent_tools.py
+VOID_NOTE: 正文未勾的方框不是待办；其中 scopes 清单（J2）、fake 默认与放量令（S4）只代表当时，均不作现行要求。
+PAIR: docs/M5-INTEGRATION-RUNBOOK.md（同为 ARCHIVED）
 ```
 
 ## JWT / principal
