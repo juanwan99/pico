@@ -217,6 +217,8 @@ class PageMutationBook:
     # Actions the open page ran this turn, or may have run (it never answered).
     ran: list[dict[str, Any]] = field(default_factory=list)
     unknown: list[dict[str, Any]] = field(default_factory=list)
+    # What the page refused, by the change asked for; doing the same change again replaces it.
+    missed: dict[str, str] = field(default_factory=dict)
 
     def _lookup(self, affordance_id: str) -> dict[str, Any] | None:
         for row in self.affordances:
@@ -497,6 +499,8 @@ class PageMutationBook:
         for action in now:
             key = action["idempotency_key"]
             row, got = rows[key], told.get(key)
+            change = json.dumps({**action, "idempotency_key": "", "summary": ""}, sort_keys=True)
+            self.missed.pop(change, None)
             row.clear()
             if got is None:
                 self.unknown.append(action)
@@ -506,6 +510,8 @@ class PageMutationBook:
             if got["done"]:
                 self.ran.append(action)
                 done += 1
+            else:
+                self.missed[change] = f"{action['summary']}（{row['text']}）"
         staged = [row for row in out["results"] if row.get("staged")]
         out["staged"] = len(staged)
         out["count"] = len(self.mutations) + len(self.proposal_actions)
@@ -522,6 +528,8 @@ class PageMutationBook:
         parts = []
         if self.ran:
             parts.append(f"左边这页已办好：{'；'.join(a['summary'] for a in self.ran)}。")
+        if self.missed:
+            parts.append(f"没做成：{'；'.join(self.missed.values())}。")
         if self.unknown:
             parts.append(f"{'；'.join(a['summary'] for a in self.unknown)}：{NO_RESULT}。")
         return "".join(parts)
