@@ -3,8 +3,9 @@
 # acceptance run (after its ship, daily full suite, manual) holds
 # ~/.edu-core/acceptance.lock and talks to Pico. Recreating pico-api mid-run
 # turned edu-core acceptance red (edu-core#4696 → #4735). So the deploy queues
-# for that lock before drain + recreate and holds it to the end (fd 7, closed
-# on exit). Not edu-core's ship.lock: edu-core ship smoke does not hit Pico.
+# for that lock before drain + recreate and holds it to the end (fd 8, closed
+# on exit). Keep it `flock -w … 8`: that is how edu-core's acceptance.sh knows a
+# deploy is waiting and stops letting new checks in ahead of it. Not edu-core's ship.lock: edu-core ship smoke does not hit Pico.
 # No retry, no skip on timeout: past the wait we stop before touching containers.
 # Host without ~/.edu-core: no-op.
 edu_accept_lock_take() {
@@ -14,10 +15,10 @@ edu_accept_lock_take() {
     echo "[pico] edu-core acceptance lock: $(dirname "$lock") absent — skip"
     return 0
   fi
-  exec 7>>"$lock"
-  if ! flock -n 7; then
+  exec 8>>"$lock"
+  if ! flock -n 8; then
     echo "[pico] edu-core acceptance running ($(cat "$lock.owner" 2>/dev/null || echo unknown)) — waiting up to ${wait_min}m"
-    if ! flock -w "$((wait_min * 60))" 7; then
+    if ! flock -w "$((wait_min * 60))" 8; then
       echo "[pico] BLOCKED: edu-core acceptance lock not free after ${wait_min}m ($lock.owner); containers untouched" >&2
       return 17
     fi
