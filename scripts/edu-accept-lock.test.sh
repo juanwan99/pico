@@ -16,13 +16,13 @@ check() {  # check <name> <want-rc> <got-rc> <out> <grep>
 }
 take() {  # run in a child shell like the impl does
   PICO_EDU_ACCEPT_LOCK="$1" PICO_EDU_ACCEPT_LOCK_WAIT_MIN="${2:-90}" PICO_DEPLOY_SHA=abc \
-    bash -c ". '$ROOT/scripts/edu-accept-lock.sh'; edu_accept_lock_take; rc=\$?; [ \$rc -eq 0 ] && flock -n 7 && echo HELD7; exit \$rc" 2>&1
+    bash -c ". '$ROOT/scripts/edu-accept-lock.sh'; edu_accept_lock_take; rc=\$?; [ \$rc -eq 0 ] && flock -n 8 && echo HELD8; exit \$rc" 2>&1
 }
 
 out="$(take "$T/none/acceptance.lock")"; check "no ~/.edu-core → skip" 0 $? "$out" "absent — skip"
 
 L="$T/acceptance.lock"
-out="$(take "$L")"; check "free lock → held" 0 $? "$out" "HELD7"
+out="$(take "$L")"; check "free lock → held" 0 $? "$out" "HELD8"
 grep -q " pico-deploy abc$" "$L.owner" && echo "ok   owner pico-deploy" || { echo "FAIL owner: $(cat "$L.owner")"; fail=1; }
 
 echo "x ship-queue sha" >"$L.owner"
@@ -30,6 +30,19 @@ flock "$L" sleep 3 >/dev/null 2>&1 & sleep 0.3
 t0=$SECONDS; out="$(take "$L")"; rc=$?
 check "busy → waits, then held" 0 $rc "$out" "waiting up to"
 [ $((SECONDS - t0)) -ge 2 ] && echo "ok   waited for holder" || { echo "FAIL did not wait"; fail=1; }
+
+# edu-core lets new checks in on shared locks and only holds them back for a waiter it
+# recognises: `flock -w … 8` with fd 8 on this lock (scripts/acceptance.sh try_turn).
+flock "$L" sleep 3 >/dev/null 2>&1 & sleep 0.3
+take "$L" >/dev/null 2>&1 & sleep 0.5
+seen=
+for proc in /proc/[0-9]*; do
+  [ "$proc/fd/8" -ef "$L" ] || continue
+  mapfile -d '' -t cmd 2>/dev/null <"$proc/cmdline" || continue
+  [ "${cmd[0]##*/} ${cmd[1]:-} ${cmd[-1]}" = "flock -w 8" ] && seen=1
+done
+[ "$seen" ] && echo "ok   edu-core sees the deploy waiting" || { echo "FAIL edu-core cannot see the deploy waiting"; fail=1; }
+wait $!
 
 flock "$L" sleep 100 >/dev/null 2>&1 & sleep 0.3
 out="$(PICO_EDU_ACCEPT_LOCK="$L" PICO_EDU_ACCEPT_LOCK_WAIT_MIN=0 bash -c ". '$ROOT/scripts/edu-accept-lock.sh'; edu_accept_lock_take || exit \$?; echo REACHED" 2>&1)"

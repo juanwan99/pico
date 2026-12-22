@@ -448,7 +448,7 @@ if [ -z "${PICO_DEPLOY_DRAIN_WAIT_S:-}" ] && [ -f .env ]; then
   PICO_DEPLOY_DRAIN_WAIT_S="$(grep -E '^PICO_DEPLOY_DRAIN_WAIT_S=[0-9]+$' .env | tail -1 | cut -d= -f2 || true)"
 fi
 DRAIN_WAIT_S="${PICO_DEPLOY_DRAIN_WAIT_S:-900}"
-# Strict lock order (fd 9 deploy -> fd 6 pico acceptance -> fd 7 edu acceptance):
+# Strict lock order (fd 9 deploy -> fd 6 pico acceptance -> fd 8 edu acceptance):
 # wait for Pico daily checks and edu-core acceptance before drain + recreate (#1886, edu-core#4735).
 . "$ROOT/scripts/edu-accept-lock.sh"
 phase_begin accept_lock
