@@ -8,7 +8,6 @@ Nothing here executes a school command.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import re
 import shutil
@@ -153,26 +152,39 @@ def _ts_page_tool_definition() -> dict[str, object]:
     ]
     (args,) = [call for call in calls if call[:2] == ["pi", json.dumps(TOOL_NAME)]]
     assert args[3].startswith("Type.Object(")
-    fields = _call_args(args[3], len("Type.Object("))[0]
+    return {"description": json.loads(args[2]), "parameters": _ts_schema(args[3])}
+
+
+def _ts_schema(expr: str) -> dict[str, object]:
+    """JSON Schema of one ``Type.X(...)`` expression, for the kinds this tool uses."""
+    kind = re.match(r"Type\.(String|Unknown|Array|Object)\(", expr)
+    assert kind, f"unexpected parameter definition: {expr}"
+    inner = _call_args(expr, kind.end())[0]
+    if kind[1] == "Unknown":
+        return {}
+    if kind[1] == "String":
+        return {"type": "string"}
+    if kind[1] == "Array":
+        return {"type": "array", "items": _ts_schema(inner)}
     properties = {}
     required = []
     # Reuse the first-turn gate's splitter for the object fields and Optional call too.
-    for field in _call_args(fields, 1):
+    for field in _call_args(inner, 1):
         if not field:
             continue
         name, value = (part.strip() for part in field.split(":", 1))
         optional = value.startswith("Type.Optional(")
         if optional:
-            (value,) = _call_args(value, len("Type.Optional("))
+            value = _call_args(value, len("Type.Optional("))[0]
         else:
             required.append(name)
-        kind = re.fullmatch(r"Type\.(String|Object)\(.*\)", value, re.DOTALL)
-        assert kind, f"unexpected parameter definition: {value}"
-        properties[name] = {"type": kind[1].lower()}
-    return {
-        "description": json.loads(args[2]),
-        "parameters": {"type": "object", "properties": properties, "required": required},
-    }
+        properties[name] = _ts_schema(value)
+    schema: dict[str, object] = {"type": "object"}
+    if properties:
+        schema["properties"] = properties
+    if required:
+        schema["required"] = required
+    return schema
 
 
 @pytest.mark.parametrize("part", ["description", "parameters"])
@@ -184,27 +196,34 @@ def test_page_mutation_tool_definitions_align(part: str) -> None:
 def test_page_mutation_openai_schema_uses_page_parameters() -> None:
     (schema,) = openai_tool_schemas(allowed_tools=[TOOL_NAME])
     function = schema["function"]
-    assert function["parameters"] == {
-        "type": "object",
-        "properties": {
-            "affordance_id": {"type": "string"},
-            "params": {"type": "object"},
-            "label": {"type": "string"},
-        },
-        "required": ["affordance_id"],
-    }
     assert function["parameters"] is page_mutations.TOOL_PARAMETERS
     assert function["description"] == TOOL_DESCRIPTION
     assert "Only ids from this page's affordances are accepted" in TOOL_DESCRIPTION
 
 
-def test_page_mutation_model_definition_is_unchanged() -> None:
-    assert hashlib.sha256(TOOL_DESCRIPTION.encode()).hexdigest() == (
-        "b7b40cf49da38afaf90e4b6bdb5dfefa6c5a0cf95e25895d36c84bfd9117228a"
-    )
-    assert hashlib.sha256(
-        json.dumps(TOOL_PARAMETERS, sort_keys=True).encode()
-    ).hexdigest() == "c6e50f7777e9b8648d095c4463c0b2790d325f8274efafc9916022f0e7105d64"
+def test_page_mutation_model_definition_takes_both_forms() -> None:
+    contract = json.loads(page_mutations._ACTIONS_SCHEMA_PATH.read_text(encoding="utf-8"))
+    action = contract["$defs"]["action"]
+    for parameters in (TOOL_PARAMETERS, _ts_page_tool_definition()["parameters"]):
+        assert "required" not in parameters
+        properties = parameters["properties"]
+        assert set(properties) == {"actions", "affordance_id", "params", "label"}
+        assert properties["affordance_id"] == {"type": "string"}
+        items = properties["actions"]["items"]
+        assert set(items["properties"]) == set(action["properties"])
+        assert items["required"] == action["required"]
+        # What the contract accepts must get past Pi's own argument check.
+        validator = Draft202012Validator(parameters)
+        for args in (
+            {"actions": [_click(), _fill(), _nav(), _add(), _table()]},
+            {"affordance_id": "nav:go", "params": {"tab": "home"}, "label": "首页"},
+        ):
+            assert validator.is_valid(args)
+        assert not validator.is_valid({"actions": [_without(_click(), "command")]})
+    assert (
+        "Only ids from this page's affordances are accepted; the teacher confirms in the "
+        "school shell and the school runs its own command. Nothing is written by this call."
+    ) in TOOL_DESCRIPTION
 
 
 def test_normalize_keeps_ids_and_dedups() -> None:
@@ -280,6 +299,24 @@ def test_direct_hand_says_no_confirm() -> None:
     assert line(out) == "已交给左边这页"
     assert line(json.dumps(plain, ensure_ascii=False)) == "已拟一条改动，等你确认"
     assert line("not json") == "已拟一条改动，等你确认"
+
+
+def test_batch_progress_line_says_direct_only_when_nothing_waits() -> None:
+    from pico_orchestrator.workbench_progress import sidebar_progress_delta
+
+    nav_go = {"id": "nav:go", "label": "去某页", "direct": True, "command": "shell.nav"}
+    jump = {**_nav(), "object": "nav:go", "params": {"tab": "school-affairs"}}
+    for actions, staged, line in (
+        ([jump], 1, "已交给左边这页"),
+        ([jump, {"bad": True}], 1, "已交给左边这页"),
+        ([jump, _click()], 2, "已拟一条改动，等你确认"),
+        ([{**jump, "object": "nav:gone"}], 0, "已拟一条改动，等你确认"),
+    ):
+        out = PageMutationBook(normalize_affordances([nav_go, *ACTION_HANDS])).propose({"actions": actions})
+        assert out["staged"] == staged
+        for result in (out, json.dumps(out, ensure_ascii=False)):
+            payload = {"tool": TOOL_NAME, "ok": True, "result": result}
+            assert sidebar_progress_delta("tool.result", payload) == line
 
 
 def test_required_params_sent_back_to_fill() -> None:

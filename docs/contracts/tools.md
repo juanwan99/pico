@@ -57,7 +57,7 @@ Tool `name` MUST match: `^[a-zA-Z][a-zA-Z0-9_]*$`
 | `pico_echo` | local | no | Smoke; echoes text + principal |
 | `fake_edu_list_classes` | edu-read shape | **yes** | Synthetic classes for token school |
 | `pico_propose_change` | local (legacy, not on true-Pi gateway) | no | Creates proposal payload (no school write) |
-| `propose_page_mutation` | local (sidebar with `affordances[]` only) | no | Stages one left-page change for the school confirm card (no school write) · §4.7 |
+| `propose_page_mutation` | local (sidebar with `affordances[]` only) | no | Stages one or more left-page changes for the school confirm card (no school write) · §4.7 |
 | `web_search` | web (gateway) | no | DeepSeek official server-side search; sources or honest 未检索 |
 | `web_fetch` | web (gateway) | no | Read one public http(s) URL → truncated text |
 
@@ -104,11 +104,18 @@ The batch action contract comes from edu-core `contracts/agent/sidebar-proposal-
 
 Step B accepts the closed parameter object `{ "actions": [...] }` alongside the legacy single-action input. Each action is validated and staged independently in request order. `proposal_call()` exposes only the newly staged batch actions.
 
-Step C1 carries them through `RunResult.proposal_call` to a top-level `pico_proposal_call` (`{ "tool", "actions" }`) in the OpenAI-compatible reply (final stop chunk when streaming), beside the existing `pico_mutations`. The key is absent when no batch action was staged. The tool definition the model sees is unchanged until step C2.
+Step C1 carries them through `RunResult.proposal_call` to a top-level `pico_proposal_call` (`{ "tool", "actions" }`) in the OpenAI-compatible reply (final stop chunk when streaming), beside the existing `pico_mutations`. The key is absent when no batch action was staged.
 
-**Arguments:** `{ "affordance_id": string, "params"?: object, "label"?: string }`  
-**Validation (Pico):** `affordance_id` must be one of this request's affordance ids; `writable: false` → `page.affordance_readonly`; unknown → `page.affordance_unknown`; no page → `page.no_affordances`. Pico does not interpret `params`.  
-**Result:** `{ "staged": true, "affordanceId", "label", "count", "note" }`; affordance marked `direct: true` (edu runs it on arrival, no confirm card — 跳页 / 制卡调版面) adds `"direct": true`, its `note` and the sidebar progress line say 「已交给左边这页」 instead of 等老师确认 (edu-core#5138).  
+Step C2 opens the batch form to the model. The tool definition (`TOOL_PARAMETERS` and `pico-gateway-tools.ts`, kept equal) declares both forms, with no top-level `required`; one call uses one form. Pi rejects a call whose items lack a required field; every other rule is checked per item by Pico.
+
+- **Jump ends the turn (edu-core#5227):** one `nav:go` jump with a `tab` and without `jump: false` ends the turn without a second model call, in either form. A batch qualifies only when that jump is its single action, and its `summary` becomes the reply line. If Pico stages nothing (`staged: 0`), the turn goes on so the model can correct it.
+- **Progress line:** 「已交给左边这页」 when every newly staged action is `direct`; otherwise 「已拟一条改动，等你确认」.
+
+**Arguments (batch, preferred):** `{ "actions": [{ "command", "object", "summary", "idempotency_key", "action"?, "rows"?, "cells"?, "params"? }] }`; `ctl.click` needs `action`, `ctl.fill` needs `cells`, `ctl.add` needs `rows`  
+**Result (batch):** `{ "staged": number, "count", "results": [{ "idempotency_key", "staged", "direct"?, "reason"? }], "note" }`  
+**Arguments (single, legacy):** `{ "affordance_id": string, "params"?: object, "label"?: string }`  
+**Validation (Pico, single):** `affordance_id` must be one of this request's affordance ids; `writable: false` → `page.affordance_readonly`; unknown → `page.affordance_unknown`; no page → `page.no_affordances`. Pico does not interpret `params`.  
+**Result (single):** `{ "staged": true, "affordanceId", "label", "count", "note" }`; affordance marked `direct: true` (edu runs it on arrival, no confirm card — 跳页 / 制卡调版面) adds `"direct": true`, its `note` and the sidebar progress line say 「已交给左边这页」 instead of 等老师确认 (edu-core#5138).  
 **Side effects:** one row in the Pico ChangeProposal ledger (`status=proposed`, payload `{domain:"page", action:"mutations", mutations[]}`) and the turn's `pico_mutations` envelope. **Nothing is written to the school.** edu shows the confirm card and runs its own command after the teacher confirms.
 
 ### 4.4 `web_search`  ★ #507 · DeepSeek official

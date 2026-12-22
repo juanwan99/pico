@@ -29,20 +29,52 @@ _ACTIONS_SCHEMA_PATH = (
 )
 
 TOOL_DESCRIPTION = (
-    "Propose one change to the school page open on the left (fill / tick / click). "
+    "Propose changes to the school page open on the left (fill / tick / click / go to a page). "
     "Only ids from this page's affordances are accepted; the teacher confirms in the "
     "school shell and the school runs its own command. Nothing is written by this call. "
-    "Args: affordance_id, params, label."
+    "Args: actions, all changes in one call: [{ command, object, summary, idempotency_key, "
+    "action?, rows?, cells?, params? }]. command is the affordance's command name; object is that "
+    "command's params.object for ctl.*, otherwise the affordance id. ctl.click needs action, "
+    "ctl.fill needs cells, ctl.add needs rows (objects); other values go in params. "
+    "idempotency_key is unique per action. The old single form affordance_id, params, label "
+    "still works; never mix the two forms in one call."
 )
 
 TOOL_PARAMETERS = {
     "type": "object",
     "properties": {
+        "actions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string"},
+                    "object": {"type": "string"},
+                    "summary": {"type": "string"},
+                    "idempotency_key": {"type": "string"},
+                    "action": {"type": "string"},
+                    "rows": {"type": "array", "items": {}},
+                    "cells": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "row": {"type": "string"},
+                                "field": {"type": "string"},
+                                "value": {},
+                            },
+                            "required": ["row", "field", "value"],
+                        },
+                    },
+                    "params": {"type": "object"},
+                },
+                "required": ["command", "object", "summary", "idempotency_key"],
+            },
+        },
         "affordance_id": {"type": "string"},
         "params": {"type": "object"},
         "label": {"type": "string"},
     },
-    "required": ["affordance_id"],
 }
 
 SIDEBAR_NO_HANDS_HINT = (
@@ -53,7 +85,7 @@ SIDEBAR_NO_HANDS_HINT = (
 
 SIDEBAR_PAGE_HANDS_HINT = (
     "左边这一页报了能力表（affordances）：人能填、能勾、能点的都在里面，带 id 和当前值（current）。"
-    "要改左页，用 propose_page_mutation 按 id 一条条提案；人确认后由学校执行，你不要当成已改。"
+    "要改左页，用 propose_page_mutation 提案：优先按 `actions` 一次提交（每项填 `command`、控件或手 `object`、`summary`、`idempotency_key` 及所需参数），也兼容单条 `affordance_id`；人确认后由学校执行，你不要当成已改。"
     "标了 direct 的手（如跳页）网页拿到就做，不出确认条，回话不要叫人点确认；但是否生效以左边页面实际结果和下一轮最新快照为准。"
     "回答当前页面状态或确认改动是否生效前，先核对本轮最新页面快照和各手 current；旧值仍在或未生效就如实说明，不要沿用上一轮对话说已改好或已删除。"
     "撤销类操作只在用户明确要求撤销或退回时单独提出，不要与填写、修改等写操作混在同一批。"
