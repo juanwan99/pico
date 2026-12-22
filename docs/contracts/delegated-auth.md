@@ -29,8 +29,10 @@ SCHEMA: packages/contracts/schemas/delegated-claims.schema.json
 | `exp` | number | yes | Unix seconds |
 | `iat` | number | yes | Unix seconds |
 | `school_id` | string | yes | Tenant id (opaque string, not numeric-only requirement) |
-| `membership_id` | string | yes | Actor membership within school |
-| `scopes` | string[] | yes | Subset of registered scopes |
+| `membership_id` | string | yes, except patrol tickets | Actor membership within school. Required on every member ticket; **forbidden** on an `ai:steward-public` ticket (§3 rule 4) |
+| `scopes` | string[] | yes | Non-empty subset of registered scopes; an unknown scope is rejected |
+| `entry` | string | yes | Feature the call came from, `<place>.<source>`: place is `workbench`, `sidebar`, `brain` or `exam`; source is lowercase letters, digits and `-` (max 40). Recorded as usage `extra.entry` |
+| `bill` | string | yes | `member`, `school` or `grading`. Must match `scopes` (§3 rule 5). `school` and `grading` both book `extra.bill_to=school` |
 | `sub` | string | recommended | Stable subject; default `${school_id}:${membership_id}` |
 | `jti` | string | optional | Unique token id for revoke/log |
 
@@ -42,7 +44,9 @@ SCHEMA: packages/contracts/schemas/delegated-claims.schema.json
 | `ai:run` | Create tasks, start/cancel runs, invoke tools |
 | `ai:confirm` | Confirm change proposals |
 | `ai:admin` | Reserved (platform); not used in school tokens Phase 1 |
-| `ai:school-run` | Additive. With `ai:run`, usage `extra.bill_to=school` (exam card / grading). Shell tickets must not include this. |
+| `ai:school-run` | Additive. School-paid run: required when `bill` is `school` or `grading`, forbidden when `bill` is `member`. edu's AI feature table decides the bill per `entry`; exam entries, school patrol entries and some sidebar entries are school-paid. |
+| `ai:exam-grading` | Additive. Exam marking lane (transcribe / score / rubric), not held by the chat rate limiter. Present if and only if `bill` is `grading`. |
+| `ai:steward-public` | The school's public steward patrol: a role, not a person. No `membership_id`; Pico books it to the school under a fixed ledger slot. Person-only routes answer 403 `auth.steward_public_denied`. |
 | `feat:kb` `feat:rerank` `feat:image` `feat:deep` `feat:office` | Teacher-chosen switches (#1042). **No `feat:*` in the token = all on.** Any `feat:*` present = allowlist; features not listed answer `feature.off` (403 / tool error). edu stores the choice; Pico only reads. |
 
 Missing `ai:run` → cannot create tasks (403 `auth.forbidden`).
@@ -58,16 +62,22 @@ Missing `ai:run` → cannot create tasks (403 `auth.forbidden`).
 1. Verify signature with configured key/JWKS for `iss`.
 2. Reject if `aud` ≠ `pico-api`.
 3. Reject if `exp` ≤ now (clock skew allowance: **60s**).
-4. Reject if `school_id` or `membership_id` empty.
-5. **Never** trust `school_id` / scopes from request body or prompt.
-6. Tool gateway re-checks `token.school_id` on every school-scoped tool.
+4. Reject if `school_id` is empty (every ticket). Then by ticket kind:
+   - **Member ticket** (no `ai:steward-public`): reject if `membership_id` is missing or empty.
+   - **School public patrol ticket** (`ai:steward-public`): reject if it carries a `membership_id`.
+5. Reject if `entry` or `bill` is missing or malformed, or if `bill` does not match `scopes`:
+   - `school` and `grading` need `ai:school-run`; `member` must not carry it.
+   - `grading` needs `ai:exam-grading`; `member` and `school` must not carry it.
+   - `ai:steward-public` can never bill `member`.
+6. **Never** trust `school_id` / scopes from request body or prompt.
+7. Tool gateway re-checks `token.school_id` on every school-scoped tool.
 
 ## 4. Reject codes
 
 | Code | HTTP | When |
 |------|------|------|
 | `auth.missing` | 401 | No `Authorization` bearer |
-| `auth.invalid` | 401 | Bad signature / malformed JWT / missing claims |
+| `auth.invalid` | 401 | Bad signature / malformed JWT / missing claims / unknown scope / `entry` or `bill` missing, malformed or not matching `scopes` |
 | `auth.expired` | 401 | `exp` passed |
 | `auth.aud_mismatch` | 401 | Wrong audience |
 | `auth.iss_unknown` | 401 | Issuer not in Pico trust set |

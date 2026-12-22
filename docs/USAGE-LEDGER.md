@@ -190,7 +190,7 @@ await record_usage_event(
 
 查询参数：`kind` · `day=YYYY-MM-DD`（北京日）· `limit` · `offset` · `membership_id`（仅 admin 且必须同校）。
 
-**入口（edu-core#5288）：** `extra.entry` = edu 票上的 `<定位>.<来源>`（定位 `workbench` / `sidebar` / `brain` / `exam`），由验票时记进本请求上下文、工具调用随 bind 带；LibreChat 代理来的记 `workbench.web`，Pico 自动任务 `workbench.automation`；没带或格式不对记 `unknown`，调用方 `extra` 写的不算。业主今日用量和 `school-month` 都带 `entries`；现网 `scripts/pico-usage-by-entry.py --hours 24` 按入口出数。
+**入口（edu-core#5288）：** `extra.entry` = edu 票上的 `<定位>.<来源>`（定位 `workbench` / `sidebar` / `brain` / `exam`），由验票时记进本请求上下文、工具调用随 bind 带；LibreChat 代理来的记 `workbench.web`，Pico 自动任务 `workbench.automation`；外部委托票缺 `entry` / `bill`、格式不对，或 `bill` 与 scopes 对不上，验票时直接 401 `auth.invalid`（`app/auth.py` `_require_entry_and_bill`），请求不执行、不入账；`unknown` 只会出现在历史行和没有委托票的内部路径。调用方 `extra` 写的不算。业主今日用量和 `school-month` 都带 `entries`；现网 `scripts/pico-usage-by-entry.py --hours 24` 按入口出数。
 
 **学校账也是老师的用量（edu-core#4350）：** 汇总和明细列出本人所有行，`bill_to=school`（学校付）、`member`（本人）分开标；只有额度门（§9）只算 `member`。日界、月界一律北京时间（Asia/Shanghai），与额度门同一天。
 
