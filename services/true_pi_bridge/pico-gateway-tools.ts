@@ -204,9 +204,18 @@ type Call = { type?: string; id?: string; name?: string; arguments?: Record<stri
 
 // No tab = not a jump yet: the gateway sends it back (page.params_required) and the
 // model fills it in the same turn — no 「这就去」 line for a call that goes nowhere (edu-core#5680).
+// Same rule for both forms: the old single call, or a batch holding only the jump.
+function jumpTarget(args: Record<string, any> | undefined): { label: unknown } | null {
+  const goes = (params: any) => params?.jump !== false && String(params?.tab ?? "").trim() !== "";
+  if (args?.affordance_id === "nav:go" && goes(args.params)) return { label: args.label };
+  if (!Array.isArray(args?.actions) || args.actions.length !== 1) return null;
+  const a = args.actions[0];
+  const nav = a?.object === "nav:go" && (!a.command || a.command === "shell.nav");
+  return nav && goes(a.params) ? { label: a.summary } : null;
+}
+
 function isJump(args: Record<string, unknown> | undefined): boolean {
-  const params = (args?.params ?? {}) as Record<string, unknown>;
-  return args?.affordance_id === "nav:go" && params.jump !== false && String(params.tab ?? "").trim() !== "";
+  return jumpTarget(args) !== null;
 }
 
 function jumpLine(label: unknown): string {
@@ -233,9 +242,12 @@ function jumpEndsTurn(pi: ExtensionAPI) {
     const jumps = calls.length > 0 && calls.every((c) => c.name === "propose_page_mutation" && isJump(c.arguments));
     const said = parts.some((part) => part.type === "text" && String((part as { text?: unknown }).text ?? "").trim());
     if (!jumps || said) return undefined;
-    return { message: { ...msg, content: [{ type: "text", text: jumpLine(calls[0].arguments?.label) }, ...parts] } as any };
+    return { message: { ...msg, content: [{ type: "text", text: jumpLine(jumpTarget(calls[0].arguments)?.label) }, ...parts] } as any };
   });
-  return (args: Record<string, unknown>) => !other && isJump(args);
+  // A batch reports a refused item as a normal result with staged: 0; the model
+  // must get another round to fix it, as it does when the single form is refused.
+  return (args: Record<string, unknown>, result: unknown) =>
+    !other && isJump(args) && (result as { staged?: unknown } | undefined)?.staged !== 0;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -303,7 +315,7 @@ export default function (pi: ExtensionAPI) {
     name: ToolName,
     description: string,
     parameters: ReturnType<typeof Type.Object>,
-    ends?: (args: Record<string, unknown>) => boolean,
+    ends?: (args: Record<string, unknown>, result: unknown) => boolean,
   ) {
     if (!visibleAllowlist().has(name)) {
       return;
@@ -330,7 +342,7 @@ export default function (pi: ExtensionAPI) {
         const result = out.ok
           ? toolResult(out.result ?? {})
           : textResult({ error: out.error, code: out.code, tool: name });
-        let terminate = out.ok && ends?.(args);
+        let terminate = out.ok && ends?.(args, out.result);
         if (batch) {
           const aborted = () => batch.settle(false);
           signal?.addEventListener("abort", aborted, { once: true });
@@ -782,10 +794,14 @@ export default function (pi: ExtensionAPI) {
   registerTool(
     pi,
     "propose_page_mutation",
-    "Propose one change to the school page open on the left (fill / tick / click). Only ids from this page's affordances are accepted; the teacher confirms in the school shell and the school runs its own command. Nothing is written by this call. Args: affordance_id, params, label.",
+    "Propose changes to the school page open on the left (fill / tick / click / go to a page). Only ids from this page's affordances are accepted; the teacher confirms in the school shell and the school runs its own command. Nothing is written by this call. Args: actions, all changes in one call: [{ command, object, summary, idempotency_key, action?, rows?, cells?, params? }]. command is the affordance's command name; object is that command's params.object for ctl.*, otherwise the affordance id. ctl.click needs action, ctl.fill needs cells, ctl.add needs rows (objects); other values go in params. idempotency_key is unique per action. The old single form affordance_id, params, label still works; never mix the two forms in one call.",
     Type.Object(
       {
-        affordance_id: Type.String(),
+        actions: Type.Optional(Type.Array(Type.Object({ command: Type.String(), object: Type.String(), summary: Type.String(), idempotency_key: Type.String(),
+          action: Type.Optional(Type.String()), rows: Type.Optional(Type.Array(Type.Unknown())),
+          cells: Type.Optional(Type.Array(Type.Object({ row: Type.String(), field: Type.String(), value: Type.Unknown() }))), params: Type.Optional(Type.Object({}, { additionalProperties: true })),
+        }))),
+        affordance_id: Type.Optional(Type.String()),
         params: Type.Optional(Type.Object({}, { additionalProperties: true })),
         label: Type.Optional(Type.String()),
       },

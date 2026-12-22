@@ -15,7 +15,8 @@ import pytest
 from test_lazy_page_hands import _HOOKS, BRIDGE, _node_strips_types
 
 # Steps: ["start"]; ["end", toolName]; ["say", content] = assistant message_end,
-# prints the content Pi keeps; ["call", toolName, args] = execute, prints terminate.
+# prints the content Pi keeps; ["call", toolName, args] = execute, prints terminate;
+# ["reply", result] = what the gateway returns from now on.
 _RUN = """
 import { register } from "node:module";
 register(process.argv[2]);
@@ -98,6 +99,7 @@ const out = [];
 for (const [kind, ...rest] of JSON.parse(process.argv[4])) {
   if (kind === "start") await fire("before_agent_start", {});
   else if (kind === "end") await fire("tool_execution_end", { toolName: rest[0], isError: false, result: {} });
+  else if (kind === "reply") gateway = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, result: rest[0] }) });
   else if (kind === "say") {
     const r = await fire("message_end", { message: { role: "assistant", content: rest[0] } });
     out.push(r ? r.message.content : null);
@@ -218,3 +220,57 @@ def test_jump_without_a_tab_is_not_a_jump(tmp_path: Path) -> None:
     # edu-core#5680：只写了 reason 的跳页会被退回补齐，不补「这就去」、不收尾
     bare = {"affordance_id": "nav:go", "label": "打开荣誉墙", "params": {"reason": "打开荣誉墙"}}
     assert _run(tmp_path, [["start"], ["say", [_call(bare)]], ["call", "propose_page_mutation", bare]]) == [None, False]
+
+
+def _batch_jump(**params: object) -> dict[str, object]:
+    return {
+        "command": "shell.nav",
+        "object": "nav:go",
+        "params": params,
+        "summary": "打开校历",
+        "idempotency_key": "k1",
+    }
+
+
+def _say_and_call(tmp_path: Path, actions: list[dict[str, object]], staged: int) -> list[object]:
+    args = {"actions": actions}
+    return _run(
+        tmp_path,
+        [
+            ["start"],
+            ["reply", {"staged": staged}],
+            ["say", [_call(args)]],
+            ["call", "propose_page_mutation", args],
+        ],
+    )
+
+
+@needs_node
+def test_a_batch_with_only_the_jump_says_one_line_and_ends(tmp_path: Path) -> None:
+    said, ends = _say_and_call(tmp_path, [_batch_jump(tab="school-affairs")], 1)
+    assert said[0] == {"type": "text", "text": "好的，这就打开校历。"}
+    assert said[1]["type"] == "toolCall"
+    assert ends is True
+
+
+@needs_node
+def test_a_refused_batch_jump_goes_back_to_the_model(tmp_path: Path) -> None:
+    # The gateway answers ok with staged: 0 when this page has no such hand.
+    assert _say_and_call(tmp_path, [_batch_jump(tab="school-affairs")], 0)[1] is False
+
+
+@needs_node
+def test_other_batches_keep_the_answer_round(tmp_path: Path) -> None:
+    fill = {
+        "command": "ctl.fill",
+        "object": "form",
+        "summary": "填写课程",
+        "idempotency_key": "k2",
+        "cells": [{"row": "1", "field": "name", "value": "数学"}],
+    }
+    for actions in (
+        [_batch_jump(tab="school-affairs", jump=False)],
+        [_batch_jump(reason="打开校历")],
+        [_batch_jump(tab="school-affairs"), fill],
+    ):
+        assert _say_and_call(tmp_path, actions, len(actions)) == [None, False]

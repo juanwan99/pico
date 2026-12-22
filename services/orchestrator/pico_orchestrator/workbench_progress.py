@@ -243,7 +243,7 @@ def sidebar_progress_delta(event_type: str, payload: dict[str, Any] | None) -> s
         result = row.get("result")
         ok = not tool_result_failed(result) if isinstance(result, dict) else True
     line = workbench_tool_result_line(name, ok=bool(ok), result=row.get("result"))
-    if ok and name == "propose_page_mutation" and _result_dict(row.get("result")).get("direct") is True:
+    if ok and name == "propose_page_mutation" and _is_direct_mutation_result(_result_dict(row.get("result"))):
         line = "已交给左边这页"
     extra = str(row.get("user_message") or "").strip()
     if extra and not ok:
@@ -262,6 +262,17 @@ def _result_dict(result: Any) -> dict[str, Any]:
             return {}
         return parsed if isinstance(parsed, dict) else {}
     return {}
+
+
+def _is_direct_mutation_result(parsed: dict[str, Any]) -> bool:
+    """True when everything this call staged runs on the page without a confirm card."""
+    if parsed.get("direct") is True:
+        return True
+    results = parsed.get("results")
+    if not isinstance(results, list) or int(parsed.get("staged") or 0) <= 0:
+        return False
+    staged = [item for item in results if isinstance(item, dict) and item.get("staged") is True]
+    return bool(staged) and all(item.get("direct") is True for item in staged)
 
 
 def workbench_tool_result_line(tool: str, *, ok: bool, result: Any = None) -> str:
