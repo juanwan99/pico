@@ -64,11 +64,12 @@ def test_every_kind_is_saved_once_with_a_link(edu) -> None:
     assert len(edu) == 7
 
 
-@pytest.mark.parametrize("bound", [False, True])
-def test_this_run_ends_as_it_began_and_the_named_field_serves_the_next(edu, bound) -> None:
+@pytest.mark.parametrize(("bound", "stopped"), [(False, False), (True, False), (False, True)])
+def test_this_run_ends_as_it_began_and_the_named_field_serves_the_next(edu, bound, stopped) -> None:
     run_id = _seed(bound=bound)[1]
     _save(run_id, "九年级数学", ["教案.docx"], make=("教案.docx", "课件.pptx"))
-    _land(run_id)
+    if not stopped:  # a stopped or overtaken run never gets to its end
+        _land(run_id)
     rest = [(FIELD, "通知.html"), (FIELD, "课件.pptx")] if bound else []
     assert [(b["field_id"], b["filename"]) for b in edu] == [(OTHER, "教案.docx"), *rest]
     _land(_seed(bound=False)[1])  # the next turn's page goes there unasked

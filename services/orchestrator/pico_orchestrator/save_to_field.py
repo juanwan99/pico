@@ -1,7 +1,7 @@
 """Save this conversation's files into a school field the teacher named (edu-core#11553).
 
-Always new drafts, as the teacher: edu decides who may write where. When the run ends the field
-stays with the conversation: files of later turns land there by themselves (app.edu_auto_land).
+Always new drafts, as the teacher: edu decides who may write where. The field stays with the
+conversation: files of later turns land there by themselves (app.edu_auto_land).
 """
 
 from __future__ import annotations
@@ -80,6 +80,7 @@ def _make_save_to_field(store: ArtifactStore) -> Any:
     async def save_to_field(principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
         from app.db import RunRow, TaskRow, session_factory
         from app.edu_auto_land import land_and_record
+        from app.edu_school import load_named_field_id, load_named_ids, remember_named_ids
 
         said = str(args.get("field") or "").strip()
         names = list(dict.fromkeys(str(n).strip() for n in args.get("filenames") or [] if str(n).strip()))
@@ -97,6 +98,8 @@ def _make_save_to_field(store: ArtifactStore) -> Any:
             run = await session.get(RunRow, run_id)
             task = await session.get(TaskRow, run.task_id)
             convo = str(task.conversation_id or "").strip()
+            owner = (task.school_id, task.membership_id, convo)
+            before = await load_named_field_id(session, *owner)
             for name in names[:MAX_FILES]:
                 stored = await _stored(store, principal, run_id, name)
                 if stored is None:
@@ -105,7 +108,7 @@ def _make_save_to_field(store: ArtifactStore) -> Any:
                     continue
                 landed = await land_and_record(
                     session, run_id, principal, **stored,
-                    field_id=field["id"], conversation_id=convo, task_id=task.id,
+                    field_id=field["id"], conversation_id=convo, task_id=task.id, field_before=before,
                 )
                 if landed["landed"]:
                     saved.append({"file": landed["saved_as"], "link": _link(field["id"], landed)})
@@ -114,6 +117,7 @@ def _make_save_to_field(store: ArtifactStore) -> Any:
             if not saved:
                 why = "；".join(f"{row['file']}：{row['reason']}" for row in not_saved)
                 raise ToolError("edu.not_saved", f"「{field['name']}」一份都没存上。{why}。文件还在「我的文件」。")
+            await remember_named_ids(session, *owner, await load_named_ids(session, *owner), field["id"])
         return {
             "field": {"id": field["id"], "name": field["name"]},
             "saved": saved,
