@@ -5,7 +5,10 @@ Thin adapter over the existing ``membership/land`` call (app.edu_school):
 
 * The only switch is ``edu_named_bind.field_id`` — the teacher picked the
   field in the workbench materials bar, or edu's 「去办」 handed it over.
-  No bound field → nothing happens; Pico never guesses a destination.
+  No bound field → nothing leaves Pico, one ledger line says so; Pico never
+  guesses a destination.
+* Images only land when the person names them: a run's illustrations must not
+  pile up in the field's drafts (edu-core#11553).
 * Copy mode: the Pico artifact stays in 「我的文件」; edu gets a grey draft.
   Publishing (green / public) stays in edu — edu refuses silent green.
 * Landing never flips the run. Each outcome is one ledger event
@@ -51,6 +54,7 @@ async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[di
     from app.artifact_store import decode_artifact_payload
     from app.edu_school import (
         _BOOKKEEPING,
+        _IMAGE_EXT,
         classify_land_kind,
         land_generated_artifact,
         load_named_field_id,
@@ -66,8 +70,6 @@ async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[di
     if not convo:
         return []
     field_id = await load_named_field_id(session, task.school_id, task.membership_id, convo)
-    if not field_id:
-        return []
     rows = (
         (
             await session.execute(
@@ -85,8 +87,21 @@ async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[di
         if str(row.title or "").strip()
         and str(row.title or "").strip() not in _BOOKKEEPING
         and classify_land_kind(str(row.title or "")) in {"page", "material"}
+        and str(row.title or "").strip().lower().rsplit(".", 1)[-1] not in _IMAGE_EXT
     ]
     if not candidates:
+        return []
+    if not field_id:
+        await append_event(
+            session,
+            run.id,
+            SKIPPED_EVENT,
+            {
+                "skipped": len(candidates),
+                "titles": [str(row.title or "")[:120] for row in candidates[:50]],
+                "reason": "没选场，没存进学校",
+            },
+        )
         return []
     principal = Principal(
         school_id=task.school_id,
