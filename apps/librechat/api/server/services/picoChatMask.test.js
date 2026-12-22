@@ -13,7 +13,6 @@ const { maskPicoChat } = require('./picoChatMask');
 const PASSWORD = 'k7"Pw9';
 const req = {
   user: { id: 'u1', eduId: 'teacher-1', eduSchoolId: 'school-1' },
-  body: { conversationId: 'conv-1' },
 };
 const messages = [
   { messageId: 'm1', text: `密码 ${PASSWORD}` },
@@ -35,7 +34,7 @@ describe('pico chat mask (edu-core#11313)', () => {
       .mockResolvedValueOnce(
         json({ title: '密码 ***', messages: [{ messageId: 'm1', text: '密码 ***' }] }),
       );
-    await maskPicoChat(req, fetchImpl);
+    await maskPicoChat(req, 'conv-1', fetchImpl);
 
     const [url, init] = fetchImpl.mock.calls[1];
     expect(url).toBe('http://127.0.0.1:18765/v1/chat/mask');
@@ -57,7 +56,7 @@ describe('pico chat mask (edu-core#11313)', () => {
 
   it('sends nothing of a chat in which nothing was typed', async () => {
     const fetchImpl = jest.fn().mockResolvedValue({ ok: true, status: 204 });
-    await maskPicoChat(req, fetchImpl);
+    await maskPicoChat(req, 'conv-1', fetchImpl);
     expect(fetchImpl.mock.calls.map((c) => c[1].body)).toEqual(['{}']);
     expect(mockModels.getMessages).not.toHaveBeenCalled();
   });
@@ -67,7 +66,7 @@ describe('pico chat mask (edu-core#11313)', () => {
       .fn()
       .mockResolvedValueOnce(json({ title: '', messages: [] }))
       .mockResolvedValueOnce({ ok: false, status: 500 });
-    await maskPicoChat(req, fetchImpl);
+    await maskPicoChat(req, 'conv-1', fetchImpl);
     expect(mockLogger.error.mock.calls).toEqual([['[picoChatMask] conv-1 not masked: HTTP 500']]);
     expect(mockModels.updateMessage).not.toHaveBeenCalled();
   });

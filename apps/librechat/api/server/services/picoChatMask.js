@@ -34,9 +34,9 @@ async function askPico(req, conversationId, copy, fetchImpl) {
   return res.status === 204 ? null : res.json();
 }
 
-/** Called when a turn is over. A failure is logged; the turn itself is already saved. */
-async function maskPicoChat(req, fetchImpl = fetch) {
-  const conversationId = conversationHeader(req.body?.conversationId);
+/** Called once a turn's messages are saved. A failure is logged; the turn stands. */
+async function maskPicoChat(req, chatId, fetchImpl = fetch) {
+  const conversationId = conversationHeader(chatId);
   if (!conversationId) {
     return;
   }

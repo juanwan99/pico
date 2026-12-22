@@ -24,6 +24,7 @@ const mockGenerationJobManager = {
 };
 
 const mockSaveMessage = jest.fn();
+const mockMaskPicoChat = jest.fn();
 
 jest.mock('@librechat/data-schemas', () => ({
   ...jest.requireActual('@librechat/data-schemas'),
@@ -38,6 +39,10 @@ jest.mock('@librechat/api', () => ({
 
 jest.mock('~/models', () => ({
   saveMessage: (...args) => mockSaveMessage(...args),
+}));
+
+jest.mock('~/server/services/picoChatMask', () => ({
+  maskPicoChat: (...args) => mockMaskPicoChat(...args),
 }));
 
 jest.mock('~/server/middleware', () => ({
@@ -294,6 +299,31 @@ describe('Agent Abort Endpoint', () => {
           expect.objectContaining({
             context: 'api/server/routes/agents/index.js - abort endpoint',
           }),
+        );
+      });
+
+      it('masks the chat after the stopped copy is saved, by the job id even for a new chat', async () => {
+        mockGenerationJobManager.getActiveJobIdsForUser.mockResolvedValue(['conv-new']);
+        mockGenerationJobManager.getJob.mockResolvedValue({
+          status: 'running',
+          metadata: { userId: 'test-user-123' },
+        });
+        mockGenerationJobManager.abortJob.mockResolvedValue({
+          success: true,
+          jobData: {
+            userMessage: { messageId: 'user-msg' },
+            responseMessageId: 'response-msg',
+            conversationId: 'conv-new',
+          },
+          content: [{ type: 'text', text: 'Partial' }],
+          text: 'Partial',
+        });
+
+        await request(app).post('/api/agents/chat/abort').send({ conversationId: 'new' });
+
+        expect(mockMaskPicoChat.mock.calls.map((call) => call[1])).toEqual(['conv-new']);
+        expect(mockSaveMessage.mock.invocationCallOrder[0]).toBeLessThan(
+          mockMaskPicoChat.mock.invocationCallOrder[0],
         );
       });
 
