@@ -416,6 +416,10 @@ if [ -f .env ] && grep -Eq '^PICO_RUNNER_TOKEN=.{24,}' .env; then
     exit 15
   fi
   phase_begin build_runner
+  # pico-sandbox-deps first and alone: pi-workspace's Dockerfile FROMs its
+  # tag by name, and `docker compose build` does not order services by
+  # that implicit Dockerfile dependency (pico#1858).
+  docker compose -f "$COMPOSE_FILE" build pico-sandbox-deps
   docker compose -f "$COMPOSE_FILE" build pi-runner pi-workspace
   phase_end build_runner
 fi

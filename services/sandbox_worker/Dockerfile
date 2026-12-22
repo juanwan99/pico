@@ -6,12 +6,20 @@
 # ttf-ubuntu-font-family (removed). Bookworm still has those packages.
 # Pin the digest too: a tag-only FROM rebuilt every pip/apt layer on each
 # deploy (#1200; same cache law as Dockerfile.pico-api.true-pi).
-FROM python:3.12-slim-bookworm@sha256:9c47360a2a0355e2da18516d0b1c2126ec22c195d2185e97347c9d98398c5bef
+#
+# Two stages (pico#1858): `deps` carries every slow layer (pip, Chromium,
+# LibreOffice, fonts, the sandbox user) and never COPYs services/, so an app
+# code edit does not change its image ID. pi_workspace's Dockerfile FROMs
+# `deps` (built and tagged separately as pico-sandbox-deps) instead of the
+# final image below, so a services/ edit no longer busts the Node + Pi +
+# pip layers there — the workspace box never uses /app/services anyway
+# (see pico#1858 card). The final stage is still pico-sandbox:v13
+# (pico-sandbox / pico-office sidecars), unchanged in content from before
+# the split.
+FROM python:3.12-slim-bookworm@sha256:9c47360a2a0355e2da18516d0b1c2126ec22c195d2185e97347c9d98398c5bef AS deps
 
 WORKDIR /app
-ARG PICO_GIT_SHA=unknown
-ENV PICO_GIT_SHA=${PICO_GIT_SHA} \
-    PYTHONDONTWRITEBYTECODE=1 \
+ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PYTHONPATH=/app/services:/app/services/orchestrator \
@@ -25,7 +33,7 @@ ENV PICO_GIT_SHA=${PICO_GIT_SHA} \
 
 RUN pip install -i https://mirrors.aliyun.com/pypi/simple/ --upgrade pip
 
-COPY requirements.txt /app/requirements.txt
+COPY --chown=65532:65532 requirements.txt /app/requirements.txt
 RUN pip install -i https://mirrors.aliyun.com/pypi/simple/ -r /app/requirements.txt \
     && pip install -i https://mirrors.aliyun.com/pypi/simple/ playwright==1.63.0
 
@@ -72,17 +80,25 @@ RUN set -eux; \
     python /tmp/mpl_cjk_defaults.py; \
     rm /tmp/mpl_cjk_defaults.py
 
-COPY services /app/services
+RUN useradd --create-home --uid 65532 --shell /usr/sbin/nologin sandbox \
+    && mkdir -p /tmp/pico-sandbox-home /tmp/pico-sandbox-profiles /var/lib/pico/teacher-disks \
+    && chown -R 65532:65532 /tmp/pico-sandbox-home /tmp/pico-sandbox-profiles /opt/ms-playwright /var/lib/pico/teacher-disks
+
+# ---- product image (pico-sandbox:v13, used by pico-sandbox / pico-office) ----
+FROM deps AS final
+
+# Runtime env only in the final stage: a changing ARG here would bust every
+# layer above on each deploy (same cache law as Dockerfile.pico-api.true-pi).
+ARG PICO_GIT_SHA=unknown
+ENV PICO_GIT_SHA=${PICO_GIT_SHA}
+
+COPY --chown=65532:65532 services /app/services
 
 # Official mermaid UMD (pin in mermaid_pin.py). No runtime CDN.
 RUN python -m sandbox_worker.fetch_mermaid --dest /opt/pico/vendor/mermaid.min.js \
     && chmod -R a+rX /opt/pico
 
 ENV PICO_MERMAID_JS_PATH=/opt/pico/vendor/mermaid.min.js
-
-RUN useradd --create-home --uid 65532 --shell /usr/sbin/nologin sandbox \
-    && mkdir -p /tmp/pico-sandbox-home /tmp/pico-sandbox-profiles /var/lib/pico/teacher-disks \
-    && chown -R 65532:65532 /app /tmp/pico-sandbox-home /tmp/pico-sandbox-profiles /opt/ms-playwright /var/lib/pico/teacher-disks
 
 USER 65532:65532
 EXPOSE 18767
