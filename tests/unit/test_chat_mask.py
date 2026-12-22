@@ -100,7 +100,10 @@ async def test_the_passwords_are_dropped_after_a_while(ledger, monkeypatch) -> N
         (f"登录，密码 {PASSWORD[:4]}…", f"登录，\n密码  {PASSWORD}，再填", "登录，密码 ***…"),
         (f"登录，密码{PASSWORD[:1]}…", f"登录，密码{PASSWORD}", "登录，密码***…"),
         (f"登录，密码 {PASSWORD}…", f"登录，密码 {PASSWORD}，再填", "登录，密码 ***…"),
+        (f"登录，密码 {PASSWORD[:4]}…", f"【附件：名单】登录，密码 {PASSWORD}，再填", "登录，密码 ***…"),
         # The same letter, but no password goes on from there.
+        (f"整理高三 {PASSWORD[:1]}…", f"整理高三 {PASSWORD[:1]}班的名单", f"整理高三 {PASSWORD[:1]}…"),
+        (f"改这一栏：{PASSWORD[:1]}…", f"改这一栏：{PASSWORD[:1]}班", f"改这一栏：{PASSWORD[:1]}…"),
         (f"整理高三{PASSWORD[:1]}…", f"整理高三{PASSWORD[:1]}班的名单", f"整理高三{PASSWORD[:1]}…"),
         (f"登录 {PASSWORD[:4]}", f"登录 {PASSWORD[:4]}", f"登录 {PASSWORD[:4]}"),
     ],
@@ -108,5 +111,5 @@ async def test_the_passwords_are_dropped_after_a_while(ledger, monkeypatch) -> N
 def test_a_password_cut_by_the_title(title: str, ask: str, clean: str) -> None:
     from app.ask_mask import mask_chat
 
-    said = [{"messageId": "m1", "text": ask}, {"messageId": "m2", "text": f"密码 {PASSWORD}"}]
+    said = [{"messageId": "m1", "text": ask}, {"messageId": "m2", "text": f"密码：{PASSWORD}"}]
     assert mask_chat(title, said, {PASSWORD})["title"] == clean

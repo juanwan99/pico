@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Iterable
 from typing import Any
 
@@ -46,16 +47,21 @@ def typed_in_chat(chat: tuple[str, str, str]) -> set[str]:
     return {v for key, values in _chats.values() if key == chat for v in values}
 
 
+def _words(text: str) -> str:
+    """What a title is cut from: no 【…】 markers; spaces are not compared."""
+    return "".join(re.sub(r"【[^】]+】", "", text).split())
+
+
 def _mask_title(title: str, messages: list[dict[str, Any]], values: set[str]) -> str:
     """The workbench cuts the first message into a title: a password cut there is only half.
-    It is one only if a message goes on with the rest."""
+    It is one only if a message says the whole title and goes on with the rest."""
     cut = title.removesuffix("…")
-    asks = [" ".join((m.get("text") or "").split()) for m in messages] if cut != title else []
+    asks = [_words(m.get("text") or "") for m in messages] if cut != title else []
     halves = (
         v[:n]
         for v in values
         for n in range(1, len(v))
-        if cut.endswith(v[:n]) and any(cut[-n - 1 :].lstrip() + v[n:] in ask for ask in asks)
+        if cut.endswith(v[:n]) and any(_words(cut + v[n:]) in ask for ask in asks)
     )
     half = max(halves, key=len, default="")
     if not half:
