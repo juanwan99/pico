@@ -119,7 +119,8 @@ function toolResult(payload: unknown) {
   return {
     content: [
       { type: "text" as const, text: JSON.stringify(rest, null, 0) },
-      { type: "image" as const, data: png, mimeType: "image/png" },
+      // A page's own render may come back as JPEG (edu-core#11560): "/9j/" is its base64 magic.
+      { type: "image" as const, data: png, mimeType: png.startsWith("/9j/") ? "image/jpeg" : "image/png" },
     ],
     details: rest,
   };

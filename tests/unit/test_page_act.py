@@ -71,13 +71,16 @@ async def test_failed_change_can_be_retried_but_a_done_one_is_not_repeated() -> 
     args = {"actions": [_action(params={"delta": 1})]}
     failed = await book.act(args, run_id="r1", emit=_page({"size": (False, "没变")}, sent))
     assert failed["results"][0] == {"idempotency_key": "k1", "done": False, "text": "没变"}
+    assert book.ran_text() == "没做成：做 k1（没变）。"
     assert (await book.act(args, run_id="r1", emit=_page({"size": (True, "")}, sent)))["results"][0]["done"]
     again = await book.act(args, run_id="r1", emit=_page(None, sent))
     assert again["staged"] == 0 and "不重复做" in again["results"][0]["reason"]
-    # 换了内容就是另一处改动，同一个键也照做
+    assert book.ran_text() == "左边这页已办好：做 k1。"
+    # 换了内容就是另一处改动，同一个键也照做；前一处没成的不会被后一处做成的盖掉
+    await book.act({"actions": [_action(params={"delta": 9})]}, run_id="r1", emit=_page({"size": (False, "已是上限")}, sent))
     other = {"actions": [_action(params={"delta": 2})]}
     assert (await book.act(other, run_id="r1", emit=_page({"size": (True, "")}, sent)))["results"][0]["done"]
-    assert book.ran_text() == "左边这页已办好：做 k1；做 k1。"
+    assert book.ran_text() == "左边这页已办好：做 k1；做 k1。没做成：做 k1（已是上限）。"
 
 
 async def test_silent_page_is_unknown_not_done(monkeypatch) -> None:
