@@ -3381,9 +3381,10 @@ async def chat_completions(
                     )
                     if getattr(result, "status", None) == "cancelled":
                         break
-                    native_mutations = getattr(result, "page_mutations", None)
-                    native_proposal_call = getattr(result, "proposal_call", None)
                     failed = getattr(result, "status", None) == "failed"
+                    if not failed:
+                        native_mutations = getattr(result, "page_mutations", None)
+                        native_proposal_call = getattr(result, "proposal_call", None)
                     code = getattr(result, "code", None)
                     failure_extra = (
                         _pico_error_extra(
@@ -3406,7 +3407,11 @@ async def chat_completions(
                             )
                         if not text:
                             text = getattr(result, "error", None) or ""
-                        if not str(text).strip() and not native_proposal_call:
+                        if (
+                            not str(text).strip()
+                            and not native_mutations
+                            and not native_proposal_call
+                        ):
                             text = user_message_for_error(
                                 EMPTY_RESPONSE_ERROR,
                                 code="pi.empty_response",

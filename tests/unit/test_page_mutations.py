@@ -681,6 +681,81 @@ async def test_true_pi_result_carries_proposal_call(monkeypatch, calls, count) -
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "calls,expect_ok",
+    [
+        ([{"actions": [_click()]}], True),
+        ([{"affordance_id": "nav:home"}], True),
+        ([], False),
+    ],
+    ids=["batch-empty-text", "legacy-empty-text", "nothing-empty-text"],
+)
+async def test_true_pi_proposal_only_without_writes_or_text(
+    monkeypatch, calls, expect_ok
+) -> None:
+    from pico_orchestrator.true_pi.client import FakeTransport
+    from pico_orchestrator.true_pi.runtime import run_true_pi_agent
+
+    book = _action_book()
+    for args in calls:
+        book.propose(args)
+    monkeypatch.setattr(page_mutations, "PageMutationBook", lambda *_a, **_k: book)
+    events: list[tuple[str, dict]] = []
+
+    async def emit(kind: str, payload: dict) -> None:
+        events.append((kind, payload))
+
+    turn_content = (
+        [{"type": "toolCall", "id": "p1", "name": TOOL_NAME, "arguments": calls[0]}]
+        if calls
+        else [{"type": "toolCall", "id": "r1", "name": "workspace_read_file", "arguments": {}}]
+    )
+    scripted = [
+        {"type": "agent_start"},
+        {"type": "turn_start"},
+        *(
+            [
+                {
+                    "type": "tool_execution_start",
+                    "toolName": TOOL_NAME,
+                    "toolCallId": "p1",
+                    "args": calls[0],
+                },
+                {
+                    "type": "tool_execution_end",
+                    "toolName": TOOL_NAME,
+                    "toolCallId": "p1",
+                    "isError": False,
+                    "result": {"content": [{"type": "text", "text": '{"staged":1}'}]},
+                },
+            ]
+            if calls
+            else []
+        ),
+        {"type": "turn_end", "toolResults": [], "message": {"role": "assistant", "content": turn_content}},
+        {"type": "agent_end", "willRetry": False, "messages": []},
+    ]
+    result = await run_true_pi_agent(
+        prompt="提交课程",
+        principal=_P(),
+        emit=emit,
+        is_cancelled=_no,
+        caps=RunCaps(max_seconds=30, max_steps=8, page_affordances=book.affordances),
+        transport=FakeTransport(scripted=scripted, assistant_text=""),
+        run_id="pm-empty",
+    )
+    if expect_ok:
+        assert result.status == "succeeded"
+        assert result.final_text == ""
+        assert result.proposal_call == book.proposal_call()
+        assert result.page_mutations == book.mutations
+        assert [p["count"] for k, p in events if k == "page.mutations"] == [1]
+    else:
+        assert result.status == "failed" and result.code == "pi.empty_response"
+        assert result.proposal_call is None
+
+
+@pytest.mark.asyncio
 async def test_true_pi_run_widens_hands_only_with_a_page() -> None:
     from pico_orchestrator.true_pi.client import FakeTransport, scripted_open_domain_success
     from pico_orchestrator.true_pi.runtime import run_true_pi_agent

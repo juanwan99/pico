@@ -2387,7 +2387,10 @@ async def _run_true_pi_once(
         final_text = _result(
             "succeeded", state, unanswered_asks=unanswered_asks, principal=principal,
         ).final_text
-        if not (final_text or "").strip() and writes <= 0:
+        has_page_proposals = page_book is not None and bool(
+            page_book.mutations or page_book.proposal_actions
+        )
+        if not (final_text or "").strip() and writes <= 0 and not has_page_proposals:
             return await _failed(
                 emit,
                 code="pi.empty_response",
@@ -2405,7 +2408,7 @@ async def _run_true_pi_once(
                 payload["ledger_only"] = True
                 await _emit_unanswered_ask_note(emit, unanswered_asks, principal, tag)
             await emit("message.delta", payload)
-        if page_book is not None and (page_book.mutations or page_book.proposal_actions):
+        if has_page_proposals:
             await emit(
                 "page.mutations",
                 {
