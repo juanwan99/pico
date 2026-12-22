@@ -834,7 +834,7 @@ export default function (pi: ExtensionAPI) {
   registerTool(
     pi,
     "edu_save_to_field",
-    "Save files of this conversation into a school field (场) the teacher named, as drafts there. Only when the teacher asks to put files into a field. Every save adds a new draft: nothing is published and files already in the field stay as they are. The result lists the files saved (with links) and the ones not saved with the reason: tell the teacher exactly that. When the name matches several fields or none, the error lists them: ask which one, never pick. Later turns of this conversation then save their files to that field by themselves. Args: field (the name as the teacher said it or an id), filenames (names with extension; up to 20).",
+    "Save files of this conversation into a school field (场) the teacher named, as drafts there. Only when the teacher asks to put files into a field. Every save adds a new draft: nothing is published and files already there stay as they are (a taken name gets a number). The result lists the files saved (with links) and the ones not saved with the reason: tell the teacher exactly that. When the name matches several fields or none, the error lists them: ask which one, never pick. Files of later turns then go to that field by themselves. Args: field (the name as the teacher said it or an id), filenames (names with extension; up to 20).",
     Type.Object({
       field: Type.String(),
       filenames: Type.Array(Type.String()),

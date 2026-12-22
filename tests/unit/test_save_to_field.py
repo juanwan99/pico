@@ -1,5 +1,4 @@
-"""#1979: 「存到初二数学组」 — files of this conversation go to the field the teacher named,
-as drafts, and every file's outcome is told."""
+"""#1979: 「存到初二数学组」 — files go to the field the teacher named, as drafts; each outcome is told."""
 
 from __future__ import annotations
 
@@ -12,7 +11,8 @@ from pico_orchestrator.gateway import ToolError
 from pico_orchestrator.save_to_field import _make_save_to_field, match_field
 from test_edu_auto_land import EDU_ID, FIELD, _events, _land, _seed, client  # noqa: F401
 
-NAMES = {FIELD: "八年级数学备课组", "f-9": "九年级数学备课组", "f-me": "个人工作台"}
+OTHER = FIELD.replace("a", "9")
+NAMES = {FIELD: "八年级数学备课组", OTHER: "九年级数学备课组", "f-me": "个人工作台"}
 
 
 @pytest.fixture()
@@ -49,22 +49,30 @@ def _save(run_id: str, field: str, filenames: list[str], *, make: tuple[str, ...
     return asyncio.run(_go())
 
 
-def test_every_kind_is_saved_with_a_link_and_the_field_stays(edu) -> None:
+def test_every_kind_is_saved_once_with_a_link(edu) -> None:
     _, run_id = _seed(bound=False)
     made = ("教案.docx", "名单.xlsx", "课件.pptx", "讲义.pdf", "照片.jpg", "图.png")
     out = _save(run_id, "八年级数学", [*made, "通知.html"], make=made)
-    assert out["field"] == {"id": FIELD, "name": "八年级数学备课组"}
     kept = [*made[:3], "讲义（2）.pdf", *made[4:], "通知.html"]
     assert [row["file"] for row in out["saved"]] == kept and out["not_saved"] == []
     assert out["saved"][0]["link"] == f"https://edu.example/app?tab=fields&id={FIELD}&mode=work&material={EDU_ID}"
     assert out["saved"][-1]["link"].endswith(f"&display_page={EDU_ID}")
     assert [base64.b64decode(b["content_b64"]).decode() for b in edu[:-1]] == list(made)
-    assert all(b["field_id"] == FIELD and "item_id" not in b for b in edu)
+    assert all(b["field_id"] == FIELD == out["field"]["id"] and "item_id" not in b for b in edu)
     _save(run_id, FIELD, ["通知.html"])  # asked again, then the run ends: nothing goes twice
     _land(run_id)
     assert len(edu) == 7
-    _land(_seed(bound=False)[1])  # the next turn's page goes to the same field unasked
-    assert len(edu) == 8 and edu[-1]["field_id"] == FIELD
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_this_run_ends_as_it_began_and_the_named_field_serves_the_next(edu, bound) -> None:
+    run_id = _seed(bound=bound)[1]
+    _save(run_id, "九年级数学", ["教案.docx"], make=("教案.docx", "课件.pptx"))
+    _land(run_id)
+    rest = [(FIELD, "通知.html"), (FIELD, "课件.pptx")] if bound else []
+    assert [(b["field_id"], b["filename"]) for b in edu] == [(OTHER, "教案.docx"), *rest]
+    _land(_seed(bound=False)[1])  # the next turn's page goes there unasked
+    assert (edu[-1]["field_id"], edu[-1]["filename"]) == (OTHER, "通知.html")
 
 
 def test_a_file_still_in_the_box_is_saved(edu, monkeypatch) -> None:
@@ -90,14 +98,11 @@ def test_a_file_still_in_the_box_is_saved(edu, monkeypatch) -> None:
     ],
 )
 def test_unclear_asks_save_nothing_and_list_what_there_is(edu, said, files, code, told) -> None:
-    _, run_id = _seed(bound=False)
+    run_id = _seed(bound=False)[1]
     with pytest.raises(ToolError) as err:
         _save(run_id, said, files)
     assert err.value.code == code and told in err.value.message
     assert edu == [] and _events(run_id) == []
-
-
-def test_nothing_made_yet_is_said_plainly(edu) -> None:
     with pytest.raises(ToolError, match="还没有做好的文件"):
         _save(_seed(bound=False, convo="c-other")[1], FIELD, [], convo="c-empty")
 

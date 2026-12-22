@@ -119,10 +119,12 @@ async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[di
         _IMAGE_EXT,
         classify_land_kind,
         load_named_field_id,
+        load_named_ids,
+        remember_named_ids,
     )
 
     run = await session.get(RunRow, run_id)
-    if run is None or run.status != "succeeded":
+    if run is None:
         return []
     task = await session.get(TaskRow, run.task_id)
     if task is None:
@@ -130,7 +132,16 @@ async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[di
     convo = str(task.conversation_id or "").strip()
     if not convo:
         return []
-    field_id = await load_named_field_id(session, task.school_id, task.membership_id, convo)
+    owner = (task.school_id, task.membership_id, convo)
+    field_id = await load_named_field_id(session, *owner)
+    landed = select(EventRow).where(EventRow.run_id == run_id, EventRow.type == LANDED_EVENT)
+    named = [row.payload for row in await session.scalars(landed.order_by(EventRow.seq))]
+    if named:  # saved by name: that field is for the turns to come, this run ends as it began
+        read_ids = await load_named_ids(session, *owner)
+        await remember_named_ids(session, *owner, read_ids, named[-1]["field_id"])
+    if run.status != "succeeded":
+        return []
+    done = {(row["title"], row["sha256"]) for row in named}
     rows = (
         (
             await session.execute(
@@ -149,6 +160,7 @@ async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[di
         and str(row.title or "").strip() not in _BOOKKEEPING
         and classify_land_kind(str(row.title or "")) in {"page", "material"}
         and str(row.title or "").strip().lower().rsplit(".", 1)[-1] not in _IMAGE_EXT
+        and (str(row.title or "").strip(), row.content_sha256) not in done
     ]
     if not candidates:
         return []
