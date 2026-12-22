@@ -61,6 +61,20 @@ field, present even when empty:
 
 edu must: show the confirm card from `pico_mutations`, run its own commands after confirm, and **not** take `content` prose as instructions.
 
+## 3c. Page actions during the turn (edu-core#11560)
+
+Hands marked `receipt: true` run on the open page while the turn is still going. The stream carries a top-level
+
+```json
+{ "pico_page_action": { "run_id": "…", "action_id": "…", "actions": [{ "command": "…", "object": "…", "summary": "…", "idempotency_key": "…", "params": {} }] } }
+```
+
+with the same action shape as `pico_proposal_call`. edu checks and stamps the actions as usual, runs them, and answers as the same teacher within 45 s:
+
+`POST /v1/runs/{run_id}/page-result` `{ "action_id", "results": [{ "idempotency_key", "done": bool, "text"?: ≤4000 }], "image_png_base64"?: ≤4,000,000 chars }`
+
+One result per action, refused ones included (`done: false` and why). `404` not this teacher's run; `409` nobody is waiting any more. These actions never appear in the final `pico_mutations` / `pico_proposal_call`. Requests that do not stream must not mark `receipt`.
+
 ## 3b. Stream status fields
 
 Failure metadata is carried on the SSE chunk that contains the existing human

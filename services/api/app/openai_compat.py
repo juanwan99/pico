@@ -3007,6 +3007,8 @@ async def chat_completions(
                     }.get(event_type, "")
                 if text:
                     await q.put(("status", f"{text}\n"))
+            elif event_type == "page.action":
+                await q.put(("page_action", {"run_id": run_id, **payload}))
             elif event_type == "plan.progress":
                 from pico_orchestrator.human_package import public_progress_delta
 
@@ -3345,6 +3347,10 @@ async def chat_completions(
                     # Box turn work line (edu-core#5685): top-level, never `content`.
                     last_wire = time.monotonic()
                     yield chunk({}, extra={"pico_progress": str(payload)})
+                elif kind == "page_action":
+                    # The open page runs these now and answers page-result (edu-core#11560).
+                    last_wire = time.monotonic()
+                    yield chunk({}, extra={"pico_page_action": payload})
                 elif kind == "think":
                     # Official Pi thinking_delta → OpenAI reasoning_content.
                     # Must not become the product bubble (`content`).
