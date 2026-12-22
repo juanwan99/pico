@@ -87,6 +87,27 @@ def write_file(ws: Path, rel: PurePosixPath, data: bytes) -> None:
         os.close(dfd)
 
 
+def replace_file(ws: Path, rel: PurePosixPath, data: bytes) -> None:
+    """Swap a regular file's bytes in one step, keeping its owner and mode."""
+    dfd = open_chain(ws, tuple(rel.parts[:-1]), create=False)
+    name, tmp = rel.parts[-1], f"{rel.parts[-1]}.tmp"
+    try:
+        old, st = _open_regular(name, dfd)
+        os.close(old)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=dfd)
+        fd = os.open(
+            tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=dfd
+        )
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            os.fchown(fh.fileno(), st.st_uid, st.st_gid)
+            os.fchmod(fh.fileno(), stat.S_IMODE(st.st_mode))
+        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
 def _open_regular(name: str, dir_fd: int) -> tuple[int, os.stat_result]:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
     st = os.fstat(fd)

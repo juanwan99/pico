@@ -55,6 +55,7 @@ from pi_runner.policy import (
     validate_run_id,
     write_resolv_conf,
 )
+from pi_runner.session_mask import mask_sessions
 
 logger = logging.getLogger("pi_runner")
 
@@ -87,6 +88,8 @@ class Session:
     started: float = field(default_factory=time.monotonic)
     proxy_slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(PROXY_PER_RUN))
     proxy_waiting: int = 0
+    # Passwords typed into a page during this run, to mask once the box is gone.
+    mask: set[str] = field(default_factory=set)
 
 
 @dataclass(eq=False)
@@ -247,6 +250,7 @@ class Runner:
         pi_args = validate_pi_args(spec.get("args"))
         env = filter_env(spec.get("env"))
         with_memory = bool(spec.get("memory"))
+        mask = set(spec.get("mask") or ())
         member_dir = self.settings.workspace_root / key.school / key.member
         cap = self.settings.member_max_mb * 1024 * 1024
         member_used, _ = await asyncio.to_thread(fsafe.usage, [member_dir], stop_after_bytes=cap)
@@ -258,7 +262,7 @@ class Runner:
         # Once granted, spawning finishes even if the client leaves: a cancel
         # inside docker run / workspace writes would leave an uncounted box.
         spawn = asyncio.ensure_future(
-            self._spawn(run_id, key, pi_args, env, with_memory, spec.get("files"), waiter)
+            self._spawn(run_id, key, pi_args, env, with_memory, spec.get("files"), mask, waiter)
         )
         try:
             return await asyncio.shield(spawn)
@@ -281,6 +285,7 @@ class Runner:
         env: dict[str, str],
         with_memory: bool,
         files: dict[str, str] | None,
+        mask: set[str],
         waiter: Waiter,
     ) -> Session:
         async with self.lock:
@@ -312,7 +317,7 @@ class Runner:
             finally:
                 # docker reads --env-file before the container starts.
                 asyncio.get_running_loop().call_later(10.0, _unlink_quiet, env_path)
-            session = Session(run_id=run_id, key=key, proc=proc)
+            session = Session(run_id=run_id, key=key, proc=proc, mask=mask)
             # The held slot becomes this session in one step under the lock.
             self.granted.remove(waiter)
             self.sessions[run_id] = session
@@ -340,6 +345,13 @@ class Runner:
             with contextlib.suppress(Exception):
                 await _docker("rm", "-f", name, timeout=15)
             await asyncio.sleep(1)
+        if session.mask:
+            ws = session.key.workspace_dir(self.settings.workspace_root)
+            try:
+                await asyncio.to_thread(mask_sessions, ws, session.mask)
+            except Exception:
+                # The workspace must be released whatever the box left in it.
+                logger.exception("ws session mask failed run=%s", session.run_id)
         # Container is gone before the workspace is released for file access.
         async with self.lock:
             self.sessions.pop(session.run_id, None)
@@ -612,6 +624,8 @@ def build_control_app(runner: Runner) -> FastAPI:
                 elif t == "close" and stdin_open:
                     proc.stdin.close()
                     stdin_open = False
+                elif t == "mask":
+                    session.mask.update(msg["values"])
 
         async def watch() -> None:
             while proc.returncode is None:
