@@ -682,6 +682,7 @@ async def _run_true_pi_once(
 
     school_key = str(getattr(principal, "school_id", "") or "")
     member_key = str(getattr(principal, "membership_id", "") or "")
+    from app.ask_mask import typed_in
     from app.auth import is_steward_public
 
     # Workbench default turn of a school member: the sidebar's read-only school queries
@@ -761,6 +762,7 @@ async def _run_true_pi_once(
     # the box workspace, so a turn that ran nothing else has no files to land (#5227).
     ran_tools: set[str] = set()
     close_later = False
+    sess: Path | None = None
     salvage_failed_attempt: Callable[[], Awaitable[None]] | None = None
 
     def _wall_stop_time() -> float | None:
@@ -1008,6 +1010,7 @@ async def _run_true_pi_once(
                     attachments=attachments,
                     session_id=ws_key.conv if sidebar_session else None,
                     session_seed=session_seed,
+                    mask=typed_in(rid),
                 )
                 system_text = f"{system_text}\n\n{WORKSPACE_SYSTEM}".strip()
                 extra_ext.append(look_cap_extension_path())
@@ -2476,11 +2479,9 @@ async def _run_true_pi_once(
         with suppress(asyncio.CancelledError):
             await watcher
         if client is not None and close_later:
-            _close_in_background(client)
+            _close_in_background(client, sess, typed_in(rid))
         elif client is not None:
-            with suppress(Exception):
-                # Let Pi flush the session jsonl before SIGTERM (T-LONG-HOLD).
-                await client.close(kill=True)
+            await _close(client, sess, typed_in(rid))
         if tool_server is not None:
             with suppress(Exception):
                 await tool_server.stop()
@@ -2493,14 +2494,25 @@ async def _run_true_pi_once(
 _CLOSING: set[asyncio.Task[None]] = set()
 
 
-def _close_in_background(client: TruePiRpcClient) -> None:
+async def _close(client: TruePiRpcClient, session_dir: Path | None, typed: set[str]) -> None:
+    with suppress(Exception):
+        # Let Pi flush the session jsonl before SIGTERM (T-LONG-HOLD).
+        await client.close(kill=True)
+    if typed and session_dir is not None:
+        from pi_runner.session_mask import mask_sessions
+
+        try:
+            await asyncio.to_thread(mask_sessions, session_dir, typed, tops=("",))
+        except Exception:
+            # The teacher's reply is already done; it stands.
+            logger.exception("true_pi session mask failed")
+
+
+def _close_in_background(
+    client: TruePiRpcClient, session_dir: Path | None, typed: set[str]
+) -> None:
     """Stop the box after the reply. The next turn's workspace listing waits for it."""
-
-    async def _close() -> None:
-        with suppress(Exception):
-            await client.close(kill=True)
-
-    task = asyncio.create_task(_close())
+    task = asyncio.create_task(_close(client, session_dir, typed))
     _CLOSING.add(task)
     task.add_done_callback(_CLOSING.discard)
 

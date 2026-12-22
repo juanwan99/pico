@@ -26,7 +26,7 @@ from starlette.background import BackgroundTask
 
 _ROOT = Path(__file__).resolve().parents[3]
 _ORCH = _ROOT / "services" / "orchestrator"
-for p in (str(_ORCH),):
+for p in (str(_ORCH), str(_ROOT / "services")):
     if p not in sys.path:
         sys.path.insert(0, p)
 

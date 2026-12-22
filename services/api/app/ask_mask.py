@@ -9,12 +9,12 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 
+from pi_runner.session_mask import mask_values
 from pico_orchestrator.delivery_policy import DELIVERY_BASIS_KEY
 from sqlalchemy import and_, select
 
 from app.db import EventRow, RunRow, TaskRow, lock_sqlite_writer, session_factory
 
-MASK = "***"
 # What the teacher said, by event: a choice, a mid-run message, the shown ask.
 _ASK_EVENTS = ("ui.prompt.end", "run.steer", "message.final")
 _ASK_KEYS = ("text", "answer", "prompt")
@@ -22,10 +22,8 @@ _ASK_KEYS = ("text", "answer", "prompt")
 _typed: dict[str, set[str]] = {}
 
 
-def mask_values(text: str, values: Iterable[str]) -> str:
-    for value in sorted(values, key=len, reverse=True):
-        text = text.replace(value, MASK)
-    return text
+def typed_in(run_id: str) -> set[str]:
+    return set(_typed.get(run_id, ()))
 
 
 def take_typed(run_id: str) -> set[str]:
