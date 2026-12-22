@@ -1,9 +1,10 @@
-# Pico OneFlow（瘦身 · 绑定）
+# Pico OneFlow（ARCHIVED · 历史查阅）
 
 ```text
 DOC: docs/ONEFLOW.md
-STATUS: BINDING v2.4 — 2026-09-02
-EXEC: 本窗合一 · GitHub 唯一真源 · 只有 origin/main 是生产线 · 卫生=对账
+STATUS: ARCHIVED · 旧 OneFlow v2.4（2026-09-02）协作约定，仅供历史查阅，不作派工、合入、关单依据
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: 「绿档本窗合」「小改可无卡」「本窗合一」及无独立审的自检合入均作废；审查、合入、验收、收口一律按正本走。
 REPO: juanwan99/pico ONLY
 NORTH: docs/DIRECTION-NOW.md §0-star v1.4（用法 = Grok · 办公主线 · 能力并列 · 办公计算机交成熟上游）
 ```
@@ -12,7 +13,7 @@ NORTH: docs/DIRECTION-NOW.md §0-star v1.4（用法 = Grok · 办公主线 · �
 开窗先看
 1. curl tip。现网版本只认这一下。
 2. 从 origin/main 开枝。旁支不准部。长分叉只移植。
-3. CI 绿再 squash 合 main。产品有差才 prod-update。过门 = 公网看得见。
+3. CI 绿且按正本审过再合 main，合了就部。过门 = 公网看得见。
 真源: GitHub Issue/PR/SHA/CI + 公网 tip。STATE-NOW 是索引。
 ```
 
@@ -24,9 +25,7 @@ NORTH: docs/DIRECTION-NOW.md §0-star v1.4（用法 = Grok · 办公主线 · �
 2. **GitHub 是唯一账本。** Issue / PR / SHA。聊天不算状态。
 3. **生产只认 40 位 SHA。** `curl -fsS https://pico.aivia.asia/api/pico/tip`。
 4. **证据选最便宜的真证据。** 能 API 就不开浏览器。视觉默认关。
-5. **CI 红不合。** 绿档本窗合。黄/红另一双眼睛。CLAIM-WB 不代签。
-
-单人小改：分支 → PR → CI 绿 → 合。不强制开卡。
+5. **CI 红不合。** 审查与合入按正本走，不再按绿/黄/红分档。CLAIM-WB 不代签。
 
 ## 1. 主路径
 
@@ -34,9 +33,9 @@ NORTH: docs/DIRECTION-NOW.md §0-star v1.4（用法 = Grok · 办公主线 · �
 一句人话目标（没对齐就先讨论）
   → 从 origin/main 开枝
   → 改 + 测
-  → PR（一件事一张；小改可无卡）
-  → CI 绿 → squash 合 main
-  → 产品有差才 prod-update 一次
+  → PR（一件事一张，挂卡）
+  → CI 绿 + 独立审 → 合 main
+  → 合了就部
   → curl tip 确认 SHA 在 origin/main 上
   → 公网看得见再关
 ```
@@ -45,11 +44,11 @@ NORTH: docs/DIRECTION-NOW.md §0-star v1.4（用法 = Grok · 办公主线 · �
 
 ## 2. 合同
 
-有卡：事实写在 Issue。无卡：PR 说明即合同。不要 stamp-ok、派发条、CANDIDATE 标题当第二状态机。
+事实写在 Issue。不要 stamp-ok、派发条、CANDIDATE 标题当第二状态机。
 
 禁 mailbox / Cursor 云 Task / 在 `/opt/pico` 改业务 / 旁支部 live / 整枝合长分叉。
 
-## 3. 角色（最小）
+## 3. 角色（旧编制 · 已作废）
 
 | 谁 | 做什么 | 禁止 |
 |----|--------|------|
@@ -70,7 +69,7 @@ curl -fsS https://pico.aivia.asia/api/pico/tip
 
 - 假装已有 GHCR 全自动发布
 - 用聊天当账本
-- 绿档以外无第二双眼睛就合黄/红
+- 无独立审就合
 - 合 main 不部署（业主看不见效果）
 - 把 edu 的 315 卡面抄进 pico
 - 把调查留在聊天、不写进 Issue

@@ -1,8 +1,10 @@
-# M5 Integration Runbook（Pico 侧 · 真连前必读）
+# M5 Integration Runbook（ARCHIVED · Pico 侧旧阶段适配历史）
 
 ```
 DOC: docs/M5-INTEGRATION-RUNBOOK.md
-STATUS: READY-FOR-OWNER-AUTH
+STATUS: ARCHIVED · 旧 M5 阶段适配历史，仅供查阅，不作接线、授权或上线依据
+SUPERSEDED_BY: docs/WHAT-IS-PICO.md §1.1（北极星）· docs/contracts/delegated-auth.md（鉴权合同）；学校工具现物见 services/orchestrator/pico_orchestrator/edu_agent_tools.py
+VOID_NOTE: 正文的授权勾选、R1–R3 阶段、环境变量默认值和窗口分工只代表当时，均不作现行要求。
 REPO: juanwan99/pico ONLY
 HARD: 永不写 edu-cloud 仓；M5 授权 = Pico→edu HTTP 调用权，不是 edu 仓写权
 DEFAULT_PROD: PICO_EDU_MODE=fake · handoff off

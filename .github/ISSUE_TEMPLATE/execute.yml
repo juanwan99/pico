@@ -1,46 +1,44 @@
 name: 执行卡
-description: 四行合同。总管先填两问。无 stamp-ok 拒领。
+description: 写清目标、范围、验收、授权。协作流程只认 AGENTS.md 指向的正本。
 labels: []
 body:
   - type: textarea
-    id: stamp
+    id: goal
     attributes:
-      label: 总管戳
-      description: 禁止留「改这里」。总管打 stamp-ok 后执行才能领。
-      value: |
-        总管戳：
-        同域在飞？ 改这里
-        残债新卡？ 否
+      label: 目标
+      description: 做完以后，谁在哪个入口能看见什么。一张卡只办一件事。
+      placeholder: 老师在 pico.aivia.asia 的……能……
     validations:
       required: true
   - type: textarea
-    id: card
+    id: scope
     attributes:
-      label: 合同（四行）
-      description: 从 315 留下的纪律在 docs/TASK-CARD-STANDARD.md。派给执行窗时对话只贴 docs/templates/dispatch-slip.md，禁止把本卡全文粘进聊天。
-      value: |
-        # 执行卡 · T-改这里-ID
-
-        开工先读（只读，禁止把正文贴进卡）：
-        docs/ONEFLOW.md · docs/MEMORY-RESET.md · docs/TOOLING-CATALOG.md
-
-        ## 合同
-
-        - **结果：** 改这里（老师在 pico.aivia.asia 能看见什么）
-        - **不准：** 执行窗关卡 · 直推 main · ship-bff-web · 改这里
-        - **过门：**
-          - T1 改这里
-        - **部署：** 有差才 `PICO_DEPLOY_SHA=<40位> bash /opt/pico/scripts/prod-update.sh`；对 `curl -fsS https://pico.aivia.asia/api/pico/tip`。没差写不部
-
-        ## 回执
-
-        ```text
-        CLAIM T-改这里-ID · 窗名 · DONE
-        PR：#
-        SHA：live = origin/main =
-        过门：T1 过/不过 · 证据
-        剩下：无
-        PASS：未签 / 总管已签
-        ```
+      label: 范围
+      description: 模块与入口路径、要改的文件或功能，以及明确不碰的部分。
+      placeholder: |
+        模块与入口路径：
+        要改：
+        不碰：
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收
+      description: 逐条可核对，含反例（全量、多人、定稿后再改、空状态、换角色）。命中 AGENTS.md 的 E2E-PATHS 时写明 E2E 命令。
+      placeholder: |
+        - [ ] 正例：
+        - [ ] 反例：
+        - E2E：
+    validations:
+      required: true
+  - type: textarea
+    id: authorization
+    attributes:
+      label: 授权
+      description: 写依据（业主原话与时间、主干第几步或自拍依据）。改设计、花钱、凭据、对外或不可逆的事须先等业主拍板。
+      placeholder: |
+        依据：
+        是否属于须业主拍板的四类：
     validations:
       required: true

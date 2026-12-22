@@ -1,9 +1,12 @@
-# STATE-NOW · Pico（本窗真源）
+# STATE-NOW · Pico（历史索引）
 
 ```text
+STATUS: 历史索引 · 2026-09-28 快照，不再当现况，不作派工、合入、关单依据
+协作流程: 只认 AGENTS.md 指向的正本 TASK-POLICY.md
+状态真源: GitHub Issue/PR/SHA/CI + 公网 tip
 DATE: 2026-09-28
 仓: juanwan99/pico ONLY
-── 现况三行（开窗索引；对不上以 GitHub + tip 为准）──
+── 当时三行（历史快照；现况以 GitHub + tip 为准）──
 在飞: #1091 T-LONGTASK-0 法条放开 + 长任务基线验收集（线索 #1090）
 live: curl -fsS https://pico.aivia.asia/api/pico/tip
       → 必须 = origin/main（合了必须部）
@@ -14,53 +17,35 @@ live: curl -fsS https://pico.aivia.asia/api/pico/tip
 CLAIM-WB-DEGREE-WEB: YES（业主 2026-08-26 · #449/#316 OWNER DECISION @ 本 tip）
 PRODUCT PASS: #682/#684/#686/#690/#694/#697 业主已签 · #701 夜间/来源条业主 pass · #703/#706/#707/#708/#709/#710 业主 PASS 收口 · #733 夜包业主 PASS @ tip `a6bc83df…` · #752 业主 PASS @ tip `0c7943ac…` · #740 业主 PASS @ tip `2e668686…` · #776 业主 PASS @ tip `812360f6…` · #780 业主 PASS @ tip `e9e032b3…` · #785 业主 PASS @ tip `9d14329c…` · #788 积分门脸已关 · #824 T-UI-C-POLISH 业主 PASS @ tip `af3e8ad0…` · #829 T-UNMAIM-DRAFT 本窗 PASS @ tip `c4953f2e…` · #834 T-FOUNDATION-GATES 业主 PASS @ tip `6236489f…` · #811 T-RESIDENT-SHRINK 本窗 PASS @ tip `e5f840ef…` · #836 T-USAGE-THROUGH-PI 本窗 PASS @ tip `adaca179…` · #821/#806/#808/#809/#807/#810 业主 PASS 已关 · #794 业主 PASS 已关
 经验: docs/EXPERIENCE.md（唯一 · 按域）
-工具: docs/TOOLING-CATALOG.md（派发只认 ID）
+工具: docs/TOOLING-CATALOG.md（ARCHIVED · 历史工具表）
 最高: LAW §0-supreme · 禁止自搞一套 / 禁止重体系
-工作法: 本窗合一 · GitHub 唯一真源 · 写码树/生产树分开 · AGENTS 文首
+工作法: 见 AGENTS.md（旧「本窗合一」已作废）
 北极星: DIRECTION-NOW §0-star v1.6 · 用法 = Grok · 长任务第一 · 办公与编程并列 · 能力并列 · 隔离工作区交上游 Pi
 冻结: docs/TRUTH-FREEZE.md v3.1（默认真 Pi · 放开 A–F · 模型/计量上游 New API · 知识库=Meili 挂载 hybrid+rerank · 扫描件 OCR 只入库 · 隔离工作区 · generate_docx/pptx/inspect 已拆）
 真源: GitHub Issue/PR/SHA/CI + 公网 tip。本页三行是索引。
 juanwan99/oneflow: 不当真源（已 Archive）
 ```
 
-## 执行纪律（BINDING）
+## 旧执行纪律（已作废）
 
-卡面四行。**怎么跟业主说话不限。**
+派工、写码、审查、合入、验收、关单只认 `AGENTS.md` 指向的正本，本页不再定规矩。下面只留仍成立的事实：
 
-1. **证据禁止进 PR。** 只贴 Issue 评论。
-2. **无部署权拒领。** DONE 必须 live SHA = origin/main。合了不部 = 没完。禁 PR 文案写 GitHub 关卡关键字。过门后手关 Issue。禁 docs-only 不部。
-3. **过门 = 公网能看见结果句。** 本窗对账后关。业主抽检不对开新卡。写 1px 轨/选择器 = 退回。
-4. **1 卡 1 PR。** CI/测/部的修补走原 PR。同卡续只在业主说还差。卡别拆太细：同层薄适配并一张。
-5. **聊天默认易失。** 约束下一窗必须落 Issue 评论或本页/`EXPERIENCE`/`TOOLING-CATALOG`。
-6. **本窗合一。** 开卡、改、测、合、部、收尾同一窗。禁主管/执行者两套编制。禁 spawn 子 agent / Cursor 云 Task。
-7. **工位分开。** 写码在本机线树 `~/wt/pico--<线>`。发版目录只有 `/opt/pico`，只 `prod-update`；ECS 的 `/home/ops/pico` 不是发版目录，禁止从它 compose/build（#1186）。禁在生产树改业务、禁 `docker compose` 当发布。
-8. **真源 = GitHub + curl tip。** 禁 mailbox / 把 ECS 当第二账本。旁支不准部。合了未部必须说 live 落后 main。
+- **工位分开。** 写码在本机线树。发版目录只有 `/opt/pico`，只 `prod-update`；ECS 的 `/home/ops/pico` 不是发版目录，禁止从它 compose/build（#1186）。
+- **真源 = GitHub + curl tip。** 旁支不准部；合了未部必须说 live 落后 main。
 
-失真 = 旁支部 live / 整枝合长分叉 / 合了报 DONE / 凭聊天或 STATE-NOW 当真源。
-
-## 冻结令（卡面形状仍冻 · 日期令 2026-09-07 已过）
+## 旧冻结令（日期令 2026-09-07 已过 · 只留仍成立的事实）
 
 1. 禁止复活 315、新 `HANDOFF-NEW-WINDOW-*.md`。
-2. 同域第二张 `stamp-ok` = 废派。
-3. **`juanwan99/oneflow` 不当真源（已 Archive）。**
-4. **不改卡面四行形状**（结果/不准/过门/部署）。现况三行可刷。
-5. **流程以 AGENTS 文首 + EXPERIENCE §45 §80 为准**：本窗合一 · GitHub 唯一真源 · 写码树/生产树分开。旧「主管/执行者编制 / 双沙箱 / Cursor 云 Task / ECS grok 执行者」作废。
-6. 本页不是账本。过期行以 GitHub Issue 状态 + tip 为准。
+2. **`juanwan99/oneflow` 不当真源（已 Archive）。**
+3. 卡面四行形状与 `stamp-ok` 门槛作废，卡面要素以正本为准。
+4. 本页不是账本。过期行以 GitHub Issue 状态 + tip 为准。
 
 ## 架构法律（BINDING）
 
 **禁止自研 · 只做薄适配：** [`LAW-NO-SELF-BUILD-THIN-ADAPTER.md`](./LAW-NO-SELF-BUILD-THIN-ADAPTER.md)  
 **能力加载纪律：** [`ADR-CAPABILITY-LOADING.md`](./ADR-CAPABILITY-LOADING.md)（少常驻 · Skill 先目录后全文 · 不当在飞）
 
-## 开窗顺序
-
-```text
-curl tip + GitHub 在飞 → EXPERIENCE（点名≤3）
-→ 三行≠tip/Issue 先刷三行（跟本卡 PR，禁止独立 PR）
-→ 无在飞则讨论不开卡 · 无收尾不准下一张
-```
-
-## 当前活动主线
+## 历史活动主线（2026-09-28 快照 · 不再更新）
 
 | 优先级 | Issue | 说明 |
 |--------|-------|------|

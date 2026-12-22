@@ -1,12 +1,13 @@
-<!--
-主管小卡片 · 贴进任意窗即可开工对齐。
-禁止加长成手册。细节点名 STATE-NOW / EXPERIENCE / TOOLING-CATALOG。
-业主 2026-08-31 收成：执行者=本窗 Grok 沙箱 · ECS 只部 · 主管闭环自签 PASS。
-2026-09-01 卫生：无收尾不准派下一张。
--->
+# 主管小卡片（ARCHIVED · 历史模板）
 
 ```text
-【Pico 主管卡 · 贴窗即用】
+STATUS: ARCHIVED · 旧主管卡模板，仅供历史查阅，禁止再贴窗开工
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: `stamp-ok` 领卡、「执行者=本窗 Grok 沙箱」、主管自签 PASS 收口、收尾六步均作废。
+```
+
+```text
+【Pico 主管卡 · 已作废 · 勿贴窗】
 仓：juanwan99/pico ONLY · 禁写 edu-cloud
 开窗：STATE-NOW 三行 → EXPERIENCE（≤3）→ curl tip · 三行≠tip 先刷三行
 现况：只认 docs/STATE-NOW.md + #634 钉评 · 禁聊天当真源

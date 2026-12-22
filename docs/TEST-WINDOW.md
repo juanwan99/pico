@@ -1,8 +1,10 @@
-# 测试窗（独立验收 · 与写入分离）
+# 测试窗（ARCHIVED · 旧独立验收约定）
 
 ```
 DOC: docs/TEST-WINDOW.md
-STATUS: BINDING
+STATUS: ARCHIVED · 旧测试窗协作约定，仅供历史查阅，不作派工、验收依据
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: 「总管只改 VALIDATION-QUEUE.md」派工入口、写入/测试/总管三方分工及从验证队列认领用例均作废；验收与关单按正本走。
 DATE: 2026-07-30
 PAIRS: docs/RACI-GROK-CODEX.md · docs/ONEFLOW.md
 ```
@@ -18,7 +20,7 @@ PAIRS: docs/RACI-GROK-CODEX.md · docs/ONEFLOW.md
 | **测试** | 按用例真跑、截图/日志、**TEST REPORT** | 大改业务（小热修可另开写入 PR） |
 | **总管** | 派任务时 **必带测试验收**；审代码+审测试报告后合/收口 | 用聊天代替测试报告 |
 
-## 2. 总管派工硬规则
+## 2. 总管派工硬规则（已作废）
 
 以后 **每个功能派工** 必须包含：
 
@@ -30,7 +32,7 @@ PAIRS: docs/RACI-GROK-CODEX.md · docs/ONEFLOW.md
 
 **无 GitHub `## TEST REPORT` = 验证任务未交付**（禁止只停在本地窗口）。
 
-**派工入口：** 总管只改 [`docs/VALIDATION-QUEUE.md`](./VALIDATION-QUEUE.md)；验证窗 heartbeat 只读该文件（见文内固定提示词），业主无需每次转贴。
+**旧派工入口（已作废）：** [`docs/VALIDATION-QUEUE.md`](./VALIDATION-QUEUE.md) 已归档，不再从它派工或认领。
 
 ## 3. 测试窗环境
 
@@ -77,9 +79,8 @@ FAIL → 总管开 **修复写入任务**，测试窗 **复测** 闭环。
 - **TEST REPORT PASS** = 行为门禁（人/脚本在真环境）  
 - DEPLOYED = 生产 SHA + **关键用例 TEST 过**（或明确 BLOCKED 原因）
 
-## 6. 当前优先用例
+## 6. 当时优先用例（历史）
 
-新验证只从 `docs/VALIDATION-QUEUE.md` 的 `status: OPEN` 条目认领。
 旧 Standalone A/B 用例已归档至
 `docs/archive/completed-tasks-2026-07/TEST-TASK-AB-WORKSPACE.md`。
 

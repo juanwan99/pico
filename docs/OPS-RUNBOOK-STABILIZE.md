@@ -1,8 +1,10 @@
-# 运维短 Runbook（登录限流 · 测密 · health · 值班）
+# 运维短 Runbook（历史参考 · 登录限流 · 测密 · health · 值班）
 
 ```
 DOC: docs/OPS-RUNBOOK-STABILIZE.md
-STATUS: BINDING ops discipline (post KA-3 · post GLOBAL #298 · harden #299)
+STATUS: 历史参考 · KA-3 时期运维记录（#298 / #299），健康检查与排障命令仍可查
+SUPERSEDED_BY: docs/OPS-TRUE-PI-ROLLBACK.md（现行默认真 Pi、health 选路字段、事故回滚）
+VOID_NOTE: §4「默认 Kimi / 禁默认 Pi」已作废；窗1/窗4 分工与签阶段说法作废，协作流程认 AGENTS.md。
 STAGE: #284 / #298 / #299
 PROD: https://pico.aivia.asia
 LOOPBACK_HEALTH: http://127.0.0.1:18765/health  (via pico-prod SSH)
@@ -63,6 +65,8 @@ ssh pico-prod 'curl -sf --max-time 5 http://127.0.0.1:18765/health'
 
 ### 字段解读
 
+> 表中 `kimi_agent_*` 的「健康默认」是 KA-3 时期旧值，现在只是遗产字段，不能用来判断选路或故障。现行看 `default_runtime=pi-true` 与 `true_pi_*`，见 [OPS-TRUE-PI-ROLLBACK.md](./OPS-TRUE-PI-ROLLBACK.md)。
+
 | 字段 | 健康默认（KA-3 后） | 含义 |
 |------|---------------------|------|
 | `ok` | `true` | 进程存活 |
@@ -82,7 +86,7 @@ ssh pico-prod 'curl -sf --max-time 5 http://127.0.0.1:18765/health'
 | 现象 | 优先动作 |
 |------|----------|
 | `git_sha` ≠ tip | 停签；查是否未部署或部署错 SHA |
-| `scope=off` 且 runtime false | multi-step fail-closed（**无** loop） |
+| `scope=off` 且 runtime false | 现行正常（Kimi 未启用）；旧「multi-step fail-closed」判断已作废 |
 | 缺 `legacy_loop_unavailable` | tip 过旧或部署错；对齐 main 后再签 |
 | `scope=canary` 且 count=0 | 可能是 **无效 non-empty canary** fail-closed — 查 raw 串 |
 
@@ -126,16 +130,18 @@ ssh pico-prod 'curl -sf --max-time 5 http://127.0.0.1:18765/health'
 
 ---
 
-## 4. 默认路由与回滚（KA-3 继承）
+## 4. 默认路由与回滚（KA-3 旧态 · 已作废）
 
-| 目标态 | 配置 |
+> **本节整节作废，勿照做。** 现行默认核 = 真 Pi（`PICO_TRUE_PI_DEFAULT=1`），事故回滚 = `PICO_HOSTED_LOOP=1`，步骤见 [OPS-TRUE-PI-ROLLBACK.md](./OPS-TRUE-PI-ROLLBACK.md)。下表只留作历史。
+
+| 旧目标态 | 旧配置 |
 |--------|------|
 | 生产默认 | `PICO_KIMI_AGENT_RUNTIME=1` + **空** canary → scope=`all` |
 | 紧急回 loop | **不可用**（KA-4 HARD）：`RUNTIME=0` / emergency → multi-step **fail-closed**，不进 loop |
 | 有限 canary | RUNTIME=1 + 非空 **joint** `school:membership` 列表 |
 | **回滚** | **redeploy previous tip**（`PICO_DEPLOY_SHA=<old> bash scripts/prod-update.sh`） |
 
-**禁止：** 静默 dual-run；默认 DeepSeek/Pi；假删 runner。
+旧禁令「禁默认 DeepSeek/Pi」**已作废**；静默 dual-run 仍禁（TRUTH-FREEZE O5）。
 
 ---
 
