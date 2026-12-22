@@ -110,13 +110,14 @@ Step C2 opens the batch form to the model. The tool definition (`TOOL_PARAMETERS
 
 - **Jump ends the turn (edu-core#5227):** one `nav:go` jump with a `tab` and without `jump: false` ends the turn without a second model call, in either form. A batch qualifies only when that jump is its single action, and its `summary` becomes the reply line. If Pico stages nothing (`staged: 0`), the turn goes on so the model can correct it.
 - **Progress line:** 「已交给左边这页」 when every newly staged action is `direct`; otherwise 「已拟一条改动，等你确认」.
+- **Runs now, answers now (edu-core#11560):** a hand marked `receipt: true` (edu marks it only on streaming turns whose page can answer) is not left for the final envelope. Pico streams it out as `pico_page_action`, waits up to 45 s for `POST /v1/runs/{run_id}/page-result` ([`sidebar-session.md`](./sidebar-session.md) §3c), and the item becomes `{ "idempotency_key", "done": true | false | null, "text" }`: `null` means the page never answered. A picture the page sends goes to the model as image content. Failed items may be sent again; done or unanswered ones are refused if repeated unchanged. The single form on such a hand is run as a batch of one and returns the batch result. Progress line: 「左边这页办好了」 / 「左边这页有没办成的」.
 
 **Arguments (batch, preferred):** `{ "actions": [{ "command", "object", "summary", "idempotency_key", "action"?, "rows"?, "cells"?, "params"? }] }`; `ctl.click` needs `action`, `ctl.fill` needs `cells`, `ctl.add` needs `rows`  
 **Result (batch):** `{ "staged": number, "count", "results": [{ "idempotency_key", "staged", "direct"?, "reason"? }], "note" }`  
 **Arguments (single, legacy):** `{ "affordance_id": string, "params"?: object, "label"?: string }`  
 **Validation (Pico, single):** `affordance_id` must be one of this request's affordance ids; `writable: false` → `page.affordance_readonly`; unknown → `page.affordance_unknown`; no page → `page.no_affordances`. Pico does not interpret `params`.  
 **Result (single):** `{ "staged": true, "affordanceId", "label", "count", "note" }`; affordance marked `direct: true` (edu runs it on arrival, no confirm card — 跳页 / 制卡调版面) adds `"direct": true`, its `note` and the sidebar progress line say 「已交给左边这页」 instead of 等老师确认 (edu-core#5138).  
-**Side effects:** one row in the Pico ChangeProposal ledger (`status=proposed`, payload `{domain:"page", action:"mutations", mutations[]}`) and the turn's `pico_mutations` envelope. **Nothing is written to the school.** edu shows the confirm card and runs its own command after the teacher confirms.
+**Side effects:** one row in the Pico ChangeProposal ledger (`status=proposed`, payload `{domain:"page", action:"mutations", mutations[]}`) and the turn's `pico_mutations` envelope. **Pico writes nothing to the school.** edu shows the confirm card and runs its own command after the teacher confirms; `receipt` hands are run by the teacher's open page itself.
 
 ### 4.4 `web_search`  ★ #507 · DeepSeek official
 

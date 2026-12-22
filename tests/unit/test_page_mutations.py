@@ -221,8 +221,9 @@ def test_page_mutation_model_definition_takes_both_forms() -> None:
             assert validator.is_valid(args)
         assert not validator.is_valid({"actions": [_without(_click(), "command")]})
     assert (
-        "Only ids from this page's affordances are accepted; the teacher confirms in the "
-        "school shell and the school runs its own command. Nothing is written by this call."
+        "Only ids from this page's affordances are accepted. Hands marked receipt run on the page "
+        "now: only done: true in the result means changed. The rest wait for the teacher to confirm "
+        "in the school shell; nothing is written for them by this call."
     ) in TOOL_DESCRIPTION
 
 
