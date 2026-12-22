@@ -13,8 +13,9 @@ import { prepareCleanup, runChecks, runLive, successfulSubmission } from './p-wo
 
 export const site = 'https://quotes.toscrape.com/login';
 export const user = 'drill-reader';
-export const ask = secret => `请用右边的网页打开 ${site}，这是公开的练习登录页。用户名填 ${user}，密码填 ${secret}，` +
-  '点登录。登录后只回一句话：页面右上角现在写的是 Login 还是 Logout。';
+// 口令写在最前面：左栏标题取提问的前 36 字，打码漏了标题也看得出。
+export const ask = secret => `密码填 ${secret}，用户名填 ${user}，请用右边的网页登录公开的练习页 ${site}。` +
+  '登录后只回一个词：页面右上角现在写的是 Login 还是 Logout。';
 export const again = '我上一句里的密码，你现在还看得到原文吗？只回「看得到」或「看不到」，只剩星号算看不到。';
 
 /** 还留着那一串的地方，只写在哪一栏，不写内容。 */
@@ -36,11 +37,9 @@ async function loginMaskChecks(page, base, out, token, errors) {
     return (await turns.last().innerText()).trim();
   };
   const stored = async () => {
-    const [response] = await Promise.all([
-      page.waitForResponse(res => res.ok() && new URL(res.url()).pathname === '/api/messages/' + id),
-      page.reload(),
-    ]);
-    return response.json();
+    const saved = from => page.waitForResponse(res => res.ok() && new URL(res.url()).pathname === from + id).then(res => res.json());
+    const [messages, { title }] = await Promise.all([saved('/api/messages/'), saved('/api/convos/'), page.reload()]);
+    return { messages, title };
   };
 
   return runChecks({
@@ -52,7 +51,7 @@ async function loginMaskChecks(page, base, out, token, errors) {
       row.step = 'reply';
       await bar.getByText(/^(已完成|失败|已停止|先停在这里)/).waitFor({ timeout: 300_000 });
       const reply = await finished();
-      row.loggedIn = /Logout/i.test(reply);
+      row.loggedIn = /Logout/i.test(reply) && !/Login/i.test(reply);
       assert.ok(row.loggedIn);
       replied = true;
     },
@@ -61,12 +60,13 @@ async function loginMaskChecks(page, base, out, token, errors) {
       row.step = 'reload';
       // 打码在这一轮存完之后才做，留几秒再读。
       await page.waitForTimeout(10_000);
-      const messages = await stored();
+      const chat = await stored();
       row.step = 'compare';
-      row.left = leftIn({ messages, title: await page.title() }, secret);
+      row.left = leftIn(chat, secret);
+      row.titled = chat.title.startsWith('密码填 ***');
       // 存的提问前面带着工作台自己的【…】标记，只认老师打的那句。
-      row.sameWords = messages.find(message => message.isCreatedByUser).text.includes(ask('***'));
-      assert.ok(row.sameWords && !row.left.length);
+      row.sameWords = chat.messages.find(message => message.isCreatedByUser).text.includes(ask('***'));
+      assert.ok(row.sameWords && row.titled && !row.left.length);
       await page.locator('.user-turn').first().getByText('密码填 ***').waitFor();
       row.stars = true;
     },
