@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "services" / "api"))
 sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
+from app.auth import STEWARD_PUBLIC_MEMBERSHIP_ID
 from pico_orchestrator.capability_loading import CORE_VISIBLE_TOOLS
 from pico_orchestrator.edu_agent_tools import EDU_AGENT_TOOLS
 from pico_orchestrator.edu_sidebar import EDU_SIDEBAR_DEFAULT_TOOLS
@@ -62,7 +63,11 @@ async def test_default_workbench_turn_has_school_queries() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("who", [Principal(membership_id=""), Principal(school_id="")])
+@pytest.mark.parametrize(
+    "who",
+    # The last one is the public patrol: auth fills its ledger slot, so it is not empty.
+    [Principal(membership_id=""), Principal(school_id=""), Principal(membership_id=STEWARD_PUBLIC_MEMBERSHIP_ID)],
+)
 async def test_no_school_member_no_school_queries(who: Principal) -> None:
     assert await _visible(who) == list(CORE_VISIBLE_TOOLS)
 

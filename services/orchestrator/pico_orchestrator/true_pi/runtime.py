@@ -682,11 +682,14 @@ async def _run_true_pi_once(
 
     school_key = str(getattr(principal, "school_id", "") or "")
     member_key = str(getattr(principal, "membership_id", "") or "")
+    from app.auth import is_steward_public
+
     # Workbench default turn of a school member: the sidebar's read-only school queries
     # (#1952). edu answers as this person; a skill's or caller's own list stays as given.
+    # The public patrol fills the member slot too, but is no person.
     if (
         caps.allowed_tools is None and not caps.edu_sidebar
-        and school_key.strip() and member_key.strip()
+        and school_key.strip() and member_key.strip() and not is_steward_public(principal)
     ):
         allowed = [*allowed, *EDU_AGENT_TOOLS]
     box_mode = transport is None and box_mode_for(
