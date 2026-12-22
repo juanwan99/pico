@@ -10,9 +10,9 @@
 - [ ] `PICO_ACCEPT_TEST_ISSUER=false`
 - [ ] `PICO_ALLOW_TEST_ISSUER_BREAK_GLASS=false`
 - [ ] `PICO_OPENAI_PROXY_KEY` 为 LibreChat→Pico 内网专用随机值（至少 32 字符）
-- [ ] 配置 `DEEPSEEK_API_KEY`（推荐）或 `KIMI_API_KEY`
-- [ ] `PICO_MODEL_PROVIDER=deepseek`（产品默认脑）
-- [ ] `PICO_ALLOWED_MODELS` **首项**为可用 DeepSeek（推荐 `deepseek-chat,pico-agent`）；**禁止**把坏的 `kimi-k2.x` 放第一位作默认
+- [ ] 模型统一走 New API 网关：`DEEPSEEK_BASE_URL=http://127.0.0.1:3000/v1`，`DEEPSEEK_API_KEY` 填 New API 令牌（不是厂牌钥），`DEEPSEEK_MODEL` 填网关上有的模型名。`DEEPSEEK_*` 只是槽位名；模板里的厂牌直连地址要改掉，直连厂牌和 `KIMI_*` 只作本地 / 可选覆盖
+- [ ] `PICO_MODEL_PROVIDER=deepseek`（选用上面的 `DEEPSEEK_*` 槽位，不是直连 DeepSeek）
+- [ ] `PICO_ALLOWED_MODELS` **首项**为产品档位（推荐 `pico-fast,pico-deep`，实际模型由 `DEEPSEEK_MODEL` 定）；**禁止**把坏的 `kimi-k2.x` 放第一位作默认
 - [ ] `PICO_CHAT_RPM`、`PICO_CHAT_MAX_CONCURRENT`、`PICO_RUN_MAX_TOKENS` 为正数
 - [ ] `ALLOW_REGISTRATION=false`、`ALLOW_UNVERIFIED_EMAIL_LOGIN=false`
 - [ ] `PICO_DEMO_SEED=0`

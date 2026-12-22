@@ -21,4 +21,6 @@ Thin Node extension for **phase-1 true Pi RPC** (`#431`).
 @earendil-works/pi-coding-agent@0.84.4
 ```
 
-Phase-1 default production image does **not** require this binary; shadow/bypass only.
+Production image `Dockerfile.pico-api.true-pi` (built by `docker-compose.host.yml`) installs this pinned `pi` binary.
+Production sets `PICO_TRUE_PI_DEFAULT=1`, so true Pi is the default multi-step runtime (`health.default_runtime=pi-true`).
+`PICO_HOSTED_LOOP=1` forces the hosted loop for rollback. Shadow / bypass flags are for ops and tests only (`true_pi/config.py`).

@@ -13,18 +13,18 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 
 ## 现行层（2026-09-08 · 开窗只认这些句）
 
-冲突时：**LAW ≥ 北极星 v1.5 ≥ TRUTH-FREEZE v3.0 ≥ 本页此表 ≥ 其它 md。** GitHub + tip 压过一切散文。
+冲突时：**LAW ≥ 北极星（总：[WHAT-IS-PICO](./WHAT-IS-PICO.md) §1.1；引擎与工作台：DIRECTION-NOW §0-star v1.6）≥ TRUTH-FREEZE v3.1 ≥ 本页此表 ≥ 其它 md。** GitHub + tip 压过一切散文。
 
 | 句 | 现行 | 作废（禁止再当现网） |
 |----|------|----------------------|
-| 产品 | 通用 LLM，用法 = Grok。办公与编程等复杂任务并列（TRUTH-FREEZE P0e · 业主 2026-09-30） | 代码 IDE；生产机宿主 shell；自制 jail；教务 SaaS；场景考卷 |
+| 产品 | 一个 AI，三个位置（侧边栏 / Pico 工作台 / 学校智慧大脑）；引擎是通用 LLM，办公与编程等复杂任务并列（TRUTH-FREEZE P0e · 业主 2026-09-30） | 代码 IDE；生产机宿主 shell；自制 jail；教务 SaaS；场景考卷 |
 | 编排 | 默认真 Pi（`health.default_runtime=pi-true`） | hosted `pi_runtime` 是默认；Kimi Agent 是唯一核 |
 | 模型 | 聊天/出图统一 New API（`openai-responses` / Gemini 渠道）；对外只叫 Pico | 「DeepSeek 聊天核」当现网；为厂牌再造直连核 |
 | 计量 | New API 管渠道/密钥/统计；Pico 记 `usage_events`→积分；edu 钱包只认 export | Pico 做钱；edu 另接模型第二账 |
-| 办公天花板 | 隔离工作区（成熟办公库 + 上游 Pi 内建工具）；成熟文档 skill 可常驻 | spec / `generate_*` 是真源或上限；pico-api 内 AST/import jail 当隔离 |
-| 办公写路 | 只 `sandbox_office_lib`；办公文档生成器 `generate_docx/pptx/xlsx_document` / inspect / edit 已从网关拆除（#952）；生成网页 / 生图 / 结构图常驻 | 把库存 spec 当天花板；再挂 generate 别名 |
+| 办公天花板 | 隔离工作区（成熟办公库 + 上游 Pi 内建工具）；成熟文档 skill 可常驻 | spec / 办公文档生成器是真源或上限；pico-api 内 AST/import jail 当隔离 |
+| 办公写路 | 只 `sandbox_office_lib`；办公文档生成器 `generate_docx/pptx/xlsx_document` / inspect / edit 已从网关拆除（#952）；生成网页 / 生图 / 结构图常驻 | 把库存 spec 当天花板；再挂办公文档生成器别名 |
 | Pico 自己 | 账本、授权、门闩、人包、门脸 | 第二套 Agent OS / 办公 OS / PDF 核 / 发布通道 / 计费 OS |
-| 工作法 | 本窗合一 · 只写 pico · live = origin/main | 主管/执行者编制 · docs-only 不部 |
+| 工作法 | 协作入口只认 [AGENTS.md](../AGENTS.md) · 本窗合一 · 代码只写本仓（归属边界；已与学校系统双向对接）· live = origin/main | 主管/执行者编制 · docs-only 不部 |
 
 `CORRECTED-GOALS.md`、`DAY-TASK-*`、`docs/archive/**`、过期 HANDOFF = 考古。CLAIMS 的 7 工具表是 2026-08-26 装订形状，不是现网 CORE。
 
@@ -44,9 +44,9 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 |----------|------|------|
 | **NOW** | **[STATE-NOW.md](./STATE-NOW.md)** | **开窗索引三行**（对不上以 GitHub + tip 为准） |
 | **NOW** | **[#634](https://github.com/juanwan99/pico/issues/634)** | **冻结令** · 可钉现况三行评论 |
-| 0 | **[DIRECTION-NOW.md](./DIRECTION-NOW.md)** | 北极星 §0-star v1.6 · 用法 = Grok · 长任务第一 · 办公与编程并列 · 能力并列 · 隔离工作区交上游 Pi |
-| 0 | **[TRUTH-FREEZE.md](./TRUTH-FREEZE.md)** | 目标冻结 v3.0（真 Pi · 放开 A–F · New API 脑 · 知识库挂载 · 扫描件 OCR 兜底进库 · 隔离工作区） |
-| — | **[WHAT-IS-PICO.md](./WHAT-IS-PICO.md)** | 产品定义（§4 实现以 tip 为准） |
+| 0 | **[DIRECTION-NOW.md](./DIRECTION-NOW.md)** | 引擎与工作台北极星 §0-star v1.6 · 长任务第一 · 办公与编程并列 · 能力并列 · 隔离工作区交上游 Pi |
+| 0 | **[TRUTH-FREEZE.md](./TRUTH-FREEZE.md)** | 目标冻结 v3.1（真 Pi · 放开 A–F · New API 脑 · 知识库挂载 · 扫描件 OCR 兜底进库 · 隔离工作区） |
+| 0 | **[WHAT-IS-PICO.md](./WHAT-IS-PICO.md)** | **总北极星 §1.1：一个 AI，三个位置** · 产品定义（§4 实现以 tip 为准） |
 | 0 | **[LAW-NO-SELF-BUILD-THIN-ADAPTER.md](./LAW-NO-SELF-BUILD-THIN-ADAPTER.md)** | 禁止自研 |
 | 0 | **[ADR-CAPABILITY-LOADING.md](./ADR-CAPABILITY-LOADING.md)** | 能力加载纪律（少常驻 · Skill 渐进披露 · 禁自研选工具核）· 不当在飞 |
 | 0 | **[EXPERIENCE.md](./EXPERIENCE.md)** | 经验唯一 · 按域 · 派发点名 ≤3 · 不是产品规格 |
@@ -55,9 +55,9 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 | — | [MEMORY-RESET.md](./MEMORY-RESET.md) | 考古错误记忆 · 不当经验真源 |
 | — | [TASK-CARD-STANDARD.md](./TASK-CARD-STANDARD.md) | 卡面冻结 · 禁改形状 |
 | — | [templates/dispatch-slip.md](./templates/dispatch-slip.md) | 派发条 |
-| — | [ONEFLOW.md](./ONEFLOW.md) | 仓内适配 · 形状冻结 |
+| — | [ONEFLOW.md](./ONEFLOW.md) | 旧仓内适配，仅供查阅 · 协作流程以 AGENTS.md 指向的正本为准 |
 | — | GitHub PR/Issue/Actions | Task state & evidence |
-| — | [AGENTS.md](../AGENTS.md) | 顶上冻结框为准；余为索引 |
+| — | [AGENTS.md](../AGENTS.md) | **统一协作入口**（流程正本由它指向）· 本仓写法 |
 
 下表旧文件全部 **索引/考古**，不当派工。TRUTH-FREEZE / WHAT-IS-PICO / FAST-PATH / VISUAL-GATE 仍可查，冲突时 **GitHub + 公网 tip 赢**。
 
@@ -83,6 +83,6 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 **冻结令:** [#634](https://github.com/juanwan99/pico/issues/634)  
 **在飞:** [#1091](https://github.com/juanwan99/pico/issues/1091)（线索 [#1090](https://github.com/juanwan99/pico/issues/1090)）  
 **经验 / 工具:** [EXPERIENCE.md](./EXPERIENCE.md) · [TOOLING-CATALOG.md](./TOOLING-CATALOG.md)  
-**北极星:** [DIRECTION-NOW.md](./DIRECTION-NOW.md) §0-star v1.6  
-**冻结:** [TRUTH-FREEZE.md](./TRUTH-FREEZE.md) v3.0  
+**北极星:** [WHAT-IS-PICO.md](./WHAT-IS-PICO.md) §1.1（总）· [DIRECTION-NOW.md](./DIRECTION-NOW.md) §0-star v1.6（引擎与工作台）  
+**冻结:** [TRUTH-FREEZE.md](./TRUTH-FREEZE.md) v3.1  
 **不当下一张:** #627 / #628 / #646 / 任何 DAY-TASK · 无业主点头不开办公减法卡
