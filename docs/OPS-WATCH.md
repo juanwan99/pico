@@ -28,7 +28,7 @@ python3 /opt/pico/scripts/pico_ops_watch.py report --hours 24
 
 ## .env 改动留痕
 
-改 `/opt/pico/.env` 一律留一行在 `/home/ops/pico-env-changes.log`：时间、卡号、改了哪些键、原值 → 新值（含 KEY / SECRET / TOKEN / PASSWORD 的值只记 sha 前 8 位）、原因。
+改 `/opt/pico/.env` 一律留一行在 `~/pico-env-changes.log`：时间、卡号、改了哪些键、原值 → 新值（含 KEY / SECRET / TOKEN / PASSWORD 的值只记 sha 前 8 位）、原因。
 
 ```bash
 # 改：先备份，再改，再记一行

@@ -5,7 +5,7 @@ DOC: docs/TRUTH-FREEZE.md
 STATUS: BINDING FREEZE v3.1
 FROZEN_AT: 2026-09-30
 PURPOSE: 固定产品/架构真源，防止聊天与旧文档再次冲掉校准结论
-AUTHORITY: 业主书面确认 + HANDOFF-WB-PI + 本文件 + WHAT-IS-PICO + DIRECTION-NOW §0-star + LAW §0-supreme + AGENTS 文首工作法
+AUTHORITY: 业主书面确认 + 本文件 + WHAT-IS-PICO + DIRECTION-NOW §0-star + LAW §0-supreme + AGENTS 文首工作法
 SUPERSEDES: v2.2；v2.1；v2.0；v1.9；v1.8；v1.7；v1.6；v1.5；v1.4；v1.3；v1.2；v1.1；v1.0「唯一编排 = Kimi Agent / 禁 Pi」；主管/执行者编制；多窗日常碎派；「不要 bash / --no-builtin-tools 永在 / 无公网 bash / 禁止跨进程恢复 / Skill 只能收窄 / 厚桥四层对检查」作为现行禁令；「写代码是仆人 / 不对标 Codex·Cursor / 编程 Agent 不是 Pico」；一切未列入本冻结集的冲突口述、过时 README 金句、archive 旧文
 OWNER_ORDER_2026-09-02: 最高要求：禁止自搞一套体系 / 禁止做重体系。工作法：人合一 · GitHub 唯一真源 · 工位分开。厚桥四层对检查的禁令已由 OWNER_ORDER_2026-09-28 放开。
 OWNER_ORDER_2026-09-05: 北极星 v1.3 — 能力并列 · 禁焊死路径 · 专用动词是捷径 · 工作环境交成熟上游（#744 · #919）
@@ -17,7 +17,7 @@ OWNER_ORDER_2026-09-08b: 正本清源 — 知识库是 Meili 挂载，不是 Pic
 OWNER_ORDER_2026-09-08c: 办公计算机 v2 — 隔离容器内跑完整 Python + 办公库是天花板执行层，不算自制 jail。Pico 不维护 import 白名单 / AST jail；隔离靠容器合同，不靠解释器。方案 docs/PLAN-OFFICE-COMPUTER-V2.md · #959。宿主 shell 仍禁。
 OWNER_ORDER_2026-09-28: 第一需求 = 长任务 / 复杂任务高质量跑完（#1090）。瓶颈 = harness。放开 A–F：A 真 Pi 打开内建工具（read/write/edit/bash），整个 Pi 跑在隔离工作区容器 · B 附件进工作区，模型自读自渲自检（撤厚桥四层对检查的禁令）· C 执行与 pico-api 进程分离，部署不杀在飞，Pi `--session` 续跑 · D 历史交 Pi 会话 + 官方 compaction，撤 Pico 截断 · E 撤墙钟熔断，只留成本/用量帽 · F Skill 可常驻成熟文档 skill。工作区全出网（仍禁内网/宿主/云元数据）。保留：租户隔离 · 密钥不进执行容器 · 不碰宿主 shell · Pico 唯一账本 · 发布走 edu · 本仓不写 edu · LAW §0-supreme。
 OWNER_ORDER_2026-09-30: 整体向 Codex / Claude Code 看齐：连续、流畅的长任务，**编程等复杂任务与办公并列**（「写代码是仆人 / 不对标 Codex」SUPERSEDED）。Pi 内建 read/write/edit/bash 开放。执行搬专用机：**不要虚拟沙箱**（不要 gVisor），普通 Docker 或裸机即可；专用机不放 New API 钥 / Pico 库 / edu 库，机上 shell 不算「宿主 shell」。搬机前同机保留 gVisor（生产机有钥有库）。仍留：生产机宿主 shell 禁 · 密钥不进执行机 · 一次 run 一个工作目录 · Pico 唯一账本 · 发布走 edu · 本仓不写 edu · LAW §0-supreme。
-RELATED: docs/HANDOFF-WB-PI.md → docs/DIRECTION-NOW.md（北极星）→ docs/MEMORY-RESET.md
+RELATED: AGENTS.md（协作入口）→ docs/DIRECTION-NOW.md（北极星）→ docs/EXPERIENCE.md（经验真源）
 ```
 
 ---
@@ -25,7 +25,7 @@ RELATED: docs/HANDOFF-WB-PI.md → docs/DIRECTION-NOW.md（北极星）→ docs/
 ## 0. 怎么用（防丢失）
 
 1. **新窗 / 总管 / 执行窗（默认单窗 SOLO）** 必读顺序：  
-   `HANDOFF-WB-PI` → `TRUTH-FREEZE` → `WHAT-IS-PICO` → `STATE-NOW` → `AGENTS.md` → 任务卡  
+   `TRUTH-FREEZE` → `WHAT-IS-PICO` → `STATE-NOW` → `AGENTS.md` → 任务卡  
 2. **改目标类句子**（产品是什么、编排唯一路径、禁项）= **升冻结小版本**（v1.2…）并走 PR，禁止只在聊天改口。  
 3. **改实现现状**（生产 SHA、某门是否 PASS）= 更新 `STATE-NOW` + GitHub 证据；**不要**改写本文件的「目标」段。  
 4. `docs/archive/**` = **历史**，默认 **非真源**。  
@@ -115,7 +115,6 @@ edu-cloud→ 现网服役/对账（非本仓工作区）
 
 | 序 | 路径 | 角色 |
 |----|------|------|
-| **T0** | **HANDOFF-WB-PI.md** | 产品目标与六条（2026-08-06 业主拍板） |
 | **T1** | **TRUTH-FREEZE.md**（本页） | 目标冻结清单 |
 | **T2** | **WHAT-IS-PICO.md** | 产品定义 |
 | **T3** | **STATE-NOW.md** | 开窗索引（对不上以 GitHub + tip 为准） |

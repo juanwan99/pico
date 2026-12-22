@@ -17,7 +17,7 @@ CLAIM-WB: 本抄录不签 · 以 STATE-NOW 为准
 - 无图 = 不得请求 Ready
 - 审查必须读图；只读表 = 审查无效
 
-【工具合同 · docs/TOOLING-CATALOG.md】
+【工具合同 · 以 scripts/ 现物和 AGENTS.md 登记为准】
 批准 id：
   visual-gate · tip-pin · remote-health · gh-git
   subscribe-pr · subscribe-ci · pr-ci-ready · subscribe-timer · grok-sandbox-exec
