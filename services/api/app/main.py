@@ -39,7 +39,7 @@ except ImportError:
     pass
 
 import app.workbench_daily as workbench_daily  # noqa: PLR0402
-from app import conversations_route, run_seen, run_service, task_create, usage_page
+from app import chat_mask_route, conversations_route, run_seen, run_service, task_create, usage_page
 from app.auth import (
     Principal,
     issue_test_token,
@@ -269,6 +269,7 @@ app.include_router(desk_bridge_router)
 app.include_router(usage_page.router)
 app.include_router(workbench_daily.router)
 app.include_router(conversations_route.router)
+app.include_router(chat_mask_route.router)
 app.include_router(run_seen.router)
 
 

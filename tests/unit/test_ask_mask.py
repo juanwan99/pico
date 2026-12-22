@@ -25,9 +25,11 @@ OWNER = P("school-a", "member-a", ["ai:run"])
 @pytest.fixture
 async def ledger(tmp_path, monkeypatch):
     """Turn 1 gave the password, turn 2 is running; two more turns are not this conversation."""
+    from app import ask_mask
     from app.db import EventRow, RunRow, TaskRow
 
-    monkeypatch.setattr("app.ask_mask._typed", {})  # other tests may have left some
+    monkeypatch.setattr(ask_mask, "_typed", {})
+    monkeypatch.setattr(ask_mask, "_chats", {})
     factory = await _boot_db(tmp_path, monkeypatch, "ask-mask.db")
     async with factory() as session:
         for key, member, conv, prompt in (
