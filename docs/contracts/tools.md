@@ -102,7 +102,9 @@ The batch action contract comes from edu-core `contracts/agent/sidebar-proposal-
 
 `actions.items` references the shared `$defs/action` directly. For `ctl.click`, top-level `rows` contains nonblank text row references. A page can instead pass `params.rows` as a business parameter, which Pico preserves as supplied (edu-core `docs/PAGE-CONTROLS.md` §6.3).
 
-Step B accepts the closed parameter object `{ "actions": [...] }` alongside the legacy single-action input. Each action is validated and staged independently in request order. `proposal_call()` exposes only the newly staged batch actions for the later response wiring step.
+Step B accepts the closed parameter object `{ "actions": [...] }` alongside the legacy single-action input. Each action is validated and staged independently in request order. `proposal_call()` exposes only the newly staged batch actions.
+
+Step C1 carries them through `RunResult.proposal_call` to a top-level `pico_proposal_call` (`{ "tool", "actions" }`) in the OpenAI-compatible reply (final stop chunk when streaming), beside the existing `pico_mutations`. The key is absent when no batch action was staged. The tool definition the model sees is unchanged until step C2.
 
 **Arguments:** `{ "affordance_id": string, "params"?: object, "label"?: string }`  
 **Validation (Pico):** `affordance_id` must be one of this request's affordance ids; `writable: false` → `page.affordance_readonly`; unknown → `page.affordance_unknown`; no page → `page.no_affordances`. Pico does not interpret `params`.  

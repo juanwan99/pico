@@ -157,6 +157,31 @@ async def test_all_calls_in_order_with_mutations_and_final_text(reads, monkeypat
     assert len(reads) == 1
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("mutations", [[], [{"affordanceId": "shell.nav", "params": {}}]])
+@pytest.mark.parametrize("batch", [False, True])
+async def test_proposal_call_sits_beside_mutations(reads, monkeypatch, stream, mutations, batch):
+    call = {"tool": "propose_page_mutation", "actions": [{"idempotency_key": "k1"}]}
+
+    async def run(**kwargs):
+        return RunResult(
+            status="succeeded",
+            final_text="正文",
+            page_mutations=mutations,
+            proposal_call=call if batch else None,
+        )
+
+    monkeypatch.setattr(runtime, "run_agent_runtime", run)
+    reply = await _chat(stream=stream, metadata={"affordances": [{"id": "shell.nav"}]})
+    if stream:
+        frames = await _frames(reply)
+        assert all("pico_proposal_call" not in frame for frame in frames[:-1])
+        reply = frames[-1]
+    assert reply["pico_mutations"] == mutations
+    assert ("pico_proposal_call" in reply) is batch
+    assert reply.get("pico_proposal_call") == (call if batch else None)
+
+
 async def test_first_delta_precedes_later_fetch_and_receipt(reads, monkeypatch):
     release = asyncio.Event()
     url = "https://example.org/page"

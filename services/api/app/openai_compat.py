@@ -1062,15 +1062,20 @@ def _caps_with_page_hands(
 def _mutations_envelope(
     page_affordances: list[dict[str, Any]] | None,
     mutations: list[dict[str, Any]] | None,
+    proposal_call: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Top-level ``pico_mutations`` for the school shell (edu-core#604 confirm card).
 
     Present whenever the page brought affordances — an empty list is a real
-    answer (nothing to change), not a missing field.
+    answer (nothing to change), not a missing field. ``pico_proposal_call`` sits
+    beside it only when batch actions were staged.
     """
     if not page_affordances:
         return None
-    return {"pico_mutations": list(mutations or [])}
+    envelope: dict[str, Any] = {"pico_mutations": list(mutations or [])}
+    if proposal_call:
+        envelope["pico_proposal_call"] = proposal_call
+    return envelope
 
 
 def _request_plan_on(body: ChatCompletionRequest, header: str | None = None) -> bool:
@@ -2319,6 +2324,7 @@ async def chat_completions(
             and not (result.final_text or "").strip()
             and not result.page_mutations
             and not result.change_proposal
+            and not result.proposal_call
         ):
             from app.run_service import run_has_deliverable
 
@@ -2401,7 +2407,11 @@ async def chat_completions(
         web_receipt: dict[str, Any] = {}
 
         def _reply(
-            text: str, finish: str | None, usage_blob: Any, mutations: Any
+            text: str,
+            finish: str | None,
+            usage_blob: Any,
+            mutations: Any,
+            proposal_call: Any = None,
         ) -> dict[str, Any]:
             payload: dict[str, Any] = {
                 "id": completion_id,
@@ -2420,7 +2430,7 @@ async def chat_completions(
             if usage:
                 payload["usage"] = usage
             payload.update(web_receipt)
-            envelope = _mutations_envelope(page_affordances, mutations)
+            envelope = _mutations_envelope(page_affordances, mutations, proposal_call)
             if envelope:
                 payload.update(envelope)
             if (
@@ -2631,6 +2641,7 @@ async def chat_completions(
             None,
             getattr(result, "token_usage", None),
             getattr(result, "page_mutations", None),
+            getattr(result, "proposal_call", None),
         )
 
     async def event_stream() -> AsyncIterator[bytes]:
@@ -3288,6 +3299,7 @@ async def chat_completions(
         pending_status: list[str] = []
         native_usage: dict[str, int] | None = None
         native_mutations: list[dict[str, Any]] | None = None
+        native_proposal_call: dict[str, Any] | None = None
         native_finish = "stop"
         web_receipt: dict[str, Any] = {}
         last_wire = time.monotonic()
@@ -3370,6 +3382,7 @@ async def chat_completions(
                     if getattr(result, "status", None) == "cancelled":
                         break
                     native_mutations = getattr(result, "page_mutations", None)
+                    native_proposal_call = getattr(result, "proposal_call", None)
                     failed = getattr(result, "status", None) == "failed"
                     code = getattr(result, "code", None)
                     failure_extra = (
@@ -3393,7 +3406,7 @@ async def chat_completions(
                             )
                         if not text:
                             text = getattr(result, "error", None) or ""
-                        if not str(text).strip():
+                        if not str(text).strip() and not native_proposal_call:
                             text = user_message_for_error(
                                 EMPTY_RESPONSE_ERROR,
                                 code="pi.empty_response",
@@ -3490,7 +3503,11 @@ async def chat_completions(
             {},
             finish=native_finish,
             usage=native_usage,
-            extra=web_receipt | (_mutations_envelope(page_affordances, native_mutations) or {}),
+            extra=web_receipt
+            | (
+                _mutations_envelope(page_affordances, native_mutations, native_proposal_call)
+                or {}
+            ),
         )
         yield b"data: [DONE]\n\n"
 
