@@ -320,6 +320,19 @@ services:
     mem_limit: 1536m
     stop_grace_period: 30s
 
+  # Build-only: the dependency stage of services/sandbox_worker/Dockerfile
+  # (pip, Chromium, LibreOffice, fonts — everything before COPY services),
+  # tagged on its own so pi-workspace's base does not move every time an
+  # app file changes (pico#1858). Built before pi-workspace in
+  # scripts/prod-update.impl.sh; never `up`.
+  pico-sandbox-deps:
+    image: pico-sandbox-deps:v13
+    build:
+      context: .
+      dockerfile: services/sandbox_worker/Dockerfile
+      target: deps
+    profiles: ["build-only"]
+
   # Build-only: the box image the runner starts. Never `up`.
   pi-workspace:
     image: pico-workspace:v1
@@ -327,7 +340,7 @@ services:
       context: .
       dockerfile: services/pi_workspace/Dockerfile
       args:
-        BASE: pico-sandbox:v13
+        BASE: pico-sandbox-deps:v13
     profiles: ["build-only"]
 
   librechat:

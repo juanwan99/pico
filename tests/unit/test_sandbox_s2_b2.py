@@ -691,6 +691,34 @@ def test_dockerfile_installs_chromium_not_host_chrome() -> None:
     assert "playwright install" in df.lower() or "chromium" in df.lower()
 
 
+def test_sandbox_dockerfile_deps_stage_excludes_app_code_and_workspace_uses_it() -> None:
+    """pico#1858: editing services/ must not change the image pi_workspace's
+    Dockerfile FROMs — that image never reads /app/services (it is rm -rf'd
+    there) but a whole-tree COPY ahead of it would bust the apt/pip/Node/Pi
+    layers on every deploy. The deps stage must stay free of any such COPY,
+    and pi_workspace (and docker-compose.host.yml's build args for it) must
+    point at the deps stage's tag, not the final pico-sandbox image."""
+    df = (ROOT / "services" / "sandbox_worker" / "Dockerfile").read_text(encoding="utf-8")
+    assert re.search(r"^FROM [^\n]+ AS deps$", df, re.MULTILINE), "missing a `deps` build stage"
+    deps_body, marker, final_body = df.partition("FROM deps AS final")
+    assert marker, "final stage must FROM the `deps` stage by name"
+    copy_services_re = re.compile(r"^COPY\s+(--\S+\s+)*services /app/services\s*$", re.MULTILINE)
+    assert not copy_services_re.search(deps_body), "deps stage must not COPY the whole services/ tree"
+    assert copy_services_re.search(final_body), "final stage must still ship app code via COPY services"
+
+    ws_df = (ROOT / "services" / "pi_workspace" / "Dockerfile").read_text(encoding="utf-8")
+    assert "ARG BASE=pico-sandbox-deps:v13" in ws_df
+    assert "ARG BASE=pico-sandbox:v13" not in ws_df
+
+    host = (ROOT / "docker-compose.host.yml").read_text(encoding="utf-8")
+    assert "pico-sandbox-deps" in host
+    deps_block = _service_block(host, "pico-sandbox-deps")
+    assert "target: deps" in deps_block
+    assert "profiles:" in deps_block and "build-only" in deps_block
+    ws_block = _service_block(host, "pi-workspace")
+    assert "pico-sandbox-deps:v13" in ws_block
+
+
 def test_s2_raster_of_banner_is_not_b2_viewport() -> None:
     """If B2 still re-rastered a subtitle banner, IHDR would be 720×400 — must fail."""
     from pico_orchestrator.sandbox_s2 import raster_html_to_png

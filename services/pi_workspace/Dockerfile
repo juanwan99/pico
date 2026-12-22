@@ -1,9 +1,14 @@
 # Workspace box for true Pi with builtins ON (card #1093).
 # Runs under gVisor via pi-runner; one container per conversation turn.
-# Base = pico-sandbox (Python office libs, LibreOffice, Chromium, CJK fonts)
-# so the layers are shared with the office sidecar already on the host.
+# Base = pico-sandbox-deps (Python office libs, LibreOffice, Chromium, CJK
+# fonts — the dependency stage of services/sandbox_worker/Dockerfile, built
+# and tagged separately) so the layers are shared with the office sidecar
+# already on the host. Deliberately NOT the final pico-sandbox image: that
+# one COPYs services/ on top, so any app code edit would change its image
+# ID and bust every layer below (pico#1858) even though this box never
+# reads /app/services (it is rm -rf'd below).
 # Adds Node + pinned Pi + the Pico gateway extension. No secrets in the image.
-ARG BASE=pico-sandbox:v13
+ARG BASE=pico-sandbox-deps:v13
 FROM ${BASE}
 
 ARG NODE_VERSION=22.22.0
