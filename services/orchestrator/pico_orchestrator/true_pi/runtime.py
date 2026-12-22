@@ -463,7 +463,7 @@ async def run_true_pi_agent(
 
 
 # First sign the model channel works; before it a failed attempt is dropped.
-_LIVE_KINDS = frozenset({"tool.call", "message.stream", "thinking.delta", "message.delta"})
+_LIVE_KINDS = frozenset({"tool.call", "message.stream", "thinking.delta", "message.delta", "page.action"})
 # Failures whose copy says whether files were already saved; salvage decides that.
 _SALVAGE_CODES = frozenset({"true_pi.stream_closed", "runner.box_killed", "runner.restart"})
 # Run events survive a discarded attempt without marking the model as live.
@@ -2407,6 +2407,8 @@ async def _run_true_pi_once(
         final_text = _result(
             "succeeded", state, unanswered_asks=unanswered_asks, principal=principal,
         ).final_text
+        if page_book is not None and not (final_text or "").strip():
+            final_text = page_book.ran_text()
         has_page_proposals = page_book is not None and bool(
             page_book.mutations or page_book.proposal_actions
         )
