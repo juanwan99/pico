@@ -26,6 +26,7 @@ async def ledger(tmp_path, monkeypatch):
     """Turn 1 gave the password, turn 2 is running; two more turns are not this conversation."""
     from app.db import EventRow, RunRow, TaskRow
 
+    monkeypatch.setattr("app.ask_mask._typed", {})  # other tests may have left some
     factory = await _boot_db(tmp_path, monkeypatch, "ask-mask.db")
     async with factory() as session:
         for key, member, conv, prompt in (
