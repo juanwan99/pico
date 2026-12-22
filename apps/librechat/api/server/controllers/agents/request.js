@@ -22,6 +22,7 @@ const {
   getMCPRequestContext,
   cleanupMCPRequestContextForReq,
 } = require('~/server/services/MCPRequestContext');
+const { maskPicoChat } = require('~/server/services/picoChatMask');
 const { handleAbortError } = require('~/server/middleware');
 const { logViolation } = require('~/cache');
 const { saveMessage, getMessages, getConvo } = require('~/models');
@@ -156,6 +157,8 @@ async function finishResumableRequest(req, userId) {
     await cleanupMCPRequestContextForReq(req);
   } finally {
     await decrementPendingRequest(userId);
+    // Every way a turn ends comes through here, after its messages are saved.
+    await maskPicoChat(req);
   }
 }
 

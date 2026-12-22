@@ -33,6 +33,7 @@ const mockGetViolationInfo = jest.fn(() => ({
 const mockFilterPersistableAbortContent = jest.fn((content) =>
   content.filter((part) => part?.type !== 'tool_call'),
 );
+const mockMaskPicoChat = jest.fn();
 const mockGetConvo = jest.fn();
 const mockGetMessages = jest.fn();
 const mockSaveMessage = jest.fn();
@@ -153,6 +154,10 @@ jest.mock('~/server/cleanup', () => ({
   requestDataMap: {
     set: jest.fn(),
   },
+}));
+
+jest.mock('~/server/services/picoChatMask', () => ({
+  maskPicoChat: (...args) => mockMaskPicoChat(...args),
 }));
 
 jest.mock('~/server/middleware', () => ({
@@ -1091,6 +1096,7 @@ describe('ResumableAgentController resume metadata', () => {
       mockDecrementPendingRequest.mock.invocationCallOrder[0],
     );
     expect(mockDecrementPendingRequest).toHaveBeenCalledWith('user-123');
+    expect(mockMaskPicoChat).toHaveBeenCalledWith(req);
     expect(mockDisposeClient).toHaveBeenCalledWith(client);
   });
 
