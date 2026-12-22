@@ -85,6 +85,8 @@
 
 工作台改对话标题验收（#1815：顶部改名后顶部和左栏不刷新即显示新名、刷新后仍在，左栏改当前对话顶部跟着变，左栏改另一条顶部不变；新建两条会话，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话）运行 `node scripts/night-sandbox/p-workbench-rename-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
+工作台登录信息打码验收（#1959：在公开练习登录页登一次，刷新后提问里填过的那串是 ***、别的字不差，接着问能续；真问两句，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话）运行 `node scripts/night-sandbox/p-workbench-login-mask-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
+
 工作台追问迟答验收（#1606：追问真等 3 分钟超时后卡片转迟答、任务条不显示「在等你选」、点选后步骤框回执与 run.steer、成品在，整轮约 10 分钟，仅建校演练校，口令见 docs/UPSTREAM.md #1733，结束时删除本次会话）运行 `node scripts/night-sandbox/p-workbench-ask-late-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
 ## E2E 过门登记（`ap-check` 机读，格式固定，每条独占一行）
