@@ -1,7 +1,7 @@
 """Kimi callable tools (legacy runtime only) through Pico's allowlist gateway.
 
-Product default does not load this module. generate_docx / generate_pptx here
-are Kimi-rollback verbs, not the live teacher gateway (sandbox_office_lib).
+Product default does not load this module. Only tools registered in
+build_default_gateway belong here; Word/Excel/PPT is True Pi's sandbox_office_lib.
 """
 
 from __future__ import annotations
@@ -132,7 +132,7 @@ class WorkspaceWriteFile(_GatewayTool):
     name = "workspace_write_file"
     description = (
         "Write plain text to the Artifact ledger. "
-        "Do NOT use for .html/.docx/.pptx — use generate_*_document tools instead."
+        "Do NOT use for .html (use generate_html_document) or .docx/.xlsx/.pptx."
     )
     params = WorkspaceWriteParams
 
@@ -190,23 +190,5 @@ class GenerateHtmlDocument(_GatewayTool):
         "Create a real .html Artifact with a unique marker "
         "(offline HTML: inline CSS/JS/SVG, no CDN, no window.THREE; "
         "marker is not shown as page chrome)."
-    )
-    params = GenerateDocParams
-
-
-class GenerateDocxDocument(_GatewayTool):
-    name = "generate_docx_document"
-    description = (
-        "Create a real OOXML .docx Artifact (ZIP with Content_Types + word/document.xml) "
-        "containing a unique marker."
-    )
-    params = GenerateDocParams
-
-
-class GeneratePptxDocument(_GatewayTool):
-    name = "generate_pptx_document"
-    description = (
-        "Create a real OOXML .pptx Artifact (presentation + ≥1 slide) "
-        "containing a unique marker."
     )
     params = GenerateDocParams
