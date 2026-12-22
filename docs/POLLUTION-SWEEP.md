@@ -1,10 +1,12 @@
-# 污染清理记录（POLLUTION-SWEEP）
+# 污染清理记录（ARCHIVED · 历史清污记录）
 
 ```
 DOC: docs/POLLUTION-SWEEP.md
-STATUS: LIVING
+STATUS: ARCHIVED · 2026-08 历史清污记录，不再更新，不作现状或派工依据
+SUPERSEDED_BY: docs/TRUTH-FREEZE.md（O1 默认真 Pi · O3 `run_agent_loop` 已移除）
+VOID_NOTE: 自研环 `run_agent_loop` 已移除且禁止复活；正文「现网多步仍依赖」「Kimi Agent 真接」「禁 Pi」等句只代表当时，均作废。
 STARTED: 2026-08-01
-TRUTH: docs/TRUTH-FREEZE.md v1.0
+TRUTH: docs/TRUTH-FREEZE.md（写作时为 v1.0）
 ```
 
 ## 原则
@@ -30,7 +32,7 @@ TRUTH: docs/TRUTH-FREEZE.md v1.0
 
 | 项 | 原因 | 下一步 |
 |----|------|--------|
-| `run_agent_loop` 实现体 | 现网多步仍依赖 | Kimi Agent 真接切片替换 |
+| `run_agent_loop` 实现体 | 当时现网多步仍依赖；**现已移除**（KA-4 HARD · TRUTH-FREEZE O3） | 无，本行仅作历史清污记录 |
 | `kimi-agent-sdk` / `kimi-cli` 依赖 | pin CI + safety 读 yaml | 真接后评估是否仍需要 |
 | LibreChat 上游体积 | 产品壳 | 不在污染 sweep 范围 |
 | 生产 compose 本地补丁 | 部署窗维护 | 不进本 PR |

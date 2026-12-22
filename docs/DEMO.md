@@ -10,13 +10,13 @@ STATUS: 演示说明（非 PASS 证书）
 ```
 
 > 过时句（NextChat / make product :8000）已废。启动以 `scripts/run-product.sh` / `startup.sh` 为准。  
-> **当前真源：** `docs/TRUTH-FREEZE.md` · `docs/STATE-NOW.md` · `docs/KIMI-AGENT-GAP.md`（`docs/archive/**` 仅历史，非真源）
+> **当前真源：** 默认编排核是真 Pi，见 `docs/TRUTH-FREEZE.md` · `docs/WHAT-IS-PICO.md`（`docs/archive/**` 仅历史，非真源）
 
 ---
 
 > **SUPERSEDED 模型/编排叙述（卫生 #471 · 2026-08-11）**  
-> 正文中「默认 Kimi 聊天 / S1=Kimi」等句 **过期**。  
-> **真源：** [`TRUTH-FREEZE.md`](./TRUTH-FREEZE.md) v1.1 · [`HANDOFF-WB-PI.md`](./HANDOFF-WB-PI.md) · DeepSeek 主 · 默认 **pi-true**。  
+> 正文中「默认 Kimi 聊天 / S1=Kimi / 目标=开源 Kimi Agent」等句 **过期**。  
+> **真源：** [`TRUTH-FREEZE.md`](./TRUTH-FREEZE.md) · [`WHAT-IS-PICO.md`](./WHAT-IS-PICO.md) · 模型统一走 New API · 默认 **pi-true**。  
 > 本页仅作本地启动/壳路径参考；**不得**当产品默认模型证明。
 
 

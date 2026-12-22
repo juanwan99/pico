@@ -1,12 +1,14 @@
-# TOOLING-CATALOG · 批准 / 禁止工具合同
+# TOOLING-CATALOG（ARCHIVED · 历史工具表）
 
 ```text
-STATUS: BINDING · pico 工具目录（唯一派发 ID 表）
+STATUS: ARCHIVED · 旧工具目录与派发 ID 表，仅供历史查阅，不作派工、合入依据
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）
+VOID_NOTE: 「执行者=本窗 Grok 沙箱」「本窗 squash 合」「派发只勾本表 id」及卡头强制抄录均作废；仍在用的脚本以 scripts/ 现物和 AGENTS.md 登记为准。
 DATE: 2026-08-31
-SCOPE: juanwan99/pico · 执行者=本窗 Grok 沙箱 · ECS 只部
+SCOPE: juanwan99/pico
 CLAIM-WB: 本文件不签 · 以 STATE-NOW 为准
 PARENT: #386 原则 1–7 · #384 视觉门 · host 禁 Cool/Keel
-派发: 只勾本表 id；用法在本表；密钥永不进仓
+密钥永不进仓
 ```
 
 ## 0. 铁律
@@ -42,12 +44,12 @@ missing 非空或 blocked_for_visual_gate → 卡内 BLOCKED，禁止写场景�
 | **gh-git** | PR / 证据进仓 | `gh` · `git` | 合入链 | 密钥进 commit；证据截图进 docs PR | `GH_TOKEN` 等（主机已配） |
 | **subscribe-pr** | 订 PR 事件唤醒总管 | Cursor `subscribe_github_pr`（repo/pr） | 总管环 OPEN 后 | 当第二账本；代替 Issue 回执 | — |
 | **subscribe-ci** | 订分支 CI 终态 | Cursor `subscribe_github_ci` | 执行窗已推分支 | 未知名分支空订；窗里 sleep 轮询 check-runs | — |
-| **pr-ci-ready** | 一眼看 PR 能否合 | `scripts/pr-ci-ready.sh --pr N` | 本窗 squash 合之前 | 轮询；CI 未绿仍合；拿来当执行者 | — |
+| **pr-ci-ready** | 一眼看 PR 能否合 | `scripts/pr-ci-ready.sh --pr N` | 合入之前 | 轮询；CI 未绿仍合；拿来当执行者 | — |
 | **subscribe-timer** | 兜底读合同评论 | Cursor `subscribe_timer` | Issue 评论无原生订约时 | ECS cron 自驱 agent | — |
-| **grok-sandbox-exec** | 本窗执行（改/测/PR/合/回执） | 业主正在说话的这扇 Grok 沙箱 | 需求已对齐、卡已 stamp | spawn 空转子 agent；Cursor 云 Task；SSH ECS grok 当执行者 | 无 |
+| **grok-sandbox-exec** | （已作废）旧本窗执行编制 | 业主正在说话的这扇 Grok 沙箱 | 不再使用 | spawn 空转子 agent；Cursor 云 Task；SSH ECS grok 当执行者 | 无 |
 | **grok-preview-proxy** | 右侧 8080 反代现网 | `scripts/grok-preview-proxy.mjs` · EXPERIENCE §90–95 | 要在 Grok 预览看见 pico.aivia.asia | iframe 现网；8080 再起一套本地 SPA；只 curl 公网 API 当过门 | `PICO_PREVIEW_HOST` · `PICO_PREVIEW_PORT` |
 
-**说明：** `visual-gate` / `tip-pin` 以仓内脚本为准；`tool-status` 对缺失报 `ok:false`。`spawn-executor` / `ecs-grok-exec` **入口已断**（脚本一跑 exit 1）。默认工具 = **grok-sandbox-exec** + **grok-preview-proxy** + **pr-ci-ready** + **ssh-ecs**（只部）。
+**说明：** `visual-gate` / `tip-pin` 以仓内脚本为准；`tool-status` 对缺失报 `ok:false`。`spawn-executor` / `ecs-grok-exec` **入口已断**（脚本一跑 exit 1）。当时默认工具 = **grok-sandbox-exec**（已作废）+ **grok-preview-proxy** + **pr-ci-ready** + **ssh-ecs**（只部）。
 
 ---
 
@@ -84,11 +86,11 @@ missing 非空或 blocked_for_visual_gate → 卡内 BLOCKED，禁止写场景�
 | **无图 Ready / 只读表审查** | #384 一票否决 |
 | **密钥、DEMO 密码进 GitHub/Issue** | 安全 |
 | **Cloud Agent 靠公网 22 / 漂移 egress 白名单当部署通道** | 假通路；真源 = Tailscale MagicDNS（**ssh-ecs**） |
-| **ECS 机上 grok CLI / `scripts/spawn-executor.sh` / `scripts/ecs-grok-exec.sh` / Cursor 云 Task 当执行者** | 业主 2026-08-31 收成：执行者 = 本窗 Grok 沙箱；ECS 只部。两支脚本入口已断 |
+| **ECS 机上 grok CLI / `scripts/spawn-executor.sh` / `scripts/ecs-grok-exec.sh` / Cursor 云 Task 当执行者** | ECS 只部，两支脚本入口已断（同日「执行者 = 本窗 Grok 沙箱」编制已作废） |
 
 ---
 
-## 5. 卡头强制抄录（D4A · UI/交付/Agent 卡）
+## 5. 旧卡头抄录（已作废 · 不再要求抄进卡）
 
 完整可复制块见：[`docs/templates/CARD-HEADER-TOOLING.md`](./templates/CARD-HEADER-TOOLING.md)
 
@@ -135,12 +137,11 @@ bash scripts/tool-status.sh --json   # 机器 JSON · 贴卡回执（无密）
 
 ## 8. 变更
 
-改本表 → PR。任务卡/派发条写 `TOOLING: <id>…`（≤N）。不另建第二工具真源文件。
+本表已归档，不再更新；任务卡不再写 `TOOLING: <id>…`。
 
 ```text
 ════════════════════════════════════
-BINDING · 工具合同 pico · 唯一 ID 表
-批准进仓 · status 证伪 · Cool 清零
+ARCHIVED · 旧工具合同 pico · 协作认 AGENTS.md
 ssh-ecs = Tailscale · CLAIM-WB 仅业主
 ════════════════════════════════════
 ```
