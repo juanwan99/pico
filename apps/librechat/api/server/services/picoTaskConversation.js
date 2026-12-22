@@ -306,7 +306,7 @@ async function importConversation(read, user, conversationId, rawTasks, preferre
         await deleteByIds([prevUser._id, prevAssistant?._id]);
       }
       const photoCount = photoCounts[i];
-      const text = photoCount ? `${run.prompt}\n\n（手机拍了 ${photoCount} 张照片）` : run.prompt;
+      const text = photoCount ? `${run.prompt}\n\n（附件 ${photoCount} 个）` : run.prompt;
       // Write messages first so the sidebar only sees complete turns.
       userMessage = await saveMessage(ctx, {
         conversationId, endpoint, messageId: userMessageId, parentMessageId,

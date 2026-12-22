@@ -596,7 +596,7 @@ describe('Pico mobile task conversations', () => {
       conversationId,
       parentMessageId: Constants.NO_PARENT,
       isCreatedByUser: true,
-      text: '整理备课记录\n\n（手机拍了 2 张照片）',
+      text: '整理备课记录\n\n（附件 2 个）',
     });
     expect(assistant).toMatchObject({
       conversationId,
@@ -633,11 +633,11 @@ describe('Pico mobile task conversations', () => {
     const list = Array.from(messages.values());
     expect(list).toHaveLength(6);
     expect(list.map((m) => m.text)).toEqual([
-      '整理备课记录\n\n（手机拍了 1 张照片）',
+      '整理备课记录\n\n（附件 1 个）',
       '备课记录已整理。',
       '补充重难点',
       '已补充三条重难点。',
-      '再精简成三条\n\n（手机拍了 1 张照片）',
+      '再精简成三条\n\n（附件 1 个）',
       '已精简为三条。',
     ]);
     expect(list[0].parentMessageId).toBe(Constants.NO_PARENT);
