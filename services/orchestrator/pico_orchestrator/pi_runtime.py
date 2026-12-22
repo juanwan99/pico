@@ -11,6 +11,7 @@ import json
 import uuid
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from string import Template
 from typing import Any
@@ -689,6 +690,7 @@ def _load_system_prompt(skill_block: str, skill_catalog: str = "") -> str:
             skill_block=skill_block,
             skill_catalog=catalog,
             office_skill_catalog=office_catalog,
+            today=datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d, %A"),
             ROLE_ADDITIONAL="",
         )
     if "{skill_block}" in raw:
