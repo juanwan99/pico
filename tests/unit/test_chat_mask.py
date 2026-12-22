@@ -18,8 +18,10 @@ COPY = {
                 {"type": "think", "think": f"用 {PASSWORD} 登录"},
                 {"type": "steer", "steer": PASSWORD, "steerId": PASSWORD},
                 {"type": "image_file", "image_file": {"file_id": PASSWORD}},
+                {"type": "summary", "content": [{"type": "text", "text": f"密码是 {PASSWORD}"}]},
             ],
         },
+        {"messageId": "m4", "text": "再试一次", "quotes": [f"密码 {PASSWORD}"]},
     ],
 }
 
@@ -64,8 +66,10 @@ async def test_only_this_chat_is_masked_and_only_what_was_said(ledger, ask) -> N
                     {"type": "think", "think": "用 *** 登录"},
                     {"type": "steer", "steer": "***", "steerId": PASSWORD},
                     {"type": "image_file", "image_file": {"file_id": PASSWORD}},
+                    {"type": "summary", "content": [{"type": "text", "text": "密码是 ***"}]},
                 ],
             },
+            {"messageId": "m4", "text": "再试一次", "quotes": ["密码 ***"]},
         ],
     }
     assert ask(member="member-b").status_code == ask(chat="other").status_code == 204
@@ -89,16 +93,20 @@ async def test_the_passwords_are_dropped_after_a_while(ledger, monkeypatch) -> N
 
 
 @pytest.mark.parametrize(
-    ("title", "clean"),
+    ("title", "ask", "clean"),
     [
-        (f"密码 {PASSWORD}", "密码 ***"),
-        (f"密码 {PASSWORD}，填好第…", "密码 ***，填好第…"),
-        (f"登录练习站，密码 {PASSWORD[:4]}…", "登录练习站，密码 ***…"),
-        ("登录练习站，再把…", "登录练习站，再把…"),
-        (f"登录 {PASSWORD[:4]}", f"登录 {PASSWORD[:4]}"),
+        (f"密码 {PASSWORD}", f"密码 {PASSWORD}", "密码 ***"),
+        (f"密码 {PASSWORD}，填好第…", f"密码 {PASSWORD}，填好第一页", "密码 ***，填好第…"),
+        (f"登录，密码 {PASSWORD[:4]}…", f"登录，\n密码  {PASSWORD}，再填", "登录，密码 ***…"),
+        (f"登录，密码{PASSWORD[:1]}…", f"登录，密码{PASSWORD}", "登录，密码***…"),
+        (f"登录，密码 {PASSWORD}…", f"登录，密码 {PASSWORD}，再填", "登录，密码 ***…"),
+        # The same letter, but no password goes on from there.
+        (f"整理高三{PASSWORD[:1]}…", f"整理高三{PASSWORD[:1]}班的名单", f"整理高三{PASSWORD[:1]}…"),
+        (f"登录 {PASSWORD[:4]}", f"登录 {PASSWORD[:4]}", f"登录 {PASSWORD[:4]}"),
     ],
 )
-def test_a_password_cut_by_the_title(title: str, clean: str) -> None:
+def test_a_password_cut_by_the_title(title: str, ask: str, clean: str) -> None:
     from app.ask_mask import mask_chat
 
-    assert mask_chat(title, [], {PASSWORD}) == {"title": clean, "messages": []}
+    said = [{"messageId": "m1", "text": ask}, {"messageId": "m2", "text": f"密码 {PASSWORD}"}]
+    assert mask_chat(title, said, {PASSWORD})["title"] == clean

@@ -27,8 +27,9 @@ _typed: dict[str, set[str]] = {}
 # after the run has ended.
 _chats: dict[str, tuple[tuple[str, str, str], set[str]]] = {}
 CHAT_KEEP_S = 600
-# What was said, in a workbench message or one of its parts. Other keys are links and ids.
-_PART_KEYS = ("text", "think", "steer", "error")
+# What was said, in a workbench message, its parts, or the parts a summary holds. Other keys
+# are links and ids.
+_SAID_KEYS = ("text", "think", "steer", "error", "content", "quotes", "summary")
 
 
 def typed_in(run_id: str) -> set[str]:
@@ -45,34 +46,40 @@ def typed_in_chat(chat: tuple[str, str, str]) -> set[str]:
     return {v for key, values in _chats.values() if key == chat for v in values}
 
 
-def _mask_title(title: str, values: set[str]) -> str:
-    """The workbench cuts the first message into a title: a password cut there is only half."""
-    title = mask_values(title, values)
-    said = title.removesuffix("…")
-    if said == title:
-        return title
-    halves = (v[:n] for v in values for n in range(len(v) - 1, 0, -1) if said.endswith(v[:n]))
+def _mask_title(title: str, messages: list[dict[str, Any]], values: set[str]) -> str:
+    """The workbench cuts the first message into a title: a password cut there is only half.
+    It is one only if a message goes on with the rest."""
+    cut = title.removesuffix("…")
+    asks = [" ".join((m.get("text") or "").split()) for m in messages] if cut != title else []
+    halves = (
+        v[:n]
+        for v in values
+        for n in range(1, len(v))
+        if cut.endswith(v[:n]) and any(cut[-n - 1 :].lstrip() + v[n:] in ask for ask in asks)
+    )
     half = max(halves, key=len, default="")
-    return f"{said.removesuffix(half)}{MASK}…" if half else title
+    if not half:
+        return mask_values(title, values)
+    return f"{mask_values(cut.removesuffix(half), values)}{MASK}…"
 
 
-def _mask_part(part: dict[str, Any], values: set[str]) -> dict[str, Any]:
-    return {
-        k: mask_values(v, values) if k in _PART_KEYS and isinstance(v, str) else v
-        for k, v in part.items()
-    }
+def _mask_said(said: Any, values: set[str]) -> Any:
+    if isinstance(said, str):
+        return mask_values(said, values)
+    if isinstance(said, list):
+        return [_mask_said(part, values) for part in said]
+    if isinstance(said, dict):
+        return {k: _mask_said(v, values) if k in _SAID_KEYS else v for k, v in said.items()}
+    return said
 
 
 def mask_chat(title: str, messages: list[dict[str, Any]], values: set[str]) -> dict[str, Any]:
     """The title, and the messages that change: the workbench writes just those back."""
-    changed = []
-    for message in messages:
-        clean = _mask_part(message, values)
-        if message.get("content"):
-            clean["content"] = [_mask_part(part, values) for part in message["content"]]
-        if clean != message:
-            changed.append(clean)
-    return {"title": _mask_title(title, values), "messages": changed}
+    clean = [(message, _mask_said(message, values)) for message in messages]
+    return {
+        "title": _mask_title(title, messages, values),
+        "messages": [new for old, new in clean if new != old],
+    }
 
 
 async def mask_ask(run_id: str, values: Iterable[str]) -> None:
