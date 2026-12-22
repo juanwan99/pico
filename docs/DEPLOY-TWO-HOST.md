@@ -1,8 +1,10 @@
 # 双机部署：写代码 ECS（跳板）+ Pico 生产机
 
+> **STATUS: ARCHIVED（历史档案 · #9712 核销）** — 现行部署已收敛为单机 `/opt/pico` 的 `scripts/prod-update.sh`，见 `AGENTS.md`；下文仅供历史查考，章节号保留给历史脚本引用。
+
 ```
 DOC: docs/DEPLOY-TWO-HOST.md
-STATUS: BINDING 运维约定
+STATUS: ARCHIVED（原双机运维约定，已被单机发版替代）
 DATE: 2026-07-30
 UPDATED: 2026-08-01
 ```
@@ -18,7 +20,7 @@ ssh: Could not resolve hostname pico-prod  →  部署 BLOCKED  →  合 main �
 
 **一次性必须完成（业主/运维）：**
 
-1. 在 **能 SSH 到生产机的机器**（文档称 dev-ecs）写入下面 `Host pico-prod`（`HostName` 用生产机 IP；公网 A 记录文档值为 `139.196.147.40`，若已变以实际为准）。  
+1. 在 **能 SSH 到生产机的机器**（文档称 dev-ecs）写入下面 `Host pico-prod`（`HostName` 用生产机 IP；文中以 `<prod-ip>` 占位）。  
 2. `ssh -o BatchMode=yes pico-prod 'hostname; test -d /opt/pico && echo HAS_PICO'` 成功。  
 3. 再允许任何「部署窗」任务；失败只写 `## BLOCKED`，禁止假 DEPLOYED。
 
@@ -84,7 +86,7 @@ test "$(git rev-parse origin/main)" = "$(git rev-parse FETCH_HEAD)"
 ```sshconfig
 Host pico-prod
   # 公网文档 IP（DEPLOY-PUBLIC）；变更时只改这一行，勿幻想 DNS 里有 pico-prod
-  HostName 139.196.147.40
+  HostName <prod-ip>
   User REPLACE_DEPLOY_USER
   IdentityFile ~/.ssh/pico_prod_deploy
   IdentitiesOnly yes

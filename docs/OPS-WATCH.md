@@ -1,5 +1,7 @@
 # pico 运维巡检（pico#1273）
 
+> 本文记录脚本配置与巡检口径；生产主机各定时单元实际启停与运行态以实时 `systemctl --user list-timers 'pico-*'` 为准，不以静态文档替代实时状态。
+
 ECS 用户定时器 `pico-ops-watch.timer` 每 5 分钟跑一次 `scripts/pico_ops_watch.py check`。只读，不碰现网数据，不调模型。某项变坏时发一封信，恢复时再发一封；还坏着就每 6 小时提醒一次。发信复用 `~/scripts/edu-backup-alert.py`（和 edu-core 备份、健康探针同一个通道）。日志写 `~/logs/pico-ops-watch.log`，状态写 `~/logs/pico-ops-watch.json`。
 
 | 项 | 看什么 | 什么时候算坏 |

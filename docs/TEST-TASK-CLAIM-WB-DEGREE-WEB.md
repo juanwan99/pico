@@ -1,5 +1,7 @@
 # 测试任务 · T-CLAIM-WB-DEGREE-WEB
 
+> **STATUS: ARCHIVED（历史档案 · #9712 核销）** — 旧核阶段验收记录，保留供历史查考；现行默认运行核说明见 `docs/TRUTH-FREEZE.md`，不再要求 `health=pi-agent`。
+
 ```
 TYPE: TEST
 PAIR: T-CLAIM-WB-DEGREE-WEB

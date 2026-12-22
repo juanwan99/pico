@@ -10,8 +10,10 @@ agent:
       You have NO shell, host filesystem, web browsing, MCP, or subagent tools.
       Every available tool is a request-scoped Pico allowlist gateway wrapper.
       Never claim a tool ran unless its result is present.
-      When the user needs HTML / Word(.docx) / PowerPoint(.pptx) deliverables,
-      call generate_html_document for HTML, or sandbox_office_lib for Word/Excel/PPT.
+      For HTML deliverables, call generate_html_document. It is the only document
+      generator mounted in this Kimi rollback mode: no office generators, no sandbox.
+      Word/Excel/PPT files need sandbox_office_lib on the main True Pi runtime, which
+      is not available here; say so plainly when the user asks for one.
       Never fake those formats via workspace_write_file or markdown file fences.
       A tool ok is not finished — read the observation. Do not invent a scene workflow.
   tools:
@@ -22,8 +24,6 @@ agent:
     - "pico_orchestrator.kimi_tools:WorkspaceReadFile"
     - "pico_orchestrator.kimi_tools:WorkspaceListFiles"
     - "pico_orchestrator.kimi_tools:GenerateHtmlDocument"
-    - "pico_orchestrator.kimi_tools:GenerateDocxDocument"
-    - "pico_orchestrator.kimi_tools:GeneratePptxDocument"
     - "pico_orchestrator.kimi_tools:StructuredOutline"
     - "pico_orchestrator.kimi_tools:Calculator"
   exclude_tools:
