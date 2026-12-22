@@ -2659,11 +2659,13 @@ def build_default_gateway(
     """
     from pico_orchestrator.edu_agent_tools import register_edu_agent_tools
     from pico_orchestrator.page_mutations import register_propose_page_mutation
+    from pico_orchestrator.save_to_field import register_save_to_field
 
     gw = AllowlistGateway()
     register_propose_page_mutation(gw, page_mutations)
     register_edu_agent_tools(gw)
     store = artifact_store or _UnavailableArtifactStore()
+    register_save_to_field(gw, store)
     h = _workspace_handlers(store)
     write_file = h["workspace_write_file"]
     read_file = h["workspace_read_file"]

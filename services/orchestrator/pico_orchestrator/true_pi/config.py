@@ -94,6 +94,7 @@ ALLOWED_GATEWAY_TOOLS: frozenset[str] = frozenset(
         "propose_page_mutation",
         "edu_query_list",
         "edu_query",
+        "edu_save_to_field",
     }
 )
 

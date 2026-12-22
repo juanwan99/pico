@@ -98,6 +98,7 @@ async def land_and_record(
     payload["code"] = str(outcome.get("code") or ("landed" if landed else "edu.land_failed"))
     if landed:
         payload["edu_id"] = outcome.get("id")
+        payload["saved_as"] = outcome.get("title") or title  # the field numbers a name it already has
         payload["kind"] = outcome.get("kind") or ""
         payload["zone"] = outcome.get("zone") or "draft"
     else:
