@@ -1,3 +1,5 @@
+> **STATUS: ARCHIVED（历史档案 · `#9712` 核销）** — 本文件为历史记录，不再作为现行目标、规格或过门；现行规范见 `AGENTS.md` 与 `docs/TRUTH-FREEZE.md`。
+
 # Pico 交接文档 · Web WorkBuddy 程度 + Pi 编排（业主拍板）
 
 ```
