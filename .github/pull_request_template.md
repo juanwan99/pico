@@ -1,31 +1,17 @@
-## Goal
-<!-- Product outcome; this authorizes same-scope merge + stage-A deploy intent under OneFlow -->
+<!-- 协作流程只认 AGENTS.md → TASK-POLICY.md §2。风险分档与自签合入已废：每张 PR 都要 ap-review 独立审，经 ap-land 合入、发版，再验收。 -->
+<!-- 只写 Refs，不写 Closes / Fixes：关单在验收之后。下面的字段是机读的，每条独占一行，填真实结果，没跑就空着。 -->
 
-## OneFlow
-- [ ] One writer · one branch · one PR
-- [ ] Risk: 绿 / 黄 / 红 （见 docs/WORKFLOW.md）
-- [ ] Paths in scope:
-- [ ] Forbidden paths avoided (edu-cloud, old shells, PROXY=1)
+Contract: #
+Refs #
 
-## CANDIDATE（push 后填）
-- SHA: `<!-- 40-char -->`
-- CI: pending / success / failure
-- Review (黄/红): pending / PASS / REVISE / BLOCKED @SHA
-- UI/prod smoke (if user-visible): pending / PASS · evidence:
+## 变更说明
+<!-- 改了什么、为什么；对应卡上的哪几条目标 -->
 
-## Evidence map
-| Acceptance item | Evidence |
-|-----------------|----------|
-| | pytest / Actions / smoke |
+## 验证
+<!-- 逐条对卡面验收（含反例）：命令 → 结果 -->
 
-## BLOCKED
-- none /
-
-## Deploy (after MERGED · stage A)
-- [ ] main pull on target host
-- [ ] rebuild api / librechat if needed
-- [ ] `health.git_sha` matches
-- [ ] `## DEPLOYED` comment posted
-
-## Refs
-- docs/ONEFLOW.md · docs/WORKFLOW.md · docs/MASTER-PLAN.md
+## 回执
+<!-- SHA 填送审的 40 位 head；命中 AGENTS.md「E2E-PATHS」必填 E2E，格式：命令 → 结果 @环境；现网形态写现网只读真数据与空状态跑了什么 → 结果 -->
+SHA:
+E2E:
+现网形态:

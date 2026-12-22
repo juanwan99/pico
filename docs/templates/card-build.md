@@ -1,35 +1,16 @@
-<!-- OneFlow v2 · 复制到 Issue · 只改「改这里」 · 无 stamp-ok 拒领 -->
+# 执行卡（ARCHIVED · 历史模板）
 
 ```text
-总管戳：
-同域在飞？ 改这里
-残债新卡？ 否
+STATUS: ARCHIVED · 旧 OneFlow v2 执行卡模板，仅供历史查阅，禁止再复制开卡
+SUPERSEDED_BY: AGENTS.md（协作流程只认唯一通用任务协作规范正本 TASK-POLICY.md）；开卡用 .github/ISSUE_TEMPLATE/ 的执行卡
+VOID_NOTE: 总管戳 / `stamp-ok` 拒领、绿 / 黄 / 红风险栏、`CLAIM` 自签回执、「总管条件满足后自签关」均作废。
 ```
-
-# 执行卡 · T-改这里-ID
-
-开工先读（只读，禁止把正文贴进卡）：
-docs/EXPERIENCE.md · docs/STATE-NOW.md
-
-派给执行窗时：对话只贴 docs/templates/dispatch-slip.md。禁止把本卡全文粘进聊天。
-
-## 合同
-
-- **结果：** 改这里（一句人话，老师在 pico.aivia.asia 能看见什么）
-- **不准：** 执行窗关卡 · 直推 main · ship-bff-web · 改这里
-- **过门：**
-  - T1 改这里（人路径）
-- **部署：** 有差才 `PICO_DEPLOY_SHA=<40位> bash /opt/pico/scripts/prod-update.sh` 一次；对 `curl -fsS https://pico.aivia.asia/api/pico/tip`。没差写不部
-
-T-ID：T-改这里-ID · 风险：绿/黄/红 · PASS：总管条件满足后自签关
-
-## 回执
 
 ```text
-CLAIM T-改这里-ID · 窗名 · DONE
-PR：#
-SHA：live = origin/main =
-过门：T1 过/不过 · 证据
-剩下：无
-PASS：未签 / 总管已签
+【旧执行卡 · 已作废 · 勿复制】
+总管戳：同域在飞？ · 残债新卡？
+合同：结果（老师能看见什么）· 不准 · 过门 · 部署
+回执：CLAIM · PR · SHA · 过门 · 剩下 · PASS
 ```
+
+原文见 git 历史。
