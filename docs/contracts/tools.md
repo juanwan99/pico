@@ -60,6 +60,7 @@ Tool `name` MUST match: `^[a-zA-Z][a-zA-Z0-9_]*$`
 | `propose_page_mutation` | local (sidebar with `affordances[]` only) | no | Stages one or more left-page changes for the school confirm card (no school write) · §4.7 |
 | `web_search` | web (gateway) | no | DeepSeek official server-side search; sources or honest 未检索 |
 | `web_fetch` | web (gateway) | no | Read one public http(s) URL → truncated text |
+| `edu_save_to_field` | edu-write (default workbench turn of a school member only) | **yes** | Saves files of this conversation into a school field the teacher named, as new drafts and as the teacher; same bytes under the same name go to a field once per run, so no `idempotency_key`; the field stays with the conversation for later turns · #1979 |
 
 Workspace generate/verify tools remain registered on the product gateway (see true-Pi bridge allowlist). This table lists the original Phase-1 names plus the #507 web pair.
 

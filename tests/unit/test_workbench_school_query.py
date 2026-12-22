@@ -17,6 +17,7 @@ from pico_orchestrator.capability_loading import CORE_VISIBLE_TOOLS
 from pico_orchestrator.edu_agent_tools import EDU_AGENT_TOOLS
 from pico_orchestrator.edu_sidebar import EDU_SIDEBAR_DEFAULT_TOOLS
 from pico_orchestrator.run_types import RunCaps
+from pico_orchestrator.save_to_field import SAVE_TO_FIELD
 from pico_orchestrator.true_pi.client import FakeTransport
 from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 
@@ -59,7 +60,7 @@ async def _visible(principal: Principal, **caps: Any) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_default_workbench_turn_has_school_queries() -> None:
-    assert await _visible(Principal()) == [*CORE_VISIBLE_TOOLS, *EDU_AGENT_TOOLS]
+    assert await _visible(Principal()) == [*CORE_VISIBLE_TOOLS, *EDU_AGENT_TOOLS, SAVE_TO_FIELD]
 
 
 @pytest.mark.asyncio

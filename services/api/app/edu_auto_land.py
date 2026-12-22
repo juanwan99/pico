@@ -53,6 +53,7 @@ async def land_and_record(
     conversation_id: str,
     artifact_id: str = "",
     task_id: str = "",
+    field_before: str | None = None,
 ) -> dict[str, Any]:
     """Land one file (as the ledger stores it) and write its event. The same bytes under the
     same name go to one field once per run: saved when the teacher named it
@@ -65,6 +66,7 @@ async def land_and_record(
         "title": title,
         "field_id": field_id,
         "mode": "copy",
+        **({} if field_before is None else {"field_before": field_before}),
     }
     try:
         raw = decode_artifact_payload(inline, encoding)
@@ -98,6 +100,7 @@ async def land_and_record(
     payload["code"] = str(outcome.get("code") or ("landed" if landed else "edu.land_failed"))
     if landed:
         payload["edu_id"] = outcome.get("id")
+        payload["saved_as"] = outcome.get("title") or title  # the field numbers a name it already has
         payload["kind"] = outcome.get("kind") or ""
         payload["zone"] = outcome.get("zone") or "draft"
     else:
@@ -130,6 +133,11 @@ async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[di
     if not convo:
         return []
     field_id = await load_named_field_id(session, task.school_id, task.membership_id, convo)
+    landed = select(EventRow).where(EventRow.run_id == run_id, EventRow.type == LANDED_EVENT)
+    named = [row.payload for row in await session.scalars(landed.order_by(EventRow.seq))]
+    if named:  # a field named in this run is for the turns to come: end with the one it began with
+        field_id = named[0].get("field_before", field_id)
+    done = {(row["title"], row["sha256"]) for row in named}
     rows = (
         (
             await session.execute(
@@ -148,6 +156,7 @@ async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[di
         and str(row.title or "").strip() not in _BOOKKEEPING
         and classify_land_kind(str(row.title or "")) in {"page", "material"}
         and str(row.title or "").strip().lower().rsplit(".", 1)[-1] not in _IMAGE_EXT
+        and (str(row.title or "").strip(), row.content_sha256) not in done
     ]
     if not candidates:
         return []
