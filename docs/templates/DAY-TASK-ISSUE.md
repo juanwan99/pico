@@ -1,18 +1,14 @@
-# 日间任务书模板 → 已并入标准任务卡
+# 日间任务书模板 → 已由执行卡表单取代
 
 ```
 STATUS: SUPERSEDED as primary format
 DATE: 2026-08-06
-USE: docs/TASK-CARD-STANDARD.md
-EXAMPLE: docs/DAY-TASK-P0-PI-CUTOVER.md · Issue 标题「标准任务卡 · T-…」
+USE: .github/ISSUE_TEMPLATE/execute.yml（执行卡表单）
 ```
 
 **不要再用本页旧「TYPE: DAY + 多窗分轨」当派卡正文。**
 
-请直接复制：
-
-1. [`docs/TASK-CARD-STANDARD.md`](../TASK-CARD-STANDARD.md) **§3 空白模板**
-2. 或现行示例 [`docs/DAY-TASK-P0-PI-CUTOVER.md`](../DAY-TASK-P0-PI-CUTOVER.md)
+请直接用现行执行卡表单 [`.github/ISSUE_TEMPLATE/execute.yml`](../../.github/ISSUE_TEMPLATE/execute.yml)。
 
 认领块固定形态：
 
