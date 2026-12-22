@@ -25,6 +25,7 @@ import { useComposerMaterials } from '~/hooks/Pico/useComposerMaterials';
 import Landing from './Landing';
 import MainDeliveryStrip from './MainDeliveryStrip';
 import PicoAskBar from './PicoAskBar';
+import PlanChecklistBar from './PlanChecklistBar';
 import { PicoChatResultRail, PicoChatTaskBar } from './PicoChatChrome';
 import Header from './Header';
 import { cn } from '~/utils';
@@ -255,6 +256,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
                           conversationId={conversationId}
                           open={materials.open}
                         />
+                        <PlanChecklistBar key={ledger.run?.id} run={ledger.run} events={ledger.events} />
                         <PicoAskBar run={ledger.run} events={ledger.events} />
                         <ChatForm index={index} placeholder={chatFormPlaceholder} />
                       </div>
