@@ -21,5 +21,6 @@ test('every place that still holds the typed value is named, its text is not', (
   assert.deepEqual(leftIn(chat(ask('***'), '右上角是 Logout。'), secret), []);
   assert.deepEqual(leftIn(chat(ask(secret), `密码 ${secret} 已填`, `密码填 ${secret}`), secret),
     ['/title', '/messages/0/text', '/messages/1/content/0/text']);
+  assert.ok(ask(secret).slice(0, 36).includes(secret), '标题取前 36 字，口令要落在里面');
   assert.ok(ask(secret).includes(site) && ask(secret).includes(user) && !again.includes(secret));
 });
