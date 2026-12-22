@@ -31,11 +31,16 @@ A="$T/.edu-core/acceptance.lock"
 out="$(HOME="$T" PICO_DEPLOY_SHA=abc bash -c ". '$ROOT/scripts/edu-accept-lock.sh'; edu_accept_lock_take && ! flock -n -s '$L' true && flock -n -s '$A' true && ! flock -n '$A' true && echo ONLY_GROUP" 2>&1)"
 check "default: pico group alone, whole-host lock shared" 0 $? "$out" "ONLY_GROUP"
 
-flock "$A" sleep 2 >/dev/null 2>&1 & sleep 0.3
+# A full run holds it alone and retakes it 0.3s after each batch: the deploy must get in at the gap,
+# without looking like the `flock -w … 8` waiter that makes edu-core hold every check back.
+( flock "$A" sleep 2; sleep 0.3; flock "$A" sleep 5 ) >/dev/null 2>&1 & sleep 0.3
 t0=$SECONDS; take "$L" >"$T/out" 2>&1 & deploy=$!; sleep 0.7
-[ -z "$(for q in /proc/[0-9]*; do [ "$q/fd/8" -ef "$A" ] && echo "$q"; done)" ] && echo "ok   not queued on acceptance.lock" || { echo "FAIL queued on acceptance.lock"; fail=1; }
-wait $deploy; check "full run owns the host → polls, then held" 0 $? "$(cat "$T/out")" "HELD8"
-[ $((SECONDS - t0)) -ge 2 ] && echo "ok   waited for the full run" || { echo "FAIL did not wait for the full run"; fail=1; }
+seen=
+for q in /proc/[0-9]*; do [ "$q/fd/8" -ef "$A" ] && seen=1; done
+[ -z "$seen" ] && echo "ok   not queued on acceptance.lock fd 8" || { echo "FAIL queued on acceptance.lock fd 8"; fail=1; }
+wait $deploy; check "full run owns the host → up to 90m, in at the gap between batches" 0 $? "$(cat "$T/out")" "waiting up to 90m"
+took=$((SECONDS - t0)); { [ $took -ge 1 ] && [ $took -le 4 ]; } && echo "ok   got in at the gap" || { echo "FAIL took ${took}s"; fail=1; }
+wait
 flock "$A" sleep 100 >/dev/null 2>&1 & holder=$!; sleep 0.3
 out="$(PICO_EDU_ACCEPT_LOCK_WAIT_MIN=0 take "$L")"; check "full run past the wait → BLOCKED rc 17" 17 $? "$out" "owns the host"
 pkill -P $holder 2>/dev/null; kill $holder 2>/dev/null; wait $holder 2>/dev/null

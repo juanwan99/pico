@@ -507,8 +507,8 @@ def _run_deploy(
             "PICO_DEPLOY_LOCK": _bash_path(production.parent / "deploy.lock"),
             "PICO_RELEASE_PROOF_LOCK": _bash_path(production.parent / "proof.lock"),
             "PICO_ACCEPT_LOCK": _bash_path(production.parent / "pico-acceptance.lock"),
-            # Nor the edu-core acceptance lock (edu-core#4735): a fixture dir, absent → skip.
-            "PICO_EDU_ACCEPT_LOCK": _bash_path(production.parent / "no-edu-core" / "acceptance.lock"),
+            # Nor the edu-core pico group lock (#1858): a fixture dir.
+            "PICO_EDU_ACCEPT_LOCK": _bash_path(production.parent / "no-edu-core" / "groups" / "pico.lock"),
             # E2E smoke gate: the host reads PICO_OPENAI_PROXY_KEY from /opt/pico/.env.
             "PICO_SMOKE_KEY": "smoke-fixture-key",
             "PICO_OPS_ENV_TRAIL": str(production.parent / "env-trail"),

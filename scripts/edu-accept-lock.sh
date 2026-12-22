@@ -5,15 +5,16 @@
 # so the deploy takes just that lock exclusively before drain + recreate and holds it to the
 # end (fd 8, closed on exit). Runs that own the whole host (nightly full run, library batches)
 # take ~/.edu-core/acceptance.lock exclusively and no group, so the deploy also joins that lock
-# shared (fd 7). Join by polling `flock -n -s`, never `flock -w`: a waiter there stops every
-# check (#1858). Checks that never ask Pico keep running, and waiting here holds nobody back.
+# shared, on fd 7: edu-core's try_turn stops every check only for `flock -w … 8` (#1858). It
+# blocks instead of polling, or it would miss the gap between two nightly batches; a batch can
+# own the host for about an hour, hence 90 minutes. Neither wait holds other checks back.
 # No retry, no skip on timeout: past the wait we stop before touching containers.
 # Host without ~/.edu-core: no-op.
 edu_accept_lock_take() {
   local lock="${PICO_EDU_ACCEPT_LOCK:-$HOME/.edu-core/acceptance-groups/pico.lock}"
   local host_dir; host_dir="$(dirname "$(dirname "$lock")")"
   local wait_min="${PICO_EDU_ACCEPT_LOCK_WAIT_MIN:-30}"
-  local deadline=$((SECONDS + wait_min * 60))
+  local host_wait_min="${PICO_EDU_ACCEPT_LOCK_WAIT_MIN:-90}"
   if [ ! -d "$host_dir" ]; then
     echo "[pico] edu-core acceptance lock: $host_dir absent — skip"
     return 0
@@ -28,13 +29,13 @@ edu_accept_lock_take() {
     fi
   fi
   exec 7>>"$host_dir/acceptance.lock"
-  until flock -n -s 7; do
-    if [ "$SECONDS" -ge "$deadline" ]; then
-      echo "[pico] BLOCKED: a full edu-core run still owns the host after ${wait_min}m ($host_dir/acceptance.lock); containers untouched" >&2
+  if ! flock -n -s 7; then
+    echo "[pico] a full edu-core run owns the host — waiting up to ${host_wait_min}m"
+    if ! flock -s -w "$((host_wait_min * 60))" 7; then
+      echo "[pico] BLOCKED: a full edu-core run still owns the host after ${host_wait_min}m ($host_dir/acceptance.lock); containers untouched" >&2
       return 17
     fi
-    sleep 3
-  done
+  fi
   echo "[pico] edu-core pico group lock held"
 }
 
