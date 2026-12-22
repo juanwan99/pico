@@ -26,10 +26,12 @@ out="$(take "$L")"; check "free lock → held" 0 $? "$out" "HELD8"
 grep -q " pico-deploy abc$" "$L.owner" && echo "ok   owner pico-deploy" || { echo "FAIL owner: $(cat "$L.owner")"; fail=1; }
 
 echo "x ship-queue sha" >"$L.owner"
-flock "$L" sleep 3 >/dev/null 2>&1 & sleep 0.3
+flock -s "$L" sleep 3 >/dev/null 2>&1 & sleep 0.3
 t0=$SECONDS; out="$(take "$L")"; rc=$?
-check "busy → waits 10 minutes at most, then held" 0 $rc "$out" "waiting up to 10m"
+check "checks running → waits 10 minutes at most, then held" 0 $rc "$out" "waiting up to 10m"
 [ $((SECONDS - t0)) -ge 2 ] && echo "ok   waited for holder" || { echo "FAIL did not wait"; fail=1; }
+flock "$L" sleep 1 >/dev/null 2>&1 & sleep 0.3
+out="$(take "$L")"; check "nightly full run holds it alone → waits up to 90, then held" 0 $? "$out" "waiting up to 90m"
 
 # edu-core lets new checks in on shared locks and only holds them back for a waiter it
 # recognises: `flock -w … 8` with fd 8 on this lock (scripts/acceptance.sh try_turn).
