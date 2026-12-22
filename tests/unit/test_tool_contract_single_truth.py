@@ -71,6 +71,9 @@ ANCHORS: dict[str, tuple[str, ...]] = {
         "一轮结束后会话仍保留",
         "闲置超过",
         "session_ttl_seconds",
+        "typed like any other value",
+        "do not ask for it",
+        "「在右边网页里直接输就行，登录会记住」",
         (
             "Before reporting that the login form is open, check the snapshot and, if "
             "has_password_input is false, find and click a Login or Sign up entry and confirm "
