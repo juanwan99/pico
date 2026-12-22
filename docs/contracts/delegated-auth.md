@@ -5,7 +5,7 @@ STATUS: FROZEN
 VERSION: 1.0
 OWNER_VALIDATE: Pico
 OWNER_ISSUE_PHASE1: Pico test issuer
-OWNER_ISSUE_PHASE3: edu-cloud
+OWNER_ISSUE_PHASE3: edu-core
 SCHEMA: packages/contracts/schemas/delegated-claims.schema.json
 ```
 
@@ -44,7 +44,7 @@ SCHEMA: packages/contracts/schemas/delegated-claims.schema.json
 | `ai:run` | Create tasks, start/cancel runs, invoke tools |
 | `ai:confirm` | Confirm change proposals |
 | `ai:admin` | Reserved (platform); not used in school tokens Phase 1 |
-| `ai:school-run` | Additive. School-paid run: required when `bill` is `school` or `grading`, forbidden when `bill` is `member`. edu's AI feature table decides the bill per `entry`; exam entries, school patrol entries and some sidebar entries are school-paid. |
+| `ai:school-run` | Additive. School-paid run: required when `bill` is `school` or `grading`, forbidden when `bill` is `member`. edu's AI feature table decides the bill per `entry`; most exam entries, school patrol entries and some sidebar entries are school-paid (which exam entries bill the member: see edu's table). |
 | `ai:exam-grading` | Additive. Exam marking lane (transcribe / score / rubric), not held by the chat rate limiter. Present if and only if `bill` is `grading`. |
 | `ai:steward-public` | The school's public steward patrol: a role, not a person. No `membership_id`; Pico books it to the school under a fixed ledger slot. Person-only routes answer 403 `auth.steward_public_denied`. |
 | `feat:kb` `feat:rerank` `feat:image` `feat:deep` `feat:office` | Teacher-chosen switches (#1042). **No `feat:*` in the token = all on.** Any `feat:*` present = allowlist; features not listed answer `feature.off` (403 / tool error). edu stores the choice; Pico only reads. |
@@ -103,7 +103,7 @@ Error body shape:
 
 ## 6. Phase 3 edu issuer duties
 
-edu-cloud MUST:
+edu-core MUST:
 
 1. Authenticate the human/session in edu.
 2. Mint Pico token only for **verified** membership in `school_id`.

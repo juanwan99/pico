@@ -50,7 +50,7 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 | 0 | **[LAW-NO-SELF-BUILD-THIN-ADAPTER.md](./LAW-NO-SELF-BUILD-THIN-ADAPTER.md)** | 禁止自研 |
 | 0 | **[ADR-CAPABILITY-LOADING.md](./ADR-CAPABILITY-LOADING.md)** | 能力加载纪律（少常驻 · Skill 渐进披露 · 禁自研选工具核）· 不当在飞 |
 | 0 | **[EXPERIENCE.md](./EXPERIENCE.md)** | 经验唯一 · 按域 · 派发点名 ≤3 · 不是产品规格 |
-| 0 | **[TOOLING-CATALOG.md](./TOOLING-CATALOG.md)** | 工具唯一 ID 表 |
+| — | [TOOLING-CATALOG.md](./TOOLING-CATALOG.md) | 已归档旧工具表，仅供查阅 · 在用脚本以 `scripts/` 现物和 AGENTS.md 登记为准 |
 | — | **[ADR-OFFICE-DOC-PIPELINE.md](./ADR-OFFICE-DOC-PIPELINE.md)** | 办公文档选型 · **spec 不是天花板**（v1.4 压过 8-26「spec 是真源」）· 不当在飞 |
 | — | [MEMORY-RESET.md](./MEMORY-RESET.md) | 考古错误记忆 · 不当经验真源 |
 | — | [TASK-CARD-STANDARD.md](./TASK-CARD-STANDARD.md) | 卡面冻结 · 禁改形状 |
@@ -82,7 +82,7 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 **现况:** [STATE-NOW.md](./STATE-NOW.md)  
 **冻结令:** [#634](https://github.com/juanwan99/pico/issues/634)  
 **在飞:** [#1091](https://github.com/juanwan99/pico/issues/1091)（线索 [#1090](https://github.com/juanwan99/pico/issues/1090)）  
-**经验 / 工具:** [EXPERIENCE.md](./EXPERIENCE.md) · [TOOLING-CATALOG.md](./TOOLING-CATALOG.md)  
+**经验 / 工具:** [EXPERIENCE.md](./EXPERIENCE.md) · `scripts/` 现物和 [AGENTS.md](../AGENTS.md) 登记  
 **北极星:** [WHAT-IS-PICO.md](./WHAT-IS-PICO.md) §1.1（总）· [DIRECTION-NOW.md](./DIRECTION-NOW.md) §0-star v1.6（引擎与工作台）  
 **冻结:** [TRUTH-FREEZE.md](./TRUTH-FREEZE.md) v3.1  
 **不当下一张:** #627 / #628 / #646 / 任何 DAY-TASK · 无业主点头不开办公减法卡

@@ -1,42 +1,43 @@
 name: 调查卡
-description: 只查不改。过门要 ①点击 ②日志 ③源码。
+description: 只查不改。过门要 ①点击 ②日志 ③源码。协作流程只认 AGENTS.md 指向的正本。
 labels: []
 body:
   - type: textarea
-    id: stamp
+    id: goal
     attributes:
-      label: 总管戳
-      value: |
-        总管戳：
-        同域在飞？ 改这里
-        残债新卡？ 否
+      label: 要查清的事
+      description: 开工先读 AGENTS.md。一张卡只查一件事，写成可证伪的一句。
+      placeholder: 查清……
     validations:
       required: true
   - type: textarea
-    id: card
+    id: scope
     attributes:
-      label: 合同（四行）
-      value: |
-        # 调查卡 · T-改这里-ID
-
-        开工先读（只读，禁止把正文贴进卡）：
-        docs/ONEFLOW.md · docs/MEMORY-RESET.md · docs/TOOLING-CATALOG.md
-
-        ## 合同
-
-        - **结果：** 查清改这里
-        - **不准：** 装过 · 开始大改码 · 建议 T-*-DEBT · 签产品 PASS
-        - **过门：** ①点击 ②日志 ③源码
-        - **部署：** 不部
-
-        ## 回执
-
-        ```text
-        CLAIM T-改这里-ID · 窗名 · DONE
-        SHA：live =
-        查清：
-        建议下一张执行卡结果（一句）：
-        PASS：不签（调查卡 completed）
-        ```
+      label: 范围
+      description: 要查的入口、模块，以及明确不碰的部分。调查卡不改代码、不部署。
+      placeholder: |
+        要查：
+        不碰：
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: 验收
+      description: 每条结论都要有 ①点击 ②日志 ③源码 三样证据，缺一就是没查完。
+      placeholder: |
+        - [ ] ①点击：
+        - [ ] ②日志：
+        - [ ] ③源码：
+        - [ ] 建议下一张执行卡（一句）：
+    validations:
+      required: true
+  - type: textarea
+    id: authorization
+    attributes:
+      label: 授权
+      description: 写依据（业主原话与时间、主干第几步或自拍依据）。
+      placeholder: |
+        依据：
     validations:
       required: true
