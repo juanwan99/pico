@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from pico_orchestrator.ask_user import AskTimedOut
+from pico_orchestrator.provider import gemini_sent_level, is_gemini_model
 from pico_orchestrator.true_pi.config import extension_path, normalize_pi_thinking_level, pi_bin
 from pico_orchestrator.true_pi.thinking import (
     incremental_text_from_update,
@@ -294,6 +295,10 @@ class TruePiTransport(ABC):
         self, command_type: str, *, req_id: str | None = None, timeout: float = 30.0
     ) -> dict[str, Any]: ...
 
+    def sent_thinking_level(self) -> str:
+        """The level the model is really asked for; "" when this peer names none."""
+        return ""
+
 
 @dataclass
 class FakeTransport(TruePiTransport):
@@ -452,6 +457,13 @@ class SubprocessTransport(TruePiTransport):
             api=self.api,
             thinking=self.thinking,
         )
+
+    def sent_thinking_level(self) -> str:
+        if not self.thinking_level:
+            return ""
+        entry = self.models_document()["providers"][self.provider]["models"][0]
+        sent = entry.get("thinkingLevelMap", {}).get(self.thinking_level, self.thinking_level)
+        return gemini_sent_level(self.model, sent) if is_gemini_model(self.model) else sent
 
     def prepare_agent_home(self, home: Path | None = None) -> Path:
         """Write isolated models.json so Pi compaction/requests see the lane window."""

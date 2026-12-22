@@ -1417,8 +1417,8 @@ async def _run_true_pi_once(
                 "backend_model": str(getattr(caps, "backend_model", "") or "")
                 or str(getattr(transport, "model", "") or "")
                 or None,
-                # The level this run was started at (receipt: usage alone cannot show it).
-                "thinking_level": str(getattr(transport, "thinking_level", "") or "") or None,
+                # The level the model is really asked for (usage alone cannot show it).
+                "thinking_level": transport.sent_thinking_level() or None,
                 # Which hands this run could actually call (receipt, not a schema).
                 "visible_tools": list(allowed),
                 "writers_visible": turn_can_write(),
