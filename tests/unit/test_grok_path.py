@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "services" / "api"))
 sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
+from pico_orchestrator import pi_runtime
 from pico_orchestrator.delivery_policy import looks_like_delivery_claim
 from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi.client import SubprocessTransport
@@ -74,6 +76,19 @@ def test_sticky_does_not_inherit_prior_landing() -> None:
     plan = _sticky_delivery_plan("ok thanks", history)
     assert plan.force_agent is False
     assert plan.min_artifacts == 0
+
+
+def test_workbench_system_says_today_in_school_time(monkeypatch) -> None:
+    """Without it the model signs notices with a date from its training data."""
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 22, 18, 30, tzinfo=UTC).astimezone(tz)
+
+    monkeypatch.setattr(pi_runtime, "datetime", Clock)
+    assert "Today is 2026-12-23, Wednesday" in pico_system_text()
+    assert "2026-12-23" not in pico_system_text(system_override="school JSON call")
 
 
 def test_system_md_is_generic_not_scene_if(tmp_path: Path) -> None:
