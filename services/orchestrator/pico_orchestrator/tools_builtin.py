@@ -2326,11 +2326,13 @@ def _workspace_handlers(
 
                 fields = body.get("fields") or [{"ref": body["ref"], "value": body["text"]}]
                 values = {str(f["value"]) for f in fields if f["ref"] in password_refs and f["value"]}
-                try:
-                    await asyncio.gather(mask_ask(run_id, values), mask_box_session(run_id, values))
-                except Exception:
-                    # The page is already filled: the teacher's turn goes on.
-                    logger.exception("mask ask failed run_id=%s", run_id)
+                # The page is already filled: whatever fails here, the teacher's turn goes on.
+                done = await asyncio.gather(
+                    mask_ask(run_id, values), mask_box_session(run_id, values), return_exceptions=True
+                )
+                for what, failed in zip(("ask", "box session"), done, strict=True):
+                    if failed is not None:
+                        logger.error("mask %s failed run_id=%s", what, run_id, exc_info=failed)
 
             async def _emit(ok: bool, extra: dict[str, Any]) -> None:
                 duration_ms = int((time.perf_counter() - started) * 1000)

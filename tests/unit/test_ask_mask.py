@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 from contextlib import closing
@@ -161,17 +162,25 @@ async def test_other_boxes_leave_the_stored_ask_alone(http_sidecar, ledger, monk
 
 
 @pytest.mark.asyncio
-async def test_ledger_trouble_is_logged_and_the_turn_goes_on(http_sidecar, ledger, monkeypatch, caplog) -> None:  # noqa: F811
+async def test_both_troubles_are_logged_and_the_turn_goes_on(http_sidecar, ledger, monkeypatch, caplog) -> None:  # noqa: F811
     def broken():
         raise RuntimeError("ledger is busy")
 
+    async def box_gone(run_id, values):
+        await asyncio.sleep(0)  # fails after the ledger did
+        told.append(values)
+        raise RuntimeError("box is gone")
+
+    told: list[set[str]] = []
     monkeypatch.setattr("app.ask_mask.session_factory", broken)
-    told = _box(monkeypatch)
+    monkeypatch.setattr("pico_orchestrator.true_pi.runner.mask_box_session", box_gone)
     gw = _gw()
     await gw.invoke(OWNER, "sandbox_browser_open", {"url": "https://example.com/"})
     result = await gw.invoke(OWNER, "sandbox_browser_type", {"ref": "e2", "text": PASSWORD})
     assert result["ok"] is True
     assert "mask ask failed run_id=r-two" in caplog.text
+    assert "mask box session failed run_id=r-two" in caplog.text
+    assert "ledger is busy" in caplog.text and "box is gone" in caplog.text
     assert PASSWORD not in caplog.text
     assert told == [{PASSWORD}]
 
