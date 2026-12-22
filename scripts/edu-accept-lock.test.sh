@@ -19,34 +19,23 @@ take() {  # run in a child shell like the impl does
     bash -c ". '$ROOT/scripts/edu-accept-lock.sh'; edu_accept_lock_take; rc=\$?; [ \$rc -eq 0 ] && flock -n 8 && echo HELD8; exit \$rc" 2>&1
 }
 
-out="$(take "$T/none/acceptance.lock")"; check "no ~/.edu-core → skip" 0 $? "$out" "absent — skip"
+out="$(take "$T/none/acceptance-groups/pico.lock")"; check "no ~/.edu-core → skip" 0 $? "$out" "absent — skip"
 
-L="$T/acceptance.lock"
-out="$(take "$L")"; check "free lock → held" 0 $? "$out" "HELD8"
-grep -q " pico-deploy abc$" "$L.owner" && echo "ok   owner pico-deploy" || { echo "FAIL owner: $(cat "$L.owner")"; fail=1; }
+mkdir "$T/.edu-core"
+L="$T/.edu-core/acceptance-groups/pico.lock"
+out="$(take "$L")"; check "group never used → made and held" 0 $? "$out" "HELD8"
 
-echo "x ship-queue sha" >"$L.owner"
-flock -s "$L" sleep 3 >/dev/null 2>&1 & sleep 0.3
+# The default path is the one edu-core's checks share; acceptance.lock stays free (#1858).
+out="$(HOME="$T" PICO_DEPLOY_SHA=abc bash -c ". '$ROOT/scripts/edu-accept-lock.sh'; edu_accept_lock_take && ! flock -n '$L' true && echo ONLY_GROUP; ls '$T/.edu-core'" 2>&1)"
+check "default lock is the pico group" 0 $? "$out" "ONLY_GROUP"
+grep -q '^acceptance.lock' <<<"$out" && { echo "FAIL touched acceptance.lock"; fail=1; }
+
+flock -s "$L" sleep 3 >/dev/null 2>&1 & flock -s "$L" sleep 1 >/dev/null 2>&1 & sleep 0.3
 t0=$SECONDS; out="$(take "$L")"; rc=$?
-check "checks running → waits 10 minutes at most, then held" 0 $rc "$out" "waiting up to 10m"
-[ $((SECONDS - t0)) -ge 2 ] && echo "ok   waited for holder" || { echo "FAIL did not wait"; fail=1; }
-flock "$L" sleep 1 >/dev/null 2>&1 & sleep 0.3
-out="$(take "$L")"; check "nightly full run holds it alone → waits up to 90, then held" 0 $? "$out" "waiting up to 90m"
+check "checks asking Pico → waits for the last one, then held" 0 $rc "$out" "waiting up to 30m"
+[ $((SECONDS - t0)) -ge 2 ] && echo "ok   waited for holders" || { echo "FAIL did not wait"; fail=1; }
 
-# edu-core lets new checks in on shared locks and only holds them back for a waiter it
-# recognises: `flock -w … 8` with fd 8 on this lock (scripts/acceptance.sh try_turn).
-flock "$L" sleep 3 >/dev/null 2>&1 & sleep 0.3
-take "$L" >/dev/null 2>&1 & sleep 0.5
-seen=
-for proc in /proc/[0-9]*; do
-  [ "$proc/fd/8" -ef "$L" ] || continue
-  mapfile -d '' -t cmd 2>/dev/null <"$proc/cmdline" || continue
-  [ "${cmd[0]##*/} ${cmd[1]:-} ${cmd[-1]}" = "flock -w 8" ] && seen=1
-done
-[ "$seen" ] && echo "ok   edu-core sees the deploy waiting" || { echo "FAIL edu-core cannot see the deploy waiting"; fail=1; }
-wait $!
-
-flock "$L" sleep 100 >/dev/null 2>&1 & sleep 0.3
+flock -s "$L" sleep 100 >/dev/null 2>&1 & sleep 0.3
 out="$(PICO_EDU_ACCEPT_LOCK="$L" PICO_EDU_ACCEPT_LOCK_WAIT_MIN=0 bash -c ". '$ROOT/scripts/edu-accept-lock.sh'; edu_accept_lock_take || exit \$?; echo REACHED" 2>&1)"
 check "timeout → BLOCKED rc 17, stops" 17 $? "$out" "BLOCKED"
 grep -q REACHED <<<"$out" && { echo "FAIL went on after timeout"; fail=1; }
