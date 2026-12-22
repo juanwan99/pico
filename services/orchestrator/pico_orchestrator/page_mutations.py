@@ -324,9 +324,10 @@ class PageMutationBook:
                 )
                 continue
 
-            if any(
-                Draft202012Validator({"const": item}).is_valid(action)
-                for item in (*self.ran, *self.unknown)
+            # No answer may still mean done, so a new key does not make it a new change.
+            same = {"idempotency_key": "", "summary": ""}
+            if any(Draft202012Validator({"const": a}).is_valid(action) for a in self.ran) or any(
+                Draft202012Validator({"const": {**a, **same}}).is_valid({**action, **same}) for a in self.unknown
             ):
                 results.append(
                     {
@@ -457,7 +458,7 @@ class PageMutationBook:
     def _as_actions(self, args: dict[str, Any]) -> dict[str, Any]:
         """The single form on a receipt hand, written as a batch of one."""
         aid = str(args.get("affordance_id") or args.get("affordanceId") or "").strip()
-        hand = self._lookup(aid)
+        hand = None if "actions" in args else self._lookup(aid)
         params = args.get("params") or {}
         if hand is None or hand.get("receipt") is not True or not isinstance(params, dict):
             return args
@@ -497,12 +498,11 @@ class PageMutationBook:
             key = action["idempotency_key"]
             row, got = rows[key], told.get(key)
             row.clear()
-            row["idempotency_key"] = key
             if got is None:
                 self.unknown.append(action)
-                row.update(done=None, text=NO_RESULT)
+                row.update(idempotency_key=key, done=None, text=NO_RESULT)
                 continue
-            row.update(done=got["done"], text=got.get("text") or "")
+            row.update(idempotency_key=key, done=got["done"], text=got.get("text") or "")
             if got["done"]:
                 self.ran.append(action)
                 done += 1

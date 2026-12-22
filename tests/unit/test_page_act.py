@@ -83,12 +83,13 @@ async def test_failed_change_can_be_retried_but_a_done_one_is_not_repeated() -> 
 async def test_silent_page_is_unknown_not_done(monkeypatch) -> None:
     monkeypatch.setattr(page_results, "RESULT_TIMEOUT_SEC", 0.01)
     book, sent = _book(), []
-    out = await book.act({"actions": [_action()]}, run_id="r1", emit=_page(None, sent))
+    single = {"affordance_id": "size", "params": {"op": "size", "delta": 1}}
+    out = await book.act({"actions": [_action(params=single["params"])]}, run_id="r1", emit=_page(None, sent))
     assert out["results"] == [{"idempotency_key": "k1", "done": None, "text": NO_RESULT}]
     assert sent[1][1]["answered"] is False and not page_results._WAITING
-    assert NO_RESULT in book.ran_text() and "已办好" not in book.ran_text()
-    assert book.proposal_call() is None
-    assert "不重复做" in (await book.act({"actions": [_action()]}, run_id="r1", emit=None))["results"][0]["reason"]
+    assert NO_RESULT in book.ran_text() and "已办好" not in book.ran_text() and book.proposal_call() is None
+    for args in ({"actions": [_action(key="k2", params=single["params"])]}, single):
+        assert "不重复做" in (await book.act(args, run_id="r1", emit=None))["results"][0]["reason"]
 
 
 @pytest.mark.parametrize(
