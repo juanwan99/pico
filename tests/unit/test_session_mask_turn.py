@@ -33,6 +33,7 @@ async def test_transport_tells_the_runner(tmp_path: Path, monkeypatch) -> None:
         return Ws([{"type": "ready"}])
 
     monkeypatch.setenv("PICO_RUNNER_URL", "http://runner")
+    monkeypatch.setenv("PICO_API_BACKEND_PORT", "18770")
     monkeypatch.setattr(ws_client, "connect", connect)
     transport = _transport(tmp_path)
     transport.runner.mask = {"typed-earlier"}
@@ -42,7 +43,7 @@ async def test_transport_tells_the_runner(tmp_path: Path, monkeypatch) -> None:
     await transport.close()
     await mask_box_session("run1", {PASSWORD})
 
-    assert sent[0]["mask"] == ["typed-earlier"]
+    assert (sent[0]["mask"], sent[0]["api_port"]) == (["typed-earlier"], 18770)
     assert sent[1:] == [{"type": "mask", "values": [PASSWORD]}, {"type": "close"}]
 
 
