@@ -442,6 +442,8 @@ class ProxyEntry:
     # Concurrent model calls one box may hold open through the proxy.
     slots: asyncio.Semaphore = field(default_factory=lambda: asyncio.Semaphore(4))
     workspace_key: WorkspaceKey | None = None
+    # Tells the box's runner a password was typed into a page (edu-core#11313).
+    mask: Callable[[set[str]], Awaitable[None]] | None = None
 
 
 _REGISTRY: dict[str, ProxyEntry] = {}
@@ -457,6 +459,13 @@ def unregister_proxy(run_id: str) -> None:
 
 def proxy_entry(run_id: str | None) -> ProxyEntry | None:
     return _REGISTRY.get(run_id) if run_id is not None else None
+
+
+async def mask_box_session(run_id: str, values: set[str]) -> None:
+    """If this run is in a box, its runner masks ``values`` in the session once the box ends."""
+    entry = proxy_entry(run_id)
+    if entry is not None and entry.mask is not None:
+        await entry.mask(values)
 
 
 # --- transport ---------------------------------------------------------------
@@ -480,6 +489,8 @@ class RunnerSpec:
     attachments: list[tuple[str, bytes]] = field(default_factory=list)
     session_id: str | None = None
     session_seed: str | None = None
+    # Passwords this run typed before it entered the box.
+    mask: set[str] = field(default_factory=set)
 
 
 class RunnerTransport(SubprocessTransport):
@@ -614,6 +625,7 @@ class RunnerTransport(SubprocessTransport):
                 member=self.runner.key.member,
                 session=upstream.SESSION_PREFIX + self.runner.key.conv,
                 workspace_key=self.runner.key,
+                mask=self._send_mask,
             )
         )
         try:
@@ -644,6 +656,7 @@ class RunnerTransport(SubprocessTransport):
                     "env": self.container_env(),
                     "files": self._seed,
                     "memory": self.runner.with_memory,
+                    "mask": sorted(self.runner.mask),
                 }
             )
         )
@@ -669,6 +682,9 @@ class RunnerTransport(SubprocessTransport):
             "true_pi runner start run_id=%s ws=%s", self.run_id, self.runner.key.path()[:24]
         )
         self._reader_task = asyncio.create_task(self._read_ws())
+
+    async def _send_mask(self, values: set[str]) -> None:
+        await self._ws.send(json.dumps({"type": "mask", "values": sorted(values)}))
 
     async def _await_ready(self) -> dict[str, Any]:
         """First non-``queued`` frame; reports the line position on the way."""

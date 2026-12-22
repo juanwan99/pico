@@ -86,12 +86,29 @@ async def ledger(tmp_path, monkeypatch):
     reset_usage_context(token)
 
 
+def _box(monkeypatch) -> list[set[str]]:
+    """This run is in a box: what its runner is told to mask."""
+    from pico_orchestrator.true_pi import runner
+
+    told: list[set[str]] = []
+
+    async def mask(values: set[str]) -> None:
+        told.append(values)
+
+    entry = runner.ProxyEntry(
+        run_id="r-two", llm_token="", llm_upstream="", llm_key="", tool_url="", tool_token="", mask=mask
+    )
+    monkeypatch.setitem(runner._REGISTRY, "r-two", entry)
+    return told
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("how", ["type", "form", "form-cut-halfway"])
-async def test_typed_password_is_masked_in_the_stored_ask(http_sidecar, ledger, how) -> None:  # noqa: F811
+async def test_typed_password_is_masked_in_the_stored_ask(http_sidecar, ledger, how, monkeypatch) -> None:  # noqa: F811
     from app import ask_mask
     from app.openai_compat import _finalize_run
 
+    told = _box(monkeypatch)
     gw = _gw()
     await gw.invoke(OWNER, "sandbox_browser_open", {"url": "https://example.com/"})
     fields = [{"ref": "e1", "value": "zhang"}, {"ref": "e2", "value": PASSWORD}]
@@ -111,6 +128,7 @@ async def test_typed_password_is_masked_in_the_stored_ask(http_sidecar, ledger, 
             )
         assert exc.value.code == "sandbox.ref_stale"
 
+    assert told == [{PASSWORD}]
     asks, events = await ledger.stored()
     assert asks["r-one"] == (CLEAN, CLEAN, CLEAN)
     assert asks["r-two"] == ("继续", "继续", "继续")
@@ -128,7 +146,8 @@ async def test_typed_password_is_masked_in_the_stored_ask(http_sidecar, ledger, 
 
 
 @pytest.mark.asyncio
-async def test_other_boxes_leave_the_stored_ask_alone(http_sidecar, ledger) -> None:  # noqa: F811
+async def test_other_boxes_leave_the_stored_ask_alone(http_sidecar, ledger, monkeypatch) -> None:  # noqa: F811
+    told = _box(monkeypatch)
     gw = _gw()
     await gw.invoke(OWNER, "sandbox_browser_open", {"url": "https://example.com/"})
     before = await ledger.stored()
@@ -138,6 +157,7 @@ async def test_other_boxes_leave_the_stored_ask_alone(http_sidecar, ledger) -> N
     )
     await gw.invoke(OWNER, "sandbox_browser_type", {"ref": "e2", "text": ""})
     assert await ledger.stored() == before
+    assert not any(told)
 
 
 @pytest.mark.asyncio
@@ -146,12 +166,14 @@ async def test_ledger_trouble_is_logged_and_the_turn_goes_on(http_sidecar, ledge
         raise RuntimeError("ledger is busy")
 
     monkeypatch.setattr("app.ask_mask.session_factory", broken)
+    told = _box(monkeypatch)
     gw = _gw()
     await gw.invoke(OWNER, "sandbox_browser_open", {"url": "https://example.com/"})
     result = await gw.invoke(OWNER, "sandbox_browser_type", {"ref": "e2", "text": PASSWORD})
     assert result["ok"] is True
     assert "mask ask failed run_id=r-two" in caplog.text
     assert PASSWORD not in caplog.text
+    assert told == [{PASSWORD}]
 
 
 @pytest.mark.asyncio

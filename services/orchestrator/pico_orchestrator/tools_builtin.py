@@ -2322,11 +2322,12 @@ def _workspace_handlers(
                     return
                 from app.ask_mask import mask_ask
 
+                from pico_orchestrator.true_pi.runner import mask_box_session
+
                 fields = body.get("fields") or [{"ref": body["ref"], "value": body["text"]}]
+                values = {str(f["value"]) for f in fields if f["ref"] in password_refs and f["value"]}
                 try:
-                    await mask_ask(
-                        run_id, [str(f["value"] or "") for f in fields if f["ref"] in password_refs]
-                    )
+                    await asyncio.gather(mask_ask(run_id, values), mask_box_session(run_id, values))
                 except Exception:
                     # The page is already filled: the teacher's turn goes on.
                     logger.exception("mask ask failed run_id=%s", run_id)
