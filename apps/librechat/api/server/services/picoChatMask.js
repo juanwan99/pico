@@ -48,7 +48,7 @@ async function maskPicoChat(req, chatId, fetchImpl = fetch) {
     const { title } = await getConvo(userId, conversationId);
     const messages = await getMessages(
       { conversationId, user: userId },
-      'messageId text content -_id',
+      'messageId text content quotes summary -_id',
     );
     const clean = await askPico(req, conversationId, { title, messages }, fetchImpl);
     for (const message of clean.messages) {
