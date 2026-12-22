@@ -4,7 +4,7 @@
   "title": "PicoDelegatedClaims",
   "type": "object",
   "additionalProperties": true,
-  "required": ["iss", "aud", "exp", "iat", "school_id", "membership_id", "scopes"],
+  "required": ["iss", "aud", "exp", "iat", "school_id", "scopes", "entry", "bill"],
   "properties": {
     "iss": { "type": "string", "minLength": 1 },
     "aud": { "type": "string", "const": "pico-api" },
@@ -14,10 +14,44 @@
     "membership_id": { "type": "string", "minLength": 1 },
     "scopes": {
       "type": "array",
-      "items": { "type": "string" },
+      "items": { "type": "string", "minLength": 1 },
       "minItems": 1
     },
+    "entry": { "type": "string", "pattern": "^(workbench|sidebar|brain|exam)\\.[a-z0-9][a-z0-9-]{0,39}$" },
+    "bill": { "type": "string", "enum": ["member", "school", "grading"] },
     "sub": { "type": "string" },
     "jti": { "type": "string" }
-  }
+  },
+  "allOf": [
+    {
+      "$comment": "Patrol ticket is a role: no membership_id, never billed to a member. Any other ticket is a person's.",
+      "if": {
+        "required": ["scopes"],
+        "properties": { "scopes": { "contains": { "const": "ai:steward-public" } } }
+      },
+      "then": {
+        "not": { "required": ["membership_id"] },
+        "properties": { "bill": { "not": { "const": "member" } } }
+      },
+      "else": { "required": ["membership_id"] }
+    },
+    {
+      "$comment": "bill grading if and only if ai:exam-grading.",
+      "if": {
+        "required": ["scopes"],
+        "properties": { "scopes": { "contains": { "const": "ai:exam-grading" } } }
+      },
+      "then": { "properties": { "bill": { "const": "grading" } } },
+      "else": { "properties": { "bill": { "not": { "const": "grading" } } } }
+    },
+    {
+      "$comment": "bill school / grading if and only if ai:school-run.",
+      "if": {
+        "required": ["scopes"],
+        "properties": { "scopes": { "contains": { "const": "ai:school-run" } } }
+      },
+      "then": { "properties": { "bill": { "enum": ["school", "grading"] } } },
+      "else": { "properties": { "bill": { "const": "member" } } }
+    }
+  ]
 }
