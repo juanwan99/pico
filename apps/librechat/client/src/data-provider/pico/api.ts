@@ -284,7 +284,11 @@ export async function listPicoTaskRuns(taskId: string) {
 }
 
 export async function listPicoRunEvents(runId: string) {
-  return picoFetch<{ events: PicoRunEvent[] }>(`/v1/runs/${runId}/events`);
+  // server_now (#1967): naive-UTC isoformat, lets the client clock-correct
+  // the task bar's elapsed-time walk without trusting the teacher's clock.
+  return picoFetch<{ events: PicoRunEvent[]; server_now?: string | null }>(
+    `/v1/runs/${runId}/events`,
+  );
 }
 
 export async function cancelPicoRun(runId: string) {

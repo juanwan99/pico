@@ -19,6 +19,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { cn } from '~/utils';
+import { parseNaiveUtcMillis } from '~/utils/picoDuration';
 import {
   createPicoAutomation,
   deletePicoAutomation,
@@ -169,14 +170,8 @@ function promptWithoutModelPrefix(prompt: string): string {
   return prompt.replace(/^【模型偏好：[^】]+】\r?\n/, '');
 }
 
-function timestamp(value?: string | null): number | undefined {
-  const naiveUtc = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?$/;
-  const millis = value ? Date.parse(value.replace(naiveUtc, '$&Z')) : NaN;
-  return Number.isNaN(millis) ? undefined : millis;
-}
-
 function formatDate(value?: string | null): string {
-  const millis = timestamp(value);
+  const millis = parseNaiveUtcMillis(value);
   return millis == null ? '—' : new Date(millis).toLocaleString();
 }
 
@@ -918,11 +913,11 @@ export default function AutomationPage() {
               { id: 'schedule', header: '执行频率', accessorFn: scheduleLabel, enableSorting: false, meta: { width: 13 } },
               { id: 'model', header: '模型', accessorFn: automationFilters[2].value, enableSorting: false, meta: { width: 15 } },
               {
-                id: 'lastRun', header: '上次运行', accessorFn: (item) => timestamp(item.last_run_at),
+                id: 'lastRun', header: '上次运行', accessorFn: (item) => parseNaiveUtcMillis(item.last_run_at),
                 meta: { width: 13 }, cell: ({ row }) => formatDate(row.original.last_run_at),
               },
               {
-                id: 'nextRun', header: '下次运行', accessorFn: (item) => timestamp(item.next_run_at),
+                id: 'nextRun', header: '下次运行', accessorFn: (item) => parseNaiveUtcMillis(item.next_run_at),
                 meta: { width: 13 }, cell: ({ row }) => formatDate(row.original.next_run_at),
               },
               {

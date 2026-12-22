@@ -57,6 +57,7 @@ from app.db import (
     EventRow,
     RunRow,
     WorkspaceRow,
+    _utcnow,
     get_runs_seen_at_cutoff,
     get_session,
     init_db,
@@ -2531,7 +2532,9 @@ async def run_events(
     if not run:
         raise HTTPException(status_code=404, detail="run not found")
     events = await run_service.list_events(session, run_id, after_seq=after_seq)
-    return {"events": [_event_dict(e) for e in events]}
+    # server_now (#1967): lets the task bar's elapsed-time walk clock-correct
+    # instead of trusting the teacher's own machine clock.
+    return {"events": [_event_dict(e) for e in events], "server_now": _utcnow().isoformat()}
 
 
 @app.get("/v1/runs/{run_id}/stream")

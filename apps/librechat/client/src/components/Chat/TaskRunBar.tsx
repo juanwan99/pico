@@ -25,6 +25,7 @@ function TaskRunBar({
   confirmingLabel,
   processHint,
   waitingAsk,
+  elapsedStartAtMs,
 }: {
   isSubmitting: boolean;
   completedLabel?: string | null;
@@ -32,6 +33,8 @@ function TaskRunBar({
   statusLabel?: string | null;
   processHint?: string | null;
   waitingAsk?: boolean;
+  /** Local-clock instant the run started, server-clock corrected (#1967). */
+  elapsedStartAtMs?: number | null;
   canCancel?: boolean;
   cancelling?: boolean;
   onCancel?: () => void;
@@ -190,6 +193,7 @@ function TaskRunBar({
         <>
           <RunLoadingIndicator
             label={continuing && isSubmitting && !completedLabel ? statusLabel ?? undefined : undefined}
+            elapsedStartAtMs={elapsedStartAtMs}
             className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]"
           />
           <button
@@ -269,7 +273,10 @@ function TaskRunBar({
         <RunLoadingIndicator className="rounded-full bg-[#edf1f4] px-2.5 py-1 text-[12px] font-medium text-[#3d3d3d]" />
       ) : completedLabel ? (
         <div className="flex min-w-0 items-center gap-2">
-          <span className="inline-flex min-w-0 max-w-[240px] items-center gap-1.5 rounded-full bg-[#eef7ee] px-2.5 py-1 text-[12px] font-medium text-[#2d6a3e]">
+          <span
+            title={completedLabel}
+            className="inline-flex min-w-0 max-w-[320px] items-center gap-1.5 rounded-full bg-[#eef7ee] px-2.5 py-1 text-[12px] font-medium text-[#2d6a3e]"
+          >
             <PicoIcon name="check" size="sm" className="shrink-0" />
             <span className="truncate">{completedLabel}</span>
           </span>

@@ -140,6 +140,28 @@ describe('TaskRunBar parked ask', () => {
     expect(screen.queryByTestId('task-waiting-ask')).not.toBeInTheDocument();
   });
 
+  it('walks 已用 … every second but only ever announces 处理中 (#1967)', () => {
+    jest.useFakeTimers();
+    try {
+      const startedAt = Date.now() - 41_000;
+      render(<TaskRunBar isSubmitting canCancel elapsedStartAtMs={startedAt} />);
+      const status = screen.getByRole('status');
+      expect(status).toHaveTextContent('已用 41 秒');
+      const hidden = [...status.querySelectorAll('[aria-hidden="true"]')].find((el) =>
+        el.textContent?.includes('已用'),
+      );
+      expect(hidden).toBeTruthy();
+      expect(status.querySelector('.sr-only')).toHaveTextContent('处理中');
+      act(() => {
+        jest.advanceTimersByTime(1000);
+      });
+      expect(status).toHaveTextContent('已用 42 秒');
+      expect(status.querySelector('.sr-only')).toHaveTextContent('处理中');
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   it('does not repeat the conversation title', () => {
     render(<TaskRunBar isSubmitting={false} completedLabel="已完成" />);
     expect(screen.queryByText('当前任务')).not.toBeInTheDocument();
@@ -339,6 +361,7 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     eventsStatus: 'loaded',
     eventsError: null,
     processHint: null,
+    elapsedStartAtMs: null,
     loading: false,
     error: null,
     refresh: jest.fn(),

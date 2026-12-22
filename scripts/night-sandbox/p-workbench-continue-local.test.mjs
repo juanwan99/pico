@@ -26,7 +26,7 @@ for (const button of actions) {
 }
 test('暂停、运行、完成、主动停止各用自己的任务条', () => {
   checkBar('paused', pause, actions, []);
-  checkBar('running', '云端运行中（关闭页面不中断）', ['停止任务']);
+  checkBar('running', '已用 12 秒 · 已做 1 步', ['停止任务']);
   checkBar('done', '已完成 3s · 2 个可下载文件', ['再跑一次']);
   checkBar('stopped', '已停止', []);
 });
@@ -39,7 +39,7 @@ test('漏按钮、主次倒置、原因错误或误报成功都要失败', () =>
   }
 });
 test('运行中、正常完成和已停止都不能继续生成', () => {
-  assert.throws(() => checkBar('running', '云端运行中', ['停止任务', '继续生成']));
+  assert.throws(() => checkBar('running', '已用 12 秒', ['停止任务', '继续生成']));
   assert.throws(() => checkBar('done', '已完成', ['再跑一次', '继续生成']));
   assert.throws(() => checkBar('stopped', '已停止', ['继续生成']));
 });
