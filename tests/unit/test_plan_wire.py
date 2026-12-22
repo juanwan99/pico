@@ -176,7 +176,6 @@ async def test_plan_todo_list_writes_kind_plan() -> None:
 
 @pytest.mark.asyncio
 async def test_plan_ticks_reach_the_ledger_whole() -> None:
-    """pico#1967: a long plan used to be cut at 8 lines / 400 characters."""
     emit = AsyncMock()
     lines = [f"\x1b[2m☐ \x1b[0m{n:02d}" + "步" * 48 for n in range(31)]
     raw = {"type": "extension_ui_request", "method": "setWidget", "widgetLines": lines}

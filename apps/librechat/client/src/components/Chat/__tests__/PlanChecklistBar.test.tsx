@@ -24,9 +24,7 @@ describe('PlanChecklistBar (#1967)', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByRole('list')).not.toBeInTheDocument();
     fireEvent.click(toggle);
-    expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual([
-      '☑读材料', '▶写初稿', '☐排版',
-    ]);
+    expect(screen.getAllByRole('listitem').map((item) => item.textContent)).toEqual(['☑读材料', '▶写初稿', '☐排版']);
     rerender(<PlanChecklistBar run={{ ...run, status: 'failed' }} events={events} />);
     expect(toggle).toHaveTextContent('计划 · 停在第 2 步 / 共 3 步');
     expect(screen.queryByText('▶')).not.toBeInTheDocument();

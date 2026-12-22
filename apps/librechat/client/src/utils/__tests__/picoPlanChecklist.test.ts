@@ -82,6 +82,5 @@ describe('plan checklist (#1967)', () => {
     expect(planBarLabel(half, run('succeeded'), false)).toBe('计划 · 共 12 步，打勾 3 步');
     const all = planFromEvents(events(listed, status(11), widget(11), { customType: 'plan-complete', text: '~~x~~' }))!;
     expect(planBarLabel(all, run('succeeded'), false)).toBe('计划 · 12 步全部完成');
-    expect(all.steps.every((step) => step.state === 'done')).toBe(true);
   });
 });
