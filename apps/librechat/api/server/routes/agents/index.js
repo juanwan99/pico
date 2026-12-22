@@ -23,6 +23,7 @@ const {
   messageUserLimiter,
 } = require('~/server/middleware');
 const SteerController = require('~/server/controllers/agents/steer');
+const { maskPicoChat } = require('~/server/services/picoChatMask');
 const { saveMessage } = require('~/models');
 const responses = require('./responses');
 const openai = require('./openai');
@@ -420,6 +421,8 @@ router.post('/chat/abort', configMiddleware, async (req, res) => {
       } catch (saveError) {
         logger.error(`[AgentStream] Failed to save partial response: ${saveError.message}`);
       }
+      // This copy dates from before the stop, whatever the turn itself has masked since.
+      await maskPicoChat(req, jobData.conversationId);
     }
 
     return res.json({

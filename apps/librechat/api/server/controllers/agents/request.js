@@ -22,6 +22,7 @@ const {
   getMCPRequestContext,
   cleanupMCPRequestContextForReq,
 } = require('~/server/services/MCPRequestContext');
+const { maskPicoChat } = require('~/server/services/picoChatMask');
 const { handleAbortError } = require('~/server/middleware');
 const { logViolation } = require('~/cache');
 const { saveMessage, getMessages, getConvo } = require('~/models');
@@ -151,10 +152,14 @@ function getAgentResponseModel(req, endpointOption) {
   return getEndpointResponseModel(endpointOption);
 }
 
-async function finishResumableRequest(req, userId) {
+async function finishResumableRequest(req, userId, { masked = false } = {}) {
   try {
     await cleanupMCPRequestContextForReq(req);
   } finally {
+    // Before the slot is free, so the next message finds the chat already masked.
+    if (!masked) {
+      await maskPicoChat(req, req.body.conversationId);
+    }
     await decrementPendingRequest(userId);
   }
 }
@@ -949,6 +954,9 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           logger.warn(`[ResumableAgentController] Failed to drain leftover steers`, err);
         }
 
+        // The client may refetch or send again on the final event: mask what was saved first.
+        await maskPicoChat(req, conversationId);
+
         if (!wasAbortedBeforeComplete) {
           const finalEvent = {
             final: true,
@@ -972,7 +980,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
           void GenerationJobManager.completeJob(streamId, undefined, jobCreatedAt).catch((err) => {
             logger.warn('[ResumableAgentController] Failed to finalize completed job', err);
           });
-          await finishResumableRequest(req, userId);
+          await finishResumableRequest(req, userId, { masked: true });
         } else {
           const finalEvent = {
             final: true,
@@ -998,7 +1006,7 @@ const ResumableAgentController = async (req, res, next, initializeClient, addTit
               logger.warn('[ResumableAgentController] Failed to finalize aborted job', err);
             },
           );
-          await finishResumableRequest(req, userId);
+          await finishResumableRequest(req, userId, { masked: true });
         }
 
         if (titleTiming === 'immediate') {

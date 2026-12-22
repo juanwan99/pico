@@ -9,6 +9,8 @@ const mockLogger = {
 
 const mockGenerationJobManager = {
   createJob: jest.fn(),
+  getJob: jest.fn(),
+  emitDone: jest.fn(),
   emitError: jest.fn(),
   completeJob: jest.fn(),
   getResumeState: jest.fn(),
@@ -33,6 +35,7 @@ const mockGetViolationInfo = jest.fn(() => ({
 const mockFilterPersistableAbortContent = jest.fn((content) =>
   content.filter((part) => part?.type !== 'tool_call'),
 );
+const mockMaskPicoChat = jest.fn();
 const mockGetConvo = jest.fn();
 const mockGetMessages = jest.fn();
 const mockSaveMessage = jest.fn();
@@ -153,6 +156,10 @@ jest.mock('~/server/cleanup', () => ({
   requestDataMap: {
     set: jest.fn(),
   },
+}));
+
+jest.mock('~/server/services/picoChatMask', () => ({
+  maskPicoChat: (...args) => mockMaskPicoChat(...args),
 }));
 
 jest.mock('~/server/middleware', () => ({
@@ -1091,7 +1098,69 @@ describe('ResumableAgentController resume metadata', () => {
       mockDecrementPendingRequest.mock.invocationCallOrder[0],
     );
     expect(mockDecrementPendingRequest).toHaveBeenCalledWith('user-123');
+    expect(mockMaskPicoChat.mock.calls).toEqual([[req, 'conversation-123']]);
+    expect(mockMaskPicoChat.mock.invocationCallOrder[0]).toBeLessThan(
+      mockDecrementPendingRequest.mock.invocationCallOrder[0],
+    );
     expect(mockDisposeClient).toHaveBeenCalledWith(client);
+  });
+
+  it.each([
+    ['finished', false],
+    ['stopped', true],
+  ])('masks a %s chat once: after it is saved, before the final event', async (_, stopped) => {
+    const abortController = new AbortController();
+    const order = [];
+    const log = (name) => async () => void order.push(name);
+    mockGenerationJobManager.createJob.mockResolvedValue({
+      createdAt: 1000,
+      readyPromise: Promise.resolve(),
+      abortController,
+      emitter: { on: jest.fn() },
+    });
+    mockGenerationJobManager.getJob.mockResolvedValue({ createdAt: 1000 });
+    mockSaveMessage.mockImplementation(log('save'));
+    mockMaskPicoChat.mockImplementationOnce(log('mask'));
+    mockGenerationJobManager.emitDone.mockImplementationOnce(log('final'));
+    mockDecrementPendingRequest.mockImplementation(log('slot'));
+    const client = {
+      options: {},
+      savedMessageIds: new Set(),
+      sendMessage: jest.fn(async (_text, { getReqData }) => {
+        getReqData({ userMessage: { messageId: 'user-msg', text: 'Log in.' } });
+        if (stopped) {
+          abortController.abort();
+        }
+        return {
+          messageId: 'response-msg',
+          databasePromise: Promise.resolve({ conversation: { title: 'Log in' } }),
+        };
+      }),
+    };
+    const req = {
+      user: { id: 'user-123' },
+      body: {
+        text: 'Log in.',
+        messageId: 'user-msg',
+        conversationId: 'conversation-123',
+        endpointOption: { endpoint: 'agents', modelOptions: { model: 'gpt-4.1' } },
+      },
+      config: {},
+    };
+
+    await AgentController(
+      req,
+      createResumableResponse(),
+      jest.fn(),
+      jest.fn().mockResolvedValue({ client }),
+      null,
+    );
+    while (!order.includes('slot')) {
+      await nextTick();
+    }
+
+    expect(order).toEqual(['save', 'save', 'mask', 'final', 'slot']);
+    expect(mockMaskPicoChat.mock.calls).toEqual([[req, 'conversation-123']]);
   });
 
   it('proceeds to create the job when it wins the idempotency claim', async () => {

@@ -279,7 +279,7 @@ jobs:
               ]},
               {"name": "Pico proxy jest (preview=1 allowlist)", "cwd": "apps/librechat/api", "env": {"NODE_ENV": "test"}, "cmd": [
                 "npx", "jest", "--ci", "--coverage=false",
-                "--testPathPatterns=server/routes/pico.test|server/services/picoSteer.test|server/services/picoTaskConversation.test"
+                "--testPathPatterns=server/routes/pico.test|server/services/picoSteer.test|server/services/picoChatMask.test|server/services/picoTaskConversation.test"
               ]}
             ]}
           ]
