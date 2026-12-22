@@ -221,8 +221,9 @@ def test_page_mutation_model_definition_takes_both_forms() -> None:
             assert validator.is_valid(args)
         assert not validator.is_valid({"actions": [_without(_click(), "command")]})
     assert (
-        "Only ids from this page's affordances are accepted; the teacher confirms in the "
-        "school shell and the school runs its own command. Nothing is written by this call."
+        "Only ids from this page's affordances are accepted. Hands marked receipt run on the page "
+        "now: only done: true in the result means changed. The rest wait for the teacher to confirm "
+        "in the school shell; nothing is written for them by this call."
     ) in TOOL_DESCRIPTION
 
 
@@ -865,6 +866,8 @@ def test_1882_sidebar_hint_and_direct_notes_enforce_snapshot_and_solo_undo() -> 
     assert "撤销" in SIDEBAR_PAGE_HANDS_HINT and "单独提出" in SIDEBAR_PAGE_HANDS_HINT
     assert "混在同一批" in SIDEBAR_PAGE_HANDS_HINT
     assert "互斥方案" in SIDEBAR_PAGE_HANDS_HINT and "先问清楚" in SIDEBAR_PAGE_HANDS_HINT
+    # #1968: 一句话改几处要一轮提完；提一条等一条，每条多问一轮模型
+    assert "同一轮" in SIDEBAR_PAGE_HANDS_HINT and "别提一条等一条" in SIDEBAR_PAGE_HANDS_HINT
     for forbidden in ("card:undo", "card.tune", "答题卡", "填空"):
         assert forbidden not in SIDEBAR_PAGE_HANDS_HINT
 

@@ -63,7 +63,7 @@ fetch_first_screen_bundles() {
   assets="$(list_first_screen_bundles "$login_html")" || return $?
   while IFS= read -r asset; do
     total=$((total + 1))
-    if ! result="$(curl -fsS -H 'Accept-Encoding: gzip, deflate, br, zstd' --max-time 30 \
+    if ! result="$(curl -fsS --retry 2 --retry-all-errors -H 'Accept-Encoding: gzip, deflate, br, zstd' --max-time 30 \
       --output /dev/null --write-out "$format" "$@" "$base$asset")"; then
       printf 'FAIL edge cache %s\n' "$asset" >&2
       failed=1

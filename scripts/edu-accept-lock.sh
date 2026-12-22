@@ -1,30 +1,42 @@
 #!/usr/bin/env bash
-# Sourced by prod-update.impl.sh. Same ECS host as edu-core: every edu-core
-# acceptance run (after its ship, daily full suite, manual) holds
-# ~/.edu-core/acceptance.lock and talks to Pico. Recreating pico-api mid-run
-# turned edu-core acceptance red (edu-core#4696 → #4735). So the deploy queues
-# for that lock before drain + recreate and holds it to the end (fd 7, closed
-# on exit). Not edu-core's ship.lock: edu-core ship smoke does not hit Pico.
+# Sourced by prod-update.impl.sh. Same ECS host as edu-core. Recreating pico-api while an
+# edu-core check is asking Pico turned that check red (edu-core#4696 → #4735). Those checks
+# hold ~/.edu-core/acceptance-groups/pico.lock shared (edu-core scripts/acceptance.sh, #11558),
+# so the deploy takes just that lock exclusively before drain + recreate and holds it to the
+# end (fd 8, closed on exit). Runs that own the whole host (nightly full run, library batches)
+# take ~/.edu-core/acceptance.lock exclusively and no group, so the deploy also joins that lock
+# shared, on fd 7: edu-core's try_turn stops every check only for `flock -w … 8` (#1858). It
+# blocks instead of polling, or it would miss the gap between two nightly batches; a batch can
+# own the host for about an hour, hence 90 minutes. Neither wait holds other checks back.
 # No retry, no skip on timeout: past the wait we stop before touching containers.
 # Host without ~/.edu-core: no-op.
 edu_accept_lock_take() {
-  local lock="${PICO_EDU_ACCEPT_LOCK:-$HOME/.edu-core/acceptance.lock}"
-  local wait_min="${PICO_EDU_ACCEPT_LOCK_WAIT_MIN:-90}"
-  if [ ! -d "$(dirname "$lock")" ]; then
-    echo "[pico] edu-core acceptance lock: $(dirname "$lock") absent — skip"
+  local lock="${PICO_EDU_ACCEPT_LOCK:-$HOME/.edu-core/acceptance-groups/pico.lock}"
+  local host_dir; host_dir="$(dirname "$(dirname "$lock")")"
+  local wait_min="${PICO_EDU_ACCEPT_LOCK_WAIT_MIN:-30}"
+  local host_wait_min="${PICO_EDU_ACCEPT_LOCK_WAIT_MIN:-90}"
+  if [ ! -d "$host_dir" ]; then
+    echo "[pico] edu-core acceptance lock: $host_dir absent — skip"
     return 0
   fi
-  exec 7>>"$lock"
-  if ! flock -n 7; then
-    echo "[pico] edu-core acceptance running ($(cat "$lock.owner" 2>/dev/null || echo unknown)) — waiting up to ${wait_min}m"
-    if ! flock -w "$((wait_min * 60))" 7; then
-      echo "[pico] BLOCKED: edu-core acceptance lock not free after ${wait_min}m ($lock.owner); containers untouched" >&2
+  mkdir -p "$(dirname "$lock")"
+  exec 8>>"$lock"
+  if ! flock -n 8; then
+    echo "[pico] edu-core checks are asking Pico — waiting up to ${wait_min}m"
+    if ! flock -w "$((wait_min * 60))" 8; then
+      echo "[pico] BLOCKED: edu-core checks still asking Pico after ${wait_min}m ($lock); containers untouched" >&2
       return 17
     fi
   fi
-  # edu-core ship-follow only voids owners containing " ship "; this one it leaves alone.
-  printf '%s pid=%s pico-deploy %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$$" "${PICO_DEPLOY_SHA:-?}" >"$lock.owner"
-  echo "[pico] edu-core acceptance lock held"
+  exec 7>>"$host_dir/acceptance.lock"
+  if ! flock -n -s 7; then
+    echo "[pico] a full edu-core run owns the host — waiting up to ${host_wait_min}m"
+    if ! flock -s -w "$((host_wait_min * 60))" 7; then
+      echo "[pico] BLOCKED: a full edu-core run still owns the host after ${host_wait_min}m ($host_dir/acceptance.lock); containers untouched" >&2
+      return 17
+    fi
+  fi
+  echo "[pico] edu-core pico group lock held"
 }
 
 # Dedicated Pico acceptance lock (fd 6): serializes pico-acceptance.sh against

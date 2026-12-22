@@ -119,7 +119,8 @@ function toolResult(payload: unknown) {
   return {
     content: [
       { type: "text" as const, text: JSON.stringify(rest, null, 0) },
-      { type: "image" as const, data: png, mimeType: "image/png" },
+      // A page's own render may come back as JPEG (edu-core#11560): "/9j/" is its base64 magic.
+      { type: "image" as const, data: png, mimeType: png.startsWith("/9j/") ? "image/jpeg" : "image/png" },
     ],
     details: rest,
   };
@@ -253,16 +254,20 @@ function jumpEndsTurn(pi: ExtensionAPI) {
 export default function (pi: ExtensionAPI) {
   lazyPageHands(pi);
   const jumpEnds = jumpEndsTurn(pi);
-  // Pi's sequential mode blocks the whole batch. Only the next question
-  // needs to wait before starting its HTTP request.
-  let askReady = Promise.resolve();
-  async function askGateway(args: Record<string, unknown>, signal?: AbortSignal) {
-    const previous = askReady;
+  // Pi's sequential mode blocks the whole batch. Only the next question, or the
+  // next page change (recorded in the order written), waits before its request.
+  const ready = new Map<ToolName, Promise<void>>([
+    ["ask_user", Promise.resolve()],
+    ["propose_page_mutation", Promise.resolve()],
+  ]);
+  async function callInOrder(name: ToolName, args: Record<string, unknown>, signal?: AbortSignal) {
+    const previous = ready.get(name);
+    if (!previous) return callGateway(name, args, signal);
     const { promise, resolve } = Promise.withResolvers<void>();
-    askReady = promise;
+    ready.set(name, promise);
     await previous;
     try {
-      return await callGateway("ask_user", args, signal);
+      return await callGateway(name, args, signal);
     } finally {
       resolve();
     }
@@ -332,9 +337,7 @@ export default function (pi: ExtensionAPI) {
       async execute(toolCallId, params, signal) {
         const batch = workspaceBatch?.calls.has(toolCallId) ? workspaceBatch : undefined;
         const args = (params || {}) as Record<string, unknown>;
-        const out = name === "ask_user"
-          ? await askGateway(args, signal)
-          : await callGateway(name, args, signal);
+        const out = await callInOrder(name, args, signal);
         if (name === "enter_workspace" && batch) {
           batch.entries.delete(toolCallId);
           if (out.ok || !batch.entries.size) batch.settle(out.ok);
@@ -794,7 +797,7 @@ export default function (pi: ExtensionAPI) {
   registerTool(
     pi,
     "propose_page_mutation",
-    "Propose changes to the school page open on the left (fill / tick / click / go to a page). Only ids from this page's affordances are accepted; the teacher confirms in the school shell and the school runs its own command. Nothing is written by this call. Args: actions, all changes in one call: [{ command, object, summary, idempotency_key, action?, rows?, cells?, params? }]. command is the affordance's command name; object is that command's params.object for ctl.*, otherwise the affordance id. ctl.click needs action, ctl.fill needs cells, ctl.add needs rows (objects); other values go in params. idempotency_key is unique per action. The old single form affordance_id, params, label still works; never mix the two forms in one call.",
+    "Propose changes to the school page open on the left (fill / tick / click / go to a page). Only ids from this page's affordances are accepted. Hands marked receipt run on the page now: only done: true in the result means changed. The rest wait for the teacher to confirm in the school shell; nothing is written for them by this call. Args: actions, all changes in one call: [{ command, object, summary, idempotency_key, action?, rows?, cells?, params? }]. command is the affordance's command name; object is that command's params.object for ctl.*, otherwise the affordance id. ctl.click needs action, ctl.fill needs cells, ctl.add needs rows (objects); other values go in params. idempotency_key is unique per action. The old single form affordance_id, params, label still works; never mix the two forms in one call.",
     Type.Object(
       {
         actions: Type.Optional(Type.Array(Type.Object({ command: Type.String(), object: Type.String(), summary: Type.String(), idempotency_key: Type.String(),

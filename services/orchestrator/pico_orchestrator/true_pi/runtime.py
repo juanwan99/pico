@@ -463,7 +463,7 @@ async def run_true_pi_agent(
 
 
 # First sign the model channel works; before it a failed attempt is dropped.
-_LIVE_KINDS = frozenset({"tool.call", "message.stream", "thinking.delta", "message.delta"})
+_LIVE_KINDS = frozenset({"tool.call", "message.stream", "thinking.delta", "message.delta", "page.action"})
 # Failures whose copy says whether files were already saved; salvage decides that.
 _SALVAGE_CODES = frozenset({"true_pi.stream_closed", "runner.box_killed", "runner.restart"})
 # Run events survive a discarded attempt without marking the model as live.
@@ -575,7 +575,7 @@ def box_mode_for(
 
 def pi_wire(
     backend_model: str, *, openai_brain: bool, openai_overlay: bool, thinking_on: bool,
-    thinking_override: bool | None = None,
+    thinking_override: bool | None = None, named_level: str = "",
 ) -> tuple[str, str]:
     """(Pi api, --thinking level) for the lane's backend model on New API.
 
@@ -586,7 +586,8 @@ def pi_wire(
     Caps thinking_on=False (edu sidebar / pico-fast) spawns --thinking low;
     the deep lane spawns --thinking high (pico#1320). DeepSeek (backup,
     edu-core#3509) rides chat/completions like Gemini.
-    An explicit request none/off overrides those lane levels with --thinking off.
+    An explicit request none/off overrides those lane levels with --thinking off;
+    a level the request names is Gemini's level, as on the direct path (edu-core#11560).
     """
     from pico_orchestrator.provider import (
         is_deepseek_model,
@@ -608,6 +609,8 @@ def pi_wire(
     level = ("high" if thinking_on else "low") if (api or is_gemini_model(backend_model)) else ""
     if thinking_override is False:
         level = "off"
+    elif named_level and is_gemini_model(backend_model):
+        level = named_level
     return api, level
 
 
@@ -871,6 +874,7 @@ async def _run_true_pi_once(
                 openai_overlay=openai_overlay,
                 thinking_on=thinking_on,
                 thinking_override=caps.thinking_override,
+                named_level=caps.thinking_level,
             )
             # GPT/Grok Responses think minutes before a tool: no empty-loop fuse.
             openai_responses_brain = pi_api == "openai-responses"
@@ -1413,6 +1417,8 @@ async def _run_true_pi_once(
                 "backend_model": str(getattr(caps, "backend_model", "") or "")
                 or str(getattr(transport, "model", "") or "")
                 or None,
+                # The level the model is really asked for (usage alone cannot show it).
+                "thinking_level": transport.sent_thinking_level() or None,
                 # Which hands this run could actually call (receipt, not a schema).
                 "visible_tools": list(allowed),
                 "writers_visible": turn_can_write(),
@@ -2401,6 +2407,8 @@ async def _run_true_pi_once(
         final_text = _result(
             "succeeded", state, unanswered_asks=unanswered_asks, principal=principal,
         ).final_text
+        if page_book is not None and not (final_text or "").strip():
+            final_text = page_book.ran_text()
         has_page_proposals = page_book is not None and bool(
             page_book.mutations or page_book.proposal_actions
         )

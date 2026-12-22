@@ -2414,6 +2414,35 @@ async def answer_ask_user(
     raise HTTPException(status_code=409, detail="no pending question")
 
 
+class PageActionResult(BaseModel):
+    idempotency_key: str
+    done: bool
+    text: str = Field(default="", max_length=4000)
+
+
+class PageResultBody(BaseModel):
+    action_id: str
+    results: list[PageActionResult] = Field(min_length=1, max_length=200)
+    image_png_base64: str | None = Field(default=None, max_length=4_000_000)
+
+
+@app.post("/v1/runs/{run_id}/page-result")
+async def answer_page_action(
+    run_id: str,
+    body: PageResultBody,
+    principal: Principal = Depends(require_scope("ai:run")),
+    session: AsyncSession = Depends(get_session),
+) -> dict:
+    """The teacher's open page says what its ``pico_page_action`` really did."""
+    from pico_orchestrator import page_results
+
+    if not await run_service.get_run_for_principal(session, run_id, principal):
+        raise HTTPException(status_code=404, detail="run not found")
+    if not page_results.answer(run_id, body.action_id, body.model_dump()):
+        raise HTTPException(status_code=409, detail="这一步已经不等结果了")
+    return {"ok": True, "run_id": run_id}
+
+
 @app.post("/v1/runs/{run_id}/retry")
 async def retry_run(
     run_id: str,

@@ -249,8 +249,13 @@ def sidebar_progress_delta(event_type: str, payload: dict[str, Any] | None) -> s
         result = row.get("result")
         ok = not tool_result_failed(result) if isinstance(result, dict) else True
     line = workbench_tool_result_line(name, ok=bool(ok), result=row.get("result"))
-    if ok and name == "propose_page_mutation" and _is_direct_mutation_result(_result_dict(row.get("result"))):
-        line = "已交给左边这页"
+    if ok and name == "propose_page_mutation":
+        parsed = _result_dict(row.get("result"))
+        ran = [r["done"] for r in parsed.get("results") or [] if isinstance(r, dict) and "done" in r]
+        if ran:
+            line = "左边这页办好了" if all(ran) else "左边这页有没办成的"
+        elif _is_direct_mutation_result(parsed):
+            line = "已交给左边这页"
     extra = str(row.get("user_message") or "").strip()
     if extra and not ok:
         return f"{line}：{extra}"
