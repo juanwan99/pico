@@ -26,12 +26,12 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 | Pico 自己 | 账本、授权、门闩、人包、门脸 | 第二套 Agent OS / 办公 OS / PDF 核 / 发布通道 / 计费 OS |
 | 工作法 | 协作入口只认 [AGENTS.md](../AGENTS.md) · 本窗合一 · 代码只写本仓（归属边界；已与学校系统双向对接）· live = origin/main | 主管/执行者编制 · docs-only 不部 |
 
-`CORRECTED-GOALS.md`、`DAY-TASK-*`、`docs/archive/**`、过期 HANDOFF = 考古。CLAIMS 的 7 工具表是 2026-08-26 装订形状，不是现网 CORE。
+`CORRECTED-GOALS.md`、`DAY-TASK-*`、`docs/archive/**`、`docs/evidence/**`、过期 HANDOFF = 考古。CLAIMS 的 7 工具表是 2026-08-26 装订形状，不是现网 CORE。
 
 ## Do not
 
 - Create extra **handoff / wave / status diary** Markdown. 现况入口 = [`STATE-NOW.md`](./STATE-NOW.md) + [#634 冻结令](https://github.com/juanwan99/pico/issues/634)。#573 已关。
-- Treat anything under `docs/archive/` as current.
+- Treat anything under `docs/archive/` or `docs/evidence/` as current.
 - Treat **#121 harness / multi-runtime** drafts as accepted architecture.
 - Treat `DAY-TASK-*` / #310 / #627 / #628 / **#646** as current dispatch.
 - Grow [`MEMORY-RESET.md`](./MEMORY-RESET.md) past archaeology; 经验只认 [`EXPERIENCE.md`](./EXPERIENCE.md)。
