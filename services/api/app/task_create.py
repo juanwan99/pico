@@ -1,4 +1,4 @@
-"""Bind a mobile task and its explicitly selected photo uploads."""
+"""Bind a school-side task (phone or sidebar) and its explicitly selected uploads."""
 
 import logging
 from typing import Annotated
@@ -6,7 +6,7 @@ from typing import Annotated
 from fastapi import HTTPException
 from pico_orchestrator import ask_user
 from pydantic import BeforeValidator
-from sqlalchemy import not_, or_, select
+from sqlalchemy import not_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import run_service
@@ -21,14 +21,14 @@ from app.db import (
     new_id,
     session_factory,
 )
-from app.edu_files import _MAX_UPLOAD_INJECT, KIND_EXCERPT, RESERVED_CONVO, _row_is_pixel
+from app.edu_files import _MAX_UPLOAD_INJECT, KIND_EXCERPT, RESERVED_CONVO
 
 logger = logging.getLogger(__name__)
 
 
 def _uploads(principal: Principal):
     return (
-        select(TaskRow, ArtifactRow.id, ArtifactRow.title, ArtifactRow.kind)
+        select(TaskRow, ArtifactRow.id)
         .join(ArtifactRow, ArtifactRow.task_id == TaskRow.id)
         .where(
             TaskRow.school_id == principal.school_id,
@@ -68,11 +68,11 @@ async def create_task(
     conversation_id: str | None = None,
 ) -> tuple[TaskRow, RunRow]:
     if upload_ids and source is None:
-        raise _invalid_upload("照片只能添加到手机任务")
+        raise _invalid_upload("附件只能添加到学校交来的任务")
     if len(set(upload_ids)) != len(upload_ids):
-        raise _invalid_upload("不能重复添加同一张照片")
+        raise _invalid_upload("不能重复添加同一个附件")
     if len(upload_ids) > _MAX_UPLOAD_INJECT:
-        raise _invalid_upload(f"最多可以添加 {_MAX_UPLOAD_INJECT} 张照片")
+        raise _invalid_upload(f"最多可以添加 {_MAX_UPLOAD_INJECT} 个附件")
 
     raw_cid = ""
     if conversation_id is not None:
@@ -118,27 +118,20 @@ async def create_task(
 
     if upload_ids:
         if raw_cid:
-            existing_photos = await mobile_photo_rows(session, principal, raw_cid)
-            if len(existing_photos) + len(upload_ids) > _MAX_UPLOAD_INJECT:
-                raise _invalid_upload(f"同一对话最多可以添加 {_MAX_UPLOAD_INJECT} 张照片")
-        rows = await session.execute(
-            _uploads(principal).where(
-                ArtifactRow.id.in_(upload_ids),
-                or_(
-                    TaskRow.conversation_id.is_(None),
-                    TaskRow.conversation_id == "",
-                    TaskRow.conversation_id.startswith("pending_", autoescape=True),
-                ),
-            )
-        )
-        photos = {
-            aid: task for task, aid, name, kind in rows if _row_is_pixel(name, kind)
-        }
+            existing = await mobile_upload_rows(session, principal, raw_cid)
+            if len(existing) + len(upload_ids) > _MAX_UPLOAD_INJECT:
+                raise _invalid_upload(f"同一对话最多可以添加 {_MAX_UPLOAD_INJECT} 个附件")
+        rows = await session.execute(_uploads(principal).where(ArtifactRow.id.in_(upload_ids)))
+        uploads = {aid: upload for upload, aid in rows}
         for aid in upload_ids:
-            if aid not in photos:
-                raise _invalid_upload(f"照片 {aid} 不可用，请重新上传")
-        for photo in photos.values():
-            photo.conversation_id = resolved_cid
+            if aid not in uploads:
+                raise _invalid_upload(f"附件 {aid} 不可用，请重新上传")
+        for upload in uploads.values():
+            bound = upload.conversation_id or ""
+            if not bound or bound.startswith("pending_"):
+                upload.conversation_id = resolved_cid
+            else:
+                await _copy_upload(session, upload, resolved_cid)
 
     superseded: list[tuple[str, bool, bool]] = []
     if raw_cid:
@@ -172,10 +165,40 @@ async def create_task(
     return task, run
 
 
-async def mobile_photo_rows(session: AsyncSession, principal: Principal, conversation_id: str):
+async def _copy_upload(session: AsyncSession, upload: TaskRow, conversation_id: str) -> None:
+    """The file is already in another conversation (the sidebar's): both keep it."""
+    copied = TaskRow(
+        id=new_id(),
+        school_id=upload.school_id,
+        membership_id=upload.membership_id,
+        title=upload.title,
+        conversation_id=conversation_id,
+    )
+    session.add(copied)
+    await session.flush()
+    rows = await session.scalars(
+        select(ArtifactRow).where(ArtifactRow.task_id == upload.id, ArtifactRow.kind != "kb_text")
+    )
+    for row in rows:
+        session.add(
+            ArtifactRow(
+                id=new_id(),
+                task_id=copied.id,
+                kind=row.kind,
+                title=row.title,
+                inline=row.inline,
+                content_encoding=row.content_encoding,
+                content_sha256=row.content_sha256,
+                byte_size=row.byte_size,
+                origin=row.origin,
+            )
+        )
+
+
+async def mobile_upload_rows(session: AsyncSession, principal: Principal, conversation_id: str):
     rows = await session.execute(
         _uploads(principal)
         .where(TaskRow.conversation_id == conversation_id)
         .order_by(ArtifactRow.created_at, ArtifactRow.id)
     )
-    return [{"id": aid} for _, aid, name, kind in rows if _row_is_pixel(name, kind)]
+    return [{"id": aid} for _, aid in rows]
