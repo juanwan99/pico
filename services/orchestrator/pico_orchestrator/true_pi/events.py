@@ -566,7 +566,7 @@ async def map_event(
         elif method == "setWidget":
             lines = raw.get("widgetLines") or []
             if isinstance(lines, list):
-                text = "\n".join(str(x) for x in lines[:8])[:400]
+                text = "\n".join(str(x) for x in lines[:30])[:3000]
         if text.strip():
             from pico_orchestrator.human_package import strip_ansi
 

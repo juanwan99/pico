@@ -1,7 +1,4 @@
-/**
- * Folded plan of the current run, right above the composer (#1967). Shown only
- * when the run turned on 「先计划」; stays after the run ends until the next one.
- */
+/** Folded plan of the current run above the composer (#1967), kept after it ends until the next one. */
 import { useId, useState } from 'react';
 import { pauseCodeForRun } from '~/hooks/Pico/usePicoTaskLedger';
 import type { PicoRun, PicoRunEvent } from '~/data-provider/pico/api';
@@ -13,13 +10,9 @@ const MARK: Record<PicoPlanStep['state'], [string, string]> = {
   todo: ['☐', '没做'],
 };
 
-export default function PlanChecklistBar({
-  run,
-  events,
-}: {
-  run: PicoRun | null;
-  events: PicoRunEvent[];
-}) {
+type Props = { run: PicoRun | null; events: PicoRunEvent[] };
+
+export default function PlanChecklistBar({ run, events }: Props) {
   const [open, setOpen] = useState(false);
   const listId = useId();
   const plan = planFromEvents(events);
@@ -51,9 +44,7 @@ export default function PlanChecklistBar({
           const state = live === 'doing' && planEnded(run) ? 'todo' : live; // nobody is on it any more
           return (
             <li key={index} className="flex gap-2 py-0.5" data-state={state}>
-              <span role="img" aria-label={MARK[state][1]}>
-                {MARK[state][0]}
-              </span>
+              <span role="img" aria-label={MARK[state][1]}>{MARK[state][0]}</span>
               <span className={state === 'doing' ? 'font-medium' : undefined}>{text}</span>
             </li>
           );

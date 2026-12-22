@@ -175,6 +175,18 @@ async def test_plan_todo_list_writes_kind_plan() -> None:
 
 
 @pytest.mark.asyncio
+async def test_plan_ticks_reach_the_ledger_whole() -> None:
+    """pico#1967: a long plan used to be cut at 8 lines / 400 characters."""
+    emit = AsyncMock()
+    lines = [f"\x1b[2m☐ \x1b[0m{n:02d}" + "步" * 48 for n in range(31)]
+    raw = {"type": "extension_ui_request", "method": "setWidget", "widgetLines": lines}
+    await map_event(RpcEvent(raw), emit=emit, state=EventMapState())
+    got = emit.await_args.args[1]["text"].split("\n")
+    assert len(got) == 30
+    assert got[-1] == "☐ 29" + "步" * 48
+
+
+@pytest.mark.asyncio
 async def test_hitl_select_maps_execute_and_stays_on_empty() -> None:
     t = SubprocessTransport(
         session_dir=Path("/tmp/tp-sess"),

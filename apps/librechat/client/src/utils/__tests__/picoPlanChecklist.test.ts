@@ -56,9 +56,14 @@ describe('plan checklist (#1967)', () => {
     }
   });
 
-  it('rebuilds from the ticks alone after a restart or a「继续」turn', () => {
-    const plan = planFromEvents(events(status(4), widget(4)))!;
-    expect(planStepLabel(plan)).toBe('第 5 步 / 共 12 步');
+  it('needs no list after a「继续」, and takes the total from the count when only 8 lines are there', () => {
+    const label = (done: number, end = 'running') =>
+      planBarLabel(planFromEvents(events(status(done), widget(done, 8)))!, run(end), false);
+    expect(label(0)).toBe('计划 · 第 1 步 / 共 12 步');
+    expect(label(8)).toBe('计划 · 第 9 步 / 共 12 步');
+    expect(label(10, 'failed')).toBe('计划 · 停在第 11 步 / 共 12 步');
+    expect(label(10, 'succeeded')).toBe('计划 · 共 12 步，打勾 10 步');
+    expect(label(12)).toBe('计划 · 12 步全部完成');
   });
 
   it('drops the old steps when the plan is rewritten', () => {
