@@ -112,6 +112,8 @@ def test_the_message_that_starts_the_work_asks_for_ticks(tmp_path: Path) -> None
     assert go["triggerTurn"] is True
     # Pi 0.84.4 fires no before_agent_start for this message: the ask has to be inside it.
     assert "call plan_step_done with its number" in go["content"]
+    # Two files out of one script: the list went from step 1 straight to the end.
+    assert "never put the work of two steps into one tool call" in go["content"]
     assert "1. 写一句提醒带水的话\n2. 写一句提醒带帽子的话" in go["content"]
     # "Start with: step 1" made the model stop after step 1 and call it done.
     assert "every remaining step" in go["content"] and "Start with" not in go["content"]
