@@ -83,6 +83,8 @@ TOOL_PARAMETERS = {
     },
 }
 
+# The confirm card sits in the sidebar under the chat, not on the page (edu-core#12009).
+WAIT_CONFIRM = "等老师点侧栏对话下方的「确认执行」"
 NO_RESULT = "没收到左边页面的结果，不能确认改没改成，别重复提，请看左边这一页"
 
 SIDEBAR_NO_HANDS_HINT = (
@@ -191,6 +193,17 @@ def _required_keys(row: dict[str, Any]) -> list[str]:
     return [str(k) for k in raw if isinstance(k, str) and k.strip()]
 
 
+def _drop_repeated_target(action: Any) -> Any:
+    """Models copy the action's own object / action into params; the same value twice says nothing new."""
+    params = action.get("params") if isinstance(action, dict) else None
+    if not isinstance(params, dict):
+        return action
+    repeated = [k for k in ("object", "action") if k in params and params[k] == action.get(k)]
+    if not repeated:
+        return action
+    return {**action, "params": {k: v for k, v in params.items() if k not in repeated}}
+
+
 def _schema_error_message(error: Any) -> str:
     """Identify the offending field relative to this action."""
     if "propertyNames" in error.schema_path and isinstance(error.instance, str):
@@ -275,7 +288,7 @@ class PageMutationBook:
         )
         results: list[dict[str, Any]] = []
         staged = 0
-        for action in actions:
+        for action in map(_drop_repeated_target, actions):
             key = action.get("idempotency_key") if isinstance(action, dict) else None
             error = next(validator.iter_errors(action), None)
             if error is not None:
@@ -393,7 +406,7 @@ class PageMutationBook:
                 "是否生效以左边页面实际结果和下一轮快照为准。"
             )
         if len(staged) > direct:
-            note += f"{len(staged) - direct} 项等老师在左边确认，未确认前这部分不会执行。"
+            note += f"{len(staged) - direct} 项{WAIT_CONFIRM}，未确认前这部分不会执行。"
         return note
 
     def propose(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -446,7 +459,7 @@ class PageMutationBook:
             "affordanceId": aid,
             "label": label,
             "count": len(self.mutations),
-            "note": "已记入提案，等老师在左边确认；未确认前学校什么都没改。",
+            "note": f"已记入提案，{WAIT_CONFIRM}；未确认前学校什么都没改。",
         }
         # edu 标了 direct 的手（跳页、制卡调版面）网页拿到就做、不出确认条（edu-core#5138）
         if row.get("direct") is True:

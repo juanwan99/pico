@@ -45,7 +45,7 @@ field, present even when empty:
 ```json
 {
   "id": "chatcmpl-…",
-  "choices": [{ "message": { "role": "assistant", "content": "已拟好两处改动，请在左边确认。" } }],
+  "choices": [{ "message": { "role": "assistant", "content": "已拟好两处改动，请点对话下方的「确认执行」。" } }],
   "pico_mutations": [
     { "affordanceId": "input:lesson:l1:weekly", "params": { "weekly_lessons": 5 },
       "label": "英语 周课时", "tier": "work", "status": "staged" }

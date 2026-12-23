@@ -290,9 +290,9 @@ def test_direct_hand_says_no_confirm() -> None:
     )
     book = PageMutationBook(affordances=hands)
     out = book.propose({"affordance_id": "nav:go", "params": {"tab": "school-affairs"}, "label": "打开组织架构"})
-    assert out["direct"] is True and "确认条" in out["note"] and "等老师在左边确认" not in out["note"]
+    assert out["direct"] is True and "确认条" in out["note"] and "等老师" not in out["note"]
     plain = book.propose({"affordance_id": "cell:c1:mon:3", "params": {"subject": "英语"}})
-    assert "direct" not in plain and "等老师在左边确认" in plain["note"]
+    assert "direct" not in plain and "等老师点侧栏对话下方的「确认执行」" in plain["note"]
     line = lambda result: sidebar_progress_delta(
         "tool.result", {"tool": "propose_page_mutation", "ok": True, "result": result}
     )
@@ -311,7 +311,8 @@ def test_batch_progress_line_says_direct_only_when_nothing_waits() -> None:
         ([jump], 1, "已交给左边这页"),
         ([jump, {"bad": True}], 1, "已交给左边这页"),
         ([jump, _click()], 2, "已拟一条改动，等你确认"),
-        ([{**jump, "object": "nav:gone"}], 0, "已拟一条改动，等你确认"),
+        # edu-core#12009: a refused item is not waiting for anyone
+        ([{**jump, "object": "nav:gone"}], 0, "这次没有拟出新改动"),
     ):
         out = PageMutationBook(normalize_affordances([nav_go, *ACTION_HANDS])).propose({"actions": actions})
         assert out["staged"] == staged
@@ -373,10 +374,23 @@ def test_new_action_batch_stages_in_order_and_records_proposal_call() -> None:
         {"idempotency_key": "fill-1", "staged": True},
         {"idempotency_key": "nav-1", "staged": True, "direct": True},
     ]
-    assert "2 项等老师在左边确认" in out["note"]
+    assert "2 项等老师点侧栏对话下方的「确认执行」" in out["note"]
     assert "学校什么都没改" not in out["note"]
     assert "1 项" in out["note"] and "不出确认条" in out["note"]
     assert book.proposal_call() == {"tool": TOOL_NAME, "actions": actions}
+
+
+def test_params_repeating_the_action_own_target_is_not_refused() -> None:
+    # edu-core#12009: the model copied object, then action, into params and lost a round on each.
+    book = _action_book()
+    items = [{"qno": 1, "answer": "A"}]
+    out = book.propose({"actions": [{**_click(), "params": {"object": "button", "action": "submit", "items": items}}]})
+    assert out["staged"] == 1
+    assert book.proposal_call() == {"tool": TOOL_NAME, "actions": [{**_click(), "params": {"items": items}}]}
+    # 反例：和顶层写的不是同一个，仍退回
+    for key in ("object", "action"):
+        out = book.propose({"actions": [{**_click("other"), "params": {key: "elsewhere"}}]})
+        assert out["staged"] == 0 and f"params 不得包含 {key}" in out["results"][0]["reason"]
 
 
 def test_no_new_actions_note_for_rejected_or_repeated_batch() -> None:
@@ -384,7 +398,7 @@ def test_no_new_actions_note_for_rejected_or_repeated_batch() -> None:
     rejected = book.propose({"actions": [{"bad": True}, {**_click(), "action": "readonly"}]})
     assert book.proposal_call() is None
     staged = book.propose({"actions": [_click()]})
-    assert "等老师在左边确认" in staged["note"] and "未确认前" in staged["note"]
+    assert "等老师点侧栏对话下方的「确认执行」" in staged["note"] and "未确认前" in staged["note"]
     repeated = book.propose({"actions": [_click()]})
     for out in (rejected, repeated):
         assert out["staged"] == 0 and "没有新增提案" in out["note"]
@@ -884,7 +898,7 @@ def test_1882_sidebar_hint_and_direct_notes_enforce_snapshot_and_solo_undo() -> 
     assert legacy_direct["direct"] is True
     assert "不出确认条" in legacy_direct["note"]
     assert "下一轮快照" in legacy_direct["note"] and "左边页面实际结果" in legacy_direct["note"]
-    assert "等老师在左边确认" not in legacy_direct["note"]
+    assert "等老师" not in legacy_direct["note"]
 
     batch_direct = _action_book().propose({"actions": [_nav()]})
     assert "不出确认条" in batch_direct["note"]
@@ -894,10 +908,10 @@ def test_1882_sidebar_hint_and_direct_notes_enforce_snapshot_and_solo_undo() -> 
     # 反例：非 direct 手仍提示等老师确认、未确认前未改；无 affordances 提示词不受影响
     legacy_confirm = legacy_book.propose({"affordance_id": "act:1", "params": {}})
     assert "direct" not in legacy_confirm
-    assert "等老师在左边确认" in legacy_confirm["note"] and "学校什么都没改" in legacy_confirm["note"]
+    assert "等老师点侧栏对话下方的「确认执行」" in legacy_confirm["note"] and "学校什么都没改" in legacy_confirm["note"]
 
     batch_confirm = _action_book().propose({"actions": [_click()]})
-    assert "等老师在左边确认" in batch_confirm["note"] and "不会执行" in batch_confirm["note"]
+    assert "等老师点侧栏对话下方的「确认执行」" in batch_confirm["note"] and "不会执行" in batch_confirm["note"]
     assert "下一轮快照" not in batch_confirm["note"]
 
     from pico_orchestrator.page_mutations import SIDEBAR_NO_HANDS_HINT

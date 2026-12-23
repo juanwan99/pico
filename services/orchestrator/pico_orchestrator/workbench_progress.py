@@ -259,6 +259,8 @@ def sidebar_progress_delta(event_type: str, payload: dict[str, Any] | None) -> s
             line = "左边这页办好了" if all(ran) else "左边这页有没办成的"
         elif _is_direct_mutation_result(parsed):
             line = "已交给左边这页"
+        elif parsed.get("staged") == 0:
+            line = "这次没有拟出新改动"
     extra = str(row.get("user_message") or "").strip()
     if extra and not ok:
         return f"{line}：{extra}"
