@@ -17,8 +17,8 @@ from pico_orchestrator.sandbox_upload_files import resolve_upload_filenames
 SAVE_TO_FIELD = "edu_save_to_field"
 MAX_FILES = 20
 SAVE_TO_FIELD_DESCRIPTION = (
-    "Save files of this conversation into a school field (部门; some teachers still say 场) the teacher named, as drafts there. Only when the "
-    "teacher asks to put files into a field. Every save adds a new draft: nothing is published and files already there "
+    "Save files of this conversation into a school field (部门; teachers may still say 场, your reply says 部门) the teacher "
+    "named, as drafts there. Only when the teacher asks to put files into a field. Every save adds a new draft: nothing is published and files already there "
     "stay as they are (a taken name gets a number). The result lists the files saved (with links) and the ones not "
     "saved with the reason: tell the teacher exactly that. When the name matches several fields or none, the error "
     "lists them: ask which one, never pick. Files of later turns then go to that field by themselves. "
