@@ -554,7 +554,8 @@ def box_mode_for(
     caps: Any, school_id: str, membership_id: str, *,
     conversation_id: str | None = None, run_id: str = "", force_box: bool = False,
 ) -> bool:
-    """Shared runner gate; the sidebar stays light until it needs a workspace."""
+    """Shared runner gate; the sidebar and a caller that asks for no tools (edu json
+    calls, #2021) stay light until they need a workspace."""
     from pico_orchestrator.llm_file_pass import has_turn_files
     from pico_orchestrator.true_pi.runner import (
         has_conversation_files,
@@ -564,8 +565,10 @@ def box_mode_for(
 
     if not (school_id.strip() and membership_id.strip()) or not runner_enabled(membership_id):
         return False
+    # The lesson box passes no Pico tools either: it works with the box's own hands.
+    no_hands = caps.allowed_tools == [] and not caps.sidebar_box
     return bool(
-        not getattr(caps, "edu_sidebar", False)
+        not (caps.edu_sidebar or no_hands)
         or force_box
         or has_turn_files(run_id)
         or has_conversation_files(membership_id, conversation_id)
