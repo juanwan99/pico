@@ -98,7 +98,7 @@ export async function directories(page, base, capture) {
     await capture('files-' + i + '.png');
 
     await page.getByTestId('nav-school').click();
-    await school.locator('section').or(school.getByText('还没有有权的场')).first().waitFor();
+    await school.locator('section').or(school.getByText('还没有有权的部门')).first().waitFor();
     await waitForRoute(page, base, { path: '/c/new', selector: '[data-testid="sidebar-school-directory"]' });
     assert.ok(!await page.locator(files.selector).isVisible());
     await capture('school-' + i + '.png');

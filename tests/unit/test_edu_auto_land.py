@@ -250,7 +250,7 @@ def test_no_bound_field_touches_nothing(client, monkeypatch) -> None:
     assert _land(run_id) == []
     [(kind, payload)] = _events(run_id)  # one honest line, nothing sent
     assert kind == "artifact.land_skipped"
-    assert payload == {"skipped": 1, "titles": ["通知.html"], "reason": "没选场，没存进学校"}
+    assert payload == {"skipped": 1, "titles": ["通知.html"], "reason": "没选部门，没存进学校"}
 
 
 def test_failed_run_does_not_land(client, monkeypatch) -> None:
@@ -267,7 +267,7 @@ def test_edu_refusal_is_a_ledger_line_not_a_failed_run(client, monkeypatch) -> N
     async def refuse(*_a, **_k):
         raise HTTPException(
             status_code=403,
-            detail={"code": "field_write_required", "message": "这场你没有写权"},
+            detail={"code": "field_write_required", "message": "这个部门你没有写权"},
         )
 
     monkeypatch.setattr("app.edu_school._edu_call", refuse)

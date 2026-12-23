@@ -1060,8 +1060,8 @@ def _school_land_copy(
             "ok": False,
             "landed": False,
             "code": "silent_green",
-            "error": "学校拒绝静默进绿。灰稿才算落到场。",
-            "user_message": "学校拒绝静默进绿。灰稿才算落到场。",
+            "error": "学校拒绝静默进绿。灰稿才算落到部门。",
+            "user_message": "学校拒绝静默进绿。灰稿才算落到部门。",
         }
     if landed:
         kind = str(data.get("kind") or "")
@@ -1080,7 +1080,7 @@ def _school_land_copy(
             "publish_state": data.get("publish_state") or "draft",
             "zone": data.get("zone") or "draft",
             "source_item_ids": source_ids,
-            "user_message": f"已转到学校那场{where}。刷新学校能看见。",
+            "user_message": f"已转到学校那个部门的{where}。刷新学校能看见。",
         }
         artifact = sanitize_uuid(data.get("pico_artifact_id") or sent.get("pico_artifact_id"))
         if artifact:
@@ -1119,8 +1119,8 @@ async def land_generated_artifact(
             "ok": False,
             "landed": False,
             "code": "kind_skip",
-            "error": "这份不进学校场（只收网页、Word、Excel、PPT、PDF、图片）",
-            "user_message": "这份不进学校场（只收网页、Word、Excel、PPT、PDF、图片）。还留在我的文件。",
+            "error": "这份存不进学校（只收网页、Word、Excel、PPT、PDF、图片）",
+            "user_message": "这份存不进学校（只收网页、Word、Excel、PPT、PDF、图片）。还留在我的文件。",
         }
     target_field = sanitize_field_id(field_id)
     if not target_field:
@@ -1147,7 +1147,7 @@ async def land_generated_artifact(
     else:
         raw = content if isinstance(content, bytes) else str(content).encode("utf-8")
         if len(raw) > LAND_MAX_MB * 1024 * 1024:
-            too_large = f"文件太大，学校的场单份最多收 {LAND_MAX_MB}MB"
+            too_large = f"文件太大，学校单份最多收 {LAND_MAX_MB}MB"
             return {
                 "ok": False,
                 "landed": False,
@@ -1181,7 +1181,7 @@ async def land_generated_artifact(
         message = str(detail.get("message") or "学校这次没写成")
         code = str(detail.get("code") or "edu.land_failed")
         if code in {"need_named_field", "field_write_required"}:
-            message = message or "这场你没有写权，进不去。"
+            message = message or "这个部门你没有写权，进不去。"
         return {
             "ok": False,
             "landed": False,

@@ -38,15 +38,15 @@ describe('SchoolFilesDirectory', () => {
 
     await user.click(screen.getByRole('button', { name: '筛选' }));
     expect(screen.queryByText(/半永久/)).not.toBeInTheDocument();
-    expect(screen.getByRole('checkbox', { name: '科室/部门场' })).toBeInTheDocument();
-    await user.click(screen.getByRole('checkbox', { name: '我的场' }));
+    expect(screen.getByRole('checkbox', { name: '长期部门' })).toBeInTheDocument();
+    await user.click(screen.getByRole('checkbox', { name: '我的部门' }));
     await user.click(screen.getByRole('checkbox', { name: '数据表' }));
     await user.keyboard('{Escape}');
     expect(screen.getByText('成绩汇总表')).toBeInTheDocument();
     expect(screen.queryByText('教学计划.docx')).not.toBeInTheDocument();
     expect(screen.queryByTestId('school-dir-folder-f-1')).not.toBeInTheDocument();
 
-    await user.type(screen.getByPlaceholderText('筛场或文档…'), '不存在的文档');
+    await user.type(screen.getByPlaceholderText('筛部门或文档…'), '不存在的文档');
     expect(await screen.findByText('暂无符合筛选的记录')).toBeInTheDocument();
     const clears = screen.getAllByRole('button', { name: '清除筛选' });
     await user.click(clears[clears.length - 1]);
@@ -57,18 +57,18 @@ describe('SchoolFilesDirectory', () => {
     const user = userEvent.setup();
     const { unmount } = render(<SchoolFilesDirectory />);
     expect(await screen.findByTestId('school-dir-folder-f-1')).toBeInTheDocument();
-    await user.type(screen.getByPlaceholderText('筛场或文档…'), '课表');
+    await user.type(screen.getByPlaceholderText('筛部门或文档…'), '课表');
     expect(await screen.findByText('秋季总课表')).toBeInTheDocument();
     await waitFor(() => expect(mockSearch).toHaveBeenCalledWith('课表', ''));
     expect(screen.getByTestId('school-dir-folder-toggle-f-1')).toHaveAttribute('aria-expanded', 'true');
 
-    await user.clear(screen.getByPlaceholderText('筛场或文档…'));
+    await user.clear(screen.getByPlaceholderText('筛部门或文档…'));
     await user.click(screen.getByTestId('school-dir-folder-toggle-f-2'));
     expect(await screen.findByText('教学计划.docx')).toBeInTheDocument();
-    await user.type(screen.getByPlaceholderText('筛场或文档…'), '教务处');
+    await user.type(screen.getByPlaceholderText('筛部门或文档…'), '教务处');
     expect(screen.getByText('教学计划.docx')).toBeInTheDocument();
 
-    await user.clear(screen.getByPlaceholderText('筛场或文档…'));
+    await user.clear(screen.getByPlaceholderText('筛部门或文档…'));
     mockSearch.mockRejectedValueOnce(new Error('502'));
     await user.click(screen.getByTestId('school-dir-folder-toggle-f-3'));
     expect(await screen.findByText('学校文档现在列不出')).toBeInTheDocument();
@@ -78,7 +78,7 @@ describe('SchoolFilesDirectory', () => {
 
     mockFields.mockResolvedValueOnce({ fields: [] });
     const r2 = render(<SchoolFilesDirectory />);
-    expect(await screen.findByText('还没有有权的场')).toBeInTheDocument();
+    expect(await screen.findByText('还没有有权的部门')).toBeInTheDocument();
     expect(screen.queryByText('暂无符合筛选的记录')).not.toBeInTheDocument();
     r2.unmount();
 

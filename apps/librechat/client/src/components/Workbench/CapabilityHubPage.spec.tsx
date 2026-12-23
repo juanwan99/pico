@@ -242,7 +242,7 @@ describe('CapabilityHubPage', () => {
   it('sorts and filters both connectors, resets tab state and opens school files', async () => {
     const user = userEvent.setup();
     renderPage('/capability?tab=connectors');
-    const first = '学校知识库学校场里已挂上的材料，对话里可点名引用';
+    const first = '学校知识库学校各部门里已挂上的材料，对话里可点名引用';
     const second = 'MCP通用 MCP 工具桥，当前未接通';
     expect(rowTitles()).toEqual([first, second]);
     await expectSort(user, '连接器', [second, first], [first, second], [first, second]);

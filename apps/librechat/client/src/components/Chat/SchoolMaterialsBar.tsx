@@ -97,7 +97,7 @@ function FieldFolderList({
               isLoading || !hasLoaded ? (
                 <p className="pico-type-aux py-0.5 pl-5 text-[color:var(--pico-ink-3)]">正在列出文档…</p>
               ) : group.items.length === 0 ? (
-                <p className="pico-type-aux py-0.5 pl-5 text-[color:var(--pico-ink-3)]">这场没有文档</p>
+                <p className="pico-type-aux py-0.5 pl-5 text-[color:var(--pico-ink-3)]">这里没有文档</p>
               ) : (
                 <ul className="pl-5">
                   {group.items.map((row) => {
@@ -337,8 +337,8 @@ export default function SchoolMaterialsBar({ conversationId }: { conversationId?
     : searchSchool
       ? '全校可检索'
       : searchFieldIds.length
-        ? `${searchFieldIds.length} 场可检索`
-        : '默认可搜负责的场 · 未勾选不读正文';
+        ? `${searchFieldIds.length} 个部门可检索`
+        : '默认可搜负责的部门 · 未勾选不读正文';
 
   return (
     <div ref={rootRef} className="w-full text-left" data-testid="school-materials-bar">
@@ -379,7 +379,7 @@ export default function SchoolMaterialsBar({ conversationId }: { conversationId?
             <span>全校可检索</span>
           </label>
           <p className="pico-type-aux pb-1 text-[color:var(--pico-ink-3)]">
-            勾场只收窄检索，不把这场正文灌进对话。点名文件才读全文。
+            勾部门只收窄检索，不把里面的正文灌进对话。点名文件才读全文。
           </p>
           {error ? (
             <p className="pico-type-body text-[#b42318]" role="status">
@@ -387,14 +387,14 @@ export default function SchoolMaterialsBar({ conversationId }: { conversationId?
             </p>
           ) : null}
           {busy && mineGroups.length === 0 && followGroups.length === 0 ? (
-            <p className="pico-type-aux text-[color:var(--pico-ink-3)]">正在列出有权的场…</p>
+            <p className="pico-type-aux text-[color:var(--pico-ink-3)]">正在列出有权的部门…</p>
           ) : null}
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
             <div data-testid="school-materials-mine">
               <p className="pico-type-aux py-0.5 text-[color:var(--pico-ink-2)]">我负责的</p>
               <FieldFolderList groups={mineGroups} testPrefix="school-field" {...folderProps} />
               {!busy && mineGroups.length === 0 && !error ? (
-                <p className="pico-type-body text-[color:var(--pico-ink-2)]">还没有负责的场</p>
+                <p className="pico-type-body text-[color:var(--pico-ink-2)]">还没有负责的部门</p>
               ) : null}
             </div>
             <div data-testid="school-materials-followed">
@@ -412,7 +412,7 @@ export default function SchoolMaterialsBar({ conversationId }: { conversationId?
                 <>
                   <FieldFolderList groups={followGroups} testPrefix="school-follow" {...folderProps} />
                   {followGroups.length === 0 && !error ? (
-                    <p className="pico-type-body text-[color:var(--pico-ink-2)]">还没有订阅的场</p>
+                    <p className="pico-type-body text-[color:var(--pico-ink-2)]">还没有订阅的部门</p>
                   ) : null}
                 </>
               ) : null}

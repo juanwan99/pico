@@ -25,7 +25,7 @@ const ITEMS: Array<{
   {
     id: 'school',
     label: '学校材料',
-    desc: '学校场里的材料',
+    desc: '学校各部门里的材料',
     icon: 'books',
     href: '/c/new',
     rail: 'school',
