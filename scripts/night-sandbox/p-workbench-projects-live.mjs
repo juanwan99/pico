@@ -28,7 +28,7 @@ export async function expectFailedLoads(page, errors, url, status, action) {
   const prefix = 'Failed to load resource: the server responded with a status of ' + status + ' ';
   let failed = 0;
   const count = msg => {
-    if (msg.type() === 'error' && msg.location().url === url && msg.text().startsWith(prefix)) failed++;
+    if (msg.type() === 'error' && [url].flat().includes(msg.location().url) && msg.text().startsWith(prefix)) failed++;
   };
   page.on('console', count);
   try {
