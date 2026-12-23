@@ -11,5 +11,5 @@ Pico thin adapter (LAW-NO-SELF-BUILD):
   (toolsBeforePlanMode, as upstream 0.84.4).
 - One tool added, plan_step_done: it ticks a step as soon as it is finished.
   The model writes no text between tool calls, so [DONE:n] came only at the end.
-- --plan plans anew when the session holds an earlier plan that has ended.
+- --plan plans anew when the earlier plan in the session is all done.
 - Extraction, [DONE:n], persistence, --plan flag, /plan remain upstream.

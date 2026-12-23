@@ -265,9 +265,6 @@ As soon as a step is finished, call plan_step_done with its number.`,
 				todoItems = [];
 				updateStatus(ctx);
 				persistState(); // Save cleared state so resume doesn't restore old execution mode
-			} else {
-				// Ended with steps left: over all the same for the next turn's plan.
-				pi.appendEntry("plan-mode", { enabled: false, todos: [], executing: false });
 			}
 			return;
 		}
@@ -307,6 +304,7 @@ As soon as a step is finished, call plan_step_done with its number.`,
 			executionMode = todoItems.length > 0;
 			restoreNormalModeTools();
 			updateStatus(ctx);
+			persistState(); // as upstream 0.84.4: cut off during step 1, the plan still goes on
 
 			// This message starts the run by itself, so before_agent_start never fires for it:
 			// the ask for ticks has to be in here. Upstream's "Start with: step 1" made the model stop after
@@ -345,8 +343,8 @@ As soon as a step is finished, call plan_step_done with its number, before or to
 			.filter((e: { type: string; customType?: string }) => e.type === "custom" && e.customType === "plan-mode")
 			.pop() as { data?: { enabled: boolean; todos?: TodoItem[]; executing?: boolean } } | undefined;
 
-		// Pico passes --plan for the turn the teacher asks for a plan. A plan still executing here was cut
-		// off by a restart and goes on; a finished one is over. Upstream let it win: no second plan came.
+		// Pico passes --plan for as long as the teacher leaves it on. A plan with steps left goes on (a restart,
+		// a limit, "继续"); a finished one is over. Upstream let the finished one win: no second plan came.
 		if (planModeEntry?.data && (!planModeEnabled || planModeEntry.data.executing)) {
 			planModeEnabled = planModeEntry.data.enabled ?? planModeEnabled;
 			todoItems = planModeEntry.data.todos ?? todoItems;

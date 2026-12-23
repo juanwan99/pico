@@ -128,22 +128,26 @@ def test_the_work_gets_back_every_tool(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(not _node_strips_types(), reason="needs node >= 22.18 (type stripping)")
-@pytest.mark.parametrize("ticks", [(1, 2), (1,)])
-def test_a_second_plan_in_the_same_conversation(tmp_path: Path, ticks: tuple[int, ...]) -> None:
-    ended = _plan_mode(tmp_path, PLAN, *ticks)["kept"]  # all done, or given up half-way
-    seen = _plan_mode(tmp_path, PLAN, 1, 2, session=[_kept(ended)])
+def test_a_second_plan_in_the_same_conversation(tmp_path: Path) -> None:
+    done = _plan_mode(tmp_path, PLAN, 1, 2)["kept"]
+    seen = _plan_mode(tmp_path, PLAN, 1, 2, session=[_kept(done)])
     assert [s for s in seen["status"] if s and "/" in s] == ["📋 0/2", "📋 1/2", "📋 2/2"]
 
 
 @pytest.mark.skipif(not _node_strips_types(), reason="needs node >= 22.18 (type stripping)")
-def test_a_plan_cut_off_by_a_restart_goes_on(tmp_path: Path) -> None:
-    todos = [{"step": n, "text": f"第 {n} 件", "completed": n == 1} for n in (1, 2)]
-    cut = _kept({"enabled": False, "executing": True, "todos": todos})
-    seen = _plan_mode(tmp_path, "接着做", 2, session=[cut])
-    assert [s for s in seen["status"] if s and "/" in s] == ["📋 1/2", "📋 2/2"]
+@pytest.mark.parametrize("ticks", [(), (1,)])
+def test_a_plan_with_steps_left_goes_on(tmp_path: Path, ticks: tuple[int, ...]) -> None:
+    """Cut off by a restart, a limit or an upstream error; the teacher presses 继续生成 with 先计划 still on."""
+    cut = _plan_mode(tmp_path, PLAN, *ticks)["kept"]
+    left = [n for n in (1, 2) if n not in ticks]
+    seen = _plan_mode(tmp_path, "接着做", *left, session=[_kept(cut)])
+    assert [s for s in seen["status"] if s and "/" in s] == [
+        f"📋 {n}/2" for n in range(len(ticks), 3)
+    ]
     assert "plan-mode-execute" not in [
         m["customType"] for m in seen["sent"]
     ]  # not planned over again
+    assert all("bash" in tools for tools in seen["tools"])  # and nothing taken off
 
 
 @pytest.mark.asyncio
