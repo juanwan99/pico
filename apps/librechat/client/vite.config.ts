@@ -73,6 +73,17 @@ export default defineConfig(({ command }) => ({
     // core-js polyfills (structuredClone, Object.hasOwn, …); desktop browsers keep loading the modern bundle only.
     legacy({ targets: ['chrome >= 61', 'safari >= 12'] }),
     {
+      // Babel expands highlight.js's `\p{…}` (html, python) to `\u{…}` for the legacy build; the library then
+      // rebuilds that pattern without the `u` flag to count groups, which throws and takes the page down (#2023).
+      name: 'highlightjs-count-groups-unicode',
+      transform(code, id) {
+        if (!/highlight\.js\/lib\/core\.js$/.test(id.split('?')[0])) return null;
+        const from = "new RegExp(re.toString() + '|')";
+        if (!code.includes(from)) this.error('highlight.js countMatchGroups changed; recheck #2023');
+        return { code: code.replace(from, "new RegExp(re.toString() + '|', /\\\\u\\{/.test(re) ? 'u' : '')"), map: null };
+      },
+    },
+    {
       name: 'node-polyfills-shims-resolver',
       resolveId(id) {
         return NODE_POLYFILL_SHIMS[id] ?? null;
