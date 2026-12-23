@@ -3012,9 +3012,10 @@ async def chat_completions(
             elif event_type == "plan.progress":
                 from pico_orchestrator.human_package import public_progress_delta
 
+                # Process chrome only, like 在等你选: one line per tick must not pile up in the bubble.
                 text = public_progress_delta(payload)
                 if text:
-                    await q.put(("delta", f"{text}\n"))
+                    await q.put(("status", f"{text}\n"))
             elif event_type == "agent.step" and payload.get("phase") == "model":
                 # G2: user main channel stays human-package only.
                 # Tool/step process lives in ledger + ResultPanel timeline, not bubble.

@@ -70,6 +70,8 @@ class EventMapState:
     last_assistant_empty: bool = False
     thinking_emitted: bool = False
     text_streamed: bool = False
+    # Streamed tail that may be the start of a plan-mode [DONE:n]; teachers never see one.
+    tick_held: str = ""
     # The box itself is going away (runner limit): a resume prompt has nowhere to go.
     no_resume: bool = False
     resumes: int = 0
@@ -185,9 +187,9 @@ def _record_assistant_turn(state: EventMapState, *, msg: Any, raw: dict[str, Any
         )
         state.last_assistant_empty = not text and not tool_call
     if text and custom not in _PLAN_INTERNAL_CUSTOM:
-        from pico_orchestrator.human_package import is_plan_passphrase, strip_ansi
+        from pico_orchestrator.human_package import is_plan_passphrase, strip_ansi, strip_plan_ticks
 
-        cleaned = strip_ansi(text).strip()
+        cleaned = "".join(strip_plan_ticks(strip_ansi(text))).strip()
         if cleaned and not is_plan_passphrase(cleaned):
             state.final_parts.append(cleaned)
 
@@ -436,12 +438,19 @@ async def map_event(
     if kind == "text_delta":
         text = str(raw.get("delta") or raw.get("text") or "")
         if text:
+            from pico_orchestrator.human_package import strip_plan_ticks
+
+            text, state.tick_held = strip_plan_ticks(state.tick_held + text)
+        if text:
             state.text_streamed = True
             state.event_kinds.append("message.stream")
             await emit("message.stream", {"text": text, **tag})
         return
 
     if kind in {"message_end", "message"}:
+        if state.tick_held:  # the message ended on a plain "["
+            await emit("message.stream", {"text": state.tick_held, **tag})
+            state.tick_held = ""
         msg = raw.get("message") if isinstance(raw.get("message"), dict) else raw
         custom = ""
         if (
