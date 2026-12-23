@@ -120,10 +120,10 @@ test('two round trips show the active directory and reject a wrong school URL', 
     <template id="files"><div data-testid="sidebar-files-directory"><div data-testid="my-files-tree">
       <button data-testid="my-files-root">我的文件</button></div></div></template>
     <template id="school"><div data-testid="sidebar-school-directory"><div data-testid="school-files-directory">
-      <p>还没有有权的场</p></div></div></template>`);
+      <p>还没有有权的部门</p></div></div></template>`);
   const states = [];
   await directories(page, base, async () => states.push(await page.locator('#rail').innerText()));
-  assert.deepEqual(states, ['我的文件', '还没有有权的场', '我的文件', '还没有有权的场']);
+  assert.deepEqual(states, ['我的文件', '还没有有权的部门', '我的文件', '还没有有权的部门']);
   await page.getByTestId('nav-school').evaluate(el =>
     el.addEventListener('click', () => history.pushState({}, '', '/search')));
   await assert.rejects(directories(page, base, () => {}));

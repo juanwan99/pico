@@ -168,7 +168,7 @@ async def auto_land_run_artifacts(session: AsyncSession, run_id: str) -> list[di
             {
                 "skipped": len(candidates),
                 "titles": [str(row.title or "")[:120] for row in candidates[:50]],
-                "reason": "没选场，没存进学校",
+                "reason": "没选部门，没存进学校",
             },
         )
         return []

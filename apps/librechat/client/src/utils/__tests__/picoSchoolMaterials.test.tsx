@@ -156,7 +156,7 @@ describe('SchoolMaterialsBar venue folder tree', () => {
       });
     });
     expect(screen.queryByTestId('school-material-doc-1')).not.toBeInTheDocument();
-    expect(screen.getByText('1 场可检索')).toBeInTheDocument();
+    expect(screen.getByText('1 个部门可检索')).toBeInTheDocument();
   });
 
   it('can enable whole-school search', async () => {

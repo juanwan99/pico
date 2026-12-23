@@ -25,14 +25,14 @@ const isForbidden = (err: unknown) =>
   (err instanceof PicoHttpError && err.status === 403) ||
   /\b403\b/.test(err instanceof Error ? err.message : String(err));
 const SORTS = [{ id: 'name', label: '名称' }];
-const fieldOwnerLabel = (f: EduSchoolField) => (f.followed === true ? '关注的场' : '我的场');
+const fieldOwnerLabel = (f: EduSchoolField) => (f.followed === true ? '关注的部门' : '我的部门');
 const fieldTypeLabel = (f: EduSchoolField) =>
-  f.type === 'semi_permanent' ? '科室/部门场' : f.type === 'personal' ? '个人场' : f.type === 'temporary' ? '临时场' : '其他';
+  f.type === 'semi_permanent' ? '长期部门' : f.type === 'personal' ? '我的资料' : f.type === 'temporary' ? '临时小组' : '其他';
 const docKindLabel = (i: EduSchoolMaterial) =>
   i.kind === 'material' ? '材料' : i.kind === 'table' ? '数据表' : i.kind === 'page' ? '页面' : '其他';
 const FIELD_FILTERS: PicoListFilter<EduSchoolField>[] = [
   { label: '归属', value: fieldOwnerLabel },
-  { label: '场类型', value: fieldTypeLabel },
+  { label: '部门类型', value: fieldTypeLabel },
 ];
 const DOC_FILTERS: PicoListFilter<EduSchoolMaterial>[] = [{ label: '文档类型', value: docKindLabel }];
 
@@ -151,7 +151,7 @@ export default function SchoolFilesDirectory({ className }: { className?: string
 
   const needle = trimmedQuery.toLowerCase();
   const pickedOwners = selected['归属'] ?? [];
-  const pickedTypes = selected['场类型'] ?? [];
+  const pickedTypes = selected['部门类型'] ?? [];
   const pickedDocs = selected['文档类型'] ?? [];
   const hasActiveFilter = needle.length > 0 || pickedOwners.length > 0 || pickedTypes.length > 0 || pickedDocs.length > 0;
 
@@ -183,7 +183,7 @@ export default function SchoolFilesDirectory({ className }: { className?: string
   return (
     <div className={cn('flex min-h-0 flex-1 flex-col px-2.5 py-2', className)} data-testid="school-files-directory">
       <p className="pico-type-sidebar pico-type-medium mb-1.5 text-[color:var(--pico-ink)]">学校材料</p>
-      <PicoListBar sorts={SORTS} sort={sort} onToggleSort={toggleSort} choices={choices} selected={selected} onToggleFilter={toggleFilter} onClearFilters={clearFilters} query={query} onQueryChange={setQuery} searchPlaceholder="筛场或文档…" searchLabel="筛选学校材料" />
+      <PicoListBar sorts={SORTS} sort={sort} onToggleSort={toggleSort} choices={choices} selected={selected} onToggleFilter={toggleFilter} onClearFilters={clearFilters} query={query} onQueryChange={setQuery} searchPlaceholder="筛部门或文档…" searchLabel="筛选学校材料" />
       <div className="min-h-0 flex-1 overflow-y-auto">
         {error ? (
           <p className="pico-type-sidebar text-[#b42318]" role="status">
@@ -191,7 +191,7 @@ export default function SchoolFilesDirectory({ className }: { className?: string
           </p>
         ) : null}
         {busy && groups.length === 0 ? (
-          <p className="pico-type-aux text-[color:var(--pico-ink-3)]">正在列出有权的场…</p>
+          <p className="pico-type-aux text-[color:var(--pico-ink-3)]">正在列出有权的部门…</p>
         ) : null}
         {searching ? <p className="pico-type-aux py-0.5 text-[color:var(--pico-ink-3)]">正在搜索文档…</p> : null}
         {visibleGroups.map((group) => {
@@ -220,7 +220,7 @@ export default function SchoolFilesDirectory({ className }: { className?: string
                 isLoading || !hasLoaded ? (
                   <p className="pico-type-aux py-0.5 pl-5 text-[color:var(--pico-ink-3)]">正在列出文档…</p>
                 ) : group.items.length === 0 ? (
-                  <p className="pico-type-aux py-0.5 pl-5 text-[color:var(--pico-ink-3)]">这场没有文档</p>
+                  <p className="pico-type-aux py-0.5 pl-5 text-[color:var(--pico-ink-3)]">这里没有文档</p>
                 ) : (
                   <ul className="pl-5">
                     {group.items.map((row) =>
@@ -244,7 +244,7 @@ export default function SchoolFilesDirectory({ className }: { className?: string
           <PicoFilterEmpty onClear={clearFilters} />
         ) : null}
         {!busy && groups.length === 0 && !error ? (
-          <p className="pico-type-sidebar text-[color:var(--pico-ink-2)]">还没有有权的场</p>
+          <p className="pico-type-sidebar text-[color:var(--pico-ink-2)]">还没有有权的部门</p>
         ) : null}
       </div>
     </div>

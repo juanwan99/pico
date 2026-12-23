@@ -120,11 +120,11 @@ def test_the_twenty_first_file_is_named_not_dropped(edu) -> None:
 
 def test_no_write_right_is_said_and_the_field_is_not_kept(edu, monkeypatch) -> None:
     async def refuse(*_a, **_k):
-        return {"ok": False, "landed": False, "error": "这个场没有写权", "configured": True}
+        return {"ok": False, "landed": False, "error": "这个部门没有写权", "configured": True}
 
     monkeypatch.setattr("app.edu_school._edu_call", refuse)
     _, run_id = _seed(bound=False)
-    with pytest.raises(ToolError, match="这个场没有写权.*我的文件"):
+    with pytest.raises(ToolError, match="这个部门没有写权.*我的文件"):
         _save(run_id, FIELD, ["通知.html"])
     _land(run_id)
     assert [t for t, _ in _events(run_id)] == ["artifact.land_failed", "artifact.land_skipped"]
