@@ -71,9 +71,9 @@ Hands marked `receipt: true` run on the open page while the turn is still going.
 
 with the same action shape as `pico_proposal_call`. edu checks and stamps the actions as usual, runs them, and answers as the same teacher within 45 s:
 
-`POST /v1/runs/{run_id}/page-result` `{ "action_id", "results": [{ "idempotency_key", "done": bool, "text"?: ≤4000 }], "image_png_base64"?: PNG or JPEG, ≤4,000,000 chars }`
+`POST /v1/runs/{run_id}/page-result` `{ "action_id", "results": [{ "idempotency_key", "done": bool, "text"?: ≤16,000 }], "image_png_base64"?: PNG or JPEG, ≤4,000,000 chars }`
 
-One result per action, refused ones included (`done: false` and why). `404` not this teacher's run; `409` nobody is waiting any more. These actions never appear in the final `pico_mutations` / `pico_proposal_call`. Requests that do not stream must not mark `receipt`.
+One result per action, refused ones included (`done: false` and why). An action that brings up another screen (next page, filter, another range) carries that screen in `text`, so the model answers in this turn. `404` not this teacher's run; `409` nobody is waiting any more. These actions never appear in the final `pico_mutations` / `pico_proposal_call`. Requests that do not stream must not mark `receipt`.
 
 ## 3b. Stream status fields
 

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 
 import pytest
 from app import db as db_mod
@@ -18,6 +17,7 @@ from test_compat_stream_error import client as _client
 client = _client
 ACTIONS = [{"command": "page.tune", "object": "size", "summary": "字大一号", "idempotency_key": "k1"}]
 ROW = {"idempotency_key": "k1", "done": True, "text": "3 行变 2 行"}
+SCREEN = {**ROW, "text": "翻到第 2 屏\n" + "行" * 15_000}
 
 
 async def test_receipt_comes_back_and_the_picture_stays_out_of_the_ledger() -> None:
@@ -74,11 +74,13 @@ async def test_stream_hands_the_action_out_and_only_its_owner_can_answer(client,
             if kind != "page.action":
                 return
             url = f"/v1/runs/{run_id}/page-result"
-            body = {"action_id": payload["action_id"], "results": [ROW]}
+            body = {"action_id": payload["action_id"], "results": [SCREEN]}
+            too_long = {**SCREEN, "text": "行" * 16_001}
             other = issue_test_token(school_id="school-a", membership_id="m-b")
             for sent, headers in (
                 (body, {"Authorization": f"Bearer {other}"}),
                 ({**body, "action_id": "gone"}, {}),
+                ({**body, "results": [too_long]}, {}),
                 (body, {}),
                 (body, {}),
             ):
@@ -104,6 +106,8 @@ async def test_stream_hands_the_action_out_and_only_its_owner_can_answer(client,
         run_id = await session.scalar(select(db_mod.RunRow.id))
         kinds = (await session.scalars(select(db_mod.EventRow.type))).all()
     assert handed["run_id"] == run_id and handed["actions"] == ACTIONS
-    assert codes == [404, 409, 200, 409]
-    assert json.dumps(ROW["text"], ensure_ascii=False)[1:-1] in response.text
+    assert codes == [404, 409, 422, 200, 409]
+    assert "".join(
+        c["choices"][0]["delta"].get("content") or "" for c in _sse_payloads(response) if c.get("choices")
+    ).count("行") == SCREEN["text"].count("行")
     assert {"page.action", "page.result"} <= set(kinds)

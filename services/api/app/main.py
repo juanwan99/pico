@@ -2425,7 +2425,8 @@ async def answer_ask_user(
 class PageActionResult(BaseModel):
     idempotency_key: str
     done: bool
-    text: str = Field(default="", max_length=4000)
+    # One screen of the page (9000 chars at most on the edu side) plus what the page says about it.
+    text: str = Field(default="", max_length=16_000)
 
 
 class PageResultBody(BaseModel):
