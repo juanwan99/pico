@@ -8,7 +8,7 @@ Linux 在关闭 `SO_REUSEPORT` 的旧监听 socket 时，默认会丢掉握手�
 
 1. 保留构建后的在飞任务等待。配置或镜像有变化时，用 Compose 保留旧容器并创建另一端口的候选容器。
 2. 启动候选，按容器 ID 和候选端口查 `/health`。确认 `ok`、目标 `git_sha` 和实际监听端口，再重载 Nginx。候选日志读取失败也会执行回退。首次迁移回退先停候选、恢复旧 API，然后删除候选。
-3. HUP 后立即从 18765 核对目标 SHA 和候选端口。失败时重载旧配置，确认旧 API 已经接流再停候选。成功后等旧 worker 排空，再停止并删除旧 API。Nginx 排空和 API 停止各有 60 秒宽限。保留原运维容器名，后端端口通过 `env-set` 写入本机 `.env` 并记录发版原因。Nginx 配置保存在 `data/pico-api-listener/`。
+3. 重载在容器里跑 `nginx -s reload`，不用 `docker kill --signal HUP`：后者会让 Docker 把容器记成人工停过，机器重启后不再自动拉起（#2039）。重载后立即从 18765 核对目标 SHA 和候选端口。失败时重载旧配置，确认旧 API 已经接流再停候选。成功后等旧 worker 排空，再停止并删除旧 API。Nginx 排空和 API 停止各有 60 秒宽限。保留原运维容器名，后端端口通过 `env-set` 写入本机 `.env` 并记录发版原因。Nginx 配置保存在 `data/pico-api-listener/`。
 4. 继续现有的 office、edu 网关、Meili、UI 和 `bash scripts/e2e-smoke.sh --prod` 检查。
 
 首次从旧版迁移时，旧容器占用 18765，也没有后台锁。它须先停止，候选启动后再由 Nginx 接住 18765。这一次存在空窗。迁移后两个后端都走平滑交接。回退到采用本方案的旧 SHA 沿用同一流程。回退到迁移前的 SHA 时，在切换 checkout 前先在 `/opt/pico` 运行 `docker compose -f docker-compose.host.yml stop pico-api-listener`，再走原发版入口。这种回退也存在空窗。

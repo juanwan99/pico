@@ -232,7 +232,7 @@ def _fake_runtime(
         '    : >"$here/candidate-created"\n'
         '    rm -f "$here/interrupted"\n'
         '    exit 0 ;;\n'
-        '  "kill --signal HUP listener") echo hup >>"$here/listener-reloads"; exit 0 ;;\n'
+        '  "exec listener nginx -c /etc/pico-api/nginx.conf -s reload") echo hup >>"$here/listener-reloads"; exit 0 ;;\n'
         '  "logs --tail 30 new-api")\n'
         f'    exit {1 if candidate_logs_fail else 0} ;;\n'
         '  "exec old-api curl "*)\n'
@@ -561,7 +561,7 @@ def test_prod_update_switches_healthy_candidate_then_drains_and_stops_old(tmp_pa
         create + "--scale pico-api=2 pico-api",
         "start new-api",
         "exec new-api curl -fsS --max-time 2 http://127.0.0.1:8770/health",
-        "kill --signal HUP listener",
+        "exec listener nginx -c /etc/pico-api/nginx.conf -s reload",
         "verify listener health",
         "exec listener sh -c ",
         "stop old-api",
@@ -621,7 +621,7 @@ def test_prod_update_keeps_old_when_candidate_is_unhealthy(
     assert "exec new-api curl -fsS --max-time 2 http://127.0.0.1:8769/health" in commands
     assert "rm -f new-api" in commands
     assert "stop old-api" not in commands
-    assert "kill --signal HUP listener" not in commands
+    assert "exec listener nginx -c /etc/pico-api/nginx.conf -s reload" not in commands
 
 
 @pytest.mark.parametrize("candidate_logs_fail", [False, True])
@@ -649,7 +649,7 @@ def test_prod_update_restores_listener_when_new_route_fails(tmp_path: Path) -> N
 
     assert result.returncode == 5
     commands = (bin_dir / "docker-commands").read_text().splitlines()
-    reloads = [i for i, command in enumerate(commands) if command == "kill --signal HUP listener"]
+    reloads = [i for i, command in enumerate(commands) if command == "exec listener nginx -c /etc/pico-api/nginx.conf -s reload"]
     assert len(reloads) == 2 and reloads[1] < commands.index("stop new-api")
     assert reloads[0] < commands.index("verify listener health") < reloads[1]
     assert commands[reloads[1]:commands.index("stop new-api")].count("verify listener health") == 2
@@ -711,7 +711,7 @@ def test_prod_update_leaves_unchanged_api_running(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     commands = (bin_dir / "docker-commands").read_text().splitlines()
-    assert not any(line.startswith(("start ", "stop ", "kill --signal HUP ")) for line in commands)
+    assert not any(line.startswith(("start ", "stop ", "kill ", "exec listener nginx ")) for line in commands)
 
 
 @pytest.mark.parametrize("first_asset_fails", [False, True])
