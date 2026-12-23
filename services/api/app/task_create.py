@@ -57,6 +57,16 @@ def _validate_source(value: object) -> str:
 TaskSource = Annotated[str | None, BeforeValidator(_validate_source)]
 
 
+async def kept_task(session: AsyncSession, principal: Principal, task_id: str) -> tuple[TaskRow, RunRow] | None:
+    """The task already created under the caller's own number, with its latest run (#2015)."""
+    task = await session.get(TaskRow, task_id)
+    if task is None:
+        return None
+    if (task.school_id, task.membership_id) != (principal.school_id, principal.membership_id):
+        raise HTTPException(status_code=409, detail={"code": "task.id_taken", "message": "这个任务编号已被占用"})
+    return task, (await run_service.latest_runs_for_tasks(session, [task_id]))[task_id]
+
+
 async def create_task(
     session: AsyncSession,
     principal: Principal,
@@ -66,6 +76,7 @@ async def create_task(
     source: str | None,
     upload_ids: list[str],
     conversation_id: str | None = None,
+    task_id: str | None = None,
 ) -> tuple[TaskRow, RunRow]:
     if upload_ids and source is None:
         raise _invalid_upload("附件只能添加到学校交来的任务")
@@ -87,8 +98,10 @@ async def create_task(
             status_code=404,
             detail={"code": "task.conversation_not_found", "message": "找不到该对话"},
         )
-    if upload_ids or raw_cid:
+    if upload_ids or raw_cid or task_id:
         await lock_sqlite_writer(session)
+    if task_id and (kept := await kept_task(session, principal, task_id)):
+        return kept
     if raw_cid:
         sources = set(
             (
@@ -145,7 +158,8 @@ async def create_task(
         superseded = [(str(r.run.id), r.request_recorded, r.status_changed) for r in cancelled]
 
     task, run = await run_service.create_task(
-        session, principal, title, prompt, skill_id, conversation_id=resolved_cid, source=source
+        session, principal, title, prompt, skill_id,
+        conversation_id=resolved_cid, source=source, task_id=task_id,
     )
     for old_id, req_rec, status_chg in superseded:
         ask_user.cancel(old_id)

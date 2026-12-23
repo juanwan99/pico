@@ -264,12 +264,13 @@ async def create_task(
     *,
     conversation_id: str | None = None,
     source: str | None = None,
+    task_id: str | None = None,
 ) -> tuple[TaskRow, RunRow]:
     from pico_orchestrator.skill_policy import snapshot_for_skill
 
     skill_snapshot = snapshot_for_skill(skill_id)
     task = TaskRow(
-        id=new_id(),
+        id=task_id or new_id(),
         school_id=principal.school_id,
         membership_id=principal.membership_id,
         title=title or (prompt[:80] if prompt else "untitled"),
