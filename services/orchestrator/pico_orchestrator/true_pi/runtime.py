@@ -405,6 +405,11 @@ async def run_true_pi_agent(
         runtime_policy_for_model(ui or None).get("backend_model") or ""
     )
     from pico_orchestrator import upstream
+    from pico_orchestrator.llm_file_pass import remember_turn_files, turn_files
+    from pico_orchestrator.true_pi.runner import (
+        remember_conversation_files,
+        take_conversation_files,
+    )
 
     # pico#1331: a personal endpoint gets exactly one attempt on its own
     # model — brain_candidates() would otherwise retry with grok-4.6 /
@@ -420,7 +425,14 @@ async def run_true_pi_agent(
     last: RunResult | None = None
     gate: _FailoverGate | None = None
     rid = str(kwargs.get("run_id") or "")
+    # An attempt uses up what the teacher attached; the backup model gets the same files.
+    member_key = str(getattr(principal, "membership_id", "") or "")
+    asked_files = turn_files(rid)
+    chat_files = take_conversation_files(member_key, conversation_id)
     for i, mid in enumerate(models):
+        remember_turn_files(rid, asked_files)
+        if chat_files:
+            remember_conversation_files(member_key, str(conversation_id or ""), chat_files)
         # Switching models is invisible to the teacher (owner 10-14 14:28).
         if gate is None:
             gate = _FailoverGate(emit, "")
