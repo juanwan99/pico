@@ -71,6 +71,7 @@ class WebTicket:
     iss: str
     display_name: str = ""
     named_ids: tuple[str, ...] = ()
+    conversation_id: str = ""
 
 
 class ConsumeBody(BaseModel):
@@ -136,6 +137,11 @@ def decode_web_ticket(
     if not isinstance(jti, str) or not jti.strip():
         _auth_error("auth.invalid", "jti required")
 
+    # Opened from a finished sidebar task: land on that conversation (edu-core#11554).
+    conversation_id = data.get("conversation_id", "")
+    if conversation_id and not _UUID_RE.match(str(conversation_id)):
+        _auth_error("auth.invalid", "conversation_id must be a uuid")
+
     try:
         iat = int(data["iat"])
         exp = int(data["exp"])
@@ -153,6 +159,7 @@ def decode_web_ticket(
         iss=str(data.get("iss") or ""),
         display_name=sanitize_display_name(data.get("display_name")),
         named_ids=sanitize_named_ids(data.get("named_ids")),
+        conversation_id=conversation_id,
     )
 
 
@@ -224,4 +231,5 @@ async def consume_edu_sso(
         "membership_id": ticket.membership_id,
         "display_name": ticket.display_name,
         "named_ids": [],
+        "conversation_id": ticket.conversation_id,
     }

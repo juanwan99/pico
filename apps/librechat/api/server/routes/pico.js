@@ -691,4 +691,6 @@ router.use((req, res) => {
   });
 });
 
+router.picoBase = picoBase;
+router.picoHeaders = picoHeaders;
 module.exports = router;

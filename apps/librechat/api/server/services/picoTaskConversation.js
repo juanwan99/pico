@@ -424,38 +424,52 @@ async function lockUserSync(userId) {
   };
 }
 
-function syncTaskConversations(picoBase, picoHeaders) {
-  return async (req, res) => {
-    const base = picoBase();
-    const headers = picoHeaders(req);
-    const read = (path) => readPico(base, headers, path);
-    // Count conversations newly created or incrementally appended so the sidebar refreshes ordering.
-    let created = 0;
-    const unlock = await lockUserSync(req.user.id);
-    try {
-      const tasks = await readAllTasks(read, `/v1/tasks?source=mobile&limit=${TASK_PAGE_LIMIT}`);
-      const grouped = new Map();
-      for (const task of tasks) {
-        if (
-          task.source === 'mobile' &&
-          task.conversation_id &&
-          (task.latest_run?.status === 'succeeded' || (
-            task.latest_run?.status === 'failed' && task.latest_run.code === 'output.truncated'
-          ))
-        ) {
-          const list = grouped.get(task.conversation_id);
-          if (list) {
-            list.push(task);
-          } else {
-            grouped.set(task.conversation_id, [task]);
-          }
+/** Import a user's finished mobile tasks; with conversationId, only that conversation's. */
+async function importTaskConversations({ base, headers, user, model, conversationId, onChanged }) {
+  const read = (path) => readPico(base, headers, path);
+  const unlock = await lockUserSync(user.id);
+  try {
+    const only = conversationId ? `&conversation_id=${encodeURIComponent(conversationId)}` : '';
+    const tasks = await readAllTasks(read, `/v1/tasks?source=mobile${only}&limit=${TASK_PAGE_LIMIT}`);
+    const grouped = new Map();
+    for (const task of tasks) {
+      if (
+        task.source === 'mobile' &&
+        task.conversation_id &&
+        (task.latest_run?.status === 'succeeded' || (
+          task.latest_run?.status === 'failed' && task.latest_run.code === 'output.truncated'
+        ))
+      ) {
+        const list = grouped.get(task.conversation_id);
+        if (list) {
+          list.push(task);
+        } else {
+          grouped.set(task.conversation_id, [task]);
         }
       }
-      for (const [conversationId, convoTasks] of grouped) {
-        await importConversation(read, req.user, conversationId, convoTasks, req.body?.model, () => {
+    }
+    for (const [id, convoTasks] of grouped) {
+      await importConversation(read, user, id, convoTasks, model, onChanged);
+    }
+  } finally {
+    unlock();
+  }
+}
+
+function syncTaskConversations(picoBase, picoHeaders) {
+  return async (req, res) => {
+    // Count conversations newly created or incrementally appended so the sidebar refreshes ordering.
+    let created = 0;
+    try {
+      await importTaskConversations({
+        base: picoBase(),
+        headers: picoHeaders(req),
+        user: req.user,
+        model: req.body?.model,
+        onChanged: () => {
           created++;
-        });
-      }
+        },
+      });
       res.json({ created });
     } catch (error) {
       logger.error('[pico task conversations sync]', error);
@@ -464,10 +478,9 @@ function syncTaskConversations(picoBase, picoHeaders) {
         error: upstream ? 'pico_upstream_unavailable' : 'pico_task_conversations_sync_failed',
         created,
       });
-    } finally {
-      unlock();
     }
   };
 }
 
 module.exports = syncTaskConversations;
+module.exports.importTaskConversations = importTaskConversations;

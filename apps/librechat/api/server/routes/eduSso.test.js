@@ -8,12 +8,24 @@ const mockCreateUser = jest.fn();
 const mockGetUserById = jest.fn();
 const mockUpdateUser = jest.fn();
 const mockSetAuthTokens = jest.fn().mockResolvedValue('access-token');
+const mockGetConvo = jest.fn();
+const mockImport = jest.fn();
 
 jest.mock('~/models', () => ({
   findUser: (...args) => mockFindUser(...args),
   createUser: (...args) => mockCreateUser(...args),
   getUserById: (...args) => mockGetUserById(...args),
   updateUser: (...args) => mockUpdateUser(...args),
+  getConvo: (...args) => mockGetConvo(...args),
+}));
+
+jest.mock('~/server/services/picoTaskConversation', () => ({
+  importTaskConversations: (...args) => mockImport(...args),
+}));
+
+jest.mock('./pico', () => ({
+  picoBase: () => 'http://127.0.0.1:18765',
+  picoHeaders: ({ user }) => ({ member: `${user.eduSchoolId}:${user.eduId}` }),
 }));
 
 jest.mock('~/server/services/AuthService', () => ({
@@ -128,6 +140,36 @@ describe('edu SSO', () => {
       expect.anything(),
       { sameSite: 'lax' },
     );
+  });
+
+  it('lands on the finished sidebar task, or on a new chat when it is not there yet', async () => {
+    const conversation_id = '5e5c0000-1155-4000-8000-000000011554';
+    global.fetch.mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, school_id: SCHOOL, membership_id: MEMBER, conversation_id }),
+    });
+    mockFindUser.mockResolvedValue({ _id: 'existing', eduId: MEMBER, eduSchoolId: SCHOOL, name: `edu-${MEMBER.replace(/-/g, '').slice(0, 12)}` });
+    const open = async () =>
+      (await request(app).get('/api/auth/edu-sso').query({ ticket: 'web-ticket' })).headers.location;
+
+    const calls = [];
+    mockImport.mockImplementation(async (args) => calls.push(args));
+    mockGetConvo.mockImplementation(async (user, id) => (calls.length && user === 'existing' ? { conversationId: id } : null));
+    expect(await open()).toBe(`/c/${conversation_id}`);
+    expect(calls).toEqual([
+      expect.objectContaining({
+        conversationId: conversation_id,
+        headers: { member: `${SCHOOL}:${MEMBER}` },
+        user: expect.objectContaining({ id: 'existing' }),
+      }),
+    ]);
+
+    mockGetConvo.mockResolvedValue(null);
+    expect(await open()).toBe('/c/new');
+
+    mockImport.mockRejectedValue(new Error('Pico is restarting'));
+    expect(await open()).toBe('/c/new');
+    expect(mockSetAuthTokens).toHaveBeenCalledTimes(3);
   });
 
   it('sends expired tickets to login with a human sso reason', async () => {
