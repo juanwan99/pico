@@ -191,6 +191,13 @@ async function progressChecks(page, base, out, token, errors) {
       assert.ok(body.server_now);
       row.plan = ledgerPlan(body.events);
       await plan.getByText(row.plan, { exact: true }).waitFor();
+      // 真做的计划要一步步打勾；打勾记号和「正在按步骤办理」都不许混进答复。
+      row.step = 'ticks';
+      if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
+      row.marks = (await plan.locator('li [role="img"]').allInnerTexts()).join('');
+      assert.ok(row.marks.includes('☑'), '做完了一步都没打勾');
+      row.answer = await page.locator('.agent-turn .message-content').last().innerText();
+      assert.doesNotMatch(row.answer, /\[DONE|正在按步骤办理|正在整理步骤/);
       state.runId = eventsApi.exec(events.url())[1];
       await page.route(url => runsApi.test(url.href) || eventsApi.test(url.href), route => rewrite(route, state));
     },

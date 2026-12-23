@@ -292,9 +292,17 @@ After completing a step, include a [DONE:n] tag in your response.`,
 			pi.setActiveTools(NORMAL_MODE_TOOLS);
 			updateStatus(ctx);
 
+			// This message starts the run by itself, so before_agent_start never fires for it:
+			// the [DONE:n] ask has to be in here (same text as upstream 0.84.4).
 			const execMessage =
 				todoItems.length > 0
-					? `Execute the plan. Start with: ${todoItems[0].text}`
+					? `Execute the plan.
+
+Remaining steps:
+${todoItems.map((t) => `${t.step}. ${t.text}`).join("\n")}
+
+Start with: ${todoItems[0].text}
+After completing a step, include a [DONE:n] tag in your response.`
 					: "Execute the plan you just created.";
 			pi.sendMessage(
 				{ customType: "plan-mode-execute", content: execMessage, display: true },

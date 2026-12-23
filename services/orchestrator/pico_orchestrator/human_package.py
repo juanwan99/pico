@@ -14,6 +14,9 @@ from typing import Any
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _EXECUTE_PLAN_LINE = re.compile(r"(?im)^[ \t]*execute the plan\b.*$")
 _PLAN_STATUS_CHROME = re.compile(r"(?i)(?:⏸\s*plan|📋\s*\d+/\d+|plan mode)")
+# The tick the model writes for plan-mode ([DONE:2]), and one still being streamed.
+_PLAN_TICK = re.compile(r"(?i)\[DONE:\d+\]")
+_PLAN_TICK_HEAD = re.compile(r"(?i)\[(?:D(?:O(?:N(?:E(?::\d*)?)?)?)?)?$")
 
 # Titles that are bookkeeping, not user downloads.
 _BOOKKEEPING = frozenset({"回复摘要", "summary", "run summary"})
@@ -270,6 +273,13 @@ def strip_ansi(text: str | None) -> str:
     return _ANSI_RE.sub("", str(text))
 
 
+def strip_plan_ticks(text: str) -> tuple[str, str]:
+    """(text without [DONE:n], a tail that may still grow into one)."""
+    clean = _PLAN_TICK.sub("", text)
+    head = _PLAN_TICK_HEAD.search(clean)
+    return (clean[: head.start()], head.group()) if head else (clean, "")
+
+
 def is_plan_passphrase(text: str | None) -> bool:
     """True for official 'Execute the plan*' / plan-mode status chrome."""
     raw = strip_ansi(text).strip()
@@ -283,7 +293,7 @@ def is_plan_passphrase(text: str | None) -> bool:
 
 
 def public_progress_delta(payload: dict[str, Any] | None) -> str:
-    """User-bubble line for plan.progress. Empty = do not stream chrome/passphrase."""
+    """Progress line for plan.progress. Empty = do not stream chrome/passphrase."""
     data = payload or {}
     raw = strip_ansi(str(data.get("text") or "")).strip()
     custom = str(data.get("customType") or "")
