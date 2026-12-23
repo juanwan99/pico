@@ -81,6 +81,7 @@ async def test_site_links_get_the_school_address(monkeypatch):
     answer = {
         "pages": [{"page": "教研 / 成绩", "link": "/?tab=research&pane=scores&exam_id=e1", "carried": {"考试": "初二期中"}}],
         "near": [{"page": "消息", "link": "/?tab=messages"}],
+        "roster": "/app?tab=members&staff=t1",
         "note": "页面地址形如 /?tab=…，正文里的不动",
         "count": 2,
         "none": None,
@@ -89,6 +90,7 @@ async def test_site_links_get_the_school_address(monkeypatch):
         got = await query_run(principal, {"id": "nav.find", "params": {"q": "成绩"}})
     assert got["pages"][0]["link"] == "https://edu.example/?tab=research&pane=scores&exam_id=e1"
     assert got["near"][0]["link"] == "https://edu.example/?tab=messages"
+    assert got["roster"] == "https://edu.example/app?tab=members&staff=t1"
     assert (got["pages"][0]["carried"], got["note"], got["count"], got["none"]) == (
         {"考试": "初二期中"},
         answer["note"],

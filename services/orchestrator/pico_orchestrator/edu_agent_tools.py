@@ -137,12 +137,12 @@ async def edu_request(
 
 
 def _full_links(value: Any, web: str) -> Any:
-    """edu answers with links inside its own site (/?tab=...); a teacher in the workbench needs the full address."""
+    """edu answers with links inside its own site (/?tab=, /app?tab=); a teacher in the workbench needs the full address."""
     if isinstance(value, dict):
         return {k: _full_links(v, web) for k, v in value.items()}
     if isinstance(value, list):
         return [_full_links(v, web) for v in value]
-    return f"{web}{value}" if isinstance(value, str) and value.startswith("/?tab=") else value
+    return f"{web}{value}" if isinstance(value, str) and value.startswith(("/?tab=", "/app?tab=")) else value
 
 
 async def query_list(principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
@@ -206,7 +206,7 @@ QUERY_RUN_DESCRIPTION = (
     "otherwise turn names into ids with id=lookup.name first. "
     "A candidates result means several match: ask which one. "
     "Where a school page is or how to get there: id=nav.find, q = the page name as said; "
-    "give its link, never make up a menu path (edu-core#11555). "
+    "give its link, never make up a menu path; in the sidebar, going there is still nav:go (edu-core#11555). "
     "Answer from the result; a 403/404 means the teacher cannot see it, say so."
 )
 
