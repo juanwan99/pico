@@ -188,9 +188,11 @@ async function progressChecks(page, base, out, token, errors) {
       await plan.getByText('计划 · 第 2 步 / 共 2 步', { exact: true }).waitFor({ timeout: 600_000 });
       row.step = 'done';
       await finished();
+      // 换到新页面再等回包：收尾那一刻旧页面还在取数，先等会接到旧页面的回包，刷新后正文就读不到了。
+      await page.reload({ waitUntil: 'commit' });
       const [events, files] = await Promise.all([
         page.waitForResponse(res => eventsApi.test(res.url()) && res.ok()),
-        page.waitForResponse(base + '/api/pico/v1/artifacts?conversation_id=' + planId), page.reload(),
+        page.waitForResponse(base + '/api/pico/v1/artifacts?conversation_id=' + planId),
       ]);
       row.files = (await files.json()).artifacts.map(file => file.title);
       for (const name of planFiles) assert.ok(row.files.includes(name), '缺成品：' + name);
