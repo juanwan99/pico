@@ -25,3 +25,4 @@ p-workbench-office-preview-live · #1901 · node scripts/night-sandbox/p-workben
 p-workbench-login-mask-live · #1959/#11313 · node scripts/night-sandbox/p-workbench-login-mask-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
 p-workbench-from-school-live · #1983/#1994 · node scripts/night-sandbox/p-workbench-from-school-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
 p-workbench-ask-late-live · #1606 · node scripts/night-sandbox/p-workbench-ask-late-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
+p-legacy-code-live · #2023 · node scripts/night-sandbox/p-legacy-code-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1 --out /out
