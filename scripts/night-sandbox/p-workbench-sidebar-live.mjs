@@ -105,10 +105,10 @@ export async function directories(page, base, capture) {
   }
 }
 
-// #2000 · the panel says 部门, never 场. Department names are data (运动场 is fine), so drop them first.
+// #2000 · the panel says 部门, never 场. Department and document names are data (运动场 is fine), so drop only them.
 const ownText = panel => panel.evaluate(el => {
   const copy = el.cloneNode(true);
-  copy.querySelectorAll('section').forEach(node => node.remove());
+  copy.querySelectorAll('section > button, section li').forEach(node => node.remove());
   return copy.textContent;
 });
 const allKinds = [
@@ -136,16 +136,35 @@ export async function departmentWords(page, base, row, capture) {
     assert.ok(words.every(word => !word.includes('场')));
     return words;
   }
+  async function closeFilter() {
+    await filter.locator(':focus').waitFor(); // Escape is ignored until the popover has taken focus.
+    await page.keyboard.press('Escape');
+    await filter.waitFor({ state: 'hidden' });
+  }
   row.step = 'real departments';
   await open();
   assert.ok((await filterWords()).includes('我的部门'));
   await capture('school-words.png');
-  await page.keyboard.press('Escape');
+  await closeFilter();
+  row.step = 'composer materials';
+  await page.getByTestId('composer-materials-toggle').click();
+  await page.getByText('默认可搜负责的部门 · 未勾选不读正文', { exact: true }).waitFor();
+  await page.getByTestId('composer-materials-toggle').click();
   row.step = 'every kind';
   await open(allKinds);
   assert.deepEqual((await filterWords()).toSorted(),
     ['归属', '关注的部门', '我的部门', '部门类型', '长期部门', '我的资料', '临时小组'].toSorted());
-  await page.keyboard.press('Escape');
+  await closeFilter();
+  row.step = 'open departments';
+  await page.route(/\/v1\/edu\/materials\?field_id=[ab]$/, route => route.fulfill({ json: {
+    items: route.request().url().endsWith('b') ? [{ id: 'm', title: '教案', kind: 'material' }] : [],
+  } }));
+  await school.getByTestId('school-dir-folder-toggle-a').click();
+  await school.getByText('这里没有文档', { exact: true }).waitFor();
+  await school.getByTestId('school-dir-folder-toggle-b').click();
+  await school.getByRole('listitem').filter({ hasText: '教案' }).waitFor();
+  assert.doesNotMatch(await ownText(school), /场/);
+  await capture('school-words-open.png');
   row.step = 'no departments';
   await open([]);
   assert.equal(await school.locator('section').count(), 0);
