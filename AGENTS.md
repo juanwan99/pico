@@ -67,6 +67,8 @@
 
 工作台继续生成现网验收（#1607，仅建校演练校，口令见 docs/UPSTREAM.md #1733）：`node scripts/night-sandbox/p-workbench-continue-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
 
+工作台走表、第几步、计划条现网验收（#1967，仅建校演练校，口令见 docs/UPSTREAM.md #1733；真跑两条最短的活，其余各态只改写本页账本读取）：`node scripts/night-sandbox/p-workbench-progress-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`。离线单测运行 `node --test scripts/night-sandbox/p-workbench-progress-live.test.mjs`。
+
 工作台匿名只读语言回退验收（#1689）运行 `node scripts/night-sandbox/p-workbench-i18n.mjs --base-url https://pico.aivia.asia`
 
 工作台登录态语言切换验收（#1689，仅建校演练校，口令见 docs/UPSTREAM.md #1733）运行 `node scripts/night-sandbox/p-workbench-i18n-live.mjs --base-url https://pico.aivia.asia --edu-login drill.t701 --edu-school dd792255-de1c-4c6e-a750-5b15c7a213c1`
