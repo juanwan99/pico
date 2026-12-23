@@ -1211,6 +1211,29 @@ async def test_runtime_cancel_aborts_inflight_tool_without_billing(
 
 
 @pytest.mark.asyncio
+async def test_run_spend_reads_this_run_not_the_teachers_whole_history(ledger_db: Any) -> None:
+    """pico#2030: priced before every prompt and tool call, so it must not grow with past usage."""
+    from app import db as dbmod
+    from sqlalchemy import event
+
+    await _add_search("run-a")
+    seen: list[tuple[str, Any]] = []
+
+    def capture(_conn: Any, _cursor: Any, sql: str, params: Any, *_rest: Any) -> None:
+        seen.append((sql, params))
+
+    engine = dbmod._engine.sync_engine
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert await run_tool_millipoints(Principal(), "run-a") == 14_500  # type: ignore[arg-type]
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    async with dbmod._engine.connect() as conn:
+        plan = [r[3] for sql, params in seen for r in await conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
+    assert plan[0] == "SEARCH usage_events USING INDEX ix_usage_events_run_id (run_id=?)", plan
+
+
+@pytest.mark.asyncio
 async def test_run_tool_millipoints_isolates_runs_and_tenants(ledger_db: Any) -> None:
     """#1581: concurrent runs and tenants never leak tool spend across run_id / school / member."""
     from types import SimpleNamespace
