@@ -56,6 +56,26 @@ def test_box_turn_gets_the_box_and_keeps_thinking(monkeypatch) -> None:
     assert box_mode_for(school, "s1", "m1") is False
 
 
+def test_a_caller_that_asks_for_no_tools_gets_no_box_and_no_file_check(monkeypatch) -> None:
+    """#2021: a question whose answer field was 「….pdf」 failed as an undelivered file."""
+    from app.delivery_gate import turn_writers
+    from pico_orchestrator.llm_file_pass import NativeFile, forget_turn_files, remember_turn_files
+
+    monkeypatch.setenv("PICO_RUNNER_URL", "http://runner")
+    monkeypatch.delenv("PICO_RUNNER_MEMBERSHIPS", raising=False)
+    asked = RunCaps(allowed_tools=[])
+    boxed = box_mode_for(asked, "s1", "m1", run_id="r1")
+    assert boxed is False
+    assert turn_writers([], membership_id="m1", workspace=boxed) is False
+    # An attachment still needs the box; so do the lesson box, a named tool and the workbench default.
+    remember_turn_files("r1", [NativeFile("sheet.xlsx", b"sheet")])
+    assert box_mode_for(asked, "s1", "m1", run_id="r1") is True
+    forget_turn_files("r1")
+    assert box_mode_for(RunCaps(allowed_tools=[], sidebar_box=True), "s1", "m1") is True
+    assert box_mode_for(RunCaps(allowed_tools=["kb_search"]), "s1", "m1") is True
+    assert box_mode_for(RunCaps(), "s1", "m1") is True
+
+
 def test_no_pico_hands_means_the_bridge_registers_none() -> None:
     # Empty used to reach the bridge as "" = every gateway tool.
     assert resolve_visible_tools([]) == []
