@@ -74,6 +74,30 @@ async def test_query_list_and_run_hit_membership_mouth():
 
 
 @pytest.mark.asyncio
+async def test_site_links_get_the_school_address(monkeypatch):
+    """edu-core #11555: nav.find answers /?tab=... links; the teacher clicks them in the workbench."""
+    monkeypatch.setenv("PICO_EDU_BASE_URL", "https://edu.example/api")
+    principal = SimpleNamespace(school_id="s1", membership_id="m1")
+    answer = {
+        "pages": [{"page": "教研 / 成绩", "link": "/?tab=research&pane=scores&exam_id=e1", "carried": {"考试": "初二期中"}}],
+        "near": [{"page": "消息", "link": "/?tab=messages"}],
+        "note": "页面地址形如 /?tab=…，正文里的不动",
+        "count": 2,
+        "none": None,
+    }
+    with patch("pico_orchestrator.edu_agent_tools.edu_request", new=AsyncMock(return_value=answer)):
+        got = await query_run(principal, {"id": "nav.find", "params": {"q": "成绩"}})
+    assert got["pages"][0]["link"] == "https://edu.example/?tab=research&pane=scores&exam_id=e1"
+    assert got["near"][0]["link"] == "https://edu.example/?tab=messages"
+    assert (got["pages"][0]["carried"], got["note"], got["count"], got["none"]) == (
+        {"考试": "初二期中"},
+        answer["note"],
+        2,
+        None,
+    )
+
+
+@pytest.mark.asyncio
 async def test_query_run_bad_id_never_calls_edu():
     principal = SimpleNamespace(school_id="s1", membership_id="m1")
     with patch("pico_orchestrator.edu_agent_tools.edu_request", new=AsyncMock()) as req:
