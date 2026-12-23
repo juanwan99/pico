@@ -7,7 +7,7 @@ import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
 import { loadPlaywright } from './lib.mjs';
 import { prepareCleanupWith, runChecks } from './p-workbench-ui-live.mjs';
 import {
-  checkRows, createdProjectId, createProjects, deleteProjects, directories, emptyAndUnmountChecks,
+  checkRows, createdProjectId, createProjects, deleteProjects, departmentWords, directories, emptyAndUnmountChecks,
   prepareSidebar, projectRows, runSidebarChecks, syncFailure, unmount,
 } from './p-workbench-sidebar-live.mjs';
 
@@ -120,13 +120,60 @@ test('two round trips show the active directory and reject a wrong school URL', 
     <template id="files"><div data-testid="sidebar-files-directory"><div data-testid="my-files-tree">
       <button data-testid="my-files-root">我的文件</button></div></div></template>
     <template id="school"><div data-testid="sidebar-school-directory"><div data-testid="school-files-directory">
-      <p>还没有有权的场</p></div></div></template>`);
+      <p>还没有有权的部门</p></div></div></template>`);
   const states = [];
   await directories(page, base, async () => states.push(await page.locator('#rail').innerText()));
-  assert.deepEqual(states, ['我的文件', '还没有有权的场', '我的文件', '还没有有权的场']);
+  assert.deepEqual(states, ['我的文件', '还没有有权的部门', '我的文件', '还没有有权的部门']);
   await page.getByTestId('nav-school').evaluate(el =>
     el.addEventListener('click', () => history.pushState({}, '', '/search')));
   await assert.rejects(directories(page, base, () => {}));
+});
+
+test('department words pass as shipped and fail when any panel or filter word goes back to 场', async t => {
+  const panel = words => `
+    <button data-testid="nav-files" onclick="rail.innerHTML='<div data-testid=my-files-tree>我的文件</div>'">我的文件</button>
+    <button data-testid="nav-school" onclick="show()">学校材料</button>
+    <div id="rail"></div><button data-testid="composer-materials-toggle" onclick="bar.hidden=!bar.hidden">材料</button><p id="bar" hidden></p>
+    <div role="dialog" aria-label="按列筛选" id="pop" hidden></div>
+    <script>
+      const w = ${JSON.stringify(words)};
+      bar.textContent = w.bar;
+      async function openField(button, id) {
+        const { items } = await (await fetch('/api/pico/v1/edu/materials?field_id=' + id)).json();
+        button.insertAdjacentHTML('afterend', items.length
+          ? w.listed + '<ul>' + items.map(i => '<li>' + i.title + '</li>').join('') + '</ul>' : '<p>' + w.empty + '</p>');
+      }
+      addEventListener('keydown', () => { pop.hidden = true; });
+      async function show() {
+        const { fields } = await (await fetch('/api/pico/v1/edu/fields')).json();
+        const set = list => [...new Set(list)].map(v => '<label><input type="checkbox">' + v + '</label>').join('');
+        pop.innerHTML = '<legend>归属</legend>' + set(fields.map(f => f.followed ? w.followed : w.mine)) +
+          '<legend>' + w.type + '</legend>' + set(fields.map(f => w[f.type]));
+        rail.innerHTML = '<div data-testid="sidebar-school-directory"><div data-testid="school-files-directory">' +
+          '<input placeholder="' + w.search + '"><button onclick="pop.hidden=false;document.querySelector(\\'#pop input\\').focus()">筛选</button>' +
+          (fields.map(f => '<section><button data-testid="school-dir-folder-toggle-' + f.id +
+            '" onclick="openField(this,' + "'" + f.id + "'" + ')">▸' + f.name + '</button></section>').join('') || '<p>' + w.none + '</p>') + '</div></div>';
+      }
+    </script>`;
+  const words = {
+    search: '筛部门或文档…', none: '还没有有权的部门', mine: '我的部门', followed: '关注的部门', type: '部门类型',
+    semi_permanent: '长期部门', personal: '我的资料', temporary: '临时小组',
+    empty: '这里没有文档', listed: '', bar: '默认可搜负责的部门 · 未勾选不读正文',
+  };
+  const run = async changed => {
+    const page = await localPage(t, panel({ ...words, ...changed }));
+    page.setDefaultTimeout(800);
+    await page.route('**/api/pico/v1/edu/fields', route => route.fulfill({
+      json: { fields: [{ id: 'x', name: '运动场', type: 'semi_permanent' }] },
+    }));
+    return departmentWords(page, base, {}, () => {});
+  };
+  await run({});
+  for (const changed of [
+    { search: '筛场或文档…' }, { none: '还没有有权的场' }, { mine: '我的场' }, { followed: '关注的场' },
+    { type: '场类型' }, { semi_permanent: '长期场' }, { temporary: '临时场' },
+    { empty: '这场没有文档' }, { listed: '本场文档' }, { bar: '默认可搜负责的场 · 未勾选不读正文' },
+  ]) await assert.rejects(run(changed), undefined, JSON.stringify(changed));
 });
 
 async function emptyPage(t, extra = '') {

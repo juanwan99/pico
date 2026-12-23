@@ -26,7 +26,7 @@ const CONNECTORS = [
   {
     id: 'school-kb',
     name: '学校知识库',
-    desc: '学校场里已挂上的材料，对话里可点名引用',
+    desc: '学校各部门里已挂上的材料，对话里可点名引用',
     status: 'connected' as const,
   },
   {

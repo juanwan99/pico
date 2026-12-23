@@ -17,7 +17,7 @@ from pico_orchestrator.sandbox_upload_files import resolve_upload_filenames
 SAVE_TO_FIELD = "edu_save_to_field"
 MAX_FILES = 20
 SAVE_TO_FIELD_DESCRIPTION = (
-    "Save files of this conversation into a school field (场) the teacher named, as drafts there. Only when the "
+    "Save files of this conversation into a school field (部门; some teachers still say 场) the teacher named, as drafts there. Only when the "
     "teacher asks to put files into a field. Every save adds a new draft: nothing is published and files already there "
     "stay as they are (a taken name gets a number). The result lists the files saved (with links) and the ones not "
     "saved with the reason: tell the teacher exactly that. When the name matches several fields or none, the error "
@@ -34,8 +34,8 @@ def match_field(fields: list[dict[str, Any]], said: str) -> dict[str, Any]:
         return hits[0]
     listed = "、".join(f"{f.get('name')}（{f.get('id')}）" for f in hits or fields) or "一个都没有"
     if hits:
-        raise ToolError("field.ambiguous", f"「{said}」对上 {len(hits)} 个场：{listed}。问清存到哪个再存，别替人挑。")
-    raise ToolError("field.not_found", f"没有叫「{said}」的场。本人的场：{listed}。明显是同一个的，用这里的名字再存；拿不准就问。")
+        raise ToolError("field.ambiguous", f"「{said}」对上 {len(hits)} 个部门：{listed}。问清存到哪个再存，别替人挑。")
+    raise ToolError("field.not_found", f"没有叫「{said}」的部门。本人的部门：{listed}。明显是同一个的，用这里的名字再存；拿不准就问。")
 
 
 async def _files_here(store: ArtifactStore, principal: Principal, run_id: str) -> str:
@@ -88,7 +88,7 @@ def _make_save_to_field(store: ArtifactStore) -> Any:
         if not run_id:
             raise ToolError("artifact.context_invalid", "Run context not found")
         if not said or not names:
-            told = f"field 写场名，filenames 写要存的文件名。{await _files_here(store, principal, run_id)}。"
+            told = f"field 写部门名，filenames 写要存的文件名。{await _files_here(store, principal, run_id)}。"
             raise ToolError("tool.invalid_arguments", told)
         found = await edu_request(principal, "GET", "/v1/pico/membership/fields")
         field = match_field(found.get("fields") or [], said)
@@ -122,7 +122,7 @@ def _make_save_to_field(store: ArtifactStore) -> Any:
             "field": {"id": field["id"], "name": field["name"]},
             "saved": saved,
             "not_saved": not_saved,
-            "note": "存上的都是新草稿，还没发布；场里已有同名的，编号存成另一份，原来那份没动。没存上的还在「我的文件」。",
+            "note": "存上的都是新草稿，还没发布；那里已有同名的，编号存成另一份，原来那份没动。没存上的还在「我的文件」。",
         }
 
     return save_to_field

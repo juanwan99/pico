@@ -98,11 +98,77 @@ export async function directories(page, base, capture) {
     await capture('files-' + i + '.png');
 
     await page.getByTestId('nav-school').click();
-    await school.locator('section').or(school.getByText('还没有有权的场')).first().waitFor();
+    await school.locator('section').or(school.getByText('还没有有权的部门')).first().waitFor();
     await waitForRoute(page, base, { path: '/c/new', selector: '[data-testid="sidebar-school-directory"]' });
     assert.ok(!await page.locator(files.selector).isVisible());
     await capture('school-' + i + '.png');
   }
+}
+
+// #2000 · the panel says 部门, never 场. Department and document names are data (运动场 is fine), so drop only them.
+const ownText = panel => panel.evaluate(el => {
+  const copy = el.cloneNode(true);
+  copy.querySelectorAll('section > button, section li').forEach(node => node.remove());
+  return copy.textContent;
+});
+const allKinds = [
+  { id: 'a', name: '甲', type: 'semi_permanent' }, { id: 'b', name: '乙', type: 'personal' },
+  { id: 'c', name: '丙', type: 'temporary' }, { id: 'd', name: '丁', type: 'semi_permanent', followed: true },
+];
+
+export async function departmentWords(page, base, row, capture) {
+  const url = base + '/api/pico/v1/edu/fields';
+  const school = page.getByTestId('sidebar-school-directory').getByTestId('school-files-directory');
+  const filter = page.getByRole('dialog', { name: '按列筛选' });
+  async function open(fields) {
+    await page.getByTestId('nav-files').click();
+    await page.getByTestId('my-files-tree').waitFor();
+    if (fields) await page.route(url, route => route.fulfill({ json: { fields } }), { times: 1 });
+    await Promise.all([page.waitForResponse(res => res.url() === url), page.getByTestId('nav-school').click()]);
+    await school.getByPlaceholder('筛部门或文档…', { exact: true }).waitFor();
+    await school.locator('section').or(school.getByText('还没有有权的部门', { exact: true })).first().waitFor();
+    assert.doesNotMatch(await ownText(school), /场/);
+  }
+  async function filterWords() {
+    await button(school, '筛选').click();
+    await filter.getByText('部门类型', { exact: true }).waitFor();
+    const words = await filter.locator('legend, label').allInnerTexts();
+    assert.ok(words.every(word => !word.includes('场')));
+    return words;
+  }
+  async function closeFilter() {
+    await filter.locator(':focus').waitFor(); // Escape is ignored until the popover has taken focus.
+    await page.keyboard.press('Escape');
+    await filter.waitFor({ state: 'hidden' });
+  }
+  row.step = 'real departments';
+  await open();
+  assert.ok((await filterWords()).includes('我的部门'));
+  await capture('school-words.png');
+  await closeFilter();
+  row.step = 'composer materials';
+  await page.getByTestId('composer-materials-toggle').click();
+  await page.getByText('默认可搜负责的部门 · 未勾选不读正文', { exact: true }).waitFor();
+  await page.getByTestId('composer-materials-toggle').click();
+  row.step = 'every kind';
+  await open(allKinds);
+  assert.deepEqual((await filterWords()).toSorted(),
+    ['归属', '关注的部门', '我的部门', '部门类型', '长期部门', '我的资料', '临时小组'].toSorted());
+  await closeFilter();
+  row.step = 'open departments';
+  await page.route(/\/v1\/edu\/materials\?field_id=[ab]$/, route => route.fulfill({ json: {
+    items: route.request().url().endsWith('b') ? [{ id: 'm', title: '教案', kind: 'material' }] : [],
+  } }));
+  await school.getByTestId('school-dir-folder-toggle-a').click();
+  await school.getByText('这里没有文档', { exact: true }).waitFor();
+  await school.getByTestId('school-dir-folder-toggle-b').click();
+  await school.getByRole('listitem').filter({ hasText: '教案' }).waitFor();
+  assert.doesNotMatch(await ownText(school), /场/);
+  await capture('school-words-open.png');
+  row.step = 'no departments';
+  await open([]);
+  assert.equal(await school.locator('section').count(), 0);
+  await capture('school-words-empty.png');
 }
 
 const unassigned = '/api/convos?projectId=unassigned';
@@ -283,6 +349,7 @@ async function checkSidebar(page, base, out, token, errors, interception) {
     syncFailure: () => syncFailure(page, base, errors, pair),
     projects: row => projects(page, row, capture),
     directories: () => directories(page, base, capture),
+    departmentWords: row => departmentWords(page, base, row, capture),
     ...emptyAndUnmountChecks(page, base),
   }, capture, prepareCleanupWith(page, base, token, ids, deleteProjects), errors);
 }

@@ -250,7 +250,7 @@ def test_no_bound_field_touches_nothing(client, monkeypatch) -> None:
     assert _land(run_id) == []
     [(kind, payload)] = _events(run_id)  # one honest line, nothing sent
     assert kind == "artifact.land_skipped"
-    assert payload == {"skipped": 1, "titles": ["通知.html"], "reason": "没选场，没存进学校"}
+    assert payload == {"skipped": 1, "titles": ["通知.html"], "reason": "没选部门，没存进学校"}
 
 
 def test_failed_run_does_not_land(client, monkeypatch) -> None:
@@ -267,7 +267,7 @@ def test_edu_refusal_is_a_ledger_line_not_a_failed_run(client, monkeypatch) -> N
     async def refuse(*_a, **_k):
         raise HTTPException(
             status_code=403,
-            detail={"code": "field_write_required", "message": "这场你没有写权"},
+            detail={"code": "field_write_required", "message": "这个部门你没有写权，进不去。"},
         )
 
     monkeypatch.setattr("app.edu_school._edu_call", refuse)
@@ -278,6 +278,22 @@ def test_edu_refusal_is_a_ledger_line_not_a_failed_run(client, monkeypatch) -> N
     assert events[0][1]["code"] == "field_write_required"
     assert events[0][1]["landed"] is False
     assert _run_status(run_id) == "succeeded"
+
+
+@pytest.mark.parametrize("said", ["这个部门你没有写权，进不去。", "这个部门你没有写权，进不去"])
+def test_edu_refusal_reads_as_whole_sentences(client, monkeypatch, said) -> None:
+    from app.auth import Principal
+    from app.edu_school import land_generated_artifact
+
+    async def refuse(*_a, **_k):
+        raise HTTPException(status_code=403, detail={"code": "field_write_required", "message": said})
+
+    monkeypatch.setattr("app.edu_school._edu_call", refuse)
+    person = Principal(
+        school_id="school-a", membership_id="m-edu", scopes=[], iss="t", aud="pico-api", exp=0, raw={}
+    )
+    out = asyncio.run(land_generated_artifact(person, title="通知.html", content=b"<p>1</p>", field_id=FIELD))
+    assert out["user_message"] == "学校没写上：这个部门你没有写权，进不去。这份还留在我的文件。"
 
 
 def test_silent_green_is_refused_and_recorded(client, monkeypatch) -> None:

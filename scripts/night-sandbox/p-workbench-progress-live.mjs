@@ -7,13 +7,15 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { shot } from './lib.mjs';
+import { loginWithEdu, shot } from './lib.mjs';
 import { finishContinue } from './p-workbench-continue-live.mjs';
+import { expectFailedLoads } from './p-workbench-projects-live.mjs';
 import { openChat, prepareCleanup, runChecks, runLive, successfulSubmission } from './p-workbench-ui-live.mjs';
 
 const plainPrompt = '用一句话提醒学生春游带水。';
 const planPrompt = '只列两步计划，每步一句话、不用工具：一，写一句提醒带水的话；二，写一句提醒带帽子的话。';
 const AGO = 252; // 开始了 4 分 12 秒
+const other = { eduBase: 'https://edu.weiyuji.cn', school: 'dd792255-de1c-4c6e-a750-5b15c7a213c1', loginName: 'drill.t702' };
 
 /** 真实事件的样子：vendored plan-mode 扩展先报「📋 完成数/总数」，再报逐行打勾。 */
 export function planEvents(done, total) {
@@ -202,6 +204,41 @@ async function progressChecks(page, base, out, token, errors) {
       row.step = 'back';
       await title(planId).click();
       await page.waitForURL(base + '/c/' + planId);
+      await look(row, cases.running);
+    },
+    // 同一个浏览器换一位老师：新对话页、上一位那条会话的地址，都看不到上一位的计划和用时；换回来还在。
+    async otherIdentity(row) {
+      const context = page.context();
+      const cookies = await context.cookies();
+      const chat = base + '/c/' + planId;
+      const denied = [base + '/api/convos/' + planId, base + '/api/messages/' + planId];
+      const clean = async () => {
+        await page.waitForURL(base + '/c/new');
+        await page.locator('#pico-wb-home-input').waitFor();
+        await delay(2000);
+        assert.equal(await plan.count(), 0);
+        assert.equal(await page.getByText(/已用 \d|用时 \d|第 \d+ 步/).count(), 0);
+      };
+      try {
+        row.step = 'login';
+        await Promise.all([
+          page.waitForResponse(res => new URL(res.url()).pathname === '/api/convos' && res.ok()), loginWithEdu(page, base, other),
+        ]);
+        await clean();
+        assert.equal(await title(planId).count(), 0);
+        row.step = 'foreign';
+        await expectFailedLoads(page, errors, denied, 404, async () => {
+          const [convo] = await Promise.all([page.waitForResponse(denied[0]), page.goto(chat)]);
+          assert.equal(convo.status(), 404);
+          await clean();
+        });
+      } finally {
+        // 先换回来：后面的收尾要用上一位的登录删掉这次建的会话
+        await context.clearCookies();
+        await context.addCookies(cookies);
+        await Promise.all([page.waitForResponse(res => res.url() === base + '/api/auth/refresh' && res.ok()), page.goto(chat)]);
+      }
+      row.step = 'back';
       await look(row, cases.running);
     },
   };
