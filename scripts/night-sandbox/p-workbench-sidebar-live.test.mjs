@@ -7,7 +7,7 @@ import { DRILL_SCHOOL_ID } from '../pico_deep_eval_browser_lib.mjs';
 import { loadPlaywright } from './lib.mjs';
 import { prepareCleanupWith, runChecks } from './p-workbench-ui-live.mjs';
 import {
-  checkRows, createdProjectId, createProjects, deleteProjects, directories, emptyAndUnmountChecks,
+  checkRows, createdProjectId, createProjects, deleteProjects, departmentWords, directories, emptyAndUnmountChecks,
   prepareSidebar, projectRows, runSidebarChecks, syncFailure, unmount,
 } from './p-workbench-sidebar-live.mjs';
 
@@ -127,6 +127,44 @@ test('two round trips show the active directory and reject a wrong school URL', 
   await page.getByTestId('nav-school').evaluate(el =>
     el.addEventListener('click', () => history.pushState({}, '', '/search')));
   await assert.rejects(directories(page, base, () => {}));
+});
+
+test('department words pass as shipped and fail when any panel or filter word goes back to 场', async t => {
+  const panel = words => `
+    <button data-testid="nav-files" onclick="rail.innerHTML='<div data-testid=my-files-tree>我的文件</div>'">我的文件</button>
+    <button data-testid="nav-school" onclick="show()">学校材料</button>
+    <div id="rail"></div>
+    <div role="dialog" aria-label="按列筛选" id="pop" hidden></div>
+    <script>
+      const w = ${JSON.stringify(words)};
+      addEventListener('keydown', () => { pop.hidden = true; });
+      async function show() {
+        const { fields } = await (await fetch('/api/pico/v1/edu/fields')).json();
+        const set = list => [...new Set(list)].map(v => '<label>' + v + '</label>').join('');
+        pop.innerHTML = '<legend>归属</legend>' + set(fields.map(f => f.followed ? w.followed : w.mine)) +
+          '<legend>' + w.type + '</legend>' + set(fields.map(f => w[f.type]));
+        rail.innerHTML = '<div data-testid="sidebar-school-directory"><div data-testid="school-files-directory">' +
+          '<input placeholder="' + w.search + '"><button onclick="pop.hidden=false">筛选</button>' +
+          (fields.map(f => '<section>' + f.name + '</section>').join('') || '<p>' + w.none + '</p>') + '</div></div>';
+      }
+    </script>`;
+  const words = {
+    search: '筛部门或文档…', none: '还没有有权的部门', mine: '我的部门', followed: '关注的部门', type: '部门类型',
+    semi_permanent: '长期部门', personal: '我的资料', temporary: '临时小组',
+  };
+  const run = async changed => {
+    const page = await localPage(t, panel({ ...words, ...changed }));
+    page.setDefaultTimeout(800);
+    await page.route('**/api/pico/v1/edu/fields', route => route.fulfill({
+      json: { fields: [{ id: 'x', name: '运动场', type: 'semi_permanent' }] },
+    }));
+    return departmentWords(page, base, {}, () => {});
+  };
+  await run({});
+  for (const changed of [
+    { search: '筛场或文档…' }, { none: '还没有有权的场' }, { mine: '我的场' }, { followed: '关注的场' },
+    { type: '场类型' }, { semi_permanent: '长期场' }, { temporary: '临时场' },
+  ]) await assert.rejects(run(changed), undefined, JSON.stringify(changed));
 });
 
 async function emptyPage(t, extra = '') {

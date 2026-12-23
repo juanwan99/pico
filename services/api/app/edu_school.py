@@ -1092,7 +1092,7 @@ def _school_land_copy(
         "landed": False,
         "code": str(data.get("code") or "edu.land_failed"),
         "error": message,
-        "user_message": f"学校没写上：{message}这份只留在对话草稿纸，刷新学校看不见。",
+        "user_message": f"学校没写上：{message.rstrip('。')}。这份只留在对话草稿纸，刷新学校看不见。",
     }
 
 
@@ -1179,15 +1179,12 @@ async def land_generated_artifact(
     except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {}
         message = str(detail.get("message") or "学校这次没写成")
-        code = str(detail.get("code") or "edu.land_failed")
-        if code in {"need_named_field", "field_write_required"}:
-            message = message or "这个部门你没有写权，进不去。"
         return {
             "ok": False,
             "landed": False,
-            "code": code,
+            "code": str(detail.get("code") or "edu.land_failed"),
             "error": message,
-            "user_message": f"学校没写上：{message}这份还留在我的文件。",
+            "user_message": f"学校没写上：{message.rstrip('。')}。这份还留在我的文件。",
         }
     if data.get("configured") is False:
         out = {
