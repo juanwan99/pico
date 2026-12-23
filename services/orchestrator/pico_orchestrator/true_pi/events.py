@@ -467,6 +467,8 @@ async def map_event(
             if custom in {"plan-todo-list", "plan-complete", "plan-mode-execute"} and text:
                 state.event_kinds.append("plan.progress")
                 await emit("plan.progress", {"text": text, "customType": custom, **tag})
+                if custom == "plan-mode-execute":  # the work starts on its own line, below the plan
+                    await emit("message.stream", {"text": "\n\n", **tag})
                 if custom == "plan-todo-list":
                     await maybe_write_plan_artifact(
                         raw, artifact_store=artifact_store, principal=principal

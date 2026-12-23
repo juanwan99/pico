@@ -85,6 +85,8 @@ def test_the_message_that_starts_the_work_asks_for_ticks(tmp_path: Path) -> None
     # Pi 0.84.4 fires no before_agent_start for this message: the ask has to be inside it.
     assert "[DONE:n]" in go["content"]
     assert "1. 写一句提醒带水的话\n2. 写一句提醒带帽子的话" in go["content"]
+    # "Start with: step 1" made the model stop after step 1 and call it done.
+    assert "every remaining step" in go["content"] and "Start with" not in go["content"]
     assert [s for s in seen["status"] if s and "/" in s] == ["📋 0/2", "📋 1/2", "📋 2/2"]
     assert seen["sent"][-1]["customType"] == "plan-complete"
 
@@ -113,3 +115,23 @@ async def test_teachers_never_see_a_tick(deltas: list[str], shown: str) -> None:
     await map_event(RpcEvent({"type": "message_end", "message": message}), emit=emit, state=state)
     assert "".join(streamed) == shown
     assert state.final_parts == [shown]
+
+
+@pytest.mark.asyncio
+async def test_the_work_starts_below_the_plan() -> None:
+    streamed: list[str] = []
+
+    async def emit(kind: str, payload: dict[str, Any]) -> None:
+        if kind == "message.stream":
+            streamed.append(payload["text"])
+
+    state = EventMapState()
+    go = {"role": "custom", "customType": "plan-mode-execute", "content": "Execute the plan now"}
+    for event in (
+        {"type": "text_delta", "delta": "2. 提醒带帽子"},
+        {"type": "message_end", "message": {"role": "assistant", "content": "2. 提醒带帽子"}},
+        {"type": "message_end", "message": go},
+        {"type": "text_delta", "delta": "记得带水。"},
+    ):
+        await map_event(RpcEvent(event), emit=emit, state=state)
+    assert "".join(streamed) == "2. 提醒带帽子\n\n记得带水。"

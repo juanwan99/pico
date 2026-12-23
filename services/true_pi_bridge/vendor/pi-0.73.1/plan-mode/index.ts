@@ -293,16 +293,16 @@ After completing a step, include a [DONE:n] tag in your response.`,
 			updateStatus(ctx);
 
 			// This message starts the run by itself, so before_agent_start never fires for it:
-			// the [DONE:n] ask has to be in here (same text as upstream 0.84.4).
+			// the [DONE:n] ask has to be in here. Upstream's "Start with: step 1" made the model stop after
+			// step 1 now and then, and the run counted as finished (pico#1967): ask for every step.
 			const execMessage =
 				todoItems.length > 0
-					? `Execute the plan.
+					? `Execute the plan now: do every remaining step in order, in this one turn.
 
 Remaining steps:
 ${todoItems.map((t) => `${t.step}. ${t.text}`).join("\n")}
 
-Start with: ${todoItems[0].text}
-After completing a step, include a [DONE:n] tag in your response.`
+After completing a step, include a [DONE:n] tag in your response and go straight on to the next step. Do not stop while steps remain, unless you need the user's answer.`
 					: "Execute the plan you just created.";
 			pi.sendMessage(
 				{ customType: "plan-mode-execute", content: execMessage, display: true },

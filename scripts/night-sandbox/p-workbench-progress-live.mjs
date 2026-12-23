@@ -181,7 +181,7 @@ async function progressChecks(page, base, out, token, errors) {
       await bar.getByTestId('task-waiting-ask').waitFor({ timeout: 600_000 });
       await page.getByTestId('pico-ask-option').filter({ hasText: '确认执行' }).click();
       row.step = 'live';
-      await plan.getByText(/^计划 · 第 1 步 \/ 共 \d+ 步$/).waitFor();
+      await plan.getByText(/^计划 · /).waitFor(); // 这两步几秒就做完，不等「第 1 步」那一下；做到第几步看下面 running
       row.step = 'done';
       await finished();
       const [events] = await Promise.all([
@@ -195,7 +195,7 @@ async function progressChecks(page, base, out, token, errors) {
       row.step = 'ticks';
       if (await toggle.getAttribute('aria-expanded') === 'false') await toggle.click();
       row.marks = (await plan.locator('li [role="img"]').allInnerTexts()).join('');
-      assert.ok(row.marks.includes('☑'), '做完了一步都没打勾');
+      assert.match(row.marks, /^☑+$/, '有一步没做就收工了');
       row.answer = await page.locator('.agent-turn .message-content').last().innerText();
       assert.doesNotMatch(row.answer, /\[DONE|正在按步骤办理|正在整理步骤/);
       state.runId = eventsApi.exec(events.url())[1];
