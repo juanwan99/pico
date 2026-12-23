@@ -57,6 +57,16 @@ def _validate_source(value: object) -> str:
 TaskSource = Annotated[str | None, BeforeValidator(_validate_source)]
 
 
+async def kept_task(session: AsyncSession, principal: Principal, task_id: str) -> tuple[TaskRow, RunRow] | None:
+    """The task already created under the caller's own number, with its latest run (#2015)."""
+    task = await session.get(TaskRow, task_id)
+    if task is None:
+        return None
+    if (task.school_id, task.membership_id) != (principal.school_id, principal.membership_id):
+        raise HTTPException(status_code=409, detail={"code": "task.id_taken", "message": "这个任务编号已被占用"})
+    return task, (await run_service.latest_runs_for_tasks(session, [task_id]))[task_id]
+
+
 async def create_task(
     session: AsyncSession,
     principal: Principal,
@@ -90,14 +100,8 @@ async def create_task(
         )
     if upload_ids or raw_cid or task_id:
         await lock_sqlite_writer(session)
-    if task_id:
-        kept = await session.get(TaskRow, task_id)
-        if kept is not None:
-            if (kept.school_id, kept.membership_id) != (principal.school_id, principal.membership_id):
-                raise HTTPException(
-                    status_code=409, detail={"code": "task.id_taken", "message": "这个任务编号已被占用"}
-                )
-            return kept, (await run_service.latest_runs_for_tasks(session, [task_id]))[task_id]
+    if task_id and (kept := await kept_task(session, principal, task_id)):
+        return kept
     if raw_cid:
         sources = set(
             (

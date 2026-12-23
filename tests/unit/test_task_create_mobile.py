@@ -6,6 +6,7 @@ import sqlite3
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
+import jwt
 import pytest
 from app import db, run_service
 from app.auth import issue_test_token
@@ -104,6 +105,22 @@ def test_the_same_task_id_is_only_created_once(client):
         taken = client.post("/v1/tasks", headers=other, json=body)
         assert (taken.status_code, taken.json()["detail"]["code"]) == (409, "task.id_taken")
     assert client.post("/v1/tasks", headers=_headers(), json={**body, "task_id": "t1"}).status_code == 422
+
+
+def test_a_resend_finds_its_task_after_the_allowance_ran_out(client):
+    body = {"prompt": "整理会议纪要", "source": "mobile", "task_id": str(uuid4())}
+    first = client.post("/v1/tasks", headers=_headers(), json=body).json()
+    settings = get_settings()
+    claims = jwt.decode(
+        _headers()["Authorization"].split()[1], settings.pico_jwt_secret,
+        algorithms=["HS256"], audience=settings.pico_jwt_aud,
+    )
+    spent = jwt.encode({**claims, "allowance_points_today": 0}, settings.pico_jwt_secret, algorithm="HS256")
+    headers = {"Authorization": f"Bearer {spent}"}
+    again = client.post("/v1/tasks", headers=headers, json=body)
+    assert (again.status_code, again.json()) == (200, first)
+    fresh = client.post("/v1/tasks", headers=headers, json={**body, "task_id": str(uuid4())})
+    assert (fresh.status_code, fresh.json()["detail"]["code"]) == (403, "points.exhausted")
 
 
 @pytest.mark.parametrize("upload_fields", [{}, {"upload_ids": []}])

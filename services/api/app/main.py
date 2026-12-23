@@ -1798,21 +1798,26 @@ async def create_task(
     from app.points_meter import quote_millipoints_from_input_len
     from app.usage_ledger import enforce_allowance
 
-    # #1042: same allowance gate as chat; only at turn start.
-    await enforce_allowance(
-        session, principal, quote_milli=quote_millipoints_from_input_len(len(body.prompt))
-    )
-    task, run = await task_create.create_task(
-        session,
-        principal,
-        body.title,
-        body.prompt.strip(),
-        body.skill_id,
-        body.source,
-        body.upload_ids,
-        conversation_id=body.conversation_id,
-        task_id=str(body.task_id) if body.task_id else None,
-    )
+    task_id = str(body.task_id) if body.task_id else None
+    # A resend starts no turn: it finds its task even after that task used up the allowance.
+    made = await task_create.kept_task(session, principal, task_id) if task_id else None
+    if made is None:
+        # #1042: same allowance gate as chat; only at turn start.
+        await enforce_allowance(
+            session, principal, quote_milli=quote_millipoints_from_input_len(len(body.prompt))
+        )
+        made = await task_create.create_task(
+            session,
+            principal,
+            body.title,
+            body.prompt.strip(),
+            body.skill_id,
+            body.source,
+            body.upload_ids,
+            conversation_id=body.conversation_id,
+            task_id=task_id,
+        )
+    task, run = made
     cutoff = await get_runs_seen_at_cutoff(session)
     return {"task": _task_dict(task), "run": _run_dict(run, seen_cutoff=cutoff)}
 
