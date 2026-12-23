@@ -289,6 +289,7 @@ _LEDGER_RUN = "self-check-ledger"
 
 @pytest.fixture
 async def run_ledger(monkeypatch) -> AsyncIterator[ArtifactStore]:
+    from app import db as app_db
     from app.artifact_store import LedgerArtifactStore
     from app.db import Base, RunRow, TaskRow
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -297,6 +298,7 @@ async def run_ledger(monkeypatch) -> AsyncIterator[ArtifactStore]:
     principal = _Principal()
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
     factory = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(app_db, "_Session", factory)
     try:
         async with engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
@@ -345,6 +347,36 @@ async def test_current_run_with_only_a_plan_still_reports_missing_delivery(run_l
         artifact_store=run_ledger, principal=principal,
     )
     assert facts == ["回答说交了文件，但这一轮 outputs 里没有新文件，也没有改过的文件。"]
+
+
+@pytest.mark.asyncio
+async def test_a_name_the_school_field_numbered_is_not_missing(run_ledger) -> None:
+    from app.db import RunRow, TaskRow, append_event, session_factory
+
+    principal = _Principal()
+    who = {"school_id": principal.school_id, "membership_id": principal.membership_id}
+    async with session_factory().begin() as session:
+        for convo, runs in (("c1", ["first", "next"]), ("c2", ["elsewhere"])):
+            session.add(TaskRow(**who, conversation_id=convo, runs=[RunRow(id=r) for r in runs]))
+    async with session_factory()() as session:
+        await append_event(session, "first", "artifact.landed", {"title": "通知.docx", "saved_as": "通知（2）.docx"})
+
+    async def facts(run_id: str, text: str) -> list[str]:
+        box = json.dumps(_report(names=["通知.docx"]))
+        client = SimpleNamespace(bash=AsyncMock(return_value={"output": box}))
+        return await _self_check_now(
+            client, EventMapState(final_parts=[text]), None, run_id, "",
+            artifact_store=run_ledger, principal=principal,
+        )
+
+    said = "已存到七年级(1)班，那里已有同名的，这份叫“通知（2）.docx”。"
+    assert await facts("first", said) == []
+    assert await facts("first", said.replace("“通知（2）.docx”", "「**通知（2）.docx**」")) == []
+    assert await facts("next", said) == []
+    missing = ["回答提到的 通知（2）.docx 在 outputs 里没有。"]
+    assert await facts("elsewhere", said) == missing
+    assert await facts("first", "文件在 outputs/通知（2）.docx") == missing
+    assert await facts("first", said.replace("2", "3")) == ["回答提到的 通知（3）.docx 在 outputs 里没有。"]
 
 
 @pytest.mark.asyncio

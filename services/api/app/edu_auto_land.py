@@ -41,6 +41,16 @@ AUTO_LAND_SCOPES = ["ai:read", "ai:run"]
 MAX_ARTIFACTS_PER_RUN = 20
 
 
+async def saved_names(session: AsyncSession, run: RunRow) -> set[str]:
+    """What this run's conversation saved into school fields, by the names the files got there (#2012)."""
+    task = await session.get(TaskRow, run.task_id)
+    same = TaskRow.conversation_id == task.conversation_id if task.conversation_id else TaskRow.id == task.id
+    mine = select(RunRow.id).join(TaskRow, RunRow.task_id == TaskRow.id)
+    mine = mine.where(TaskRow.school_id == task.school_id, TaskRow.membership_id == task.membership_id, same)
+    rows = await session.scalars(select(EventRow).where(EventRow.run_id.in_(mine), EventRow.type == LANDED_EVENT))
+    return {row.payload["saved_as"] for row in rows if "saved_as" in row.payload}
+
+
 async def land_and_record(
     session: AsyncSession,
     run_id: str,
