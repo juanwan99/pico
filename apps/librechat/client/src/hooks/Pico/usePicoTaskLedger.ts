@@ -24,6 +24,7 @@ import {
 } from '~/utils/picoLatestArtifacts';
 import { liveAskEvent } from '~/utils/picoAskPrompt';
 import { humanDuration, parseNaiveUtcMillis } from '~/utils/picoDuration';
+import { planFromEvents, planStepLabel } from '~/utils/picoPlanChecklist';
 import { workbenchToolResultLine, workbenchToolStepLine } from '~/utils/picoWorkbenchProgress';
 import { teacherSafe } from '~/utils/picoTeacherText';
 
@@ -644,7 +645,8 @@ export function composeProcessHint(
     if (queue) {
       return [cloud, queue].join(' · ');
     }
-    const stepCount = stepCountLabel(events);
+    // 「先计划」 knows the total; every other run only counts what it did.
+    const stepCount = planStepLabel(planFromEvents(events)) ?? stepCountLabel(events);
     const thinking = thinkingLine(events, quietMs);
     if (thinking) {
       return [cloud, stepCount, runtime, thinking].filter(Boolean).join(' · ');
