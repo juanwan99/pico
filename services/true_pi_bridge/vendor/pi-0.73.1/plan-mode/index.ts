@@ -8,7 +8,7 @@
  */
 
 import type { AgentMessage } from "@mariozechner/pi-agent-core";
-import type { AssistantMessage, TextContent } from "@mariozechner/pi-ai";
+import { Type, type AssistantMessage, type TextContent } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@mariozechner/pi-coding-agent";
 import { Key } from "@mariozechner/pi-tui";
 import { extractTodoItems, isSafeCommand, markCompletedSteps, type TodoItem } from "./utils.js";
@@ -19,25 +19,6 @@ const PLAN_MODE_TOOLS = [
 	"workspace_read_file",
 	"web_search",
 	"web_fetch",
-];
-const NORMAL_MODE_TOOLS = [
-	"workspace_list_files",
-	"workspace_read_file",
-	"workspace_write_file",
-	"generate_html_document",
-	"generate_docx_document",
-	"generate_pptx_document",
-	"edit_docx_document",
-	"edit_pptx_document",
-	"generate_image",
-	"verify_html_document",
-	"web_search",
-	"web_fetch",
-	"sandbox_preview_inspect",
-	"sandbox_workspace_exec",
-	"sandbox_browser_open",
-	"sandbox_browser_screenshot",
-	"sandbox_document_open",
 ];
 
 // Type guard for assistant messages
@@ -57,6 +38,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	let planModeEnabled = false;
 	let executionMode = false;
 	let todoItems: TodoItem[] = [];
+	let toolsBeforePlanMode: string[] | undefined;
 
 	pi.registerFlag("plan", {
 		description: "Start in plan mode (read-only exploration)",
@@ -94,16 +76,28 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 		}
 	}
 
+	// As upstream 0.84.4: planning narrows the tools, carrying out gets back every tool there was.
+	// A fixed list here left bash, read, write and the office skill off (pico#1967).
+	function enablePlanModeTools(): void {
+		toolsBeforePlanMode ??= pi.getActiveTools();
+		pi.setActiveTools(PLAN_MODE_TOOLS);
+	}
+
+	function restoreNormalModeTools(): void {
+		if (toolsBeforePlanMode) pi.setActiveTools(toolsBeforePlanMode);
+		toolsBeforePlanMode = undefined;
+	}
+
 	function togglePlanMode(ctx: ExtensionContext): void {
 		planModeEnabled = !planModeEnabled;
 		executionMode = false;
 		todoItems = [];
 
 		if (planModeEnabled) {
-			pi.setActiveTools(PLAN_MODE_TOOLS);
+			enablePlanModeTools();
 			ctx.ui.notify(`Plan mode enabled. Tools: ${PLAN_MODE_TOOLS.join(", ")}`);
 		} else {
-			pi.setActiveTools(NORMAL_MODE_TOOLS);
+			restoreNormalModeTools();
 			ctx.ui.notify("Plan mode disabled. Full access restored.");
 		}
 		updateStatus(ctx);
@@ -116,6 +110,25 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 			executing: executionMode,
 		});
 	}
+
+	// The model calls tool after tool without a word in between, so a [DONE:n] in its text only came
+	// with the final summary and the list stood on step 1 till then (pico#1967). It does call a tool.
+	pi.registerTool({
+		name: "plan_step_done",
+		label: "plan_step_done",
+		description: "Tick off one step of the plan you are carrying out. The user watches the list.",
+		parameters: Type.Object({ step: Type.Number() }),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const item = executionMode && todoItems.find((t) => t.step === params.step);
+			if (!item) throw new Error(`No step ${params.step} in a plan being carried out`);
+			item.completed = true;
+			updateStatus(ctx);
+			persistState();
+			const left = todoItems.filter((t) => !t.completed).map((t) => t.step);
+			const text = `Step ${item.step} ticked off. ${left.length ? `Steps left: ${left.join(", ")}` : "That was the last step."}`;
+			return { content: [{ type: "text", text }], details: {} };
+		},
+	});
 
 	pi.registerCommand("plan", {
 		description: "Toggle plan mode (read-only exploration)",
@@ -179,6 +192,7 @@ export default function planModeExtension(pi: ExtensionAPI): void {
 	// Inject plan/execution context before agent starts
 	pi.on("before_agent_start", async () => {
 		if (planModeEnabled) {
+			enablePlanModeTools(); // here, not at session_start: the gateway has just taken off the hands not in use yet
 			return {
 				message: {
 					customType: "plan-mode-context",
@@ -218,7 +232,7 @@ Remaining steps:
 ${todoList}
 
 Execute each step in order.
-After completing a step, include a [DONE:n] tag in your response.`,
+As soon as a step is finished, call plan_step_done with its number.`,
 					display: false,
 				},
 			};
@@ -249,9 +263,11 @@ After completing a step, include a [DONE:n] tag in your response.`,
 				);
 				executionMode = false;
 				todoItems = [];
-				pi.setActiveTools(NORMAL_MODE_TOOLS);
 				updateStatus(ctx);
 				persistState(); // Save cleared state so resume doesn't restore old execution mode
+			} else {
+				// Ended with steps left: over all the same for the next turn's plan.
+				pi.appendEntry("plan-mode", { enabled: false, todos: [], executing: false });
 			}
 			return;
 		}
@@ -289,11 +305,11 @@ After completing a step, include a [DONE:n] tag in your response.`,
 		if (choice?.startsWith("Execute")) {
 			planModeEnabled = false;
 			executionMode = todoItems.length > 0;
-			pi.setActiveTools(NORMAL_MODE_TOOLS);
+			restoreNormalModeTools();
 			updateStatus(ctx);
 
 			// This message starts the run by itself, so before_agent_start never fires for it:
-			// the [DONE:n] ask has to be in here. Upstream's "Start with: step 1" made the model stop after
+			// the ask for ticks has to be in here. Upstream's "Start with: step 1" made the model stop after
 			// step 1 now and then, and the run counted as finished (pico#1967): ask for every step.
 			const execMessage =
 				todoItems.length > 0
@@ -302,7 +318,7 @@ After completing a step, include a [DONE:n] tag in your response.`,
 Remaining steps:
 ${todoItems.map((t) => `${t.step}. ${t.text}`).join("\n")}
 
-After completing a step, include a [DONE:n] tag in your response and go straight on to the next step. Do not stop while steps remain, unless you need the user's answer.`
+As soon as a step is finished, call plan_step_done with its number, before or together with the next step's first tool call. Never save the ticks up for the end. Then go straight on to the next step. Do not stop while steps remain, unless you need the user's answer.`
 					: "Execute the plan you just created.";
 			pi.sendMessage(
 				{ customType: "plan-mode-execute", content: execMessage, display: true },
@@ -329,7 +345,9 @@ After completing a step, include a [DONE:n] tag in your response and go straight
 			.filter((e: { type: string; customType?: string }) => e.type === "custom" && e.customType === "plan-mode")
 			.pop() as { data?: { enabled: boolean; todos?: TodoItem[]; executing?: boolean } } | undefined;
 
-		if (planModeEntry?.data) {
+		// Pico passes --plan for the turn the teacher asks for a plan. A plan still executing here was cut
+		// off by a restart and goes on; a finished one is over. Upstream let it win: no second plan came.
+		if (planModeEntry?.data && (!planModeEnabled || planModeEntry.data.executing)) {
 			planModeEnabled = planModeEntry.data.enabled ?? planModeEnabled;
 			todoItems = planModeEntry.data.todos ?? todoItems;
 			executionMode = planModeEntry.data.executing ?? executionMode;
@@ -361,9 +379,6 @@ After completing a step, include a [DONE:n] tag in your response and go straight
 			markCompletedSteps(allText, todoItems);
 		}
 
-		if (planModeEnabled) {
-			pi.setActiveTools(PLAN_MODE_TOOLS);
-		}
 		updateStatus(ctx);
 	});
 }

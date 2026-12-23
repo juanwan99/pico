@@ -7,4 +7,9 @@ Pico thin adapter (LAW-NO-SELF-BUILD):
 - Tool name lists are remapped onto the Pico gateway allowlist
   (upstream lists coding-agent builtins read/bash/edit/write).
 - RPC has no TUI theme; updateStatus falls back to plain text.
+- Carrying out the plan gets back every tool there was before planning
+  (toolsBeforePlanMode, as upstream 0.84.4).
+- One tool added, plan_step_done: it ticks a step as soon as it is finished.
+  The model writes no text between tool calls, so [DONE:n] came only at the end.
+- --plan plans anew when the session holds an earlier plan that has ended.
 - Extraction, [DONE:n], persistence, --plan flag, /plan remain upstream.

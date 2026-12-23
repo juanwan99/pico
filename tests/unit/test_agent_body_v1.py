@@ -80,7 +80,7 @@ def test_official_plan_mode_is_vendored() -> None:
     text = path.read_text(encoding="utf-8")
     assert "pi-coding-agent@0.73.1" in text
     assert "PLAN_MODE_TOOLS" in text
-    assert "workspace_write_file" in text
+    assert "plan_step_done" in text
     assert "extractTodoItems" in text
 
 

@@ -49,6 +49,8 @@ EMPTY_RESPONSE_ERROR = "Pi agent received empty model response"
 _PLAN_INTERNAL_CUSTOM = frozenset(
     {"plan-todo-list", "plan-complete", "plan-mode-execute", "plan-execution-context"}
 )
+# plan-mode's own tool that ticks a step: the teacher sees the list move, not the call.
+PLAN_TICK_TOOL = "plan_step_done"
 
 
 @dataclass
@@ -298,6 +300,8 @@ async def map_event(
         # prompt's agent_start; an empty summary there must still stop the run.
         elif kind not in {"compaction_start", "compaction_end"}:
             return
+    if PLAN_TICK_TOOL in {raw.get("toolName"), raw.get("tool")}:
+        return
     tag = {"runtime": RUNTIME_LABEL}
     if shadow:
         tag["shadow"] = True
