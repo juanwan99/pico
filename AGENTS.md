@@ -99,10 +99,12 @@
 
 E2E-PATHS: services/api/app/ services/orchestrator/ services/true_pi_bridge/ scripts/prod-update.sh scripts/prod-update.impl.sh scripts/e2e-smoke.sh scripts/apply-gateway-nginx.sh docker-compose.host.yml Dockerfile.pico-api.true-pi Dockerfile.pico-api librechat.yaml .github/workflows/
 E2E-SMOKE: bash scripts/e2e-smoke.sh --prod
+PR-CHECK: { [ -d .venv ] || python3.12 -m venv .venv; } && . .venv/bin/activate && pip install -q -r requirements-dev.txt && ruff check services tests scripts && python scripts/catch_guard.py "$AP_PR_BASE"
+PR-CHECK: . .venv/bin/activate && t=$( { grep -E '^tests/unit/test_[A-Za-z0-9_]+\.py$' "$AP_PR_FILES"; sed -E '/\.md$/d; s#.*/##; s/\..*$//; s/-/_/g; /^(__init__|index|main|package)?$/d; s#.*#tests/unit/test_&*.py#' "$AP_PR_FILES"; } | while read -r p; do ls $p 2>/dev/null || :; done | sort -u) && if [ -n "$t" ]; then pytest -q -n 4 --dist loadfile $t; else echo '单测：没有改到的，也没有同名的（交给 CI）'; fi
 ACCEPT-PRECHECK: main=$(git ls-remote origin refs/heads/main | cut -f1) && git fetch -q --no-write-fetch-head origin "$main" "$AP_ACCEPT_HEAD" && git show "$main:scripts/accept-precheck.py" | python3 -I -
 SHIP: bootstrap=$(gh api 'repos/juanwan99/pico/contents/scripts/prod-update.sh?ref=main' -H 'Accept: application/vnd.github.raw') && printf '%s\n' "$bootstrap" | ssh -S none -o ServerAliveInterval=30 -o ServerAliveCountMax=6 ecs 'bash -s -- --latest'
 
-审完后后台收口：`bin/ap-land <PR 号或地址> --issue <卡号或地址> --head <审过的 40 位 SHA> [--receipt <回执文件>] [--accept] >收口日志 2>&1 &`
+写完提交后后台敲 `bin/ap-pr <卡号或地址> --what '<改了什么>' --real '<跑真数据的命令>' --search '<搜同类位置的命令>'`（跑上面 `PR-CHECK:`、开 PR、送独立审）；审完后台收口 `bin/ap-land <PR 号或地址> --issue <卡号或地址> --head <审过的 40 位 SHA> [--accept]`。
 
 失败非零退出：`scripts/prod-update.sh` 与 `scripts/prod-update.impl.sh` 均开启 `set -euo pipefail`；发版锁等待 1800 秒超时（exit 5）、参数/SHA 异常（exit 2/3）、镜像/运行前提异常（exit 13/15）、健康检查/监听/UI/冒烟失败（exit 4/5/6/7/8/16）均非零退出。`ssh` 原样传回远端命令的非零退出码，`ap-land` 会停在 `ship` 且不起验收。
 

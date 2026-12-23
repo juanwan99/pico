@@ -533,7 +533,9 @@ EOF
 
 reload_api_listener() {
   mv "$LISTENER_DIR/nginx.next.conf" "$LISTENER_DIR/nginx.conf" || return
-  docker kill --signal HUP "$1"
+  # Sending the signal with `docker kill` marks the container as manually stopped,
+  # so `unless-stopped` would leave it down after the next host reboot.
+  docker exec "$1" nginx -c /etc/pico-api/nginx.conf -s reload
 }
 
 switch_api_listener() {
