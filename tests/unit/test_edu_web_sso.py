@@ -124,6 +124,15 @@ def test_web_ticket_carries_display_name_and_named_ids_not_bodies() -> None:
     assert t.named_ids == (item,)
 
 
+def test_web_ticket_conversation_id_must_be_a_uuid() -> None:
+    item = "5e5c0000-1155-4000-8000-000000011554"
+    assert decode_web_ticket(_web_token(extra={"conversation_id": item}), _settings()).conversation_id == item
+    assert decode_web_ticket(_web_token(), _settings()).conversation_id == ""
+    with pytest.raises(HTTPException) as exc:
+        decode_web_ticket(_web_token(extra={"conversation_id": "../login"}), _settings())
+    assert exc.value.detail["code"] == "auth.invalid"
+
+
 def test_api_ticket_cannot_open_web_session() -> None:
     with pytest.raises(HTTPException) as exc:
         decode_web_ticket(_api_token(), _settings())
@@ -318,13 +327,15 @@ def test_consume_http_replay_fails(tmp_path, monkeypatch) -> None:
     app = FastAPI()
     app.include_router(router)
     app.dependency_overrides[get_settings] = lambda: _settings()
-    token = _web_token(jti="http-once")
+    item = "5e5c0000-1155-4000-8000-000000011554"
+    token = _web_token(jti="http-once", extra={"conversation_id": item})
     with TestClient(app) as client:
         first = client.post("/v1/edu-sso/consume", json={"ticket": token})
         assert first.status_code == 200, first.text
         body = first.json()
         assert body["school_id"] == SCHOOL
         assert body["membership_id"] == MEMBER
+        assert body["conversation_id"] == item
         replay = client.post("/v1/edu-sso/consume", json={"ticket": token})
         assert replay.status_code == 401
         assert replay.json()["detail"]["code"] == "auth.invalid"

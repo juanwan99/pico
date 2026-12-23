@@ -3,8 +3,10 @@
  * New window lands here, not an edu iframe / subpage.
  */
 const { logger } = require('@librechat/data-schemas');
-const { findUser, createUser, getUserById, updateUser } = require('~/models');
+const { findUser, createUser, getUserById, updateUser, getConvo } = require('~/models');
 const { setAuthTokens } = require('~/server/services/AuthService');
+const { importTaskConversations } = require('~/server/services/picoTaskConversation');
+const { picoBase, picoHeaders } = require('./pico');
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const FORBIDDEN_QS = [
@@ -101,7 +103,22 @@ async function consumeTicket(ticket, fetchImpl = fetch) {
     membershipId,
     displayName: displayName && displayName !== '学校账号' ? displayName : '',
     namedIds,
+    conversationId: String(json.conversation_id || ''),
   };
+}
+
+/** Opened from a finished sidebar task: turn it into its conversation first, then land there. */
+async function landingPath(user, conversationId) {
+  if (!conversationId) return '/c/new';
+  try {
+    await importTaskConversations({ base: picoBase(), headers: picoHeaders({ user }), user, conversationId });
+  } catch (err) {
+    // The teacher is signed in either way, and an earlier sync may already have made it.
+    logger.error('[edu-sso] task conversation import failed', err);
+  }
+  if (await getConvo(user.id, conversationId)) return `/c/${conversationId}`;
+  logger.warn('[edu-sso] conversation is not in the workbench yet', conversationId);
+  return '/c/new';
 }
 
 function eduDisplayName(displayName, membershipId) {
@@ -158,11 +175,11 @@ async function eduSsoController(req, res) {
       }
     }
     const ticket = typeof query.ticket === 'string' ? query.ticket : '';
-    const { schoolId, membershipId, displayName } = await consumeTicket(ticket);
+    const { schoolId, membershipId, displayName, conversationId } = await consumeTicket(ticket);
     const user = await findOrCreateEduUser({ schoolId, membershipId, displayName });
     const userId = user._id || user.id;
     await setAuthTokens(userId, res, null, req, { sameSite: 'lax' });
-    return res.redirect(302, '/c/new');
+    return res.redirect(302, await landingPath({ ...user, id: String(userId) }, conversationId));
   } catch (err) {
     logger.warn('[edu-sso] ticket not accepted', err?.code || err?.message || err);
     return res.redirect(302, ssoFailLocation(err));
