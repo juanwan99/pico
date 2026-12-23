@@ -1,6 +1,6 @@
 # Pico API 发版交接（#1474）
 
-在 `/opt/pico` 按现有方式运行 `prod-update.sh`。edu 继续经原来的两跳 socat 接入。第二跳、LibreChat 和发版探针继续连 `127.0.0.1:18765`。Nginx stream 持有这个 loopback 监听，API 在 loopback 的 18769、18770 之间交接。
+在 `/opt/pico` 按现有方式运行 `prod-update.sh`。edu 继续经原来的两跳 socat 接入。第二跳、LibreChat 和发版探针继续连 `127.0.0.1:18765`。Nginx stream 持有这个 loopback 监听，API 在 loopback 的 8769、8770 之间交接。这两个端口低于主机的临时端口范围（10000–65000），往外连的连接不会随机占走它们；原来的 18770 被占过一次，候选起不来。
 
 Linux 在关闭 `SO_REUSEPORT` 的旧监听 socket 时，默认会丢掉握手中及 accept 队列里的连接。因此这里用 Nginx 的原生平滑重载。HUP 由新 worker 继承监听，旧 worker 停止接受新连接，并继续服务已经接受的 TCP 连接。stream 转发保留 HTTP、SSE、WebSocket 和 TCP 半关闭语义。 [Linux 内核文档](https://docs.kernel.org/networking/ip-sysctl.html#tcp-migrate-req) · [Nginx 重载文档](https://nginx.org/en/docs/control.html)
 

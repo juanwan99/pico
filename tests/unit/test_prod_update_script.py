@@ -212,7 +212,7 @@ def _fake_runtime(
         '  "compose "*" config --hash pico-api") echo "pico-api current"; exit 0 ;;\n'
         '  "inspect --format "*"pico.api.port"*" old-api") cat "$here/old-api-port"; exit 0 ;;\n'
         '  "inspect --format "*"pico.api.port"*" new-api")\n'
-        '    if [ "$(cat "$here/old-api-port")" = 18770 ]; then echo 18769; else echo 18770; fi\n'
+        '    if [ "$(cat "$here/old-api-port")" = 8769 ]; then echo 8770; else echo 8769; fi\n'
         '    exit 0 ;;\n'
         '  "inspect --format {{.Name}} old-api") cat "$here/old-api-name"; exit 0 ;;\n'
         '  "inspect --format {{.Name}} new-api") cat "$here/new-api-name"; exit 0 ;;\n'
@@ -343,7 +343,7 @@ def _fake_runtime(
         "  */health)\n"
         "    here=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\n"
         "    if [ -f \"$here/proof-aware-live\" ]; then\n"
-        "      s=\"$(\"$here/eval-live-sha\")\"; hb=\"$(printf '{\"ok\":true,\"service\":\"pico-api\",\"git_sha\":\"%s\",\"revision\":\"%s\",\"backend_port\":18769,\"true_pi_binary_available\":true}' \"$s\" \"$s\")\"\n"
+        "      s=\"$(\"$here/eval-live-sha\")\"; hb=\"$(printf '{\"ok\":true,\"service\":\"pico-api\",\"git_sha\":\"%s\",\"revision\":\"%s\",\"backend_port\":8769,\"true_pi_binary_available\":true}' \"$s\" \"$s\")\"\n"
         "      if [ -n \"$out_file\" ]; then printf '%s' \"$hb\" >\"$out_file\"; printf '200'; else printf '%s' \"$hb\"; fi; exit 0\n"
         "    fi\n"
         "    if [ -f \"$here/live-health-body\" ] && [ -z \"${PICO_GIT_SHA:-}\" ]; then\n"
@@ -355,7 +355,7 @@ def _fake_runtime(
         "    fi\n"
         "    if [ -f \"$here/track-live-sha\" ] && [ -z \"${PICO_GIT_SHA:-}\" ]; then\n"
         "      live_sha=\"$(cat \"$here/live-sha\" 2>/dev/null || echo old)\"\n"
-        "      hb=\"$(printf '{\"ok\":true,\"service\":\"pico-api\",\"git_sha\":\"%s\",\"revision\":\"%s\",\"backend_port\":18769,\"true_pi_binary_available\":true}' \"$live_sha\" \"$live_sha\")\"\n"
+        "      hb=\"$(printf '{\"ok\":true,\"service\":\"pico-api\",\"git_sha\":\"%s\",\"revision\":\"%s\",\"backend_port\":8769,\"true_pi_binary_available\":true}' \"$live_sha\" \"$live_sha\")\"\n"
         "      if [ -n \"$out_file\" ]; then printf '%s' \"$hb\" >\"$out_file\"; printf '200'; else printf '%s' \"$hb\"; fi\n"
         "      exit 0\n"
         "    fi\n"
@@ -370,9 +370,9 @@ def _fake_runtime(
         "      fi\n"
         "    fi\n"
         '    sha="$PICO_GIT_SHA"\n'
-        '    port=18769; old_port=\'\'\n'
+        '    port=8769; old_port=\'\'\n'
         '    if [ -f "$here/old-api-port" ]; then old_port="$(cat "$here/old-api-port")"; fi\n'
-        '    if [ "$old_port" = 18769 ]; then port=18770; fi\n'
+        '    if [ "$old_port" = 8769 ]; then port=8770; fi\n'
         '    if [ -f "$here/api-unchanged" ]; then port="$old_port"; fi\n'
         '    if [ "$url" = http://127.0.0.1:18765/health ] && [[ "$*" = "-fsS "* ]]; then\n'
         '      echo "verify listener health" >>"$here/docker-commands"\n'
@@ -550,8 +550,8 @@ def test_prod_update_deploys_exact_clean_main_sha(tmp_path: Path) -> None:
 
 def test_prod_update_switches_healthy_candidate_then_drains_and_stops_old(tmp_path: Path) -> None:
     production, sha = _production_checkout(tmp_path)
-    (production / ".env").write_text("PICO_API_BACKEND_PORT=18769\n")
-    bin_dir = _fake_runtime(tmp_path, old_api_port="18769")
+    (production / ".env").write_text("PICO_API_BACKEND_PORT=8769\n")
+    bin_dir = _fake_runtime(tmp_path, old_api_port="8769")
     result = _run_prod_update(production, sha, bin_dir)
 
     assert result.returncode == 0, result.stderr
@@ -560,7 +560,7 @@ def test_prod_update_switches_healthy_candidate_then_drains_and_stops_old(tmp_pa
     order = [
         create + "--scale pico-api=2 pico-api",
         "start new-api",
-        "exec new-api curl -fsS --max-time 2 http://127.0.0.1:18770/health",
+        "exec new-api curl -fsS --max-time 2 http://127.0.0.1:8770/health",
         "kill --signal HUP listener",
         "verify listener health",
         "exec listener sh -c ",
@@ -570,18 +570,32 @@ def test_prod_update_switches_healthy_candidate_then_drains_and_stops_old(tmp_pa
     ]
     offsets = [commands.index(command) for command in order]
     assert offsets == sorted(offsets)
-    assert "proxy_pass 127.0.0.1:18770;" in (
+    assert "proxy_pass 127.0.0.1:8770;" in (
         production / "data/pico-api-listener/nginx.conf"
     ).read_text()
-    assert "PICO_API_BACKEND_PORT=18770" in (production / ".env").read_text().splitlines()
+    assert "PICO_API_BACKEND_PORT=8770" in (production / ".env").read_text().splitlines()
     trail = (tmp_path / "env-trail").read_text()
-    assert "[env-set] PICO_API_BACKEND_PORT: 18769 -> 18770" in trail
+    assert "[env-set] PICO_API_BACKEND_PORT: 8769 -> 8770" in trail
     assert f"Why: API handoff for {sha}" in trail
+
+
+@pytest.mark.parametrize("old_port", ["18769", "18770"])
+def test_prod_update_moves_api_below_ephemeral_ports(tmp_path: Path, old_port: str) -> None:
+    production, sha = _production_checkout(tmp_path)
+    (production / ".env").write_text(f"PICO_API_BACKEND_PORT={old_port}\n")
+    bin_dir = _fake_runtime(tmp_path, old_api_port=old_port)
+    result = _run_prod_update(production, sha, bin_dir)
+
+    assert result.returncode == 0, result.stderr
+    commands = (bin_dir / "docker-commands").read_text().splitlines()
+    assert "exec new-api curl -fsS --max-time 2 http://127.0.0.1:8769/health" in commands
+    assert commands.index("start new-api") < commands.index("stop old-api")
+    assert "PICO_API_BACKEND_PORT=8769" in (production / ".env").read_text().splitlines()
 
 
 def test_prod_update_waits_for_new_sha_after_async_reload(tmp_path: Path) -> None:
     production, sha = _production_checkout(tmp_path)
-    bin_dir = _fake_runtime(tmp_path, old_api_port="18769", listener_stale_polls=1, same_sha=True)
+    bin_dir = _fake_runtime(tmp_path, old_api_port="8769", listener_stale_polls=1, same_sha=True)
     result = _run_prod_update(production, sha, bin_dir)
 
     assert result.returncode == 0, result.stderr
@@ -597,14 +611,14 @@ def test_prod_update_keeps_old_when_candidate_is_unhealthy(
 ) -> None:
     production, sha = _production_checkout(tmp_path)
     bin_dir = _fake_runtime(
-        tmp_path, old_api_port="18770", candidate_health=candidate_health,
+        tmp_path, old_api_port="8770", candidate_health=candidate_health,
         candidate_logs_fail=candidate_logs_fail,
     )
     result = _run_prod_update(production, sha, bin_dir)
 
     assert result.returncode == exit_code
     commands = (bin_dir / "docker-commands").read_text().splitlines()
-    assert "exec new-api curl -fsS --max-time 2 http://127.0.0.1:18769/health" in commands
+    assert "exec new-api curl -fsS --max-time 2 http://127.0.0.1:8769/health" in commands
     assert "rm -f new-api" in commands
     assert "stop old-api" not in commands
     assert "kill --signal HUP listener" not in commands
@@ -630,7 +644,7 @@ def test_prod_update_first_migration_restores_legacy_container_if_candidate_fail
 
 def test_prod_update_restores_listener_when_new_route_fails(tmp_path: Path) -> None:
     production, sha = _production_checkout(tmp_path)
-    bin_dir = _fake_runtime(tmp_path, old_api_port="18770", listener_wrong_sha=True)
+    bin_dir = _fake_runtime(tmp_path, old_api_port="8770", listener_wrong_sha=True)
     result = _run_prod_update(production, sha, bin_dir)
 
     assert result.returncode == 5
@@ -642,7 +656,7 @@ def test_prod_update_restores_listener_when_new_route_fails(tmp_path: Path) -> N
     assert "exec listener sh -c " not in commands[:reloads[1]]
     assert commands.index("stop new-api") < commands.index("rm new-api")
     assert "stop old-api" not in commands
-    assert "proxy_pass 127.0.0.1:18770;" in (
+    assert "proxy_pass 127.0.0.1:8770;" in (
         production / "data/pico-api-listener/nginx.conf"
     ).read_text()
 
@@ -659,7 +673,7 @@ def test_prod_update_restores_legacy_before_failed_candidate_removal(tmp_path: P
 
 def test_prod_update_can_reap_created_candidate_on_retry(tmp_path: Path) -> None:
     production, sha = _production_checkout(tmp_path)
-    bin_dir = _fake_runtime(tmp_path, old_api_port="18769", interrupted="created")
+    bin_dir = _fake_runtime(tmp_path, old_api_port="8769", interrupted="created")
     result = _run_prod_update(production, sha, bin_dir)
     assert result.returncode == 0, result.stderr
     commands = (bin_dir / "docker-commands").read_text().splitlines()
@@ -669,20 +683,20 @@ def test_prod_update_can_reap_created_candidate_on_retry(tmp_path: Path) -> None
 
 def test_prod_update_finishes_interrupted_cutover_on_retry(tmp_path: Path) -> None:
     production, sha = _production_checkout(tmp_path)
-    (production / ".env").write_text("PICO_API_BACKEND_PORT=18769\n")
-    bin_dir = _fake_runtime(tmp_path, old_api_port="18769", interrupted="switched")
+    (production / ".env").write_text("PICO_API_BACKEND_PORT=8769\n")
+    bin_dir = _fake_runtime(tmp_path, old_api_port="8769", interrupted="switched")
     result = _run_prod_update(production, sha, bin_dir)
     assert result.returncode == 0, result.stderr
     commands = (bin_dir / "docker-commands").read_text().splitlines()
     assert commands.index("stop old-api") < commands.index("rename new-api pico-pico-api-1")
     assert "stop new-api" not in commands
     assert "start new-api" not in commands
-    assert "PICO_API_BACKEND_PORT=18770" in (production / ".env").read_text().splitlines()
+    assert "PICO_API_BACKEND_PORT=8770" in (production / ".env").read_text().splitlines()
 
 
 def test_prod_update_restores_name_after_interrupted_retirement(tmp_path: Path) -> None:
     production, sha = _production_checkout(tmp_path)
-    bin_dir = _fake_runtime(tmp_path, old_api_port="18769", interrupted="needs-rename")
+    bin_dir = _fake_runtime(tmp_path, old_api_port="8769", interrupted="needs-rename")
     result = _run_prod_update(production, sha, bin_dir)
     assert result.returncode == 0, result.stderr
     commands = (bin_dir / "docker-commands").read_text().splitlines()
@@ -692,7 +706,7 @@ def test_prod_update_restores_name_after_interrupted_retirement(tmp_path: Path) 
 
 def test_prod_update_leaves_unchanged_api_running(tmp_path: Path) -> None:
     production, sha = _production_checkout(tmp_path)
-    bin_dir = _fake_runtime(tmp_path, old_api_port="18770", api_unchanged=True)
+    bin_dir = _fake_runtime(tmp_path, old_api_port="8770", api_unchanged=True)
     result = _run_prod_update(production, sha, bin_dir)
 
     assert result.returncode == 0, result.stderr
@@ -1487,11 +1501,11 @@ def test_compose_declares_edu_gateway_pair() -> None:
 
 
 @pytest.mark.parametrize(("old_port", "interrupted", "unchanged", "new_name", "rename"), [
-    ("18769", "", False, "/pico-pico-api-27", "new-api"),
-    ("18769", "", False, "/pico-pico-api-1", ""),
-    ("18769", "switched", False, "/pico-pico-api-27", "new-api"),
-    ("18769", "switched", False, "/pico-pico-api-1", ""),
-    ("18769", "", True, "/pico-pico-api-27", "old-api"),
+    ("8769", "", False, "/pico-pico-api-27", "new-api"),
+    ("8769", "", False, "/pico-pico-api-1", ""),
+    ("8769", "switched", False, "/pico-pico-api-27", "new-api"),
+    ("8769", "switched", False, "/pico-pico-api-1", ""),
+    ("8769", "", True, "/pico-pico-api-27", "old-api"),
     (None, "", False, "/pico-pico-api-27", "new-api"),
     (None, "", False, "/pico-pico-api-1", ""),
 ])
@@ -1529,7 +1543,7 @@ def _write_deploy_marker(production: Path, sha: str, prev_sha: str = "") -> None
 
 def _live_bodies(sha: str) -> tuple[str, str]:
     base = f'{{"ok":true,"service":"pico-api","git_sha":"{sha}","revision":"{sha}"'
-    return base + ',"backend_port":18769,"true_pi_binary_available":true}', base + "}"
+    return base + ',"backend_port":8769,"true_pi_binary_available":true}', base + "}"
 
 
 def test_prod_update_latest_idempotent_skips_build_and_accept_locks_but_runs_smoke(

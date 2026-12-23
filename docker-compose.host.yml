@@ -47,7 +47,7 @@ services:
     network_mode: host
     # prod-update alternates the backend port. The listener owns 127.0.0.1:18765.
     labels:
-      pico.api.port: "${PICO_API_BACKEND_PORT:-18769}"
+      pico.api.port: "${PICO_API_BACKEND_PORT:-8769}"
     command:
       [
         "uvicorn",
@@ -57,12 +57,12 @@ services:
         "--host",
         "127.0.0.1",
         "--port",
-        "${PICO_API_BACKEND_PORT:-18769}",
+        "${PICO_API_BACKEND_PORT:-8769}",
       ]
     env_file:
       - .env
     environment:
-      PICO_API_BACKEND_PORT: "${PICO_API_BACKEND_PORT:-18769}"
+      PICO_API_BACKEND_PORT: "${PICO_API_BACKEND_PORT:-8769}"
       PICO_DATABASE_URL: sqlite+aiosqlite:///./data/pico.db
       PICO_API_HOST: "127.0.0.1"
       PICO_API_PORT: "18765"
