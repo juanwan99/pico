@@ -8,7 +8,7 @@ const read = file => readFileSync(new URL('../../' + file, import.meta.url), 'ut
 test('daily and manual entries use the same drill command', () => {
   const daily = read('scripts/acceptance-daily.txt').split('\n');
   const [name, card, command] = daily.find(line => line.startsWith('p-workbench-login-mask-live · ')).split(' · ');
-  assert.equal(card, '#1959');
+  assert.equal(card, '#1959/#11313');
   assert.equal(command, daily.find(line => line.startsWith('p-workbench-ui-live · '))
     .split(' · ')[2].replace('p-workbench-ui-live', name));
   assert.ok(read('AGENTS.md').includes(command.replace(' --out /out', '')));
