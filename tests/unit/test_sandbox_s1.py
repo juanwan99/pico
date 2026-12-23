@@ -464,7 +464,7 @@ async def test_generate_html_school_miss_is_honest() -> None:
         out["school"] = {
             "ok": False,
             "landed": False,
-            "user_message": "学校没写上：请点名要落到哪一场。这份只留在对话草稿纸，刷新学校看不见。",
+            "user_message": "学校没写上：请点名要落到哪个部门。没点名不会写进学校。这份只留在对话草稿纸，刷新学校看不见。",
         }
         return out
 
