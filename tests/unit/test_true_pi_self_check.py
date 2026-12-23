@@ -371,6 +371,7 @@ async def test_a_name_the_school_field_numbered_is_not_missing(run_ledger) -> No
 
     said = "已存到七年级(1)班，那里已有同名的，这份叫“通知（2）.docx”。"
     assert await facts("first", said) == []
+    assert await facts("first", said.replace("“通知（2）.docx”", "「**通知（2）.docx**」")) == []
     assert await facts("next", said) == []
     missing = ["回答提到的 通知（2）.docx 在 outputs 里没有。"]
     assert await facts("elsewhere", said) == missing

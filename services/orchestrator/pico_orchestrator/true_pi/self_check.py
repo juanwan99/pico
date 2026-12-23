@@ -270,7 +270,7 @@ def cites_source(answer: str) -> bool:
 
 
 def names_a_file(answer: str) -> bool:
-    return _NAMED_FILE.search(answer) is not None
+    return _NAMED_FILE.search(_strip_md_emphasis(answer)) is not None
 
 
 def has_explicit_delivery(answer: str) -> bool:
