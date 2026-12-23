@@ -895,7 +895,7 @@ async function main(script, beforeLogin, check) {
     const state = beforeLogin(page, base);
     token = await loginWithEdu(page, base, edu);
     stage = 'checks';
-    const report = await check(page, base, values.out, token, errors, state);
+    const report = await check(page, base, values.out, token, errors, state, edu);
     stage = 'report';
     writeJson(path.join(values.out, 'REPORT.json'), cleanReport(report, [password, token]));
     const passed = report.checks.filter(row => row.status === 'PASS').length;
