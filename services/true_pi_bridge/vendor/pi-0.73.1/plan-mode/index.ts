@@ -21,6 +21,8 @@ const PLAN_MODE_TOOLS = [
 	"web_fetch",
 ];
 
+const ONE_STEP = "One step at a time: never put the work of two steps into one tool call.";
+
 // Type guard for assistant messages
 function isAssistantMessage(m: AgentMessage): m is AssistantMessage {
 	return m.role === "assistant" && Array.isArray(m.content);
@@ -231,7 +233,7 @@ Do NOT attempt to make changes - just describe what you would do.`,
 Remaining steps:
 ${todoList}
 
-Execute each step in order.
+Execute each step in order. ${ONE_STEP}
 As soon as a step is finished, call plan_step_done with its number.`,
 					display: false,
 				},
@@ -309,6 +311,7 @@ As soon as a step is finished, call plan_step_done with its number.`,
 			// This message starts the run by itself, so before_agent_start never fires for it:
 			// the ask for ticks has to be in here. Upstream's "Start with: step 1" made the model stop after
 			// step 1 now and then, and the run counted as finished (pico#1967): ask for every step.
+			// Two small files went into one script, and the list jumped from step 1 to the end: ONE_STEP.
 			const execMessage =
 				todoItems.length > 0
 					? `Execute the plan now: do every remaining step in order, in this one turn.
@@ -316,7 +319,7 @@ As soon as a step is finished, call plan_step_done with its number.`,
 Remaining steps:
 ${todoItems.map((t) => `${t.step}. ${t.text}`).join("\n")}
 
-As soon as a step is finished, call plan_step_done with its number, before or together with the next step's first tool call. Never save the ticks up for the end. Then go straight on to the next step. Do not stop while steps remain, unless you need the user's answer.`
+${ONE_STEP} As soon as a step is finished, call plan_step_done with its number, before or together with the next step's first tool call. Never save the ticks up for the end. Then go straight on to the next step. Do not stop while steps remain, unless you need the user's answer.`
 					: "Execute the plan you just created.";
 			pi.sendMessage(
 				{ customType: "plan-mode-execute", content: execMessage, display: true },

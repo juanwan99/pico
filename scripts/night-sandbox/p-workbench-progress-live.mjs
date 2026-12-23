@@ -14,7 +14,7 @@ import { openChat, prepareCleanup, runChecks, runLive, successfulSubmission } fr
 
 const plainPrompt = '用一句话提醒学生春游带水。';
 const planFiles = ['春游通知.docx', '春游物品.xlsx'];
-const planPrompt = '只列两步计划：一，做一份 Word「春游通知.docx」，正文一句话提醒带水；二，做一份 Excel「春游物品.xlsx」，三行：水、帽子、雨伞。';
+const planPrompt = '只列两步计划：一，做一份 Word「春游通知.docx」，正文写三句：早上八点在校门口集合，每人自己带一瓶水，下雨天记得带好雨伞；二，做一份 Excel「春游物品.xlsx」，三行：水、帽子、雨伞。';
 const AGO = 252; // 开始了 4 分 12 秒
 const other = { eduBase: 'https://edu.weiyuji.cn', school: 'dd792255-de1c-4c6e-a750-5b15c7a213c1', loginName: 'drill.t702' };
 
