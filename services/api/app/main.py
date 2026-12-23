@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import quote
+from uuid import UUID
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -1690,6 +1691,7 @@ class CreateTaskRequest(BaseModel):
     source: task_create.TaskSource = None
     upload_ids: list[str] = Field(default_factory=list)
     conversation_id: str | None = None
+    task_id: UUID | None = None  # the caller's own number: sending it twice creates one task
 
 
 def _task_dict(t) -> dict:
@@ -1809,6 +1811,7 @@ async def create_task(
         body.source,
         body.upload_ids,
         conversation_id=body.conversation_id,
+        task_id=str(body.task_id) if body.task_id else None,
     )
     cutoff = await get_runs_seen_at_cutoff(session)
     return {"task": _task_dict(task), "run": _run_dict(run, seen_cutoff=cutoff)}
