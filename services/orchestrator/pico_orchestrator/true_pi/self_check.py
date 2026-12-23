@@ -269,6 +269,10 @@ def cites_source(answer: str) -> bool:
     )
 
 
+def names_a_file(answer: str) -> bool:
+    return _NAMED_FILE.search(answer) is not None
+
+
 def has_explicit_delivery(answer: str) -> bool:
     return any(part.explicit for part in delivery_clauses(answer))
 
@@ -302,6 +306,7 @@ def self_check_facts(
     input_titles: Collection[str] = (),
     required_outputs: Collection[str] | None = None,
     quoted_outputs: Collection[str] = (),
+    saved_names: Collection[str] = (),
 ) -> list[str]:
     """Chinese fact lines when the answer and delivered files disagree. Empty = fine.
 
@@ -368,8 +373,10 @@ def self_check_facts(
                 allowed = box_names if m.group(1) else names | previous | set(input_titles)
             else:
                 allowed = available
-            # A quoted name may also be an input, an outputs/ path cannot.
-            if name in allowed or (not m.group(1) and (name in others or name in (asked or ""))):
+            # A quoted name may also be an input or what a school field called the file; an outputs/ path cannot.
+            if name in allowed or (
+                not m.group(1) and (name in others or name in saved_names or name in (asked or ""))
+            ):
                 continue
             missing_names[name] = (
                 f"回答提到的 {name} 不在此前交付的文件里。" if part.prior

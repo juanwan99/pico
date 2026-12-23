@@ -2624,6 +2624,7 @@ async def _self_check_now(
         box_check_command,
         cites_source,
         delivery_clauses,
+        names_a_file,
         parse_box_report,
         self_check_facts,
     )
@@ -2696,18 +2697,21 @@ async def _self_check_now(
     prior_clause = any(part.prior and part.delivered for part in delivery_clauses(answer))
     source = cites_source(answer)
     input_titles: set[str] = set()
-    if prior_clause or source:
-        # Earlier chat deliveries can substantiate a recap or a cited source
-        # (also in a workspace), never this turn's count.
+    in_fields: set[str] = set()
+    if prior_clause or names_a_file(answer):
         factory = _ledger_session_factory(artifact_store)
         if factory is not None:
             from app.db import RunRow
             from app.delivery_gate import prior_user_artifacts
+            from app.edu_auto_land import saved_names
 
             async with factory() as session:
                 run = await session.get(RunRow, rid)
                 if run is not None:
-                    prior = await prior_user_artifacts(session, run)
+                    in_fields = await saved_names(session, run)
+                    # Earlier chat deliveries can substantiate a recap or a cited source
+                    # (also in a workspace), never this turn's count.
+                    prior = await prior_user_artifacts(session, run) if prior_clause or source else []
                     if prior_clause:
                         had = had or count_user_artifacts(prior) > 0
                     prior_titles |= {title for _, title, _ in prior}
@@ -2717,7 +2721,7 @@ async def _self_check_now(
     facts = self_check_facts(
         answer, report, had_files_before=had, asked=asked, artifact_titles=artifact_titles,
         required_outputs=required_outputs, prior_titles=prior_titles, input_titles=input_titles,
-        quoted_outputs=quoted_outputs,
+        quoted_outputs=quoted_outputs, saved_names=in_fields,
     )
     logger.info("true_pi self_check run_id=%s files=%s facts=%s", rid, len(report["files"]), len(facts))
     return facts
