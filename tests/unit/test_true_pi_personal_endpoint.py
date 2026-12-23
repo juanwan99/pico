@@ -102,11 +102,27 @@ async def test_school_model_same_failure_does_retry_on_backup(
     Proves the single-attempt behaviour above is specific to the personal
     scope, not a change in should_failover()/brain_candidates() themselves.
     """
+    from pico_orchestrator.llm_file_pass import (
+        NativeFile,
+        forget_turn_files,
+        remember_turn_files,
+        turn_files,
+    )
+    from pico_orchestrator.true_pi.runner import (
+        remember_conversation_files,
+        take_conversation_files,
+    )
+
     attempts: list[str] = []
+    attached: list[list[str]] = []
 
     async def _fake_once(*, emit: Any, **kwargs: Any) -> RunResult:
         caps = kwargs["caps"]
         attempts.append(str(caps.backend_model))
+        # The real attempt takes the chat's files and forgets the turn's (pico#2028).
+        chat = take_conversation_files("member-a", kwargs["conversation_id"])
+        attached.append([name for name, _ in chat] + [f.filename for f in turn_files(kwargs["run_id"])])
+        forget_turn_files(kwargs["run_id"])
         return RunResult(status="failed", final_text="", error="boom", code="true_pi.assistant_error")
 
     monkeypatch.setattr(true_pi_runtime, "_run_true_pi_once", _fake_once)
@@ -120,13 +136,18 @@ async def test_school_model_same_failure_does_retry_on_backup(
     async def emit(kind: str, payload: dict[str, Any]) -> None:
         return None
 
+    remember_conversation_files("member-a", "c", [("名单.xlsx", b"x")])
+    remember_turn_files("r-files", [NativeFile("说明.png", b"p")])
     result = await true_pi_runtime.run_true_pi_agent(
         prompt="hi",
         principal=Principal(),
         emit=emit,
         is_cancelled=_not_cancelled,
         caps=RunCaps(backend_model="deepseek-v4-flash", ui_model="pico-fast"),
+        run_id="r-files",
+        conversation_id="c",
     )
 
     assert attempts == ["deepseek-v4-flash", "grok-4.6-backup"]
+    assert attached == [["名单.xlsx", "说明.png"]] * 2
     assert result.status == "failed"
