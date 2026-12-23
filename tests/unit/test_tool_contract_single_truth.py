@@ -61,7 +61,7 @@ ANCHORS: dict[str, tuple[str, ...]] = {
     "kb_search": ("honest_miss", "school materials", "Never invent"),
     "web_search": ("未检索",),
     "web_fetch": ("intranet",),
-    "edu_query": ("id=nav.find", "never make up a menu path", "still nav:go"),
+    "edu_query": ("id=nav.find", "never make up a menu path", "put it in say", "still nav:go"),
     "ask_user": ("a few options", "cannot go on without their choice"),
     "publish_html_page": ("Not a Pico capability", "fails closed", "Edu"),
     "unpublish_html_page": ("Pico does not publish",),

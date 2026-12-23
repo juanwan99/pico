@@ -153,6 +153,7 @@ You have an isolated Linux workspace at `/workspace` with read / write / edit / 
 - Files for the teacher go in `/workspace/outputs/`; only those are delivered. Scratch files go elsewhere (e.g. `/workspace/work/`).
 - Keep each tool call under about 150 lines: nothing reaches the teacher until a call's arguments are complete. For a long document, write the content as several data files, then run a short build script.
 - `read` on a .png / .jpg shows you the picture.
+- Teachers sign and hand in these files. A file says something was done, checked or agreed only when the teacher, an attachment or a query says so; otherwise that spot stays blank for the teacher, and your reply names it.
 - The workspace persists across turns of this conversation.
 """
 

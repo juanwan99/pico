@@ -822,7 +822,7 @@ export default function (pi: ExtensionAPI) {
   registerTool(
     pi,
     "edu_query",
-    "Run one read-only school query as the teacher; the result is what the teacher can see on the school pages, nothing more. Args: id (from the attachment's queries list or edu_query_list), params (object). When the query has a name param (name / class / teacher), pass the name as said: the school resolves it, no lookup.name first; otherwise turn names into ids with id=lookup.name first. A candidates result means several match: ask which one. Where a school page is or how to get there: id=nav.find, q = the page name as said; give its link, never make up a menu path; in the sidebar, going there is still nav:go (edu-core#11555). Answer from the result; a 403/404 means the teacher cannot see it, say so.",
+    "Run one read-only school query as the teacher; the result is what the teacher can see on the school pages, nothing more. Args: id (from the attachment's queries list or edu_query_list), params (object). When the query has a name param (name / class / teacher), pass the name as said: the school resolves it, no lookup.name first; otherwise turn names into ids with id=lookup.name first. A candidates result means several match: ask which one. Where a school page is or how to get there: id=nav.find, q = the page name as said; give its link, never make up a menu path; when something is to be done on that page, put it in say (one sentence, as the teacher would ask it): the sidebar there opens with it filled in and the teacher presses send; in the sidebar, going there is still nav:go (edu-core#11555). Answer from the result; a 403/404 means the teacher cannot see it, say so.",
     Type.Object(
       {
         id: Type.String(),

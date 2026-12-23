@@ -49,6 +49,7 @@ def test_workspace_rules_are_facts_not_orders() -> None:
     assert "`read` on a .png / .jpg shows you the picture" in WORKSPACE_SYSTEM
     assert "/workspace/outputs/" in WORKSPACE_SYSTEM
     assert "Look at what you made" not in WORKSPACE_SYSTEM
+    assert "otherwise that spot stays blank for the teacher" in WORKSPACE_SYSTEM
     assert len(WORKSPACE_SYSTEM) < 1200
 
 
