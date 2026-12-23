@@ -714,6 +714,9 @@ def test_sandbox_dockerfile_deps_stage_excludes_app_code_and_workspace_uses_it()
     assert "pico-sandbox-deps" in host
     deps_block = _service_block(host, "pico-sandbox-deps")
     assert "target: deps" in deps_block
+    # A provenance attestation carries build timestamps: with it the tag's digest
+    # changed on every ship and all of pi_workspace's RUN layers were rebuilt.
+    assert re.search(r"^\s+provenance: false$", deps_block, re.MULTILINE), "deps image digest must be stable"
     assert "profiles:" in deps_block and "build-only" in deps_block
     ws_block = _service_block(host, "pi-workspace")
     assert "pico-sandbox-deps:v13" in ws_block
