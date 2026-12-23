@@ -1,4 +1,4 @@
-import { useRef, useEffect } from 'react';
+import { lazy, Suspense, useRef, useEffect } from 'react';
 import * as Tabs from '@radix-ui/react-tabs';
 import type { SandpackPreviewRef } from '@codesandbox/sandpack-react/unstyled';
 import type { editor } from 'monaco-editor';
@@ -7,8 +7,12 @@ import { useGetSharedStartupConfig, useGetStartupConfig } from '~/data-provider'
 import useArtifactProps from '~/hooks/Artifacts/useArtifactProps';
 import { ArtifactCodeEditor } from './ArtifactCodeEditor';
 import { useCodeState } from '~/Providers/EditorContext';
-import { ArtifactPreview } from './ArtifactPreview';
 import { useShareContext } from '~/Providers';
+
+/** The sandbox preview pulls in Sandpack and CodeMirror; fetch them when a preview opens. */
+const ArtifactPreview = lazy(() =>
+  import('./ArtifactPreview').then((module) => ({ default: module.ArtifactPreview })),
+);
 
 export default function ArtifactTabs({
   artifact,
@@ -56,15 +60,17 @@ export default function ArtifactTabs({
         className="h-full w-full flex-grow overflow-hidden"
         tabIndex={-1}
       >
-        <ArtifactPreview
-          files={files}
-          fileKey={fileKey}
-          template={template}
-          previewRef={previewRef}
-          sharedProps={sharedProps}
-          currentCode={currentCode}
-          startupConfig={resolvedStartupConfig}
-        />
+        <Suspense fallback={null}>
+          <ArtifactPreview
+            files={files}
+            fileKey={fileKey}
+            template={template}
+            previewRef={previewRef}
+            sharedProps={sharedProps}
+            currentCode={currentCode}
+            startupConfig={resolvedStartupConfig}
+          />
+        </Suspense>
       </Tabs.Content>
     </div>
   );

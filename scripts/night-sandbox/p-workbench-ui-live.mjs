@@ -753,6 +753,10 @@ async function workbench(page, base, out, token, errors, readHistory) {
       assert.equal(new URL(page.url()).pathname, '/c/new');
       await page.locator('.pico-wb-landing h1').filter({ hasText: 'Pico，我帮你' }).waitFor();
       await page.getByTestId('new-chat-button').waitFor();
+      // A new chat opens none of these, so its first load must not fetch them (#2019).
+      assert.deepEqual(await page.evaluate(() => performance.getEntriesByType('resource')
+        .map(({ name }) => new URL(name).pathname)
+        .filter(name => /^\/assets\/(mermaid|codemirror|sandpack)/.test(name))), []);
     },
     async composer(row) {
       const unexpected = [];

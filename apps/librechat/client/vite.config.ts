@@ -213,6 +213,13 @@ export default defineConfig(({ command }) => ({
         codeSplitting: {
           groups: [
             {
+              // Small helpers that the entry and lazy chunks share. Without their own chunk
+              // they land inside mermaid / codemirror, and every first load fetches those too.
+              name: 'shared-base',
+              priority: 1,
+              test: /vite\/preload-helper|@oxc-project|vite-plugin-node-polyfills|node_modules\/(dayjs|dompurify|process|uuid)\//,
+            },
+            {
               name(id: string) {
                 const normalizedId = id.replace(/\\/g, '/');
                 if (normalizedId.includes('node_modules')) {
