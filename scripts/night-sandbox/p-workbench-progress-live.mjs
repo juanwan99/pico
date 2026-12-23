@@ -13,7 +13,8 @@ import { expectFailedLoads } from './p-workbench-projects-live.mjs';
 import { openChat, prepareCleanup, runChecks, runLive, successfulSubmission } from './p-workbench-ui-live.mjs';
 
 const plainPrompt = '用一句话提醒学生春游带水。';
-const planPrompt = '只列两步计划，每步一句话、不用工具：一，写一句提醒带水的话；二，写一句提醒带帽子的话。';
+const planFiles = ['春游通知.docx', '春游物品.xlsx'];
+const planPrompt = '只列两步计划：一，做一份 Word「春游通知.docx」，正文一句话提醒带水；二，做一份 Excel「春游物品.xlsx」，三行：水、帽子、雨伞。';
 const AGO = 252; // 开始了 4 分 12 秒
 const other = { eduBase: 'https://edu.weiyuji.cn', school: 'dd792255-de1c-4c6e-a750-5b15c7a213c1', loginName: 'drill.t702' };
 
@@ -181,12 +182,18 @@ async function progressChecks(page, base, out, token, errors) {
       await bar.getByTestId('task-waiting-ask').waitFor({ timeout: 600_000 });
       await page.getByTestId('pico-ask-option').filter({ hasText: '确认执行' }).click();
       row.step = 'live';
-      await plan.getByText(/^计划 · /).waitFor(); // 这两步几秒就做完，不等「第 1 步」那一下；做到第几步看下面 running
+      // 第一份做完就打勾、再做第二份：跑的过程中计划条真的走到过第 2 步，不是收尾时一起打勾。
+      await plan.getByText('计划 · 第 1 步 / 共 2 步', { exact: true }).waitFor();
+      row.step = 'second';
+      await plan.getByText('计划 · 第 2 步 / 共 2 步', { exact: true }).waitFor({ timeout: 600_000 });
       row.step = 'done';
       await finished();
-      const [events] = await Promise.all([
-        page.waitForResponse(res => eventsApi.test(res.url()) && res.ok()), page.reload(),
+      const [events, files] = await Promise.all([
+        page.waitForResponse(res => eventsApi.test(res.url()) && res.ok()),
+        page.waitForResponse(base + '/api/pico/v1/artifacts?conversation_id=' + planId), page.reload(),
       ]);
+      row.files = (await files.json()).artifacts.map(file => file.title);
+      for (const name of planFiles) assert.ok(row.files.includes(name), '缺成品：' + name);
       const body = await events.json();
       assert.ok(body.server_now);
       row.plan = ledgerPlan(body.events);
