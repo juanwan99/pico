@@ -207,9 +207,9 @@ QUERY_RUN_DESCRIPTION = (
     "A candidates result means several match: ask which one. "
     "Where a school page is or how to get there: id=nav.find, q = the page name as said; "
     "give its link, never make up a menu path; "
-    "when something is to be done on that page, put it in say (one sentence, as the teacher would ask it, "
+    "if the teacher also said what to do once there, put it in say (one sentence, in the teacher's words, "
     "no personal names: a person goes in the person param): "
-    "the sidebar there opens with it filled in and the teacher presses send; "
+    "the sidebar there opens with it filled in and the teacher presses send; asked only where, no say; "
     "in the sidebar, going there is still nav:go (edu-core#11555). "
     "Answer from the result; a 403/404 means the teacher cannot see it, say so."
 )
