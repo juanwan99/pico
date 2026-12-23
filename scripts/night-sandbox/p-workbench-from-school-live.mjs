@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * #1983 / #1994 · work handed over from the school side (drill teacher):
- * - a spreadsheet and one sentence go in through the school API, as the sidebar does;
+ * - a small table (CSV) and one sentence go in through the school API, as the sidebar does;
  * - the school's link lands on that very conversation: the sentence, "附件 1 个", the reply;
  * - another teacher with the same conversation id, and an id that does not exist, land on a new chat.
  * One short model turn. The conversation is deleted at the end.
@@ -9,10 +9,9 @@
 import path from 'node:path';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
-import { ROOT, schoolApi, shot } from './lib.mjs';
+import { schoolApi, shot } from './lib.mjs';
 import { prepareCleanup, runChecks, runLive } from './p-workbench-ui-live.mjs';
 
 export const attached = '（附件 1 个）';
@@ -41,7 +40,7 @@ export async function checkFromSchool(page, base, token, capture, errors, edu) {
     async handOver(row) {
       row.step = 'upload';
       const form = new FormData();
-      form.append('file', new Blob([readFileSync(path.join(ROOT, 'testdata/pico-ruler/fixtures/r08_scores.xlsx'))]), tag + '.xlsx');
+      form.append('file', new Blob(['班级,人数\n一班,45\n二班,46\n']), tag + '.csv');
       const file = await mine('/ai/files', { body: form });
       row.step = 'task';
       const { task } = await mine('/pico/tasks', json({
