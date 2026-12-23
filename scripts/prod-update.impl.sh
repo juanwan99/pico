@@ -630,8 +630,10 @@ recover_api_handoff() {
   fi
 }
 
+# Both ports sit below net.ipv4.ip_local_port_range (10000-65000 on the host): an outgoing
+# connection once took 18770 and the candidate could not bind.
 deploy_pico_api() {
-  local old_api old_port="" old_name listener new_port=18769 replicas=1 legacy=0
+  local old_api old_port="" old_name listener new_port=8769 replicas=1 legacy=0
   local api_ids id candidate_status=0 image config current old_identity
   local -a containers
   mkdir -p "$LISTENER_DIR"
@@ -649,7 +651,7 @@ deploy_pico_api() {
     old_name="$(docker inspect --format '{{.Name}}' "$old_api")"
     replicas=2
     case "$old_port" in
-      18769) new_port=18770 ;;
+      8769) new_port=8770 ;;
       "") legacy=1 ;;
     esac
   else
