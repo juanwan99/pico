@@ -330,6 +330,9 @@ services:
       context: .
       dockerfile: services/sandbox_worker/Dockerfile
       target: deps
+      # Its attestation is timestamped, so the digest pi-workspace FROMs would
+      # change every ship and rebuild apt + Node + pip there (pico#1858).
+      provenance: false
     profiles: ["build-only"]
 
   # Build-only: the box image the runner starts. Never `up`.
