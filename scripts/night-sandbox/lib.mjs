@@ -161,7 +161,8 @@ export function eduPassword({ school, loginName }) {
   return password;
 }
 
-export async function loginWithEdu(page, base, { eduBase, school, loginName }) {
+/** The school API as one drill teacher: call(path, init) posts to /v1/schools/<id><path> by default. */
+export async function schoolApi({ eduBase, school, loginName }) {
   const password = eduPassword({ school, loginName });
   const loginResponse = await fetch(new URL('/api/v1/auth/login', eduBase), {
     method: 'POST',
@@ -172,12 +173,20 @@ export async function loginWithEdu(page, base, { eduBase, school, loginName }) {
   const { access_token: eduToken } = await loginResponse.json();
   if (!eduToken) throw new Error('edu login did not return an access token.');
 
-  const ticketResponse = await fetch(new URL(`/api/v1/schools/${school}/pico/web-ticket`, eduBase), {
-    method: 'POST',
-    headers: { authorization: `Bearer ${eduToken}`, accept: 'application/json' },
-  });
-  if (!ticketResponse.ok) throw new Error(`edu web-ticket HTTP ${ticketResponse.status}`);
-  const { ticket } = await ticketResponse.json();
+  return async (path, { headers, ...init } = {}) => {
+    const response = await fetch(new URL(`/api/v1/schools/${school}${path}`, eduBase), {
+      method: 'POST',
+      ...init,
+      headers: { authorization: `Bearer ${eduToken}`, accept: 'application/json', ...headers },
+    });
+    if (!response.ok) throw new Error(`edu ${path.split('?')[0].split('/').pop()} HTTP ${response.status}`);
+    return response.json();
+  };
+}
+
+export async function loginWithEdu(page, base, edu) {
+  const call = await schoolApi(edu);
+  const { ticket } = await call('/pico/web-ticket');
   if (!ticket) throw new Error('edu web-ticket did not return a ticket.');
 
   const ssoUrl = new URL('/api/auth/edu-sso', base);
