@@ -121,7 +121,7 @@ async def named_gate():
         await engine.dispose()
 
 
-async def _named_gate(factory, *, prompt, delivered=(), existing=(), workspace=(), status="succeeded", later_workspace=None, writers=True):
+async def _named_gate(factory, *, prompt, delivered=(), existing=(), saved=(), workspace=(), status="succeeded", later_workspace=None, writers=True):
     import base64
     import io
 
@@ -147,6 +147,11 @@ async def _named_gate(factory, *, prompt, delivered=(), existing=(), workspace=(
             session.add(ArtifactRow(task_id=task.id, run_id=None if uploaded else f"prior-{i}",
                                     title=name, kind="file", inline="data", byte_size=4,
                                     origin="upload" if uploaded else "pico"))
+        for i, (name, member, chat) in enumerate(saved):
+            session.add(TaskRow(id=f"saved-task-{i}", school_id="s", membership_id=member, conversation_id=chat))
+            session.add(RunRow(id=f"saved-{i}", task_id=f"saved-task-{i}", status="succeeded"))
+            await session.flush()
+            await append_event(session, f"saved-{i}", "artifact.landed", {"saved_as": name}, commit=False)
         for name in delivered:
             stream = io.BytesIO()
             if name.endswith(".docx"):
@@ -217,6 +222,22 @@ async def test_other_person_or_conversation_cannot_hide_a_requirement(named_gate
     )
     assert run.status == "failed" and not summary["ok"]
     assert summary["min_required"] == 1
+
+
+@pytest.mark.parametrize("saved,required", [
+    ((("通知（2）.docx", "m", "chat"),), 0),
+    ((("通知（2）.docx", "other", "chat"),), 1),
+    ((("通知（2）.docx", "m", "other-chat"),), 1),
+    ((), 1),
+])
+async def test_the_name_a_school_field_gave_the_file_is_an_input(named_gate, saved, required):
+    """#2017: the teacher asks to change the numbered name they see in the field."""
+    run, summary = await _named_gate(
+        named_gate, prompt="把「通知（2）.docx」的时间改成周五", saved=saved,
+        existing=(("通知.docx", "m", "chat", False),), delivered=("通知.docx",),
+    )
+    assert summary["min_required"] == required
+    assert run.status == ("failed" if required else "succeeded")
 
 
 async def test_gate_prior_file_does_not_replace_this_turn_new_requirement(named_gate):

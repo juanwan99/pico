@@ -277,9 +277,9 @@ jobs:
                 "--testPathPatterns=src/hooks/Pico/|src/utils/__tests__/pico|src/components/Chat/__tests__/MainDeliveryStrip|src/components/Chat/__tests__/ResultPanel|src/components/Chat/__tests__/SandboxWebPane|src/components/Chat/__tests__/PaneChatDock|src/components/Chat/__tests__/Landing.composer|src/components/Chat/__tests__/ChatTitleEditor|src/components/Chat/__tests__/PointsBar|src/components/Chat/__tests__/TurnPointsFooter|src/components/Chat/__tests__/RunTimeline|src/components/Chat/__tests__/PicoAskBar|src/components/Chat/__tests__/TaskRunBar|src/components/Chat/RunLoadingIndicator|src/components/Chat/__tests__/MemoryStrip|src/components/Workbench/GatewayAdminPage|src/data-provider/pico/api.test|src/components/Conversations/ConvoLink.test|src/hooks/Messages/__tests__/useSubmitMessage|src/hooks/Input/useAutoSave|src/hooks/SSE/__tests__/useEventHandlers.titleSave|src/components/Projects/__tests__/ProjectWorkspace",
                 "--testPathIgnorePatterns=Pico/usePicoTaskLedger\\.cancel|picoSandboxSession\\.test"
               ]},
-              {"name": "Pico proxy jest (preview=1 allowlist)", "cwd": "apps/librechat/api", "env": {"NODE_ENV": "test"}, "cmd": [
+              {"name": "Pico proxy and login jest", "cwd": "apps/librechat/api", "env": {"NODE_ENV": "test"}, "cmd": [
                 "npx", "jest", "--ci", "--coverage=false",
-                "--testPathPatterns=server/routes/pico.test|server/services/picoSteer.test|server/services/picoChatMask.test|server/services/picoTaskConversation.test"
+                "--testPathPatterns=server/routes/pico.test|server/services/picoSteer.test|server/services/picoChatMask.test|server/services/picoTaskConversation.test|server/routes/eduSso.test|server/routes/auth\\."
               ]}
             ]}
           ]

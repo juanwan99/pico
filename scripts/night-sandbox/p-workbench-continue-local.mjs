@@ -233,7 +233,7 @@ async function main() {
       CREDS_IV: key().slice(0, 32), JWT_SECRET: key(), JWT_REFRESH_SECRET: key(),
     }, path.join(tmp, 'web.log'), children);
     await Promise.all([ready(api, base(apiPort)), ready(web, url)]);
-    db = new DatabaseSync(dbPath, { readOnly: true });
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 60_000 });
     browser = await loadPlaywright().chromium.launch({ args: ['--no-sandbox'] });
     page = await browser.newPage({ viewport: { width: 1440, height: 900 }, locale: 'zh-CN' });
     page.setDefaultTimeout(90000);

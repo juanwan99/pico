@@ -261,10 +261,12 @@ def named_output_parts(
 
 
 async def delivery_input_titles(session: Any, run: Any) -> set[str]:
-    """Actual prior artifacts and bound uploads in this teacher's chat / task."""
+    """Actual prior artifacts and bound uploads in this teacher's chat / task, also by the names
+    school fields gave them: the teacher asks for changes by the name shown there (#2017)."""
     if run is None:
         return set()
     from app.db import ArtifactRow, TaskRow
+    from app.edu_auto_land import saved_names
     from sqlalchemy import or_, select
 
     task = await session.get(TaskRow, run.task_id)
@@ -280,7 +282,8 @@ async def delivery_input_titles(session: Any, run: Any) -> set[str]:
         stmt = stmt.where(TaskRow.conversation_id == task.conversation_id)
     else:
         stmt = stmt.where(TaskRow.id == task.id)
-    return {str(title) for title in (await session.execute(stmt)).scalars() if title}
+    titles = {str(title) for title in (await session.execute(stmt)).scalars() if title}
+    return titles | await saved_names(session, run)
 
 
 async def _steered_required_outputs(
