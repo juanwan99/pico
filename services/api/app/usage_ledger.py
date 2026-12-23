@@ -1096,17 +1096,15 @@ async def list_usage_events_for_run(
     run_id: str,
 ) -> list[UsageEventRow]:
     school, member = _tenant_filter(principal, None)
+    # A run has a handful of rows, a teacher's history tens of thousands. With the tenant in
+    # the WHERE, SQLite walks the history (pico#2030: 11 s cold), so check the tenant here.
     q = (
         select(UsageEventRow)
-        .where(
-            UsageEventRow.school_id == school,
-            UsageEventRow.membership_id == member,
-            UsageEventRow.run_id == run_id,
-        )
+        .where(UsageEventRow.run_id == run_id)
         .order_by(UsageEventRow.created_at.asc())
     )
-    result = await session.execute(q)
-    return list(result.scalars().all())
+    rows = (await session.execute(q)).scalars()
+    return [r for r in rows if r.school_id == school and r.membership_id == member]
 
 
 def _points_view_from_rows(run_id: str, rows: list[UsageEventRow]) -> dict[str, Any]:
