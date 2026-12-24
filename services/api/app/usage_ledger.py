@@ -1430,24 +1430,27 @@ def _parse_since(since: str | None) -> datetime | None:
         ) from exc
 
 
-def _usage_ids_released_since(floor: datetime):
-    """Candidate ids for release_at >= floor, read from the two time indexes.
+def _usage_ids_released_since(floor: datetime, hi: datetime | None):
+    """Candidate ids for releases in [floor, hi), using the existing indexes.
 
-    release_at spans two tables, so filtering on it alone walks every usage row
-    and its run (prompts included) on each poll.
+    If max(created_at, ended_at) is in the window, at least one of the two
+    timestamps is in it. The outer query checks the actual release time.
     """
+    def in_window(column):
+        return column >= floor if hi is None else and_(column >= floor, column < hi)
+
     def usage_of(*run_conditions):
         runs = select(RunRow.id).where(*run_conditions)
         return select(UsageEventRow.id).where(UsageEventRow.run_id.in_(runs))
 
     return union(
-        select(UsageEventRow.id).where(UsageEventRow.created_at >= floor),
+        select(UsageEventRow.id).where(in_window(UsageEventRow.created_at)),
         # Literal statuses: SQLite matches the partial index ix_runs_terminal_done_at by text.
         usage_of(
             text("runs.status IN ('succeeded','failed','cancelled')"),
-            func.coalesce(RunRow.ended_at, RunRow.created_at) >= floor,
+            in_window(func.coalesce(RunRow.ended_at, RunRow.created_at)),
         ),
-        usage_of(RunRow.status == "paused", RunRow.ended_at >= floor),
+        usage_of(RunRow.status == "paused", in_window(RunRow.ended_at)),
     )
 
 
@@ -1506,10 +1509,22 @@ async def export_usage_events(
             q = q.where(tuple_(release_at, UsageEventRow.id) > tuple_(anchor_at, after))
             if floor is None:
                 floor = created
-    if floor is not None:
-        q = q.where(UsageEventRow.id.in_(_usage_ids_released_since(floor)))
     q = q.order_by(release_at.asc(), UsageEventRow.id.asc()).limit(cap + 1)
-    rows = list((await session.execute(q)).all())
+    if floor is None:
+        rows = (await session.execute(q)).all()
+    else:
+        age = datetime.now(UTC).replace(tzinfo=None) - floor
+        width = timedelta(hours=1)
+        while True:
+            # At the present, drop the upper bound so future timestamps still export.
+            hi = floor + width if width < age else None
+            window = q.where(UsageEventRow.id.in_(_usage_ids_released_since(floor, hi)))
+            if hi is not None:
+                window = window.where(release_at < hi)
+            rows = (await session.execute(window)).all()
+            if hi is None or len(rows) > cap:
+                break
+            width *= 2
     has_more = len(rows) > cap
     page = rows[:cap]
     next_cursor = None

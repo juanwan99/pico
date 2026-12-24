@@ -485,7 +485,9 @@ async def test_export_empty_no_run_and_unknown_run(usage_db):
     from app.db import session_factory
     from app.usage_ledger import export_usage_events
     async with session_factory()() as session:
-        assert (await export_usage_events(session))["events"] == []
+        empty = await export_usage_events(session)
+        assert empty["events"] == [] and empty["next"] is None
+        assert await export_usage_events(session, since="2026-01-01") == empty
     standalone = await record_usage_event(school_id="s", membership_id="m", kind="search",
         model="web_search", extra={"ok": False}, idempotency_key="standalone")
     await record_usage_event(school_id="s", membership_id="m", kind="search",
@@ -564,14 +566,68 @@ async def test_legacy_cursor_on_released_run_does_not_skip_another_teacher(usage
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cursor", ["since", "after_id", "both"])
+@pytest.mark.parametrize(
+    "filters", [{}, {"school_id": "a"}, {"kind": "llm"}, {"school_id": "b", "kind": "search"}]
+)
+async def test_export_windows_match_single_pull(usage_db, filters):
+    from app.db import RunRow, TaskRow, _utcnow, session_factory
+    from app.usage_ledger import export_usage_events
+
+    now = _utcnow()
+    start = now - timedelta(days=120)
+    ends = {
+        "late": ("failed", start + timedelta(days=45)),
+        "paused": ("paused", start + timedelta(days=80)),
+        "future": ("succeeded", now + timedelta(days=1)),
+    }
+    async with session_factory()() as session:
+        session.add(TaskRow(id="t", school_id="a", membership_id="m"))
+        for key, (status, end) in ends.items():
+            session.add(RunRow(id=key, task_id="t", status=status, created_at=start, ended_at=end))
+            session.add(UsageEventRow(
+                id=key, idempotency_key=key, school_id="a", membership_id="m",
+                kind="llm", run_id=key, created_at=start,
+            ))
+        # Standalone events share release times, including with the late runs.
+        for day, count in [(0, 12), (45, 2), (80, 9), (119, 4)]:
+            for i in range(count):
+                key = f"{day}-{i}"
+                session.add(UsageEventRow(
+                    id=key, idempotency_key=key, school_id="ab"[i % 2],
+                    membership_id=f"m{i}", kind="llm" if i % 3 == 0 else "search",
+                    created_at=start + timedelta(days=day),
+                ))
+        await session.commit()
+
+        full = await export_usage_events(session, **filters)
+        expected = full["events"]
+        assert expected and full["next"] is None
+        for limit in (1, 4, 13):
+            cursor = {"since": start.isoformat()}
+            for offset in range(0, len(expected), limit):
+                page = await export_usage_events(session, limit=limit, **filters, **cursor)
+                assert page["events"] == expected[offset:offset + limit]
+                assert page["count"] == len(page["events"])
+                cursor = page["next"]
+                if offset + limit < len(expected):
+                    last = page["events"][-1]
+                    run = last["run_id"]
+                    released = ends[run][1].isoformat() if run else last["created_at"]
+                    assert cursor == {"after_id": last["id"], "since": released}
+                else:
+                    assert cursor is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cursor", ["since", "after_id", "both", "backfill"])
 async def test_export_poll_reads_only_recent_rows_through_time_indexes(usage_db, cursor):
     from app import db as dbmod
-    from app.db import RunRow, TaskRow, session_factory
+    from app.db import RunRow, TaskRow, _utcnow, session_factory
     from app.usage_ledger import export_usage_events
     from sqlalchemy import event
 
-    t = datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)
+    backfill = cursor == "backfill"
+    t = _utcnow() - (timedelta(days=90) if backfill else timedelta(minutes=5))
     old = t - timedelta(days=3)
     # name: (status, run ended_at, usage created_at); no run when status is None
     rows = {
@@ -579,7 +635,7 @@ async def test_export_poll_reads_only_recent_rows_through_time_indexes(usage_db,
         "ended-late": ("failed", t + timedelta(seconds=5), old),
         "paused-late": ("paused", t + timedelta(seconds=6), old),
         "written-late": ("succeeded", old, t + timedelta(seconds=7)),
-        "no-run": (None, None, t + timedelta(seconds=8)),
+        "no-run": (None, None, t + timedelta(hours=2) if backfill else t + timedelta(seconds=8)),
         "old-run": ("succeeded", old, old),
         "old-paused": ("paused", old, old),
         "no-end": ("cancelled", None, old),
@@ -606,19 +662,38 @@ async def test_export_poll_reads_only_recent_rows_through_time_indexes(usage_db,
                 "since": {"since": t.isoformat()},
                 "after_id": {"after_id": "anchor"},
                 "both": {"since": t.isoformat(), "after_id": "anchor"},
+                "backfill": {"since": t.isoformat(), "limit": 4},
             }[cursor])
     finally:
         event.remove(engine, "before_cursor_execute", capture)
     expected = ["ended-late", "paused-late", "written-late", "no-run"]
-    assert [e["id"] for e in page["events"]] == (["anchor"] if cursor == "since" else []) + expected
+    if cursor in ("since", "backfill"):
+        expected.insert(0, "anchor")
+    assert [e["id"] for e in page["events"]] == (expected[:4] if backfill else expected)
+    if backfill:
+        # The fifth row is exactly at the exclusive 2h edge. Four rows cannot prove EOF.
+        assert page["next"] == {
+            "after_id": "written-late", "since": rows["written-late"][2].isoformat(),
+        }
+        for (sql, params), hours in zip(statements, (1, 2, 4), strict=True):
+            hi = (t + timedelta(hours=hours)).isoformat(" ", timespec="microseconds")
+            assert sql.count(" < ?") == params.count(hi) == 4, (sql, params)
+    else:
+        assert page["next"] is None
+        # A recent poll needs one page query, plus a point lookup for after_id.
+        assert len(statements) == (1 if cursor == "since" else 2)
 
-    plan = []
+    created = "created_at>? AND created_at<?" if backfill else "created_at>?"
+    done = "<expr>>? AND <expr><?" if backfill else "<expr>>?"
     async with dbmod._engine.connect() as conn:
-        for sql, params in statements:
-            plan += [r[3] for r in await conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)]
-    assert not any(step.startswith(("SCAN usage_events", "SCAN runs")) for step in plan), plan
-    assert any("ix_usage_events_created_at (created_at>?)" in step for step in plan), plan
-    assert any("ix_runs_terminal_done_at (status=? AND <expr>>?)" in step for step in plan), plan
+        for i, (sql, params) in enumerate(statements):
+            steps = await conn.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, params)
+            plan = "\n".join(row[3] for row in steps)
+            assert "SCAN usage_events" not in plan and "SCAN runs" not in plan, plan
+            if i == 0 and cursor in ("after_id", "both"):
+                continue  # Anchor lookup by primary key.
+            assert f"ix_usage_events_created_at ({created})" in plan
+            assert f"ix_runs_terminal_done_at (status=? AND {done})" in plan
 
 
 @pytest.mark.asyncio
