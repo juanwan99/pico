@@ -21,7 +21,7 @@ token 和调用数两项偏差都 ≤ 门槛才 ok。聊天行带 extra.calls（
 一轮的账本行记在跑完那刻，它的网关调用却分在两边，切在中间就差一截（edu-core#4350）；--no-snap 不挪。
 
 第三方 edu 用量页：--page-json <GET /v1/schools/<id>/ai/usage 回包> --school-id <id>，按回包的北京月
-逐老师、全校合计对 token 和调用数，任一偏差 > 门槛头条就不 ok。
+逐老师、学校公账、全校合计对 token 和调用数，缺公账或任一偏差 > 门槛头条就不 ok。
 """
 
 from __future__ import annotations
@@ -708,20 +708,27 @@ def beijing_month_bounds(month: str) -> tuple[datetime, datetime]:
     return start, end
 
 
-def ledger_month_by_member(rows: list[dict[str, Any]], school_id: str) -> dict[str, dict[str, int]]:
-    """Ledger rows of one school → per membership {tokens, calls} the page should show."""
-    out: dict[str, dict[str, int]] = defaultdict(lambda: {"tokens": 0, "calls": 0})
+_MonthLedger = dict[str | None, dict[str, int]]  # None denotes the school account.
+
+
+def ledger_month_by_member(rows: list[dict[str, Any]], school_id: str) -> _MonthLedger:
+    """Match edu's schoolMonthTotals: members and school, excluding personal endpoints."""
+    out: _MonthLedger = defaultdict(lambda: {"tokens": 0, "calls": 0})
     for row in rows:
         if school_id and str(row.get("school_id") or "") != school_id:
             continue
-        rec = out[str(row.get("membership_id") or "")]
+        extra = row.get("extra") if isinstance(row.get("extra"), dict) else {}
+        bill_to = extra.get("bill_to", "member")
+        if bill_to == "personal":
+            continue
+        rec = out[None if bill_to == "school" else str(row.get("membership_id") or "")]
         rec["tokens"] += int(row.get("total_tokens") or 0)
         rec["calls"] += _ledger_calls(row)
     return dict(out)
 
 
-def page_check(page: dict[str, Any], ledger: dict[str, dict[str, int]], threshold: float) -> dict[str, Any]:
-    """edu 用量页 (GET /ai/usage JSON) ↔ ledger: each teacher row and the school total."""
+def page_check(page: dict[str, Any], ledger: _MonthLedger, threshold: float) -> dict[str, Any]:
+    """edu 用量页 (GET /ai/usage JSON) ↔ ledger: teachers, school account and school total."""
     off: list[dict[str, Any]] = []
     for t in page.get("teachers") or []:
         mid = str(t.get("membership_id") or "")
@@ -730,16 +737,32 @@ def page_check(page: dict[str, Any], ledger: dict[str, dict[str, int]], threshol
         devs = {k: deviation(got[k], want[k]) for k in ("tokens", "calls")}
         if max(devs.values()) > threshold:
             off.append({"membership_id": mid, "page": got, "ledger": want, "deviation": devs})
+
+    public = page.get("public_total")
+    want = ledger.get(None, {"tokens": 0, "calls": 0})
+    if public:
+        got = {"tokens": int(public["total_tokens"]), "calls": int(public["calls"])}
+        devs = {k: deviation(got[k], want[k]) for k in ("tokens", "calls")}
+        public_check = {
+            "ok": max(devs.values()) <= threshold,
+            "page": got, "ledger": want, "deviation": devs,
+        }
+    else:
+        public_check = {
+            "ok": False, "page": None, "ledger": want, "reason": "missing public_total",
+        }
+
     total = page.get("school_total") or {}
     want_tokens = sum(r["tokens"] for r in ledger.values())
     want_calls = sum(r["calls"] for r in ledger.values())
     token_dev = deviation(int(total.get("total_tokens") or 0), want_tokens)
     call_dev = deviation(int(total.get("calls") or 0), want_calls)
     return {
-        "ok": not off and token_dev <= threshold and call_dev <= threshold,
+        "ok": not off and public_check["ok"] and token_dev <= threshold and call_dev <= threshold,
         "month": page.get("month"),
         "teachers": len(page.get("teachers") or []),
         "teachers_off": off,
+        "public_total": public_check,
         "page_total": {"tokens": int(total.get("total_tokens") or 0), "calls": int(total.get("calls") or 0)},
         "ledger_total": {"tokens": want_tokens, "calls": want_calls},
         "token_deviation": token_dev,
