@@ -234,9 +234,27 @@ def test_stream_terminated_english_is_human_with_rerun_cta() -> None:
         assert "something went wrong" not in msg.lower()
 
 
-@pytest.mark.parametrize("raw", ["do_request_failed", "new_api_error", "upstream error"])
+@pytest.mark.parametrize(
+    "raw", ["do_request_failed", "do request failed", "new_api_error", "upstream error"]
+)
 def test_model_unreachable(raw):
     assert user_message_for_error(raw) == OUTAGE
+
+
+@pytest.mark.parametrize("raw,expected", [
+    ('429: {"type":"new_api_error","code":"rate_limit_exceeded"}', "请求太频繁了"),
+    (
+        (
+            '503: {"message":"upstream 503: service unavailable","type":"new_api_error",'
+            '"code":"bad_response_status_code"}'
+        ),
+        "Pico 这会儿忙",
+    ),
+    ('403: {"type":"new_api_error","code":"insufficient_quota"}', "这会儿用的人多"),
+    ("bad_response: EOF", "回复中途断了"),
+])
+def test_relay_failure_keeps_specific_messages(raw, expected):
+    assert user_message_for_error(raw, code="true_pi.assistant_error").startswith(expected)
 
 
 def test_new_api_quota_is_not_blamed_on_gateway_egress() -> None:

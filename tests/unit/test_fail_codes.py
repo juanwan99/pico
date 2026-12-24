@@ -1103,6 +1103,16 @@ async def test_crash_after_cancel_carries_code(ledger: Any) -> None:
     "OpenAI API error (503): no available channel for model deepseek-flash",
     "OpenAI API error (401): invalid api key",
     "OpenAI API error (500): upstream error: do_request_failed",
+    (
+        '500: {"message":"upstream 500: internal server error","type":"new_api_error",'
+        '"code":"bad_response_status_code"}'
+    ),
+    (
+        '502: {"message":"upstream 502: bad gateway","type":"new_api_error",'
+        '"code":"bad_response_status_code"}'
+    ),
+    "OpenAI API error (500): do_request_failed (request id: 2026122411524123W6PHaGlr)",
+    "OpenAI API error (500): do request failed (request id: 2026122411429123W6PHaGlr)",
     "Connection error.",
 ])
 async def test_workbench_deepseek_outage(monkeypatch, error):

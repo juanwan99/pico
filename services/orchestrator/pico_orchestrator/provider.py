@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -1056,7 +1057,7 @@ async def stream_chat(
                 ) from e
             if (
                 upstream.status_of(e) in upstream.BUSY_STATUS
-                or "429" in msg
+                or re.search(r"\b429\b", msg)
                 or "rate" in low
                 or "overloaded" in low
             ):

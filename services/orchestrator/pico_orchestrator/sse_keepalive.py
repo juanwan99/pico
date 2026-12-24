@@ -7,6 +7,7 @@ A ``:`` comment is ignored by EventSource clients and does not enter the bubble.
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import AsyncIterator
 from contextlib import suppress
@@ -29,7 +30,7 @@ def is_proxy_first_byte_timeout(exc: BaseException) -> bool:
     if code == 524:
         return True
     msg = str(exc).lower()
-    return "524" in msg or "aiproxy service is temporarily unavailable" in msg
+    return bool(re.search(r"\b524\b", msg)) or "aiproxy service is temporarily unavailable" in msg
 
 
 async def iter_with_idle_ticks(

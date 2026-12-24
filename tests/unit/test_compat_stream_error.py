@@ -920,6 +920,8 @@ async def test_cancelled_direct_failure_uses_cancelled_message(client, monkeypat
     (503, "no available channel for model deepseek-flash"),
     (401, "invalid api key"),
     (500, "upstream error: do_request_failed"),
+    (500, "upstream error: do_request_failed (request id: 2026122411524123W6PHaGlr)"),
+    (500, "upstream error: do_request_failed (request id: 2026122411429123W6PHaGlr)"),
     (None, "Connection error."),
 ])
 async def test_direct_deepseek_outage(client, monkeypatch, status, reason):

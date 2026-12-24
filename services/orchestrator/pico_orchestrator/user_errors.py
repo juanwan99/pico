@@ -103,6 +103,7 @@ def wall_stop_teacher_text(*, max_seconds: int, has_deliverable: bool = False) -
 
 _WALL_TEXT = wall_stop_teacher_text(max_seconds=0)
 _MODEL_OFFLINE_TEXT = "AI 暂时连不上，请过一会儿再发一次。不是你的问题写错。"
+_MODEL_BUSY_TEXT = f"{BUSY_TEXT}不是你的问题写错。"
 _WAIT_TEXT = "等了太久没有回应，请再发一次。不是你的问题写错。"
 _INPUT_TOO_LONG_TEXT = "输入过长。请缩短问题后重试；系统不会静默截断后继续执行。"
 _ASK_TIMEOUT_TEXT = "超时未选，没有继续。请再发一次。"
@@ -293,8 +294,29 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
     # A missing channel can itself be a 503. It is distinct from a busy channel.
     if is_channel_dead(text) or text.startswith("模型不可用："):
         return _MODEL_OFFLINE_TEXT
+    if re.search(r"\b503\b", low):
+        return _MODEL_BUSY_TEXT
+    if "rate limit" in low or re.search(r"\b429\b", low) or c in ("rate_limit", "concurrency_limit"):
+        if c == "concurrency_limit" or "concurrency" in low:
+            return "当前对话繁忙（并发已满）。请稍后再试，或关闭其他进行中的任务。"
+        return "请求太频繁了，请稍后再试。"
     if (
-        "524" in low
+        c == "model.usage_limit"
+        or "usage limit" in low
+        or "insufficient_quota" in low
+        or ("quota" in low and "exceed" in low)
+    ):
+        return "这会儿用的人多，请稍后再问，不要连点；不是你的问题写错。"
+    # New API can report bad_response_status_code before any reply has started.
+    if (
+        "do_request_failed" in low
+        or "do request failed" in low
+        or "new_api_error" in low
+        or "upstream error" in low
+    ):
+        return _MODEL_OFFLINE_TEXT
+    if (
+        re.search(r"\b524\b", low)
         or "等首包" in text
         # Any coded timeout but the tools whose own copy follows below: that layer
         # waited too long; the run's time cap is only its own code (#1595).
@@ -305,17 +327,13 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         )
     ):
         return _WAIT_TEXT
-    # AIProxy 503 is「上游不可用」, not a first-byte timeout; do not tell the
-    # teacher to keep the stream open.
     if (
         "temporarily unavailable" in low
-        or "(503)" in low
-        or "error code: 503" in low
         or "overloaded" in low
         or "server_error" in low
         or text.startswith(BUSY_TEXT)
     ):
-        return f"{BUSY_TEXT}不是你的问题写错。"
+        return _MODEL_BUSY_TEXT
     if (
         "stream_read_error" in low
         or "stream ended abnormally" in low
@@ -349,17 +367,6 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         if c == "office.timeout":
             return "改文档超时。请换更小的文件或稍后再试。"
         return "找不到可改的 Word/PPT 原件。请先在工作台上传后再改。"
-    if "rate limit" in low or "429" in low or c in ("rate_limit", "concurrency_limit"):
-        if c == "concurrency_limit" or "concurrency" in low:
-            return "当前对话繁忙（并发已满）。请稍后再试，或关闭其他进行中的任务。"
-        return "请求太频繁了，请稍后再试。"
-    if (
-        c == "model.usage_limit"
-        or "usage limit" in low
-        or "insufficient_quota" in low
-        or ("quota" in low and "exceed" in low)
-    ):
-        return "这会儿用的人多，请稍后再问，不要连点；不是你的问题写错。"
     if (
         "no kimi_api_key" in low or "尚未配置" in text or "kimi_api_key" in low
         or "no deepseek" in low
@@ -371,10 +378,6 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         or "401" in low
         or "model.unconfigured" in low
         or c in ("model.unconfigured", "model.unauthorized")
-        or "do_request_failed" in low
-        or "do request failed" in low
-        or "new_api_error" in low
-        or "upstream error" in low
         or ("connection error" in low and (
             text.startswith("模型调用失败") or c == "true_pi.assistant_error"
         ))
