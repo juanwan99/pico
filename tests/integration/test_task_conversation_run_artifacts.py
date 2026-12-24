@@ -451,7 +451,7 @@ def test_conversation_filter_applies_before_account_task_limit(client) -> None:
     assert hidden.json()["tasks"] == []
 
 
-def test_proxy_membership_header_is_required_and_cannot_conflict(client, monkeypatch) -> None:
+def test_proxy_membership_header_is_required_and_cannot_conflict(client, monkeypatch, unlimited_school) -> None:
     body = {
         "model": "gpt-5.6-sol",
         "stream": False,
@@ -474,10 +474,10 @@ def test_proxy_membership_header_is_required_and_cannot_conflict(client, monkeyp
     )
     assert conflict.status_code == 403
 
-    _stub_agent(
-        monkeypatch,
-        RunResult(status="succeeded", final_text="ok", error=""),
-    )
+    async def collect(*args, **kwargs):
+        return RunResult(status="succeeded", final_text="ok", error="")
+
+    monkeypatch.setattr("app.openai_compat._run_and_collect", collect)
     legacy = client.post(
         "/v1/chat/completions",
         headers={
@@ -485,7 +485,7 @@ def test_proxy_membership_header_is_required_and_cannot_conflict(client, monkeyp
             "X-Pico-Membership-Id": "627bcf3a-a9a8-4047-afcc-3d4878e2a7af:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
         },
         json={
-            "model": "gpt-5.6-sol",
+            "model": "pico-fast",
             "stream": False,
             "messages": [
                 {
@@ -495,7 +495,7 @@ def test_proxy_membership_header_is_required_and_cannot_conflict(client, monkeyp
             ],
         },
     )
-    assert legacy.status_code != 403, legacy.text
+    assert legacy.status_code == 200, legacy.text
 
 
 def test_non_stream_agent_reuses_one_run_and_preserves_failure(client, monkeypatch) -> None:
@@ -622,7 +622,7 @@ def test_failed_run_retry_creates_distinct_auditable_run(client, monkeypatch) ->
     assert retry_events[0]["payload"] == {"source_run_id": source_run["id"]}
 
     assert client.post(f"/v1/runs/{source_run['id']}/retry", headers=outsider).status_code == 404
-    assert client.post(f"/v1/runs/{source_run['id']}/retry", headers=owner).status_code == 409
+    assert client.post(f"/v1/runs/{source_run['id']}/retry", headers=owner).json()["run"]["id"] == retry_run["id"]
     assert client.post(f"/v1/runs/{retry_run['id']}/retry", headers=owner).status_code == 409
 
 

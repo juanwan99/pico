@@ -20,31 +20,13 @@ _INSECURE_JWT_SECRETS = {
     "change-me",
     "change-me-dev-only-not-for-prod-32b!",
 }
-def millipoints_for_usage(usage: dict, model: str) -> int | None:
-    """Rate-card price of one run's usage so far; None when the model is unpriced."""
-    from app.points_meter import milli_from_row
-
-    usage = usage if isinstance(usage, dict) else {}
-    return milli_from_row(
-        tokens_unknown=bool(usage.get("tokens_unknown")),
-        total_tokens=usage.get("total_tokens"),
-        prompt_tokens=usage.get("prompt_tokens"),
-        completion_tokens=usage.get("completion_tokens"),
-        extra={
-            "cached_tokens": usage.get("cached_tokens"),
-            "cache_write_tokens": usage.get("cache_write_tokens"),
-            "bill_to": usage.get("bill_to"),
-        },
-        kind="llm",
-        model=model or None,
-    )
 
 
-async def tool_millipoints_for_run(principal: object, run_id: str) -> int | None:
-    """Rate-card sum of metered non-llm tool rows recorded so far for one run."""
-    from app.usage_ledger import run_tool_millipoints
+async def tool_tokens_for_run(principal: object, run_id: str) -> int | None:
+    """Total tokens in non-llm tool rows recorded so far for one run."""
+    from app.usage_ledger import run_tool_tokens
 
-    return await run_tool_millipoints(principal, run_id)  # type: ignore[arg-type]
+    return await run_tool_tokens(principal, run_id)  # type: ignore[arg-type]
 
 
 class Settings(BaseSettings):
@@ -86,9 +68,8 @@ class Settings(BaseSettings):
     pico_run_durable_max_seconds: int = 21_600
     # Page close / SSE abort: default continue job (durable). 0 = legacy kill-on-disconnect.
     pico_run_detach_on_disconnect: bool = True
-    # Per-run spend cap (#1104 IN3), millipoints on the rate card; 0 = off.
-    # The wall clock stays as the last resort; this is the cap that matters.
-    pico_run_max_millipoints: int = 0
+    # Single-run token cap, independent of the daily allowance. 0 = off.
+    pico_run_max_total_tokens: int = 10_000_000
     # Workspace runs a pico-api restart cut off resume in the same Pi session
     # (#1133) up to this many times per run; 0 = old behaviour (api.restart fail).
     pico_run_restart_resume_max: int = 2
@@ -313,9 +294,8 @@ class Settings(BaseSettings):
             max_retries=self.pico_run_max_retries,
             allowed_tools=allowed_tools,
             skill_instruction=skill_instruction,
-            max_millipoints=self.pico_run_max_millipoints,
-            millipoints_for_usage=millipoints_for_usage,
-            tool_millipoints_for_run=tool_millipoints_for_run,
+            max_total_tokens=self.pico_run_max_total_tokens,
+            tool_tokens_for_run=tool_tokens_for_run,
         )
 
     def short_run_caps(self):
@@ -346,9 +326,8 @@ class Settings(BaseSettings):
             max_retries=self.pico_run_max_retries,
             allowed_tools=allowed_tools,
             skill_instruction=skill_instruction,
-            max_millipoints=self.pico_run_max_millipoints,
-            millipoints_for_usage=millipoints_for_usage,
-            tool_millipoints_for_run=tool_millipoints_for_run,
+            max_total_tokens=self.pico_run_max_total_tokens,
+            tool_tokens_for_run=tool_tokens_for_run,
         )
 
     def spend_caps_dict(self) -> dict:
@@ -447,8 +426,8 @@ class Settings(BaseSettings):
             errors.append("PICO_RUN_DURABLE_MAX_SECONDS must be >= 0 (0 = no Pico wall kill)")
         if self.pico_run_restart_resume_max < 0:
             errors.append("PICO_RUN_RESTART_RESUME_MAX must be >= 0 (0 = no restart resume)")
-        if self.pico_run_max_millipoints < 0:
-            errors.append("PICO_RUN_MAX_MILLIPOINTS must be >= 0 (0 = no spend cap)")
+        if self.pico_run_max_total_tokens < 0:
+            errors.append("PICO_RUN_MAX_TOTAL_TOKENS must be >= 0 (0 = no spend cap)")
         if self.pico_dangerous_tools_enabled:
             errors.append("PICO_DANGEROUS_TOOLS_ENABLED must remain false")
         if not self.pico_pi_agent_runtime and not self.legacy_kimi_enabled:

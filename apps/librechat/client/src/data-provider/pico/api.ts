@@ -852,28 +852,27 @@ export async function transferMyArtifact(
   );
 }
 
-export type PicoPointsPhase = 'live' | 'pending' | 'settled';
+export type PicoTokensPhase = 'live' | 'pending' | 'settled';
 
-export type PicoPointsView = {
-  phase: PicoPointsPhase;
-  points: string | null;
-  wallet?: boolean;
+export type PicoTokensView = {
+  phase: PicoTokensPhase;
+  total_tokens: number | null;
   run_id?: string;
 };
 
-export async function getPicoRunPoints(runId: string): Promise<PicoPointsView> {
-  return picoFetch<PicoPointsView>(`/v1/usage/points?run_id=${encodeURIComponent(runId)}`);
+export async function getPicoRunTokens(runId: string): Promise<PicoTokensView> {
+  return picoFetch<PicoTokensView>(`/v1/usage/tokens?run_id=${encodeURIComponent(runId)}`);
 }
 
-export async function getPicoConversationPoints(conversationId: string): Promise<{
-  turns?: PicoPointsView[];
+export async function getPicoConversationTokens(conversationId: string): Promise<{
+  turns?: PicoTokensView[];
 }> {
   const cid = (conversationId || '').trim();
   if (!cid || cid === 'new') {
     return { turns: [] };
   }
-  return picoFetch<{ turns?: PicoPointsView[] }>(
-    `/v1/usage/points?conversation_id=${encodeURIComponent(cid)}`,
+  return picoFetch<{ turns?: PicoTokensView[] }>(
+    `/v1/usage/tokens?conversation_id=${encodeURIComponent(cid)}`,
   );
 }
 

@@ -38,7 +38,7 @@ TRUTH: 本页「是/不是/现状/目标」；代码与 DEPLOYED/TEST REPORT 可
 | **智能** | **统一 New API**。聊天和非阅卷看图使用 DeepSeek，只有阅卷认手写用 Gemini。对外身份只叫 Pico。禁止厂牌直连再造核 |
 | **编排** | **默认真 Pi RPC**（`health.default_runtime=pi-true`）；hosted `pi_runtime` / Kimi Agent = 遗产回滚 |
 | **过程真源** | **Pico 唯一 AI 账本**：Task / Run / Event / Artifact / Change(S7)… |
-| **计量** | New API 管渠道/密钥/统计；Pico 记 `usage_events` 并派生积分；**不做钱** |
+| **计量** | New API 管渠道/密钥/统计；Pico 记 `usage_events` ，按实际 token 汇总；**不做钱** |
 | **控制面** | 租户/membership、工具白名单、停止、重试、技能策略、限流与安全门 |
 | **与 edu** | **Pico = AI 过程真源**；**edu = 业务数据真源**（钱/钱包/学籍）。edu 钱包只拉 Pico export，禁止另接模型第二账。本仓负责 AI 执行与用量账本，已通过委托票与 edu-core 接通（`docs/contracts/delegated-auth.md`），学校数据拿票走 edu BFF 接口。隔离只在代码归属：**禁止写 edu-cloud / edu-core** 两仓 |
 
@@ -63,7 +63,7 @@ Pico 是一个 AI、一套本事，在学校里坐三个位置；不按本事大
 
 **本仓管什么**：三个位置共用的引擎（模型、工具、沙箱、账本）和 Pico 工作台这个位置；侧边栏、学校智慧大脑的页面和业务数据在 edu-core。在工作台里问学校的事，查得到、给得出点开就到的链接；要改系统里的东西，回到那一页由侧边栏接着办，工作台只存草稿。引擎只补基础能力，不做定向优化、不照具体题改提示词，内置提示词少。本页其余各节和 [`DIRECTION-NOW.md` §0-star](./DIRECTION-NOW.md) 讲的是引擎与工作台，放在这张表下面读。
 
-记账规则：**老师自己点的记个人账，系统替学校跑的记公账，阅卷走考试通道。干活空间（隔离工作区）内执行不另扣积分，照现有模型/工具计费口径计入个人账。**（目标口径，见 juanwan99/agent-policy#272。）
+记账规则：**老师自己点的记个人账，系统替学校跑的记公账，阅卷走考试通道。干活空间（隔离工作区）内执行不另计用量，照现有模型/工具计费口径计入个人账。**（目标口径，见 juanwan99/agent-policy#272。）
 
 ---
 
@@ -122,7 +122,7 @@ hosted pi_runtime / Kimi Agent = 遗产回滚，非产品默认
 模型默认：通过 New API 使用 deepseek-flash            对外只叫 Pico
 照片、插画生成已停用（#2044）                       结构图和已有图片仍可用
 Meili                                              ✅ 挂载；hybrid + New API embed/rerank（#1006）· Pico 不自选厂牌
-计量：Pico usage_events → 积分；edu 认 export       ✅ 合同；本仓不写 edu
+计量：Pico usage_events → 实际 token；edu 认 export       ✅ 合同；本仓不写 edu
 Kimi Agent / hosted pi_runtime                    ⚠️ 遗产回滚 · 非默认（PICO_HOSTED_LOOP / PICO_KIMI_AGENT_RUNTIME）
 隔离办公库 sandbox_office_lib                     ✅ pico-office 无网容器完整 Python（#959/#964）
 generate_docx/pptx / inspect / sandbox_pptx_lib   ❌ 网关已拆（#952）· 不是 EXTENDED 别名

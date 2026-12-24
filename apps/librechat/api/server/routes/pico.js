@@ -427,8 +427,7 @@ router.delete('/v1/memory', (req, res) => {
   }
   return proxy(req, res, `/v1/memory?name=${encodeURIComponent(name)}`);
 });
-router.post('/v1/usage/points/quote', (req, res) => proxy(req, res, '/v1/usage/points/quote'));
-router.get('/v1/usage/points', (req, res) => proxy(req, res, '/v1/usage/points'));
+router.get('/v1/usage/tokens', (req, res) => proxy(req, res, '/v1/usage/tokens'));
 router.get('/v1/skills/catalog', (req, res) => proxy(req, res, '/v1/skills/catalog'));
 router.post('/v1/workspaces', (req, res) => proxy(req, res, '/v1/workspaces'));
 router.delete('/v1/workspaces/:id', (req, res) => {

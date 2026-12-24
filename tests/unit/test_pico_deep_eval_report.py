@@ -123,16 +123,16 @@ def test_faults_separate_and_restart_distribution(tmp_path):
     add(tmp_path, 'DR2', 'D_RESTART', 2, False, expected='pass_or_fail_clean', status='running')
     assert not report.summarize_archive(tmp_path)['fault_groups']['D_RESTART']['ok']
 
-def test_metrics_sorting_and_decimal(tmp_path):
+def test_metrics_sorting_and_integer_precision(tmp_path):
     for n in (3, 1, 2):
         add(tmp_path, n=n, elapsed_seconds=n * 10, bills={
-            'a': {'points': '0.10000000000000001'}, 'b': {'points': '0.2'}})
+            'a': {'total_tokens': '10000000000000001'}, 'b': {'total_tokens': '2'}})
     rows = report.discover_runs(tmp_path)
     assert [r['round'] for r in rows] == [1, 2, 3]
-    assert rows[0]['points'] == '0.30000000000000001' and rows[0]['active_work_s'] == 7
+    assert rows[0]['total_tokens'] == '10000000000000003' and rows[0]['active_work_s'] == 7
     c = report.summarize_archive(tmp_path)['cases']['R00']
     assert (c['p50_s'], c['p90_s']) == (20, 28)
-    assert c['total_points'] == '0.90000000000000003' and c['compactions'] == 3
+    assert c['total_tokens'] == '30000000000000009' and c['compactions'] == 3
     path = add(tmp_path, 'R01')
     assert report.discover_runs(tmp_path)[-1]['elapsed_s'] == 10
     dump(path / 'evidence.json', {})
@@ -236,7 +236,7 @@ def test_redlines_dedup_preserves_order_unique_items_and_idempotency(tmp_path):
     # 2. Mixed unique + duplicate redlines in exact first-seen order
     mixed = add(tmp_path, 'R01', 'R', 1, ok=False, status='failed',
                 billing_overcharges=1, crashes=None, reconciliation_error=1,
-                bills={'a': {'points': 'unknown'}})
+                bills={'a': {'total_tokens': 'unknown'}})
     dump(mixed / 'grade.json', {
         'ok': False,
         'reliability_failures': [
@@ -310,14 +310,14 @@ def test_grade_case_redlines_dedup_with_report(tmp_path):
 
 
 def test_unchecked_counts_each_bill_and_recomputes_on_rerun(tmp_path):
-    bill = {'points': '1', 'edu_points': 'unchecked',
+    bill = {'total_tokens': '1', 'edu_tokens': 'unchecked',
             'raw_reconciliation': {'ok': None, 'reason': '隔离栈无 Edu 实扣'}}
     add(tmp_path, 'CAP1', 'CAP', bills={'a': bill, 'b': bill})
     add(tmp_path, 'CAP1', 'CAP', n=2, window_overlap=True, bills={'c': bill})
     summary = report.write_report(tmp_path)
     assert summary['ok'] and summary['unchecked_count'] == 2
     assert '未核 2 条' in (tmp_path / 'report.md').read_text()
-    add(tmp_path, 'E5', 'E', bills={'runs': [{**bill, 'run_id': 'd', 'pico_points': '1',
+    add(tmp_path, 'E5', 'E', bills={'runs': [{**bill, 'run_id': 'd', 'pico_tokens': '1',
         'raw_reconciliation': {'ok': None, 'reason': '新增用量后等待扣款超时'}}]},
         reconciliation_error=1, ok=False)
     summary = report.write_report(tmp_path)

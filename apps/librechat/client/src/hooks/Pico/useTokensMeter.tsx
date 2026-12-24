@@ -8,33 +8,29 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { getPicoConversationPoints, getPicoRunPoints } from '~/data-provider/pico/api';
+import { getPicoConversationTokens, getPicoRunTokens } from '~/data-provider/pico/api';
 import {
-  formatTurnPointsLabel,
+  formatTurnTokensLabel,
   zipRunsToAssistantMessages,
-  type PointsTurnRecord,
-} from '~/hooks/Pico/formatPointsLabel';
+  type TokensTurnRecord,
+} from '~/hooks/Pico/formatTokensLabel';
 
-export { formatTurnPointsLabel, zipRunsToAssistantMessages };
-export type { PointsTurnRecord };
+export { formatTurnTokensLabel, zipRunsToAssistantMessages };
+export type { TokensTurnRecord };
 
-export type PointsMeterValue = {
-  turnForMessage: (messageId?: string | null) => PointsTurnRecord | null;
+export type TokensMeterValue = {
+  turnForMessage: (messageId?: string | null) => TokensTurnRecord | null;
 };
 
-const PointsMeterContext = createContext<PointsMeterValue | null>(null);
+const TokensMeterContext = createContext<TokensMeterValue | null>(null);
 
 const TERMINAL = new Set(['succeeded', 'failed', 'cancelled']);
 const ACTIVE = new Set(['queued', 'running', 'preparing']);
 /** How often 已用 refreshes while a run goes (#1171). */
-export const LIVE_POINTS_MS = 3000;
+export const LIVE_TOKENS_MS = 3000;
 
-/**
- * 积分 per reply. No number before the run: a long task's cost cannot be
- * known up front (#1171). While it runs the latest reply shows 已用 so far;
- * when it ends, 实际 — the number edu debits.
- */
-export function PointsMeterProvider({
+/** Refresh the live count and pin the final usage to this reply. */
+export function TokensMeterProvider({
   children,
   runId,
   runStatus,
@@ -49,8 +45,8 @@ export function PointsMeterProvider({
   assistantMessageIds?: string[] | null;
   conversationId?: string | null;
 }) {
-  const [turns, setTurns] = useState<Record<string, PointsTurnRecord>>({});
-  const [live, setLive] = useState<{ runId: string; points: string } | null>(null);
+  const [turns, setTurns] = useState<Record<string, TokensTurnRecord>>({});
+  const [live, setLive] = useState<{ runId: string; tokens: number } | null>(null);
   const latestAssistantRef = useRef<string | null>(latestAssistantMessageId ?? null);
   latestAssistantRef.current = latestAssistantMessageId ?? null;
   const assistantIds = assistantMessageIds ?? [];
@@ -66,7 +62,7 @@ export function PointsMeterProvider({
     let cancelled = false;
     void (async () => {
       try {
-        const view = await getPicoConversationPoints(cid);
+        const view = await getPicoConversationTokens(cid);
         if (cancelled) {
           return;
         }
@@ -77,7 +73,7 @@ export function PointsMeterProvider({
         setTurns((prev) => {
           const next = { ...prev };
           for (const row of zipped) {
-            if (!next[row.messageId]?.actual) {
+            if (!next[row.messageId]) {
               next[row.messageId] = row;
             }
           }
@@ -100,16 +96,16 @@ export function PointsMeterProvider({
     const rid = runId;
     const tick = async () => {
       try {
-        const view = await getPicoRunPoints(rid);
-        if (!cancelled && view.phase === 'live' && typeof view.points === 'string') {
-          setLive({ runId: rid, points: view.points });
+        const view = await getPicoRunTokens(rid);
+        if (!cancelled && view.phase === 'live' && view.total_tokens != null) {
+          setLive({ runId: rid, tokens: view.total_tokens });
         }
       } catch {
         /* keep the last 已用 */
       }
     };
     void tick();
-    const timer = window.setInterval(() => void tick(), LIVE_POINTS_MS);
+    const timer = window.setInterval(() => void tick(), LIVE_TOKENS_MS);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -126,10 +122,10 @@ export function PointsMeterProvider({
       // The llm row lands just after the terminal status; wait for 实际.
       for (let i = 0; i < 30 && !cancelled; i += 1) {
         try {
-          const view = await getPicoRunPoints(rid);
+          const view = await getPicoRunTokens(rid);
           const mid = latestAssistantRef.current;
-          if (!cancelled && view.phase === 'settled' && typeof view.points === 'string' && mid) {
-            const actual = view.points;
+          if (!cancelled && view.phase === 'settled' && mid) {
+            const actual = view.total_tokens;
             setTurns((prev) => ({
               ...prev,
               [mid]: { messageId: mid, runId: rid, live: null, actual },
@@ -148,7 +144,7 @@ export function PointsMeterProvider({
   }, [runId, runStatus]);
 
   const turnForMessage = useCallback(
-    (messageId?: string | null): PointsTurnRecord | null => {
+    (messageId?: string | null): TokensTurnRecord | null => {
       if (!messageId) {
         return null;
       }
@@ -157,18 +153,18 @@ export function PointsMeterProvider({
       }
       const running = Boolean(runStatus && ACTIVE.has(runStatus));
       if (messageId === latestAssistantMessageId && running && live && live.runId === runId) {
-        return { messageId, runId, live: live.points, actual: null };
+        return { messageId, runId, live: live.tokens, actual: null };
       }
       return null;
     },
     [turns, latestAssistantMessageId, live, runId, runStatus],
   );
 
-  const value = useMemo<PointsMeterValue>(() => ({ turnForMessage }), [turnForMessage]);
+  const value = useMemo<TokensMeterValue>(() => ({ turnForMessage }), [turnForMessage]);
 
-  return <PointsMeterContext.Provider value={value}>{children}</PointsMeterContext.Provider>;
+  return <TokensMeterContext.Provider value={value}>{children}</TokensMeterContext.Provider>;
 }
 
-export function usePointsMeter(): PointsMeterValue {
-  return useContext(PointsMeterContext) ?? { turnForMessage: () => null };
+export function useTokensMeter(): TokensMeterValue {
+  return useContext(TokensMeterContext) ?? { turnForMessage: () => null };
 }

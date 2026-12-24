@@ -252,9 +252,6 @@ def _execute(case, round_no, batch, factory, meta, clock, stop, seed, *,
                 bill = bills.get(rid)
                 if special.requires_state_raw(case, record):
                     _collect_state_bill(rid, bill, client, e.setdefault('billing_errors', []))
-                elif isinstance(bill, dict) and edu_driver.billing_violation(
-                        record, bill.get('points'), 'unchecked'):
-                    e['billing_overcharges'] = 1
             if special.supported(case):
                 special.finish(case, out, e, bills)
                 grade = client.grade(case, out / 'artifacts', None, e, deadline)

@@ -19,11 +19,10 @@ sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
 from app.auth import REGISTERED_SCOPES, decode_token, enforce_feature, issue_test_token
 from app.channel_rates import load_rate_card
-from app.points_meter import milli_from_row, quote_millipoints_from_input_len
-from app.usage_ledger import enforce_allowance, record_usage_event, used_millipoints_today
+from app.usage_ledger import enforce_allowance, record_usage_event, used_tokens_today
 from pico_orchestrator.features import (
     FEATURE_SCOPES,
-    allowance_millipoints,
+    allowance_tokens,
     feature_enabled,
     feature_for_tool,
 )
@@ -77,13 +76,13 @@ async def test_gateway_refuses_switched_off_tool_but_allows_others() -> None:
 
 
 def test_allowance_claim_parsing() -> None:
-    assert allowance_millipoints(P()) is None
-    assert allowance_millipoints(P(raw={"allowance_points_today": "12.345"})) == 12345
-    assert allowance_millipoints(P(raw={"allowance_points_today": 3})) == 3000
-    assert allowance_millipoints(P(raw={"allowance_points_today": 0})) == 0
-    assert allowance_millipoints(P(raw={"allowance_points_today": "-5"})) == 0
-    assert allowance_millipoints(P(raw={"allowance_points_today": "abc"})) == 0
-    assert allowance_millipoints(P(raw={"allowance_points_today": None})) == 0
+    assert allowance_tokens(P()) is None
+    assert allowance_tokens(P(raw={"allowance_tokens_today": 12345})) == 12345
+    assert allowance_tokens(P(raw={"allowance_tokens_today": 3})) == 3
+    assert allowance_tokens(P(raw={"allowance_tokens_today": 0})) == 0
+    assert allowance_tokens(P(raw={"allowance_tokens_today": "-5"})) == 0
+    assert allowance_tokens(P(raw={"allowance_tokens_today": "abc"})) == 0
+    assert allowance_tokens(P(raw={"allowance_tokens_today": None})) == 0
 
 
 def test_edu_token_carries_feat_scopes_and_allowance(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -101,12 +100,12 @@ def test_edu_token_carries_feat_scopes_and_allowance(monkeypatch: pytest.MonkeyP
             school_id="school-a", membership_id="m1", scopes=["ai:run", "feat:kb"], settings=s
         )
         claims = jwt.decode(token, s.pico_jwt_secret, algorithms=["HS256"], audience=s.pico_jwt_aud)
-        claims["allowance_points_today"] = "0.500"
+        claims["allowance_tokens_today"] = 500
         token2 = jwt.encode(claims, s.pico_jwt_secret, algorithm="HS256")
         principal = decode_token(token2, s)
         assert feature_enabled(principal, "kb") is True
         assert feature_enabled(principal, "image") is False
-        assert allowance_millipoints(principal) == 500
+        assert allowance_tokens(principal) == 500
     finally:
         get_settings.cache_clear()
 
@@ -153,59 +152,43 @@ async def test_allowance_gate_counts_only_this_member_and_not_school_rows(usage_
         prompt_tokens=100_000, completion_tokens=10_000, total_tokens=110_000,
         idempotency_key="llm:gate-3",
     )
-    expected = milli_from_row(
-        tokens_unknown=False, prompt_tokens=100_000, completion_tokens=10_000,
-        total_tokens=110_000, kind="llm", model="gpt-5.6-sol",
-    )
-    assert expected and expected > 0
+    await record_usage_event(school_id="school-a", membership_id="m1", kind="llm",
+                             bill_to="personal", total_tokens=500)
+    await record_usage_event(school_id="school-a", membership_id="m1", kind="llm")
     async with session_factory()() as session:
-        used = await used_millipoints_today(session, P())
-        assert used == expected
-        # no claim → no gate
-        assert await enforce_allowance(session, P(), quote_milli=10**9) is None
-        # generous allowance → passes and reports
-        ok = await enforce_allowance(
-            session, P(raw={"allowance_points_today": (expected * 10) / 1000}), quote_milli=0
-        )
-        assert ok["used_milli"] == expected
-        # exhausted → 403 with the teacher sentence
-        with pytest.raises(HTTPException) as ei:
-            await enforce_allowance(
-                session, P(raw={"allowance_points_today": (expected - 1) / 1000}), quote_milli=0
-            )
-        assert ei.value.status_code == 403
-        assert ei.value.detail["code"] == "points.exhausted"
-        assert "明天" in ei.value.detail["message"]
-        # quote of the next turn is added before comparing
-        with pytest.raises(HTTPException):
-            await enforce_allowance(
-                session, P(raw={"allowance_points_today": expected / 1000}), quote_milli=1
-            )
-    assert quote_millipoints_from_input_len(0) > 0
+        assert await used_tokens_today(session, P()) == 110_000
+        for scopes in (["ai:school-run"], ["ai:school-run", "ai:exam-grading"], ["ai:run"]):
+            assert await enforce_allowance(session, P(scopes=scopes)) is None
+        await enforce_allowance(session, P(raw={"allowance_tokens_today": 110_001}))
+        for limit in (0, 110_000):
+            with pytest.raises(HTTPException) as exc:
+                await enforce_allowance(session, P(raw={"allowance_tokens_today": limit}))
+            assert exc.value.detail["code"] == "tokens.exhausted"
+
+
+async def test_token_beijing_midnight(usage_db, monkeypatch):
+    from datetime import UTC
+
+    from app import usage_ledger
+    from app.db import session_factory
+
+    await record_usage_event(school_id="school-a", membership_id="m1", kind="llm", total_tokens=1)
+    bounds = usage_ledger.shanghai_day_bounds_utc
+    async with session_factory()() as session:
+        end = bounds()[1].replace(tzinfo=UTC)
+        assert end.hour == 16 and end.minute == 0
+        assert await used_tokens_today(session, P()) == 1
+        monkeypatch.setattr(usage_ledger, "shanghai_day_bounds_utc", lambda: bounds(end))
+        assert await used_tokens_today(session, P()) == 0
+        await enforce_allowance(session, P(raw={"allowance_tokens_today": 1}))
 
 
 def test_rate_card_prices_rerank_and_ingest_per_file() -> None:
     card = load_rate_card(force=True)
     rerank = card.find(kind="search", model="rerank-pro")
     assert rerank is not None and rerank.priced()
-    milli = milli_from_row(
-        tokens_unknown=False, prompt_tokens=6000, completion_tokens=0, total_tokens=6000,
-        kind="search", model="rerank-pro",
-    )
-    # 6000 tokens × ¥0.8/M = ¥0.0048 cost → ×2.5 × 100 → 1.2 points
-    assert milli == 1200
     ingest = card.find(kind="api", model="kb-ingest-file")
     assert ingest is not None and ingest.per_call_yuan > 0
-    per_file = milli_from_row(
-        tokens_unknown=True, prompt_tokens=None, completion_tokens=None, total_tokens=None,
-        kind="api", model="kb-ingest-file", extra={"query_count": 1, "ok": True},
-    )
-    assert per_file == 5000  # ¥0.02 × 2.5 × 100
-    failed = milli_from_row(
-        tokens_unknown=True, prompt_tokens=None, completion_tokens=None, total_tokens=None,
-        kind="api", model="kb-ingest-file", extra={"query_count": 1, "ok": False},
-    )
-    assert failed is None
     # plain kb search has no priced row: free by construction
     assert card.find(kind="search", model="kb_search") is None
 

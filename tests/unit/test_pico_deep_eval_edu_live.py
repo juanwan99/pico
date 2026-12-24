@@ -5,7 +5,6 @@ import subprocess
 import threading
 import time
 from dataclasses import replace
-from decimal import Decimal
 from types import SimpleNamespace as NS
 
 import httpx
@@ -27,8 +26,8 @@ def env(live, cfg, monkeypatch):
     monkeypatch.setenv(cfg.password_env, 'synthetic-secret'); now = [100.0]
     monkeypatch.setattr(time, 'monotonic', lambda: now[0])
     def sleep(seconds): now[0] += seconds
-    state = NS(events=[{'id': key, 'points': points, 'tokens_unknown': False, 'estimated': False} for key, points in [('event-a', '0.1'), ('event-b', '0.2')]],
-               points='0.3', phase='settled', rows=None, calls=[], commands=[], fail=None,
+    state = NS(events=[{'id': key, 'total_tokens': tokens, 'tokens_unknown': False, 'estimated': False} for key, tokens in [('event-a', '1'), ('event-b', '2')]],
+               tokens='3', phase='settled', rows=None, calls=[], commands=[], fail=None,
                status='succeeded', boxes={}, idle=True, refresh=0, unauthorized=set())
     def http(request):
         path = request.url.path; state.calls.append(request)
@@ -47,7 +46,7 @@ def env(live, cfg, monkeypatch):
         elif path.endswith('/refresh'):
             assert 'session=synthetic' in request.headers['cookie']
             state.refresh += 1; body = {'token': 'synthetic-pico-token'}
-        elif path.endswith('/points'): body = {'points': state.points, 'phase': state.phase}
+        elif path.endswith('/tokens'): body = {'total_tokens': state.tokens, 'phase': state.phase}
         elif path.endswith('/wallet'): body = {'balance': '1'}
         elif path.endswith('/tasks'): body = {'tasks': [{'latest_run': {'id': 'run'}}]}
         elif path.endswith('/cancel'): state.status = 'cancelled'; state.boxes = {}; state.idle = True; body = {}
@@ -68,7 +67,7 @@ def env(live, cfg, monkeypatch):
         elif action == 'residuals': body = {'residual_containers_after_stop': 0, 'residual_locks_after_stop': 0, 'workspace_idle': True}
         else:
             assert payload == {'school_id': cfg.school_id, 'run_id': 'run', 'pico_event_ids': [e['id'] for e in state.events]}
-            body = {'rows': state.rows if state.rows is not None else [ {'pico_event_id': e['id'], 'points': e['points']} for e in state.events]}
+            body = {'rows': state.rows if state.rows is not None else [ {'pico_event_id': e['id'], 'total_tokens': e['total_tokens']} for e in state.events]}
         return NS(returncode=0, stdout=json.dumps(body))
     client = httpx.Client(transport=httpx.MockTransport(http), follow_redirects=True)
     options = {'pico_probe_cmd': 'synthetic-probe --readonly', 'http_client': client, 'subprocess_run': command, 'grace_s': 1, 'sleep_fn': sleep}
@@ -84,34 +83,34 @@ def test_password_lazy_and_secret_safe(env, cfg, monkeypatch, capsys):
     monkeypatch.delenv(cfg.password_env)
     with pytest.raises(ValueError) as error: env.client.pico_billing('run')
     assert 'synthetic-secret' not in str(error.value) + str(capsys.readouterr())
-@pytest.mark.parametrize('unauthorized', ['/api/pico/v1/usage/points', f'/api/v1/schools/{edu.DRILL_SCHOOL_ID}/ai/wallet'])
+@pytest.mark.parametrize('unauthorized', ['/api/pico/v1/usage/tokens', f'/api/v1/schools/{edu.DRILL_SCHOOL_ID}/ai/wallet'])
 def test_decimal_wallet_refresh(env, unauthorized):
-    env.unauthorized.add(unauthorized); assert env.client.pico_billing('run')['points'] == '0.3'
-    assert env.client.edu_ledger('run') == {'points': '0.3', 'tokens_unknown': False}; assert env.refresh == 2
+    env.unauthorized.add(unauthorized); assert env.client.pico_billing('run')['total_tokens'] == '3'
+    assert env.client.edu_ledger('run') == {'total_tokens': '3', 'tokens_unknown': False}; assert env.refresh == 2
     assert {p.get('action') for p in env.commands} == {'usage_events', None}
 @pytest.mark.parametrize('direct', [False, True])
-@pytest.mark.parametrize('change', [{'tokens_unknown': True}, {'estimated': True}, {'points': None}])
+@pytest.mark.parametrize('change', [{'tokens_unknown': True}, {'estimated': True}])
 def test_unknown_events(env, change, direct):
     env.events[0].update(change)
     if not direct: assert env.client.pico_billing('run')['tokens_unknown']
-    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
-@pytest.mark.parametrize('points,phase,expected', [('0.4', 'settled', '0.3'), (None, 'pending', None), ('0.3', 'live', None)])
-def test_unknown_points_view(env, points, phase, expected):
-    env.points, env.phase = points, phase; assert env.client.pico_billing('run')['points'] == expected
-@pytest.mark.parametrize('rows', [[], [{'pico_event_id': 'event-a', 'points': '0.1'}],
-    [{'pico_event_id': 'event-a', 'points': None}, {'pico_event_id': 'event-b', 'points': '0.2'}]])
+    assert env.client.edu_ledger('run') == {'total_tokens': None, 'tokens_unknown': True}
+@pytest.mark.parametrize('tokens,phase,expected', [('4', 'settled', '3'), (None, 'pending', None), ('3', 'live', None)])
+def test_unknown_tokens_view(env, tokens, phase, expected):
+    env.tokens, env.phase = tokens, phase; assert env.client.pico_billing('run')['total_tokens'] == expected
+@pytest.mark.parametrize('rows', [[], [{'pico_event_id': 'event-a', 'total_tokens': '1'}],
+    [{'pico_event_id': 'event-a', 'total_tokens': None}, {'pico_event_id': 'event-b', 'total_tokens': '2'}]])
 def test_missing_ledger_never_zero(env, rows):
     env.rows = rows; assert env.client.edu_ledger('run')['tokens_unknown']
 @pytest.mark.parametrize('status', sorted(edu.STOPPED - {'failed'}))
 def test_stopped_empty(env, status):
-    env.events = []; env.points = None; env.phase = 'pending'
-    assert env.client.pico_billing('run', status=status) == { 'points': '0', 'tokens_unknown': False, 'pico_events': env.events, 'pico_event_ids': []}
-    assert env.client.edu_ledger('run')['points'] == '0'; assert env.client.edu_ledger('run', status=status)['points'] == '0'
+    env.events = []; env.tokens = None; env.phase = 'pending'
+    assert env.client.pico_billing('run', status=status)['total_tokens'] is None
+    assert env.client.edu_ledger('run')['total_tokens'] is None
 def test_empty_success_and_unsettled_stop_unknown(env):
-    env.events = []; env.points = None
-    assert env.client.pico_billing('run')['points'] is None; assert env.client.edu_ledger('run')['points'] is None
-    env.phase, env.points = 'pending', '1'
-    assert env.client.pico_billing('run', status='cancelled')['points'] is None
+    env.events = []; env.tokens = None
+    assert env.client.pico_billing('run')['total_tokens'] is None; assert env.client.edu_ledger('run')['total_tokens'] is None
+    env.phase, env.tokens = 'pending', '1'
+    assert env.client.pico_billing('run', status='cancelled')['total_tokens'] is None
 @pytest.mark.parametrize('side', ['pico_billing', 'edu_ledger'])
 @pytest.mark.parametrize('failure', ['exit', 'json', 'missing'])
 def test_command_fail_closed(env, failure, capsys, side):
@@ -147,7 +146,7 @@ def test_residuals(live, cfg, env, monkeypatch, failure):
         with pytest.raises(ValueError): check('conv', 'run', replace(cfg, login_name='other'))
 def test_residual_command_required(live, cfg):
     with pytest.raises(ValueError): live.make_residual_checker(cfg)
-@pytest.mark.parametrize('bad', [{'id': 'event-a'}, {'id': None}, {'id': 'event-a', 'points': '1', 'tokens_unknown': 0, 'estimated': False}, {'kind': ''}, {'kind': None}, {'kind': 1}])
+@pytest.mark.parametrize('bad', [{'id': 'event-a'}, {'id': None}, {'id': 'event-a', 'total_tokens': '1', 'tokens_unknown': 0, 'estimated': False}, {'kind': ''}, {'kind': None}, {'kind': 1}])
 def test_raw_event_fields_required(env, bad):
     env.events = [{**env.events[0], **bad}] if 'kind' in bad else [bad]
     with pytest.raises(ValueError): env.client.pico_billing('run')
@@ -169,15 +168,15 @@ def test_auth_failure_never_exposes_secrets(env, capsys, failure, expected):
     env.client.http.close()
 def test_settlement_waits_and_preserves_run_cache(env):
     env.client.grace_s = 1; env.rows = []
-    def settle(_): env.rows = [{'pico_event_id': e['id'], 'points': e['points']} for e in env.events]
-    env.client.sleep = settle; assert env.client.edu_ledger('run')['points'] == '0.3'
-    env.events = [{**env.events[0], 'id': 'event-other', 'points': '0.3'}]; env.client.pico_billing('other')
+    def settle(_): env.rows = [{'pico_event_id': e['id'], 'total_tokens': e['total_tokens']} for e in env.events]
+    env.client.sleep = settle; assert env.client.edu_ledger('run')['total_tokens'] == '3'
+    env.events = [{**env.events[0], 'id': 'event-other', 'total_tokens': '3'}]; env.client.pico_billing('other')
     assert [e['id'] for e in env.client.raw_events['run']] == ['event-a', 'event-b']
     assert [e['id'] for e in env.client.raw_events['other']] == ['event-other']
 def test_401_retries_only_once(env):
     env.client.pico_billing('run'); transport = env.client.http._transport; calls = []
     def http(request):
-        if request.url.path.endswith('/points'):
+        if request.url.path.endswith('/tokens'):
             calls.append(request); return httpx.Response(401)
         return transport.handle_request(request)
     env.client.http = httpx.Client(transport=httpx.MockTransport(http))
@@ -185,7 +184,7 @@ def test_401_retries_only_once(env):
     assert len(calls) == 2; env.client.http.close()
 def test_pico_waits_for_settlement(env):
     env.phase = 'pending'; env.client.grace_s = 1
-    env.client.sleep = lambda _: setattr(env, 'phase', 'settled'); assert env.client.pico_billing('run')['points'] == '0.3'
+    env.client.sleep = lambda _: setattr(env, 'phase', 'settled'); assert env.client.pico_billing('run')['total_tokens'] == '3'
 def test_lifecycle_probe_fields(env, cfg):
     adapter = env.client.lifecycle('conv', cfg); env.fail = 'missing'
     with pytest.raises(ValueError): adapter.container_runs('conv')
@@ -242,7 +241,7 @@ def test_review_http_deadline(env, cfg, monkeypatch, action, authenticated, cut)
     env.client.grace_s = 2
     if authenticated: env.client.token = 'synthetic-token'
     bodies = {'login': {'access_token': 'synthetic-edu'}, 'web-ticket': {'ticket': 'synthetic-ticket'}, 'edu-sso': {}, 'refresh': {'token': 'synthetic-token'},
-              'tasks': {'tasks': []}, 'run': {'run': {}}, 'events': {'events': []}, 'cancel': {}, 'points': {'points': '0.3', 'phase': 'settled'}, 'wallet': {'balance': '1'}}
+              'tasks': {'tasks': []}, 'run': {'run': {}}, 'events': {'events': []}, 'cancel': {}, 'tokens': {'total_tokens': '3', 'phase': 'settled'}, 'wallet': {'balance': '1'}}
     def request(method, url, **kw):
         remaining = 101.0 - now[0]; assert remaining > 0 and 0 < kw['timeout'] <= remaining
         calls.append(url.rsplit('/', 1)[-1]); index = len(calls) - 1
@@ -257,12 +256,12 @@ def test_review_http_deadline(env, cfg, monkeypatch, action, authenticated, cut)
         with pytest.raises(TimeoutError): call()
     assert len(calls) == (expected if cut is None else min(expected, cut + 1))
 @pytest.mark.parametrize('kind', ['search', 'api', 'image', 'llm', 'rerank', None])
-@pytest.mark.parametrize('change', [{}, {'estimated': True}, {'points': None}])
+@pytest.mark.parametrize('change', [{}, {'estimated': True}, {'total_tokens': None}])
 @pytest.mark.parametrize('direct', [False, True])
 def test_review_billing_kind(env, kind, change, direct):
     env.events[0].update(tokens_unknown=True, **change)
     if kind is not None: env.events[0]['kind'] = kind
-    expected = {'points': '0.3', 'tokens_unknown': False} if kind in {'search', 'api', 'image'} and not change else {'points': None, 'tokens_unknown': True}
+    expected = {'total_tokens': '2', 'tokens_unknown': False} if change == {'total_tokens': None} else {'total_tokens': None, 'tokens_unknown': True}
     if not direct: assert env.client.pico_billing('run') == {**expected, 'pico_events': env.events, 'pico_event_ids': ['event-a', 'event-b']}
     assert env.client.edu_ledger('run') == expected
 @pytest.mark.parametrize('mode', ['clears', 'containers', 'locks', 'busy', 'late'])
@@ -294,208 +293,21 @@ def test_review_residual_grace(live, cfg, env, monkeypatch, mode):
     assert queries == [100.0, 100.5] and all(at < 102.5 for at in samples)
 
 
-@pytest.mark.parametrize("mixed", [False, True])
-def test_zero_export_events_need_no_debit(env, mixed):
-    env.events[0].update(points="0.000", tokens_unknown=True)
-    if not mixed: env.events[1].update(points="0.000", tokens_unknown=True)
-    env.points = "0.2" if mixed else "0.000"
-    env.rows = [{"pico_event_id": "event-b", "points": "0.2"}] if mixed else []
-    assert Decimal(env.client.pico_billing("run", status="failed")["points"]) == Decimal(env.points)
-    debit = env.client.edu_ledger("run")
-    assert not debit["tokens_unknown"] and Decimal(debit["points"]) == Decimal(env.points)
+@pytest.mark.parametrize('status', ['failed', 'cancelled', 'succeeded'])
+@pytest.mark.parametrize('kind', ['sandbox', 'search', 'api', 'image', 'llm'])
+def test_actual_usage_and_missing_row_are_distinct(env, status, kind):
+    env.events[0].update(total_tokens=None, tokens_unknown=True, kind=kind)
+    env.events[1]['total_tokens'] = 205
+    assert env.client.pico_billing('run', status=status)['total_tokens'] == '205'
+    assert env.client.edu_ledger('run')['total_tokens'] == '205'
+    env.rows = [{'pico_event_id': 'event-b', 'total_tokens': 205}]
+    assert env.client.edu_ledger('run')['tokens_unknown']
 
 
-def test_failed_export_zero_is_authoritative_over_teacher_view(env):
-    env.events = [{**event, 'points': '0.000', 'tokens_unknown': True} for event in env.events]
-    env.points, env.phase, env.rows = None, 'pending', []
-    assert env.client.pico_billing('run', status='failed')['points'] == '0.000'
-    assert env.client.edu_ledger('run') == {'points': '0', 'tokens_unknown': False}
-
-
-def test_failed_tool_probe_needs_no_debit(failed_tool_probe, env):
+def test_failed_tool_probe_keeps_null(failed_tool_probe, env):
     env.events, _ = failed_tool_probe
-    env.points, env.rows = '0.000', []
-    bill = env.client.pico_billing('run', status='failed')
-    debit = env.client.edu_ledger('run')
-    assert (bill['points'], debit['points']) == ('0.000', '0')
-    assert [c.get('action') for c in env.commands] == ['usage_events', None, 'usage_events']
-
-
-@pytest.mark.parametrize('direct', [False, True])
-@pytest.mark.parametrize('sandbox_row', [
-    None,
-    {'pico_event_id': 'sb-free', 'points': None},
-    {'pico_event_id': 'sb-free', 'points': '0'},
-])
-def test_free_sandbox_reconciles_as_zero_with_paid_llm(env, direct, sandbox_row):
-    env.events = [
-        {'id': 'llm-1', 'kind': 'llm', 'points': '0.3',
-         'tokens_unknown': False, 'estimated': False},
-        {'id': 'sb-free', 'kind': 'sandbox', 'points': None,
-         'tokens_unknown': True, 'estimated': False},
-    ]
-    env.points = '0.3'
-    env.phase = 'settled'
-    env.rows = [{'pico_event_id': 'llm-1', 'points': '0.3'}] + (
-        [sandbox_row] if sandbox_row is not None else []
-    )
-    if not direct:
-        assert env.client.pico_billing('run') == {
-            'pico_events': env.events,
-            'points': '0.3', 'tokens_unknown': False, 'pico_event_ids': ['llm-1', 'sb-free'],
-        }
-    assert env.client.edu_ledger('run') == {'points': '0.3', 'tokens_unknown': False}
-
-
-@pytest.mark.parametrize('direct', [False, True])
-@pytest.mark.parametrize('tokens_unknown', [False, True])
-def test_estimated_sandbox_stays_unknown(env, direct, tokens_unknown):
-    env.events = [
-        {'id': 'llm-1', 'kind': 'llm', 'points': '0.3',
-         'tokens_unknown': False, 'estimated': False},
-        {'id': 'sb-est', 'kind': 'sandbox', 'points': None,
-         'tokens_unknown': tokens_unknown, 'estimated': True},
-    ]
-    env.points = '0.3'
-    env.rows = [{'pico_event_id': 'llm-1', 'points': '0.3'}]
-    if not direct:
-        assert env.client.pico_billing('run') == {
-            'pico_events': env.events,
-            'points': None, 'tokens_unknown': True, 'pico_event_ids': ['llm-1', 'sb-est'],
-        }
-    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
-
-
-@pytest.mark.parametrize('rows,expected', [
-    ([{'pico_event_id': 'llm-1', 'points': '0.2'}, {'pico_event_id': 'sb-paid', 'points': '0.1'}],
-     {'points': '0.3', 'tokens_unknown': False}),
-    ([{'pico_event_id': 'llm-1', 'points': '0.2'}],
-     {'points': None, 'tokens_unknown': True}),
-    ([{'pico_event_id': 'llm-1', 'points': '0.2'}, {'pico_event_id': 'sb-paid', 'points': None}],
-     {'points': None, 'tokens_unknown': True}),
-])
-def test_paid_sandbox_must_be_billed_and_in_ledger(env, rows, expected):
-    env.events = [
-        {'id': 'llm-1', 'kind': 'llm', 'points': '0.2',
-         'tokens_unknown': False, 'estimated': False},
-        {'id': 'sb-paid', 'kind': 'sandbox', 'points': '0.1',
-         'tokens_unknown': False, 'estimated': False},
-    ]
-    env.points = '0.3'
-    env.rows = rows
-    assert env.client.pico_billing('run') == {
-        'pico_events': env.events,
-        'points': '0.3', 'tokens_unknown': False, 'pico_event_ids': ['llm-1', 'sb-paid'],
-    }
-    if expected['tokens_unknown']:
-        expected = {**expected, 'edu_rows': rows}
-    assert env.client.edu_ledger('run') == expected
-
-
-@pytest.mark.parametrize('points', ['0.1', '0'])
-@pytest.mark.parametrize('direct', [False, True])
-def test_priced_sandbox_with_tokens_unknown_stays_unknown(env, points, direct):
-    env.events = [
-        {'id': 'sb-paid', 'kind': 'sandbox', 'points': points,
-         'tokens_unknown': True, 'estimated': False},
-    ]
-    env.points = points
-    env.rows = [{'pico_event_id': 'sb-paid', 'points': points}]
-    if not direct:
-        assert env.client.pico_billing('run') == {
-            'pico_events': env.events,
-            'points': None, 'tokens_unknown': True, 'pico_event_ids': ['sb-paid'],
-        }
-    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
-
-
-def test_free_sandbox_unexpected_edu_debit_exposes_mismatch(env):
-    env.events = [
-        {'id': 'llm-1', 'kind': 'llm', 'points': '0.2',
-         'tokens_unknown': False, 'estimated': False},
-        {'id': 'sb-free', 'kind': 'sandbox', 'points': None,
-         'tokens_unknown': True, 'estimated': False},
-    ]
-    env.points = '0.2'
-    env.rows = [
-        {'pico_event_id': 'llm-1', 'points': '0.2'},
-        {'pico_event_id': 'sb-free', 'points': '0.1'},
-    ]
-    assert env.client.pico_billing('run')['points'] == '0.2'
-    assert env.client.edu_ledger('run') == {'points': '0.3', 'tokens_unknown': False}
-
-
-@pytest.mark.parametrize('rows', [
-    [],
-    [{'pico_event_id': 'sb-free', 'points': '0'}],
-    [{'pico_event_id': 'llm-1', 'points': None}],
-    [{'pico_event_id': 'llm-1', 'points': '0.2'}, {'pico_event_id': 'foreign', 'points': '0'}],
-    [{'pico_event_id': 'llm-1', 'points': '0.2'}, {'pico_event_id': 'llm-1', 'points': None}],
-])
-def test_free_sandbox_still_rejects_missing_paid_null_or_foreign_rows(env, rows):
-    env.events = [
-        {'id': 'llm-1', 'kind': 'llm', 'points': '0.2',
-         'tokens_unknown': False, 'estimated': False},
-        {'id': 'sb-free', 'kind': 'sandbox', 'points': None,
-         'tokens_unknown': True, 'estimated': False},
-    ]
-    env.points = '0.2'
-    env.rows = rows
-    assert env.client.pico_billing('run')['points'] == '0.2'
-    assert env.client.edu_ledger('run') == {
-        'points': None, 'tokens_unknown': True, 'edu_rows': env.rows,
-    }
-
-
-@pytest.mark.parametrize('kind', ['llm', 'search', 'api', 'image', 'rerank'])
-def test_non_sandbox_none_points_stays_unknown(env, kind):
-    env.events = [
-        {'id': 'ev-1', 'kind': kind, 'points': None,
-         'tokens_unknown': False, 'estimated': False},
-    ]
-    env.points = '0'
-    env.rows = []
-    assert env.client.pico_billing('run')['tokens_unknown']
-    assert env.client.edu_ledger('run') == {'points': None, 'tokens_unknown': True}
-
-
-@pytest.mark.parametrize('rows', [
-    [],
-    [{'pico_event_id': 'sb-free', 'points': None}],
-    [{'pico_event_id': 'sb-free', 'points': '0'}],
-])
-def test_only_free_sandbox_settled_zero(env, rows):
-    env.events = [
-        {'id': 'sb-free', 'kind': 'sandbox', 'points': None,
-         'tokens_unknown': True, 'estimated': False},
-    ]
-    env.points = '0'
-    env.phase = 'settled'
-    env.rows = rows
-    assert env.client.pico_billing('run') == {
-        'pico_events': env.events,
-        'points': '0', 'tokens_unknown': False, 'pico_event_ids': ['sb-free'],
-    }
-    assert env.client.edu_ledger('run') == {'points': '0', 'tokens_unknown': False}
-
-
-@pytest.mark.parametrize('points,phase', [('0.1', 'settled'), ('0', 'pending'), (None, 'settled')])
-def test_only_free_sandbox_rejects_unsettled_or_nonzero_points_view(env, points, phase):
-    env.events = [
-        {'id': 'sb-free', 'kind': 'sandbox', 'points': None,
-         'tokens_unknown': True, 'estimated': False},
-    ]
-    env.points, env.phase = points, phase
-    if phase == 'settled' and points is not None:
-        assert env.client.pico_billing('run') == {
-            'pico_events': env.events,
-            'points': '0', 'tokens_unknown': False, 'pico_event_ids': ['sb-free'],
-        }
-    else:
-        assert env.client.pico_billing('run') == {
-            'pico_events': env.events,
-            'points': None, 'tokens_unknown': True, 'pico_event_ids': ['sb-free'],
-        }
+    assert env.client.pico_billing('run', status='failed')['total_tokens'] is None
+    assert env.client.edu_ledger('run')['total_tokens'] is None
 
 
 def test_duplicate_raw_event_id_and_ledger_row_fail_closed(env):
@@ -503,25 +315,25 @@ def test_duplicate_raw_event_id_and_ledger_row_fail_closed(env):
     with pytest.raises(ValueError, match='duplicate'):
         env.client.pico_billing('run')
     env.events = [
-        {'id': 'event-a', 'points': '0.1', 'tokens_unknown': False, 'estimated': False},
-        {'id': 'event-b', 'points': '0.2', 'tokens_unknown': False, 'estimated': False},
+        {'id': 'event-a', 'total_tokens': '1', 'tokens_unknown': False, 'estimated': False},
+        {'id': 'event-b', 'total_tokens': '2', 'tokens_unknown': False, 'estimated': False},
     ]
     env.rows = [
-        {'pico_event_id': 'event-a', 'points': '0.1'},
-        {'pico_event_id': 'event-a', 'points': '0.1'},
-        {'pico_event_id': 'event-b', 'points': '0.2'},
+        {'pico_event_id': 'event-a', 'total_tokens': '1'},
+        {'pico_event_id': 'event-a', 'total_tokens': '1'},
+        {'pico_event_id': 'event-b', 'total_tokens': '2'},
     ]
     assert env.client.edu_ledger('run') == {
-        'points': None, 'tokens_unknown': True, 'edu_rows': env.rows,
+        'total_tokens': None, 'tokens_unknown': True, 'edu_rows': env.rows,
     }
     assert len(env.client.raw_rows['run']) == 3
 
 
-def test_nonfinite_ledger_points_fail_closed(env):
-    env.events = [{'id': 'event-a', 'points': '0.1', 'tokens_unknown': False, 'estimated': False}]
-    env.rows = [{'pico_event_id': 'event-a', 'points': 'NaN'}]
+def test_nonfinite_ledger_tokens_fail_closed(env):
+    env.events = [{'id': 'event-a', 'total_tokens': '1', 'tokens_unknown': False, 'estimated': False}]
+    env.rows = [{'pico_event_id': 'event-a', 'total_tokens': 'NaN'}]
     assert env.client.edu_ledger('run') == {
-        'points': None, 'tokens_unknown': True, 'edu_rows': env.rows,
+        'total_tokens': None, 'tokens_unknown': True, 'edu_rows': env.rows,
     }
 
 
@@ -535,14 +347,14 @@ def test_run_events_uses_shared_deadline_and_validates_shape(env):
 
 
 def test_empty_stop_uses_both_probes(env):
-    env.events, env.rows, env.points, env.phase = [], [], None, 'pending'
-    assert env.client.pico_billing('run', status='cancelled')['points'] == '0'
-    assert env.client.edu_ledger('run')['points'] == '0'
+    env.events, env.rows, env.tokens, env.phase = [], [], None, 'pending'
+    assert env.client.pico_billing('run', status='cancelled')['total_tokens'] is None
+    assert env.client.edu_ledger('run')['total_tokens'] is None
     assert env.commands[-2]['pico_event_ids'] == []
 
 
 def test_empty_stop_ledger_failure_is_unknown(env):
-    env.events, env.points, env.phase = [], None, 'pending'
+    env.events, env.tokens, env.phase = [], None, 'pending'
     env.client.pico_billing('run', status='cancelled')
     env.fail = 'exit'
     with pytest.raises(RuntimeError):
@@ -551,9 +363,9 @@ def test_empty_stop_ledger_failure_is_unknown(env):
 
 
 @pytest.mark.parametrize('status', ['stopped', 'cancelled', 'paused', 'failed'])
-@pytest.mark.parametrize('points', ['0', '1'])
-def test_settled_requires_usage(env, status, points):
-    env.events, env.points = [], points
+@pytest.mark.parametrize('tokens', ['0', '1'])
+def test_settled_requires_usage(env, status, tokens):
+    env.events, env.tokens = [], tokens
     bill = env.client.pico_billing('run', status=status)
     assert bill['tokens_unknown']
     assert env.client.edu_ledger('run')['tokens_unknown']
@@ -561,14 +373,14 @@ def test_settled_requires_usage(env, status, points):
 
 @pytest.mark.parametrize('duplicate', [False, True])
 def test_current_irregular_debits_are_archived(env, duplicate):
-    first = {'pico_event_id': 'event-a', 'points': '0.1'}
-    env.rows = [first, first, {'pico_event_id': 'event-b', 'points': '0.2'}] if duplicate else [first]
+    first = {'pico_event_id': 'event-a', 'total_tokens': '1'}
+    env.rows = [first, first, {'pico_event_id': 'event-b', 'total_tokens': '2'}] if duplicate else [first]
     client = env.client
     row = edu.collect_case_billing(
         {'id': 'E5'}, ['run'], {'run': 'cancelled'}, pico_billing_fn=client.pico_billing,
         edu_ledger_fn=client.edu_ledger, raw_events_fn=client.raw_events.get,
         raw_rows_fn=client.raw_rows.get)['runs'][0]
-    assert row['edu_points'] == 'unknown' and row['edu_rows'] == env.rows
+    assert row['edu_tokens'] == 'unknown' and row['edu_rows'] == env.rows
     assert not row['raw_reconciliation']['ok']
     assert ('duplicate' if duplicate else 'missing edu row') in row['raw_reconciliation']['error']
 
@@ -581,9 +393,9 @@ def test_current_irregular_debits_are_archived(env, duplicate):
 def test_ledger_poll_failure_retains_only_this_attempt(env, last, failure, reason):
     client = env.client
     client.edu_ledger('run')  # A previous invocation has a complete matching ledger.
-    first = {'pico_event_id': 'event-a', 'points': '0.1'}
+    first = {'pico_event_id': 'event-a', 'total_tokens': '1'}
     expected = {'missing': [first], 'duplicate': [first, first], 'empty': [], 'no_read': None}[last]
-    replies = [] if expected is None else [[{'pico_event_id': 'event-b', 'points': '0.2'}], expected]
+    replies = [] if expected is None else [[{'pico_event_id': 'event-b', 'total_tokens': '2'}], expected]
     original = client.run_command
     client.poll_interval_s = 0.4
 
@@ -610,7 +422,7 @@ def test_ledger_poll_failure_retains_only_this_attempt(env, last, failure, reaso
         edu_ledger_fn=client.edu_ledger, raw_events_fn=client.raw_events.get,
         raw_rows_fn=client.raw_rows.get, errors=errors)['runs']
     assert row['edu_rows'] == expected
-    assert row['edu_points'] == 'unknown' and not row['raw_reconciliation']['ok']
+    assert row['edu_tokens'] == 'unknown' and not row['raw_reconciliation']['ok']
     if last == 'duplicate':
         assert 'duplicate edu row event-a' in row['raw_reconciliation']['error']
         assert not errors  # A duplicate is conclusive even while another debit is missing.
@@ -635,7 +447,7 @@ def test_late_event_recollects_both_ledgers(env, monkeypatch, initial, paid):
     events = env.events
     env.events = events[:initial]
     if not initial:
-        env.points, env.phase = None, 'pending'
+        env.tokens, env.phase = None, 'pending'
     queried = []
 
     class Connection:
@@ -645,7 +457,7 @@ def test_late_event_recollects_both_ledgers(env, monkeypatch, initial, paid):
             queried.append(params[1])
             return self
         def fetchall(self):
-            return [(e['id'], e['points']) for e in (events if paid else events[:initial])
+            return [(e['id'], e['total_tokens']) for e in (events if paid else events[:initial])
                     if e['id'] in queried[-1]]
 
     monkeypatch.setitem(sys.modules, 'psycopg', NS(connect=lambda *a, **kw: Connection()))
@@ -656,21 +468,21 @@ def test_late_event_recollects_both_ledgers(env, monkeypatch, initial, paid):
     def command(args, **kw):
         if args != env.client.ledger_cmd:
             return original(args, **kw)
-        env.events, env.points, env.phase = events, '0.3', 'settled'
+        env.events, env.tokens, env.phase = events, '3', 'settled'
         return NS(returncode=0, stdout=json.dumps(adapter.ledger(json.loads(kw['input']))))
 
     env.client.run_command = command
     row = stopped_bill(env.client)
     assert row['raw_reconciliation']['ok'] is (True if paid else None)
-    assert row['pico_events'] == events and row['pico_points'] == '0.3'
-    assert row['edu_points'] == ('0.3' if paid else 'unchecked')
+    assert row['pico_events'] == events and row['pico_tokens'] == '3'
+    assert row['edu_tokens'] == ('3' if paid else 'unchecked')
     assert queried == [[e['id'] for e in events[:initial]], ['event-a', 'event-b']]
 
 
 def test_unknown_usage_keeps_this_poll_events(env):
     env.events[0]['tokens_unknown'] = True
     row = stopped_bill(env.client)
-    assert row['pico_points'] == 'unknown' and not row['raw_reconciliation']['ok']
+    assert row['pico_tokens'] == 'unknown' and not row['raw_reconciliation']['ok']
     assert row['pico_events'] == env.events
 
 
@@ -687,37 +499,37 @@ def test_changing_events_do_not_reset_ledger_deadline(env):
 
     env.client.run_command = command
     row = stopped_bill(env.client)
-    assert row['edu_points'] == 'unchecked' and row['raw_reconciliation']['ok'] is None
+    assert row['edu_tokens'] == 'unchecked' and row['raw_reconciliation']['ok'] is None
     assert attempts == [1, .5]
 
 
 def test_late_event_retained_if_new_ledger_query_times_out(env):
     original = env.client.run_command
     events, env.events = env.events, []
-    env.phase, env.points = 'pending', None
+    env.phase, env.tokens = 'pending', None
 
     def command(args, **kw):
         if args != env.client.ledger_cmd:
             return original(args, **kw)
         if not env.events:
-            env.events, env.points, env.phase = events, '0.3', 'settled'
+            env.events, env.tokens, env.phase = events, '3', 'settled'
             return NS(returncode=0, stdout='{"rows": []}')
         raise subprocess.TimeoutExpired('synthetic-secret', kw['timeout'])
 
     env.client.run_command = command
     row = stopped_bill(env.client)
-    assert row['edu_points'] == 'unchecked' and row['raw_reconciliation']['ok'] is None
-    assert row['pico_events'] == events and row['pico_points'] == '0.3'
+    assert row['edu_tokens'] == 'unchecked' and row['raw_reconciliation']['ok'] is None
+    assert row['pico_events'] == events and row['pico_tokens'] == '3'
 
 
-@pytest.mark.parametrize('phase,points', [('pending', None), ('settled', '1.2')])
-def test_failed_empty_usage_is_unknown(env, phase, points):
-    env.events, env.phase, env.points = [], phase, points
+@pytest.mark.parametrize('phase,tokens', [('pending', None), ('settled', '12')])
+def test_failed_empty_usage_is_unknown(env, phase, tokens):
+    env.events, env.phase, env.tokens = [], phase, tokens
     client = env.client
     row, = edu.collect_case_billing(
         {'id': 'E5'}, ['run'], {'run': 'failed'}, pico_billing_fn=client.pico_billing,
         edu_ledger_fn=client.edu_ledger, raw_rows_fn=client.raw_rows.get)['runs']
-    assert row['pico_points'] == 'unknown' and row['pico_events'] == []
+    assert row['pico_tokens'] == 'unknown' and row['pico_events'] == []
     assert not row['raw_reconciliation']['ok']
 
 
@@ -726,7 +538,7 @@ def test_poll_keeps_rows_across_new_usage(env, outcome):
     client = env.client
     client.poll_interval_s = .25
     events, env.events = env.events, env.events[:1]
-    first, second = [{'pico_event_id': e['id'], 'points': e['points']} for e in events]
+    first, second = [{'pico_event_id': e['id'], 'total_tokens': e['total_tokens']} for e in events]
     original = client.run_command
     queries = []
 
@@ -738,7 +550,7 @@ def test_poll_keeps_rows_across_new_usage(env, outcome):
         # main's ledger returns rows for the requested IDs even if usage has grown.
         env.events = events
         if outcome == 'unsettled':
-            env.phase, env.points = 'pending', None
+            env.phase, env.tokens = 'pending', None
         if len(queries) > 1 and outcome == 'timeout':
             raise subprocess.TimeoutExpired('synthetic-secret', kw['timeout'])
         rows = [first, second] if outcome == 'paid' and len(queries) > 2 else [first]
@@ -752,9 +564,9 @@ def test_poll_keeps_rows_across_new_usage(env, outcome):
         assert queries[1:] and all(q == ['event-a', 'event-b'] for q in queries[1:])
     if outcome == 'paid':
         assert row['edu_rows'] == [first, second] and row['raw_reconciliation']['ok']
-        assert row['pico_points'] == row['edu_points'] == '0.3'
+        assert row['pico_tokens'] == row['edu_tokens'] == '3'
     else:
-        assert row['edu_rows'] == [first] and row['edu_points'] == 'unchecked'
+        assert row['edu_rows'] == [first] and row['edu_tokens'] == 'unchecked'
         assert row['raw_reconciliation']['ok'] is None
         assert '超时' in row['raw_reconciliation']['reason']
 
@@ -771,7 +583,7 @@ def test_new_usage_e8_and_report(env, tmp_path, outcome, match, unchecked):
 
     client = env.client
     events, env.events = env.events, env.events[:1]
-    first, second = [{'pico_event_id': e['id'], 'points': e['points']} for e in events]
+    first, second = [{'pico_event_id': e['id'], 'total_tokens': e['total_tokens']} for e in events]
     original = client.run_command
 
     def command(args, **kw):
@@ -784,7 +596,7 @@ def test_new_usage_e8_and_report(env, tmp_path, outcome, match, unchecked):
 
     def on_request(request):
         if (outcome == 'http_timeout' and env.events == events
-                and request.url.path.endswith('/v1/usage/points')):
+                and request.url.path.endswith('/v1/usage/tokens')):
             raise httpx.ReadTimeout('synthetic-secret')
 
     client.run_command = command
@@ -803,7 +615,7 @@ def test_new_usage_e8_and_report(env, tmp_path, outcome, match, unchecked):
         assert row['edu_rows'] == [first, first, second]
         assert 'duplicate edu row event-a' in row['raw_reconciliation']['error']
     else:
-        assert row['edu_rows'] == [first] and row['edu_points'] == 'unchecked'
+        assert row['edu_rows'] == [first] and row['edu_tokens'] == 'unchecked'
         assert row['raw_reconciliation']['ok'] is None
 
 
@@ -816,4 +628,4 @@ def test_usage_recheck_timeout_cannot_confirm_previous_snapshot(env):
     env.client.run_command = command
     row = stopped_bill(env.client)
     assert len(row['edu_rows']) == 2
-    assert row['edu_points'] == 'unknown' and not row['raw_reconciliation']['ok']
+    assert row['edu_tokens'] == 'unknown' and not row['raw_reconciliation']['ok']

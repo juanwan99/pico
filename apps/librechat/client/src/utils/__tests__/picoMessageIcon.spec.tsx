@@ -38,7 +38,7 @@ jest.mock('~/components/Chat/Messages/MinimalHoverButtons', () => () => null);
 jest.mock('~/components/Chat/Messages/SearchButtons', () => () => null);
 jest.mock('~/components/Chat/Messages/SiblingSwitch', () => () => null);
 jest.mock('~/components/Chat/Messages/HoverButtons', () => () => null);
-jest.mock('~/components/Chat/TurnPointsFooter', () => () => null);
+jest.mock('~/components/Chat/TurnTokensFooter', () => () => null);
 
 const iconRenderCount = { current: 0 };
 

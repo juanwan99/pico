@@ -115,12 +115,12 @@ def test_a_resend_finds_its_task_after_the_allowance_ran_out(client):
         _headers()["Authorization"].split()[1], settings.pico_jwt_secret,
         algorithms=["HS256"], audience=settings.pico_jwt_aud,
     )
-    spent = jwt.encode({**claims, "allowance_points_today": 0}, settings.pico_jwt_secret, algorithm="HS256")
+    spent = jwt.encode({**claims, "allowance_tokens_today": 0}, settings.pico_jwt_secret, algorithm="HS256")
     headers = {"Authorization": f"Bearer {spent}"}
     again = client.post("/v1/tasks", headers=headers, json=body)
     assert (again.status_code, again.json()) == (200, first)
     fresh = client.post("/v1/tasks", headers=headers, json={**body, "task_id": str(uuid4())})
-    assert (fresh.status_code, fresh.json()["detail"]["code"]) == (403, "points.exhausted")
+    assert (fresh.status_code, fresh.json()["detail"]["code"]) == (403, "tokens.exhausted")
 
 
 @pytest.mark.parametrize("upload_fields", [{}, {"upload_ids": []}])

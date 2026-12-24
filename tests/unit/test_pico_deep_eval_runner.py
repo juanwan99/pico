@@ -102,9 +102,9 @@ def offline(driver, monkeypatch):
         def workspace(self, conv): return {'idle': True, 'files': [{'path': 'outputs/nested/report.txt', 'delivery_sha256': hashlib.sha256(self.download(str(self.n))).hexdigest()}]}
         def billing(self, rid, *, status):
             self.bills.append((rid, status))
-            event = {'id': f'ev-{rid}', 'kind': 'llm', 'points': '0',
+            event = {'id': f'ev-{rid}', 'kind': 'llm', 'total_tokens': '0',
                      'tokens_unknown': False, 'estimated': False}
-            return {'run_id': rid, 'points': '0', 'pico_events': [event]}
+            return {'run_id': rid, 'total_tokens': '0', 'pico_events': [event]}
         def grade(self, case, out, truth, evidence, deadline): assert truth == {'hidden': 1} if case.get('generator') else truth is None; return {'ok': evidence['status'] == 'succeeded'}
     @contextmanager
     def guard(client, conv, evidence, deadline, stop): guards.append((deadline, stop)); yield (lambda cancel: None)
@@ -211,17 +211,17 @@ def test_snapshot_exact_paths_without_stale_delivery(driver, offline, tmp_path, 
         def renamed(conv): row = workspace(conv); row['files'][0]['path'] = f'outputs/new{c.n}.txt'; return row
         c.workspace = renamed; return c
     factory.snapshot = original.snapshot; report = driver.run_plan([regular()], doc['meta'], tmp_path, factory=factory, clock=lambda: at('22:00')); root = next(Path(report['archive']).glob('runs/*/*')) / 'artifacts'; assert sorted(p.name for p in root.iterdir()) == ['new2.txt', 'turns']; assert (root / 'turns/R01/new1.txt').read_text() == 'version1'
-@pytest.mark.parametrize('mode', ['overcharge', 'unknown'])
+@pytest.mark.parametrize('mode', ['actual_usage', 'unknown'])
 def test_accounting_evidence_never_fake_passes(driver, offline, tmp_path, doc, mode):
     original = offline.factory
     def factory(case, uid):
         c = original(case, uid)
         def bill(rid, *, status):
             if mode == 'unknown': raise TimeoutError('billing unknown')
-            return {'run_id': rid, 'points': '1'}
+            return {'run_id': rid, 'total_tokens': '1'}
         c.billing = bill; return c
     factory.snapshot = original.snapshot; report = driver.run_plan([regular(status='failed')], doc['meta'], tmp_path, factory=factory, clock=lambda: at('22:00')); evidence = json.loads(next(Path(report['archive']).glob('runs/*/*/evidence.json')).read_text()); assert not report['ok']
-    assert evidence['billing_overcharges'] == 1 if mode == 'overcharge' else 'billing unknown' in evidence['error_message']
+    assert not evidence.get('billing_overcharges') if mode == 'actual_usage' else 'billing unknown' in evidence['error_message']
 @pytest.mark.parametrize('mode', ['turns', 'domains', 'archive', 'changed'])
 def test_review_evidence_contracts(driver, offline, tmp_path, doc, monkeypatch, mode):
     original = offline.factory
@@ -673,16 +673,16 @@ def test_cli_invalid_wait_options(runner, capsys, flag, value):
     assert exc.value.code != 0 and flag in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("status,points,bad", [
-    ("failed", "1.000", True), ("failed", "0.000", False),
-    ("failed", "unknown", True),
-    ("cancelled", "1.000", False), ("paused", "1.000", False),
-    ("succeeded", "1.000", False)])
-def test_outcome_billing_redline(driver, offline, tmp_path, doc, status, points, bad):
+@pytest.mark.parametrize("status,tokens,bad", [
+    ("failed", "1", False), ("failed", "0", False),
+    ("failed", "unknown", False),
+    ("cancelled", "1000", False), ("paused", "1000", False),
+    ("succeeded", "1000", False)])
+def test_outcome_billing_redline(driver, offline, tmp_path, doc, status, tokens, bad):
     original = offline.factory
     def factory(case, uid):
         client = original(case, uid)
-        client.billing = lambda rid, **kw: {"points": points}
+        client.billing = lambda rid, **kw: {"total_tokens": tokens}
         return client
     factory.snapshot = original.snapshot
     report = driver.run_plan([regular(status=status)], doc['meta'], tmp_path, factory=factory,
@@ -693,17 +693,17 @@ def test_outcome_billing_redline(driver, offline, tmp_path, doc, status, points,
 
 
 def test_pico_usage_cannot_stand_in_for_edu_debits(driver, monkeypatch):
-    event = {'id': 'a', 'points': '50', 'run_id': 'r', 'tokens_unknown': False, 'estimated': False}
+    event = {'id': 'a', 'total_tokens': '50', 'run_id': 'r', 'tokens_unknown': False, 'estimated': False}
     monkeypatch.setattr(driver.subprocess, 'check_output', lambda *a, **kw: json.dumps({'events': [event]}))
     def handle(request):
         return httpx.Response(200, json={'events': [event]})
     with httpx.Client(transport=httpx.MockTransport(handle)) as http:
         client = NS(stack='offline', base='http://offline', headers={}, client=http,
                     checker_deadline=time.monotonic() + 5)
-        bill = {'points': '50'}
+        bill = {'total_tokens': '50'}
         driver._collect_state_bill('r', bill, client, [])
         assert bill['pico_events'] == [event]
-    assert bill['edu_points'] == 'unchecked' and 'edu_rows' not in bill
+    assert bill['edu_tokens'] == 'unchecked' and 'edu_rows' not in bill
 
 
 def test_capacity_coordinator_can_probe_after_actor_guards(driver, monkeypatch):
@@ -714,7 +714,7 @@ def test_capacity_coordinator_can_probe_after_actor_guards(driver, monkeypatch):
         calls.append((args[-1], kwargs['timeout']))
         return json.dumps({'events': [], 'rows': []})
     monkeypatch.setattr(driver.subprocess, 'check_output', probe)
-    bill, errors = {'points': '0'}, []
+    bill, errors = {'total_tokens': '0'}, []
     driver._collect_state_bill('actor-1', bill, client, errors)
     assert not errors and all(rid == 'actor-1' and 0 < timeout <= 5 for rid, timeout in calls)
-    assert bill['raw_reconciliation']['ok'] is None and bill['edu_points'] == 'unchecked'
+    assert bill['raw_reconciliation']['ok'] is None and bill['edu_tokens'] == 'unchecked'

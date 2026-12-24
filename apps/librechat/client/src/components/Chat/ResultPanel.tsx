@@ -227,7 +227,7 @@ function formatSize(n?: number): string {
 }
 
 export function formatRunTokenUsage(_run?: PicoRun | null): string | null {
-  // Teacher face is TurnPointsFooter 积分. Never show token counts here.
+  // Teacher face is TurnTokensFooter.
   return null;
 }
 

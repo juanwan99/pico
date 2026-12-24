@@ -337,6 +337,8 @@ def test_factory_random_port_and_shutdown_interrupts_timeout(tmp_path, upstream,
 def test_ruler_limits_and_shell_syntax():
     script = ROOT / "scripts/pico-ruler-stack.sh"
     source = script.read_text()
+    assert "www/api/v1/pico/membership/allowance" in source
+    assert 'PICO_EDU_BASE_URL="http://127.0.0.1:$PAGE"' in source
     for name, default in (("SANDBOX_MAX_SESSIONS", 10), ("RUNNER_MAX_SESSIONS", 2),
                           ("RUNNER_MAX_PER_SCHOOL", 2)):
         assert f'-e PICO_{name}="${{PICO_RULER_{name}:-{default}}}"' in source

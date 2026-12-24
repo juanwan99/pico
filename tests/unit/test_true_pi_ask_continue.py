@@ -316,7 +316,7 @@ async def test_early_finish_helpers_include_unanswered_notice(finish, streamed):
         result = await runtime._wall_stop(emit, caps=RunCaps(max_seconds=1), **common)
         assert result.status == "succeeded"
     else:
-        result = await runtime._spend_stop(emit, millipoints=10, cap=10, **common)
+        result = await runtime._spend_stop(emit, total_tokens=10, cap=10, **common)
         assert result.status == "succeeded"
     assert result.final_text.endswith(notice(QUESTION))
     if finish != "failed":
@@ -403,7 +403,7 @@ async def test_notice_reaches_openai_sse_content(api_client, harness, monkeypatc
             )
         if finish == "wall":
             return await runtime._wall_stop(emit, caps=RunCaps(max_seconds=1), **common)
-        return await runtime._spend_stop(emit, millipoints=10, cap=10, **common)
+        return await runtime._spend_stop(emit, total_tokens=10, cap=10, **common)
 
     monkeypatch.setattr(agent_runtime, "run_agent_runtime", run)
     response = await api_client.post(

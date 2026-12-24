@@ -113,7 +113,7 @@
   "com_ui_mcp_initialized_success": "MCP 服务器「{{0}}」已就绪",
   "com_ui_mcp_servers": "连接器",
   "com_ui_mcp_url": "MCP 服务器地址",
-  "com_ui_my_model_endpoint_description": "填你自己兼容 OpenAI 的接口地址和密钥。这次对话模型本身不扣 Pico 积分，费用由你自己的服务商收。出错不会悄悄换回学校的模型。",
+  "com_ui_my_model_endpoint_description": "填你自己兼容 OpenAI 的接口地址和密钥。模型用量不占学校给你的每日额度，费用由你自己的服务商收。出错不会悄悄换回学校的模型。",
   "com_ui_new": "新建",
   "com_ui_new_chat": "新建任务",
   "com_ui_no_valid_items": "没有可删除的有效分享链接",

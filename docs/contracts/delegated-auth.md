@@ -55,7 +55,7 @@ Missing `ai:run` → cannot create tasks (403 `auth.forbidden`).
 
 | Claim | Type | Description |
 |-------|------|-------------|
-| `allowance_points_today` | string `"N.NNN"` or number | This person's total available limit for today: the issuer's current remaining points + today's personal deductions already synced from Pico and booked by the issuer, not just the remaining balance. Before each turn, Pico compares `used_millipoints_today + quote` from its live ledger (today, Asia/Shanghai, member-billed rows) against this limit in the same units, covering incremental consumption within the usage sync window; over → 403 `points.exhausted` before the turn starts. Absent = no gate. Pico never stores it. |
+| `allowance_tokens_today` | integer | Today's limit in tokens (Asia/Shanghai). Before a new turn, Pico sums this member's member-billed total tokens since midnight. Used ≥ limit returns 403 `tokens.exhausted`. Zero blocks new turns. Absent means unlimited. Web proxy requests fetch the limit for the authenticated membership from the school. |
 
 ## 3. Validation rules (Pico, fail-closed)
 
@@ -83,7 +83,7 @@ Missing `ai:run` → cannot create tasks (403 `auth.forbidden`).
 | `auth.iss_unknown` | 401 | Issuer not in Pico trust set |
 | `auth.forbidden` | 403 | Scope insufficient for route |
 | `feature.off` | 403 | Teacher switched this feature off (`feat:*` allowlist) |
-| `points.exhausted` | 403 | Today's allowance spent; next turn refused, running turn untouched |
+| `tokens.exhausted` | 403 | Today's allowance spent. Running turns continue. |
 | `tenant.cross_school` | 403 | Tool/input school ≠ token school |
 
 Error body shape:

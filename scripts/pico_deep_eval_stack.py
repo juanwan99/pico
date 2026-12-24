@@ -135,17 +135,17 @@ class _StackPico(lte.Pico):
         while True:
             if (left := deadline - time.monotonic()) <= 0: raise TimeoutError("billing unknown")
             try:
-                response = self.monitor.client.get(f"{self.base}/v1/usage/points", headers=self.headers, params={"run_id": rid}, timeout=min(5, left))
+                response = self.monitor.client.get(f"{self.base}/v1/usage/tokens", headers=self.headers, params={"run_id": rid}, timeout=min(5, left))
                 response.raise_for_status(); bill = response.json()
-                if bill["points"] is not None: return bill
+                if bill["phase"] == "settled": return bill
                 if status in {"failed", "cancelled", "canceled"} and time.monotonic() - started >= no_usage_grace_s:
                     response = self.monitor.client.get(f"{self.base}/v1/usage/events", headers=self.headers, params={"limit": 200}, timeout=_remaining(deadline, 5))
                     response.raise_for_status()
                     matched = [ev for ev in response.json()["events"] if ev.get("run_id") == rid]
-                    if all(ev.get("points") is None and
+                    if all(ev.get("total_tokens") is None and
                            (ev.get("extra") or {}).get("fail_without_usage") is True
                            for ev in matched):
-                        return {"phase": "none", "points": "0", "wallet": False,
+                        return {"phase": "none", "total_tokens": None,
                                 "run_id": rid, "events": len(matched)}
             except (httpx.TimeoutException, TimeoutError) as exc:
                 # Include _remaining expiry between requests in the billing deadline.

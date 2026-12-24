@@ -752,7 +752,9 @@ async def _run_true_pi_once(
     client: TruePiRpcClient | None = None
     live_key = None
     live: teacher_steer.LiveTurn | None = None
-    state = continuation.state if continuation is not None else EventMapState()
+    state = continuation.state if continuation is not None else EventMapState(
+        previous_usage=caps.previous_usage
+    )
     limit_warned = failover_gate is not None and failover_gate.limit_warned
     limit_warn_task: asyncio.Task[None] | None = None
     unanswered_asks: list[str] = []
@@ -1486,62 +1488,35 @@ async def _run_true_pi_once(
             full_prompt = "\n\n".join([full_prompt, *carried])
 
         # Spend cap (#1104 IN3, #1581): model usage so far + metered non-llm tool rows.
-        spend_cap = max(0, int(getattr(caps, "max_millipoints", 0) or 0))
-        pricer = getattr(caps, "millipoints_for_usage", None)
-        tool_pricer = getattr(caps, "tool_millipoints_for_run", None)
-        spend_model = str(getattr(caps, "backend_model", "") or "") or str(
-            getattr(transport, "model", "") or ""
-        )
+        spend_cap = caps.max_total_tokens
+        tool_usage = caps.tool_tokens_for_run
         active_provider_now = resolve_provider()
         personal_turn = active_provider_now is not None and active_provider_now.name == "personal"
-        spend_seen, spent_milli, spend_tripped, terminal_aborted = 0, 0, False, False
+        spent_tokens, spend_tripped, terminal_aborted = 0, False, False
         spend_stop_at: float | None = None
-        llm_milli: int | None = None
         tool_seen: tuple[int, int, int] | None = None
-        tool_milli: int | None = None
+        tool_tokens: int | None = None
         spend_lock, spend_wake, abort_lock = asyncio.Lock(), asyncio.Event(), asyncio.Lock()
 
-        def _llm_bill_to() -> str | None:
-            if personal_turn:
-                return "personal"
-            return str(getattr(principal, "bill_to", "") or "").strip().lower() or None
-
         async def _spend_exceeded(*, force_tools: bool = False) -> bool:
-            nonlocal spend_seen, llm_milli, tool_seen, tool_milli, spent_milli
-            if spend_cap <= 0 or (pricer is None and tool_pricer is None):
+            nonlocal tool_seen, tool_tokens, spent_tokens
+            if spend_cap <= 0:
                 return False
             async with spend_lock:
                 inv_n = len(tool_server.invocations) if tool_server is not None else 0
                 cur_tool_key = (state.spent_calls, state.tool_oks, inv_n)
                 want_tools = force_tools or tool_seen is None or cur_tool_key != tool_seen
-                if tool_pricer is not None and principal is not None and rid and want_tools:
+                if tool_usage is not None and principal is not None and rid and want_tools:
                     try:
-                        tm = await tool_pricer(principal, rid)
-                    except Exception as exc:  # noqa: BLE001 — pricing must never kill a run
-                        logger.warning("true_pi spend tool price failed: %s", type(exc).__name__)
+                        tm = await tool_usage(principal, rid)
+                    except Exception as exc:  # noqa: BLE001 — retry the tool read on the next poll
+                        logger.warning("true_pi tool usage read failed: %s", type(exc).__name__)
                     else:
                         tool_seen = cur_tool_key
-                        tool_milli = int(tm) if tm is not None else None
-                if state.spent_calls != spend_seen:
-                    spend_seen = state.spent_calls
-                    bill_to = _llm_bill_to()
-                    if bill_to == "personal":
-                        llm_milli = 0
-                    elif pricer is not None:
-                        usage_arg = dict(state.spent_usage or {})
-                        if bill_to and not usage_arg.get("bill_to"):
-                            usage_arg["bill_to"] = bill_to
-                        try:
-                            milli = pricer(usage_arg, spend_model)
-                        except Exception as exc:  # noqa: BLE001 — pricing must never kill a run
-                            logger.warning("true_pi spend price failed: %s", type(exc).__name__)
-                        else:
-                            llm_milli = int(milli) if milli is not None else None
-                if llm_milli is None and tool_milli is None:
-                    spent_milli = 0
-                    return False
-                spent_milli = (llm_milli or 0) + (tool_milli or 0)
-                return spent_milli >= spend_cap
+                        tool_tokens = int(tm) if tm is not None else None
+                usage = ledger_usage(state) or {}
+                spent_tokens = int(usage.get("total_tokens") or 0) + (tool_tokens or 0)
+                return spent_tokens >= spend_cap
 
         async def _abort_run(*, closing: bool = False, code: str = "run.stopped") -> None:
             async with abort_lock:
@@ -1579,7 +1554,7 @@ async def _run_true_pi_once(
             await salvage_outputs()
             await _spend_exceeded(force_tools=True)
             return await _spend_stop(
-                emit, millipoints=spent_milli, cap=spend_cap,
+                emit, total_tokens=spent_tokens, cap=spend_cap,
                 state=state, unanswered_asks=unanswered_asks, principal=principal, tag=tag,
             )
 
@@ -1594,7 +1569,7 @@ async def _run_true_pi_once(
                 return True
             return False
 
-        if tool_server is not None and spend_cap > 0 and (pricer or tool_pricer):
+        if tool_server is not None and spend_cap > 0:
             tool_server.spend_gate = _check_spend_gate
 
         from pico_orchestrator import upstream
@@ -1776,8 +1751,7 @@ async def _run_true_pi_once(
                         )
                         spend_near = (
                             spend_cap > 0
-                            and (pricer is not None or tool_pricer is not None)
-                            and spent_milli >= spend_cap * LIMIT_WARN_RATIO
+                            and spent_tokens >= spend_cap * LIMIT_WARN_RATIO
                         )
                         if wall_near or spend_near:
                             limit_warn_task = asyncio.create_task(_steer_limit_warn())
@@ -2927,7 +2901,7 @@ async def _emit_stop_evidence(
 async def _spend_stop(
     emit: EventEmitter,
     *,
-    millipoints: int,
+    total_tokens: int,
     cap: int,
     state: EventMapState,
     principal: Principal | None,
@@ -2939,10 +2913,10 @@ async def _spend_stop(
 
     writes = count_write_tool_successes(state.tool_results)
     text = spend_stop_teacher_text(
-        millipoints=millipoints, cap_millipoints=cap, has_deliverable=writes > 0
+        total_tokens=total_tokens, cap_total_tokens=cap, has_deliverable=writes > 0
     )
     state.final_parts.append(text)
-    await emit("run.spend", {"millipoints": millipoints, "cap_millipoints": cap, **tag})
+    await emit("run.spend", {"total_tokens": total_tokens, "cap_total_tokens": cap, **tag})
     await emit("message.delta", {"text": text, **tag})
     await _emit_unanswered_ask_note(emit, unanswered_asks, principal, tag)
     await emit("run.status", {"status": "succeeded", "code": "spend.stop", **tag})
@@ -3096,4 +3070,7 @@ def ledger_usage(state: EventMapState) -> dict[str, Any] | None:
             return 0
 
     done, seen = state.token_usage, state.spent_usage
-    return seen if total(seen) > total(done) else done
+    from pico_orchestrator.usage_parse import add_usage
+
+    segment = seen if total(seen) > total(done) else done
+    return add_usage(state.previous_usage, segment) if state.previous_usage else segment

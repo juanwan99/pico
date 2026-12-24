@@ -552,7 +552,7 @@ async def web_search_handler(principal: Principal, args: dict[str, Any]) -> dict
         "honest_miss": bool(result.get("honest_miss")),
     }
     if channel_id:
-        # Points derive from the provider's own price tag, not the generic web_search row.
+        # Record the actual provider on the usage row.
         extra["channel_id"] = channel_id
     await emit_search_usage(
         principal,

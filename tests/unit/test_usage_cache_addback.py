@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 sys.path.insert(0, str(ROOT / "services" / "api"))
 
-from app.points_meter import normalize_token_counts
+from app.usage_ledger import normalize_token_counts
 from pico_orchestrator.usage_parse import add_usage, parse_usage_blob
 
 

@@ -15,7 +15,7 @@ from pico_deep_eval_edu_live import _command, _events, _invoke
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / 'scripts/pico_deep_eval_adapters.py'
-EVENT = {'id': 'event-a', 'kind': 'llm', 'points': '0.123',
+EVENT = {'id': 'event-a', 'kind': 'llm', 'total_tokens': 123,
          'tokens_unknown': False, 'estimated': False}
 
 
@@ -49,7 +49,7 @@ class Connection:
         assert 'school_id=%s' in sql and 'pico_event_id=ANY(%s)' in sql
         assert params[1] == ['event-a']
         return self
-    def fetchall(self): return [('event-a', '0.123')]
+    def fetchall(self): return [('event-a', 123)]
 def connect(dsn, **kw):
     assert dsn == 'synthetic-dsn'
     assert 'default_transaction_read_only=on' in kw['options']
@@ -88,7 +88,7 @@ def test_ledger_actual_invoke(cli_env):
                    {'school_id': DRILL_SCHOOL_ID, 'run_id': 'run-a',
                     'pico_event_ids': ['event-a']},
                    lambda args, **kw: subprocess.run(args, env=cli_env, check=False, **{k: v for k, v in kw.items() if k != "check"}))
-    assert body == {'rows': [{'pico_event_id': 'event-a', 'points': '0.123'}]}
+    assert body == {'rows': [{'pico_event_id': 'event-a', 'total_tokens': 123}]}
 
 
 @pytest.mark.parametrize('mode,payload,reason', [
@@ -303,7 +303,7 @@ async def test_finished_run_is_read_fresh_and_unknown_stays_unknown(adapter, pic
         await session.commit()
     await engine.dispose()
     assert await adapter.pico_data(request, DRILL_SCHOOL_ID) == {'events': [
-        {'id': 'late', 'kind': 'llm', 'points': None, 'tokens_unknown': True, 'estimated': True}]}
+        {'id': 'late', 'kind': 'llm', 'total_tokens': None, 'tokens_unknown': True, 'estimated': True}]}
 
 
 async def test_cli_executes_real_api_read_code_against_synthetic_db(pico_db, cli_env, tmp_path):
@@ -337,7 +337,7 @@ def test_main_reports_timeout_and_bad_source_json(adapter, monkeypatch, capsys):
 
 def test_ledger_keeps_raw_duplicate_null_empty_rows(adapter, monkeypatch):
     calls = []
-    rows = [('event-a', '0.123000000000000001'), ('event-a', None)]
+    rows = [('event-a', 123000000000000001), ('event-a', None)]
     class Connection:
         def __enter__(self): return self
         def __exit__(self, *args): return False
@@ -353,8 +353,8 @@ def test_ledger_keeps_raw_duplicate_null_empty_rows(adapter, monkeypatch):
     monkeypatch.setattr(adapter, 'probe', lambda r: {'events': [EVENT]})
     request = {'school_id': DRILL_SCHOOL_ID, 'run_id': 'run-a', 'pico_event_ids': ['event-a']}
     assert adapter.ledger(request) == {'rows': [
-        {'pico_event_id': 'event-a', 'points': '0.123000000000000001'},
-        {'pico_event_id': 'event-a', 'points': None}]}
+        {'pico_event_id': 'event-a', 'total_tokens': 123000000000000001},
+        {'pico_event_id': 'event-a', 'total_tokens': None}]}
     assert calls[0][1] == (DRILL_SCHOOL_ID, ['event-a'])
     assert "kind='debit'" in calls[0][0] and "billed_to='member'" in calls[0][0]
     rows.clear()
@@ -477,7 +477,7 @@ async def failed_tool_probe(pico_db):
 
 def test_failed_tool_probe_matches_export(failed_tool_probe):
     events, exported = failed_tool_probe
-    assert {e['id']: e['points'] for e in exported} == {'search': '0.000', 'image': '0.000'}
+    assert {e['id']: e['total_tokens'] for e in exported} == {'search': None, 'image': None}
     assert {e['id']: e for e in events} == {
         e['id']: {key: e[key] for key in EVENT} for e in exported
     }

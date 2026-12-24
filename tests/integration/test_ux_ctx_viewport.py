@@ -88,7 +88,7 @@ def test_history_and_chrome_source_locks() -> None:
     # 2026-08 业主指示：主栏要有成品打开/下载入口（旧锁解除，成品条挂回 ChatView）。
     assert "MainDeliveryStrip" in chat_view
     assert "assistantMessageIds" in chat_view
-    assert "getPicoConversationPoints" not in chat_view
+    assert "getPicoConversationTokens" not in chat_view
     assert "PicoComposerToolbar" in chat_form
     assert "composer-plus" in composer_toolbar
     assert "默认权限" not in chat_form

@@ -54,9 +54,8 @@ def caps_for_tier(
     max_retries: int | None = None,
     allowed_tools: list[str] | None = None,
     skill_instruction: str = "",
-    max_millipoints: int | None = None,
-    millipoints_for_usage=None,
-    tool_millipoints_for_run=None,
+    max_total_tokens: int | None = None,
+    tool_tokens_for_run=None,
 ) -> RunCaps:
     """Build RunCaps for the requested tier.
 
@@ -94,9 +93,8 @@ def caps_for_tier(
         max_retries=max_retries if max_retries is not None else base.max_retries,
         allowed_tools=allowed_tools,
         skill_instruction=skill_instruction,
-        max_millipoints=max(0, int(max_millipoints or 0)),
-        millipoints_for_usage=millipoints_for_usage,
-        tool_millipoints_for_run=tool_millipoints_for_run,
+        max_total_tokens=max(0, int(max_total_tokens or 0)),
+        tool_tokens_for_run=tool_tokens_for_run,
     )
 
 

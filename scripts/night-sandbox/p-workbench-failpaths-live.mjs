@@ -133,7 +133,7 @@ export async function checkFailpaths(page, base, capture, errors) {
   async function chatReads(id) {
     await page.route(base + '/api/convos/' + id, json(defaultChat(id)));
     await page.route(base + '/api/agents/chat/status/' + id, json({ active: false }));
-    await page.route(base + '/api/pico/v1/usage/points?conversation_id=' + id, json({ turns: [] }));
+    await page.route(base + '/api/pico/v1/usage/tokens?conversation_id=' + id, json({ turns: [] }));
     await page.route(base + '/api/messages/' + id, json([]));
     await page.route(base + '/api/share/link/' + id, json({ conversationId: id, success: false }));
     await page.route(url => url.pathname === '/api/agents/tools/calls' &&

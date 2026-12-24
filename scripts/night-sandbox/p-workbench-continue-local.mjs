@@ -30,6 +30,7 @@ export function localApiEnv(env, modelPort) {
   return {
     ...env,
     PICO_RUNNER_URL: '', PICO_HOSTED_LOOP: '0', PICO_MODEL_PROVIDER: 'deepseek',
+    PICO_EDU_BASE_URL: base(modelPort), PICO_EDU_ISS: 'local', PICO_EDU_JWT_SECRET: randomBytes(32).toString('hex'),
     DEEPSEEK_API_KEY: 'local-model', DEEPSEEK_MODEL: 'deepseek-flash',
     DEEPSEEK_BASE_URL: base(modelPort) + '/openai/v1',
   };
@@ -87,6 +88,11 @@ function modelStream() {
   const release = Promise.withResolvers();
   let history;
   const server = http.createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/api/v1/pico/membership/allowance') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ allowance_tokens_today: null }));
+      return;
+    }
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const { messages, model } = JSON.parse(Buffer.concat(chunks));

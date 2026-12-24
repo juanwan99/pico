@@ -20,7 +20,7 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 | 产品 | 一个 AI，三个位置（侧边栏 / Pico 工作台 / 学校智慧大脑）；引擎是通用 LLM，办公与编程等复杂任务并列（TRUTH-FREEZE P0e · 业主 2026-09-30） | 代码 IDE；生产机宿主 shell；自制 jail；教务 SaaS；场景考卷 |
 | 编排 | 默认真 Pi（`health.default_runtime=pi-true`） | hosted `pi_runtime` 是默认；Kimi Agent 是唯一核 |
 | 模型 | 聊天和非阅卷看图通过 New API 使用 DeepSeek，只有阅卷认手写用 Gemini。对外只叫 Pico | 另建厂牌直连通道 |
-| 计量 | New API 管渠道/密钥/统计；Pico 记 `usage_events`→积分；edu 钱包只认 export | Pico 做钱；edu 另接模型第二账 |
+| 计量 | New API 管渠道/密钥/统计；Pico 记 `usage_events`→ 实际 token；edu 钱包只认 export | Pico 做钱；edu 另接模型第二账 |
 | 办公天花板 | 隔离工作区（成熟办公库 + 上游 Pi 内建工具）；成熟文档 skill 可常驻 | spec / 办公文档生成器是真源或上限；pico-api 内 AST/import jail 当隔离 |
 | 办公写路 | 只 `sandbox_office_lib`；办公文档生成器 `generate_docx/pptx/xlsx_document` / inspect / edit 已从网关拆除（#952）；生成网页 / 结构图常驻 | 把库存 spec 当天花板；再挂办公文档生成器别名 |
 | Pico 自己 | 账本、授权、门闩、人包、门脸 | 第二套 Agent OS / 办公 OS / PDF 核 / 发布通道 / 计费 OS |

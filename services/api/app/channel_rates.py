@@ -1,8 +1,6 @@
 """New API channel price tags. No wallet. Missing tag → lock that pipe.
 
-Rates are cost in yuan. Chat-model tokens sell at the one teacher_rate whatever
-the model (pico#1315); images / searches / per-call sell = cost × sell_markup.
-Points = sell × points_per_yuan. Seeds in config/channel-rates.json.
+Rates are channel costs in yuan. Seeds in config/channel-rates.json.
 """
 
 from __future__ import annotations
@@ -57,12 +55,7 @@ class ChannelRate:
 
 @dataclass(frozen=True)
 class RateCard:
-    sell_markup: Decimal
-    points_per_yuan: Decimal
     channels: tuple[ChannelRate, ...]
-    # Teacher price for chat-model tokens, same for every model and fast/deep.
-    # None = legacy cost × sell_markup.
-    teacher_rate: ChannelRate | None = None
 
     def find(
         self,
@@ -161,21 +154,7 @@ def _parse_card(blob: dict[str, Any]) -> RateCard:
             if not cid or not kind or not model:
                 continue
             channels.append(_rate_from(item, cid=cid, kind=kind, model=model))
-    teacher = None
-    raw_teacher = blob.get("teacher_rate")
-    if isinstance(raw_teacher, dict):
-        teacher = _rate_from(raw_teacher, cid="teacher", kind="llm", model="*")
-        if not teacher.priced():
-            teacher = None
-    markup = _dec(blob.get("sell_markup"), "2.5")
-    if markup <= 0:
-        markup = Decimal("2.5")  # 2.5 is exact in decimal; avoid float 2.5
-    ppy = _dec(blob.get("points_per_yuan"), "1000")
-    if ppy <= 0:
-        ppy = Decimal(1000)
-    return RateCard(
-        sell_markup=markup, points_per_yuan=ppy, channels=tuple(channels), teacher_rate=teacher
-    )
+    return RateCard(channels=tuple(channels))
 
 
 def load_rate_card(*, force: bool = False) -> RateCard:
@@ -275,20 +254,6 @@ def cost_micro_yuan(
     if cost <= 0:
         return None
     return _yuan_to_micro(cost)
-
-
-def sell_millipoints(cost_micro: int, *, markup: Decimal | None = None, points_per_yuan: Decimal | None = None) -> int:
-    card = load_rate_card()
-    m = markup if markup is not None else card.sell_markup
-    ppy = points_per_yuan if points_per_yuan is not None else card.points_per_yuan
-    sell_micro = (Decimal(max(0, int(cost_micro))) * m).quantize(
-        Decimal(1), rounding=ROUND_HALF_UP
-    )
-    # 1 yuan = 1e6 micro = points_per_yuan points = points_per_yuan * 1000 millipoints
-    milli = (sell_micro * ppy * Decimal(1000) / _MICRO).quantize(
-        Decimal(1), rounding=ROUND_HALF_UP
-    )
-    return int(milli)
 
 
 def _yuan_to_micro(yuan: Decimal) -> int:

@@ -145,7 +145,7 @@ def test_auto_title_stream_skips_ledger(monkeypatch) -> None:
         app.dependency_overrides.pop(get_settings, None)
 
 
-def test_real_user_title_task_enters_ledger_path(monkeypatch) -> None:
+def test_real_user_title_task_enters_ledger_path(monkeypatch, unlimited_school) -> None:
     """Reverse: real user title-writing tasks must not be short-circuited."""
     calls: list[dict] = []
 

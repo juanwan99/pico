@@ -114,10 +114,10 @@ test('a newer paused run leaves the old reply last and catches a message-only co
   assert.notEqual(latest.id, previous.id);
   assert.ok(latest.created_at > previous.ended_at);
   assert.equal(latest.status, 'succeeded');
-  assert.deepEqual(await read('usage/points?run_id=' + latest.id), {
-    phase: 'settled', points: '0.000', wallet: false, run_id: latest.id,
+  assert.deepEqual(await read('usage/tokens?run_id=' + latest.id), {
+    phase: 'settled', total_tokens: null, run_id: latest.id,
   });
-  assert.equal(await read('usage/points?run_id=' + previous.id), 'passthrough');
+  assert.equal(await read('usage/tokens?run_id=' + previous.id), 'passthrough');
   const { events } = await read('runs/' + latest.id + '/events');
   assert.equal(events.at(-1).run_id, latest.id);
   assert.equal(events.at(-1).type, 'run.status');

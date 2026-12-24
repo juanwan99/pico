@@ -269,7 +269,7 @@ class Stack:
             "task": tasks[0],
             "run": (await self.get(f"/v1/runs/{run_id}"))["run"],
             "events": (await self.get(f"/v1/runs/{run_id}/events"))["events"],
-            "points": await self.get("/v1/usage/points", run_id=run_id),
+            "tokens": await self.get("/v1/usage/tokens", run_id=run_id),
             "usage": (await self.get("/v1/usage/events", limit=200))["events"],
             "artifacts": (await self.get("/v1/artifacts",
                                          conversation_id=conversation))["artifacts"],
@@ -283,7 +283,7 @@ class Stack:
 
 
 @pytest.fixture
-async def stack_for(tmp_path, monkeypatch, pi_bin, offline):
+async def stack_for(tmp_path, monkeypatch, pi_bin, offline, unlimited_school):
     """stack_for(scenario_dir) -> running Stack; everything is torn down after the test."""
     import uvicorn
     from app import db as dbmod

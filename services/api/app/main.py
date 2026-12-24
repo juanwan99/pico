@@ -13,6 +13,7 @@ import time
 from contextlib import asynccontextmanager, contextmanager, suppress
 from datetime import datetime
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 from uuid import UUID
 
@@ -714,7 +715,7 @@ async def usage_events(
     return {
         "billing": False,
         "school_id": principal.school_id,
-        "events": [teacher_usage_event_dict(row, status) for row, status in rows],
+        "events": [teacher_usage_event_dict(row) for row in rows],
     }
 
 
@@ -729,53 +730,79 @@ async def usage_event_detail(
     row = await get_usage_event_for_principal(session, event_id, principal)
     if row is None:
         raise HTTPException(status_code=404, detail="usage event not found")
-    return {"billing": False, "event": teacher_usage_event_dict(*row)}
+    return {"billing": False, "event": teacher_usage_event_dict(row)}
 
 
-class PointsQuoteRequest(BaseModel):
-    input_chars: int = Field(default=0, ge=0, le=200_000)
-    conversation_id: str | None = None
+class UsageRecord(BaseModel):
+    call_id: str = Field(min_length=1, max_length=156)
+    school_id: str
+    membership_id: str
+    conversation_id: str
+    kind: Literal["llm"]
+    model: str
+    prompt_tokens: int | None = Field(ge=0)
+    cached_tokens: int | None = Field(ge=0)
+    completion_tokens: int | None = Field(ge=0)
+    total_tokens: int | None = Field(ge=0)
+    entry: str
+    bill_to: str
 
 
-@app.post("/v1/usage/points/quote")
-async def usage_points_quote(
-    body: PointsQuoteRequest,
-    principal: Principal = Depends(require_scope("ai:read")),
-    session: AsyncSession = Depends(get_session),
+@app.post("/v1/internal/usage/record", dependencies=[Depends(require_service_token)])
+async def usage_record(body: UsageRecord) -> dict:
+    from pico_orchestrator.usage_hook import ENTRY_WORKBENCH_AUTOMATION, ENTRY_WORKBENCH_PROXY
+
+    from app.usage_ledger import BILL_TO, record_usage_event
+
+    if (
+        body.entry not in (ENTRY_WORKBENCH_PROXY, ENTRY_WORKBENCH_AUTOMATION)
+        or body.bill_to not in BILL_TO
+    ):
+        raise HTTPException(422, detail={"code": "usage.invalid", "message": "用量入口或账别有误"})
+    row = await record_usage_event(
+        **body.model_dump(exclude={"call_id", "conversation_id", "cached_tokens"}),
+        extra={"conversation_id": body.conversation_id, "cached_tokens": body.cached_tokens},
+        source="dsh",
+        idempotency_key=f"dsh:{body.call_id}",
+    )
+    if row is None:
+        raise HTTPException(503, detail={"code": "usage.write_failed", "message": "用量未写入，请重试"})
+    return {"id": row.id}
+
+
+@app.get("/v1/internal/usage/allowance", dependencies=[Depends(require_service_token)])
+async def usage_allowance(
+    school_id: str, membership_id: str, session: AsyncSession = Depends(get_session)
 ) -> dict:
-    from app.usage_ledger import quote_points_for_principal
+    from app.usage_ledger import school_allowance, used_tokens_today
 
+    principal = Principal(school_id=school_id, membership_id=membership_id, scopes=["ai:read"],
+                          iss="dsh", aud="pico", exp=0, raw={})
     return {
-        "phase": "quote",
-        "points": await quote_points_for_principal(
-            session,
-            principal,
-            body.input_chars,
-            conversation_id=body.conversation_id,
-        ),
-        "wallet": False,
+        "allowance_tokens_today": await school_allowance(principal),
+        "used_tokens_today": await used_tokens_today(session, principal),
     }
 
 
-@app.get("/v1/usage/points")
-async def usage_points_settle(
+@app.get("/v1/usage/tokens")
+async def usage_tokens_settle(
     run_id: str = "",
     conversation_id: str = "",
     principal: Principal = Depends(require_scope("ai:read")),
     session: AsyncSession = Depends(get_session),
 ) -> dict:
-    from app.usage_ledger import settle_points_for_conversation, settle_points_for_run
+    from app.usage_ledger import settle_tokens_for_conversation, settle_tokens_for_run
 
     rid = (run_id or "").strip()
     cid = (conversation_id or "").strip()
     if rid:
-        out = await settle_points_for_run(session, principal, rid)
+        out = await settle_tokens_for_run(session, principal, rid)
         if out is None:
             raise HTTPException(status_code=404, detail="run not found")
         return out
     if cid:
-        turns = await settle_points_for_conversation(session, principal, cid)
-        return {"turns": turns, "wallet": False}
+        turns = await settle_tokens_for_conversation(session, principal, cid)
+        return {"turns": turns}
     raise HTTPException(status_code=400, detail="run_id or conversation_id required")
 
 
@@ -789,7 +816,7 @@ async def usage_export(
     session: AsyncSession = Depends(get_session),
     _: bool = Depends(require_service_token),
 ) -> dict:
-    """edu-core pull. Pico meters; edu rates. No price fields."""
+    """edu-core pull. Provider token counts with no price fields."""
     from app.usage_ledger import export_usage_events
 
     return await export_usage_events(
@@ -1783,7 +1810,6 @@ async def create_task(
 ) -> dict:
     if not body.prompt.strip():
         raise HTTPException(status_code=400, detail="prompt required")
-    from app.points_meter import quote_millipoints_from_input_len
     from app.usage_ledger import enforce_allowance
 
     task_id = str(body.task_id) if body.task_id else None
@@ -1791,9 +1817,7 @@ async def create_task(
     made = await task_create.kept_task(session, principal, task_id) if task_id else None
     if made is None:
         # #1042: same allowance gate as chat; only at turn start.
-        await enforce_allowance(
-            session, principal, quote_milli=quote_millipoints_from_input_len(len(body.prompt))
-        )
+        await enforce_allowance(session, principal)
         made = await task_create.create_task(
             session,
             principal,
@@ -2449,13 +2473,31 @@ async def retry_run(
     source_run = await run_service.get_run_for_principal(session, run_id, principal)
     if not source_run:
         raise HTTPException(status_code=404, detail="run not found")
-    try:
-        retry = await run_service.retry_failed_run(session, source_run)
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except RuntimeError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await run_service.start_run_background(retry.id, principal)
+    from app.usage_ledger import enforce_allowance
+
+    async def existing_retry() -> RunRow | None:
+        requested = await session.scalar(
+            select(EventRow.payload_json)
+            .where(EventRow.run_id == run_id, EventRow.type == "run.retry_requested")
+            .order_by(EventRow.seq.desc()).limit(1)
+        )
+        if requested is None:
+            return None
+        return await session.get(RunRow, json.loads(requested)["retry_run_id"])
+
+    retry = await existing_retry()
+    if retry is None:
+        # A proxy may wait on the school. Keep that wait outside the SQLite write lock.
+        await enforce_allowance(session, principal)
+        await lock_sqlite_writer(session)
+        await session.refresh(source_run, with_for_update=True)
+        retry = await existing_retry()
+    if retry is None:
+        try:
+            retry = await run_service.retry_failed_run(session, source_run)
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        await run_service.start_run_background(retry.id, principal)
     return {
         "run": _run_dict(retry, seen_cutoff=await get_runs_seen_at_cutoff(session)),
         "retried_from_run_id": source_run.id,

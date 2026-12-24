@@ -172,6 +172,9 @@ up() {
   api_env
   # The test page ships with this script (the stack's <src> may predate it).
   cp "$HERE/testdata/pico-ruler/www/"* "$D/www/"
+  # The isolated proxy needs a school allowance endpoint on the existing fixture server.
+  mkdir -p "$D/www/api/v1/pico/membership"
+  printf '%s\n' '{"allowance_tokens_today":null}' > "$D/www/api/v1/pico/membership/allowance"
   # Containers run as uid 65532; this host's umask (027) would hide the source.
   chmod -R a+rX "$D/src" "$D/pi_runner" "$D/www"
   ws_image
@@ -219,7 +222,8 @@ up() {
   docker run -d --name "ruler-$name-api" --network host --memory 2g --cpus 1 --env-file "$D/api.env" \
     -e PICO_DATABASE_URL=sqlite+aiosqlite:///./data/pico.db -e PICO_SANDBOX_URL="http://127.0.0.1:$SB" \
     -e PICO_OFFICE_URL=unix:///run/pico-office/office.sock -e PICO_RUNNER_URL="http://127.0.0.1:$CTL" \
-    -e PICO_RUNNER_PROXY_URL="http://$RELAY_IP:$PX" -e PICO_HOOK_SERVICE_TOKEN= -e PICO_EDU_BASE_URL= \
+    -e PICO_RUNNER_PROXY_URL="http://$RELAY_IP:$PX" -e PICO_HOOK_SERVICE_TOKEN= -e PICO_EDU_BASE_URL="http://127.0.0.1:$PAGE" \
+    -e PICO_EDU_ISS=ruler -e PICO_EDU_JWT_SECRET="$(openssl rand -hex 32)" \
     -e PICO_EDU_SERVICE_TOKEN= -e PICO_EDU_HANDOFF_ENABLED=0 -e PICO_API_PORT="$API" \
     -e PICO_API_BACKEND_PORT="$API" -e PICO_MEILI_URL= \
     -e MEILI_MASTER_KEY= -e PICO_SANDBOX_DISK=/var/lib/pico/teacher-disks -e PICO_GIT_SHA="ruler-$name" \

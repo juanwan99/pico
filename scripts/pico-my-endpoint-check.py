@@ -3,17 +3,10 @@
 
 四步，各自 ✅/❌，任何一步 ❌ 整体 exit 1（卡面原文）：
 
-  ① PUT 真 key → POST /test ok → 一轮对话 → 这一行用量：llm 积分 0、记了
-     token、bill_to=personal。
-  ② 一轮用到联网搜索的对话 → search 那一行仍照扣（> 0 分），不受①的 0 分
-     规则影响（按次功能不是「模型」，见 model_endpoint.personal_provider_config_for
-     的文档字符串）。
-  ③ PUT 一个坏 key（真 base_url，假密钥）→ 对话回复含「你的接口出错了」，
-     且这一轮没有在学校模型上新记一笔 llm 用量（出错不兜底：不准偷偷换
-     回学校模型继续扣分）。
-  ④ DELETE 这个接口 → 下一轮用回学校模型，llm 又照扣（> 0 分）——证明①③
-     的 0 分 / 拒绝不是「以后永远不扣」，只是这一份接口没配好/是老师自己
-     的接口。
+  ① 使用自己的接口，对账 llm 的 token 和 bill_to=personal。
+  ② 联网搜索单独记一笔用量。
+  ③ 错误密钥不能转用学校模型。
+  ④ 删除个人接口后，学校模型的用量照常记录。
 
 用法（相对 repo 根；在能连到一个正在跑的 pico-api 的地方跑，容器里或本机
 都行）::
@@ -36,15 +29,7 @@ pico#1331 不变），生产验收要换一个真正发给这个 membership 的�
 
 ② 依赖这次部署已经配好联网检索的上游 key（``TAVILY_API_KEY`` /
 ``ZHIPU_API_KEY``，见 ``pico_orchestrator.web_tools``）；没配时搜索会
-「honest miss」、这一行按设计不扣分（见 ``cost_micro_yuan``：``ok=False``
-从不计价），不是走「我的接口」的坏——这一步会报 ⚠️ 跳过（不计入
-exit 1），把原因印出来，不装作验收过了。
-
-``--pico-db`` 给一个本机 sqlite 路径时，额外复核①那一行的 token 列不是
-NULL（teacher 面的 ``/v1/usage/events`` 故意不吐 token 细节，#1331 对老师
-隐身模型切换的一部分），以及原来就有的表结构 / 密钥密文形态 / 出错文案
-静态检查；这几段只是锦上添花（卡面「只当额外行」），不影响①②③④的判定，
-没给 ``--pico-db`` 时直接跳过、照样可以 exit 0。
+没有新用量行，这一步会提示跳过。提供 ``--pico-db`` 可同时核对原始记录与密钥存储。
 
 结束时（无论①②③④成功还是失败）都会 DELETE 掉这次建的接口行，不留现场。
 """
@@ -170,7 +155,7 @@ def _wait_for_new_row(
 # ---------------------------------------------------------------------------
 
 
-def step1_personal_zero_points(
+def step1_personal_usage(
     api: Api,
     *,
     endpoint_base_url: str,
@@ -201,13 +186,10 @@ def step1_personal_zero_points(
     extra = row.get("extra") or {}
     if str(extra.get("bill_to") or "").strip().lower() != "personal":
         raise CheckFailed(f"new llm row bill_to != personal: {extra!r}")
-    points = str(row.get("points"))
-    if points not in ("0.000", "0", "0.00"):
-        raise CheckFailed(f"new llm row points != 0: {points!r}")
-    return {"ok": True, "event_id": row["id"], "points": points, "bill_to": extra.get("bill_to")}
+    return {"ok": True, "event_id": row["id"], "total_tokens": row["total_tokens"], "bill_to": "personal"}
 
 
-def step2_search_still_charged(
+def step2_search_usage(
     api: Api, *, product_model: str, chat_timeout_s: float
 ) -> dict[str, Any]:
     before = _newest_id(api.usage_events(kind="search", limit=1))
@@ -229,14 +211,9 @@ def step2_search_still_charged(
                 "不是「我的接口」本身的问题，无法在这个环境里判定②"
             ),
         }
-    points = str(row.get("points"))
-    try:
-        charged = float(points) > 0
-    except (TypeError, ValueError):
-        charged = False
-    if not charged:
-        raise CheckFailed(f"new search row is not charged (points={points!r}): honest-miss or unpriced")
-    return {"ok": True, "event_id": row["id"], "points": points}
+    if row["extra"]["bill_to"] == "personal":
+        raise CheckFailed("search tagged as personal endpoint usage")
+    return {"ok": True, "event_id": row["id"], "total_tokens": row["total_tokens"]}
 
 
 def step3_bad_key_refuses_no_fallback(
@@ -274,9 +251,6 @@ def step3_bad_key_refuses_no_fallback(
                 f"(bill_to={bill_to!r}) — looks like a silent fallback to the "
                 f"school model: {row!r}"
             )
-        points = str(row.get("points"))
-        if points not in ("0.000", "0", "0.00", "None"):
-            raise CheckFailed(f"bad-key turn's personal-tagged row is non-zero: {row!r}")
     return {"ok": True, "status_code": chat_resp.status_code, "row_after": row}
 
 
@@ -300,14 +274,7 @@ def step4_delete_restores_school_model(
     extra = row.get("extra") or {}
     if str(extra.get("bill_to") or "").strip().lower() == "personal":
         raise CheckFailed(f"row after DELETE still billed personal: {extra!r}")
-    points = str(row.get("points"))
-    try:
-        charged = float(points) > 0
-    except (TypeError, ValueError):
-        charged = False
-    if not charged:
-        raise CheckFailed(f"school-model row after DELETE is not charged (points={points!r})")
-    return {"ok": True, "event_id": row["id"], "points": points}
+    return {"ok": True, "event_id": row["id"], "total_tokens": row["total_tokens"]}
 
 
 # ---------------------------------------------------------------------------
@@ -368,9 +335,7 @@ def check_key_hygiene(db: Path) -> dict[str, Any]:
 
 
 def check_event_tokens_recorded(db: Path, event_id: str | None) -> dict[str, Any]:
-    """Teacher-facing /v1/usage/events hides token columns on purpose (#1331);
-    confirm 「tokens recorded」 straight from the table this co-located DB
-    holds, for the exact row ① just made."""
+    """Check the database row from step 1."""
     if event_id is None:
         return {"ok": None, "skipped": True, "reason": "no event id from step 1 (it already failed)"}
     if not db.is_file():
@@ -385,7 +350,7 @@ def check_event_tokens_recorded(db: Path, event_id: str | None) -> dict[str, Any
     if row is None:
         return {"ok": False, "reason": f"event {event_id} not found in {db}"}
     pt, ct, tt, unknown = row
-    recorded = not bool(unknown) and (pt is not None or ct is not None or tt is not None)
+    recorded = bool(unknown) == (pt is None and ct is None and tt is None)
     return {
         "ok": recorded,
         "prompt_tokens": pt,
@@ -470,7 +435,7 @@ def main(argv: list[str] | None = None) -> int:
     event1_id: str | None = None
     try:
         try:
-            r1 = step1_personal_zero_points(
+            r1 = step1_personal_usage(
                 api,
                 endpoint_base_url=args.endpoint_base_url,
                 endpoint_model=args.endpoint_model,
@@ -481,13 +446,13 @@ def main(argv: list[str] | None = None) -> int:
             event1_id = r1.get("event_id")
         except CheckFailed as exc:
             r1 = {"ok": False, "reason": str(exc)}
-        sections["① PUT 真 key → test ok → 一轮 → llm 0 分/记 token/bill_to=personal"] = r1
+        sections["① PUT 真 key → test ok → 一轮 → llm 记 token/bill_to=personal"] = r1
 
         try:
-            r2 = step2_search_still_charged(api, product_model=args.product_model, chat_timeout_s=args.chat_timeout_s)
+            r2 = step2_search_usage(api, product_model=args.product_model, chat_timeout_s=args.chat_timeout_s)
         except CheckFailed as exc:
             r2 = {"ok": False, "reason": str(exc)}
-        sections["② 联网搜索那一行仍照扣"] = r2
+        sections["② 联网搜索单独记账"] = r2
 
         try:
             r3 = step3_bad_key_refuses_no_fallback(
@@ -506,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
             r4 = step4_delete_restores_school_model(api, product_model=args.product_model, chat_timeout_s=args.chat_timeout_s)
         except CheckFailed as exc:
             r4 = {"ok": False, "reason": str(exc)}
-        sections["④ DELETE 后用回学校模型，llm 又照扣"] = r4
+        sections["④ DELETE 后用回学校模型，llm 照实记 token"] = r4
     finally:
         # Clean up no matter what happened above — never leave the test row.
         try:

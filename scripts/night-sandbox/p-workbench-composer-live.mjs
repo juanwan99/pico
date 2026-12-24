@@ -98,7 +98,7 @@ async function runningButtons(page, base, statusFor, capture, row) {
   const query = '?conversation_id=' + conversationId;
   await page.route(base + '/api/pico/v1/tasks' + query, reply({ tasks: [] }));
   await page.route(base + '/api/pico/v1/artifacts' + query, reply({ artifacts: [] }));
-  await page.route(base + '/api/pico/v1/usage/points' + query, reply({ turns: [] }));
+  await page.route(base + '/api/pico/v1/usage/tokens' + query, reply({ turns: [] }));
   await page.route(base + '/api/agents/chat/status/' + conversationId, reply({ active: true, streamId: conversationId }));
   const stream = base + '/api/agents/chat/stream/' + conversationId + '?resume=true';
   await page.route(stream, () => {}); // Navigation cancels the pending GET.

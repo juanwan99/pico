@@ -67,13 +67,10 @@ class RunCaps:
     # edu lesson-prep rail (edu-core#5685): a sidebar turn that does get the box,
     # with no Pico hands. Keeps thinking; the workbench hint does not apply.
     sidebar_box: bool = False
-    # Per-run spend cap in millipoints (#1104 IN3). 0 = off. Priced by
-    # ``millipoints_for_usage(usage, model)`` which pico-api supplies from its
-    # rate card; the orchestrator never carries prices itself. Hitting the cap
-    # is a teacher-facing pause like the wall clock, not an error.
-    max_millipoints: int = 0
-    millipoints_for_usage: Callable[[dict[str, Any], str], int | None] | None = None
-    tool_millipoints_for_run: Callable[[Any, str], Awaitable[int | None]] | None = None
+    # Usage before this API owner resumed the run. Step events stay per segment.
+    previous_usage: dict[str, Any] | None = None
+    max_total_tokens: int = 0
+    tool_tokens_for_run: Callable[[Any, str], Awaitable[int | None]] | None = None
     # Restart resume (#1133): epoch seconds the run first started. >0 = files the
     # workspace wrote since then are this run's, though an earlier box wrote them.
     outputs_since: float = 0.0

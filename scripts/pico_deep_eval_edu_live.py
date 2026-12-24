@@ -4,7 +4,6 @@ import os
 import shlex
 import subprocess
 import time
-from decimal import Decimal
 
 import httpx
 from pico_deep_eval_edu import (
@@ -36,47 +35,25 @@ def _invoke(args, payload, run, *, deadline=None):
     if not isinstance(body, dict): raise ValueError('adapter must return a JSON object')  # noqa: TRY004 — external JSON protocol
     return body
 
-def _amount(value):
-    if not isinstance(value, str): raise ValueError('points must be a decimal string')  # noqa: TRY004 — external JSON protocol
-    try: number = Decimal(value)
-    except ArithmeticError: raise ValueError('invalid decimal points') from None
-    if not number.is_finite(): raise ValueError('invalid decimal points')
-    return number
-
 def _events(body):
     events = body.get('events')
     if not isinstance(events, list): raise ValueError('probe missing usage events')  # noqa: TRY004 — external JSON protocol
     seen = set()
     for event in events:
-        if (not isinstance(event, dict) or not isinstance(event.get('id'), str) or not event['id'] or 'points' not in event
+        if (not isinstance(event, dict) or not isinstance(event.get('id'), str) or not event['id'] or 'total_tokens' not in event
                 or not isinstance(event.get('kind', 'llm'), str) or not event.get('kind', 'llm') or type(event.get('tokens_unknown')) is not bool
                 or type(event.get('estimated')) is not bool):
             raise ValueError('probe missing raw event fields')
         if event['id'] in seen: raise ValueError('duplicate usage event id')
         seen.add(event['id'])
-        if event['points'] is not None: _amount(event['points'])
+        if event['total_tokens'] is not None and _raw_amount(event['total_tokens']) is None:
+            raise ValueError('invalid token count')
     return events
 
-def _is_free_sandbox(event):
-    return event.get('kind') == 'sandbox' and event['points'] is None
-
-
 def _unknown(events):
-    return any(
-        e['estimated']
-        or (
-            not _is_free_sandbox(e)
-            and (
-                e['points'] is None
-                or (
-                    e['tokens_unknown']
-                    and e.get('kind', 'llm') not in {'search', 'api', 'image'}
-                    and (e.get('kind') == 'sandbox' or _amount(e['points']) != 0)
-                )
-            )
-        )
-        for e in events
-    )
+    return any(e['estimated'] or (e['tokens_unknown'] and e['total_tokens'] is not None)
+               for e in events)
+
 
 class _DrillClient:
     def __init__(self, edu_config, *, pico_probe_cmd=None, http_client=None, subprocess_run=subprocess.run, sleep_fn=time.sleep,
@@ -151,25 +128,18 @@ class LiveEduLedgerClient(_DrillClient):
 
     def _pico_billing(self, run_id, status, deadline):
         while True:
-            bill = self._json('/v1/usage/points', params={'run_id': run_id}, deadline=deadline); events = _events(self.probe('usage_events', run_id=run_id, deadline=deadline))
+            bill = self._json('/v1/usage/tokens', params={'run_id': run_id}, deadline=deadline); events = _events(self.probe('usage_events', run_id=run_id, deadline=deadline))
             self.raw_events[run_id] = events; ids = [e['id'] for e in events]
-            result = {'points': None, 'tokens_unknown': True, 'pico_event_ids': ids}; known = not _unknown(events)
-            total = sum(
-                (Decimal(0) if _is_free_sandbox(e) else _amount(e['points']) for e in events),
-                Decimal(0),
-            ) if known else None
-            # /v1/usage/points only tells us whether settlement finished (#1662);
-            # the raw usage_events are the only authoritative total.
-            if (events and known and (status == 'failed' or (
-                    bill.get('phase') == 'settled' and bill.get('points') is not None))):
-                result.update(points=str(total), tokens_unknown=False); break
+            result = {'total_tokens': None, 'tokens_unknown': True, 'pico_event_ids': ids}; known = not _unknown(events)
+            if events and known and bill.get('phase') == 'settled':
+                counts = [int(e['total_tokens']) for e in events if e['total_tokens'] is not None]
+                if counts:
+                    result.update(total_tokens=str(sum(counts)), tokens_unknown=False)
+                break
             if not self._poll(deadline) or time.monotonic() >= deadline:
-                if (not events and status in STOPPED - {'failed'}
-                        and bill.get('phase') == 'pending' and bill.get('points') is None):
-                    result.update(points='0', tokens_unknown=False)
                 break
         result['pico_events'] = events
-        self.billing[run_id] = {'points': result['points'], 'status': status}
+        self.billing[run_id] = {'total_tokens': result['total_tokens'], 'status': status}
         return result
 
     def edu_ledger(self, run_id, *, status=''):
@@ -181,8 +151,8 @@ class LiveEduLedgerClient(_DrillClient):
             self.raw_events[run_id] = _events(self.probe('usage_events', run_id=run_id, deadline=deadline))
         events = self.raw_events[run_id]
         bill = self.billing.get(run_id, {})
-        if _unknown(events) or (not events and bill.get('points') != '0'):
-            return {'points': None, 'tokens_unknown': True}
+        if _unknown(events):
+            return {'total_tokens': None, 'tokens_unknown': True}
 
         current_rows = None
         refreshed = {}
@@ -194,29 +164,29 @@ class LiveEduLedgerClient(_DrillClient):
                 rows = response.get('rows')
                 if not isinstance(rows, list) or any(
                         not isinstance(r, dict) or not isinstance(r.get('pico_event_id'), str)
-                        or 'points' not in r for r in rows):
+                        or 'total_tokens' not in r for r in rows):
                     raise ValueError('ledger missing row fields')
                 current_rows = [
-                    {'pico_event_id': r['pico_event_id'], 'points': r['points']} for r in rows
+                    {'pico_event_id': r['pico_event_id'], 'total_tokens': r['total_tokens']} for r in rows
                 ]
                 self.raw_rows[run_id] = current_rows
-                debits = {r['pico_event_id']: r['points'] for r in current_rows}
+                debits = {r['pico_event_id']: r['total_tokens'] for r in current_rows}
                 if len(debits) != len(current_rows):
                     # Further releases cannot undo a duplicate. Reconcile the original rows.
-                    return {**refreshed, 'points': None, 'tokens_unknown': True,
+                    return {**refreshed, 'total_tokens': None, 'tokens_unknown': True,
                             'edu_rows': current_rows}
                 # The ledger only sees the IDs we sent. Check for releases during
                 # the query before accepting even a complete (or empty) result.
                 latest = _events(self.probe('usage_events', run_id=run_id, deadline=deadline))
                 if {e['id'] for e in latest} != set(ids):
-                    refreshed = {'pico_events': latest, 'pico_points': 'unknown'}
+                    refreshed = {'pico_events': latest, 'pico_tokens': 'unknown'}
                     pico = self._pico_billing(run_id, bill.get('status', status), deadline)
                     events = pico['pico_events']
-                    refreshed = {'pico_events': events, 'pico_points': pico['points']}
+                    refreshed = {'pico_events': events, 'pico_tokens': pico['total_tokens']}
                     if pico['tokens_unknown']:
                         break
                 elif (total := self._debit_total(events, debits)) is not None:
-                    return {**refreshed, 'points': str(total), 'tokens_unknown': False}
+                    return {**refreshed, 'total_tokens': str(total), 'tokens_unknown': False}
             except (TimeoutError, RuntimeError, ValueError) as exc:
                 if current_rows is None:
                     raise
@@ -226,28 +196,24 @@ class LiveEduLedgerClient(_DrillClient):
             if not self._poll(deadline) or time.monotonic() >= deadline:
                 break
         if refreshed:
-            return {**refreshed, 'points': 'unchecked', 'reason': '新增用量后等待扣款超时',
+            return {**refreshed, 'total_tokens': 'unchecked', 'reason': '新增用量后等待学校同步超时',
                     'edu_rows': current_rows}
-        return {'points': None, 'tokens_unknown': True, 'edu_rows': current_rows}
+        return {'total_tokens': None, 'tokens_unknown': True, 'edu_rows': current_rows}
 
     @staticmethod
     def _debit_total(events, debits):
-        free_sandbox_ids = {e['id'] for e in events if _is_free_sandbox(e)}
-        required = {
-            e['id'] for e in events
-            if e['id'] not in free_sandbox_ids and _amount(e['points']) > 0
-        }
-        if not required <= debits.keys() <= {e['id'] for e in events}:
+        if not events or debits.keys() != {e['id'] for e in events}:
             return None
-        total = Decimal(0)
-        for event_id, points in debits.items():
-            if points is None and event_id in free_sandbox_ids:
+        counts = []
+        for event in events:
+            value = debits[event['id']]
+            if value is None and event['total_tokens'] is None:
                 continue
-            amount = _raw_amount(points)
+            amount = _raw_amount(value)
             if amount is None:
                 return None
-            total += amount
-        return total
+            counts.append(amount)
+        return sum(counts) if counts else None
 
     def run_events(self, run_id):
         deadline = min(time.monotonic() + self.grace_s, self.release_by)
