@@ -614,13 +614,15 @@ def direct_error(exc: Exception) -> str:
     return str(exc)
 
 
-# Thinking-off calls answer within seconds; a stall before the first byte is a
+# Most thinking-off calls answer within seconds; a stall before the first byte is a
 # hung upstream, not a long think (#1195: a 385-token call sat 114 s on a 3600 s
 # read timeout). Thinking-on keeps the long read timeout (GPT can think 10 min).
 # Resending (429 / 5xx, next model) is handled in stream_chat, under
 # one budget (pico#1271): nothing here retries in place.
 FIRST_BYTE_TIMEOUT_S = 60.0
 SCORE_FIRST_BYTE_TIMEOUT_S = 120.0
+# Discounted handwriting reads can queue for minutes within edu's 240 s window.
+TRANSCRIBE_FIRST_BYTE_TIMEOUT_S = 200.0
 
 
 _CLIENTS: dict[tuple[int, str, str], AsyncOpenAI] = {}
@@ -1034,9 +1036,14 @@ async def stream_chat(
         finally:
             release()
 
-    first_byte_s = (
-        SCORE_FIRST_BYTE_TIMEOUT_S if score_lane else FIRST_BYTE_TIMEOUT_S
-    ) if effective_thinking is False else None
+    first_byte_s = None
+    if effective_thinking is False:
+        if transcribe_lane:
+            first_byte_s = TRANSCRIBE_FIRST_BYTE_TIMEOUT_S
+        elif score_lane:
+            first_byte_s = SCORE_FIRST_BYTE_TIMEOUT_S
+        else:
+            first_byte_s = FIRST_BYTE_TIMEOUT_S
 
     async def _first_byte_guard(provider: ProviderConfig, mid: str) -> AsyncIterator[str]:
         yielded = False
@@ -1156,6 +1163,10 @@ async def stream_chat(
             cause = exc.__cause__
             # Plain-text SDK errors need not include the HTTP status in their message.
             status = upstream.status_of(exc)
+            if transcribe_lane and (isinstance(cause, TimeoutError) or status in (504, 524)):
+                # Resending starts the queue over. Let edu reschedule this read (#2051).
+                retry[id(exc)] = False
+                raise
             auth_or_missing = status in (401, 404)
             # Only a failure before the first piece can change providers. Keep
             # the remaining attempts on the backup, under the same race budget.
