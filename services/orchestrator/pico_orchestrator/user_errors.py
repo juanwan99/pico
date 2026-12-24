@@ -294,7 +294,13 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
     # A missing channel can itself be a 503. It is distinct from a busy channel.
     if is_channel_dead(text) or text.startswith("模型不可用："):
         return _MODEL_OFFLINE_TEXT
-    if re.search(r"\b503\b", low):
+    # A tool can report the target website's 503. Only model failures mean Pico is busy.
+    if re.search(r"\b503\b", low) and (
+        (entry is not None and entry.owner == OWNER_MODEL)
+        or "new_api_error" in low
+        or "openai api error (503)" in low
+        or "error code: 503" in low
+    ):
         return _MODEL_BUSY_TEXT
     if "rate limit" in low or re.search(r"\b429\b", low) or c in ("rate_limit", "concurrency_limit"):
         if c == "concurrency_limit" or "concurrency" in low:
@@ -309,7 +315,8 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         return "这会儿用的人多，请稍后再问，不要连点；不是你的问题写错。"
     # New API can report bad_response_status_code before any reply has started.
     if (
-        "do_request_failed" in low
+        "proxy.upstream_unreachable" in low
+        or "do_request_failed" in low
         or "do request failed" in low
         or "new_api_error" in low
         or "upstream error" in low

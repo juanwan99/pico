@@ -341,6 +341,22 @@ async def test_pi_waiting_for_a_key_slot_does_not_stall(monkeypatch: pytest.Monk
 
 
 @pytest.mark.asyncio
+async def test_proxy_unreachable_tells_the_teacher_ai_is_offline(monkeypatch) -> None:
+    from pico_orchestrator.user_errors import user_message_for_error
+
+    async def unreachable(_req, _n):
+        raise httpx.ConnectError("connection refused")
+
+    _upstream(monkeypatch, unreachable)
+    status, body = await _proxy_step("run-unreachable")
+    assert status == 502
+    raw = f"{status}: {body.decode()}"
+    assert user_message_for_error(raw, code="true_pi.assistant_error") == (
+        "AI 暂时连不上，请过一会儿再发一次。不是你的问题写错。"
+    )
+
+
+@pytest.mark.asyncio
 async def test_proxy_503_three_per_step_and_the_run_pool_runs_dry(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

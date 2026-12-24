@@ -241,8 +241,16 @@ def test_model_unreachable(raw):
     assert user_message_for_error(raw) == OUTAGE
 
 
+def test_web_fetch_503_keeps_the_generic_retry_message():
+    raw = "页面返回 HTTP 503，无法读取正文。"
+    assert user_message_for_error(raw, code="web.fetch_failed") == (
+        "这次没完成，请再发一次。不是你的问题写错。"
+    )
+
+
 @pytest.mark.parametrize("raw,expected", [
     ('429: {"type":"new_api_error","code":"rate_limit_exceeded"}', "请求太频繁了"),
+    ("HTTP 503", "Pico 这会儿忙"),
     (
         (
             '503: {"message":"upstream 503: service unavailable","type":"new_api_error",'
