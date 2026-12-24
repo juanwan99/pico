@@ -1202,16 +1202,11 @@ async def _finalize_run(
                 commit=False,
             )
 
-        usage = _json_dict(run.token_usage_json)
-        from pico_orchestrator.delivery_policy import DELIVERY_BASIS_KEY
-
         from app.run_resume import SPEC_KEY
 
+        usage = _json_dict(run.token_usage_json)
+        # Only the resume spec expires. Later turns still need the teacher's original input.
         removed_spec = usage.pop(SPEC_KEY, None) is not None
-        removed_basis = usage.pop(DELIVERY_BASIS_KEY, None) is not None
-        if (removed_spec or removed_basis) and not token_usage:
-            # Terminal: nothing left to resume (#1133).
-            run.token_usage_json = json.dumps(usage, ensure_ascii=False)
         if token_usage:
             snapshot = usage.get("skill_snapshot")
             usage.update({k: v for k, v in token_usage.items() if k != "skill_snapshot"})
@@ -1232,6 +1227,7 @@ async def _finalize_run(
                     usage.pop(key, None)
             if isinstance(snapshot, dict):
                 usage["skill_snapshot"] = snapshot
+        if removed_spec or token_usage:
             run.token_usage_json = json.dumps(usage, ensure_ascii=False)
         skill_snapshot = usage.get("skill_snapshot")
         if isinstance(skill_snapshot, dict) and status == "succeeded":

@@ -30,6 +30,7 @@ from pico_orchestrator.delivery_policy import (
     extract_file_artifacts,
     first_delivery_model,
     has_self_check_resume,
+    legacy_teacher_prompt,
     named_output_parts,
     named_outputs,
     turn_input_files,
@@ -1168,7 +1169,10 @@ async def _run_true_pi_once(
                             )
                             if isinstance(usage_blob, dict):
                                 usage_blob[DELIVERY_BASIS_KEY] = {
-                                    "teacher_prompt": asked,
+                                    "teacher_prompt": (
+                                        legacy_teacher_prompt(asked)
+                                        if teacher_prompt is None else asked
+                                    ),
                                     "input_files": sorted(extra_input_files),
                                 }
                                 run_row.token_usage_json = json.dumps(

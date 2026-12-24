@@ -17,8 +17,8 @@ from test_finalize_delivery_semantics import _boot_db
 from test_sandbox_ai_hands import P, _gw, hands_runtime, http_sidecar  # noqa: F401
 
 PASSWORD = 'k7"Pw9'
-ASK = f"登录练习站，账号 zhang，密码 {PASSWORD}，再把第 7 行填好"
-CLEAN = "登录练习站，账号 zhang，密码 ***，再把第 7 行填好"
+ASK = f"登录 https://example.com/，账号 zhang，密码 {PASSWORD}，再把第 7 行填好"
+CLEAN = "登录 https://example.com/，账号 zhang，密码 ***，再把第 7 行填好"
 OWNER = P("school-a", "member-a", ["ai:run"])
 
 
@@ -27,6 +27,7 @@ async def ledger(tmp_path, monkeypatch):
     """Turn 1 gave the password, turn 2 is running; two more turns are not this conversation."""
     from app import ask_mask
     from app.db import EventRow, RunRow, TaskRow
+    from app.openai_compat import _finalize_run
 
     monkeypatch.setattr(ask_mask, "_typed", {})
     monkeypatch.setattr(ask_mask, "_chats", {})
@@ -75,6 +76,9 @@ async def ledger(tmp_path, monkeypatch):
             )
         await session.commit()
 
+    monkeypatch.setattr("app.edu_auto_land.schedule_auto_land", lambda _: None)
+    await _finalize_run("r-one", status="succeeded", final_text="已收到")
+
     async def stored():
         async with factory() as session:
             rows = await session.execute(select(RunRow, TaskRow).join(TaskRow))
@@ -85,7 +89,9 @@ async def ledger(tmp_path, monkeypatch):
             events = {(e.run_id, e.type): e.payload for e in await session.scalars(select(EventRow))}
             return asks, events
 
-    token = bind_usage_context(school_id="school-a", membership_id="member-a", run_id="r-two")
+    token = bind_usage_context(
+        school_id="school-a", membership_id="member-a", run_id="r-two", conversation_id="conv"
+    )
     yield SimpleNamespace(stored=stored, path=tmp_path / "ask-mask.db")
     reset_usage_context(token)
 

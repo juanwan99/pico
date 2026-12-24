@@ -45,8 +45,11 @@ _URL = re.compile(
     r"(?:https?://|www\.)" + _URL_CHARS + r"+|" + _BARE_HOST + "/" + _URL_CHARS + r"*",
     re.IGNORECASE,
 )
+# A new scheme starts another address. Only paired parentheses belong to the path.
+_TEACHER_CHAR = rf"(?:(?!https?://){_URL_CHARS})"
+_TEACHER_PART = rf"(?:{_TEACHER_CHAR}|\({_TEACHER_CHAR}*\))"
 _TEACHER_URL = re.compile(
-    r"https?://" + _URL_CHARS + r"+|" + _BARE_HOST + r"(?::\d+)?(?:[/?#]" + _URL_CHARS + r"*)?",
+    rf"https?://{_TEACHER_PART}+|{_BARE_HOST}(?::\d+)?(?:[/?#]{_TEACHER_PART}*)?",
     re.IGNORECASE,
 )
 _EXTENSION = r"\.(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]+"
@@ -212,11 +215,33 @@ def _teacher_input(text: str, existing_files: Collection[str]) -> tuple[str, set
     return "\n".join(teacher_lines), existing
 
 
+def legacy_teacher_prompt(prompt: str) -> str:
+    from app.edu_files import PAPERCLIP_HINT, PAPERCLIP_HINT_PASSED, PAPERCLIP_HINT_UNREAD
+    from app.edu_school import NAMED_HINT
+
+    # _last_user_prompt serializes the other roles when there was no teacher text.
+    if re.search(r"(?:^|\n\n)(?:system|assistant|developer|tool): ", prompt):
+        return ""
+    headers = (NAMED_HINT, PAPERCLIP_HINT, PAPERCLIP_HINT_PASSED, PAPERCLIP_HINT_UNREAD)
+    if not prompt.startswith(headers):
+        return prompt
+
+    # Both injectors prepend free-form excerpts followed by a blank line. Only
+    # the last paragraph is certainly past them. Exclude inline attachments
+    # before slicing so a paragraph inside a file cannot stand on its own.
+    prefix, sep, _ = prompt.rpartition("\n\n")
+    if not sep:
+        return ""
+    first_line = len((prefix + sep).splitlines())
+    text, _ = _teacher_input(prompt, ())
+    return "\n".join(text.splitlines()[first_line:])
+
+
 def teacher_urls(prompt: str, files: Collection[str] = ()) -> Iterator[str]:
     text, _ = _teacher_input(prompt, files)
     for match in _TEACHER_URL.finditer(text):
         if _drop_web_address(match) == " ":
-            url = match.group()
+            url = match.group().rstrip(".,;:!?")
             yield url if url.lower().startswith(("http://", "https://")) else "https://" + url
 
 

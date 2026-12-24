@@ -609,6 +609,9 @@ async def retry_failed_run(session: AsyncSession, source_run: RunRow) -> RunRow:
     if active.scalar_one_or_none() is not None:
         raise RuntimeError("task already has an active run")
 
+    from pico_orchestrator.delivery_policy import DELIVERY_BASIS_KEY, delivery_basis_of
+
+    basis = delivery_basis_of(source_run)
     retry_run = RunRow(
         id=new_id(),
         task_id=source_run.task_id,
@@ -617,7 +620,7 @@ async def retry_failed_run(session: AsyncSession, source_run: RunRow) -> RunRow:
         model="",
         token_usage_json=_merge_token_usage(
             None,
-            None,
+            {DELIVERY_BASIS_KEY: basis} if basis is not None else None,
             _run_skill_snapshot(source_run),
         ),
     )

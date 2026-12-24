@@ -9,8 +9,11 @@ from collections.abc import Iterable, Iterator
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+import yaml
+
 from pico_orchestrator.delivery_policy import (
     delivery_basis_of,
+    legacy_teacher_prompt,
     teacher_urls,
     turn_input_files,
     turn_teacher_prompt,
@@ -22,7 +25,8 @@ from pico_orchestrator.web_guard import parse_public_http_url
 from pico_orchestrator.workbench_progress import _result_dict, tool_result_failed
 
 logger = logging.getLogger(__name__)
-_SNAPSHOT_LINK = re.compile(r"^ *- /url: (.+)$", re.MULTILINE)
+# Playwright emits plain or double-quoted YAML. A bounded snapshot can end mid-value.
+_SNAPSHOT_LINK = re.compile(r'^ *- /url: ("(?:[^"\\\n]|\\.)*"|[^"\n].*)$', re.MULTILINE)
 
 
 def page_link(base: str, href: str) -> str:
@@ -74,7 +78,7 @@ def _result_urls(name: str, result: dict[str, Any]) -> Iterator[str]:
         if isinstance(page, str) and page and result.get("kind", "browser") == "browser":
             yield page
             for href in _SNAPSHOT_LINK.findall(result.get("snapshot") or ""):
-                yield page_link(page, href)
+                yield page_link(page, yaml.safe_load(href) if href.startswith('"') else href)
         return
     else:
         return
@@ -103,14 +107,18 @@ async def _in_ledger(bind: UsageBind, target: Address) -> bool:
     )
     async with session_factory()() as session:
         rows = (await session.execute(runs)).all()
+        legacy_sidebar = {}
         for run in rows:
             basis = delivery_basis_of(run)
             if basis is not None:
                 urls = teacher_urls(basis["teacher_prompt"], basis["input_files"])
-            elif run.source == "mobile" or (
-                not bind.conversation_id and turn_teacher_prompt.get() is None
-            ):
+            elif run.source == "mobile":
                 urls = teacher_urls(run.prompt)
+            elif run.source == "sidebar":
+                legacy_sidebar[run.id] = run.prompt
+                continue
+            elif run.source is None and (bind.conversation_id or turn_teacher_prompt.get() is None):
+                urls = teacher_urls(legacy_teacher_prompt(run.prompt))
             else:
                 continue
             if _matches(target, urls):
@@ -127,7 +135,7 @@ async def _in_ledger(bind: UsageBind, target: Address) -> bool:
                         "ui.prompt.begin",
                         "ui.prompt.end",
                     )
-                ),
+                ) | ((EventRow.type == "message.final") & EventRow.run_id.in_(legacy_sidebar)),
             )
             .order_by(EventRow.run_id, EventRow.seq)
         )
@@ -135,6 +143,11 @@ async def _in_ledger(bind: UsageBind, target: Address) -> bool:
         for run_id, kind, raw in events:
             payload = json.loads(raw)
             name = payload.get("tool")
+            if kind == "message.final":
+                # Same display prompt as the sidebar conversation history.
+                if payload.get("prompt"):
+                    legacy_sidebar[run_id] = payload["prompt"]
+                continue
             if kind == "ui.prompt.begin":
                 options[run_id] = payload.get("options") or []
                 continue
@@ -156,6 +169,9 @@ async def _in_ledger(bind: UsageBind, target: Address) -> bool:
             else:
                 continue
             if _matches(target, urls):
+                return True
+        for prompt in legacy_sidebar.values():
+            if _matches(target, teacher_urls(legacy_teacher_prompt(prompt))):
                 return True
     return False
 
