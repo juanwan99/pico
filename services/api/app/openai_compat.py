@@ -23,7 +23,7 @@ from pico_orchestrator.edu_sidebar import (
 )
 from pico_orchestrator.gateway import ToolError as ChannelToolError
 from pico_orchestrator.grading_models import enter_grading
-from pico_orchestrator.provider import personal_provider_scope
+from pico_orchestrator.provider import ChannelClosed, direct_error, personal_provider_scope
 from pico_orchestrator.run_types import RunResult
 from pico_orchestrator.sse_keepalive import (
     SSE_COMMENT_KEEPALIVE,
@@ -42,6 +42,7 @@ from pico_orchestrator.user_errors import (
     user_message_for_error,
 )
 from pydantic import BaseModel
+from starlette.types import Send
 
 from app import json_only_replay
 from app.auth import (
@@ -1450,6 +1451,10 @@ async def _finalize_run(
     # Usage meter is best-effort and must never roll back the Run path.
     from app.usage_ledger import emit_llm_usage_after_run
 
+    # SQL round-trips plain text. Keep the tag only when this failure won the
+    # terminal update, so a stop or an earlier terminal result still wins.
+    if isinstance(error, ChannelClosed) and run.status == "failed":
+        run.error = error
     status, error = run.status, run.error
     failure = None
     if status != "succeeded":
@@ -1622,6 +1627,8 @@ def _failure_code(error: str | None, *, status: str, empty: bool = False) -> tup
         or "empty model response" in low
     ):
         return 502, "empty_output", True
+    if isinstance(error, ChannelClosed):
+        return 503, "channel_closed", True
     if any(mark in low for mark in _TIMEOUT_MARKS):
         return 504, "upstream_timeout", True
     if any(mark in low for mark in _OVERLOAD_MARKS):
@@ -1773,6 +1780,33 @@ async def _client_gone_first(
 
 def _sse_chunk(data: dict[str, Any]) -> str:
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+class _JsonOnlyStream(StreamingResponse):
+    """Wait for the first model outcome before committing the SSE HTTP status."""
+
+    first_status: int | None = None
+
+    async def stream_response(self, send: Send) -> None:
+        # The role and retry notices can precede a terminal 503. Prime inside
+        # Starlette's disconnect scope, on the same task that consumes the rest.
+        stream = self.body_iterator
+        prefix = []
+        async for frame in stream:
+            if frame != SSE_COMMENT_KEEPALIVE:
+                prefix.append(frame)
+            if self.first_status is not None:
+                self.status_code = self.first_status
+                break
+
+        async def frames():
+            for frame in prefix:
+                yield frame
+            async for frame in stream:
+                yield frame
+
+        self.body_iterator = frames()
+        await super().stream_response(send)
 
 
 @router.get("/v1/models")
@@ -2554,7 +2588,7 @@ async def chat_completions(
                     )
                     raise
                 except Exception as e:  # noqa: BLE001
-                    text, error = "", str(e)
+                    text, error = "", direct_error(e)
                 else:
                     error = None if text.strip() else _empty_output_error(
                         direct_finish.get("finish_reason"), direct_usage, effective_max_tokens
@@ -2822,6 +2856,8 @@ async def chat_completions(
                             yield SSE_COMMENT_KEEPALIVE
                             continue
                         if piece:
+                            if not parts and isinstance(response, _JsonOnlyStream):
+                                response.first_status = 200
                             parts.append(piece)
                             yield chunk({"content": piece})
                 text = "".join(parts)
@@ -2845,7 +2881,7 @@ async def chat_completions(
                 run = await _finalize_run(
                     run_id,
                     status="failed",
-                    error=str(e),
+                    error=direct_error(e),
                     task_id=task_id,
                     token_usage=stream_usage or None,
                     bill_to=_bill_to_for_turn(principal),
@@ -2864,6 +2900,9 @@ async def chat_completions(
                         )
                     )
             if run is not None and run.status == "failed":
+                if not parts and isinstance(response, _JsonOnlyStream):
+                    http, code, _ = _failure_code(run.error, status=run.status)
+                    response.first_status = http if code == "channel_closed" else 200
                 yield chunk(
                     {"content": f"【错误】{_failure_message(run.error)}"},
                     extra=_pico_error_extra(run.error, status=run.status),
@@ -3531,8 +3570,10 @@ async def chat_completions(
         )
         yield b"data: [DONE]\n\n"
 
-    return StreamingResponse(
+    response_cls = _JsonOnlyStream if json_only else StreamingResponse
+    response = response_cls(
         event_stream(),
         media_type="text/event-stream",
         headers=dict(SSE_STREAM_HEADERS),
     )
+    return response
