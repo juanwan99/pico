@@ -602,7 +602,8 @@ def pi_wire(
     the deep lane spawns --thinking high (pico#1320). DeepSeek (backup,
     edu-core#3509) rides chat/completions like Gemini.
     An explicit request none/off overrides those lane levels with --thinking off;
-    a level the request names is Gemini's level, as on the direct path (edu-core#11560).
+    a level the request names is Gemini's or DeepSeek's level, as on the direct path
+    (edu-core#11560, pico#1974).
     """
     from pico_orchestrator.provider import (
         is_deepseek_model,
@@ -624,7 +625,7 @@ def pi_wire(
     level = ("high" if thinking_on else "low") if (api or is_gemini_model(backend_model)) else ""
     if thinking_override is False:
         level = "off"
-    elif named_level and is_gemini_model(backend_model):
+    elif named_level and chat:
         level = named_level
     return api, level
 

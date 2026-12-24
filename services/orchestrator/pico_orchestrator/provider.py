@@ -458,6 +458,8 @@ def thinking_extra_body(
     A thinking request that names its level (``effort``) gets that level on Gemini:
     edu 细则生成 asks medium, sent as high it thought 15.7k of 16k and the JSON
     was cut; medium thinks ~6k and finishes (edu-core#5603).
+    DeepSeek gets the named level too (pico#1974): with none it thinks at its
+    default, high. It has low / high / max and runs medium as high.
     """
     policy = runtime_policy_for_model(model)
     if thinking is None:
@@ -465,15 +467,18 @@ def thinking_extra_body(
     backend = str(policy.get("backend_model") or model or "")
     # A backup on the wire is named as itself: deepseek-flash's lane policy still
     # names the Gemini primary as backend (edu-core#3509).
-    if is_deepseek_model(model):
-        return {"thinking": {"type": "enabled" if thinking else "disabled"}}
-    if is_gemini_model(backend) or is_gemini_model(model):
+    deepseek = is_deepseek_model(model)
+    level = str(effort or "").strip().lower()
+    named = thinking and level != "none" and level in _GEMINI_THINKING_LEVEL
+    if not deepseek and (is_gemini_model(backend) or is_gemini_model(model)):
         # pico#1320 (owner 10-16): fast lane thinks lightly, deep lane thinks hard.
-        level = str(effort or "").strip().lower()
-        if not thinking or level not in _GEMINI_THINKING_LEVEL or level == "none":
+        if not named:
             level = "high" if thinking else "low"
         return {"reasoning_effort": level, **gemini_thinking_wire(level)}
-    return {"thinking": {"type": "enabled" if thinking else "disabled"}}
+    wire: dict[str, object] = {"thinking": {"type": "enabled" if thinking else "disabled"}}
+    if named and (deepseek or is_deepseek_model(backend)):
+        wire["reasoning_effort"] = level
+    return wire
 
 
 # reasoning_effort → Gemini 3 thinking_level ("none" cannot switch Gemini 3 off; minimal is the floor)
