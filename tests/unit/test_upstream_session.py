@@ -233,6 +233,7 @@ def _responses_stub(monkeypatch: pytest.MonkeyPatch, seen: list[dict]) -> None:
 async def test_direct_call_in_a_conversation_carries_its_session(monkeypatch: pytest.MonkeyPatch) -> None:
     seen: list[dict] = []
     _responses_stub(monkeypatch, seen)
+    monkeypatch.setenv("DEEPSEEK_MODEL", "gpt-6.1-terra")  # Responses without a long session
     for run in ("r1", "r2"):
         with upstream.caller_scope(conversation_id="conv-7", run_id=run, membership_id="m"):
             out = [p async for p in provider.stream_chat("hi", system="你是 Pico", model="pico-fast")]
@@ -426,10 +427,10 @@ def test_a_ruler_stack_never_uses_aiproxy(tmp_path: Path) -> None:
     lines = env.read_text().splitlines()
     assert "PICO_BRAIN_FALLBACKS=grok-4.6" in lines
     assert "PICO_LONG_SESSION_MODELS=gpt-5.6-sol" in lines
-    # Fallbacks unset: the code default still names sol, so it is written out without it.
+    # Fallbacks unset: use the same DeepSeek-only default as chat.
     env.write_text("DEEPSEEK_MODEL=gemini-3.8-flash\n")
     subprocess.run([sys.executable, str(guard), str(env)], check=True)
-    assert "PICO_BRAIN_FALLBACKS=deepseek-flash,grok-4.6" in env.read_text().splitlines()
+    assert "PICO_BRAIN_FALLBACKS=deepseek-flash" in env.read_text().splitlines()
     # A sol-pinned stack does not start.
     env.write_text("DEEPSEEK_MODEL=gpt-5.6-sol\n")
     run = subprocess.run([sys.executable, str(guard), str(env)], capture_output=True, text=True, check=False)

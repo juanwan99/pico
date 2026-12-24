@@ -53,7 +53,8 @@ def test_feature_allowlist_when_any_feat_scope_present() -> None:
     assert feature_enabled(p, "kb") is False
     assert feature_enabled(p, "deep") is False
     assert feature_for_tool("kb_search") == "kb"
-    assert feature_for_tool("generate_image") == "image"
+    assert feature_for_tool("generate_diagram") == "image"
+    assert feature_for_tool("generate_image") is None
     assert feature_for_tool("sandbox_office_lib") == "office"
     assert feature_for_tool("web_search") is None
     with pytest.raises(HTTPException) as ei:

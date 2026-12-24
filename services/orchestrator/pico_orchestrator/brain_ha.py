@@ -1,7 +1,7 @@
 """Thin chat failover: same New API, next model if the current one is down.
 
 Not a second router. Primary = DEEPSEEK_MODEL, backups = PICO_BRAIN_FALLBACKS in
-order (edu-core#3509; DeepSeek primary, Gemini first backup since edu-core#3522).
+order. The default repeats the primary so it deduplicates to one model (#2044).
 The switch is invisible to the teacher. Tests inject transport and skip this loop.
 """
 
@@ -98,8 +98,8 @@ def long_session_models() -> set[str]:
     return {m.strip() for m in raw.split(",") if m.strip()}
 
 
-# DeepSeek official (New API channel 8) first: its own quota, reads images (edu-core#3509).
-DEFAULT_FALLBACKS = "deepseek-flash,grok-4.6,gpt-5.6-sol"
+# No paid backup when DeepSeek is down (#2044).
+DEFAULT_FALLBACKS = "deepseek-flash"
 
 
 def configured_fallbacks() -> list[str]:

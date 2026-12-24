@@ -21,7 +21,7 @@ LAW: docs/LAW-NO-SELF-BUILD-THIN-ADAPTER.md
 老师不选工具。模型看原话 + 说明自己调。
 常驻少动词；Skill 先目录后全文。
 有成熟上游只薄适配。禁止自研选工具核、插件墙、场景路由。
-先立本页，再加结构图 / 生图档 / 润色。
+先立本页，再加结构图 / 润色。
 ```
 
 对标 **Anthropic Agent Skills 渐进披露**、**Pi 小工具面 + 按需 Skill**、**Codex Skill 目录预算**。  
@@ -33,7 +33,7 @@ LAW: docs/LAW-NO-SELF-BUILD-THIN-ADAPTER.md
 
 1. **本页纪律**（本 ADR）。  
 2. **按第 2 节收常驻、改 Skill 加载**（薄适配，不新开核）。  
-3. **再**加隐性能力：结构图、生图档、润色等。
+3. **再**加隐性能力：结构图、润色等。
 
 未做 1–2 不准「尽量加很多 Skill / 插件」。
 
@@ -43,7 +43,7 @@ LAW: docs/LAW-NO-SELF-BUILD-THIN-ADAPTER.md
 
 | 层 | 是什么 | 对标 | Pico 怎么接 |
 |----|--------|------|-------------|
-| **常驻** | 每轮都在模型眼前的动词 | Anthropic：最常用 3–5 个永远加载；业界：常驻过 15 易乱调 | 目标：少数字（读/写、交 HTML/Office、出图、结构图）。润色默认不是工具。多了 **合并**，不新开调度器 |
+| **常驻** | 每轮都在模型眼前的动词 | Anthropic：最常用 3–5 个永远加载；业界：常驻过 15 易乱调 | 目标：少数字（读/写、交 HTML/Office、结构图）。润色默认不是工具。多了 **合并**，不新开调度器 |
 | **Skill 目录** | 每条只挂 **名字 + 一句何时用** | Agent Skills 第一层；Codex 目录约占上下文 ≤2% | 唯一目录 = LibreChat Skills。老师可不点；`$` 是高手出口。禁止第二商店 |
 | **Skill 全文** | 对上了才读 `SKILL.md` 与附件 | 渐进披露第二/三层 | 成熟文档 skill 可常驻（业主 2026-09-28 F）。其余 Skill 只收窄白名单。禁止把 `skill-deliverable` 那种长说明书每轮灌进 |
 
@@ -65,7 +65,7 @@ LAW: docs/LAW-NO-SELF-BUILD-THIN-ADAPTER.md
 | 隐性能力 | 默认长在 | 不要拆成 |
 |----------|----------|----------|
 | 结构图 | 一个 `generate_diagram`（或先聊天 \`\`\`mermaid） | mermaid + d2 + 脑图 三个工具 |
-| 示意图 / 照片 | `generate_image`（档是参数） | 每厂一个工具 |
+| 照片 / 插画 | 这里画不了。可做结构图、统计图、网页图形 | 每厂一个工具 |
 | 教材页 | `generate_html_document` | 壳工具 + 贴图工具 |
 | 润色 | **模型自己写** | `optimize_text` |
 
@@ -84,7 +84,7 @@ LAW: docs/LAW-NO-SELF-BUILD-THIN-ADAPTER.md
 
 ## 5. 现况缺口
 
-- 常驻 CORE 以 `capability_loading.py` 的 `CORE_VISIBLE_TOOLS` 为真源（文档不抄个数）。办公写路径只常驻 `sandbox_office_lib` + `read_office_skill`。办公文档生成器 `generate_docx/pptx/xlsx_document` / `sandbox_pptx_lib` / inspect / verify / edit / render 已从网关拆除（#952），不是 EXTENDED 别名；生成网页 `generate_html_document`、生图 `generate_image`、画结构图 `generate_diagram` 是保留的常驻能力（业主 2026-12-15）。不要再加调度器 / tool_search。  
+- 常驻 CORE 以 `capability_loading.py` 的 `CORE_VISIBLE_TOOLS` 为真源（文档不抄个数）。办公写路径只常驻 `sandbox_office_lib` + `read_office_skill`。办公文档生成器 `generate_docx/pptx/xlsx_document` / `sandbox_pptx_lib` / inspect / verify / edit / render 已从网关拆除（#952），不是 EXTENDED 别名；生成网页 `generate_html_document`、画结构图 `generate_diagram` 是保留的常驻能力（业主 2026-12-24）。不要再加调度器 / tool_search。
 - 学校只读查询 `edu_query_list` / `edu_query` 不进 CORE：侧栏和工作台的默认一轮，票上有学校和成员身份才带，edu 按本人权限答（#1952）。挂了收窄工具的技能、调用方自带工具表的，照它们自己的表。存进学校的部门 `edu_save_to_field` 同一条件，只给工作台：侧栏不直接写学校数据（#1979）。  
 - 再加办公动词 = 打回。  
 - `skill-deliverable` 只留何时用 + 观察回执，禁止再灌交付剧本。  

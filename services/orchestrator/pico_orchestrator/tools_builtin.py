@@ -41,10 +41,6 @@ from pico_orchestrator.gateway import (
     ToolError,
     ToolSpec,
 )
-from pico_orchestrator.image_generate import (
-    IMAGE_TIMEOUT_S,
-    generate_image_with_usage,
-)
 from pico_orchestrator.mcp_bridge import mcp_openai_parameters, mcp_tool_specs
 from pico_orchestrator.meili_kb import (
     extract_index_text,
@@ -103,7 +99,6 @@ from pico_orchestrator.sandbox_s2 import PNG_MAGIC, raster_html_isolated, raster
 from pico_orchestrator.sandbox_sidecar import sidecar_json
 from pico_orchestrator.sandbox_upload_files import resolve_upload_filenames, upload_file_not_found
 from pico_orchestrator.usage_hook import (
-    emit_image_usage,
     emit_query_embed_usage,
     emit_rerank_usage,
     emit_sandbox_usage,
@@ -122,7 +117,6 @@ _MAX_KB_QUERY = 500
 _MAX_KB_EXCERPT = 280
 _SKIP_KB_TITLES = frozenset({"回复摘要"})
 _EDIT_TIMEOUT_S = 20.0
-_IMAGE_TIMEOUT_S = IMAGE_TIMEOUT_S  # align with image_generate (90s)
 _DIAGRAM_TIMEOUT_S = 30.0
 
 logger = logging.getLogger(__name__)
@@ -457,7 +451,7 @@ def _make_read_office_skill(store: ArtifactStore):
                 f"Run Python with {library} using `bash` in `/workspace`. "
                 f"Set `output_path` to `outputs/<name>.{sid}`. "
                 "For an existing file or source data, set `input_path` to its path in "
-                "`attachments/` or `outputs/`. For pictures from `generate_image` or "
+                "`attachments/` or `outputs/`. For pictures from "
                 "`generate_diagram`, use the returned `workspace_path` in "
                 "`/workspace/work/generated/` as the local picture path."
             )
@@ -468,7 +462,7 @@ def _make_read_office_skill(store: ArtifactStore):
                 "Pass the output filename as `title` and set `output_path = OUTPUT_PATH`. "
                 "For an existing file or source data, pass `artifact_id` and set "
                 "`input_path = INPUT_PATH`. "
-                "For generated pictures, pass `image_artifact_ids` and use `IMAGE_PATHS`. "
+                "For existing pictures, pass `image_artifact_ids` and use `IMAGE_PATHS`. "
                 "After saving, check the returned `observation`."
             )
         return {
@@ -1728,63 +1722,6 @@ def _workspace_handlers(
         result["edited"] = True
         return _attach_write_observation(result, kind="xlsx", title=out_title, raw=edited)
 
-    async def generate_image(principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
-        from pico_orchestrator.true_pi.runner import attach_generated_image_path
-
-        prompt = _required_text(args, "prompt", maximum=2000)
-        title_raw = args.get("title")
-        title_hint = str(title_raw).strip() if isinstance(title_raw, str) else ""
-        from pico_orchestrator.image_generate import billed_image_model, selected_image_provider
-
-        image_model = billed_image_model()
-        run_id = current_run_id(principal, store)
-        try:
-            raw, ext, usage = await _run_bounded(
-                generate_image_with_usage(prompt, run_id=run_id),
-                # F5: one Retry-After rest (≤ image timeout window) + one POST.
-                seconds=_IMAGE_TIMEOUT_S * 2,
-                code="image.timeout",
-                message="出图超时（90 秒）。请稍后重试，不能编造图片。",
-            )
-            title = _ensure_extension(title_hint or "示意图", f".{ext}")
-            kind = "png" if ext == "png" else "jpg"
-            result = await store.write(
-                principal,
-                title=title,
-                content=raw,
-                kind=kind,
-            )
-            result["format"] = ext
-            result["user_message"] = (
-                "图已生成。放进 Word/PPT 请按 read_office_skill 的插图说明操作。"
-                "放进 HTML 请用 src=\"pico-artifact:<id>\"。"
-                "已经嵌进文件的不要再单独交一份。"
-            )
-            extra = {
-                "bytes": len(raw),
-                "format": ext,
-                "provider": selected_image_provider(),
-                "artifact_id": result.get("artifact_id"),
-            }
-            if isinstance(usage, dict):
-                extra.update(usage)
-            await emit_image_usage(
-                principal,
-                ok=True,
-                model=image_model,
-                extra=extra,
-            )
-        except Exception:
-            await emit_image_usage(
-                principal,
-                ok=False,
-                model=image_model,
-                extra={"provider": selected_image_provider()},
-            )
-            raise
-        await attach_generated_image_path(run_id, result, kind, raw)
-        return _attach_write_observation(result, kind=kind, title=title, raw=raw)
-
     async def generate_diagram(principal: Principal, args: dict[str, Any]) -> dict[str, Any]:
         from pico_orchestrator.true_pi.runner import attach_generated_image_path
 
@@ -2513,7 +2450,6 @@ def _workspace_handlers(
         "edit_docx_document": edit_docx,
         "edit_pptx_document": edit_pptx,
         "edit_xlsx_document": edit_xlsx,
-        "generate_image": generate_image,
         "generate_diagram": generate_diagram,
         "verify_html_document": verify_html,
         "sandbox_preview_inspect": inspect_preview,
@@ -2672,7 +2608,6 @@ def build_default_gateway(
     list_files = h["workspace_list_files"]
     kb_search = h["kb_search"]
     generate_html = h["generate_html_document"]
-    generate_image = h["generate_image"]
     generate_diagram = h["generate_diagram"]
     verify_html = h["verify_html_document"]
     inspect_preview = h["sandbox_preview_inspect"]
@@ -3050,28 +2985,11 @@ def build_default_gateway(
     )
     gw.register(
         ToolSpec(
-            name="generate_image",
-            description=(
-                "Create one downloadable png/jpg via the New API image gateway. "
-                "On missing key, timeout, or 4xx: honest Chinese failure; never invent pixels. "
-                "To place it in Word/PPT, follow the picture steps from read_office_skill. "
-                "To place it in HTML, set img src to "
-                "pico-artifact:<id>. Do not paste base64. Do not also hand it to the "
-                "teacher as a separate download when it is already inside the file. "
-                "Args: prompt, title?"
-            ),
-            handler=generate_image,
-            school_scoped=False,
-        )
-    )
-    gw.register(
-        ToolSpec(
             name="generate_diagram",
             description=(
                 "Draw one structure diagram (flowchart, sequence, org chart) from mermaid "
-                "source into a downloadable PNG Artifact. This tool draws structure; "
-                "it is not a photo generator. Sibling of generate_image — they do not "
-                "veto each other. kind defaults to mermaid; d2 is not wired and fails "
+                "source into a downloadable PNG Artifact. 老师要照片、插画时如实说这里画不了，"
+                "可以做结构图、统计图、网页图形。kind defaults to mermaid; d2 is not wired and fails "
                 "honestly. On parse/sandbox failure: honest Chinese failure; never invent "
                 "a diagram. To place it in Word/PPT, follow the picture steps from "
                 "read_office_skill. Args: source, kind?, title?"
@@ -3572,20 +3490,6 @@ def openai_tool_schemas(
                 "page_id": {"type": "string"},
                 "artifact_id": {"type": "string"},
             },
-        },
-        "generate_image": {
-            "type": "object",
-            "properties": {
-                "prompt": {
-                    "type": "string",
-                    "description": "What to draw (Chinese or English)",
-                },
-                "title": {
-                    "type": "string",
-                    "description": "Optional download filename ending .png/.jpg",
-                },
-            },
-            "required": ["prompt"],
         },
         "generate_diagram": {
             "type": "object",

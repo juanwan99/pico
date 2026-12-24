@@ -155,16 +155,8 @@ async def test_read_office_skill_returns_body(sid, library, run_id, box_entry) -
         assert "`IMAGE_PATHS`" in out["body"]
 
 
-@pytest.mark.parametrize(
-    ("sid", "tool", "args", "kind"),
-    [
-        ("docx", "generate_image", {"prompt": "一张插图"}, "jpg"),
-        ("pptx", "generate_diagram", {"source": "flowchart TD\nA-->B"}, "png"),
-    ],
-)
-async def test_box_office_skill_embeds_a_generated_picture(
-    sid, tool, args, kind, tmp_path, monkeypatch, box_entry
-):
+@pytest.mark.parametrize("sid", ["docx", "pptx"])
+async def test_box_office_skill_embeds_a_diagram(sid, tmp_path, monkeypatch, box_entry):
     settings = RunnerSettings(token="runner-test", workspace_root=tmp_path)
     control = Runner(settings)
     control_key = WorkspaceKey(**box_entry.workspace_key.as_dict())
@@ -180,12 +172,8 @@ async def test_box_office_skill_embeds_a_generated_picture(
     monkeypatch.setenv(runner.RUNNER_TOKEN_ENV, settings.token)
 
     picture = BytesIO()
-    Image.new("RGB", (2, 2), "white").save(picture, format={"jpg": "JPEG", "png": "PNG"}[kind])
+    Image.new("RGB", (2, 2), "white").save(picture, format="PNG")
     raw = picture.getvalue()
-    monkeypatch.setattr(
-        "pico_orchestrator.tools_builtin.generate_image_with_usage",
-        AsyncMock(return_value=(raw, kind, None)),
-    )
     monkeypatch.setattr(
         "pico_orchestrator.tools_builtin.render_diagram_bytes",
         AsyncMock(return_value=(raw, "", {})),
@@ -197,12 +185,12 @@ async def test_box_office_skill_embeds_a_generated_picture(
     gw = build_default_gateway(store)
     principal = P()
     skill = await gw.invoke(principal, "read_office_skill", {"id": sid})
-    result = await gw.invoke(principal, tool, args)
-    assert f"`{tool}`" in skill["body"]
+    result = await gw.invoke(principal, "generate_diagram", {"source": "flowchart TD\nA-->B"})
+    assert "`generate_diagram`" in skill["body"]
     assert "`workspace_path`" in skill["body"] and "add_picture" in skill["body"]
     assert "read_office_skill" in result["user_message"]
     path = result["workspace_path"]
-    assert path == f"/workspace/work/generated/picture-id.{kind}"
+    assert path == "/workspace/work/generated/picture-id.png"
     assert str(Path(path).parent) + "/" in skill["body"]
     local_path = str(ws / Path(path).relative_to("/workspace"))
     assert not list((ws / "outputs").iterdir())
@@ -224,26 +212,15 @@ async def test_box_office_skill_embeds_a_generated_picture(
         assert package.read(pictures[0]) == raw
 
 
-@pytest.mark.parametrize(
-    ("tool", "args"),
-    [
-        ("generate_image", {"prompt": "一张插图"}),
-        ("generate_diagram", {"source": "flowchart TD\nA-->B"}),
-    ],
-)
 @pytest.mark.parametrize("put_status", [409, 400, "timeout"])
 async def test_box_image_staging_failure_keeps_artifact(
-    tool, args, put_status, monkeypatch, box_entry, caplog
+    put_status, monkeypatch, box_entry, caplog
 ) -> None:
     picture = BytesIO()
     Image.new("RGB", (2, 2), "white").save(picture, format="PNG")
     raw = picture.getvalue()
-    generate = AsyncMock(return_value=(raw, "png", None))
     render = AsyncMock(return_value=(raw, "", {}))
-    emit_usage = AsyncMock()
-    monkeypatch.setattr("pico_orchestrator.tools_builtin.generate_image_with_usage", generate)
     monkeypatch.setattr("pico_orchestrator.tools_builtin.render_diagram_bytes", render)
-    monkeypatch.setattr("pico_orchestrator.tools_builtin.emit_image_usage", emit_usage)
 
     def failed_put(request):
         assert request.method == "PUT"
@@ -265,7 +242,9 @@ async def test_box_image_staging_failure_keeps_artifact(
         _run_id=box_entry.run_id,
         write=AsyncMock(return_value={"artifact_id": "picture-id"}),
     )
-    result = await build_default_gateway(store).invoke(P(), tool, args)
+    result = await build_default_gateway(store).invoke(
+        P(), "generate_diagram", {"source": "flowchart TD\nA-->B"}
+    )
 
     assert result["artifact_id"] == "picture-id"
     assert "workspace_path" not in result
@@ -274,12 +253,7 @@ async def test_box_image_staging_failure_keeps_artifact(
     assert "不要重新生成" in result["user_message"]
     assert "generated image staging failed run_id=box-run" in caplog.text
     store.write.assert_awaited_once()
-    if tool == "generate_image":
-        generate.assert_awaited_once()
-        emit_usage.assert_awaited_once()
-        assert emit_usage.await_args.kwargs["ok"] is True
-    else:
-        render.assert_awaited_once()
+    render.assert_awaited_once()
 
 
 async def test_read_office_skill_rejects_unknown_id() -> None:

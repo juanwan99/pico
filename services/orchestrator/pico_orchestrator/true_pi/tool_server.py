@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 import httpx
 
-from pico_orchestrator.gateway import AllowlistGateway, Principal, ToolError
+from pico_orchestrator.gateway import AllowlistGateway, Principal, ToolError, retired_tool_message
 from pico_orchestrator.pi_runtime import _WRITE_TOOLS
 from pico_orchestrator.sandbox_session_event import SANDBOX_BROWSER_TOOLS
 from pico_orchestrator.true_pi import runner
@@ -338,7 +338,8 @@ class ToolServer:
                 {
                     "ok": False,
                     "code": "tool.not_allowlisted",
-                    "error": f"tool denied by true-pi bridge: {name}",
+                    "error": retired_tool_message(name)
+                    or f"tool denied by true-pi bridge: {name}",
                 },
             )
             return

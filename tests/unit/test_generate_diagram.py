@@ -234,3 +234,21 @@ async def test_d2_never_calls_sidecar(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ToolError) as caught:
         await render_diagram_bytes("x -> y", kind="d2")
     assert caught.value.code == "diagram.unsupported"
+
+
+async def test_diagram_respects_image_switch():
+    gw = build_default_gateway()
+    with pytest.raises(ToolError) as denied:
+        await gw.invoke(P(scopes=["ai:run", "feat:office"]), "generate_diagram", {})
+    assert denied.value.code == "feature.off"
+    assert denied.value.message == "出图功能未开启，可在设置里开启。"
+
+
+def test_old_image_progress_only():
+    from pico_orchestrator.workbench_progress import WRITE_TOOLS
+
+    assert workbench_tool_step_line("generate_image") == "正在出图"
+    assert workbench_tool_result_line("generate_image", ok=True) == "已出图"
+    assert "generate_image" not in WRITE_TOOLS
+    assert "generate_image" not in build_default_gateway().tools
+    assert resolve_visible_tools(["generate_image", "generate_diagram"]) == ["generate_diagram"]

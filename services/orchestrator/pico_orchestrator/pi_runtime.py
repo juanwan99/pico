@@ -48,7 +48,6 @@ _WRITE_TOOLS = frozenset(
         "workspace_write_file",
         "generate_html_document",
         "sandbox_office_lib",
-        "generate_image",
         "generate_diagram",
         "workspace_output",
     }

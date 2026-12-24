@@ -18,7 +18,7 @@ EDU: docs/contracts/usage-export.md（edu-core 拉干净行；钱在 edu）
 
 ```text
 渠道 / 密钥 / 轮询 / 账号管理  →  New API
-模型调用（聊天 · 出图 · 以后要计费的 LLM）→  只打 New API
+模型调用（聊天 · 以后要计费的 LLM）→  只打 New API
 产品用量账（谁/校/kind/模型/token）     →  Pico usage_events
 人包积分                                 →  同一本账派生
 钱 / 钱包 / 扣点                         →  edu-core 只认 export.points
@@ -55,7 +55,7 @@ schema 与 JSON 合同禁止 money 字段
 | `school_id` | string | 租户/学校 |
 | `membership_id` | string | 账号（成员） |
 | `kind` | string | 见 §3 |
-| `model` | string \| null | **后端**模型 id（`gpt-5.6-sol` / 出图模型）。禁止把 `pico-fast` 当计费型号 |
+| `model` | string \| null | **后端**模型 id（`deepseek-flash` 等）。禁止把 `pico-fast` 当计费型号 |
 | `prompt_tokens` | int \| null | 输入 token；未知则 null |
 | `completion_tokens` | int \| null | 输出 token；未知则 null |
 | `total_tokens` | int \| null | 合计；未知则 null |
@@ -86,13 +86,13 @@ Token 规则：
 对话模型 token（不分模型、不分快速/深度）：
   售价 = 新输入×5 + 缓存命中×0.5 + 缓存写入×5 + 输出×10   # 元/百万 token，teacher_rate
   深度模式「想」的 token 已在输出里（reasoning ⊂ completion），不另加倍率
-出图 / 检索 / 按次：
+历史出图 / 检索 / 按次：
   成本 = 该渠道价签 × 张数或次数（出图有 usageMetadata 时按价签 token）
   售价 = 成本 × 2.5
 积分 = 售价(元) × 100     # 1 元 = 100 积分
 ```
 
-价签按 **渠道×模型**（同一模型不同渠道必须各有一条），记的是真实成本，统一价不改它。无价签 → 该渠道锁死，不准调用（对话模型也一样，统一价不放行没价签的模型）。钱/钱包在 edu-core；edu 拉 export 的 `points` **禁止再乘**。Pico 不做充值/支付/余额。`pico-fast`/`pico-deep` 是档位不是计费型号。出图优先用提供方 `usageMetadata`；没有则用价签的 `per_image_yuan`。unknown 且无按次价签 → `points=null`（不是 0）。老师面只见积分，禁止 token / 公式。每一轮钉在该条回复末尾：有积分显示「实际」。
+价签按 **渠道×模型**（同一模型不同渠道必须各有一条），记的是真实成本，统一价不改它。无价签 → 该渠道锁死，不准调用（对话模型也一样，统一价不放行没价签的模型）。钱/钱包在 edu-core；edu 拉 export 的 `points` **禁止再乘**。Pico 不做充值/支付/余额。`pico-fast`/`pico-deep` 是档位不是计费型号。历史出图优先用提供方 `usageMetadata`；没有则用价签的 `per_image_yuan`。unknown 且无按次价签 → `points=null`（不是 0）。老师面只见积分，禁止 token / 公式。每一轮钉在该条回复末尾：有积分显示「实际」。
 
 **个人接口零积分（pico#1331「我的接口」；已封存 pico#1349，业主 10-18 下线，`model_endpoint.SEALED` 打开前不会再出现 `personal`）：** 老师在「设置 → 我的接口」填自己的 OpenAI 兼容地址/密钥后，该轮 `kind=llm` 仍按正常规则记 token（诚实账），但 `extra.bill_to="personal"` 时 `milli_from_row` 直接短路返回 `0`——不进统一价公式、不扣积分，因为这轮模型调用的钱已经由老师自己的服务商收了。这个 tag **只在 `openai_compat.py` 明确拿到 `personal_provider_scope` 配置时写**，从不由别处推断；按次功能（`search`/`kb`/`image`/`sandbox`）永远不带这个 tag，继续正常扣积分——「我的接口」只换模型调用那一刀，不是免费额度。
 
@@ -105,7 +105,7 @@ Token 规则：
 | `llm` | pico-api：`openai_compat` / `run_service` 终态。优先提供方 usage |
 | `search` | gateway `web_search` / `web_fetch` |
 | `sandbox` | preview / HTML 写入 / browser |
-| `image` | `generate_image`（New API Gemini）。优先 `usageMetadata` token；没有则按张 `per_image_yuan` |
+| `image` | 仅历史出图记录（#2044 已停用，保留旧价签）。优先 `usageMetadata` token；没有则按张 `per_image_yuan` |
 | `api` | edu-core Docling 入库 `POST /v1/kb/ingest` 成功/明确失败：`source=kb_ingest`，token 全 null + unknown。幂等键 `kb_ingest:{school_id}:{item_kind}:{item_id}:{content_sha}`；kind 来自 body，`item_id` 来自 body（edu 原件 id）；缺 item id 时该槽用内容 SHA-256。文件按解码字节、文本按 UTF-8（解码失败按原始 base64）取哈希，不含 attempt。同内容不同 `item_id` 各记一行。`bill_to` 只认 JWT scopes；无价签 `points=null` |
 | `other` | 预留 |
 

@@ -29,7 +29,6 @@ LIVE_RAW = [
     "empty model response",
     "connection reset by peer",
     "BLOCKED S1: no KIMI_API_KEY or DEEPSEEK_API_KEY",
-    "出图尚未接通。请管理员配置 PICO_IMAGE_GATEWAY_URL + PICO_IMAGE_GATEWAY_KEY 后重试",
     "grok-4.6 returned an unexpected tool call",
     "Anthropic API error: overloaded_error",
     "mcp allowlist denied",
@@ -43,7 +42,7 @@ def test_leak_list() -> None:
         "模型中转暂时不可用（上游 503）",
         "请管理员检查网关出网",
         "Claude 忙",
-        "请配置 PICO_IMAGE_GATEWAY_URL",
+        "请配置 PICO_OCR_MODEL",
         "HTTP 400",
     ):
         assert leaks(bad), bad
@@ -60,7 +59,7 @@ def test_leak_list() -> None:
 
 def test_every_live_raw_error_reaches_teacher_clean() -> None:
     for raw in LIVE_RAW:
-        for code in (None, "true_pi.assistant_error", "model.unconfigured", "image.unconfigured"):
+        for code in (None, "true_pi.assistant_error", "model.unconfigured", "model.unauthorized"):
             msg = user_message_for_error(raw, code=code)
             assert msg and not leaks(msg), (raw, code, msg)
             payload = enrich_fail_payload({"status": "failed", "reason": raw, "code": code})
@@ -74,7 +73,7 @@ def test_chromium_network_error_keeps_the_browser_failure_reason() -> None:
     )
     assert teacher_safe(reason) == reason
     assert user_message_for_error(reason, code="sandbox.fetch_failed") == f"未能完成：{reason}"
-    for env_name in ("OPENAI_API_KEY", "PICO_IMAGE_GATEWAY_URL"):
+    for env_name in ("OPENAI_API_KEY", "PICO_OCR_MODEL"):
         assert teacher_safe(f"{reason} {env_name}") == GENERIC_RETRY
 
 
@@ -107,7 +106,6 @@ def test_teacher_copy_in_source_names_no_model() -> None:
     files = [
         ORCH / "user_errors.py",
         ORCH / "brain_ha.py",
-        ORCH / "image_generate.py",
         ORCH / "teacher_text.py",
     ]
     bad = []

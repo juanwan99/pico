@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -124,9 +125,7 @@ def test_pi_surface_defers_picture_insertion_to_office_skill() -> None:
     assert "image_artifact_ids" in ts
     assert "sandbox_office_lib" in ts
     assert "Pictures: generate_image first when needed" not in ts
-    img = ts[ts.find("Create one png/jpg") : ts.find("Create one png/jpg") + 500]
-    assert "SiliconFlow" not in img
-    assert "read_office_skill" in img
+    assert not re.search(r'registerTool\(\s*pi,\s*"generate_image"', ts)
     # pico#1320: system.md no longer spells out image_artifact_ids / IMAGE_PATHS —
     # that craft detail lives in the gateway's office skill response.
 

@@ -61,7 +61,6 @@ ALLOWED_GATEWAY_TOOLS: frozenset[str] = frozenset(
         "generate_html_document",
         "sandbox_office_lib",
         "read_office_skill",
-        "generate_image",
         "generate_diagram",
         "verify_html_document",
         "web_search",

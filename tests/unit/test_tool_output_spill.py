@@ -159,7 +159,7 @@ async def test_delivery_and_control_and_source_tools_are_exempt_even_when_huge()
         huge = {"content": "x" * 200_000}
         for name in (
             "workspace_write_file",
-            "generate_image",
+            "generate_diagram",
             "propose_page_mutation",
             "web_search",
             "web_fetch",

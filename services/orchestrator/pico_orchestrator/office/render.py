@@ -434,7 +434,7 @@ def _need_image(images: dict[str, bytes], artifact_id: str | None) -> bytes:
         raise ValueError("图缺少 artifact_id。")
     raw = images.get(artifact_id)
     if not raw:
-        raise ValueError(f"找不到图片 {artifact_id}。请先 generate_image。")
+        raise ValueError(f"找不到图片 {artifact_id}。请核对已有图片的编号。")
     if raw[:8] != b"\x89PNG\r\n\x1a\n" and raw[:2] != b"\xff\xd8":
         raise ValueError("插入的图必须是 png 或 jpg。")
     return raw

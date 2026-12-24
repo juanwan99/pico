@@ -914,3 +914,40 @@ async def test_cancelled_direct_failure_uses_cancelled_message(client, monkeypat
     response = await _chat(client, direct=True, stream=False)
     assert response.status_code == 409
     assert response.json()["error"]["message"] == user_message_for_error(None, code="cancelled")
+
+
+@pytest.mark.parametrize("status,reason", [
+    (503, "no available channel for model deepseek-flash"),
+    (401, "invalid api key"),
+    (500, "upstream error: do_request_failed"),
+    (500, "upstream error: do_request_failed (request id: 2026122411524123W6PHaGlr)"),
+    (500, "upstream error: do_request_failed (request id: 2026122411429123W6PHaGlr)"),
+    (None, "Connection error."),
+])
+async def test_direct_deepseek_outage(client, monkeypatch, status, reason):
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
+    monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:3000/v1")
+    monkeypatch.setenv("PICO_MODEL_PROVIDER", "deepseek")
+    monkeypatch.setenv("PICO_BRAIN_FALLBACKS", "")
+    calls = []
+
+    async def down(**kwargs):
+        calls.append(kwargs["model"])
+        if status is None:
+            raise APIConnectionError(request=Request("POST", "http://127.0.0.1:3000/v1"))
+        error = RuntimeError(f"Error code: {status} - {reason}")
+        error.status_code = status
+        raise error
+
+    endpoint = SimpleNamespace(create=down)
+    fake = SimpleNamespace(chat=SimpleNamespace(completions=endpoint), responses=endpoint)
+    monkeypatch.setattr(provider, "_llm_client", lambda cfg: fake)
+    response = await _chat(client, direct=True)
+    (error,) = _error_chunks(response)
+    async with db_mod.session_factory()() as session:
+        run = await session.scalar(select(db_mod.RunRow))
+        assert run.status == "failed"
+    assert set(calls) == {"deepseek-flash"}
+    text = error["choices"][0]["delta"]["content"]
+    assert text.removeprefix("【错误】") == "AI 暂时连不上，请过一会儿再发一次。不是你的问题写错。"

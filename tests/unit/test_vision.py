@@ -11,7 +11,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
-from pico_orchestrator.provider import DEFAULT_DEEPSEEK_VISION, is_deepseek_model
+from pico_orchestrator.provider import ProviderConfig, personal_provider_scope
 from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi.client import (
     FakeTransport,
@@ -19,6 +19,7 @@ from pico_orchestrator.true_pi.client import (
     true_pi_models_document,
 )
 from pico_orchestrator.vision import (
+    DEFAULT_DEEPSEEK_VISION,
     apply_images_to_caps,
     clear_conversation_images,
     conversation_images,
@@ -106,33 +107,24 @@ def test_last_user_images_only_current_turn() -> None:
 
 
 def test_apply_images_switches_to_vision_model(monkeypatch) -> None:
-    """A text-only backend moves to a configured model that reads images; the
-    channel-less vision-exp id is the last resort only (edu-core#3522)."""
+    """School image selection is independent of handwriting and old backup settings."""
     img = [{"type": "image", "data": PNG_B64, "mimeType": "image/png"}]
-    monkeypatch.delenv("PICO_OCR_MODEL", raising=False)
-    monkeypatch.delenv("PICO_BRAIN_FALLBACKS", raising=False)
-    caps = apply_images_to_caps(RunCaps(backend_model="deepseek-v4-flash"), img)
-    assert caps.backend_model == "deepseek-flash"
-    assert caps.images
     monkeypatch.setenv("PICO_OCR_MODEL", "gemini-3.8-flash")
-    assert apply_images_to_caps(RunCaps(backend_model="deepseek-v4-flash"), img).backend_model == (
-        "gemini-3.8-flash"
-    )
-    monkeypatch.delenv("PICO_OCR_MODEL")
-    monkeypatch.setenv("PICO_BRAIN_FALLBACKS", "deepseek-chat")
-    assert apply_images_to_caps(RunCaps(backend_model="deepseek-v4-flash"), img).backend_model == (
-        DEFAULT_DEEPSEEK_VISION
-    )
-    assert is_deepseek_model(DEFAULT_DEEPSEEK_VISION)
+    monkeypatch.setenv("PICO_BRAIN_FALLBACKS", "gemini-3.8-flash,gpt-5.6-sol")
+    for mid in ("deepseek-v4-pro", "gemini-3.8-flash", "gpt-5.6-sol", "grok-4.6"):
+        caps = apply_images_to_caps(RunCaps(backend_model=mid), img)
+        assert caps.backend_model == "deepseek-flash"
+        assert caps.images == img
 
 
-def test_gpt55_keeps_model_when_images_attached() -> None:
-    for mid in ("gpt-5.5", "gpt-5.6-sol", "grok-4.6", "gemini-2.5-flash", "gemini-3.8-flash"):
+def test_personal_vision_model_keeps_its_own_id():
+    cfg = ProviderConfig("personal", "test", "https://example.invalid", "gpt-4o-mini")
+    with personal_provider_scope(cfg):
         caps = apply_images_to_caps(
-            RunCaps(backend_model=mid),
+            RunCaps(backend_model=cfg.model),
             [{"type": "image", "data": PNG_B64, "mimeType": "image/png"}],
         )
-        assert caps.backend_model == mid
+        assert caps.backend_model == cfg.model
 
 
 def test_models_json_text_only_unless_vision() -> None:

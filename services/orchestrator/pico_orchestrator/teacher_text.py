@@ -54,7 +54,7 @@ _LEAK_PATTERNS = (
     r"(?<!\d)(?:4[0-2]\d|429|5\d\d)(?!\d)",
 )
 _LEAK_RE = re.compile("|".join(f"(?:{p})" for p in _LEAK_PATTERNS), re.IGNORECASE)
-# Env-style names (PICO_IMAGE_GATEWAY_URL), excluding Chromium ERR_ codes.
+# Env-style names (DEEPSEEK_API_KEY), excluding Chromium ERR_ codes.
 _ENV_RE = re.compile(r"\b(?!ERR_)[A-Z][A-Z0-9]*_[A-Z0-9_]{2,}\b")
 
 

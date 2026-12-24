@@ -1033,7 +1033,7 @@ async def model_complete(
 ) -> str:
     """One exam completion. Images still use the vision model selector."""
     from pico_orchestrator import provider as P
-    from pico_orchestrator.vision import vision_model_for_images
+    from pico_orchestrator.vision import can_use_for_images, vision_model_for_images
 
     cfg = P.resolve_provider()
     if cfg is None:
@@ -1044,22 +1044,16 @@ async def model_complete(
         # 推理的 token 也算在输出上限里：不另给，一页三道遗传大题推满 16k 就把答案截掉了（edu-core#3164）
         max_tokens += think_tokens()
     mid = P.exam_read_model()
-    if _has_images(messages):
+    images = _has_images(messages)
+    if images:
         mid = vision_model_for_images(mid)
-    # Same New API, next model when the brain's channel or key is dead — the
-    # same rule as chat (pico#1271): 401/402/403, no channel, quota gone — or
-    # busy: a 429 / 5xx that outlasted the retry. Vertex quota 429s one model,
-    # not the backup on its own key (3 papers at once: 50 × 429 in 3 min, pages
-    # fell back to no thinking, edu-core#3509). A refusal or a timeout stays on
-    # this model. Image pages skip a backup that cannot read images.
+    # Same retry budget as chat. Page images never borrow the handwriting lane.
     models = [mid]
     if cfg.name == "deepseek" and P.uses_new_api_openai_overlay(cfg):
         from pico_orchestrator.brain_ha import brain_candidates
-        from pico_orchestrator.vision import model_accepts_image
 
-        images = _has_images(messages)
         models = [
-            m for m in brain_candidates(mid) if not images or model_accepts_image(m)
+            m for m in brain_candidates(mid) if not images or can_use_for_images(m)
         ][:2] or [mid]
     from pico_orchestrator import upstream
     from pico_orchestrator.brain_ha import mark_down

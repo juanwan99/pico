@@ -7,6 +7,12 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 
+def retired_tool_message(name: str) -> str | None:
+    if name == "generate_image":
+        return "这里画不了照片、插画，可以做结构图、统计图、网页图形。"
+    return None
+
+
 class ToolError(Exception):
     # Password boxes the browser filled before it failed: ref only, never the value.
     password_refs: tuple[str, ...] = ()
@@ -96,7 +102,8 @@ class AllowlistGateway:
     ) -> dict[str, Any]:
         spec = self.tools.get(name)
         if spec is None:
-            raise ToolError("tool.not_allowlisted", f"Tool not allowlisted: {name}")
+            message = retired_tool_message(name) or f"Tool not allowlisted: {name}"
+            raise ToolError("tool.not_allowlisted", message)
         from pico_orchestrator.features import (
             FEATURE_OFF_MESSAGE,
             feature_enabled,

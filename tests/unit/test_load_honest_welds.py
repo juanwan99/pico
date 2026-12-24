@@ -44,8 +44,7 @@ def test_pi_and_hosted_office_ceiling_descriptions() -> None:
         encoding="utf-8"
     )
     assert "sandbox_office_lib" in ts
-    assert "Sibling of generate_image" in ts
-    assert "they do not veto each other" in ts
+    assert "照片、插画" in ts
     assert "Sibling of sandbox_pptx_lib" not in ts
     assert "Sibling of generate_pptx_document" not in ts
     gw = build_default_gateway()
@@ -57,8 +56,7 @@ def test_pi_and_hosted_office_ceiling_descriptions() -> None:
     assert "pico-office" in office
     assert "is a stub" not in office
     assert "Do not import os" not in office
-    assert "Sibling of generate_image" in diagram
-    assert "veto" in diagram
+    assert "generate_image" not in diagram
     assert "精美" not in office
     assert "课件" not in office
 

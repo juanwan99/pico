@@ -99,7 +99,7 @@ def test_sidebar_enters_pi_helpers() -> None:
     assert {
         "kb_search", "workspace_list_files", "workspace_read_file",
         "web_search", "web_fetch", "sandbox_browser_open", "generate_html_document",
-        "generate_image", "generate_diagram", "read_office_skill", "sandbox_document_open",
+        "generate_diagram", "read_office_skill", "sandbox_document_open",
     } <= set(EDU_SIDEBAR_DEFAULT_TOOLS)
     assert "ask_user" not in EDU_SIDEBAR_DEFAULT_TOOLS
     hinted = with_sidebar_workbench_hint("附属，不是用户要求")
