@@ -158,21 +158,21 @@ def test_grade_kills_process_group(client, tmp_path, monkeypatch):
         try:
             poll = select.poll(); poll.register(fd, select.POLLIN); assert poll.poll(1000)
         finally: os.close(fd)
-@pytest.mark.parametrize("status,points,events", [("succeeded", "1", []),
+@pytest.mark.parametrize("status,tokens,events", [("succeeded", "1", []),
     ("failed", None, []), ("cancelled", None, []), ("canceled", None, []),
     ("failed", None, [{"run_id": "1"}]), ("succeeded", None, [])])
-def test_billing(client, monkeypatch, status, points, events):
+def test_billing(client, monkeypatch, status, tokens, events):
     now, calls, client.release_by = [0], [], .3; monkeypatch.setattr(d.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(d.threading, "Event", lambda: NS(wait=lambda s: now.__setitem__(0, now[0]+s)))
     def get(url, **kw):
         calls.append(url); assert 0 < kw["timeout"] <= .3
-        return httpx.Response(200, request=httpx.Request("GET", url), json=( {"events": events + [{"run_id": "other"}]} if url.endswith("/events") else {"points": points}))
-    client.client.get = get; expected = points is not None or status != "succeeded" and not events
+        return httpx.Response(200, request=httpx.Request("GET", url), json=( {"events": events + [{"run_id": "other"}]} if url.endswith("/events") else {"phase": "settled" if tokens else "pending", "total_tokens": tokens}))
+    client.client.get = get; expected = tokens is not None or status != "succeeded" and not events
     with nullcontext() if expected else pytest.raises(TimeoutError, match="billing unknown"):
         bill = d._StackPico.billing(client, "1", status=status, no_usage_grace_s=.1)
-        assert bill["points"] == (points or "0")
-        if points is None: assert bill == {"phase": "none", "points": "0", "wallet": False, "run_id": "1", "events": 0}
-    assert any(u.endswith("/events") for u in calls) is (points is None and status != "succeeded")
+        assert bill["total_tokens"] == tokens
+        if tokens is None: assert bill == {"phase": "none", "total_tokens": None, "run_id": "1", "events": 0}
+    assert any(u.endswith("/events") for u in calls) is (tokens is None and status != "succeeded")
 
 
 @pytest.fixture
@@ -195,38 +195,38 @@ def test_billing_only_fail_without_usage(client, billing_clock, status, count):
             event_calls.append(billing_clock[0])
             assert kw["params"] == {"limit": 200}
             body = {"events": [
-                {"run_id": "1", "points": None, "extra": {"fail_without_usage": True}}
+                {"run_id": "1", "total_tokens": None, "extra": {"fail_without_usage": True}}
                 for _ in range(count)
-            ] + [{"run_id": "other", "points": "1.20"}]}
+            ] + [{"run_id": "other", "total_tokens": 120}]}
         else:
             assert kw["params"] == {"run_id": "1"}
-            body = {"phase": "pending", "points": None}
+            body = {"phase": "pending", "total_tokens": None}
         return httpx.Response(200, request=httpx.Request("GET", url), json=body)
     client.client.get = get
     bill = client.billing("1", status=status)
-    assert bill == {"phase": "none", "points": "0", "wallet": False,
+    assert bill == {"phase": "none", "total_tokens": None,
                     "run_id": "1", "events": count}
     assert event_calls == [5.0]
     assert billing_clock[0] == 5.0
 
 
 @pytest.mark.parametrize("event", [
-    {"points": None},
-    {"points": None, "extra": None},
-    {"points": None, "extra": {"fail_without_usage": False}},
-    {"points": None, "extra": {"fail_without_usage": 1}},
-    {"points": "0", "extra": {"fail_without_usage": True}},
-    {"points": "1.20", "extra": {"fail_without_usage": True}},
+    {"phase": "pending", "total_tokens": None},
+    {"total_tokens": None, "extra": None},
+    {"total_tokens": None, "extra": {"fail_without_usage": False}},
+    {"total_tokens": None, "extra": {"fail_without_usage": 1}},
+    {"total_tokens": "0", "extra": {"fail_without_usage": True}},
+    {"total_tokens": 120, "extra": {"fail_without_usage": True}},
 ], ids=["missing-extra", "null-extra", "false", "not-bool", "priced-zero", "priced"])
 @pytest.mark.parametrize("mixed", [False, True])
 def test_billing_waits_for_billable_events(client, billing_clock, event, mixed):
     client.release_by = 90
     matched = [{"run_id": "1", **event}]
     if mixed:
-        matched.insert(0, {"run_id": "1", "points": None,
+        matched.insert(0, {"run_id": "1", "total_tokens": None,
                            "extra": {"fail_without_usage": True}})
     def get(url, **kw):
-        body = {"events": matched} if url.endswith("/events") else {"points": None}
+        body = {"events": matched} if url.endswith("/events") else {"phase": "pending", "total_tokens": None}
         return httpx.Response(200, request=httpx.Request("GET", url), json=body)
     client.client.get = get
     with pytest.raises(TimeoutError, match="^billing unknown$"):
@@ -238,10 +238,10 @@ def test_billing_succeeded_does_not_skip_usage(client, billing_clock):
     client.release_by = 90
     event_calls = []
     def get(url, **kw):
-        body = {"points": None}
+        body = {"phase": "pending", "total_tokens": None}
         if url.endswith("/events"):
             event_calls.append(url)
-            body = {"events": [{"run_id": "1", "points": None,
+            body = {"events": [{"run_id": "1", "total_tokens": None,
                                 "extra": {"fail_without_usage": True}}]}
         return httpx.Response(200, request=httpx.Request("GET", url), json=body)
     client.client.get = get
@@ -251,7 +251,7 @@ def test_billing_succeeded_does_not_skip_usage(client, billing_clock):
     assert event_calls == []
 
 
-@pytest.mark.parametrize("endpoint", ["points", "events"])
+@pytest.mark.parametrize("endpoint", ["tokens", "events"])
 @pytest.mark.parametrize("elapsed", [1, .5])
 def test_billing_timeout_near_deadline(client, billing_clock, endpoint, elapsed):
     client.release_by = 60
@@ -262,8 +262,8 @@ def test_billing_timeout_near_deadline(client, billing_clock, endpoint, elapsed)
             assert kw["timeout"] == pytest.approx(.003)
             billing_clock[0] += kw["timeout"] * elapsed
             raise httpx.ReadTimeout("timed out")
-        billing_clock[0] = 59.897 if endpoint == "points" else 59.997
-        return httpx.Response(200, request=httpx.Request("GET", url), json={"points": None})
+        billing_clock[0] = 59.897 if endpoint == "tokens" else 59.997
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"phase": "pending", "total_tokens": None})
     client.client.get = get
     with pytest.raises(TimeoutError, match="^billing unknown$"):
         client.billing("1", status="failed" if endpoint == "events" else "succeeded")
@@ -271,7 +271,7 @@ def test_billing_timeout_near_deadline(client, billing_clock, endpoint, elapsed)
     assert billing_clock[0] == 60
 
 
-@pytest.mark.parametrize("endpoint", ["points", "events"])
+@pytest.mark.parametrize("endpoint", ["tokens", "events"])
 @pytest.mark.parametrize("persistent", [False, True])
 def test_billing_retries_request_timeouts(client, billing_clock, endpoint, persistent):
     client.release_by = 60
@@ -282,21 +282,21 @@ def test_billing_retries_request_timeouts(client, billing_clock, endpoint, persi
             if persistent or len(attempts) == 1:
                 billing_clock[0] = round(billing_clock[0] + kw["timeout"], 9)
                 raise httpx.ReadTimeout("timed out")
-        points = "1.20" if attempts and not persistent else None
-        return httpx.Response(200, request=httpx.Request("GET", url), json={"points": points})
+        tokens = 120 if attempts and not persistent else None
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"phase": "settled" if tokens else "pending", "total_tokens": tokens})
     client.client.get = get
     with nullcontext() if not persistent else pytest.raises(TimeoutError, match="^billing unknown$"):
-        assert client.billing("1", status="failed", no_usage_grace_s=0)["points"] == "1.20"
-    assert attempts[:2] == ([0, 5.1] if persistent or endpoint == "points" else [0])
+        assert client.billing("1", status="failed", no_usage_grace_s=0)["total_tokens"] == 120
+    assert attempts[:2] == ([0, 5.1] if persistent or endpoint == "tokens" else [0])
     assert billing_clock[0] == (60 if persistent else 5.1)
 
 
 def test_billing_deadline_before_events(client, billing_clock):
     client.release_by = 60
     def get(url, **kw):
-        assert url.endswith("/points")
+        assert url.endswith("/tokens")
         billing_clock[0] = 60
-        return httpx.Response(200, request=httpx.Request("GET", url), json={"points": None})
+        return httpx.Response(200, request=httpx.Request("GET", url), json={"phase": "pending", "total_tokens": None})
     client.client.get = get
     with pytest.raises(TimeoutError, match="^billing unknown$"):
         client.billing("1", status="failed")

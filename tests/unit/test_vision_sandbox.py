@@ -175,7 +175,7 @@ def _clean_pending():
 
 
 @pytest.mark.asyncio
-async def test_html_inspect_then_next_chat_sees_pixels(monkeypatch) -> None:
+async def test_html_inspect_then_next_chat_sees_pixels(monkeypatch, unlimited_school) -> None:
     """Complex: generate HTML → inspect PNG → next chat images non-empty."""
     store = MemoryArtifactStore(run_id="run-vis")
     gw = build_default_gateway(store)
@@ -229,7 +229,7 @@ async def test_html_inspect_then_next_chat_sees_pixels(monkeypatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_screenshot_then_next_chat_sees_pixels(monkeypatch) -> None:
+async def test_screenshot_then_next_chat_sees_pixels(monkeypatch, unlimited_school) -> None:
     """Complex: browser screenshot PNG → next chat images non-empty."""
     from pico_orchestrator.sandbox_s2 import encode_rgb_png
     from pico_orchestrator.web_guard import parse_public_http_url
@@ -317,7 +317,7 @@ async def test_screenshot_then_next_chat_sees_pixels(monkeypatch) -> None:
 
 
 def test_http_remembered_png_reaches_run_and_relative_path_still_empty(
-    monkeypatch,
+    monkeypatch, unlimited_school,
 ) -> None:
     assert remember_conversation_png(PNG_RAW, conversation_id="convo-vis-http")
     captured = _capture_run(monkeypatch)

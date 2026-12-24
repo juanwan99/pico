@@ -35,7 +35,7 @@ from app.db import (
     session_factory,
 )
 from app.run_service import _json_dict, _track_inflight, fail_run, mobile_turn_caps, run_to_end
-from app.settings import get_settings, millipoints_for_usage, tool_millipoints_for_run
+from app.settings import get_settings, tool_tokens_for_run
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,7 @@ TEACHER_NOTE = "服务刚才重启，任务正在从断处接着跑。"
 RUNNER_WAIT_S = 120.0
 # Rebuilt per resume, or too big / not JSON: never stored.
 _CAPS_SKIP = frozenset(
-    {"images", "millipoints_for_usage", "tool_millipoints_for_run", "outputs_since"}
+    {"images", "previous_usage", "tool_tokens_for_run", "outputs_since"}
 )
 _ACTIVE = ("queued", "preparing", "running")
 
@@ -245,17 +245,15 @@ def _resume_caps(spec: dict[str, Any]) -> Any:
     known = {f.name for f in fields(RunCaps)}
     caps = RunCaps(**{k: v for k, v in dict(spec["caps"]).items() if k in known})
     started = float(spec.get("started") or 0)
-    # One wall for the whole run, not a fresh one per resume. LLM usage of
-    # the killed attempt never reached Pico; metered tool rows stay tied to
-    # the same run_id and are merged via tool_millipoints_for_run (#1581).
+    # The wall clock and token cap both cover the entire run.
     left = int(caps.max_seconds) - int(time.time() - started)
     if caps.max_seconds > 0 and left <= 0:
         raise RuntimeError("run wall clock used up before restart resume")
     return replace(
         caps,
         max_seconds=left if caps.max_seconds > 0 else 0,
-        millipoints_for_usage=millipoints_for_usage,
-        tool_millipoints_for_run=tool_millipoints_for_run,
+        previous_usage=spec.get("previous_usage"),
+        tool_tokens_for_run=tool_tokens_for_run,
         outputs_since=started,
     )
 
@@ -303,6 +301,9 @@ async def resume_run(run_id: str) -> None:
         spec = spec_of(run) if run is not None else None
         if run is None or spec is None:
             return
+        from app.usage_ledger import _spent_usage_so_far
+
+        spec["previous_usage"] = await _spent_usage_so_far(session, run_id)
         user_prompt = run.prompt
         task = await session.get(TaskRow, run.task_id)
         run_task_id = run.task_id

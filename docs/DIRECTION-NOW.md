@@ -55,7 +55,7 @@ Pico 只做薄适配：身份授权、唯一账本、产品对象、交互与交
 禁止把 Pico `/p/{id}` 或老师确认条当成发布。发布 = Edu 申请 + 校管批准。
 「不要 bash」「宿主 Pi 永 --no-builtin-tools」SUPERSEDED（A：箱内打开内建工具）。
 模型与计量上游 = New API。聊天等要统计计费的调用只打 New API。
-Pico 记用量、派生积分、不做钱。edu 钱包只认 Pico export，禁止另接模型第二账。
+Pico 记用量、按实际 token 汇总、不做钱。edu 钱包只认 Pico export，禁止另接模型第二账。
 本仓不写 edu。禁止为厂牌再造直连核。
 ```
 

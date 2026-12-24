@@ -64,5 +64,5 @@ bash scripts/pico-ruler-stack.sh down base 0
 - **runner 标签**：原版 runner 启动时和每 60 秒会删掉所有不归它管的 `pico.ws=1` 容器，现网 runner 也会反过来删一次性盒子。所以栈脚本把 runner 代码复制一份，标签改成 `pico.ws=ruler-<name>`（恰好两处，数目不对就停），只挂进一次性 runner。
 - **知识库关掉**：上传的文件和产出会写进 Meili，一次性栈要是连现网 Meili，会污染现网索引，所以置空。kb 工具会报「没配置」；改前改后两边一样，对照不受影响。
 - **测试页域名**：`login.pico-ruler.cn` 只在一次性沙箱里通过 `--add-host` 指向本机页面服务；沙箱的网址检查只看主机名。现网沙箱已经由 pico-sb 防火墙挡住私网（#1324）。
-- 积分在一次性栈里不算（不接 edu 钱包），改记 token。
+- 一次性栈从 `usage_events` 读取输入和输出 token，不接 edu 钱包。
 - 限额：api 2g / 1 核，沙箱 1g / 1 核，office 1g / 1 核，runner 1.5g / 1 核，盒子最多 2 个、每个 1536m / 1.5 核（不进 pico-ws.slice），转发和页面各 64–128m。

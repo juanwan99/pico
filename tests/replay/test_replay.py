@@ -3,7 +3,7 @@
 Each ``testdata/replay/<scenario>/`` holds ``script.jsonl`` (one line per model call,
 see scripts/pico-fault-upstream.py) and ``events.expected.jsonl``: the normalised run
 events (racing ones last, ``"seq": "unordered"``), the text the client's stream got, then
-the usage rows and points (``src`` says which). Optional ``workspace.expected/``: files the
+the usage rows and tokens (``src`` says which). Optional ``workspace.expected/``: files the
 run must have delivered, compared with what the store reads back (not the model's claim).
 Optional ``scenario.json`` supplies ``max_context`` (test-only model policy override),
 ``prompts`` (successive real API turns), ``status``/``expected_status``, injected
@@ -26,7 +26,6 @@ import json
 import logging
 import os
 import traceback
-from decimal import Decimal
 from pathlib import Path
 
 import httpx
@@ -89,7 +88,7 @@ async def _evidence(stack, out: dict, crashes: list[str], left: list[str]) -> di
     """
     run, events = out["run"], out["events"]
     status = run["status"]
-    billed = Decimal(str(out["points"].get("points") or 0))
+    counts = [u["total_tokens"] for u in out["usage"] if u["run_id"] == run["id"] and u["total_tokens"] is not None]
     listed = {a["id"]: a for a in out["artifacts"]}
     announced = {e["payload"]["artifact_id"]: e["payload"] for e in events
                  if e["type"] == "artifact.created"}
@@ -108,7 +107,7 @@ async def _evidence(stack, out: dict, crashes: list[str], left: list[str]) -> di
         "hung_or_zombies": len(left),
         "compaction_failed": sum(e["type"] == "compaction.failed" for e in events),
         "fake_deliveries": len(unreadable) + int(status == "succeeded" and not listed),
-        "billing_overcharges": int(status == "failed" and billed != 0),
+        "billing_overcharges": int(out["tokens"]["total_tokens"] != (sum(counts) if counts else None)),
         "lost_results_without_notice": len(set(announced) - set(listed)) + int(silent),
     }
 
@@ -327,7 +326,7 @@ async def test_replay(name, stack_for, offline, update, caplog):
         [("event", e) for e in split_unordered(out["events"])]
         + [("reply", {"text": out["reply"]})]
         + [("usage", u) for u in out["usage"]]
-        + [("points", t["points"]) for t in turns])
+        + [("tokens", t["tokens"]) for t in turns])
     # Pi entry ids are random 8-character hex, unlike the UUID ledger ids handled above.
     entries = {}
     for row in rows:

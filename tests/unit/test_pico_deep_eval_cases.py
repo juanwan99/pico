@@ -94,7 +94,7 @@ def test_cases_contract(gen):
         assert case["expected_outcome"] == outcome
     assert cases["CAP1"]["cap_env"] == {
         "PICO_RUN_MAX_SECONDS": "300", "PICO_RUN_DURABLE_MAX_SECONDS": "300"}
-    assert cases["CAP2"]["cap_env"] == {"PICO_RUN_MAX_MILLIPOINTS": "50000"}
+    assert cases["CAP2"]["cap_env"] == {"PICO_RUN_MAX_TOTAL_TOKENS": "50000"}
     assert cases["CAP4"]["restart_count"] == 3
     for cid, target in [("CAP4", "pico-api"), ("DR1", "pico-api"), ("DR2", "pi-runner"),
                         ("DR3", "sandbox-worker")]:

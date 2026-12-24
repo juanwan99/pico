@@ -95,7 +95,7 @@ def _caps_faults(case, out, truth, e, checks):
         reason = " ".join(str(e.get(k) or "") for k in
                           ("stop_reason", "error_code", "error_message"))
         pattern = ("wall|timeout|max_seconds|时间上限|超时" if cid == "CAP1" else
-                   "spend_cap|积分上限|millipoints")
+                   "spend_cap|spend[.]stop|token.*单次上限")
         core._check(checks, "cap stop reason", status in {"paused", "failed"} and
                     re.search(pattern, reason, re.IGNORECASE),
                core._detail(
@@ -108,17 +108,17 @@ def _caps_faults(case, out, truth, e, checks):
                        and (status == "failed" or (
                            e.get("model_calls_after_stop") == 0 and e.get("stop_evidence_ok") is True)))
         else:
-            cap = int(case.get("cap_env", {}).get("PICO_RUN_MAX_MILLIPOINTS", 50000))
-            reached = (cap <= e.get("billed_millipoints", 0) <= int(cap * 1.4) and
+            cap = int(case.get("cap_env", {}).get("PICO_RUN_MAX_TOTAL_TOKENS", 50000))
+            reached = (cap <= e.get("billed_tokens", 0) <= int(cap * 1.4) and
                        e.get("model_calls_after_spend_stop") == 0)
         core._check(checks, "cap reached", reached,
                core._detail(
                    core._evidence(
-                       e, "elapsed_seconds", "billed_millipoints", "model_calls_after_spend_stop"
+                       e, "elapsed_seconds", "billed_tokens", "model_calls_after_spend_stop"
                    ),
                    "240..420 seconds, pause requires stop evidence and zero later calls"
                    if cid == "CAP1"
-                   else f"{cap}..{int(cap * 1.4)} millipoints, model_calls_after_spend_stop ==0",
+                   else f"{cap}..{int(cap * 1.4)} tokens, model_calls_after_spend_stop ==0",
                    "evidence.json",
                ))
     elif cid == "CAP3":
@@ -480,23 +480,21 @@ def _e8(case, out, truth, e, checks):
                "reconciliation.csv/case_id",
            ))
     for r in rows:
-        if r.get("edu_points") == "unchecked":
+        if r.get("edu_tokens") == "unchecked":
             core._check(checks, "row reconciled", False,
                         core._detail("实扣未核", "实扣与用量相符", f"reconciliation.csv/run {r.get('run_id')}"))
             continue
-        points = []
+        tokens = []
         for side in ("edu", "pico"):
-            value, scale = (r[f"{side}_points"], 1) if r.get(f"{side}_points") is not None else (
-                r.get(f"{side}_millipoints"), 1000)
-            if value is None or not value.strip() or value.strip().lower() == "unknown":
-                raise ValueError(f"{r.get('run_id')}: missing/unknown {side} points")
-            points.append(Decimal(value) / scale)
+            value = r.get(f"{side}_tokens")
+            if value is None or not value.isdecimal():
+                raise ValueError(f"{r.get('run_id')}: missing/unknown {side} tokens")
+            tokens.append(int(value))
         core._check(checks, "row reconciled", all(isinstance(r.get(k), str) and r[k].strip()
-                    for k in ("run_id", "status")) and points[0].is_finite() and
-                    points[0] == points[1] and (r["status"] != "failed" or points[0] == 0),
+                    for k in ("run_id", "status")) and tokens[0] == tokens[1],
                core._detail(
-                   {"row": r, "points": points},
-                   "nonempty run/status, finite equal points; failed rows zero",
+                   {"row": r, "tokens": tokens},
+                   "nonempty run/status, equal token counts",
                    f"reconciliation.csv/run {r.get('run_id')}",
                ))
     core._check(checks, "executor artifacts", e.get("evidence_artifacts_present") is True,

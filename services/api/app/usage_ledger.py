@@ -52,7 +52,7 @@ BILLING_COLUMN_NAMES = frozenset(
 )
 _FORMULA_EXTRA_KEYS = frozenset(
     {
-        "millipoints",
+        "points",
         "rate",
         "scale",
         "formula",
@@ -63,15 +63,7 @@ _FORMULA_EXTRA_KEYS = frozenset(
     }
 )
 _FORBIDDEN_EXTRA_KEYS = BILLING_COLUMN_NAMES | _FORMULA_EXTRA_KEYS
-_TEACHER_HIDDEN_EVENT_KEYS = frozenset(
-    {
-        "prompt_tokens",
-        "completion_tokens",
-        "total_tokens",
-        "tokens_unknown",
-        "estimated",
-    }
-)
+BILL_TO = frozenset({"school", "member", "personal"})
 _TEACHER_EXTRA_DROP = frozenset(
     {
         "cached_tokens",
@@ -160,33 +152,40 @@ def _missing_failure_fields(current: dict[str, Any], failure: dict[str, Any]) ->
     }
 
 
-def _usage_with_run_status():
-    return select(UsageEventRow, RunRow.status).outerjoin(RunRow, UsageEventRow.run_id == RunRow.id)
-
-
-def _row_meter_kwargs(row: UsageEventRow, run_status: str | None = None) -> dict[str, Any]:
-    extra = _strip_money_keys(_row_extra(row))
-    # Tools predate the outcome. Pass it only to the meter, never into the event payload.
-    if run_status == "failed":
-        extra["status"] = run_status
+def normalize_token_counts(
+    *,
+    prompt_tokens: int | None,
+    completion_tokens: int | None,
+    total_tokens: int | None,
+    cached_tokens: int | None = None,
+    cache_write_tokens: int | None = None,
+) -> dict[str, int | None]:
+    """Make prompt the full input (cache reads included) when the provider split them."""
+    prompt = None if prompt_tokens is None else max(0, int(prompt_tokens))
+    completion = None if completion_tokens is None else max(0, int(completion_tokens))
+    total = None if total_tokens is None else max(0, int(total_tokens))
+    cached = max(0, int(cached_tokens or 0))
+    write = max(0, int(cache_write_tokens or 0))
+    if prompt is not None and (cached or write) and total is not None:
+        # Same shape test as usage_parse (#1173): total tells whether prompt holds the cache.
+        split = prompt + cached + write + (completion or 0)
+        if abs(split - total) <= 1 and abs(prompt + (completion or 0) - total) > 1:
+            prompt = prompt + cached + write
+    if total is None and prompt is not None and completion is not None:
+        total = prompt + completion
     return {
-        "tokens_unknown": bool(row.tokens_unknown),
-        "total_tokens": row.total_tokens,
-        "prompt_tokens": row.prompt_tokens,
-        "completion_tokens": row.completion_tokens,
-        "extra": extra,
-        "kind": row.kind,
-        "model": row.model,
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+        "cached_tokens": cached or None,
+        "cache_write_tokens": write or None,
     }
 
 
-def usage_event_dict(row: UsageEventRow, run_status: str | None = None) -> dict[str, Any]:
+def usage_event_dict(row: UsageEventRow) -> dict[str, Any]:
     extra = _strip_money_keys(_row_extra(row))
-    if extra.get("bill_to") not in {"school", "member", "personal"}:
+    if extra.get("bill_to") not in BILL_TO:
         extra["bill_to"] = "member"
-    from app.points_meter import points_from_row
-
-    points = points_from_row(**_row_meter_kwargs(row, run_status))
     return {
         "id": row.id,
         "school_id": row.school_id,
@@ -194,6 +193,7 @@ def usage_event_dict(row: UsageEventRow, run_status: str | None = None) -> dict[
         "kind": row.kind,
         "model": row.model,
         "prompt_tokens": row.prompt_tokens,
+        "cached_tokens": extra.pop("cached_tokens", None),
         "completion_tokens": row.completion_tokens,
         "total_tokens": row.total_tokens,
         "tokens_unknown": bool(row.tokens_unknown),
@@ -203,17 +203,13 @@ def usage_event_dict(row: UsageEventRow, run_status: str | None = None) -> dict[
         "source": row.source,
         "extra": extra,
         "created_at": row.created_at.isoformat() if row.created_at else None,
-        "points": points,
         "billing": False,
         "schema": USAGE_EXPORT_SCHEMA,
     }
 
 
-def teacher_usage_event_dict(row: UsageEventRow, run_status: str | None) -> dict[str, Any]:
-    """Teacher-facing row: derived points only. No token columns, no formula keys."""
-    body = usage_event_dict(row, run_status)
-    for key in _TEACHER_HIDDEN_EVENT_KEYS:
-        body.pop(key, None)
+def teacher_usage_event_dict(row: UsageEventRow) -> dict[str, Any]:
+    body = usage_event_dict(row)
     extra = body.get("extra") if isinstance(body.get("extra"), dict) else {}
     body["extra"] = {
         k: v
@@ -340,7 +336,7 @@ def _resolve_bill_to(explicit: str | None) -> str:
     if (explicit or "").strip().lower() == "school":
         return "school"
     # pico#1331「我的接口」: the model call rode the teacher's own endpoint —
-    # zero Pico points (see milli_from_row). Explicit only; never inferred.
+    # excluded from the daily school allowance.
     if (explicit or "").strip().lower() == "personal":
         return "personal"
     try:
@@ -361,12 +357,6 @@ def _resolve_entry() -> str:
     return current_usage_entry()
 
 
-def _personal_bill_clause():
-    """Teacher/personal reads skip school-billed rows. Missing tag = member (old rows)."""
-    col = func.json_extract(UsageEventRow.extra_json, "$.bill_to")
-    return or_(col.is_(None), col != "school")
-
-
 async def record_usage_event(
     *,
     school_id: str,
@@ -384,6 +374,7 @@ async def record_usage_event(
     extra: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
     bill_to: str | None = None,
+    entry: str | None = None,
 ) -> UsageEventRow | None:
     """Persist one usage row. Never raises to the caller (Run path stays up)."""
     try:
@@ -403,6 +394,7 @@ async def record_usage_event(
             extra=extra,
             idempotency_key=idempotency_key,
             bill_to=bill_to,
+            entry=entry,
         )
     except Exception:
         logger.exception("usage_events write failed; run path continues")
@@ -426,6 +418,7 @@ async def _record_usage_event_inner(
     extra: dict[str, Any] | None,
     idempotency_key: str | None,
     bill_to: str | None = None,
+    entry: str | None = None,
 ) -> UsageEventRow | None:
     kind_n = (kind or "").strip().lower()
     if kind_n not in USAGE_KINDS:
@@ -441,7 +434,7 @@ async def _record_usage_event_inner(
     extra_clean.pop("bill_to", None)
     extra_clean["bill_to"] = _resolve_bill_to(bill_to)
     # edu-core#5288: entry comes from the ticket (or tool bind), never from the caller's extra.
-    extra_clean["entry"] = _resolve_entry()
+    extra_clean["entry"] = entry or _resolve_entry()
     model_n = (model or "").strip() or None
     if is_ui_lane(model_n):
         extra_clean.setdefault("ui_model", model_n)
@@ -451,14 +444,13 @@ async def _record_usage_event_inner(
     ):
         if estimated:
             extra_clean["rejected_estimate"] = True
+            extra_clean.pop("cached_tokens", None)
         prompt_tokens = None
         completion_tokens = None
         total_tokens = None
         tokens_unknown = True
         estimated = False
     if not tokens_unknown:
-        from app.points_meter import normalize_token_counts
-
         norm = normalize_token_counts(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
@@ -705,55 +697,6 @@ def _tenant_filter(principal: Principal, membership_id: str | None) -> tuple[str
     return school, want
 
 
-async def last_known_billable_milli(
-    session: AsyncSession,
-    principal: Principal,
-    conversation_id: str | None = None,
-) -> int | None:
-    """Latest weighted millipoints for this conversation. New chats do not borrow."""
-    from app.points_meter import milli_from_row
-
-    school, member = _tenant_filter(principal, None)
-    cid = (conversation_id or "").strip()
-    if not cid or cid.lower() in {"new", "search"}:
-        return None
-    q = (
-        select(UsageEventRow)
-        .join(TaskRow, UsageEventRow.task_id == TaskRow.id)
-        .outerjoin(RunRow, UsageEventRow.run_id == RunRow.id)
-        .where(
-            UsageEventRow.school_id == school,
-            UsageEventRow.membership_id == member,
-            TaskRow.conversation_id == cid,
-            _personal_bill_clause(),
-            or_(RunRow.status.is_(None), RunRow.status != "failed"),
-        )
-        .order_by(UsageEventRow.created_at.desc())
-        .limit(20)
-    )
-    rows = list((await session.execute(q)).scalars().all())
-    for row in rows:
-        if _row_extra(row).get("status") == "failed":
-            continue
-        milli = milli_from_row(**_row_meter_kwargs(row))
-        if milli is not None:
-            return milli
-    return None
-
-
-async def quote_points_for_principal(
-    session: AsyncSession,
-    principal: Principal,
-    input_chars: int,
-    conversation_id: str | None = None,
-) -> str:
-    """Composer 预计: this conversation's last weighted bill, else resident floor."""
-    from app.points_meter import quote_points_from_input_len
-
-    last = await last_known_billable_milli(session, principal, conversation_id)
-    return quote_points_from_input_len(input_chars, resident_milli=last)
-
-
 _SHANGHAI = timezone(timedelta(hours=8))
 
 
@@ -766,53 +709,59 @@ def shanghai_day_bounds_utc(now: datetime | None = None) -> tuple[datetime, date
     return start, start + timedelta(days=1)
 
 
-async def used_millipoints_today(session: AsyncSession, principal: Principal) -> int:
-    """This person's priced usage today (member-billed rows only). Not a wallet:
-    the sum is recomputed from usage_events every call."""
-    from app.points_meter import milli_from_row
-
+async def used_tokens_today(session: AsyncSession, principal: Principal) -> int:
     start, end = shanghai_day_bounds_utc()
-    q = select(UsageEventRow).outerjoin(RunRow, UsageEventRow.run_id == RunRow.id).where(
+    payer = func.json_extract(UsageEventRow.extra_json, "$.bill_to")
+    q = select(func.sum(UsageEventRow.total_tokens)).where(
         UsageEventRow.school_id == principal.school_id,
         UsageEventRow.membership_id == principal.membership_id,
         UsageEventRow.created_at >= start,
         UsageEventRow.created_at < end,
-        _personal_bill_clause(),
-        or_(RunRow.status.is_(None), RunRow.status != "failed"),
+        or_(payer.is_(None), payer == "member"),
     )
-    rows = list((await session.execute(q)).scalars().all())
-    total = 0
-    for row in rows:
-        milli = milli_from_row(**_row_meter_kwargs(row))
-        if milli:
-            total += int(milli)
-    return total
+    return int(await session.scalar(q) or 0)
 
 
-async def enforce_allowance(
-    session: AsyncSession,
-    principal: Principal,
-    *,
-    quote_milli: int = 0,
-) -> dict[str, Any] | None:
-    """Gate a new turn on the JWT allowance (#1042). None = no allowance claim, no
-    gate. A turn already running is never cut; only the next one is refused."""
-    from fastapi import HTTPException, status
-    from pico_orchestrator.features import allowance_millipoints
+async def school_allowance(principal: Principal) -> int | None:
+    from fastapi import HTTPException
+    from pico_orchestrator.features import ALLOWANCE_CLAIM
 
-    allowance = allowance_millipoints(principal)
-    if allowance is None:
-        return None
-    used = await used_millipoints_today(session, principal)
-    if used + max(0, int(quote_milli)) > allowance:
+    from app.edu_school import _edu_get
+
+    data = await _edu_get(principal, "/v1/pico/membership/allowance")
+    if data.get("configured") is False:
+        raise HTTPException(502, detail={"code": "edu.unreachable", "message": "学校现在连不上"})
+    if ALLOWANCE_CLAIM not in data or (
+        data[ALLOWANCE_CLAIM] is not None and type(data[ALLOWANCE_CLAIM]) is not int
+    ):
+        raise HTTPException(502, detail={"code": "edu.contract_error", "message": "学校返回的额度有误"})
+    return data[ALLOWANCE_CLAIM]
+
+
+async def enforce_allowance(session: AsyncSession | None, principal: Principal) -> None:
+    """Check only when starting a new turn."""
+    from contextlib import nullcontext
+
+    from fastapi import HTTPException
+    from pico_orchestrator.features import allowance_tokens
+
+    limit = (
+        await school_allowance(principal)
+        if principal.raw.get("proxy")
+        else allowance_tokens(principal)
+    )
+    if limit is None:
+        return
+    async with (nullcontext(session) if session is not None else session_factory()()) as db:
+        used = await used_tokens_today(db, principal)
+    if used >= limit:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=403,
             detail={
-                "code": "points.exhausted",
-                "message": "今日积分已用完，明天 0 点恢复，或充值后再试。",
+                "code": "tokens.exhausted",
+                "message": "今日 AI 用量已达上限，明天 0 点恢复；如需提高，请联系学校管理员",
             },
         )
-    return {"allowance_milli": allowance, "used_milli": used}
 
 
 def _day_bounds(day: str) -> tuple[datetime, datetime]:
@@ -874,42 +823,29 @@ def _row_calls(row: UsageEventRow) -> int:
     return calls if row.kind == "llm" else max(1, calls)
 
 
-def _rollup(rows: list[tuple[UsageEventRow, str | None]], key: Any) -> dict[Any, dict[str, Any]]:
-    """Group rows and price each one on its own model and cache split (#1173),
-    the way 实际 and the edu export do — never a summed-token guess."""
-    from app.points_meter import milli_from_row
-
+def _rollup(rows: list[UsageEventRow], key: Any) -> dict[Any, dict[str, Any]]:
     groups: dict[Any, dict[str, Any]] = {}
-    for row, run_status in rows:
+    for row in rows:
         g = groups.setdefault(
             key(row),
-            {"event_count": 0, "calls": 0, "total_tokens": None, "unknown_count": 0, "milli": None},
+            {"event_count": 0, "calls": 0, "total_tokens": None, "unknown_count": 0},
         )
         g["event_count"] += 1
         g["calls"] += _row_calls(row)
         g["unknown_count"] += int(bool(row.tokens_unknown))
         if row.total_tokens is not None:
             g["total_tokens"] = (g["total_tokens"] or 0) + int(row.total_tokens)
-        milli = milli_from_row(**_row_meter_kwargs(row, run_status))
-        if milli is not None:
-            g["milli"] = (g["milli"] or 0) + milli
     return groups
-
-
-def _rollup_points(group: dict[str, Any]) -> str | None:
-    from app.points_meter import format_millipoints
-
-    return None if group["milli"] is None else format_millipoints(group["milli"])
 
 
 async def owner_usage_today(session: AsyncSession) -> dict[str, Any]:
     """School-blind today rollup for the owner gateway page. No membership ids."""
     start, end = shanghai_day_bounds_utc()
     today = _beijing_day(start)
-    q = _usage_with_run_status().where(
+    q = select(UsageEventRow).where(
         UsageEventRow.created_at >= start, UsageEventRow.created_at < end
     )
-    rows = list((await session.execute(q)).all())
+    rows = list(await session.scalars(q))
     groups = _rollup(rows, lambda row: row.kind)
     kinds = [
         {
@@ -917,7 +853,6 @@ async def owner_usage_today(session: AsyncSession) -> dict[str, Any]:
             "event_count": g["event_count"],
             "total_tokens": g["total_tokens"],
             "unknown_count": g["unknown_count"],
-            "points": _rollup_points(g),
         }
         for kind, g in sorted(groups.items())
     ]
@@ -927,7 +862,6 @@ async def owner_usage_today(session: AsyncSession) -> dict[str, Any]:
             "event_count": g["event_count"],
             "calls": g["calls"],
             "total_tokens": g["total_tokens"],
-            "points": _rollup_points(g),
         }
         for entry, g in sorted(_rollup(rows, _row_entry).items())
     ]
@@ -952,10 +886,10 @@ async def list_usage_events(
     status: str | None = None,
     limit: int = 50,
     offset: int = 0,
-) -> list[tuple[UsageEventRow, str | None]]:
+) -> list[UsageEventRow]:
     school, member = _tenant_filter(principal, membership_id)
     # School-billed rows are this teacher's too, tagged bill_to (edu-core#4350).
-    q = _usage_with_run_status().where(
+    q = select(UsageEventRow).where(
         UsageEventRow.school_id == school,
         UsageEventRow.membership_id == member,
     )
@@ -988,13 +922,12 @@ async def list_usage_events(
     cap = max(1, min(int(limit or 50), 200))
     off = max(0, int(offset or 0))
     q = q.order_by(UsageEventRow.created_at.desc()).offset(off).limit(cap)
-    result = await session.execute(q)
-    return list(result.all())
+    return list(await session.scalars(q))
 
 
 @dataclass(frozen=True)
 class UsagePage:
-    rows: list[tuple[UsageEventRow, str | None]]
+    rows: list[UsageEventRow]
     total: int
     options: dict[str, list[str]]
     order: tuple[str, str] | None
@@ -1042,7 +975,7 @@ async def list_usage_page(
     forwards = bool(after_id) and not before_id
     fetching_ascending = ascending != backwards
     ordering = (column.asc(), tie.asc()) if fetching_ascending else (column.desc(), tie.desc())
-    details = _usage_with_run_status().where(*tenant, *predicates).order_by(*ordering)
+    details = select(UsageEventRow).where(*tenant, *predicates).order_by(*ordering)
     # A savepoint starts a physical SQLite read transaction even in legacy driver mode.
     async with session.begin_nested():
         options = {
@@ -1069,24 +1002,24 @@ async def list_usage_page(
             if backwards or forwards:
                 cursor = tuple_(*boundary)
                 query = details.where(key > cursor if fetching_ascending else key < cursor)
-        window = list((await session.execute(query.limit(USAGE_PAGE_SIZE + 1))).all())
+        window = list(await session.scalars(query.limit(USAGE_PAGE_SIZE + 1)))
         if forwards and not window and total:
             number = last_page
             query = details.offset((number - 1) * USAGE_PAGE_SIZE).limit(USAGE_PAGE_SIZE)
-            window = list((await session.execute(query)).all())
+            window = list(await session.scalars(query))
         more = len(window) > USAGE_PAGE_SIZE
         rows = window[:USAGE_PAGE_SIZE]
         has_next = more
         if backwards and rows:
             rows.reverse()
-            last, _ = rows[-1]
+            last = rows[-1]
             last_key = tuple_(getattr(last, column.key), last.id)
             after_last = key > last_key if ascending else key < last_key
             has_next = await session.scalar(
                 details.with_only_columns(tie).where(after_last).limit(1)
             ) is not None
-    previous_id = rows[0][0].id if rows and number > 1 and (not backwards or more) else None
-    next_id = rows[-1][0].id if rows and has_next else None
+    previous_id = rows[0].id if rows and number > 1 and (not backwards or more) else None
+    next_id = rows[-1].id if rows and has_next else None
     return UsagePage(rows, total, options, order, number, previous_id, next_id)
 
 
@@ -1105,32 +1038,6 @@ async def list_usage_events_for_run(
     )
     rows = (await session.execute(q)).scalars()
     return [r for r in rows if r.school_id == school and r.membership_id == member]
-
-
-def _points_view_from_rows(run_id: str, rows: list[UsageEventRow]) -> dict[str, Any]:
-    from app.points_meter import format_millipoints, milli_from_row
-
-    known = 0
-    saw_known = False
-    for row in rows:
-        milli = milli_from_row(**_row_meter_kwargs(row))
-        if milli is None:
-            continue
-        saw_known = True
-        known += milli
-    if saw_known:
-        return {
-            "phase": "settled",
-            "points": format_millipoints(known),
-            "wallet": False,
-            "run_id": run_id,
-        }
-    return {
-        "phase": "pending",
-        "points": None,
-        "wallet": False,
-        "run_id": run_id,
-    }
 
 
 async def _backfill_run_tokens(
@@ -1165,7 +1072,7 @@ async def _backfill_run_tokens(
             await session.commit()
             return await list_usage_events_for_run(session, principal, run_id)
         return rows
-    # Price the run's real backend with its cache split, not a GPT default (#1173).
+    # Preserve the actual backend and its cache split.
     billed = billed_model_id(getattr(run, "model", None), await _backend_model_from_events(session, run_id))
     bits = {**usage_extra_bits(blob if isinstance(blob, dict) else None), **failure_bits}
     if llm_row is not None:
@@ -1202,7 +1109,7 @@ async def _backfill_run_tokens(
 async def _failure_extra_for_run(
     session: AsyncSession, run_id: str, run: Any
 ) -> dict[str, Any]:
-    """Carry terminal failure metadata when points backfills before the emitter."""
+    """Carry terminal failure metadata when the token view backfills before the emitter."""
     if (getattr(run, "status", "") or "").strip() != "failed":
         return {}
     extra: dict[str, Any] = {"status": "failed"}
@@ -1277,24 +1184,15 @@ async def _spent_usage_so_far(session: AsyncSession, run_id: str) -> dict[str, A
     return result
 
 
-def sum_non_llm_millipoints(rows: list[UsageEventRow]) -> tuple[int, bool]:
-    """Sum metered millipoints for non-llm rows using the shared rate card."""
-    from app.points_meter import milli_from_row
-
-    milli = 0
-    saw = False
-    for row in rows:
-        if (row.kind or "").strip().lower() == "llm":
-            continue
-        one = milli_from_row(**_row_meter_kwargs(row))
-        if one is not None:
-            milli += one
-            saw = True
-    return milli, saw
+def _total_tokens(rows: list[UsageEventRow], live: int | None = None) -> int | None:
+    values = [row.total_tokens for row in rows if row.total_tokens is not None]
+    if live is not None:
+        values.append(live)
+    return sum(values) if values else None
 
 
-async def run_tool_millipoints(principal: Principal, run_id: str) -> int | None:
-    """Metered non-llm millipoints recorded so far for one tenant-scoped run."""
+async def run_tool_tokens(principal: Principal, run_id: str) -> int | None:
+    """Non-LLM tokens recorded so far for one tenant-scoped run."""
     rid = (run_id or "").strip()
     if not rid:
         return None
@@ -1307,71 +1205,31 @@ async def run_tool_millipoints(principal: Principal, run_id: str) -> int | None:
     factory = session_factory()
     async with factory() as session:
         rows = await list_usage_events_for_run(session, principal, rid)
-    milli, saw = sum_non_llm_millipoints(rows)
-    return milli if saw else None
+    return _total_tokens([row for row in rows if row.kind != "llm"])
 
 
-async def _live_points_view(
-    session: AsyncSession, run: Any, rows: list[UsageEventRow]
-) -> dict[str, Any]:
-    """积分 while the run goes: model spend so far + tool rows already metered."""
-    from app.points_meter import format_millipoints, milli_from_row
-
-    milli, saw = sum_non_llm_millipoints(rows)
-    usage = await _spent_usage_so_far(session, run.id)
-    fields = extract_token_fields(usage)
-    if not fields.tokens_unknown:
-        billed = billed_model_id(run.model, await _backend_model_from_events(session, run.id))
-        one = milli_from_row(
-            tokens_unknown=False,
-            total_tokens=fields.total_tokens,
-            prompt_tokens=fields.prompt_tokens,
-            completion_tokens=fields.completion_tokens,
-            extra=usage_extra_bits(usage),
-            kind="llm",
-            model=billed,
-        )
-        if one is not None:
-            milli += one
-            saw = True
-    return {
-        "phase": "live",
-        "points": format_millipoints(milli) if saw else None,
-        "wallet": False,
-        "run_id": run.id,
-    }
-
-
-async def settle_points_for_run(
+async def settle_tokens_for_run(
     session: AsyncSession,
     principal: Principal,
     run_id: str,
 ) -> dict[str, Any] | None:
-    """Same number edu should debit. No wallet. Unknown ≠ 0."""
+    """Actual run usage. Missing usage stays null."""
     from app.run_service import get_run_for_principal
 
     run = await get_run_for_principal(session, run_id, principal)
     if run is None:
         return None
     rows = await list_usage_events_for_run(session, principal, run_id)
-    if run.status == "failed":
-        # The deep runner uses this view: same zero as edu export, even when
-        # tool usage was written before the failure. Keep native token backfill.
-        await _backfill_run_tokens(session, principal, run_id, run, rows)
-        return {"phase": "settled", "points": "0.000", "wallet": False, "run_id": run_id}
-    has_llm = any((row.kind or "") == "llm" for row in rows)
-    if not has_llm and (run.status or "") in _ACTIVE_RUN:
-        return await _live_points_view(session, run, rows)
-    if not has_llm:
+    llm = next((row for row in rows if row.kind == "llm"), None)
+    if llm is None and run.status in _ACTIVE_RUN:
+        usage = await _spent_usage_so_far(session, run.id)
+        total = _total_tokens(rows, extract_token_fields(usage).total_tokens)
+        return {"phase": "live", "total_tokens": total, "run_id": run_id}
+    if llm is None or llm.tokens_unknown or run.status == "failed":
         rows = await _backfill_run_tokens(session, principal, run_id, run, rows)
-    if not any((row.kind or "") == "llm" for row in rows) and _recently_finished(run):
-        # A search row alone is not this run's 实际 yet.
-        return {"phase": "pending", "points": None, "wallet": False, "run_id": run_id}
-    view = _points_view_from_rows(run_id, rows)
-    if view["phase"] == "settled":
-        return view
-    rows = await _backfill_run_tokens(session, principal, run_id, run, rows)
-    return _points_view_from_rows(run_id, rows)
+    if not any(row.kind == "llm" for row in rows) and _recently_finished(run):
+        return {"phase": "pending", "total_tokens": None, "run_id": run_id}
+    return {"phase": "settled", "total_tokens": _total_tokens(rows), "run_id": run_id}
 
 
 def _recently_finished(run: Any) -> bool:
@@ -1382,7 +1240,7 @@ def _recently_finished(run: Any) -> bool:
     return now - ended.replace(tzinfo=None) < _LLM_ROW_GRACE
 
 
-async def settle_points_for_conversation(
+async def settle_tokens_for_conversation(
     session: AsyncSession,
     principal: Principal,
     conversation_id: str,
@@ -1400,7 +1258,7 @@ async def settle_points_for_conversation(
     runs.sort(key=lambda row: (getattr(row, "created_at", None) is None, getattr(row, "created_at", None)))
     out: list[dict[str, Any]] = []
     for run in runs:
-        view = await settle_points_for_run(session, principal, run.id)
+        view = await settle_tokens_for_run(session, principal, run.id)
         if view is None:
             continue
         out.append(view)
@@ -1411,13 +1269,13 @@ async def get_usage_event_for_principal(
     session: AsyncSession,
     event_id: str,
     principal: Principal,
-) -> tuple[UsageEventRow, str | None] | None:
-    q = _usage_with_run_status().where(
+) -> UsageEventRow | None:
+    q = select(UsageEventRow).where(
         UsageEventRow.id == event_id, UsageEventRow.school_id == principal.school_id
     )
     if "ai:admin" not in principal.scopes:
         q = q.where(UsageEventRow.membership_id == principal.membership_id)
-    return (await session.execute(q)).one_or_none()
+    return await session.scalar(q)
 
 
 async def summarize_usage(
@@ -1430,8 +1288,8 @@ async def summarize_usage(
 ) -> dict[str, Any]:
     school, member = _tenant_filter(principal, membership_id)
     # Every row of this teacher, split by who pays; the allowance alone stays
-    # member-only (used_millipoints_today). Days are Beijing days (edu-core#4350).
-    q = _usage_with_run_status().where(
+    # member-only (used_tokens_today). Days are Beijing days (edu-core#4350).
+    q = select(UsageEventRow).where(
         UsageEventRow.school_id == school,
         UsageEventRow.membership_id == member,
     )
@@ -1442,7 +1300,7 @@ async def summarize_usage(
     if day:
         start, end = _day_bounds(day)
         q = q.where(UsageEventRow.created_at >= start, UsageEventRow.created_at < end)
-    rows = list((await session.execute(q)).all())
+    rows = list(await session.scalars(q))
     groups = _rollup(
         rows, lambda row: (_beijing_day(row.created_at), row.kind, _row_bill_to(row))
     )
@@ -1453,7 +1311,7 @@ async def summarize_usage(
             "bill_to": bill_key,
             "event_count": g["event_count"],
             "calls": g["calls"],
-            "points": _rollup_points(g),
+            "total_tokens": g["total_tokens"],
         }
         for (day_key, kind_key, bill_key), g in sorted(groups.items())
     ]
@@ -1609,7 +1467,8 @@ async def export_usage_events(
         else_=UsageEventRow.created_at,
     )
     q = (
-        _usage_with_run_status().add_columns(release_at)
+        select(UsageEventRow, release_at)
+        .outerjoin(RunRow, UsageEventRow.run_id == RunRow.id)
         .where(or_(
             UsageEventRow.run_id.is_(None),
             RunRow.status.in_(("succeeded", "failed", "cancelled", "paused")),
@@ -1655,9 +1514,9 @@ async def export_usage_events(
     page = rows[:cap]
     next_cursor = None
     if has_more and page:
-        last, _, released = page[-1]
+        last, released = page[-1]
         next_cursor = {"after_id": last.id, "since": released.isoformat()}
-    events = [usage_event_dict(row, run_status) for row, run_status, _ in page]
+    events = [usage_event_dict(row) for row, _ in page]
     return {
         "schema": USAGE_EXPORT_SCHEMA,
         "billing": False,

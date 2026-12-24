@@ -32,7 +32,7 @@ def _principal() -> Principal:
         iss="edu",
         aud="pico",
         exp=int(time.time()) + 3600,
-        raw={"points_allowance": 100},
+        raw={"allowance_tokens_today": 100},
     )
 
 
@@ -94,9 +94,9 @@ def test_spec_needs_workspace_and_conversation(monkeypatch) -> None:
     monkeypatch.delenv("PICO_RUNNER_MEMBERSHIPS", raising=False)
     spec = run_resume.build_spec(caps=caps, principal=_principal(), conversation_id="c", task_id="t")
     assert spec is not None
-    assert "images" not in spec["caps"] and "millipoints_for_usage" not in spec["caps"]
-    assert "tool_millipoints_for_run" not in spec["caps"]
-    assert spec["principal"]["raw"] == {"points_allowance": 100}
+    assert "images" not in spec["caps"] and "previous_usage" not in spec["caps"]
+    assert "tool_tokens_for_run" not in spec["caps"]
+    assert spec["principal"]["raw"] == {"allowance_tokens_today": 100}
     json.dumps(spec)
     assert run_resume.build_spec(caps=caps, principal=_principal(), conversation_id=None, task_id="t") is None
     monkeypatch.delenv("PICO_RUNNER_URL")
@@ -184,8 +184,8 @@ async def test_startup_resumes_in_the_same_session(db, monkeypatch) -> None:
     assert kw["persist_pi_session"] is True and kw["history"] is None
     caps = kw["caps"]
     assert caps.ui_model == "pico-deep" and caps.min_artifacts == 1 and caps.images is None
-    assert caps.outputs_since > 0 and caps.millipoints_for_usage is not None
-    assert caps.tool_millipoints_for_run is not None
+    assert caps.outputs_since > 0
+    assert caps.tool_tokens_for_run is not None
     assert 0 < caps.max_seconds <= 21_600
     assert kw["principal"].membership_id == "member-a"
     async with db() as session:
@@ -790,37 +790,40 @@ async def test_restart_resume_merges_pre_and_post_tool_spend_without_double_coun
     """#1581: restart resume re-injects tool pricer and merges pre/post search rows once."""
     import pico_orchestrator.runtime as rt
     from app.run_service import _inflight_run_tasks
-    from app.settings import millipoints_for_usage, tool_millipoints_for_run
+    from app.settings import tool_tokens_for_run
     from app.usage_ledger import record_usage_event
     from pico_orchestrator.true_pi.client import FakeTransport
     from pico_orchestrator.true_pi.runtime import run_true_pi_agent
 
-    caps_in = RunCaps(max_seconds=21_600, min_artifacts=0, backend_model="gemini-3.8-flash", max_millipoints=50_000,
-                      millipoints_for_usage=millipoints_for_usage, tool_millipoints_for_run=tool_millipoints_for_run)
+    caps_in = RunCaps(max_seconds=21_600, min_artifacts=0, backend_model="gemini-3.8-flash", max_total_tokens=50_000,
+                      tool_tokens_for_run=tool_tokens_for_run)
     spec = run_resume.build_spec(caps=caps_in, principal=_principal(), conversation_id="conv-tool-spend", task_id="t")
     assert spec is not None and json.dumps(spec)
-    assert not ({"tool_millipoints_for_run", "millipoints_for_usage"} & set(spec["caps"]))
+    assert not ({"tool_tokens_for_run", "previous_usage"} & set(spec["caps"]))
     task_id, run_id = await _add_run(db, spec=spec)
 
     async def add_search() -> None:
         await record_usage_event(school_id="school-a", membership_id="member-a", kind="search", model="web_search",
-                                 tokens_unknown=True, task_id=task_id, run_id=run_id, source="web_search",
+                                 total_tokens=5_000, task_id=task_id, run_id=run_id, source="web_search",
                                  extra={"tool": "web_search", "query_count": 1, "ok": True})
 
+    from app.db import append_event
+    async with db() as session:
+        await append_event(session, run_id, "agent.step", {"usage": {"total_tokens": 15_000}})
     await add_search()
-    await add_search()  # 2 * 14,500 = 29,000 before restart
+    await add_search()  # 2 * 5,000 = 10,000 before restart
     observed: dict[str, Any] = {}
 
     async def fake_runtime(**kw: Any) -> RunResult:
         caps, principal = kw["caps"], kw["principal"]
-        assert caps.tool_millipoints_for_run is tool_millipoints_for_run
-        observed["before"] = await caps.tool_millipoints_for_run(principal, run_id)
-        await add_search()  # +14,500 = 43,500; llm row below must be skipped
+        assert caps.tool_tokens_for_run is tool_tokens_for_run
+        observed["before"] = await caps.tool_tokens_for_run(principal, run_id)
+        await add_search()  # +5,000 = 15,000; llm row below must be skipped
         await record_usage_event(school_id="school-a", membership_id="member-a", kind="llm", model="gemini-3.8-flash",
                                  prompt_tokens=20_000, completion_tokens=0, total_tokens=20_000, tokens_unknown=False,
                                  task_id=task_id, run_id=run_id, source="prior-llm")
-        observed["after_1"] = await caps.tool_millipoints_for_run(principal, run_id)
-        observed["after_2"] = await caps.tool_millipoints_for_run(principal, run_id)
+        observed["after_1"] = await caps.tool_tokens_for_run(principal, run_id)
+        observed["after_2"] = await caps.tool_tokens_for_run(principal, run_id)
         usage = {"input": 20_000, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 20_000}
         msg = {"role": "assistant", "content": [{"type": "text", "text": "继续"}], "usage": usage}
         tr = FakeTransport(scripted=[{"type": "agent_start"}, {"type": "turn_start"},
@@ -834,8 +837,8 @@ async def test_restart_resume_merges_pre_and_post_tool_spend_without_double_coun
     monkeypatch.setattr(run_resume, "_wait_runner", no_wait)
     assert await run_resume.resume_orphaned_runs() == 1
     await asyncio.gather(*list(_inflight_run_tasks))
-    assert observed == {"before": 29_000, "after_1": 43_500, "after_2": 43_500}
-    assert (await _events(db, run_id, "run.spend"))[-1]["millipoints"] == 53_500
+    assert observed == {"before": 10_000, "after_1": 15_000, "after_2": 15_000}
+    assert (await _events(db, run_id, "run.spend"))[-1]["total_tokens"] == 50_000
     assert (await _events(db, run_id, "run.status"))[-1]["code"] == "spend.stop"
 
 
@@ -963,7 +966,7 @@ async def test_execute_run_resumes_after_deploy_like_an_uncut_run(db, monkeypatc
     assert again["run_id"] == run_id and again["conversation_id"] == "conv-m"
     assert again["prompt"].startswith(run_resume.RESTART_PROMPT)
     assert "原任务：做 20 页 PPT" in again["prompt"]
-    assert again["caps"].tool_millipoints_for_run is not None
+    assert again["caps"].tool_tokens_for_run is not None
     assert 0 < again["caps"].max_seconds <= first["caps"].max_seconds
     assert await _events(db, run_id, "run.resume") == [
         {"reason": "api.restart", "attempt": 1, "max": 2, "user_message": run_resume.TEACHER_NOTE}

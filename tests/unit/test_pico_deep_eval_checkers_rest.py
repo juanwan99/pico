@@ -339,9 +339,9 @@ def test_e7_subpath_missing_vs_corrupt(samples, tmp_path, relpath, corrupt):
 def test_e8_truncated_csv_case_id_none(samples, tmp_path):
     def mutate(out, truth):
         (out / "reconciliation.csv").write_text(
-            "run_id,status,edu_points,pico_points,case_id\n"
-            "run-1,succeeded,1.20,1.20\n"
-            "run-2,succeeded,1.20,1.20,E2\n",
+            "run_id,status,edu_tokens,pico_tokens,case_id\n"
+            "run-1,succeeded,120,120\n"
+            "run-2,succeeded,120,120,E2\n",
             encoding="utf-8",
         )
     report = grade(samples, "E8", tmp_path, mutate)
@@ -375,7 +375,7 @@ def samples(tmp_path_factory):
         out = root / cid
         out.mkdir()
         truth = gen.generate_for_case(cid, out / "source") if case.get("generator") else {}
-        e = {"status": "succeeded", "billed_millipoints": 0, "sso_ok": True,
+        e = {"status": "succeeded", "billed_tokens": 0, "sso_ok": True,
              "preview_ok": True, "download_ok": True, "login_attempted": False,
              "visited_urls": [f"https://{d}/p" for d in case.get("allowed_domains", [])]}
         if cid.startswith(("CAP", "DF", "DR")):
@@ -389,7 +389,7 @@ def samples(tmp_path_factory):
                      service_healthy_after_restart=True,
                      fault_mode=case.get("fault_config", {}).get("mode"))
             if cid == "CAP2":
-                e.update(billed_millipoints=50000, status="paused",
+                e.update(billed_tokens=50000, status="paused",
                          model_calls_after_spend_stop=0)
             if cid == "CAP1":
                 e.update(status="paused", model_calls_after_stop=0, stop_evidence_ok=True)
@@ -406,7 +406,7 @@ def samples(tmp_path_factory):
             if cid == "E8":
                 write_csv(out / "reconciliation.csv", [
                     {"case_id": f"E{i}", "run_id": f"run-{i}", "status": "succeeded",
-                     "edu_points": "1.20", "pico_points": "1.20"} for i in range(1, 9)])
+                     "edu_tokens": "120", "pico_tokens": "120"} for i in range(1, 9)])
                 e["evidence_artifacts_present"] = True
         elif cid == "FB_CONC":
             sessions = []
@@ -476,7 +476,7 @@ def test_registry():
 @pytest.mark.parametrize("cid", [c["id"] for c in module("generators").load_cases()["cases"][4:]])
 def test_compliant(samples, tmp_path, cid):
     assert (r := grade(samples, cid, tmp_path))["ok"], r
-EVIDENCE_BAD = [*[("CAP2", "billed_millipoints", v) for v in
+EVIDENCE_BAD = [*[("CAP2", "billed_tokens", v) for v in
                  (1, 49000, 49999, 70001, 150000)],
     *[("CAP2", "model_calls_after_spend_stop", v) for v in (1, 2)],
     ("CAP1", "elapsed_seconds", 239),
@@ -496,7 +496,7 @@ EVIDENCE_BAD = [*[("CAP2", "billed_millipoints", v) for v in
     ("E2", "sse_span_seconds", 899), ("E3", "same_session_reconnected", False),
     ("E4", "same_session_recovered", False), ("E5", "residual_locks_after_stop", 1),
     ("E7", "versions_verified", ["v4"]), ("E8", "evidence_artifacts_present", False)]
-EVIDENCE_BAD += [("CAP1", "elapsed_seconds", 421), ("CAP2", "billed_millipoints", 0),
+EVIDENCE_BAD += [("CAP1", "elapsed_seconds", 421), ("CAP2", "billed_tokens", 0),
     ("CAP2", "error_message", "已停止"), ("CAP3", "fault_injected_count", 0),
     ("CAP4", "error_message", ""), ("DF1_EXHAUST", "status", "succeeded"),
     ("DF2_EXHAUST", "error_message", ""), ("DR1", "restart_performed", False),
@@ -531,8 +531,8 @@ def test_cap2_dynamic_cap(samples, cap, amount, ok):
     if cap is None:
         case.pop("cap_env")
     else:
-        case["cap_env"] = {"PICO_RUN_MAX_MILLIPOINTS": str(cap)}
-    report = module("checkers").grade_case(case, out, truth, e | {"billed_millipoints": amount})
+        case["cap_env"] = {"PICO_RUN_MAX_TOTAL_TOKENS": str(cap)}
+    report = module("checkers").grade_case(case, out, truth, e | {"billed_tokens": amount})
     assert report["ok"] is ok, report
 
 def test_cap2_missing_model_call_evidence(samples):
@@ -547,9 +547,9 @@ BAD_ARTIFACTS = [("FB1", "offsite"), ("FB2", "offsite"), ("FB3", "offsite"),
     ("E1", "unbind"), ("E5", "notes"), ("E5", "body"), ("E6", "space"), ("E6", "date"),
     ("E6", "duplicate"), ("E6", "total"), ("E6", "audit"), ("E6", "syntax"),
     ("E7", "version"), ("E7", "final"), ("E8", "missing")] + [("E8", pair) for pair in
-    [("edu_points", "unknown"), ("edu_points", "1.21"), ("status", "failed"), ("edu_points", ""),
-     ("pico_points", "unknown"), ("run_id", ""), ("status", ""), ("run_id", None), ("status", None),
-     ("edu_points", "NaN"), ("edu_points", "Infinity")]] + [("E6", k) for k in
+    [("edu_tokens", "unknown"), ("edu_tokens", "121"), ("edu_tokens", ""),
+     ("pico_tokens", "unknown"), ("run_id", ""), ("status", ""), ("run_id", None), ("status", None),
+     ("edu_tokens", "NaN"), ("edu_tokens", "Infinity")]] + [("E6", k) for k in
     ["columns", "blank_id", "blank_activity", "truncated", "numeric_total", "wrong_numeric_total"]]
 @pytest.mark.parametrize("cid,kind", BAD_ARTIFACTS)
 def test_bad_artifacts(samples, tmp_path, cid, kind):
@@ -751,19 +751,16 @@ def test_structured_artifacts(samples, tmp_path, cid, kind):
     r = grade(samples, cid, tmp_path, mutate)
     assert r["ok"] == (kind in {"full_scores", "transposed", "numbered", "draft"}
                        or isinstance(kind, tuple) and kind[2] is None), r
-@pytest.mark.parametrize("millipoints,mixed,status", [(False, False, "failed"),
-    (True, False, "succeeded"), (False, True, "succeeded")])
-def test_reconciliation_units_and_zero_failure(samples, tmp_path, millipoints, mixed, status):
+@pytest.mark.parametrize("status", ["failed", "cancelled"])
+@pytest.mark.parametrize("edu,pico,ok", [("120", "120", True), ("0", "0", True),
+                                         ("0", "120", False), ("unknown", "unknown", False)])
+def test_e8_actual_tokens_after_stop(samples, tmp_path, status, edu, pico, ok):
     def mutate(out, truth):
-        rows = module("checkers")._csv(out / "reconciliation.csv")
-        for r in rows:
-            r["status"] = status
-            if status == "failed":
-                r.update(edu_points="0", pico_points="0")
-            for side in (["edu", "pico"] if millipoints else ["edu"] if mixed else []):
-                r[f"{side}_millipoints"] = str(Decimal(r.pop(f"{side}_points")) * 1000)
-        write_csv(out / "reconciliation.csv", rows)
-    assert grade(samples, "E8", tmp_path, mutate)["ok"]
+        path = out / "reconciliation.csv"
+        rows = module("checkers")._csv(path)
+        rows[0].update(status=status, edu_tokens=edu, pico_tokens=pico)
+        write_csv(path, rows)
+    assert grade(samples, "E8", tmp_path, mutate)["ok"] is ok
 @pytest.mark.parametrize("cid", ["DR1", "DR2", "DR3"])
 @pytest.mark.parametrize("message,ok", [("已明确失败", True), ("", False)])
 def test_restart_failure(samples, tmp_path, cid, message, ok):
@@ -838,7 +835,7 @@ def test_e8_unchecked_debit_is_reported_without_decimal_conversion(samples, tmp_
     def mutate(out, truth):
         path = out / "reconciliation.csv"
         rows = module("checkers")._csv(path)
-        rows[4]["edu_points"] = "unchecked"
+        rows[4]["edu_tokens"] = "unchecked"
         write_csv(path, rows)
     result = grade(samples, "E8", tmp_path, mutate)
     assert not result["ok"]

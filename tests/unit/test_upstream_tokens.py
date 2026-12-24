@@ -42,6 +42,7 @@ def test_brain_switch_preflights_on_the_probe_token(monkeypatch: pytest.MonkeyPa
         "PICO_OPENAI_PROXY_KEY": "pico-token",
     }
     monkeypatch.setattr(bs, "env_file", lambda _p: dict(env))
+    monkeypatch.setattr(bs, "smoke_tenant", lambda _token: "drill:teacher")
     used: list[str] = []
     monkeypatch.setattr(bs, "preflight", lambda _b, key, *_a: used.append(key) or False)
     argv = ["brain-switch.py", "--primary", "gemini-3.8-flash", "--card", "pico#1271", "--why", "t"]

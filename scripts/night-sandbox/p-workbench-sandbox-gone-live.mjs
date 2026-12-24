@@ -50,7 +50,7 @@ function ledger(conversationId) {
       if (pathname === api + 'changes' && searchParams.get('task_id') === task.id) {
         return send({ changes: [] });
       }
-      if (pathname === api + 'usage/points') return send({ points: null, turns: [] });
+      if (pathname === api + 'usage/tokens') return send({ turns: [] });
       if (pathname === api + 'runs/' + run.id + '/cancel' && request.method() === 'POST') {
         run.status = 'cancelled';
         return send({ run });

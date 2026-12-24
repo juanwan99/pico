@@ -1,4 +1,4 @@
-"""Per-run spend cap (#1104 IN3): a pause like the wall clock, priced by pico-api."""
+"""Per-run spend cap (#1104 IN3): a pause like the wall clock, using actual tokens."""
 
 from __future__ import annotations
 
@@ -15,8 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "services" / "api"))
 sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
-from app.settings import millipoints_for_usage, tool_millipoints_for_run
-from app.usage_ledger import record_usage_event, run_tool_millipoints
+from app.settings import tool_tokens_for_run
+from app.usage_ledger import record_usage_event, run_tool_tokens
 from pico_orchestrator.run_caps import caps_for_tier
 from pico_orchestrator.run_types import RunCaps
 from pico_orchestrator.true_pi.client import FakeTransport, RpcEvent, TruePiClientError
@@ -52,11 +52,6 @@ def _turn(inp: int, out: int) -> list[dict[str, Any]]:
         {"type": "message_end", "message": msg},
         {"type": "turn_end", "message": msg},
     ]
-
-
-def _one_milli_per_token(usage: dict[str, Any], model: str) -> int | None:
-    assert model
-    return int(usage.get("total_tokens") or 0)
 
 
 @pytest.mark.asyncio
@@ -114,8 +109,7 @@ async def test_spend_cap_pauses_run_with_teacher_copy() -> None:
             min_artifacts=0,
             max_seconds=10,
             backend_model="gemini-3.8-flash",
-            max_millipoints=1_000,
-            millipoints_for_usage=_one_milli_per_token,
+            max_total_tokens=1_000,
         ),
         transport=transport,
         run_id="spend-t1",
@@ -124,14 +118,14 @@ async def test_spend_cap_pauses_run_with_teacher_copy() -> None:
     status = [p for k, p in events if k == "run.status"][-1]
     assert status["code"] == "spend.stop"
     spend = [p for k, p in events if k == "run.spend"]
-    assert spend and spend[0]["millipoints"] == 1_400 and spend[0]["cap_millipoints"] == 1_000
+    assert spend and spend[0]["total_tokens"] == 1_400 and spend[0]["cap_total_tokens"] == 1_000
     assert any("单次上限" in str(p.get("text")) for k, p in events if k == "message.delta")
     assert any(c.get("type") == "abort" for c in transport.sent)
     assert not any(k == "run.error" for k, _ in events)
 
 
 @pytest.mark.asyncio
-async def test_no_cap_or_no_pricer_never_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_disabled_cap_never_stops(monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[tuple[str, dict[str, Any]]] = []
 
     async def emit(k: str, p: dict[str, Any]) -> None:
@@ -141,10 +135,9 @@ async def test_no_cap_or_no_pricer_never_stops(monkeypatch: pytest.MonkeyPatch) 
         RunCaps(
             min_artifacts=0,
             max_seconds=1,
-            max_millipoints=0,
-            millipoints_for_usage=_one_milli_per_token,
+            max_total_tokens=0,
         ),
-        RunCaps(min_artifacts=0, max_seconds=1, max_millipoints=10, millipoints_for_usage=None),
+        RunCaps(min_artifacts=0, max_seconds=1, max_total_tokens=701),
     ):
         transport = FakeTransport(
             scripted=[{"type": "agent_start"}, *_turn(600, 100)], assistant_text=""
@@ -203,8 +196,7 @@ async def test_spend_cap_80_percent_warns_once_then_hard_stops_at_100() -> None:
             min_artifacts=0,
             max_seconds=10,
             backend_model="gemini-3.8-flash",
-            max_millipoints=1_000,
-            millipoints_for_usage=_one_milli_per_token,
+            max_total_tokens=1_000,
         ),
         transport=tr,
         run_id="limit-warn-spend-stop",
@@ -232,8 +224,7 @@ async def test_spend_cap_80_percent_does_not_repeat_while_run_continues() -> Non
             min_artifacts=0,
             max_seconds=10,
             backend_model="gemini-3.8-flash",
-            max_millipoints=1_000,
-            millipoints_for_usage=_one_milli_per_token,
+            max_total_tokens=1_000,
         ),
         transport=tr,
         run_id="limit-warn-spend-once",
@@ -264,8 +255,7 @@ async def test_no_limit_warn_without_cap_or_below_80_percent() -> None:
                 min_artifacts=0,
                 max_seconds=max_seconds,
                 backend_model="gemini-3.8-flash",
-                max_millipoints=cap,
-                millipoints_for_usage=_one_milli_per_token,
+                max_total_tokens=cap,
             ),
             transport=tr,
             run_id=f"limit-warn-none-{cap}",
@@ -329,8 +319,7 @@ async def test_limit_warning_ledger_wait_does_not_delay_abort(
     run = asyncio.create_task(run_true_pi_agent(
         prompt="long task", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
         caps=RunCaps(
-            max_seconds=2, backend_model="primary", max_millipoints=1_000 if spend else 0,
-            millipoints_for_usage=_one_milli_per_token,
+            max_seconds=2, backend_model="primary", max_total_tokens=1_000 if spend else 0,
         ),
         transport=tr,
     ))
@@ -374,8 +363,7 @@ async def test_spend_then_wall_share_one_warning_and_teacher_steer_is_separate()
     run = run_true_pi_agent(
         prompt="long task", principal=principal, emit=emit, is_cancelled=_not_cancelled,
         caps=RunCaps(
-            max_seconds=2, backend_model="gemini-3.8-flash", max_millipoints=1_000,
-            millipoints_for_usage=_one_milli_per_token,
+            max_seconds=2, backend_model="gemini-3.8-flash", max_total_tokens=1_000,
         ),
         transport=tr, conversation_id=conv,
     )
@@ -388,26 +376,22 @@ async def test_spend_then_wall_share_one_warning_and_teacher_steer_is_separate()
 
 def test_caps_for_tier_carries_spend_cap() -> None:
     caps = caps_for_tier(
-        "durable", max_millipoints=5_000, millipoints_for_usage=_one_milli_per_token
+        "durable", max_total_tokens=5_000
     )
-    assert caps.max_millipoints == 5_000 and caps.millipoints_for_usage is _one_milli_per_token
-    assert caps_for_tier("delivery").max_millipoints == 0
+    assert caps.max_total_tokens == 5_000
+    assert caps_for_tier("delivery").max_total_tokens == 0
 
 
-def test_settings_pricer_uses_rate_card() -> None:
-    from app.settings import millipoints_for_usage
+def test_settings_token_cap():
+    from app.settings import Settings
 
-    priced = millipoints_for_usage(
-        {"prompt_tokens": 100_000, "completion_tokens": 20_000, "total_tokens": 120_000},
-        "gemini-3.8-flash",
-    )
-    assert priced is not None and priced > 0
-    assert millipoints_for_usage({"total_tokens": 10}, "no-such-model-xyz") is None
+    assert Settings().delivery_run_caps().max_total_tokens == 10_000_000
+    assert Settings(pico_run_max_total_tokens=0).durable_run_caps().max_total_tokens == 0
 
 
 def test_spend_stop_copy_is_teacher_words() -> None:
-    text = spend_stop_teacher_text(millipoints=12_345, cap_millipoints=10_000, has_deliverable=True)
-    assert "12.3 点" in text and "10 点" in text and "不是系统报错" in text and "产物" in text
+    text = spend_stop_teacher_text(total_tokens=12_345, cap_total_tokens=10_000, has_deliverable=True)
+    assert "12345 token" in text and "10000 token" in text and "产物" in text
     assert "millipoint" not in text.lower()
 
 
@@ -689,22 +673,22 @@ async def _add_search(run_id: str, **kw: Any) -> None:
     kw.setdefault("school_id", "school-a")
     kw.setdefault("membership_id", "member-a")
     await record_usage_event(
-        kind="search", model="web_search", tokens_unknown=True, run_id=run_id,
+        kind="search", model="web_search", total_tokens=14_500 if ok else None, run_id=run_id,
         source="web_search", extra={"tool": "web_search", "query_count": 1, "ok": ok}, **kw,
     )
 
 
-def _assert_stop(events: list[tuple[str, dict[str, Any]]], code: str, milli: int | None = None):
+def _assert_stop(events: list[tuple[str, dict[str, Any]]], code: str, tokens: int | None = None):
     assert [p for k, p in events if k == "run.status"][-1]["code"] == code
-    if milli is not None:
+    if tokens is not None:
         idx = [i for i, (k, _) in enumerate(events) if k == "run.spend"][-1]
-        assert events[idx][1]["millipoints"] == milli
+        assert events[idx][1]["total_tokens"] == tokens
         assert not any(k == "agent.step" and p.get("phase") == "model" for k, p in events[idx + 1:])
 
 
 async def _run_cap(
     run_id: str, turns: list[tuple[int, int]], *, cap: int, max_seconds: int = 10,
-    model: str = "gemini-3.8-flash", pricer: Any = None, tool_pricer: Any = None,
+    model: str = "gemini-3.8-flash", tool_usage: Any = None,
     principal: Any = None, sent_out: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, list[tuple[str, dict[str, Any]]]]:
     events: list[tuple[str, dict[str, Any]]] = []
@@ -712,9 +696,8 @@ async def _run_cap(
     scripted = [{"type": "agent_start"}, *(ev for i, o in turns for ev in _turn(i, o))]
     tr = FakeTransport(scripted=scripted, assistant_text="")
     caps = RunCaps(
-        min_artifacts=0, max_seconds=max_seconds, backend_model=model, max_millipoints=cap,
-        millipoints_for_usage=pricer or millipoints_for_usage,
-        tool_millipoints_for_run=tool_pricer or tool_millipoints_for_run,
+        min_artifacts=0, max_seconds=max_seconds, backend_model=model, max_total_tokens=cap,
+        tool_tokens_for_run=tool_usage or tool_tokens_for_run,
     )
     res = await run_true_pi_agent(
         prompt=run_id, principal=principal or Principal(), emit=emit, is_cancelled=_not_cancelled,
@@ -880,8 +863,8 @@ async def test_limit_warning_once_across_pre_output_503_failover(
     result = await run_true_pi_agent(
         prompt="long task", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
         caps=RunCaps(
-            max_seconds=2, backend_model="primary", max_millipoints=spend_cap,
-            tool_millipoints_for_run=prior_tools,
+            max_seconds=2, backend_model="primary", max_total_tokens=spend_cap,
+            tool_tokens_for_run=prior_tools,
         ),
         session_dir=tmp_path,
     )
@@ -1013,10 +996,10 @@ async def test_limit_warning_survives_workspace_restart(
 
     spec = {
         "started": time.time(),
-        "caps": {"max_seconds": 0, "backend_model": "gemini-3.8-flash", "max_millipoints": 18_125},
+        "caps": {"max_seconds": 0, "backend_model": "gemini-3.8-flash", "max_total_tokens": 18_125},
     }
     first = asyncio.create_task(drive("first", RunCaps(
-        **spec["caps"], tool_millipoints_for_run=tool_millipoints_for_run,
+        **spec["caps"], tool_tokens_for_run=tool_tokens_for_run,
     )))
     try:
         await asyncio.wait_for(warned.wait(), timeout=15)
@@ -1026,42 +1009,40 @@ async def test_limit_warning_survives_workspace_restart(
         await first
     result = await asyncio.wait_for(drive(resume_id, _resume_caps(spec)), timeout=15)
     assert result.status == "succeeded"
-    _assert_stop(events, "spend.stop", 54_500)
+    _assert_stop(events, "spend.stop", 84_500)
     expected = 1 if resume_id == "first" else 2
     assert steers == [LIMIT_WARN_STEER] * expected
     assert [k for k, _ in events].count("run.limit_warn") == expected
 
 
-def test_caps_for_tier_and_settings_wire_tool_pricer() -> None:
+def test_caps_for_tier_and_settings_wire_tool_usage() -> None:
     from app.settings import Settings
 
     async def fake(_p: Any, _rid: str) -> int | None: return 0
     s = Settings()
-    assert caps_for_tier("durable", max_millipoints=5_000, tool_millipoints_for_run=fake).tool_millipoints_for_run is fake
-    assert s.delivery_run_caps().tool_millipoints_for_run is tool_millipoints_for_run
-    assert s.durable_run_caps().tool_millipoints_for_run is tool_millipoints_for_run
+    assert caps_for_tier("durable", max_total_tokens=5_000, tool_tokens_for_run=fake).tool_tokens_for_run is fake
+    assert s.delivery_run_caps().tool_tokens_for_run is tool_tokens_for_run
+    assert s.durable_run_caps().tool_tokens_for_run is tool_tokens_for_run
 
 
 @pytest.mark.asyncio
 async def test_spend_cap_combines_llm_and_tool_rows_matching_settle(ledger_db: Any) -> None:
-    """#1581: LLM (< cap) + search row >= cap triggers spend.stop matching settle_points_for_run."""
+    """#1581: LLM (< cap) + search row >= cap triggers spend.stop matching settle_tokens_for_run."""
     from app.db import RunRow, TaskRow
-    from app.points_meter import format_millipoints
-    from app.usage_ledger import settle_points_for_run
+    from app.usage_ledger import settle_tokens_for_run
 
     principal, run_id = Principal(), "spend-combo-1"
     async with ledger_db() as s:
         s.add_all((TaskRow(id="t1", school_id="school-a", membership_id="member-a", title="t"),
                    RunRow(id=run_id, task_id="t1", status="running", prompt="p", model="gemini-3.8-flash")))
         await s.commit()
-    await _add_search(run_id, task_id="t1")  # 14,500 millipoints
+    await _add_search(run_id, task_id="t1")  # 14,500 tokens
     u = {"prompt_tokens": 60_000, "completion_tokens": 10_000, "total_tokens": 70_000}
-    assert millipoints_for_usage(u, "gemini-3.8-flash") == 40_000  # +14,500 = 54,500 >= 50,000
-    res, events = await _run_cap(run_id, [(60_000, 10_000)], cap=50_000, principal=principal)
-    assert res.status == "succeeded" and [p for k, p in events if k == "run.spend"][-1]["cap_millipoints"] == 50_000
-    _assert_stop(events, "spend.stop", 54_500)
+    res, events = await _run_cap(run_id, [(60_000, 10_000)], cap=80_000, principal=principal)
+    assert res.status == "succeeded" and [p for k, p in events if k == "run.spend"][-1]["cap_total_tokens"] == 80_000
+    _assert_stop(events, "spend.stop", 84_500)
     copy = "".join(str(p.get("text") or "") for k, p in events if k == "message.delta")
-    assert "54.5 点" in copy and "50 点" in copy
+    assert "84500 token" in copy and "80000 token" in copy
     await record_usage_event(school_id="school-a", membership_id="member-a", kind="llm", model="gemini-3.8-flash",
                              tokens_unknown=False, task_id="t1", run_id=run_id, source="test",
                              idempotency_key=f"llm:{run_id}", **u)
@@ -1070,9 +1051,9 @@ async def test_spend_cap_combines_llm_and_tool_rows_matching_settle(ledger_db: A
         assert row is not None
         row.status = "succeeded"
         await s.commit()
-        settled = await settle_points_for_run(s, principal, run_id)  # type: ignore[arg-type]
-    assert settled and settled["phase"] == "settled" and settled["points"] == format_millipoints(54_500)
-    res_p, ev_p = await _run_cap("spend-pure-llm", [(600, 100), (600, 100)], cap=1_000, pricer=_one_milli_per_token)
+        settled = await settle_tokens_for_run(s, principal, run_id)  # type: ignore[arg-type]
+    assert settled and settled["phase"] == "settled" and settled["total_tokens"] == 84_500
+    res_p, ev_p = await _run_cap("spend-pure-llm", [(600, 100), (600, 100)], cap=1_000)
     assert res_p.status == "succeeded"
     _assert_stop(ev_p, "spend.stop", 1_400)
 
@@ -1111,8 +1092,8 @@ async def test_spend_gate_blocks_tool_before_drive_poll_on_production_path(
         if k == "agent.step":
             step_seen.set()
     async def prior_tools(_p: Any, _rid: str) -> int | None: return 400
-    res = await _run_box(tmp_path, f"spend-gate-{emit_agent_end_after_409}", emit=emit, max_millipoints=1_000,
-                         millipoints_for_usage=_one_milli_per_token, tool_millipoints_for_run=prior_tools)
+    res = await _run_box(tmp_path, f"spend-gate-{emit_agent_end_after_409}", emit=emit, max_total_tokens=1_000,
+                         tool_tokens_for_run=prior_tools)
     # 产品在 409 之后就结束这一轮，探针可能还没读完回复；等它跑完再断言，探针里的失败照常抛出。
     await asyncio.wait_for(asyncio.gather(*hits), timeout=5.0)
     assert resp["aborted_before"] is False and resp["aborted_on_409"] is True and gw.invoked == []
@@ -1225,7 +1206,7 @@ async def test_run_spend_reads_this_run_not_the_teachers_whole_history(ledger_db
     engine = dbmod._engine.sync_engine
     event.listen(engine, "before_cursor_execute", capture)
     try:
-        assert await run_tool_millipoints(Principal(), "run-a") == 14_500  # type: ignore[arg-type]
+        assert await run_tool_tokens(Principal(), "run-a") == 14_500  # type: ignore[arg-type]
     finally:
         event.remove(engine, "before_cursor_execute", capture)
     async with dbmod._engine.connect() as conn:
@@ -1234,7 +1215,7 @@ async def test_run_spend_reads_this_run_not_the_teachers_whole_history(ledger_db
 
 
 @pytest.mark.asyncio
-async def test_run_tool_millipoints_isolates_runs_and_tenants(ledger_db: Any) -> None:
+async def test_run_tool_tokens_isolates_runs_and_tenants(ledger_db: Any) -> None:
     """#1581: concurrent runs and tenants never leak tool spend across run_id / school / member."""
     from types import SimpleNamespace
 
@@ -1244,12 +1225,12 @@ async def test_run_tool_millipoints_isolates_runs_and_tenants(ledger_db: Any) ->
     for sc, mb, n in specs:
         for _ in range(n):
             await _add_search("run-a", school_id=sc, membership_id=mb)
-    assert [await run_tool_millipoints(p, "run-a") for p in (pa, pb, pc)] == [29_000, 43_500, 58_000]  # type: ignore[arg-type]
-    assert await run_tool_millipoints(pa, "run-b") is None  # type: ignore[arg-type]
+    assert [await run_tool_tokens(p, "run-a") for p in (pa, pb, pc)] == [29_000, 43_500, 58_000]  # type: ignore[arg-type]
+    assert await run_tool_tokens(pa, "run-b") is None  # type: ignore[arg-type]
     sent_a: list[dict[str, Any]] = []
     (ra, ea), (rb, eb) = await asyncio.gather(
-        _run_cap("run-a", [(500, 100)], cap=20_000, max_seconds=1, pricer=_one_milli_per_token, principal=pa, sent_out=sent_a),
-        _run_cap("run-b", [(500, 100)], cap=20_000, max_seconds=1, pricer=_one_milli_per_token, principal=pa),
+        _run_cap("run-a", [(500, 100)], cap=20_000, max_seconds=1, principal=pa, sent_out=sent_a),
+        _run_cap("run-b", [(500, 100)], cap=20_000, max_seconds=1, principal=pa),
     )
     assert ra.status == "succeeded" and rb.status == "succeeded"
     assert not any(c.get("type") == "prompt" for c in sent_a) and not any(k == "run.spend" for k, _ in eb)
@@ -1259,18 +1240,13 @@ async def test_run_tool_millipoints_isolates_runs_and_tenants(ledger_db: Any) ->
 
 @pytest.mark.asyncio
 async def test_spend_cap_edge_cases_and_personal_billing(ledger_db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """#1581: empty/unknown/ok=false/unpriced/personal-LLM never false-stop; paid tools stop."""
+    """#1581: Personal model tokens stay on the ledger. School tools still count toward the cap."""
     from pico_orchestrator import provider
     from pico_orchestrator.true_pi import runtime as rt_mod
 
     del ledger_db
-    usage = {"prompt_tokens": 100_000, "completion_tokens": 20_000, "total_tokens": 120_000}
-    assert millipoints_for_usage({}, "gemini-3.8-flash") is None
-    assert millipoints_for_usage({"tokens_unknown": True, "total_tokens": 999_999}, "gemini-3.8-flash") is None
-    assert millipoints_for_usage({**usage, "bill_to": "personal"}, "gemini-3.8-flash") == 0
-    assert (millipoints_for_usage({**usage, "bill_to": "school"}, "gemini-3.8-flash") or 0) > 0
     await _add_search("run-fail-tool", ok=False)
-    assert await run_tool_millipoints(Principal(), "run-fail-tool") is None  # type: ignore[arg-type]
+    assert await run_tool_tokens(Principal(), "run-fail-tool") is None  # type: ignore[arg-type]
     _, ev_ok = await _run_cap("run-fail-tool", [(500, 100)], cap=10_000, max_seconds=1, model="no-such-xyz")
     _assert_stop(ev_ok, "wall.stop")
     await _add_search("run-unpriced-tool", ok=True)  # 14,500 >= 10,000
@@ -1278,18 +1254,19 @@ async def test_spend_cap_edge_cases_and_personal_billing(ledger_db: Any, monkeyp
     _assert_stop(ev_stop, "spend.stop", 14_500)
     cfg = provider.ProviderConfig(name="personal", base_url="https://personal.example/v1", api_key="k", model="gemini-3.8-flash")
     monkeypatch.setattr(rt_mod, "resolve_provider", lambda: cfg)
-    _, ev_free = await _run_cap("run-personal-llm", [(100_000, 20_000)], cap=10_000, max_seconds=1)
+    result, ev_free = await _run_cap("run-personal-llm", [(100_000, 20_000)], cap=10_000, max_seconds=1)
     _assert_stop(ev_free, "wall.stop")
+    assert result.token_usage["total_tokens"] == 120_000
     await _add_search("run-personal-tool", bill_to="school")  # 14,500 >= 10,000
     _, ev_tool = await _run_cap("run-personal-tool", [(100_000, 20_000)], cap=10_000)
     _assert_stop(ev_tool, "spend.stop", 14_500)
 
 
 @pytest.mark.asyncio
-async def test_spend_cap_retries_tool_pricer_error_and_rechecks_self_check(
+async def test_spend_cap_retries_tool_usage_error_and_rechecks_self_check(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """#1581: transient tool_pricer error retries on next poll; self_check recheck still runs."""
+    """#1581: transient tool_usage error retries on next poll; self_check recheck still runs."""
     from pico_orchestrator.true_pi import runtime as rt_mod
 
     attempts = 0
@@ -1301,7 +1278,7 @@ async def test_spend_cap_retries_tool_pricer_error_and_rechecks_self_check(
         return 0 if attempts == 1 else 1_500
 
     _, ev = await _run_cap("run-flaky-tool", [(100, 0)], cap=1_000, max_seconds=1,
-                           pricer=_one_milli_per_token, tool_pricer=flaky_tools)
+                           tool_usage=flaky_tools)
     assert attempts >= 3
     _assert_stop(ev, "spend.stop", 1_600)
     checks: list[int] = []
@@ -1320,5 +1297,5 @@ async def test_spend_cap_retries_tool_pricer_error_and_rechecks_self_check(
     monkeypatch.setattr(rt_mod, "_self_check_now", fake_check)
     monkeypatch.setattr(rt_mod, "_write_self_check", fake_write)
     res = await _run_box(tmp_path, "self-check-recheck", outputs_since=1.0,
-                         max_millipoints=1_000, millipoints_for_usage=_one_milli_per_token)
+                         max_total_tokens=1_000)
     assert checks == [400, 1_100] and res.status == "succeeded"

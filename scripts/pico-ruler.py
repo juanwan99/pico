@@ -888,7 +888,7 @@ def reconcile(cases: list[dict[str, Any]], a: dict[str, Any], b: dict[str, Any],
         (
             "指标：成功率、墙钟中位 / p90、假交付、开工前 token、工具往返中位",
             all(k in rep["summary"] for rep in (a, b) for k in keys) and a["summary"]["probe_input_tokens"] > 0,
-            "积分在一次性栈不计，记 token（README 写明）",
+            "一次性栈记录实际 token",
         )
     )
     flips = [r["case"] for r in b["results"] for o in a["results"] if o["case"] == r["case"] and o["ok"] != r["ok"]]

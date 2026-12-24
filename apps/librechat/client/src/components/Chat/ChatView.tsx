@@ -34,7 +34,7 @@ import { getMessagesConversationId } from '~/hooks/Chat/cache';
 import { discardPendingConvo, markPendingRebind, peekPendingConvoId } from '~/utils/picoPendingConvo';
 import { usePicoChatViewState } from '~/hooks/Pico/usePicoChatViewState';
 import { PicoRunStepsContext } from '~/hooks/Pico/PicoRunStepsContext';
-import { PointsMeterProvider } from '~/hooks/Pico/usePointsMeter';
+import { TokensMeterProvider } from '~/hooks/Pico/useTokensMeter';
 import { PicoArtifactLinkProvider } from '~/Providers/PicoArtifactLinkContext';
 
 function LoadingSpinner() {
@@ -194,7 +194,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
     <ChatFormProvider {...methods}>
       <ChatContext.Provider value={chatHelpers}>
         <AddedChatContext.Provider value={addedChatHelpers}>
-          <PointsMeterProvider
+          <TokensMeterProvider
             runId={ledger.run?.id}
             runStatus={ledger.run?.status}
             latestAssistantMessageId={latestAssistantMessageId}
@@ -284,7 +284,7 @@ function ChatView({ index = 0, project }: { index?: number; project?: TChatProje
           </Presentation>
           </PicoArtifactLinkProvider>
           </PicoRunStepsContext.Provider>
-          </PointsMeterProvider>
+          </TokensMeterProvider>
         </AddedChatContext.Provider>
       </ChatContext.Provider>
     </ChatFormProvider>

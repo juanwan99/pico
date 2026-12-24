@@ -17,27 +17,7 @@ os.environ.setdefault("PICO_JWT_SECRET", "test-secret-at-least-32-bytes-long!!")
 os.environ.setdefault("PICO_ENV", "development")
 
 from app.main import app
-from app.points_meter import points_from_row, quote_points_from_input_len
 from app.usage_ledger import emit_llm_usage_after_run, record_usage_event
-
-
-def _llm_pts(
-    prompt: int | None,
-    completion: int | None,
-    total: int | None,
-    extra: dict | None = None,
-    *,
-    unknown: bool = False,
-) -> str | None:
-    return points_from_row(
-        tokens_unknown=unknown,
-        prompt_tokens=prompt,
-        completion_tokens=completion,
-        total_tokens=total,
-        extra=extra,
-        kind="llm",
-        model="gpt-5.6-sol",
-    )
 
 
 @pytest.fixture()
@@ -133,20 +113,8 @@ async def test_cross_account_cannot_read_detail(client: AsyncClient):
     row = next(e for e in body["events"] if e["id"] == event_id)
     assert row["kind"] == "llm"
     assert row["model"] == "gpt-5.6-sol"
-    from app.points_meter import points_from_row
+    assert (row["prompt_tokens"], row["completion_tokens"], row["total_tokens"]) == (12, 8, 20)
 
-    assert row["points"] == points_from_row(
-        tokens_unknown=False,
-        prompt_tokens=12,
-        completion_tokens=8,
-        total_tokens=20,
-        kind="llm",
-        model="gpt-5.6-sol",
-    )
-    assert "prompt_tokens" not in row
-    assert "completion_tokens" not in row
-    assert "total_tokens" not in row
-    assert "tokens_unknown" not in row
     assert "price" not in row
     assert "currency" not in row
     assert "price" not in (row.get("extra") or {})
@@ -154,7 +122,7 @@ async def test_cross_account_cannot_read_detail(client: AsyncClient):
     assert (row.get("extra") or {}).get("query_count") == 1
     assert (row.get("extra") or {}).get("bill_to") == "member"
     blob = mine.text.lower()
-    assert "token" not in blob
+    assert "token" in blob
     assert "×" not in mine.text
     assert "÷" not in mine.text
     assert "未结算" not in mine.text
@@ -203,9 +171,9 @@ async def test_honest_unknown_tokens_and_summary(client: AsyncClient):
     r = await client.get("/v1/usage/events", headers=headers)
     assert r.status_code == 200
     row = next(e for e in r.json()["events"] if e["run_id"] == "run-unk")
-    assert row["points"] is None
-    assert "prompt_tokens" not in row
-    assert "tokens_unknown" not in row
+    assert row["total_tokens"] is None
+    assert "prompt_tokens" in row
+    assert "tokens_unknown" in row
 
     summary = await client.get("/v1/usage/summary", headers=headers)
     assert summary.status_code == 200
@@ -213,14 +181,14 @@ async def test_honest_unknown_tokens_and_summary(client: AsyncClient):
     assert body["billing"] is False
     assert "price" not in body
     assert "currency" not in body
-    assert "token" not in summary.text.lower()
+    assert "token" in summary.text.lower()
     assert any(d["kind"] == "llm" and d["event_count"] >= 1 for d in body["days"])
     for day_row in body["days"]:
         assert "price" not in day_row
         assert "currency" not in day_row
         assert "cost" not in day_row
         assert "prompt_tokens" not in day_row
-        assert "total_tokens" not in day_row
+        assert "total_tokens" in day_row
         assert "unknown_count" not in day_row
 
 
@@ -266,12 +234,10 @@ async def test_my_usage_page_is_readonly_html(client: AsyncClient):
     assert "暂无用量记录" in r.text or "llm" in r.text
     assert "¥" not in r.text
     assert "price" not in r.text.lower()
-    assert "token" not in r.text.lower()
+    assert "token" in r.text.lower()
     assert "×" not in r.text
     assert "÷" not in r.text
     assert "未结算" not in r.text
-    assert "积分" in r.text
-
 
 async def test_search_kind_can_be_written_for_later_cards(client: AsyncClient):
     row = await record_usage_event(
@@ -290,17 +256,7 @@ async def test_search_kind_can_be_written_for_later_cards(client: AsyncClient):
     assert r.status_code == 200
     hit = next(e for e in r.json()["events"] if e["run_id"] == "run-s")
     assert hit["kind"] == "search"
-    assert hit["points"] == points_from_row(
-        tokens_unknown=True,
-        prompt_tokens=None,
-        completion_tokens=None,
-        total_tokens=None,
-        extra={"ok": True, "query_count": 1},
-        kind="search",
-        model="web_search",
-    )
-    assert hit["points"] is not None
-
+    assert hit["total_tokens"] is None
 
 async def test_emit_after_run_is_idempotent_and_unknown_without_provider(client: AsyncClient):
     from app.auth import Principal
@@ -344,9 +300,9 @@ async def test_emit_after_run_is_idempotent_and_unknown_without_provider(client:
     r = await client.get("/v1/usage/events", headers=headers, params={"kind": "llm"})
     matches = [e for e in r.json()["events"] if e["run_id"] == run_id]
     assert len(matches) == 1
-    assert matches[0]["points"] is None
-    assert "prompt_tokens" not in matches[0]
-    assert "tokens_unknown" not in matches[0]
+    assert matches[0]["total_tokens"] is None
+    assert "prompt_tokens" in matches[0]
+    assert "tokens_unknown" in matches[0]
 
 
 async def test_emit_provider_usage_is_native_not_estimated(client: AsyncClient):
@@ -385,17 +341,17 @@ async def test_emit_provider_usage_is_native_not_estimated(client: AsyncClient):
     headers = await _auth(client)
     r = await client.get("/v1/usage/events", headers=headers, params={"kind": "llm"})
     row = next(e for e in r.json()["events"] if e["run_id"] == run_id)
-    assert "estimated" not in row
-    assert "tokens_unknown" not in row
-    assert "prompt_tokens" not in row
-    assert "completion_tokens" not in row
-    assert "total_tokens" not in row
+    assert "estimated" in row
+    assert "tokens_unknown" in row
+    assert "prompt_tokens" in row
+    assert "completion_tokens" in row
+    assert "total_tokens" in row
     assert row["model"] == "gpt-5.6-sol"
-    assert row["points"] == _llm_pts(80, 20, 100, {"cached_tokens": 8, "reasoning_tokens": 12})
+    assert row["total_tokens"] == 100
     assert "cached_tokens" not in (row.get("extra") or {})
     assert "reasoning_tokens" not in (row.get("extra") or {})
     assert "price" not in (row.get("extra") or {})
-    assert "token" not in r.text.lower()
+    assert "token" in r.text.lower()
 
     hook = {"Authorization": "Bearer hook-secret-token"}
     await _seed_export_run(run_id)
@@ -410,8 +366,8 @@ async def test_emit_provider_usage_is_native_not_estimated(client: AsyncClient):
     assert meter["prompt_tokens"] == 80
     assert meter["completion_tokens"] == 20
     assert meter["total_tokens"] == 100
-    assert meter["points"] == _llm_pts(80, 20, 100, {"cached_tokens": 8, "reasoning_tokens": 12})
-    assert (meter.get("extra") or {}).get("cached_tokens") == 8
+    assert meter["total_tokens"] == 100
+    assert meter["cached_tokens"] == 8
     assert (meter.get("extra") or {}).get("reasoning_tokens") == 12
     assert "rate" not in (meter.get("extra") or {})
     assert "formula" not in (meter.get("extra") or {})
@@ -492,50 +448,19 @@ async def test_image_kind_can_be_written(client: AsyncClient):
     r = await client.get("/v1/usage/events", headers=headers, params={"kind": "image"})
     assert r.status_code == 200
     hit = next(e for e in r.json()["events"] if e["run_id"] == "run-i")
-    from app.points_meter import points_from_row
+    assert hit["total_tokens"] is None
 
-    assert hit["points"] == points_from_row(
-        tokens_unknown=True,
-        prompt_tokens=None,
-        completion_tokens=None,
-        total_tokens=None,
-        extra={"ok": True, "bytes": 12},
-        kind="image",
-        model="gemini-3.1-flash-image",
-    )
-    assert hit["points"] is not None
     assert hit["model"] == "gemini-3.1-flash-image"
-    assert "tokens_unknown" not in hit
+    assert "tokens_unknown" in hit
     assert (hit.get("extra") or {}).get("bytes") == 12
 
 
-async def test_points_quote_hides_scale_and_settle_uses_ledger(client: AsyncClient):
+async def test_tokens_settle_uses_ledger(client: AsyncClient):
     from app.auth import Principal
     from app.db import session_factory
     from app.run_service import create_task
 
     headers = await _auth(client)
-    quoted = await client.post(
-        "/v1/usage/points/quote",
-        headers=headers,
-        json={"input_chars": 80},
-    )
-    assert quoted.status_code == 200, quoted.text
-    qbody = quoted.json()
-    assert qbody["phase"] == "quote"
-    assert qbody["wallet"] is False
-    assert isinstance(qbody["points"], str)
-    assert qbody["points"].count(".") == 1
-    assert len(qbody["points"].split(".")[1]) == 3
-    from app.points_meter import quote_points_from_input_len
-
-    assert qbody["points"] == quote_points_from_input_len(80)
-    blob = quoted.text.lower()
-    assert "token" not in blob
-    assert "1000" not in blob
-    assert "8000" not in quoted.text
-    assert "8400" not in quoted.text
-    assert "×" not in quoted.text
 
     principal = Principal(
         school_id="school-a",
@@ -563,21 +488,21 @@ async def test_points_quote_hides_scale_and_settle_uses_ledger(client: AsyncClie
         estimated=False,
         run_id=run_id,
         source="test",
-        idempotency_key=f"llm:{run_id}:points",
+        idempotency_key=f"llm:{run_id}:tokens",
     )
-    settled = await client.get("/v1/usage/points", headers=headers, params={"run_id": run_id})
+    settled = await client.get("/v1/usage/tokens", headers=headers, params={"run_id": run_id})
     assert settled.status_code == 200, settled.text
     sbody = settled.json()
     assert sbody["phase"] == "settled"
-    assert sbody["points"] == _llm_pts(400, 600, 1000)
-    assert sbody["wallet"] is False
-    assert "token" not in settled.text.lower()
+    assert sbody["total_tokens"] == 1000
 
-    missing = await client.get("/v1/usage/points", headers=headers, params={"run_id": "no-such-run"})
+    assert "token" in settled.text.lower()
+
+    missing = await client.get("/v1/usage/tokens", headers=headers, params={"run_id": "no-such-run"})
     assert missing.status_code == 404
 
 
-async def test_points_settle_backfills_from_run_blob_and_conversation(client: AsyncClient):
+async def test_tokens_settle_backfills_from_run_blob_and_conversation(client: AsyncClient):
     import json
 
     from app.auth import Principal
@@ -597,7 +522,7 @@ async def test_points_settle_backfills_from_run_blob_and_conversation(client: As
     factory = session_factory()
     async with factory() as session:
         task, run = await create_task(session, principal, "t", "hello")
-        task.conversation_id = "convo-points"
+        task.conversation_id = "convo-tokens"
         run.status = "succeeded"
         run.token_usage_json = json.dumps(
             {"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 10}
@@ -605,25 +530,25 @@ async def test_points_settle_backfills_from_run_blob_and_conversation(client: As
         await session.commit()
         run_id = run.id
 
-    pending = await client.get("/v1/usage/points", headers=headers, params={"run_id": run_id})
+    pending = await client.get("/v1/usage/tokens", headers=headers, params={"run_id": run_id})
     assert pending.status_code == 200, pending.text
     body = pending.json()
     assert body["phase"] == "settled"
-    assert body["points"] == _llm_pts(10, 0, 10)
-    assert body["wallet"] is False
+    assert body["total_tokens"] == 10
+
 
     convo = await client.get(
-        "/v1/usage/points", headers=headers, params={"conversation_id": "convo-points"}
+        "/v1/usage/tokens", headers=headers, params={"conversation_id": "convo-tokens"}
     )
     assert convo.status_code == 200, convo.text
     turns = convo.json()["turns"]
     assert len(turns) == 1
     assert turns[0]["run_id"] == run_id
     assert turns[0]["phase"] == "settled"
-    assert turns[0]["points"] == _llm_pts(10, 0, 10)
+    assert turns[0]["total_tokens"] == 10
 
 
-async def test_points_settle_updates_unknown_event_when_run_blob_has_tokens(client: AsyncClient):
+async def test_tokens_settle_updates_unknown_event_when_run_blob_has_tokens(client: AsyncClient):
     import json
 
     from app.auth import Principal
@@ -660,10 +585,10 @@ async def test_points_settle_updates_unknown_event_when_run_blob_has_tokens(clie
         source="openai_compat",
         idempotency_key=f"llm:{run_id}",
     )
-    settled = await client.get("/v1/usage/points", headers=headers, params={"run_id": run_id})
+    settled = await client.get("/v1/usage/tokens", headers=headers, params={"run_id": run_id})
     assert settled.status_code == 200, settled.text
     assert settled.json()["phase"] == "settled"
-    assert settled.json()["points"] == _llm_pts(20, 10, 30)
+    assert settled.json()["total_tokens"] == 30
 
 
 async def test_emit_true_pi_aliases_fills_ledger_and_hides_formula(client: AsyncClient):
@@ -701,21 +626,20 @@ async def test_emit_true_pi_aliases_fills_ledger_and_hides_formula(client: Async
         model="gpt-5.6-sol",
     )
     headers = await _auth(client)
-    pi_pts = _llm_pts(400, 600, 1000, {"cached_tokens": 50, "reasoning_tokens": 12})
     teacher = await client.get("/v1/usage/events", headers=headers, params={"kind": "llm"})
     row = next(e for e in teacher.json()["events"] if e["run_id"] == run_id)
-    assert row["points"] == pi_pts
-    assert "prompt_tokens" not in row
+    assert row["total_tokens"] == 1000
+    assert "prompt_tokens" in row
     assert "cached_tokens" not in (row.get("extra") or {})
     assert "cost" not in (row.get("extra") or {})
-    assert "token" not in teacher.text.lower()
+    assert "token" in teacher.text.lower()
     assert "×" not in teacher.text
     assert "÷" not in teacher.text
 
-    settled = await client.get("/v1/usage/points", headers=headers, params={"run_id": run_id})
+    settled = await client.get("/v1/usage/tokens", headers=headers, params={"run_id": run_id})
     assert settled.json()["phase"] == "settled"
-    assert settled.json()["points"] == pi_pts
-    assert "token" not in settled.text.lower()
+    assert settled.json()["total_tokens"] == 1000
+    assert "token" in settled.text.lower()
 
     hook = {"Authorization": "Bearer hook-secret-token"}
     await _seed_export_run(run_id)
@@ -727,143 +651,20 @@ async def test_emit_true_pi_aliases_fills_ledger_and_hides_formula(client: Async
     meter = next(e for e in exported.json()["events"] if e["run_id"] == run_id)
     assert meter["tokens_unknown"] is False
     assert meter["total_tokens"] == 1000
-    assert meter["points"] == pi_pts
-    assert (meter.get("extra") or {}).get("cached_tokens") == 50
+    assert meter["cached_tokens"] == 50
     assert (meter.get("extra") or {}).get("reasoning_tokens") == 12
     assert "cost" not in (meter.get("extra") or {})
     assert "rate" not in (meter.get("extra") or {})
     assert "formula" not in meter
     html = await client.get("/v1/usage", headers=headers)
     assert html.status_code == 200
-    assert pi_pts in html.text
-    assert "积分" in html.text
-    assert "token" not in html.text.lower()
+    assert "1000" in html.text
+
+    assert "token" in html.text.lower()
     assert "×" not in html.text
     assert "÷" not in html.text
 
-
-async def test_honest_points_cover_suitcase_and_quote_tracks_last_billable(
-    client: AsyncClient,
-):
-    from app.auth import Principal
-    from app.db import session_factory
-    from app.run_service import create_task
-
-    prompt = "hi  nishi shui"
-    headers = await _auth(client)
-    first = await client.post(
-        "/v1/usage/points/quote",
-        headers=headers,
-        json={"input_chars": len(prompt)},
-    )
-    assert first.status_code == 200, first.text
-    floor_quote = quote_points_from_input_len(len(prompt))
-    assert first.json()["points"] == floor_quote
-    assert "8000" not in first.text
-    assert "8400" not in first.text
-    assert "token" not in first.text.lower()
-
-    principal = Principal(
-        school_id="school-a",
-        membership_id="m1",
-        scopes=["ai:run", "ai:read"],
-        iss="pico-test-issuer",
-        aud="pico-api",
-        exp=0,
-        raw={},
-    )
-    factory = session_factory()
-    async with factory() as session:
-        task, run = await create_task(session, principal, "t", prompt)
-        task.conversation_id = "convo-hi"
-        await session.commit()
-        run_id = run.id
-        task_id = task.id
-
-    await record_usage_event(
-        school_id="school-a",
-        membership_id="m1",
-        kind="llm",
-        model="gpt-5.6-sol",
-        prompt_tokens=8393,
-        completion_tokens=25,
-        total_tokens=8418,
-        tokens_unknown=False,
-        estimated=False,
-        task_id=task_id,
-        run_id=run_id,
-        source="true_pi",
-        extra={"cached_tokens": 0, "reasoning_tokens": 0},
-        idempotency_key=f"llm:{run_id}",
-    )
-    suitcase = _llm_pts(8393, 25, 8418, {"cached_tokens": 0, "reasoning_tokens": 0})
-    from app.points_meter import milli_from_row
-
-    suitcase_milli = milli_from_row(
-        tokens_unknown=False,
-        prompt_tokens=8393,
-        completion_tokens=25,
-        total_tokens=8418,
-        extra={"cached_tokens": 0, "reasoning_tokens": 0},
-        kind="llm",
-        model="gpt-5.6-sol",
-    )
-    teacher = await client.get("/v1/usage/events", headers=headers, params={"kind": "llm"})
-    row = next(e for e in teacher.json()["events"] if e["run_id"] == run_id)
-    assert row["points"] == suitcase
-    assert "prompt_tokens" not in row
-    assert "token" not in teacher.text.lower()
-    assert "未结算" not in teacher.text
-
-    settled = await client.get("/v1/usage/points", headers=headers, params={"run_id": run_id})
-    assert settled.json()["phase"] == "settled"
-    assert settled.json()["points"] == suitcase
-
-    quoted = await client.post(
-        "/v1/usage/points/quote",
-        headers=headers,
-        json={"input_chars": len(prompt), "conversation_id": "convo-hi"},
-    )
-    assert quoted.status_code == 200
-    assert quoted.json()["points"] == quote_points_from_input_len(
-        len(prompt), resident_milli=suitcase_milli
-    )
-    assert "8393" not in quoted.text
-    assert "8418" not in quoted.text
-    assert "token" not in quoted.text.lower()
-
-    fresh = await client.post(
-        "/v1/usage/points/quote",
-        headers=headers,
-        json={"input_chars": len(prompt), "conversation_id": "convo-new"},
-    )
-    assert fresh.json()["points"] == floor_quote
-
-    for cid in ("new", "search", "NEW"):
-        placeholder = await client.post(
-            "/v1/usage/points/quote",
-            headers=headers,
-            json={"input_chars": len(prompt), "conversation_id": cid},
-        )
-        assert placeholder.json()["points"] == floor_quote, cid
-
-    hook = {"Authorization": "Bearer hook-secret-token"}
-    await _seed_export_run(run_id)
-    exported = await client.get(
-        "/v1/internal/usage/export",
-        headers=hook,
-        params={"school_id": "school-a", "limit": 50},
-    )
-    meter = next(e for e in exported.json()["events"] if e["run_id"] == run_id)
-    assert meter["prompt_tokens"] == 8393
-    assert meter["completion_tokens"] == 25
-    assert meter["total_tokens"] == 8418
-    assert meter["points"] == suitcase
-    assert "rate" not in (meter.get("extra") or {})
-    assert "formula" not in (meter.get("extra") or {})
-
-
-async def test_write_path_expands_cache_split_and_bills_weighted(client: AsyncClient):
+async def test_write_path_expands_cache_split_and_keeps_total(client: AsyncClient):
     from app.auth import Principal
     from app.db import session_factory
     from app.run_service import create_task
@@ -902,16 +703,15 @@ async def test_write_path_expands_cache_split_and_bills_weighted(client: AsyncCl
         extra={"cached_tokens": 7680, "reasoning_tokens": 12},
         idempotency_key=f"llm:{run_id}",
     )
-    cache_pts = _llm_pts(8738, 78, 8816, {"cached_tokens": 7680, "reasoning_tokens": 12})
     teacher = await client.get("/v1/usage/events", headers=headers, params={"kind": "llm"})
     row = next(e for e in teacher.json()["events"] if e["run_id"] == run_id)
-    assert row["points"] == cache_pts
-    assert "prompt_tokens" not in row
+    assert row["total_tokens"] == 8816
+    assert row["prompt_tokens"] == 8738 and row["cached_tokens"] == 7680
     assert "cached_tokens" not in (row.get("extra") or {})
-    assert "token" not in teacher.text.lower()
+    assert "token" in teacher.text.lower()
 
-    settled = await client.get("/v1/usage/points", headers=headers, params={"run_id": run_id})
-    assert settled.json()["points"] == cache_pts
+    settled = await client.get("/v1/usage/tokens", headers=headers, params={"run_id": run_id})
+    assert settled.json()["total_tokens"] == 8816
 
     hook = {"Authorization": "Bearer hook-secret-token"}
     await _seed_export_run(run_id)
@@ -924,8 +724,7 @@ async def test_write_path_expands_cache_split_and_bills_weighted(client: AsyncCl
     assert meter["prompt_tokens"] == 8738
     assert meter["completion_tokens"] == 78
     assert meter["total_tokens"] == 8816
-    assert meter["points"] == cache_pts
-    assert (meter.get("extra") or {}).get("cached_tokens") == 7680
+    assert meter["cached_tokens"] == 7680
     assert (meter.get("extra") or {}).get("reasoning_tokens") == 12
     assert "rate" not in (meter.get("extra") or {})
     assert "formula" not in (meter.get("extra") or {})
@@ -939,10 +738,10 @@ async def test_school_bill_to_shown_to_teacher_tagged_and_in_export(client: Asyn
         tokens={"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
     )
     from app.db import session_factory as _sf
-    from app.usage_ledger import used_millipoints_today
+    from app.usage_ledger import used_tokens_today
 
     async with _sf()() as session:
-        used_before = await used_millipoints_today(session, _principal())
+        used_before = await used_tokens_today(session, _principal())
     await _seed_export_run("run-school-bill")
     school_row = await record_usage_event(
         school_id="school-a",
@@ -974,11 +773,11 @@ async def test_school_bill_to_shown_to_teacher_tagged_and_in_export(client: Asyn
     assert by_bill["member"]["event_count"] == 1
     assert by_bill["school"]["event_count"] == 1
     assert by_bill["school"]["calls"] == 1
-    assert "total_tokens" not in by_bill["school"]
+    assert "total_tokens" in by_bill["school"]
 
     # The allowance alone stays member-only: the school row costs the teacher nothing.
     async with _sf()() as session:
-        assert await used_millipoints_today(session, _principal()) == used_before
+        assert await used_tokens_today(session, _principal()) == used_before
 
     school_tok = await _token(
         client, member="m1", scopes=["ai:run", "ai:read", "ai:school-run"]
@@ -999,9 +798,6 @@ async def test_school_bill_to_shown_to_teacher_tagged_and_in_export(client: Asyn
     assert school["extra"]["bill_to"] == "school"
     assert school["membership_id"] == "m1"
     assert school["billing"] is False
-
-
-
 
 async def test_school_month_admin_tokens_and_calls_by_payer(client: AsyncClient):
     """Admin month read (edu-core#4350): per account × payer, tokens of known rows and the
@@ -1111,7 +907,7 @@ def _principal():
     )
 
 
-async def _search_row(run_id: str) -> str:
+async def _search_row(run_id: str) -> int | None:
     row = await record_usage_event(
         school_id="school-a",
         membership_id="m1",
@@ -1123,20 +919,10 @@ async def _search_row(run_id: str) -> str:
         run_id=run_id,
     )
     assert row is not None
-    return points_from_row(
-        tokens_unknown=True,
-        prompt_tokens=None,
-        completion_tokens=None,
-        total_tokens=None,
-        extra={"ok": True, "query_count": 1},
-        kind="search",
-        model="web_search",
-    )
+    return row.total_tokens
 
-
-async def test_points_count_up_while_the_run_goes(client: AsyncClient):
-    """#1171: a running run reports 已用 from its latest turn_end total, priced on the real model."""
-    from decimal import Decimal
+async def test_tokens_count_up_while_the_run_goes(client: AsyncClient):
+    """#1171: a running run reports 已用 from its latest turn_end total."""
 
     from app.db import append_event, session_factory
     from app.run_service import create_task
@@ -1150,8 +936,8 @@ async def test_points_count_up_while_the_run_goes(client: AsyncClient):
         run_id = run.id
         await append_event(session, run_id, "run.model", {"backend_model": "gemini-3.8-flash"})
 
-    first = await client.get("/v1/usage/points", headers=headers, params={"run_id": run_id})
-    assert first.json() == {"phase": "live", "points": None, "wallet": False, "run_id": run_id}
+    first = await client.get("/v1/usage/tokens", headers=headers, params={"run_id": run_id})
+    assert first.json() == {"phase": "live", "total_tokens": None, "run_id": run_id}
 
     async with session_factory()() as session:
         await append_event(session, run_id, "agent.step", {"phase": "turn_end", "step": 1,
@@ -1162,19 +948,9 @@ async def test_points_count_up_while_the_run_goes(client: AsyncClient):
                       "cached_tokens": 4000}})
     search = await _search_row(run_id)
 
-    live = (await client.get("/v1/usage/points", headers=headers, params={"run_id": run_id})).json()
+    live = (await client.get("/v1/usage/tokens", headers=headers, params={"run_id": run_id})).json()
     assert live["phase"] == "live"
-    llm = points_from_row(
-        tokens_unknown=False,
-        prompt_tokens=9000,
-        completion_tokens=300,
-        total_tokens=9300,
-        extra={"cached_tokens": 4000},
-        kind="llm",
-        model="gemini-3.8-flash",
-    )
-    assert Decimal(live["points"]) == Decimal(llm) + Decimal(search)
-
+    assert live["total_tokens"] == 9300 and search is None
 
 async def test_finished_run_without_its_llm_row_is_not_settled_on_search_alone(
     client: AsyncClient,
@@ -1192,7 +968,7 @@ async def test_finished_run_without_its_llm_row_is_not_settled_on_search_alone(
         run_id = run.id
     await _search_row(run_id)
 
-    early = (await client.get("/v1/usage/points", headers=headers, params={"run_id": run_id})).json()
+    early = (await client.get("/v1/usage/tokens", headers=headers, params={"run_id": run_id})).json()
     assert early["phase"] == "pending"
 
     await emit_llm_usage_after_run(
@@ -1200,13 +976,12 @@ async def test_finished_run_without_its_llm_row_is_not_settled_on_search_alone(
         token_usage={"prompt_tokens": 10, "completion_tokens": 0, "total_tokens": 10},
         source="test",
     )
-    done = (await client.get("/v1/usage/points", headers=headers, params={"run_id": run_id})).json()
+    done = (await client.get("/v1/usage/tokens", headers=headers, params={"run_id": run_id})).json()
     assert done["phase"] == "settled"
 
 
-async def test_summary_prices_each_row_on_its_model_and_cache(client: AsyncClient):
-    """#1173: the usage page adds up per-row points (= 实际 / export), not a GPT-priced token sum."""
-    from decimal import Decimal
+async def test_summary_counts_actual_tokens_without_adding_cache_twice(client: AsyncClient):
+    """#1173: the usage page adds up per-row totals."""
 
     extra = {"cached_tokens": 6000}
     await record_usage_event(
@@ -1223,23 +998,13 @@ async def test_summary_prices_each_row_on_its_model_and_cache(client: AsyncClien
         idempotency_key="llm:run-sum",
     )
     search = await _search_row("run-sum")
-    llm = points_from_row(
-        tokens_unknown=False,
-        prompt_tokens=10000,
-        completion_tokens=500,
-        total_tokens=10500,
-        extra=extra,
-        kind="llm",
-        model="gemini-3.8-flash",
-    )
+    llm = 10500
+
     headers = await _auth(client)
     days = (await client.get("/v1/usage/summary", headers=headers)).json()["days"]
-    by_kind = {row["kind"]: row["points"] for row in days}
+    by_kind = {row["kind"]: row["total_tokens"] for row in days}
     assert by_kind["llm"] == llm
     assert by_kind["search"] == search
-    gpt_guess = _llm_pts(10000, 500, 10500)
-    assert Decimal(by_kind["llm"]) < Decimal(gpt_guess)
-
 
 async def test_lane_named_llm_row_prices_on_the_lane_backend(monkeypatch):
     """#1173: a row that only names the lane is priced on that lane's backend, not GPT."""
@@ -1314,7 +1079,6 @@ async def test_failed_turn_is_on_the_bill_with_why_and_filters_by_status(client:
 async def test_run_release_export_and_legacy_cursors(client, outcome):
     """#1582: three tools precede another teacher; pull before and after finalization."""
     from datetime import UTC, datetime, timedelta
-    from decimal import Decimal
 
     from app.db import RunRow, TaskRow, UsageEventRow, session_factory
     from app.usage_ledger import usage_event_dict
@@ -1340,7 +1104,7 @@ async def test_run_release_export_and_legacy_cursors(client, outcome):
             stored = await session.get(UsageEventRow, row.id)
             stored.created_at = t + timedelta(seconds=i)
             await session.commit()
-        baseline[row.id] = usage_event_dict(row)["points"]
+        baseline[row.id] = usage_event_dict(row)["total_tokens"]
     other = await record_usage_event(school_id="school-a", membership_id="m2", kind="llm",
         run_id="other", model="gpt-5.6-sol", prompt_tokens=1000, completion_tokens=0,
         total_tokens=1000, idempotency_key="release:other")
@@ -1355,7 +1119,7 @@ async def test_run_release_export_and_legacy_cursors(client, outcome):
         return response.json()
     before = await pull(limit=1)
     assert [e["id"] for e in before["events"]] == [other.id]
-    assert Decimal(before["events"][0]["points"]) > 0
+    assert before["events"][0]["total_tokens"] > 0
     assert before["next"] is None
     async with factory() as session:
         run = await session.get(RunRow, "long")
@@ -1376,16 +1140,12 @@ async def test_run_release_export_and_legacy_cursors(client, outcome):
             assert page["next"]["since"] == (t + timedelta(seconds=seconds)).isoformat()
             cursor = page["next"]
         assert set(baseline) <= seen.keys()
-        for eid, points in baseline.items():
-            expected = (None if points is None else "0.000") if outcome == "failed" else points
-            assert seen[eid]["points"] == expected
-        if outcome == "failed":
-            assert sum(Decimal(seen[eid]["points"]) for eid in baseline if seen[eid]["points"] is not None) == 0
-    if outcome == "failed":
-        # The isolated deep runner reads this existing billing endpoint.
-        bill = await client.get("/v1/usage/points", headers=await _auth(client),
-                                params={"run_id": "long"})
-        assert bill.json()["points"] == "0.000"
+        for eid, tokens in baseline.items():
+            assert seen[eid]["total_tokens"] == tokens
+    bill = await client.get("/v1/usage/tokens", headers=await _auth(client),
+                            params={"run_id": "long"})
+    assert bill.json()["total_tokens"] == 4040
+
     # A paused run re-enters running, then finishes: the same IDs are safe to deduplicate.
     if outcome == "paused":
         async with factory() as session:
@@ -1418,7 +1178,7 @@ async def test_failed_llm_export_keeps_usage_and_error(client):
     exported = await client.get("/v1/internal/usage/export",
                                headers={"Authorization": "Bearer hook-secret-token"})
     event, = exported.json()["events"]
-    assert event["points"] == "0.000"
+    assert "points" not in event
     assert event["total_tokens"] == 1020
     assert event["extra"]["status"] == "failed"
     assert event["extra"]["error_code"] == "upstream_timeout"
@@ -1438,84 +1198,230 @@ async def test_failed_tool_views_match_export(client, view):
         session.add(RunRow(id="long", task_id="task", status="running"))
         await session.commit()
     row = await record_usage_event(school_id="school-a", membership_id="m1", run_id="long",
-                                   kind="search", model="web_search", extra={"ok": True})
+                                   kind="search", model="web_search", total_tokens=14, extra={"ok": True})
     headers = await _auth(client)
     url = f"/v1/usage/events/{row.id}"
     before = (await client.get(url, headers=headers)).json()["event"]
-    assert float(before["points"]) > 0
+    assert float(before["total_tokens"]) > 0
     async with session_factory()() as session:
         run = await session.get(RunRow, "long")
         run.status = "failed"
         await session.commit()
     hook = {"Authorization": "Bearer hook-secret-token"}
     exported, = (await client.get("/v1/internal/usage/export", headers=hook)).json()["events"]
-    assert exported["id"] == row.id and exported["points"] == "0.000"
+    assert exported["id"] == row.id and exported["total_tokens"] == 14
     if view == "list":
         event, = (await client.get("/v1/usage/events", headers=headers)).json()["events"]
-        assert event == {**before, "points": "0.000"}
+        assert event == before
     elif view in ("detail", "admin"):
         if view == "admin":
             headers = await _auth(client, member="admin", scopes=["ai:read", "ai:admin"])
-        assert (await client.get(url, headers=headers)).json()["event"] == {**before, "points": "0.000"}
+        assert (await client.get(url, headers=headers)).json()["event"] == before
     elif view == "page":
         html = (await client.get("/v1/usage", headers=headers)).text
-        assert "<td>0.000</td><td>long</td>" in html and "积分 0.000" in html
+        assert "<td>14</td><td>long</td>" in html and "token 14" in html
     elif view == "summary":
         day, = (await client.get("/v1/usage/summary", headers=headers)).json()["days"]
         assert day["event_count"] == day["calls"] == 1
-        assert day["points"] == "0.000"
+        assert day["total_tokens"] == 14
     else:
         async with session_factory()() as session:
             summary = await owner_usage_today(session)
-        assert summary["kinds"][0]["points"] == summary["entries"][0]["points"] == "0.000"
+        assert summary["kinds"][0]["total_tokens"] == summary["entries"][0]["total_tokens"] == 14
+
+_SERVICE = {"Authorization": "Bearer hook-secret-token"}
+_PROXY = {"Authorization": "Bearer pico-dev", "X-Pico-Membership-Id": "school-a:m1"}
+_CHAT = {"model": "pico-fast", "messages": [{"role": "user", "content": "你好"}]}
+_DENIED = {"code": "tokens.exhausted",
+           "message": "今日 AI 用量已达上限，明天 0 点恢复；如需提高，请联系学校管理员"}
+_RECORD = {"call_id": "c1", "school_id": "school-a", "membership_id": "m1", "conversation_id": "conv",
+               "kind": "llm", "model": "deepseek-chat", "prompt_tokens": 80, "cached_tokens": 20,
+               "completion_tokens": 10, "total_tokens": 90, "entry": "workbench.web", "bill_to": "member"}
+_ALLOWANCE = "/v1/internal/usage/allowance?school_id=school-a&membership_id=m1"
 
 
-@pytest.mark.parametrize("had_prior_success", [False, True])
-async def test_points_quote_ignores_failed_runs_in_conversation(client, had_prior_success):
-    from datetime import UTC, datetime, timedelta
-    from decimal import Decimal
+async def _limited(client, limit, member="m1"):
+    import jwt
+    from app.settings import get_settings
 
-    from app.db import RunRow, TaskRow, UsageEventRow, session_factory
+    s = get_settings()
+    claims = jwt.decode(await _token(client, member=member), s.pico_jwt_secret,
+                        algorithms=["HS256"], audience=s.pico_jwt_aud)
+    token = jwt.encode({**claims, "allowance_tokens_today": limit}, s.pico_jwt_secret)
+    return {"Authorization": f"Bearer {token}", "X-Pico-Membership-Id": "school-a:m2"}
 
-    headers = await _auth(client)
-    t = datetime(2026, 12, 11, 10, tzinfo=UTC).replace(tzinfo=None)
-    cid = f"quote-fail-{had_prior_success}"
-    factory = session_factory()
-    async with factory() as session:
-        session.add(TaskRow(id="t1", school_id="school-a", membership_id="m1", conversation_id=cid))
-        if had_prior_success:
-            session.add(RunRow(id="r-ok", task_id="t1", status="succeeded", ended_at=t))
-        session.add(RunRow(id="r-fail", task_id="t1", status="failed", ended_at=t + timedelta(seconds=10)))
+
+@pytest.fixture
+def school(monkeypatch):
+    from app import edu_school
+    from fastapi import HTTPException
+
+    limits = {"m1": 90, "m2": None}
+
+    async def read(principal, path):
+        assert principal.school_id == "school-a"
+        assert path == "/v1/pico/membership/allowance"
+        if not limits:
+            raise HTTPException(502, {"code": "edu.unreachable", "message": "学校现在连不上"})
+        return {"allowance_tokens_today": limits[principal.membership_id]}
+
+    monkeypatch.setattr(edu_school, "_edu_get", read)
+    return limits
+
+
+@pytest.mark.parametrize("auth", [{}, {"Authorization": "Bearer wrong"}])
+async def test_token_service_auth(client, auth):
+    assert (await client.post("/v1/internal/usage/record", headers=auth, json=_RECORD)).status_code == 401
+    assert (await client.get(_ALLOWANCE, headers=auth)).status_code == 401
+
+
+async def test_token_service_record(client, school, monkeypatch):
+    from app import usage_ledger
+
+    async def record(**changes):
+        return await client.post("/v1/internal/usage/record", headers=_SERVICE,
+                                 json={**_RECORD, **changes})
+
+    first = await record()
+    assert first.status_code == 200 and first.json() == (await record()).json()
+    for field in ("entry", "bill_to"):
+        assert (await record(**{field: "unregistered"})).status_code == 422
+    assert (await record(entry="workbench.unregistered")).status_code == 422
+    missing = dict.fromkeys(("prompt_tokens", "cached_tokens", "completion_tokens", "total_tokens"))
+    assert (await record(call_id="c2", **missing)).status_code == 200
+    assert (await record(call_id="c3", bill_to="personal")).status_code == 200
+    assert (await record(call_id="c4", bill_to="school")).status_code == 200
+    events = (await client.get("/v1/internal/usage/export", headers=_SERVICE)).json()["events"]
+    assert len(events) == 4
+    for event in events:
+        assert event["extra"]["entry"] == "workbench.web"
+        assert event["extra"]["conversation_id"] == "conv"
+        assert "points" not in event and "cached_tokens" not in event["extra"]
+        for key in missing:
+            assert event[key] == (None if event["tokens_unknown"] else _RECORD[key])
+    assert sum(e["tokens_unknown"] for e in events) == 1
+    assert (await client.get(_ALLOWANCE, headers=_SERVICE)).json() == {
+        "used_tokens_today": 90, "allowance_tokens_today": 90}
+    assert (await client.get(_ALLOWANCE.replace("m1", "m2"), headers=_SERVICE)).json() == {
+        "used_tokens_today": 0, "allowance_tokens_today": None}
+
+    async def failed_write(**kwargs):
+        return None
+
+    monkeypatch.setattr(usage_ledger, "_record_usage_event_inner", failed_write)
+    assert (await record(call_id="c5")).status_code >= 500
+
+
+@pytest.mark.parametrize("door", ["mobile", "retry", "web", "sidebar"])
+async def test_token_gate_before_new_run(client, school, monkeypatch, door):
+    from app import run_service
+    from app.db import RunRow, session_factory
+    from sqlalchemy import select
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("reached model or background")
+
+    monkeypatch.setattr(run_service, "start_run_background", forbidden)
+    monkeypatch.setattr("app.openai_compat._day_use_system_block", forbidden)
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", forbidden)
+    await _seed_llm(school="school-a", member="m1", run_id="used", tokens={"total_tokens": 90})
+    headers = await _limited(client, 90)
+    if door == "mobile":
+        r = await client.post("/v1/tasks", headers=headers, json={"prompt": "做", "source": "mobile"})
+    elif door == "retry":
+        r = await client.post("/v1/runs/used/retry", headers=headers)
+    else:
+        r = await client.post("/v1/chat/completions", headers=_PROXY if door == "web" else headers,
+                              json={**_CHAT, "stream": door == "web"})
+        assert r.json().get("error") == r.json()["detail"]
+    assert (r.status_code, r.json().get("detail")) == (403, _DENIED)
+    async with session_factory()() as session:
+        assert (await session.scalars(select(RunRow.id))).all() == ["used"]
+
+
+async def test_token_school_unreachable(client, school, monkeypatch):
+    school.clear()
+
+    async def forbidden(*args, **kwargs):
+        pytest.fail("school failure must precede model")
+
+    monkeypatch.setattr("app.openai_compat._day_use_system_block", forbidden)
+    monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", forbidden)
+    web = await client.post("/v1/chat/completions", headers=_PROXY, json={**_CHAT, "stream": True})
+    for response in [await client.get(_ALLOWANCE, headers=_SERVICE), web]:
+        assert response.status_code == 502
+        assert response.json()["detail"] == {"code": "edu.unreachable", "message": "学校现在连不上"}
+    assert web.json().get("error") == web.json()["detail"]
+
+
+async def test_token_retry_concurrent_then_resend(client, monkeypatch):
+    import asyncio
+
+    from app import run_service
+
+    starts = []
+
+    async def start(rid, principal):
+        starts.append(rid)
+
+    monkeypatch.setattr(run_service, "start_run_background", start)
+    await _seed_llm(school="school-a", member="m1", run_id="used", tokens={"total_tokens": 90})
+    url = "/v1/runs/used/retry"
+    headers = await _limited(client, 91)
+    a, b = await asyncio.gather(*(client.post(url, headers=headers) for _ in range(2)))
+    c = await client.post(url, headers=await _limited(client, 0))
+    assert [a.status_code, b.status_code, c.status_code] == [200] * 3
+    assert a.json()["run"]["id"] == b.json()["run"]["id"] == c.json()["run"]["id"]
+    assert starts == [a.json()["run"]["id"]]
+
+
+async def test_token_export_estimate_and_missing(client):
+    for rid, tokens in [("estimate", {"estimated": True, "total_tokens": 4}), ("missing", None)]:
+        await _seed_llm(school="school-a", member="m1", run_id=rid, tokens=tokens)
+    events = (await client.get("/v1/internal/usage/export", headers=_SERVICE)).json()["events"]
+    assert len(events) == 2
+    for event in events:
+        assert event["tokens_unknown"] and not event["estimated"]
+        assert "points" not in event
+        assert all(event[k] is None for k in ("prompt_tokens", "cached_tokens", "completion_tokens", "total_tokens"))
+        view = await client.get("/v1/usage/tokens", headers=await _auth(client),
+                                params={"run_id": event["run_id"]})
+        assert view.json()["phase"] == "settled" and view.json()["total_tokens"] is None
+
+
+async def test_token_export_reads_stored_estimated_flag(client):
+    from app.db import UsageEventRow, session_factory
+
+    async with session_factory()() as session:
+        session.add(UsageEventRow(
+            school_id="school-a", membership_id="m1", kind="llm", idempotency_key="historical",
+            estimated=1, prompt_tokens=15, completion_tokens=3, total_tokens=18,
+        ))
         await session.commit()
-    if had_prior_success:
-        ok_row = await record_usage_event(
-            school_id="school-a", membership_id="m1", kind="llm", model="gpt-5.6-sol",
-            task_id="t1", run_id="r-ok", prompt_tokens=120_000, completion_tokens=500,
-            total_tokens=120_500, idempotency_key=f"{cid}:ok",
-        )
-        async with factory() as session:
-            stored = await session.get(UsageEventRow, ok_row.id)
-            stored.created_at = t
-            await session.commit()
-    baseline_resp = await client.post(
-        "/v1/usage/points/quote", headers=headers, json={"input_chars": 20, "conversation_id": cid},
-    )
-    assert baseline_resp.status_code == 200, baseline_resp.text
-    baseline_quote = Decimal(baseline_resp.json()["points"])
-    assert baseline_quote > 0
+    row, = (await client.get("/v1/internal/usage/export", headers=_SERVICE)).json()["events"]
+    assert row["estimated"] is True and "points" not in row
+    assert (row["prompt_tokens"], row["cached_tokens"], row["completion_tokens"], row["total_tokens"]) == (15, None, 3, 18)
 
-    fail_row = await record_usage_event(
-        school_id="school-a", membership_id="m1", kind="llm", model="gpt-5.6-sol",
-        task_id="t1", run_id="r-fail", prompt_tokens=2000, completion_tokens=10,
-        total_tokens=2010, extra={"status": "failed"}, idempotency_key=f"{cid}:fail",
-    )
-    async with factory() as session:
-        stored = await session.get(UsageEventRow, fail_row.id)
-        stored.created_at = t + timedelta(seconds=10)
-        await session.commit()
 
-    after_resp = await client.post(
-        "/v1/usage/points/quote", headers=headers, json={"input_chars": 20, "conversation_id": cid},
-    )
-    assert after_resp.status_code == 200, after_resp.text
-    assert Decimal(after_resp.json()["points"]) == baseline_quote
+async def test_web_limit_changes_during_turn_apply_to_next_turn(client, school, monkeypatch):
+    from pico_orchestrator.run_types import RunResult
+
+    calls = []
+
+    async def collect(prompt, principal, *args, **kwargs):
+        calls.append(principal.membership_id)
+        school["m1"] = 0
+        return RunResult(status="succeeded", final_text="已完成", token_usage={"total_tokens": 2})
+
+    monkeypatch.setattr("app.openai_compat._run_and_collect", collect)
+    school["m1"] = 1
+    response = await client.post("/v1/chat/completions", headers=_PROXY, json=_CHAT)
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["content"] == "已完成"
+    response = await client.post("/v1/chat/completions", headers=_PROXY, json=_CHAT)
+    assert response.status_code == 403 and response.json()["detail"] == _DENIED
+    response = await client.post("/v1/chat/completions", headers={
+        **_PROXY, "X-Pico-Membership-Id": "school-a:m2",
+    }, json=_CHAT)
+    assert response.status_code == 200, response.text
+    assert calls == ["m1", "m2"]

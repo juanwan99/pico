@@ -5,7 +5,8 @@
 exam AI marking failed for 14 minutes before anyone saw it. Never again flip
 blind:
 
-1. Preflight every candidate straight at the relay (DEEPSEEK_BASE_URL, pico-probe
+1. Check the drill membership's allowance, then preflight every candidate
+   straight at the relay (DEEPSEEK_BASE_URL, pico-probe
    token PICO_PROBE_API_KEY): one text
    turn, one image turn. Primary must pass both; at least one fallback must pass
    both (image work needs a landing). A fallback that is down now stays listed
@@ -17,7 +18,8 @@ blind:
 4. Write (and on rollback write again) one trail line to ~/pico-env-changes.log
    with --card / --why (pico_ops_watch.py env-record, pico#1273).
 
-Host-only. Never prints keys. Smoke membership only (never a real school).
+Host-only. Never prints keys. Export PICO_SMOKE_TENANT=school_id:membership_id
+for an active drill-school membership before running.
 
     python3 scripts/brain-switch.py --primary gemini-3.8-flash --fallbacks grok-4.6,gpt-5.6-sol \
         --card pico#1261 --why "..." --dry-run
@@ -29,11 +31,13 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import shutil
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
@@ -43,7 +47,6 @@ from probe_key import probe_key
 ROOT = Path(__file__).resolve().parents[1]
 PICO_ENV = Path("/opt/pico/.env")
 PICO_API = "http://127.0.0.1:18765"
-SMOKE_MEMBER = "smoke-school:smoke-e2e"
 IMAGE = ROOT / "testdata" / "brain" / "probe-ans.png"
 TEXT_ASK = "只回答一个数字：17乘以23等于多少？"
 TEXT_WANT = "391"
@@ -123,10 +126,38 @@ def relay_probe(base: str, key: str, model: str, content, want: str) -> dict:
     return {"ok": not err and want in reply, "s": round(time.time() - t0, 1), "err": err, "reply": reply[:80]}
 
 
-def pico_probe(token: str, lane: str, content, want: str, extra: dict | None = None) -> dict:
+def smoke_tenant(service_token: str) -> str | None:
+    tenant = os.environ.get("PICO_SMOKE_TENANT", "").strip()
+    school, _, member = tenant.partition(":")
+    if not school or not member:
+        print("BLOCKED 请设置 PICO_SMOKE_TENANT=学校编号:任职编号（演练校）")
+        return None
+    if not service_token:
+        print("BLOCKED 缺少 PICO_HOOK_SERVICE_TOKEN，无法查询演练校额度")
+        return None
+    query = urllib.parse.urlencode({"school_id": school, "membership_id": member})
+    req = urllib.request.Request(
+        f"{PICO_API}/v1/internal/usage/allowance?{query}",
+        headers={"Authorization": f"Bearer {service_token}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            data = json.load(resp)
+        limit = data["allowance_tokens_today"]
+        exhausted = limit is not None and data["used_tokens_today"] >= limit
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print("BLOCKED 无法查询 PICO_SMOKE_TENANT 的额度", exc)
+        return None
+    if exhausted:
+        print("BLOCKED PICO_SMOKE_TENANT 今日额度已用尽")
+        return None
+    return tenant
+
+
+def pico_probe(token: str, tenant: str, lane: str, content, want: str, extra: dict | None = None) -> dict:
     headers = {
         "Authorization": f"Bearer {token}",
-        "X-Pico-Membership-Id": SMOKE_MEMBER,
+        "X-Pico-Membership-Id": tenant,
         "X-Conversation-Id": str(uuid.uuid4()),
     }
     if extra:  # exam-style direct lane, same as edu AI marking
@@ -203,14 +234,14 @@ def recreate_api() -> None:
     raise RuntimeError("pico-api not healthy after recreate")
 
 
-def postcheck(token: str, *, ocr: bool = False) -> bool:
+def postcheck(token: str, tenant: str, *, ocr: bool = False) -> bool:
     exam = {"web_search": False, "allowed_tools": [], "force_agent": False, "reasoning_effort": "none"}
     checks = {
-        "text": pico_probe(token, "pico-fast", TEXT_ASK, TEXT_WANT),
-        "image": pico_probe(token, "pico-fast", image_content(IMAGE_ASK), IMAGE_WANT, exam),
+        "text": pico_probe(token, tenant, "pico-fast", TEXT_ASK, TEXT_WANT),
+        "image": pico_probe(token, tenant, "pico-fast", image_content(IMAGE_ASK), IMAGE_WANT, exam),
     }
     if ocr:  # edu exam handwriting transcription lane (edu-core#3522)
-        checks["ocr"] = pico_probe(token, "pico-ocr", image_content(IMAGE_ASK), IMAGE_WANT, exam)
+        checks["ocr"] = pico_probe(token, tenant, "pico-ocr", image_content(IMAGE_ASK), IMAGE_WANT, exam)
     for name, row in checks.items():
         print(json.dumps({"postcheck": name, **row}, ensure_ascii=False), flush=True)
     return all(row["ok"] for row in checks.values())
@@ -233,6 +264,9 @@ def main() -> int:
     args = ap.parse_args()
     fallbacks = [m.strip() for m in args.fallbacks.split(",") if m.strip()]
     env = env_file(PICO_ENV)
+    tenant = smoke_tenant(env.get("PICO_HOOK_SERVICE_TOKEN", ""))
+    if tenant is None:
+        return 1
     base, token = env.get("DEEPSEEK_BASE_URL", ""), env.get("PICO_OPENAI_PROXY_KEY", "")
     if not base or not token:
         print("MISSING DEEPSEEK_BASE_URL / PICO_OPENAI_PROXY_KEY")
@@ -267,7 +301,7 @@ def main() -> int:
     trail(args.card, f"brain-switch: {args.why} (backup {backup.name})")
     try:
         recreate_api()
-        ok = postcheck(token, ocr=bool(ocr))
+        ok = postcheck(token, tenant, ocr=bool(ocr))
         why = "postcheck failed"
     except Exception as exc:  # noqa: BLE001 — pico-api not up on the new env: roll back
         print("SWITCH FAILED", f"{type(exc).__name__}: {str(exc)[:200]}", flush=True)

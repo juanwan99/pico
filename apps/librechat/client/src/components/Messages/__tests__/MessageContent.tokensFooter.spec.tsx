@@ -15,39 +15,41 @@ jest.mock('../ContentRender', () => ({
   default: () => <div data-testid="content-render" />,
 }));
 
-jest.mock('~/hooks/Pico/usePointsMeter', () => ({
-  usePointsMeter: jest.fn(),
+jest.mock('~/hooks/Pico/useTokensMeter', () => ({
+  useTokensMeter: jest.fn(),
 }));
 
-const { usePointsMeter } = jest.requireMock('~/hooks/Pico/usePointsMeter') as {
-  usePointsMeter: jest.Mock;
+const { useTokensMeter } = jest.requireMock('~/hooks/Pico/useTokensMeter') as {
+  useTokensMeter: jest.Mock;
 };
 
-describe('MessageContent points footer (live content[] path)', () => {
+describe('MessageContent token footer (live content[] path)', () => {
   it('pins 实际 at the end of an assistant reply', () => {
-    usePointsMeter.mockReturnValue({
+    useTokensMeter.mockReturnValue({
       turnForMessage: (id: string) =>
-        id === 'a1' ? { messageId: 'a1', live: null, actual: '25.254' } : null,
+        id === 'a1' ? { messageId: 'a1', live: null, actual: 21000 } : null,
     });
     render(
       <MessageContent
+        currentEditId={null}
         message={{ messageId: 'a1', isCreatedByUser: false, content: [{ type: 'text', text: '好' }] } as never}
       />,
     );
-    expect(screen.getByTestId('pico-turn-points')).toHaveTextContent('实际 25.254 积分');
+    expect(screen.getByTestId('pico-turn-tokens')).toHaveTextContent('用量 2.1 万 token');
     expect(screen.queryByText('未结算')).not.toBeInTheDocument();
   });
 
   it('counts 已用 up on that reply until 实际 lands', () => {
-    usePointsMeter.mockReturnValue({
+    useTokensMeter.mockReturnValue({
       turnForMessage: (id: string) =>
-        id === 'a1' ? { messageId: 'a1', live: '12.500', actual: null } : null,
+        id === 'a1' ? { messageId: 'a1', live: 12500, actual: null } : null,
     });
     render(
       <MessageContent
+        currentEditId={null}
         message={{ messageId: 'a1', isCreatedByUser: false, content: [{ type: 'text', text: '好' }] } as never}
       />,
     );
-    expect(screen.getByTestId('pico-turn-points')).toHaveTextContent('已用 12.500 积分 · 进行中');
+    expect(screen.getByTestId('pico-turn-tokens')).toHaveTextContent('已用 1.3 万 token · 进行中');
   });
 });

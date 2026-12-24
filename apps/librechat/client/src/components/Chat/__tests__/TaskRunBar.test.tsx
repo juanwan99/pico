@@ -472,6 +472,12 @@ describe('PicoChatTaskBar continue wiring (#1607)', () => {
     parentMessageId: uuidv5(`${pausedRun.id}:user`, uuidv5.URL),
   };
 
+  it('displays the retry refusal verbatim', () => {
+    const error = '今日 AI 用量已达上限，明天 0 点恢复；如需提高，请联系学校管理员';
+    render(<PicoChatTaskBar {...base} ledger={ledger({ error })} />);
+    expect(screen.getByText(error)).toBeInTheDocument();
+  });
+
   it('shows cloud status only for the run submitted by the continue button', async () => {
     const view = render(<PicoChatTaskBar {...base} ledger={ledger()} />);
     await act(async () => { fireEvent.click(screen.getByTestId('task-continue-button')); });

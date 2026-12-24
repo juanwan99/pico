@@ -169,7 +169,6 @@ def _merge_token_usage(
             "charge",
             "amount",
             "billing",
-            "millipoints",
             "rate",
             "scale",
             "formula",

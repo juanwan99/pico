@@ -15,7 +15,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pico_orchestrator.features import (
     FEATURE_OFF_MESSAGE,
     FEATURE_SCOPES,
-    allowance_millipoints,
+    allowance_tokens,
     feature_enabled,
 )
 from pico_orchestrator.usage_hook import use_entry_of, valid_entry
@@ -49,7 +49,7 @@ REGISTERED_SCOPES = frozenset(
     | FEATURE_SCOPES
 )
 
-__all__ = ["allowance_millipoints", "feature_enabled"]
+__all__ = ["allowance_tokens", "feature_enabled"]
 BILL_TO_SCHOOL = "school"
 BILL_TO_MEMBER = "member"
 # edu-core#5598 (owner 11-14「每次调用必须同时带功能名和账别，缺一个就拒绝」): an

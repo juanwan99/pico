@@ -20,6 +20,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 os.environ.setdefault("PICO_OFFICE_URL", "embedded")
 
 
+@pytest.fixture
+def unlimited_school(monkeypatch):
+    """Offline proxy chat tests have no school server."""
+    async def allowance(principal, path):
+        assert path == "/v1/pico/membership/allowance"
+        return {"allowance_tokens_today": None}
+
+    monkeypatch.setattr("app.edu_school._edu_get", allowance)
+
+
 @pytest.fixture(autouse=True)
 def _empty_json_only_replay():
     """#1204: a replayed answer from one test must not leak into the next."""

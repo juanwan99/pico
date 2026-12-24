@@ -1,4 +1,4 @@
-"""Teacher-chosen feature switches and today's points allowance, read from the JWT.
+"""Teacher-chosen feature switches and today's token allowance, read from the JWT.
 
 edu stores the switches and the wallet; Pico only reads what edu signed into
 the token. No balance is stored here (USAGE-LEDGER §1). #1042.
@@ -6,18 +6,17 @@ the token. No balance is stored here (USAGE-LEDGER §1). #1042.
 Rules (owner 2026-09-16):
 - A token with no ``feat:*`` scope at all = every feature on (edu not rolled out).
 - A token with any ``feat:*`` scope = allowlist; features not listed are off.
-- ``allowance_points_today`` absent = no allowance gate.
+- ``allowance_tokens_today`` absent = no allowance gate.
 """
 
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
 from typing import Any
 
 FEATURE_PREFIX = "feat:"
 FEATURES = ("kb", "rerank", "image", "deep", "office")
 FEATURE_SCOPES = frozenset(f"{FEATURE_PREFIX}{name}" for name in FEATURES)
-ALLOWANCE_CLAIM = "allowance_points_today"
+ALLOWANCE_CLAIM = "allowance_tokens_today"
 
 # Gateway tools → the switch that must be on. Tools not listed are always allowed.
 FEATURE_BY_TOOL: dict[str, str] = {
@@ -56,19 +55,10 @@ def feature_for_tool(tool_name: str) -> str | None:
     return FEATURE_BY_TOOL.get((tool_name or "").strip())
 
 
-def allowance_millipoints(principal: Any) -> int | None:
-    """Today's allowance in millipoints (1 point = 1000), or None when the token
-    carries no allowance claim. Negative or garbage → 0 (fail-closed on a bad number)."""
+def allowance_tokens(principal: Any) -> int | None:
+    """Absent claim means unlimited. Invalid claims fail closed."""
     raw = getattr(principal, "raw", None)
     if not isinstance(raw, dict) or ALLOWANCE_CLAIM not in raw:
         return None
-    value = raw.get(ALLOWANCE_CLAIM)
-    if value is None or isinstance(value, bool):
-        return 0
-    try:
-        points = Decimal(str(value).strip())
-    except (InvalidOperation, ValueError):
-        return 0
-    if points.is_nan() or points.is_infinite() or points < 0:
-        return 0
-    return int((points * 1000).to_integral_value())
+    value = raw[ALLOWANCE_CLAIM]
+    return value if type(value) is int and value >= 0 else 0

@@ -60,8 +60,8 @@ async def pico_data(request, school):
                 principal = SimpleNamespace(school_id=school, membership_id=task.membership_id,
                                             scopes=[])
                 rows = await list_usage_events_for_run(session, principal, run.id)
-                fields = ('id', 'kind', 'points', 'tokens_unknown', 'estimated')
-                events = (usage_event_dict(row, run.status) for row in rows)
+                fields = ('id', 'kind', 'total_tokens', 'tokens_unknown', 'estimated')
+                events = (usage_event_dict(row) for row in rows)
                 return {'events': [{k: body[k] for k in fields} for body in events]}
             tasks = list((await session.scalars(select(TaskRow).where(
                 TaskRow.conversation_id == request['conversation_id']))).all())
@@ -197,12 +197,12 @@ def ledger(request):
     with psycopg.connect(required(os.environ, 'PICO_DEEP_EVAL_EDU_DSN'), connect_timeout=5,
             options='-c default_transaction_read_only=on -c statement_timeout=5000') as conn:
         rows = conn.execute(
-            "SELECT pico_event_id, points::text FROM public.pico_wallet_ledger "
+            "SELECT pico_event_id, total_tokens FROM public.pico_wallet_ledger "
             "WHERE kind='debit' AND billed_to='member' "
             "AND school_id=%s AND pico_event_id=ANY(%s)",
             (DRILL_SCHOOL_ID, event_ids)).fetchall()
-    return {'rows': [{'pico_event_id': event_id, 'points': points}
-                     for event_id, points in rows]}
+    return {'rows': [{'pico_event_id': event_id, 'total_tokens': tokens}
+                     for event_id, tokens in rows]}
 
 
 def timed_out(signum, frame):

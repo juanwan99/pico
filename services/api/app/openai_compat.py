@@ -386,33 +386,6 @@ def _normalized_model(model: str) -> str:
     return normalized.split("/")[-1] if "/" in normalized else normalized
 
 
-async def _gate_allowance_for_turn(
-    principal: Principal, prompt_text: str, *, personal_active: bool = False
-) -> None:
-    """#1042: refuse a new turn when today's priced usage + this turn's quote
-    exceeds the JWT allowance. No claim → no gate. Ledger read only, no wallet.
-
-    pico#1331「我的接口」: personal pays the model to the teacher's own
-    provider, not Pico points — the turn's own quote must not count against
-    the allowance. Per-use features still gate normally when invoked.
-    """
-    from pico_orchestrator.features import allowance_millipoints
-
-    if allowance_millipoints(principal) is None:
-        return
-    from app.points_meter import quote_millipoints_from_input_len
-    from app.usage_ledger import enforce_allowance
-
-    quote_milli = (
-        0
-        if personal_active
-        else quote_millipoints_from_input_len(len(prompt_text or ""))
-    )
-    factory = session_factory()
-    async with factory() as session:
-        await enforce_allowance(session, principal, quote_milli=quote_milli)
-
-
 def _assert_model_allowed(model: str, settings: Settings) -> None:
     if not settings.is_production:
         return
@@ -485,7 +458,7 @@ def _compat_usage_payload(
 ) -> dict[str, int] | None:
     """OpenAI-compat shell must not expose token numbers to teachers.
 
-    Native usage still lands on the Pico ledger. Formula stays in points_meter.
+    Native usage still lands on the Pico ledger.
     """
     del prompt, completion, provider_usage
     return None
@@ -1250,7 +1223,6 @@ async def _finalize_run(
                     "charge",
                     "amount",
                     "billing",
-                    "millipoints",
                     "rate",
                     "scale",
                     "formula",
@@ -2011,7 +1983,7 @@ async def chat_completions(
             # unsafe base_url / can't decrypt) — refuse the turn before any
             # model call, the same pre-flight shape as the allowance gate
             # below. No usage_events row is written, so there is nothing to
-            # bill on either the school model or a personal 0-point row.
+            # bill on either the school model or a personal row.
             raise HTTPException(
                 status_code=502,
                 detail={
@@ -2023,18 +1995,10 @@ async def chat_completions(
     def _bill_to_for_turn(p: Principal) -> str:
         return "personal" if personal_cfg is not None else payer_for(p)
 
-    # #1042: teacher switches + today's allowance, both read from the JWT.
+    # #1042: teacher switches + today's allowance.
     # Gate only at turn start; a running turn is never cut.
     if _normalized_model(body.model) == "pico-deep":
         enforce_feature(principal, "deep")
-    await _gate_allowance_for_turn(
-        principal, raw_for_user, personal_active=personal_cfg is not None
-    )
-    # AI 权 = 人权 on this page: the edu sidebar must not see this teacher's
-    # workbench cabinet (recent ledger titles) — that is another page's context.
-    day_use_block = (
-        "" if edu_sidebar else await _day_use_system_block(principal, x_pico_display_name)
-    )
     if body.metadata and not skill_snapshot:
         skill_snapshot = snapshot_for_skill(
             body.metadata.get("pico_skill_id")
@@ -2176,7 +2140,6 @@ async def chat_completions(
             # The draft + cw only reach attachments/ here: no box without them.
             raise
         logger.exception("named school materials inject failed")
-    teacher_extra = day_use_block or ""
     turn_images = merge_images(turn_images, conversation_images(conversation_id))
     # pico#1331「我的接口」看图: turn_images is fully merged by this point
     # (user message, native PDF pages, conversation memory, this turn's
@@ -2251,6 +2214,23 @@ async def chat_completions(
             title=title,
             prompt=prompt,
         )
+
+    # The endpoint is final after merging images. Synthetic titles start no turn.
+    if personal_cfg is None:
+        from app.usage_ledger import enforce_allowance
+
+        try:
+            await enforce_allowance(None, principal)
+        except HTTPException as exc:
+            # The OpenAI SDK reads error, while the sidebar reads detail.
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error": exc.detail, "detail": exc.detail},
+            )
+    # The sidebar must not see the teacher's workbench cabinet.
+    teacher_extra = (
+        "" if edu_sidebar else await _day_use_system_block(principal, x_pico_display_name)
+    )
 
     history = _history_for_agent(body.messages)
     # edu sidebar (附属标记) is chat, not delivery — never land files.

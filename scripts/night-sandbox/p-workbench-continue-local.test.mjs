@@ -10,6 +10,7 @@ test('临时栈覆盖已有执行器、旧运行时和模型提供方', () => {
   assert.equal(env.PICO_HOSTED_LOOP, '0');
   assert.equal(env.PICO_MODEL_PROVIDER, 'deepseek');
   assert.equal(env.DEEPSEEK_BASE_URL, 'http://127.0.0.1:12345/openai/v1');
+  assert.equal(env.PICO_EDU_BASE_URL, 'http://127.0.0.1:12345');
 });
 
 const pause = '先停在这里 · 到了单次时长上限 · 2 个可下载文件';

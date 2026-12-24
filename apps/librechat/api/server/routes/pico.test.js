@@ -710,44 +710,21 @@ describe('Pico proxy routes', () => {
     );
   });
 
-  it('proxies points quote and settle without extra query keys', async () => {
+  it('proxies token usage by run and conversation', async () => {
     global.fetch = jest.fn().mockResolvedValue({
       status: 200,
       headers: { get: () => 'application/json' },
-      text: async () => JSON.stringify({ phase: 'quote', points: '0.120', wallet: false }),
+      text: async () => JSON.stringify({ phase: 'settled', total_tokens: 120 }),
     });
-    const quoted = await request(app)
-      .post('/api/pico/v1/usage/points/quote')
-      .send({ input_chars: 80 });
-    expect(quoted.status).toBe(200);
+    await request(app).get('/api/pico/v1/usage/tokens?run_id=run_abc-1');
     expect(global.fetch).toHaveBeenCalledWith(
-      'http://127.0.0.1:18765/v1/usage/points/quote',
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({ input_chars: 80 }),
-      }),
-    );
-
-    await request(app)
-      .post('/api/pico/v1/usage/points/quote')
-      .send({ input_chars: 14, conversation_id: 'convo-hi' });
-    expect(global.fetch).toHaveBeenCalledWith(
-      'http://127.0.0.1:18765/v1/usage/points/quote',
-      expect.objectContaining({
-        method: 'POST',
-        body: JSON.stringify({ input_chars: 14, conversation_id: 'convo-hi' }),
-      }),
-    );
-
-    await request(app).get('/api/pico/v1/usage/points?run_id=run_abc-1');
-    expect(global.fetch).toHaveBeenCalledWith(
-      'http://127.0.0.1:18765/v1/usage/points?run_id=run_abc-1',
+      'http://127.0.0.1:18765/v1/usage/tokens?run_id=run_abc-1',
       expect.objectContaining({ method: 'GET' }),
     );
 
-    await request(app).get('/api/pico/v1/usage/points?conversation_id=c-1');
+    await request(app).get('/api/pico/v1/usage/tokens?conversation_id=c-1');
     expect(global.fetch).toHaveBeenCalledWith(
-      'http://127.0.0.1:18765/v1/usage/points?conversation_id=c-1',
+      'http://127.0.0.1:18765/v1/usage/tokens?conversation_id=c-1',
       expect.objectContaining({ method: 'GET' }),
     );
   });

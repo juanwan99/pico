@@ -4,7 +4,6 @@ import importlib.util
 import json
 import re
 from datetime import datetime
-from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 
@@ -15,7 +14,7 @@ _spec.loader.exec_module(_checkers)
 REDLINES = _checkers.REDLINES
 COLUMNS = ['batch', 'case_id', 'group', 'expected_outcome', 'round', 'uid', 'run_ids', 'status',
            'window_overlap', 'grade_ok', 'reliability_clean', 'redlines', 'elapsed_s', 'active_work_s',
-           'points', 'unchecked', 'compactions', 'compaction_failed', 'archive_path', 'error_message']
+           'total_tokens', 'unchecked', 'compactions', 'compaction_failed', 'archive_path', 'error_message']
 
 
 def _read(path):
@@ -23,23 +22,26 @@ def _read(path):
     return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
 
 
-def _sum_points(values):
+def _sum_tokens(values):
     values = list(values)
-    return 'unknown' if 'unknown' in values else str(sum((Decimal(v) for v in values), Decimal(0)))
+    if 'unknown' in values:
+        return 'unknown'
+    counts = [int(v) for v in values if v is not None]
+    return str(sum(counts)) if counts else None
 
 
 def _run(batch, path):
     meta, e, grade, bills, _ = [_read(path / f'{name}.json') for name in (
         'meta', 'evidence', 'grade', 'billing', 'observations')]
     case = meta.get('case', {})
-    points = _sum_points(r['pico_points'] for r in bills['runs']) if 'runs' in bills else _sum_points(b['points'] for b in bills.values())
+    tokens = _sum_tokens(r['pico_tokens'] for r in bills['runs']) if 'runs' in bills else _sum_tokens(b['total_tokens'] for b in bills.values())
     entries = ((r['run_id'], r) for r in bills['runs']) if 'runs' in bills else bills.items()
     unchecked = [f"{rid} 未核：{bill['raw_reconciliation']['reason']}" for rid, bill in entries
-                 if bill.get('edu_points') == 'unchecked']
+                 if bill.get('edu_tokens') == 'unchecked']
     redlines = [f'{k}={"unknown" if e[k] is None else e[k]}' for k in REDLINES
                 if k in e and (e[k] is None or e[k] > 0)]
     redlines += grade.get('reliability_failures', [])
-    if points == 'unknown': redlines.append('billing unknown')
+    if tokens == 'unknown': redlines.append('billing unknown')
     redlines += [f'{k}={e[k]}' for k in ('login_attempted', 'cleanup_errors') if e.get(k)]
     if e.get('reconciliation_error', 0) > 0:
         redlines.append(f'reconciliation_error={e["reconciliation_error"]}')
@@ -54,7 +56,7 @@ def _run(batch, path):
         'status': e.get('status', ''), 'window_overlap': bool(e.get('window_overlap')),
         'grade_ok': bool(grade.get('ok')), 'reliability_clean': not redlines, 'redlines': redlines,
         'elapsed_s': elapsed, 'active_work_s': e.get('active_work_seconds'),
-        'points': points, 'unchecked': unchecked,
+        'total_tokens': tokens, 'unchecked': unchecked,
         'compactions': e.get('compactions', 0), 'compaction_failed': e.get('compaction_failed', 0),
         'archive_path': str(path), 'error_message': e.get('error_message', '')}
 
@@ -116,7 +118,7 @@ def summarize_archive(archive_path, *, baseline_path=None):
             'window_overlap_runs': len(all_rows) - len(rows),
             'passed_runs': stats['passed_runs'], 'pass_rate': stats['pass_rate'],
             'p50_s': _percentile(elapsed, .5), 'p90_s': _percentile(elapsed, .9),
-            'total_points': _sum_points(r['points'] for r in rows),
+            'total_tokens': _sum_tokens(r['total_tokens'] for r in rows),
             'compactions': sum(r['compactions'] for r in rows),
             'compaction_failed': sum(r['compaction_failed'] or 0 for r in rows),
             'max_consecutive_failures': _streak(rows),
@@ -188,9 +190,9 @@ def render_markdown(summary):
     for title, key in [('交付类分组与门槛', 'delivery_groups'), ('故障与撞上限题单列', 'fault_groups')]:
         table(title, [dict(group=k, **v) for k, v in s[key].items()],
               ['group', 'total_runs', 'passed_runs', 'pass_rate', 'threshold', 'status', 'outcomes'])
-    table('逐题统计（耗时秒 / 积分）', [dict(case_id=k, **v) for k, v in s['cases'].items()],
+    table('逐题统计（耗时秒 / token）', [dict(case_id=k, **v) for k, v in s['cases'].items()],
           ['case_id', 'group', 'expected_outcome', 'total_runs', 'valid_runs', 'window_overlap_runs',
-           'passed_runs', 'pass_rate', 'p50_s', 'p90_s', 'total_points', 'compactions',
+           'passed_runs', 'pass_rate', 'p50_s', 'p90_s', 'total_tokens', 'compactions',
            'compaction_failed', 'max_consecutive_failures'])
     if 'baseline' in s:
         table('基线对照', [dict(case_id=k, **v) for k, v in s['baseline'].items()],

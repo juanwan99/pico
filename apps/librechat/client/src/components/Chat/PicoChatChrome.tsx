@@ -341,7 +341,7 @@ export function PicoChatTaskBar({
       ) : null}
       {ledger.error ? (
         <div className="border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-[12px] text-amber-900 dark:border-amber-900/40 dark:bg-amber-950/40 dark:text-amber-100">
-          账本：{ledger.error}
+          {ledger.error}
         </div>
       ) : null}
       <ChangeConfirmBanner taskId={ledger.task?.id} onChanged={ledger.refresh} />

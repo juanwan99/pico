@@ -9,7 +9,6 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
-from decimal import Decimal
 from time import monotonic
 from urllib.parse import urlparse
 
@@ -200,7 +199,7 @@ def finish(case, out, e, bills):
     records = json.loads((out / 'observations.json').read_text())
     events = [ev for record in records.values() for ev in record['events']]
     checks = []
-    total = Decimal(0)
+    total = 0
     for rid, record in records.items():
         run_events = record['events']
         kinds = {_stop_kind(ev) for ev in run_events} - {None}
@@ -216,19 +215,14 @@ def finish(case, out, e, bills):
         usage = bill.get('pico_events')
         if usage:
             amount, errors, *_ = edu.pico_usage(usage)
-            bill['pico_points'] = bill['points'] = 'unknown' if errors else str(amount)
-        elif usage == [] and bill.get('phase') != 'settled' and record['run']['status'] != 'failed':
-            bill['pico_points'] = '0'
+            bill['pico_tokens'] = bill['total_tokens'] = 'unknown' if errors or amount is None else str(amount)
         else:
             # Keep the settled view for the report, never replace it with an empty sum.
-            bill['pico_points'] = 'unknown'
-        if bill['pico_points'] == 'unknown':
+            bill['pico_tokens'] = 'unknown'
+        if bill['pico_tokens'] == 'unknown':
             e['reconciliation_error'] = 1
         else:
-            total += Decimal(bill['pico_points'])
-        if record.get('run') and edu.billing_violation(
-                record, bill['pico_points'], bill.get('edu_points')):
-            e['billing_overcharges'] = 1
+            total += int(bill['pico_tokens'])
 
     for kind in ('spend', 'wall'):
         matching = [check for check in checks if check['kind'] == kind]
@@ -250,7 +244,7 @@ def finish(case, out, e, bills):
         if not records:
             e['reconciliation_error'] = 1
         if not e.get('reconciliation_error'):
-            e['billed_millipoints'] = float(total * 1000)
+            e['billed_tokens'] = total
     if case['id'] == 'CAP3':
         e['auto_continue_count'] = sum(ev.get('type', ev.get('kind')) == 'run.resume' and
             ev.get('payload', {}).get('reason') != 'api.restart' for ev in events)

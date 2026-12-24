@@ -91,7 +91,7 @@ def test_request_model_keeps_librechat_content_and_sibling() -> None:
     assert images and images[0]["data"] == PNG_B64
 
 
-def test_http_content_data_url_reaches_run_caps(monkeypatch) -> None:
+def test_http_content_data_url_reaches_run_caps(monkeypatch, unlimited_school) -> None:
     captured: list[dict] = []
 
     async def fake_ledger(**kwargs):  # type: ignore[no-untyped-def]
@@ -134,7 +134,7 @@ def test_http_content_data_url_reaches_run_caps(monkeypatch) -> None:
         app.dependency_overrides.pop(get_settings, None)
 
 
-def test_http_sibling_image_urls_reach_run_caps(monkeypatch) -> None:
+def test_http_sibling_image_urls_reach_run_caps(monkeypatch, unlimited_school) -> None:
     captured: list[dict] = []
 
     async def fake_ledger(**kwargs):  # type: ignore[no-untyped-def]
@@ -174,7 +174,7 @@ def test_http_sibling_image_urls_reach_run_caps(monkeypatch) -> None:
         app.dependency_overrides.pop(get_settings, None)
 
 
-def test_http_relative_images_path_does_not_invent_pixels(monkeypatch) -> None:
+def test_http_relative_images_path_does_not_invent_pixels(monkeypatch, unlimited_school) -> None:
     captured: list[dict] = []
 
     async def fake_ledger(**kwargs):  # type: ignore[no-untyped-def]

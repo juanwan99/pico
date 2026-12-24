@@ -50,13 +50,13 @@ export function fakeEvents(events, runId, payload) {
   return events.map((event, index) => index === last ? { ...event, payload } : event);
 }
 
-const ledgerApi = /\/api\/pico\/v1\/(?:tasks\/[^/]+\/runs|runs\/([^/]+)\/events|usage\/points\?run_id=([^&]+))$/;
+const ledgerApi = /\/api\/pico\/v1\/(?:tasks\/[^/]+\/runs|runs\/([^/]+)\/events|usage\/tokens\?run_id=([^&]+))$/;
 export async function rewriteLedger(route, state) {
-  const [, runId, pointsId] = route.request().url().match(ledgerApi);
-  // PointsMeterProvider 会查询终态积分，只有虚构的运行在服务端查不到。
-  if (pointsId) {
-    if (pointsId !== state.latest?.id || route.request().method() !== 'GET') return route.fallback();
-    return route.fulfill({ json: { phase: 'settled', points: '0.000', wallet: false, run_id: pointsId } });
+  const [, runId, tokensId] = route.request().url().match(ledgerApi);
+  // TokensMeterProvider 会查询终态用量，只有虚构的运行在服务端查不到。
+  if (tokensId) {
+    if (tokensId !== state.latest?.id || route.request().method() !== 'GET') return route.fallback();
+    return route.fulfill({ json: { phase: 'settled', total_tokens: null, run_id: tokensId } });
   }
   const { status, payload, previous } = state.item;
   if (previous && runId && runId === state.latest?.id) {

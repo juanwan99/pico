@@ -54,7 +54,7 @@ def test_sidebar_enters_pi_whatever_model_edu_sends() -> None:
 def test_sidebar_never_gets_day_use_cabinet() -> None:
     """#761: the edu sidebar SYSTEM must not carry this teacher's workbench cabinet.
 
-    Source-level lock: day_use_block is only fetched when the turn is not a
+    Source-level lock: _day_use_system_block is only called when the turn is not a
     sidebar turn, and the sidebar decision happens before the fetch.
     """
     import ast
@@ -66,23 +66,24 @@ def test_sidebar_never_gets_day_use_cabinet() -> None:
         for node in tree.body
         if isinstance(node, ast.AsyncFunctionDef) and node.name == "chat_completions"
     )
-    day_use_line = None
-    sidebar_line = None
-    for node in ast.walk(fn):
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "day_use_block" for t in node.targets
-        ):
-            day_use_line = node.lineno
-            # Must be the conditional form: "" if edu_sidebar else await …
-            assert isinstance(node.value, ast.IfExp)
-            assert isinstance(node.value.test, ast.Name) and node.value.test.id == "edu_sidebar"
-            assert isinstance(node.value.body, ast.Constant) and node.value.body.value == ""
-        if isinstance(node, ast.Assign) and any(
-            isinstance(t, ast.Name) and t.id == "edu_sidebar" for t in node.targets
-        ):
-            sidebar_line = node.lineno
-    assert day_use_line is not None and sidebar_line is not None
-    assert sidebar_line < day_use_line
+    (fetch,) = [
+        node for node in ast.walk(fn)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "_day_use_system_block"
+    ]
+    (guard,) = [
+        node for node in ast.walk(fn)
+        if isinstance(node, ast.IfExp) and isinstance(node.orelse, ast.Await)
+        and node.orelse.value is fetch
+    ]
+    assert isinstance(guard.test, ast.Name) and guard.test.id == "edu_sidebar"
+    assert isinstance(guard.body, ast.Constant) and guard.body.value == ""
+    (sidebar,) = [
+        node for node in ast.walk(fn)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "edu_sidebar" for t in node.targets)
+    ]
+    assert sidebar.lineno < fetch.lineno
 
 
 def test_json_only_branch_uses_propose_hint_not_hands_hint() -> None:

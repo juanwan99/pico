@@ -173,7 +173,7 @@ def test_extract_returns_the_same_pixels_not_just_a_count() -> None:
 
 @pytest.mark.asyncio
 async def test_inspect_uploaded_pptx_then_next_chat_sees_those_pixels(
-    monkeypatch,
+    monkeypatch, unlimited_school,
 ) -> None:
     store = MemoryArtifactStore(run_id="run-infile")
     gw = build_default_gateway(store, register_unregistered_office=True)

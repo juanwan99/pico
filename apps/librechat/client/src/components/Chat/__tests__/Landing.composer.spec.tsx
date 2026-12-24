@@ -80,12 +80,12 @@ jest.mock('~/utils/picoModelPref', () => ({
   setPicoPlanOn: jest.fn(),
 }));
 
-jest.mock('~/hooks/Pico/usePointsMeter', () => ({
-  usePointsMeter: jest.fn(),
+jest.mock('~/hooks/Pico/useTokensMeter', () => ({
+  useTokensMeter: jest.fn(),
 }));
 
-const { usePointsMeter } = jest.requireMock('~/hooks/Pico/usePointsMeter') as {
-  usePointsMeter: jest.Mock;
+const { useTokensMeter } = jest.requireMock('~/hooks/Pico/useTokensMeter') as {
+  useTokensMeter: jest.Mock;
 };
 
 describe('Landing composer chrome', () => {
@@ -93,7 +93,7 @@ describe('Landing composer chrome', () => {
     sessionStorage.removeItem('pico:composerMaterials');
     mockHandleFiles.mockReset();
     mockSubmitMessage.mockReset();
-    usePointsMeter.mockReturnValue({ turnForMessage: () => null });
+    useTokensMeter.mockReturnValue({ turnForMessage: () => null });
   });
 
   it('U1: idle composer is one input + plus, no 调用技能与指令 second layer', () => {

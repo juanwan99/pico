@@ -33,6 +33,7 @@ jest.mock('@librechat/client', () => ({
 jest.mock('~/utils', () => ({ cn: jest.requireActual('~/utils/cn').default }));
 
 jest.mock('recoil', () => ({
+  ...jest.requireActual('recoil'),
   useRecoilValue: (key: string) =>
     key === 'submissionByIndex' ? mockSubmission : key === 'isSubmittingFamily' && mockSubmitting,
 }));
@@ -102,8 +103,8 @@ jest.mock('~/hooks/Pico/useComposerMaterials', () => ({
   useComposerMaterials: () => ({ open: false }),
 }));
 
-jest.mock('~/hooks/Pico/usePointsMeter', () => ({
-  PointsMeterProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+jest.mock('~/hooks/Pico/useTokensMeter', () => ({
+  TokensMeterProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }));
 
 jest.mock('~/hooks/Pico/PicoRunStepsContext', () => ({

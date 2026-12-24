@@ -49,11 +49,6 @@ def _turn(inp: int, out: int) -> list[dict[str, Any]]:
     ]
 
 
-def _one_milli_per_token(usage: dict[str, Any], model: str) -> int | None:
-    assert model
-    return int(usage.get("total_tokens") or 0)
-
-
 def _record(run_id: str, outcome: str, *, status: int | None = None) -> None:
     rec = upstream.start_llm_request(run_id)
     assert rec is not None
@@ -115,8 +110,7 @@ async def test_spend_pause_emits_evidence_before_stop_status() -> None:
             min_artifacts=0,
             max_seconds=10,
             backend_model="gemini-3.8-flash",
-            max_millipoints=1_000,
-            millipoints_for_usage=_one_milli_per_token,
+            max_total_tokens=1_000,
         ),
         transport=FakeTransport(
             scripted=[{"type": "agent_start"}, *_turn(600, 100), *_turn(600, 100)],

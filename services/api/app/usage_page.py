@@ -122,9 +122,9 @@ def _usage_html(
     principal: Principal, summary: dict, page: UsagePage, filters: dict[str, list[str]],
 ) -> str:
     rows = []
-    for row, run_status in page.rows:
-        ev = teacher_usage_event_dict(row, run_status)
-        points = ev["points"] or "—"
+    for row in page.rows:
+        ev = teacher_usage_event_dict(row)
+        tokens = ev["total_tokens"]
         bill = ev["extra"]["bill_to"]
         rows.append(
             "<tr>"
@@ -132,7 +132,7 @@ def _usage_html(
             f"<td>{escape(str(ev.get('kind') or ''))}</td>"
             f"<td>{escape(str(ev.get('model') or '—'))}</td>"
             f"<td>{escape(_PAYER_LABELS[bill])}</td>"
-            f"<td>{escape(points)}</td>"
+            f"<td>{tokens if tokens is not None else '—'}</td>"
             f"<td>{escape(str(ev.get('run_id') or '—'))}</td>"
             "</tr>"
         )
@@ -143,13 +143,12 @@ def _usage_html(
 
     day_bits = []
     for d in summary.get("days") or []:
-        pts = d.get("points")
-        pts_label = str(pts) if isinstance(pts, str) and pts else "—"
+        total = d["total_tokens"]
         bill = str(d.get("bill_to") or "member")
         day_bits.append(
             f"<li>{escape(str(d.get('day')))} · {escape(str(d.get('kind')))} · "
             f"{escape(_PAYER_LABELS.get(bill, bill))} · "
-            f"{int(d.get('calls') or 0)} 次 · 积分 {escape(pts_label)}</li>"
+            f"{int(d.get('calls') or 0)} 次 · token {total if total is not None else '—'}</li>"
         )
     days_html = "\n".join(day_bits) or "<li>暂无汇总</li>"
     school = escape(principal.school_id)
@@ -193,7 +192,7 @@ nav {{ justify-content: flex-end; margin-top: 0.8rem; }}
 <h2>明细</h2>
 {_filter_controls(page, filters)}
 <table>
-<thead><tr>{time_head}{kind_head}<th>模型</th><th>记账</th><th>积分</th><th>run</th></tr></thead>
+<thead><tr>{time_head}{kind_head}<th>模型</th><th>记账</th><th>token</th><th>run</th></tr></thead>
 <tbody>
 {body_rows}
 </tbody>

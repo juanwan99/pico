@@ -569,7 +569,7 @@ def test_personal_endpoint_reason_classifies_without_leaking_model_word() -> Non
 
 
 # ---------------------------------------------------------------------------
-# Billing: personal turns record tokens at 0 points; other kinds unaffected
+# Billing: personal turns record tokens outside the daily allowance; other kinds unaffected
 # ---------------------------------------------------------------------------
 
 
@@ -580,43 +580,6 @@ def test_resolve_bill_to_personal_is_explicit_only() -> None:
     assert _resolve_bill_to("Personal") == "personal"
     assert _resolve_bill_to(None) == "member"
     assert _resolve_bill_to("school") == "school"
-
-
-def test_milli_from_row_zero_for_personal_llm_but_not_for_search_or_image() -> None:
-    from app.points_meter import milli_from_row
-
-    personal_llm = milli_from_row(
-        tokens_unknown=False,
-        prompt_tokens=10_000,
-        completion_tokens=2_000,
-        total_tokens=12_000,
-        kind="llm",
-        model="gpt-5.6-sol",
-        extra={"bill_to": "personal"},
-    )
-    assert personal_llm == 0
-
-    member_llm = milli_from_row(
-        tokens_unknown=False,
-        prompt_tokens=10_000,
-        completion_tokens=2_000,
-        total_tokens=12_000,
-        kind="llm",
-        model="gpt-5.6-sol",
-        extra={"bill_to": "member"},
-    )
-    assert member_llm is not None and member_llm > 0
-
-    # Per-use features never carry bill_to=personal; unaffected either way.
-    search = milli_from_row(
-        tokens_unknown=True,
-        prompt_tokens=None,
-        completion_tokens=None,
-        total_tokens=None,
-        kind="search",
-        extra={"query_count": 1},
-    )
-    assert search is None or search >= 0
 
 
 def test_usage_event_dict_accepts_personal_bill_to() -> None:
@@ -773,13 +736,20 @@ def test_chat_completions_image_on_vision_capable_personal_model_stays_personal(
     client, tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Same shape, but the teacher's own model *can* see — must stay
-    personal (own key, own base_url, 0 llm points billed as personal)."""
+    personal (own key, own base_url, billed as personal)."""
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-school")
     monkeypatch.setenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com/v1")
     monkeypatch.setenv("PICO_MODEL_PROVIDER", "deepseek")
     monkeypatch.delenv("KIMI_API_KEY", raising=False)
 
     headers = _headers()
+    import jwt
+
+    settings = get_settings()
+    claims = jwt.decode(headers["Authorization"].split()[1], settings.pico_jwt_secret,
+                        algorithms=["HS256"], audience=settings.pico_jwt_aud)
+    claims["allowance_tokens_today"] = 0
+    headers["Authorization"] = "Bearer " + jwt.encode(claims, settings.pico_jwt_secret)
     _put_personal_endpoint(client, headers, model="gpt-4o-mini")  # vision-capable
 
     captured: dict = {}
