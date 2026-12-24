@@ -340,19 +340,25 @@ async def test_pi_waiting_for_a_key_slot_does_not_stall(monkeypatch: pytest.Monk
         assert result.status == "succeeded", result.error
 
 
-@pytest.mark.asyncio
-async def test_proxy_unreachable_tells_the_teacher_ai_is_offline(monkeypatch) -> None:
+@pytest.mark.parametrize("raw", [
+    "502 status code (no body)",
+    "OpenAI API error (502): 502 status code (no body)",
+])
+def test_proxy_unreachable_tells_the_teacher_ai_is_offline(raw: str) -> None:
+    """Pi's SDK drops the proxy body on both Chat Completions and Responses."""
     from pico_orchestrator.user_errors import user_message_for_error
 
-    async def unreachable(_req, _n):
-        raise httpx.ConnectError("connection refused")
-
-    _upstream(monkeypatch, unreachable)
-    status, body = await _proxy_step("run-unreachable")
-    assert status == 502
-    raw = f"{status}: {body.decode()}"
     assert user_message_for_error(raw, code="true_pi.assistant_error") == (
         "AI 暂时连不上，请过一会儿再发一次。不是你的问题写错。"
+    )
+
+
+def test_web_fetch_502_keeps_the_generic_retry_message() -> None:
+    from pico_orchestrator.user_errors import user_message_for_error
+
+    raw = "页面返回 HTTP 502，无法读取正文。"
+    assert user_message_for_error(raw, code="web.fetch_failed") == (
+        "这次没完成，请再发一次。不是你的问题写错。"
     )
 
 

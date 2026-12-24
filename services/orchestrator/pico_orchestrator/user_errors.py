@@ -313,10 +313,15 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         or ("quota" in low and "exceed" in low)
     ):
         return "这会儿用的人多，请稍后再问，不要连点；不是你的问题写错。"
+    # Pi's SDK drops the proxy's 502 body on both Chat Completions and Responses.
+    if c == "true_pi.assistant_error" and text in (
+        "502 status code (no body)",
+        "OpenAI API error (502): 502 status code (no body)",
+    ):
+        return _MODEL_OFFLINE_TEXT
     # New API can report bad_response_status_code before any reply has started.
     if (
-        "proxy.upstream_unreachable" in low
-        or "do_request_failed" in low
+        "do_request_failed" in low
         or "do request failed" in low
         or "new_api_error" in low
         or "upstream error" in low
