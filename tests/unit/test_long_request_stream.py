@@ -586,9 +586,8 @@ def test_first_byte_limits() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["pico-fast", "pico-ocr-verify"])
-async def test_chat_and_verify_keep_the_60_second_first_byte_limit(
-    monkeypatch: pytest.MonkeyPatch, model: str,
+async def test_chat_keeps_the_60_second_first_byte_limit(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from pico_orchestrator.grading_models import grading_scope
 
@@ -598,15 +597,15 @@ async def test_chat_and_verify_keep_the_60_second_first_byte_limit(
     calls = {"n": 0}
     _delayed_client(monkeypatch, 0.08, calls)
 
-    scope = grading_scope("school-1") if model == "pico-ocr-verify" else grading_scope(None)
-    with scope, pytest.raises(RuntimeError, match="first byte timeout"):
-        _ = [p async for p in stream_chat("请求", model=model, thinking=False)]
+    with grading_scope(None), pytest.raises(RuntimeError, match="first byte timeout"):
+        _ = [p async for p in stream_chat("请求", model="pico-fast", thinking=False)]
     assert calls["n"] == 3
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["pico-fast", "pico-ocr-verify"])
 async def test_personal_endpoint_keeps_the_60_second_first_byte_limit(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, model: str,
 ) -> None:
     from pico_orchestrator.grading_models import grading_scope
     from pico_orchestrator.provider import ProviderConfig, personal_provider_scope
@@ -623,7 +622,7 @@ async def test_personal_endpoint_keeps_the_60_second_first_byte_limit(
         personal_provider_scope(personal),
         pytest.raises(RuntimeError, match="first byte timeout"),
     ):
-        _ = [p async for p in stream_chat("请求", model="pico-fast", thinking=False)]
+        _ = [p async for p in stream_chat("请求", model=model, thinking=False)]
     assert calls["n"] == 3
 
 

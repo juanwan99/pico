@@ -95,14 +95,20 @@ def _assert_stream(
     assert chunks == expected
 
 
+@pytest.fixture(params=["pico-ocr", "pico-ocr-verify"])
+def ocr_lane(request):
+    return request.param
+
+
 @pytest.fixture
-def ocr(client, monkeypatch, tmp_path):
+def ocr(client, monkeypatch, tmp_path, ocr_lane):
     _env(monkeypatch)
     # Scale the first-byte limits from seconds to milliseconds (pico#2051).
     monkeypatch.setattr(provider, "FIRST_BYTE_TIMEOUT_S", 0.060)
-    monkeypatch.setattr(provider, "TRANSCRIBE_FIRST_BYTE_TIMEOUT_S", 0.200, raising=False)
+    monkeypatch.setattr(provider, "TRANSCRIBE_FIRST_BYTE_TIMEOUT_S", 0.200)
     monkeypatch.setenv("PICO_GRADING_MODELS_PATH", str(tmp_path / "grading-models.json"))
     monkeypatch.setenv("PICO_OCR_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("PICO_OCR_VERIFY_MODEL", "gemini-3.8-flash")
 
     async def post(stream, member="m-a"):
         token = issue_test_token(
@@ -117,7 +123,7 @@ def ocr(client, monkeypatch, tmp_path):
             "/v1/chat/completions",
             headers={"X-Pico-Output": "json_only_no_files", "Authorization": f"Bearer {token}"},
             json={
-                "model": "pico-ocr",
+                "model": ocr_lane,
                 "messages": [{"role": "user", "content": content}],
                 "stream": stream,
             },
@@ -130,12 +136,12 @@ _DEADLINE = "Deadline expired before operation could complete."
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_ocr_waits_for_queued_first_text(ocr, monkeypatch, stream):
+async def test_ocr_waits_for_queued_first_text(ocr, ocr_lane, monkeypatch, stream):
     calls = _relay(monkeypatch, lambda _model, _n: _Chunks("转写成功", wait=0.150))
     response = await ocr(stream)
     assert calls == ["gemini-3.8-flash"]
     if stream:
-        _assert_stream(response, text="转写成功", model="pico-ocr")
+        _assert_stream(response, text="转写成功", model=ocr_lane)
     else:
         assert response.status_code == 200
         assert response.json()["choices"][0]["message"]["content"] == "转写成功"
@@ -168,7 +174,7 @@ async def test_ocr_waits_for_queued_first_text(ocr, monkeypatch, stream):
         (529, "overloaded", 503, "channel_closed"),
     ],
 )
-async def test_ocr_failure(ocr, monkeypatch, stream, status, reason, http, code):
+async def test_ocr_failure(ocr, ocr_lane, monkeypatch, stream, status, reason, http, code):
     def answer(_model, _n):
         if status is None:
             return _Chunks("太迟", wait=0.300)
@@ -204,7 +210,9 @@ async def test_ocr_failure(ocr, monkeypatch, stream, status, reason, http, code)
         200 if stream and code != "channel_closed" else http, code, True
     )
     assert (usage["http_status"], usage["error_code"]) == (http, code)
-    if code == "upstream_timeout":
+    if code == "upstream_timeout" or (
+        ocr_lane == "pico-ocr-verify" and status == 503 and "No available channel" in reason
+    ):
         assert usage["status"] == "failed"
         assert calls == ["gemini-3.8-flash"]
         assert "pico_retry" not in response.text
@@ -212,7 +220,7 @@ async def test_ocr_failure(ocr, monkeypatch, stream, status, reason, http, code)
 
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("status", [502, 503, 429, None])
-async def test_ocr_retries_non_timeout_errors(ocr, monkeypatch, stream, status):
+async def test_ocr_retries_non_timeout_errors(ocr, ocr_lane, monkeypatch, stream, status):
     monkeypatch.setattr(upstream, "RETRY_BACKOFF_S", (0.02, 0.06))
 
     def answer(_model, n):
@@ -226,7 +234,7 @@ async def test_ocr_retries_non_timeout_errors(ocr, monkeypatch, stream, status):
     response = await ocr(stream)
     assert calls == ["gemini-3.8-flash"] * 3
     if stream:
-        _assert_stream(response, waits=(0.02, 0.06), text="转写成功", model="pico-ocr")
+        _assert_stream(response, waits=(0.02, 0.06), text="转写成功", model=ocr_lane)
     else:
         assert response.status_code == 200
         assert response.json()["choices"][0]["message"]["content"] == "转写成功"
@@ -382,6 +390,8 @@ async def test_kimi_switch_skips_long_session_models(client, monkeypatch, status
     [
         pytest.param((401, "正常回答"), (1.0,), id="unauthorized"),
         pytest.param((404, "正常回答"), (1.0,), id="missing-model"),
+        pytest.param((401, 401, "正常回答"), (1.0, 1.0), id="unauthorized-recovered"),
+        pytest.param((404, 404, "正常回答"), (1.0, 1.0), id="missing-recovered"),
         pytest.param(((404, "model_not_found"), "正常回答"), (0.02,), id="model-not-found"),
         pytest.param(((404, "Not Found"), 404, 404), (0.02, 1.0), id="missing-exhausted"),
         pytest.param((503, 401, 401), (0.02, 1.0), id="unauthorized-after-retry"),

@@ -989,6 +989,7 @@ async def stream_chat(
     transcribe_lane = (
         _bare_model(model).lower() == OCR_LANE and cfg.name != PERSONAL_PROVIDER_NAME
     )
+    queued_ocr = transcribe_lane or (verify_lane and cfg.name != PERSONAL_PROVIDER_NAME)
     score_lane = (
         current_grading_school() is not None
         and cfg.name != PERSONAL_PROVIDER_NAME
@@ -1038,7 +1039,7 @@ async def stream_chat(
 
     first_byte_s = None
     if effective_thinking is False:
-        if transcribe_lane:
+        if queued_ocr:
             first_byte_s = TRANSCRIBE_FIRST_BYTE_TIMEOUT_S
         elif score_lane:
             first_byte_s = SCORE_FIRST_BYTE_TIMEOUT_S
@@ -1163,8 +1164,8 @@ async def stream_chat(
             cause = exc.__cause__
             # Plain-text SDK errors need not include the HTTP status in their message.
             status = upstream.status_of(exc)
-            if transcribe_lane and (isinstance(cause, TimeoutError) or status in (504, 524)):
-                # Resending starts the queue over. Let edu reschedule this read (#2051).
+            if queued_ocr and (isinstance(cause, TimeoutError) or status in (504, 524)):
+                # Resending starts the queue over. Return the timeout to edu (#2051).
                 retry[id(exc)] = False
                 raise
             auth_or_missing = status in (401, 404)
