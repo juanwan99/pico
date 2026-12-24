@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
@@ -40,9 +40,16 @@ _SKIP_TITLES = frozenset({"回复摘要", "工具产物"})
 # Without a scheme, a "host" ending in one of Pico's own output types
 # (report.docx/成绩.xlsx) is a file, not a host.
 _URL_CHARS = r"[A-Za-z0-9\-._~:/?#\[\]@!$&*+,;=%]"
+_BARE_HOST = r"(?<![A-Za-z0-9_.@/-])(?:[A-Za-z0-9-]+\.)+([A-Za-z0-9-]+)"
 _URL = re.compile(
-    r"(?:https?://|www\.)" + _URL_CHARS + r"+"
-    r"|(?<![A-Za-z0-9_.@/-])(?:[A-Za-z0-9-]+\.)+([A-Za-z0-9-]+)/" + _URL_CHARS + r"*",
+    r"(?:https?://|www\.)" + _URL_CHARS + r"+|" + _BARE_HOST + "/" + _URL_CHARS + r"*",
+    re.IGNORECASE,
+)
+# Split adjacent URLs at a comma or semicolon, keeping schemes inside paths and queries.
+_TEACHER_CHAR = rf"(?:(?![,;]https?://){_URL_CHARS})"
+_TEACHER_PART = rf"(?:{_TEACHER_CHAR}|\({_TEACHER_CHAR}*\))"
+_TEACHER_URL = re.compile(
+    rf"https?://{_TEACHER_PART}+|{_BARE_HOST}(?::\d+)?(?:[/?#]{_TEACHER_PART}*)?",
     re.IGNORECASE,
 )
 _EXTENSION = r"\.(?=[a-zA-Z0-9]*[a-zA-Z])[a-zA-Z0-9]+"
@@ -179,23 +186,7 @@ def _drop_web_address(match: re.Match[str]) -> str:
     return match.group(0) if host_end and f".{host_end.lower()}" in EXTENSION_MEDIA_TYPES else " "
 
 
-def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str]:
-    return named_output_parts(prompt, existing_files)[0]
-
-
-def named_output_parts(
-    prompt: str, existing_files: Collection[str] = ()
-) -> tuple[list[str], list[str]]:
-    """Names in this turn minus real inputs / prior files, and the quoted ones among them.
-
-    No intent classification. Quoted names are exact: merging later requirements
-    must keep them (``collapse_named_outputs(keep=...)``).
-
-    Sidebar inline attachments (``附件 <filename>`` blocks / material banner) are
-    separated from the teacher's message so filenames inside attachment bodies do
-    not become requested deliverables (#4018).
-    """
-    text = _URL.sub(_drop_web_address, prompt or "")
+def _teacher_input(text: str, existing_files: Collection[str]) -> tuple[str, set[str]]:
     existing = set(existing_files)
     teacher_lines: list[str] = []
     in_materials = False
@@ -221,7 +212,57 @@ def named_output_parts(
                 existing.add(rest)
         elif line.startswith(("原件：", "关联 ")):
             existing.update(_file_names(line[3:]))
-    teacher_text = "\n".join(teacher_lines)
+    return "\n".join(teacher_lines), existing
+
+
+def legacy_teacher_prompt(prompt: str) -> str:
+    from app.edu_files import PAPERCLIP_HINT, PAPERCLIP_HINT_PASSED, PAPERCLIP_HINT_UNREAD
+    from app.edu_school import NAMED_HINT
+
+    # _last_user_prompt serializes the other roles when there was no teacher text.
+    if re.search(r"(?:^|\n\n)(?:system|assistant|developer|tool): ", prompt):
+        return ""
+    headers = (NAMED_HINT, PAPERCLIP_HINT, PAPERCLIP_HINT_PASSED, PAPERCLIP_HINT_UNREAD)
+    if not prompt.startswith(headers):
+        return prompt
+
+    # Both injectors prepend free-form excerpts followed by a blank line. Only
+    # the last paragraph is certainly past them. Exclude inline attachments
+    # before slicing so a paragraph inside a file cannot stand on its own.
+    prefix, sep, _ = prompt.rpartition("\n\n")
+    if not sep:
+        return ""
+    first_line = len((prefix + sep).splitlines())
+    text, _ = _teacher_input(prompt, ())
+    return "\n".join(text.splitlines()[first_line:])
+
+
+def teacher_urls(prompt: str, files: Collection[str] = ()) -> Iterator[str]:
+    text, _ = _teacher_input(prompt, files)
+    for match in _TEACHER_URL.finditer(text):
+        if _drop_web_address(match) == " ":
+            url = match.group().rstrip(".,;:!?")
+            yield url if url.lower().startswith(("http://", "https://")) else "https://" + url
+
+
+def named_outputs(prompt: str, existing_files: Collection[str] = ()) -> list[str]:
+    return named_output_parts(prompt, existing_files)[0]
+
+
+def named_output_parts(
+    prompt: str, existing_files: Collection[str] = ()
+) -> tuple[list[str], list[str]]:
+    """Names in this turn minus real inputs / prior files, and the quoted ones among them.
+
+    No intent classification. Quoted names are exact: merging later requirements
+    must keep them (``collapse_named_outputs(keep=...)``).
+
+    Sidebar inline attachments (``附件 <filename>`` blocks / material banner) are
+    separated from the teacher's message so filenames inside attachment bodies do
+    not become requested deliverables (#4018).
+    """
+    text = _URL.sub(_drop_web_address, prompt or "")
+    teacher_text, existing = _teacher_input(text, existing_files)
     # Only pre-remove multi-token known names (e.g. unquoted spaces) outside quoted spans.
     # Single-token existing names are handled exact-first by missing_named_outputs.
     pre_removed: set[str] = set()

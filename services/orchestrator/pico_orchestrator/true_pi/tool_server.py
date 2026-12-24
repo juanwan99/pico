@@ -383,6 +383,7 @@ class ToolServer:
             scopes=getattr(self.principal, "scopes", None),
             emit=self.emit,
             entry=entry_of(self.principal),
+            tool_results=self.trusted_results,
         )
         try:
             ok, result = await self._await_cancellable(

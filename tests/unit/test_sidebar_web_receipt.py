@@ -425,7 +425,7 @@ async def _assert_failure_events(tool, message, hosted, stream):
 async def test_fetch_failure_receipt(reads, monkeypatch, failed_page, hosted, stream):
     args, message, fetch = failed_page
     _tool_turn(monkeypatch, hosted, "web_fetch", args, "未读到页面")
-    reply = await _chat(stream=stream)
+    reply = await _chat(stream=stream, prompt=args["url"])
     frames = await _frames(reply) if stream else []
     hits = (frames[-1] if stream else reply)["pico_web_search"]
     assert hits["retrieved"] is False and hits["honest_miss"] is True
@@ -464,7 +464,7 @@ async def test_unpriced_search_receipt(reads, monkeypatch, hosted, stream, tool,
 async def test_hosted_empty_after_fetch_failure(reads, monkeypatch, failed_page, stream):
     args, message, _ = failed_page
     _tool_turn(monkeypatch, True, "web_fetch", args, "")
-    reply = await _chat(stream=stream)
+    reply = await _chat(stream=stream, prompt=args["url"])
     if stream:
         frames = await _frames(reply)
         assert [f["pico_error"]["code"] for f in frames if "pico_error" in f] == ["empty_output"]
@@ -499,3 +499,18 @@ async def test_fetch_still_raises_outside_sidebar(reads, monkeypatch, failed_pag
     assert "pico_web_search" not in await _chat(entry=entry)
     assert "pico_web_search" not in (await _frames(await _chat(entry=entry, stream=True)))[-1]
     assert not reads
+
+
+@pytest.mark.parametrize("hosted", [False, True])
+async def test_unsourced_fetch_receipt(reads, monkeypatch, hosted):
+    dns = Mock()
+    fetch = AsyncMock()
+    monkeypatch.setattr(web_tools, "_fetch_once", fetch)
+    monkeypatch.setattr("pico_orchestrator.web_guard._resolve_ips", dns)
+    _tool_turn(monkeypatch, hosted, "web_fetch", {"url": "https://example.org/page"}, "先去搜索")
+    reply = await _chat()
+    assert reply["choices"][0]["message"]["content"] == "先去搜索"
+    message = "该网址不是老师提供的，也不在搜索结果或已读网页中，未打开。可先搜索，或请老师提供网址。"
+    assert await _assert_failure_events("web_fetch", message, hosted, False) == "web.no_source"
+    dns.assert_not_called()
+    fetch.assert_not_awaited()

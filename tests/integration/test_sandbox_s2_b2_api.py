@@ -450,3 +450,21 @@ def test_pane_drag_goes_press_move_release_to_the_page(client, monkeypatch) -> N
     outsider = _headers(client, "member-b")
     denied = client.post(path, headers=outsider, json={"drag": "down", "click_x": 1, "click_y": 1})
     assert denied.status_code >= 400 and moves[-1][0] == "up"
+
+
+def test_direct_tool_invoke_returns_links(client, monkeypatch):
+    import ipaddress
+
+    import httpx
+
+    async def fetch(client, url):
+        return httpx.Response(200, html='<a href="/next">Next</a>')
+
+    monkeypatch.setattr("pico_orchestrator.web_tools._fetch_once", fetch)
+    monkeypatch.setattr(
+        "pico_orchestrator.web_guard._resolve_ips", lambda host: [ipaddress.ip_address("93.184.216.34")]
+    )
+    headers = {**_headers(client, "member-a"), "X-Conversation-Id": "external"}
+    response = _invoke(client, headers, "web_fetch", {"url": "https://example.com/"})
+    assert response.status_code == 200
+    assert response.json()["result"]["links"] == [{"title": "Next", "url": "https://example.com/next"}]

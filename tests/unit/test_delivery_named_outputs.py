@@ -1612,7 +1612,7 @@ async def test_review_r2_native_file_attachments_are_inputs_not_requested_output
         assert model["required_outputs"] == want
         assert summary["min_required"] == len(want)
         assert summary["ok"] is (not want)
-        assert delivery_policy.delivery_basis_of(run) is None
+        assert delivery_policy.delivery_basis_of(run) == basis_seen[0]
 
 
 async def test_review_r2_restart_after_self_check_resume_does_not_repeat_correction(named_gate):
