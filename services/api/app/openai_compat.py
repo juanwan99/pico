@@ -23,7 +23,12 @@ from pico_orchestrator.edu_sidebar import (
 )
 from pico_orchestrator.gateway import ToolError as ChannelToolError
 from pico_orchestrator.grading_models import enter_grading
-from pico_orchestrator.provider import ChannelClosed, direct_error, personal_provider_scope
+from pico_orchestrator.provider import (
+    ChannelClosed,
+    UpstreamTimeout,
+    direct_error,
+    personal_provider_scope,
+)
 from pico_orchestrator.run_types import RunResult
 from pico_orchestrator.sse_keepalive import (
     SSE_COMMENT_KEEPALIVE,
@@ -1453,7 +1458,7 @@ async def _finalize_run(
 
     # SQL round-trips plain text. Keep the tag only when this failure won the
     # terminal update, so a stop or an earlier terminal result still wins.
-    if isinstance(error, ChannelClosed) and run.status == "failed":
+    if isinstance(error, (ChannelClosed, UpstreamTimeout)) and run.status == "failed":
         run.error = error
     status, error = run.status, run.error
     failure = None
@@ -1629,7 +1634,7 @@ def _failure_code(error: str | None, *, status: str, empty: bool = False) -> tup
         return 502, "empty_output", True
     if isinstance(error, ChannelClosed):
         return 503, "channel_closed", True
-    if any(mark in low for mark in _TIMEOUT_MARKS):
+    if isinstance(error, UpstreamTimeout) or any(mark in low for mark in _TIMEOUT_MARKS):
         return 504, "upstream_timeout", True
     if any(mark in low for mark in _OVERLOAD_MARKS):
         return 503, "upstream_overloaded", True
