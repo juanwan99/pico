@@ -265,9 +265,14 @@ async def create_task(
     source: str | None = None,
     task_id: str | None = None,
 ) -> tuple[TaskRow, RunRow]:
+    from pico_orchestrator.delivery_policy import DELIVERY_BASIS_KEY
     from pico_orchestrator.skill_policy import snapshot_for_skill
 
     skill_snapshot = snapshot_for_skill(skill_id)
+    # Within a conversation a task description shares the chat turns' teacher input.
+    basis = None
+    if conversation_id and source is None:
+        basis = {DELIVERY_BASIS_KEY: {"teacher_prompt": prompt, "input_files": []}}
     task = TaskRow(
         id=task_id or new_id(),
         school_id=principal.school_id,
@@ -284,7 +289,7 @@ async def create_task(
         status="queued",
         prompt=prompt,
         model="",
-        token_usage_json=_merge_token_usage(None, None, skill_snapshot),
+        token_usage_json=_merge_token_usage(None, basis, skill_snapshot),
     )
     session.add(run)
     await session.commit()

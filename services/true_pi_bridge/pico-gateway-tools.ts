@@ -478,7 +478,7 @@ export default function (pi: ExtensionAPI) {
   registerTool(
     pi,
     "web_fetch",
-    "Read one public http(s) page into text via Pico gateway. Denies intranet/metadata/admin hosts.",
+    "Read one public http(s) page into text via Pico gateway. Denies intranet/metadata/admin hosts. 只打开老师提供、搜索结果或已读网页里的网址，其他网址先搜索。",
     Type.Object(
       {
         url: Type.String(),
@@ -528,7 +528,7 @@ export default function (pi: ExtensionAPI) {
   registerTool(
     pi,
     "sandbox_browser_open",
-    "Use this to do website tasks for the teacher yourself, such as logging in, filling in forms, or looking up information, not just describe the steps. Open a PUBLIC page in the isolated sandbox browser (the teacher can also act in it directly). For HTML generated in this run, use sandbox_preview_inspect. Denies intranet/metadata/18765. Passwords and verification codes the teacher gives you are typed like any other value. If the site needs a login the teacher has not given you, do not ask for it: open the login form and tell the teacher 「在右边网页里直接输就行，登录会记住」. The teacher's login is kept for next time. 一轮结束后会话仍保留，闲置超过打开结果的 session_ttl_seconds 秒后关闭。 Before reporting that the login form is open, check the snapshot and, if has_password_input is false, find and click a Login or Sign up entry and confirm a password field appears.",
+    "Use this to do website tasks for the teacher yourself, such as logging in, filling in forms, or looking up information, not just describe the steps. Open a PUBLIC page in the isolated sandbox browser (the teacher can also act in it directly). For HTML generated in this run, use sandbox_preview_inspect. Denies intranet/metadata/18765. Passwords and verification codes the teacher gives you are typed like any other value. If the site needs a login the teacher has not given you, do not ask for it: open the login form and tell the teacher 「在右边网页里直接输就行，登录会记住」. The teacher's login is kept for next time. 一轮结束后会话仍保留，闲置超过打开结果的 session_ttl_seconds 秒后关闭。 Before reporting that the login form is open, check the snapshot and, if has_password_input is false, find and click a Login or Sign up entry and confirm a password field appears. 只打开老师提供、搜索结果或已读网页里的网址，其他网址先搜索。",
     Type.Object(
       {
         url: Type.String(),
@@ -565,7 +565,7 @@ export default function (pi: ExtensionAPI) {
   registerTool(
     pi,
     "sandbox_browser_navigate",
-    "Go to a PUBLIC http(s) URL in the existing sandbox browser session. Rules: see sandbox_browser_snapshot.",
+    "Go to a PUBLIC http(s) URL in the existing sandbox browser session. Rules: see sandbox_browser_snapshot. 只打开老师提供、搜索结果或已读网页里的网址，其他网址先搜索。",
     Type.Object(
       {
         url: Type.String(),

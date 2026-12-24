@@ -105,6 +105,7 @@ from pico_orchestrator.usage_hook import (
 )
 from pico_orchestrator.vision import remember_conversation_png
 from pico_orchestrator.web_guard import parse_public_http_url
+from pico_orchestrator.web_provenance import require_url_source
 from pico_orchestrator.web_tools import web_fetch_handler, web_search_handler
 
 _MAX_ARTIFACT_CONTENT = 200_000
@@ -1990,9 +1991,9 @@ def _workspace_handlers(
             await _emit(False, {"error_code": exc.code, "artifact_id": artifact_id})
             raise
 
-    def _parse_browser_url(url: str) -> None:
+    async def _parse_browser_url(url: str) -> None:
         try:
-            parse_public_http_url(url)
+            await require_url_source(url)
         except ToolError as exc:
             if exc.code != "web.denied":
                 raise
@@ -2035,7 +2036,7 @@ def _workspace_handlers(
             )
 
         try:
-            _parse_browser_url(url)
+            await _parse_browser_url(url)
             out = await sidecar_json(
                 "POST",
                 "/v1/internal/sessions/open",
@@ -2287,8 +2288,10 @@ def _workspace_handlers(
                 )
 
             try:
-                if body["url"]:
-                    _parse_browser_url(body["url"])
+                if action == "navigate":
+                    await _parse_browser_url(body["url"])
+                elif body["url"]:
+                    parse_public_http_url(body["url"])
                 out = await sidecar_json(
                     "POST", f"/v1/internal/sessions/{session_id}/act", json_body=body
                 )

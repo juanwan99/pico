@@ -621,7 +621,7 @@ def _last_user_teacher_input(messages: list[ChatMessage]) -> tuple[str, tuple[st
                 t = f"{t}\n{extra}".strip() if t else extra
             if t:
                 return _content_text_only(m.content).strip(), _message_file_names(m)
-    return _last_user_prompt(messages), ()
+    return "", ()
 
 
 def _history_for_agent(messages: list[ChatMessage]) -> list[dict[str, Any]]:

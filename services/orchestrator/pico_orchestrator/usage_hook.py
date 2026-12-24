@@ -100,6 +100,7 @@ class UsageBind:
     bill_to: str = "member"
     emit: Any = None
     entry: str | None = None
+    tool_results: list[tuple[str, dict[str, Any]]] | None = None
 
 
 _BIND: ContextVar[UsageBind | None] = ContextVar("pico_usage_bind", default=None)
@@ -117,6 +118,7 @@ def bind_usage_context(
     scopes: Any = None,
     emit: Any = None,
     entry: str | None = None,
+    tool_results: list[tuple[str, dict[str, Any]]] | None = None,
 ) -> object:
     """Set request-scoped identity for search/fetch emits. Returns a token to reset."""
     payer = (bill_to or "").strip().lower()
@@ -133,6 +135,7 @@ def bind_usage_context(
             bill_to=payer,
             emit=emit,
             entry=valid_entry(entry) or _ENTRY.get(),
+            tool_results=tool_results,
         )
     )
 

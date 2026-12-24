@@ -107,8 +107,10 @@ async def _steer_when_live(text: str) -> bool:
 
 
 @pytest.mark.asyncio
-async def test_steer_changes_course_and_keeps_what_was_done() -> None:
-    said = "改成表格"
+@pytest.mark.parametrize(
+    "said", ["改成表格", "读 https://example.org/doc?q=" + "a" * 900], ids=["text", "url"]
+)
+async def test_steer_changes_course_and_keeps_what_was_done(said: str) -> None:
     transport = SteerablePi(
         scripted=[{"type": "agent_start"}, {"type": "turn_start"}, *TOOL],
         after_steer=[*_done("先写了一段。"), {"type": "turn_start"}, *_user(said), *_done("已改成表格。"), *END],

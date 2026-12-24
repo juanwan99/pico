@@ -33,6 +33,7 @@ from pico_orchestrator.web_guard import (
     parse_public_http_url,
     public_dns_only,
 )
+from pico_orchestrator.web_provenance import address_key, page_link, require_url_source
 
 logger = logging.getLogger(__name__)
 
@@ -69,10 +70,20 @@ class _HTMLText(HTMLParser):
         super().__init__(convert_charrefs=True)
         self._chunks: list[str] = []
         self._skip = 0
+        self._base: str | None = None
+        self._anchors: list[tuple[str, list[str]]] = []
+        self._label: list[str] | None = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in {"script", "style", "noscript", "iframe"}:
             self._skip += 1
+        elif not self._skip and tag in {"a", "base"}:
+            href = dict(attrs).get("href")
+            if tag == "base" and self._base is None:
+                self._base = href
+            elif tag == "a" and href is not None:
+                self._label = []
+                self._anchors.append((href, self._label))
         elif tag in {
             "p",
             "div",
@@ -92,6 +103,8 @@ class _HTMLText(HTMLParser):
     def handle_endtag(self, tag: str) -> None:
         if tag in {"script", "style", "noscript", "iframe"} and self._skip:
             self._skip -= 1
+        elif tag == "a":
+            self._label = None
         elif tag in {
             "p",
             "div",
@@ -113,6 +126,22 @@ class _HTMLText(HTMLParser):
         text = data.strip()
         if text:
             self._chunks.append(text)
+            if self._label is not None:
+                self._label.append(text)
+
+    def links(self, url: str) -> list[dict[str, str]]:
+        base = page_link(url, self._base) if self._base is not None else url
+        links = {}
+        for href, label in self._anchors:
+            address = page_link(base, href)
+            if not address:
+                continue
+            key = address_key(address)
+            if key not in links:
+                links[key] = {"title": " ".join(label) or address, "url": address}
+                if len(links) == 60:
+                    break
+        return list(links.values())
 
     def text(self) -> str:
         joined = " ".join(self._chunks)
@@ -576,7 +605,7 @@ def _html_title(raw: str) -> str:
     return title[:200]
 
 
-def _html_to_text(raw: str) -> str:
+def _html_page(raw: str, url: str) -> tuple[str, list[dict[str, str]]]:
     parser = _HTMLText()
     try:
         parser.feed(_SCRIPT_RE.sub(" ", raw))
@@ -585,7 +614,7 @@ def _html_to_text(raw: str) -> str:
     except Exception:  # noqa: BLE001
         text = _TAG_RE.sub(" ", html_lib.unescape(raw))
         text = _MULTI_NL.sub("\n\n", text)
-    return text.strip()
+    return text.strip(), parser.links(url)
 
 
 def _content_type_ok(value: str | None) -> bool:
@@ -625,6 +654,7 @@ async def web_fetch_handler(principal: Principal, args: dict[str, Any]) -> dict[
     current = raw_url.strip()
     last_error: ToolError | None = None
     try:
+        await require_url_source(current)
         async with httpx.AsyncClient(timeout=_FETCH_TIMEOUT, trust_env=False) as client:
             for _hop in range(_MAX_REDIRECTS + 1):
                 target = await assert_public_http_url(current)
@@ -668,15 +698,16 @@ async def web_fetch_handler(principal: Principal, args: dict[str, Any]) -> dict[
                     ("<!doctype", "<html")
                 ):
                     page_title = _html_title(decoded)
-                    text = _html_to_text(decoded)
+                    text, links = _html_page(decoded, target.url)
                 else:
-                    text = decoded
+                    text, links = decoded, []
                 truncated = truncated_raw or len(text) > _MAX_TEXT
                 text = text[:_MAX_TEXT]
                 host = target.host
                 cite_title = page_title or host
                 result = {
                     "url": target.url,
+                    "links": links,
                     "host": host,
                     "status": resp.status_code,
                     "retrieved": bool(text.strip()),

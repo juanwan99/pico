@@ -1368,7 +1368,7 @@ async def _run_true_pi_once(
                 if quoted_outputs:
                     delivery_model["quoted_outputs"] = sorted(quoted_outputs)
             state.event_kinds.append("run.steer")
-            payload: dict[str, Any] = {"text": said[:500], **tag}
+            payload: dict[str, Any] = {"text": said[:500] if choice else said, **tag}
             if choice:
                 payload["ask_event_id"] = choice.event_id
                 # The display text is capped and cannot recover the teacher's answer.
