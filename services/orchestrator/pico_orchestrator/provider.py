@@ -594,12 +594,18 @@ class ChannelClosed(str):
     """The usual direct error text, tagged only for the caller's machine fields."""
 
 
+class UpstreamTimeout(str):
+    """The relay returned HTTP 504, even if the text never mentions a timeout."""
+
+
 def direct_error(exc: Exception) -> str:
     """Classify only the last attempt. _pump keeps the relay error as its cause."""
     status = upstream.status_of(exc)
+    if status == 504:
+        return UpstreamTimeout(str(exc))
     raw = str(exc.__cause__ or exc).lower()
     if (
-        status == 429
+        status in upstream.BUSY_STATUS
         or is_model_dead(raw)
         or (status == 500 and ("do request failed" in raw or "do_request_failed" in raw))
     ):
