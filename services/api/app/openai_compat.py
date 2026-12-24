@@ -2181,7 +2181,14 @@ async def chat_completions(
     if personal_cfg is None:
         from app.usage_ledger import enforce_allowance
 
-        await enforce_allowance(None, principal)
+        try:
+            await enforce_allowance(None, principal)
+        except HTTPException as exc:
+            # The OpenAI SDK reads error, while the sidebar reads detail.
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"error": exc.detail, "detail": exc.detail},
+            )
     # The sidebar must not see the teacher's workbench cabinet.
     teacher_extra = (
         "" if edu_sidebar else await _day_use_system_block(principal, x_pico_display_name)

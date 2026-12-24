@@ -1,6 +1,9 @@
 /** Pico: never show bare English stream death in the main bubble (owner-visible). */
 export function humanizeChatErrorText(raw: string): string {
-  const text = (raw || '').trim();
+  // The SDK prefixes the status, and LibreChat may also wrap the SDK message.
+  const text = (raw || '')
+    .trim()
+    .replace(/^(?:An error occurred while processing the request: )?(?:403|502) (?=[\u4e00-\u9fff])/i, '');
   if (!text) {
     return '出了点问题，请刷新后再试。';
   }

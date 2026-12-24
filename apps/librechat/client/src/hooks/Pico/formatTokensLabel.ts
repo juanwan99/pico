@@ -23,7 +23,7 @@ export function formatTurnTokensLabel(
   if (turn.live != null) {
     return `已用 ${formatTokens(turn.live)} token · 进行中`;
   }
-  return turn.actual == null ? '1 次' : `用了 ${formatTokens(turn.actual)} token`;
+  return turn.actual == null ? '1 次' : `用量 ${formatTokens(turn.actual)} token`;
 }
 
 /**

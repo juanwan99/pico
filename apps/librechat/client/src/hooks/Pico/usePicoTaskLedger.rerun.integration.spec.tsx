@@ -113,6 +113,25 @@ describe('Pico failed run retry integration', () => {
     global.fetch = originalFetch;
   });
 
+  it.each<[number, string, string?]>([
+    [401, '登录已失效', '重新运行失败：登录已失效，请刷新页面后重新登录'],
+    [404, 'run not found', '重新运行失败：运行不存在或无权限'],
+    [409, 'run is active', '重新运行失败：该任务当前不可重跑，请刷新后再试'],
+    [403, '今日 AI 用量已达上限，明天 0 点恢复；如需提高，请联系学校管理员'],
+    [502, '学校现在连不上（连接超时）'],
+  ])('handles retry HTTP %i', async (status, message, expected = message) => {
+    const fetchMock = async (input: RequestInfo | URL) => {
+      const url = String(input);
+      return url.endsWith('/api/pico/v1/runs/run-failed/retry')
+        ? response({ detail: { message } }, status)
+        : ledgerResponse(url, false);
+    };
+    Object.assign(global, { fetch: fetchMock });
+    render(<RerunHarness />);
+    fireEvent.click(await screen.findByRole('button', { name: '重新运行' }));
+    expect((await screen.findByRole('alert')).textContent).toBe(expected);
+  });
+
   it('offers a clear retry action and switches to the new queued run', async () => {
     let retried = false;
     let resolveRetry!: (value: Response) => void;
@@ -127,7 +146,7 @@ describe('Pico failed run retry integration', () => {
       }
       return Promise.resolve(ledgerResponse(url, retried));
     });
-    global.fetch = fetchMock as typeof fetch;
+    Object.assign(global, { fetch: fetchMock });
 
     render(<RerunHarness />);
     expect(await screen.findByText('失败：这会儿有点忙，请稍后重试。')).toBeInTheDocument();

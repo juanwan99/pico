@@ -226,7 +226,7 @@ edu 票的 `allowance_tokens_today` 是个人当天整数上限。工作台网�
 | 计入 | 本人 `bill_to=member` 的今日行；学校付的行不算个人额度 |
 | 算法 | 一条 SQL 加总已记录的 `total_tokens`。失败和取消照算，空值跳过 |
 | 拒绝 | 已用 ≥ 上限（包括上限 0）时，聊天、建任务、新建重试返回 403 `tokens.exhausted`。已在跑的继续，重复重试返回原运行 |
-| 老师面 | 「今天的 AI 用量到上限了，明天 0 点恢复；急用请找学校管理员调高。」 |
+| 老师面 | 「今日 AI 用量已达上限，明天 0 点恢复；如需提高，请联系学校管理员」 |
 | 不拦 | 票无上限、学校返回 null 或本轮走老师自有接口 |
 | 开关 | `feat:kb` `feat:rerank` `feat:image` `feat:deep` `feat:office`。token 里一个 `feat:*` 都没有 = 全开；有任一 = 白名单 |
 | 关掉的功能 | 网关 `feature.off` 一句「该功能未开启，可在设置里开启」；`pico-deep` 403；`/v1/kb/search` 403 |

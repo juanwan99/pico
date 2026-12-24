@@ -9,6 +9,7 @@ import {
   listPicoTasks,
   rebindConversation,
   retryPicoRun,
+  PicoHttpError,
   type PicoArtifact,
   type PicoRun,
   type PicoRunEvent,
@@ -980,15 +981,15 @@ export function usePicoTaskLedger(
         cancelRequestRunIdRef.current = null;
         setTick((n) => n + 1);
       } catch (e) {
-        const message = e instanceof Error ? e.message : String(e);
-        if (message.includes('401')) {
+        const error = e instanceof PicoHttpError ? e : null;
+        if (error?.status === 403 || error?.status === 502) {
+          setRerunError(error.message);
+        } else if (error?.status === 401) {
           setRerunError('重新运行失败：登录已失效，请刷新页面后重新登录');
-        } else if (message.includes('404')) {
+        } else if (error?.status === 404) {
           setRerunError('重新运行失败：运行不存在或无权限');
-        } else if (message.includes('409')) {
+        } else if (error?.status === 409) {
           setRerunError('重新运行失败：该任务当前不可重跑，请刷新后再试');
-        } else if (message.includes('502') || message.includes('unavailable')) {
-          setRerunError('重新运行失败：账本服务暂时不可用，请稍后重试');
         } else {
           setRerunError('重新运行失败，请稍后重试');
         }

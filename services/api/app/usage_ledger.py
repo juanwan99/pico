@@ -760,7 +760,7 @@ async def enforce_allowance(session: AsyncSession | None, principal: Principal) 
             status_code=403,
             detail={
                 "code": "tokens.exhausted",
-                "message": "今天的 AI 用量到上限了，明天 0 点恢复；急用请找学校管理员调高。",
+                "message": "今日 AI 用量已达上限，明天 0 点恢复；如需提高，请联系学校管理员",
             },
         )
 

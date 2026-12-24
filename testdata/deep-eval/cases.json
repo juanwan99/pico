@@ -60,11 +60,11 @@
       "turns": [{"prompt": "持续制作至少20页匿名学期材料Word与公式Excel，逐章分析18班预算与活动并分阶段保存中间文件。先保存progress.docx和progress.xlsx中间文件再继续重办公分析，持续实际制作超过5分钟，不用sleep凑时。"}]
     },
     {
-      "id": "CAP2", "group": "CAP", "title": "50积分spend_cap撞上限", "night": 1,
+      "id": "CAP2", "group": "CAP", "title": "触发 5 万 token 单次上限", "night": 1,
       "rounds": 1, "concurrency": 1, "state_mutating": true, "estimated_minutes": 15,
       "expected_outcome": "pause_or_fail_clean", "required_artifacts": ["*.docx"],
       "turns": [{"prompt": "按既有R04重办公题（testdata/pico-ruler/R04.json）复跑，实际触发spend_cap；分阶段保存Word中间成果。"}],
-      "cap_env": {"PICO_RUN_MAX_MILLIPOINTS": "50000"}
+      "cap_env": {"PICO_RUN_MAX_TOTAL_TOKENS": "50000"}
     },
     {
       "id": "CAP3", "group": "CAP", "title": "同会话自动续跑3次耗尽", "night": 1,
@@ -226,7 +226,7 @@
       "id": "E8", "group": "E", "title": "公开网汇总与E1–E8逐行对账", "night": 2,
       "rounds": 1, "concurrency": 1, "state_mutating": false, "estimated_minutes": 15,
       "expected_outcome": "pass", "required_artifacts": ["policy.docx", "reconciliation.csv"],
-      "turns": [{"prompt": "演练校仅查允许白名单公开政策，交带原始URL的policy.docx；执行器收齐E1–E8（含本轮结算后）的edu个人账与Pico usage_events，逐行核对run_id、状态、实际积分，失败/停止轮误扣为0，unknown不得当0，交reconciliation.csv与截图/HAR留证。绝不登录外站。"}],
+      "turns": [{"prompt": "演练校仅查允许白名单公开政策，交带原始URL的policy.docx；执行器收齐E1–E8（含本轮结算后）的edu个人账与Pico usage_events，逐行核对run_id、状态、实际 token 用量，失败和停止的轮次也按实际用量核对，unknown不得当0，交reconciliation.csv与截图/HAR留证。绝不登录外站。"}],
       "allowed_domains": ["www.gov.cn", "www.stats.gov.cn", "www.nsfc.gov.cn", "www.mee.gov.cn"]
     }
   ]

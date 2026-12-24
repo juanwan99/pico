@@ -35,7 +35,7 @@ describe('TurnTokensFooter', () => {
         id === 'a1' ? { messageId: 'a1', live: null, actual: 21000 } : null,
     });
     render(<TurnTokensFooter messageId="a1" isCreatedByUser={false} />);
-    expect(screen.getByTestId('pico-turn-tokens')).toHaveTextContent('用了 2.1 万 token');
+    expect(screen.getByTestId('pico-turn-tokens')).toHaveTextContent('用量 2.1 万 token');
   });
 
   it('does not wipe a previous round when looking up another message', () => {
@@ -47,7 +47,7 @@ describe('TurnTokensFooter', () => {
       turnForMessage: (id: string) => turns[id as keyof typeof turns] ?? null,
     });
     const { rerender } = render(<TurnTokensFooter messageId="a1" isCreatedByUser={false} />);
-    expect(screen.getByTestId('pico-turn-tokens')).toHaveTextContent('用了 2.1 万 token');
+    expect(screen.getByTestId('pico-turn-tokens')).toHaveTextContent('用量 2.1 万 token');
     rerender(<TurnTokensFooter messageId="a2" isCreatedByUser={false} />);
     expect(screen.getByTestId('pico-turn-tokens')).toHaveTextContent('已用 3100 token · 进行中');
   });

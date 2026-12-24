@@ -31,10 +31,11 @@ describe('MessageContent token footer (live content[] path)', () => {
     });
     render(
       <MessageContent
+        currentEditId={null}
         message={{ messageId: 'a1', isCreatedByUser: false, content: [{ type: 'text', text: '好' }] } as never}
       />,
     );
-    expect(screen.getByTestId('pico-turn-tokens')).toHaveTextContent('用了 2.1 万 token');
+    expect(screen.getByTestId('pico-turn-tokens')).toHaveTextContent('用量 2.1 万 token');
     expect(screen.queryByText('未结算')).not.toBeInTheDocument();
   });
 
@@ -45,6 +46,7 @@ describe('MessageContent token footer (live content[] path)', () => {
     });
     render(
       <MessageContent
+        currentEditId={null}
         message={{ messageId: 'a1', isCreatedByUser: false, content: [{ type: 'text', text: '好' }] } as never}
       />,
     );

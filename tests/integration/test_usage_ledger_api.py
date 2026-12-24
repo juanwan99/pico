@@ -1233,7 +1233,7 @@ _SERVICE = {"Authorization": "Bearer hook-secret-token"}
 _PROXY = {"Authorization": "Bearer pico-dev", "X-Pico-Membership-Id": "school-a:m1"}
 _CHAT = {"model": "pico-fast", "messages": [{"role": "user", "content": "你好"}]}
 _DENIED = {"code": "tokens.exhausted",
-           "message": "今天的 AI 用量到上限了，明天 0 点恢复；急用请找学校管理员调高。"}
+           "message": "今日 AI 用量已达上限，明天 0 点恢复；如需提高，请联系学校管理员"}
 _RECORD = {"call_id": "c1", "school_id": "school-a", "membership_id": "m1", "conversation_id": "conv",
                "kind": "llm", "model": "deepseek-chat", "prompt_tokens": 80, "cached_tokens": 20,
                "completion_tokens": 10, "total_tokens": 90, "entry": "workbench.web", "bill_to": "member"}
@@ -1332,7 +1332,8 @@ async def test_token_gate_before_new_run(client, school, monkeypatch, door):
         r = await client.post("/v1/runs/used/retry", headers=headers)
     else:
         r = await client.post("/v1/chat/completions", headers=_PROXY if door == "web" else headers,
-                              json=_CHAT)
+                              json={**_CHAT, "stream": door == "web"})
+        assert r.json().get("error") == r.json()["detail"]
     assert (r.status_code, r.json().get("detail")) == (403, _DENIED)
     async with session_factory()() as session:
         assert (await session.scalars(select(RunRow.id))).all() == ["used"]
@@ -1346,10 +1347,11 @@ async def test_token_school_unreachable(client, school, monkeypatch):
 
     monkeypatch.setattr("app.openai_compat._day_use_system_block", forbidden)
     monkeypatch.setattr("pico_orchestrator.runtime.run_agent_runtime", forbidden)
-    for response in [await client.get(_ALLOWANCE, headers=_SERVICE),
-                     await client.post("/v1/chat/completions", headers=_PROXY, json=_CHAT)]:
+    web = await client.post("/v1/chat/completions", headers=_PROXY, json={**_CHAT, "stream": True})
+    for response in [await client.get(_ALLOWANCE, headers=_SERVICE), web]:
         assert response.status_code == 502
-        assert response.json()["detail"]["code"] == "edu.unreachable"
+        assert response.json()["detail"] == {"code": "edu.unreachable", "message": "学校现在连不上"}
+    assert web.json().get("error") == web.json()["detail"]
 
 
 async def test_token_retry_concurrent_then_resend(client, monkeypatch):

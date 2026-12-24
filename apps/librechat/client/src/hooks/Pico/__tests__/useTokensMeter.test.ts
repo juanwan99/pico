@@ -3,7 +3,7 @@ import { formatTurnTokensLabel, zipRunsToAssistantMessages } from '../formatToke
 describe('formatTurnTokensLabel (#1171)', () => {
   it.each([[9999, '9999'], [10000, '1 万'], [46000, '4.6 万'], [120000000, '1.2 亿']] as const)(
     'formats %i', (actual, text) => {
-      expect(formatTurnTokensLabel({ live: null, actual })).toBe(`用了 ${text} token`);
+      expect(formatTurnTokensLabel({ live: null, actual })).toBe(`用量 ${text} token`);
     },
   );
 
