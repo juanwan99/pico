@@ -19,17 +19,17 @@ Pico 发给 New API 的每一个请求都走 `services/orchestrator/pico_orchest
 - **预算**：一次逻辑调用最多 3 个上游请求（`CALL_BUDGET`），首发、重试、换模型合起来算。
 - **一次运行一个备用池**：同一个 run 的重试、续跑（resume）共用 6 个额外请求（`RUN_SPARE`）。用完以后每个调用只发一次。
 - **重试只有一层**：
-  - 每个上游调用串行尝试。Pi 快档的首选模型在拿到名额、发出 New API 请求后才开始等首字；排队和重试间隔不计。单次请求等首字超时（`PICO_PI_STALL_SWITCH_S`，默认 25 s）后有备用才换下一个。120 s 内三次首字超时把模型置于备用链尾部 120 s。直连关闭思考时，阅卷转写（`transcribe_lane`）等首字 200 s，评分（`score_lane`）等 120 s，其余（含公式二验、个人接口）等 60 s。
+  - 每个上游调用串行尝试。Pi 快档的首选模型在拿到名额、发出 New API 请求后才开始等首字；排队和重试间隔不计。单次请求等首字超时（`PICO_PI_STALL_SWITCH_S`，默认 25 s）后有备用才换下一个。120 s 内三次首字超时把模型置于备用链尾部 120 s。直连关闭思考时，阅卷转写（`pico-ocr`）和公式二验（`pico-ocr-verify`）共用 `TRANSCRIBE_FIRST_BYTE_TIMEOUT_S`，等首字 200 s。评分等 120 s，其余（含个人接口）等 60 s。
   - 只在首字之前重试，通常针对 429 / 5xx / 连不上的情况；阅卷转写和评分的无渠道 / 400 try again later 也重试同一模型。第一次隔 2 s，第二次隔 6 s。上游给了 `Retry-After` 就照它等，最多 20 s。换模型不等。
   - 三次都忙（429 / 503 / 529），老师看到「Pico 这会儿忙，请稍后再试。」。老师看到的话里不出现「模型」（`teacher_text`）。
-  - 有备用且允许换模型的调用在上游回 401 / 402 / 403（钥被停、没额度）或没有渠道时换模型，不重试；阅卷转写和评分仍按预算重试同一模型，二验保持原有失败处理。
+  - 有备用且允许换模型的调用在上游回 401 / 402 / 403（钥被停、没额度）或没有渠道时换模型，不重试；阅卷转写和评分仍按预算重试同一模型。公式二验遇 401 / 404 仍按原退避重试同一模型，渠道停用时立即停止。
   - Pi 自己的重试已关（`PI_RETRY_MAX = 0`）。流到一半断了，由 Pico 同会话续跑处理，续跑也从备用池扣。
 - **换模型最多一次**：主模型最多加一个备用（`brain_candidates(...)[:2]`）。直连聊天、Pi、非阅卷票范围的读卷（`/v1/exam/answer-extract`）沿用备用链；阅卷票范围的评分、转写（`pico-ocr`）和二验（`pico-ocr-verify`）不换模型。评分（非个人模型）只用 `grading_model("score", school)` 经 `product_backend_model()` 解析出的模型，不受聊天 `mark_down` / `is_down` 排序影响，不走 Kimi → DeepSeek 回退；5xx / 无渠道 / 400 try again later 在现有最多 3 发预算内重试同一模型，耗尽照实报错给 edu 记「未评」，老师可重阅（pico#1643；edu-core#9111 评 7614129755 第 3 条按 2026-12-11 06:30 PST 到点未回执行：「不换，同模型重试，最终失败记『未评』」；业主规矩「AI 阅卷只评一次，不双评、不加第二模型」，模型由 `grading-models.json` 定）。429（如 Vertex 共享配额）、安全拦截、超时不换。
 - **按发出去的模型选线**：gpt-* / grok-* 走 Responses，DeepSeek 和 Gemini 走 chat/completions。直连、Pi、阅卷三条路都看这一跳实际发的模型，不看主脑。阅卷原来看主脑，把 gpt-5.6-sol 发到 chat/completions，New API 回 400（pico#1288）。
 - **聊天主脑、读卷和转写**：
   - 业主 2026-12-10 21:2x『阅卷OCR还是必须要 用谷歌 最新的flash模型』（edu-core#9085）；统筹落法 agent-policy#98 评 7613021447：`pico-ocr` 转写只用 `grading-models.json` 按学校解析出的 OCR 模型（未配置时沿用现有环境变量解析），不进备用链、不受 `mark_down` 排序影响。除下述超时外，429 / 5xx / 连不上 / 无渠道 / 400 try again later 等仍在最多 3 发的预算内重试同一模型，耗尽照实报错给 edu 记「未评」供重跑。
-  - 转写等首字超时或上游回 504 / 524 时，Pico 不重发，由 edu 放回队尾（pico#2051、edu-core#12227）。半价档重发会重新排队，edu 单次只等 240 s。非流式返回 HTTP 504，流式沿用 HTTP 200 和 `pico_error`，两者都是 `upstream_timeout`、`retryable: true`，用量账只记一次失败。
-  - #2044（业主 2026-12-24）聊天用 `DEEPSEEK_MODEL=deepseek-flash`。`pico-fast` 和 `pico-deep` 默认都用它。只有阅卷认手写用 Gemini。照片、插画生成已停用，结构图仍在本机渲染。
+  - 阅卷转写和公式二验都要排半价档的队，重发会重新排队，edu 单次只等 240 s。两档等满 200 s 仍没出首字或上游回 504 / 524 时，Pico 都不重发。edu 把转写放回队尾，二验失败则保留原转写（pico#2051、edu-core#12227）。非流式返回 HTTP 504，流式沿用 HTTP 200 和 `pico_error`，两者都是 `upstream_timeout`、`retryable: true`，用量账只记一次失败。
+  - #2044（业主 2026-12-24）聊天用 `DEEPSEEK_MODEL=deepseek-flash`。`pico-fast` 和 `pico-deep` 默认都用它。只有阅卷转写和公式二验用 Gemini。照片、插画生成已停用，结构图仍在本机渲染。
   - `/v1/exam/answer-extract` 用 `PICO_EXAM_READ_MODEL`，空值跟随 `pico-fast`。edu-core#6319 发版时在 `/opt/pico/.env` 配 `PICO_EXAM_READ_MODEL=deepseek-flash`（DeepSeek 官方，New API 渠道 8）。渠道 4 的旧别名 `deepseek-v4-flash` / `deepseek-reasoner` 映射到 Gemini。带图由 `vision_model_for_images` 选择 DeepSeek，用量按实际回答的模型记。
   - `pico-ocr` 是阅卷手写转写档，后端按下述阅卷配置解析 OCR 模型；未配置时用 `PICO_OCR_MODEL`，没设就跟 pico-fast 一样。只有 edu 阅卷的两处转写点名这一档：主观题转写、填空转写。
   - 这一档不进 `/v1/models`。线上白名单只要有 pico-fast / pico-deep，就放行 pico-ocr。
@@ -37,9 +37,9 @@ Pico 发给 New API 的每一个请求都走 `services/orchestrator/pico_orchest
   - 聊天、工作台和非阅卷票范围读卷共用 `PICO_BRAIN_FALLBACKS`。不写、留空或写 `deepseek-flash` 都与主模型去重，只用 `deepseek-flash`。显式配置的旧备用名单仍会生效，部署时应同步更新。
   - 没有渠道、密钥无效或上游连不上时，聊天和工作台以失败结束，显示「AI 暂时连不上，请过一会儿再发一次。不是你的问题写错。」
   - 换脑用 `brain-switch.py --ocr <model>`：先预检转写模型能不能读图，切完后检里多一项 pico-ocr 读图。pico-api 起不来也自动回滚。
-- **阅卷单列**（pico#1379，业主 11-02「阅卷需要单列，至于用哪个模型 我需要灵活可方便切换」）：带 `ai:exam-grading` 的票（edu AI 阅卷的转写和评分）整次请求都在阅卷范围里（`grading_models.enter_grading`）。
+- **阅卷单列**（pico#1379，业主 11-02「阅卷需要单列，至于用哪个模型 我需要灵活可方便切换」）：带 `ai:exam-grading` 的票（edu AI 阅卷的转写、公式二验和评分）整次请求都在阅卷范围里（`grading_models.enter_grading`）。
   - 上游 key 换成 `PICO_GRADING_API_KEY`（New API 令牌 `pico-grading`，分组 `grading`）。哪些渠道接阅卷、谁主谁备，在 New API 这个分组里配（UU 优先级高、米醋备）。没设就用正式 key，和以前一样。
-  - 模型看 `data/grading-models.json`（容器 `/app/data`），按学校覆盖：`pico-ocr` 用 `ocr`，其他档（评分）用 `score`；阅卷只评一次，原来的第二评分档 `pico-score2` / `score2` 已删（edu-core#5598，旧文件里的 `score2` 不读，下次写入时去掉）。顺序是学校、`default`、环境变量（`PICO_OCR_MODEL` / 主脑）。文件改了下一次调用就生效，不重启；文件写坏了，接着用上一份读通的。
+  - 模型看 `data/grading-models.json`（容器 `/app/data`），按学校覆盖：`pico-ocr` 用 `ocr`，`pico-ocr-verify` 用 `verify`，评分用 `score`；阅卷只评一次，原来的第二评分档 `pico-score2` / `score2` 已删（edu-core#5598，旧文件里的 `score2` 不读，下次写入时去掉）。顺序是学校、`default`、环境变量（`PICO_OCR_MODEL` / `PICO_OCR_VERIFY_MODEL` / 主脑）。文件改了下一次调用就生效，不重启；文件写坏了，接着用上一份读通的。
   - 切换：宿主上 `python3 scripts/grading-model.py show`，`set [--school <id>] --ocr <m> --score <m> --card … --why …`（可加 `--dry-run`），`clear --school <id>`。先用阅卷令牌直打中转预检：转写模型要读图，评分模型要文字加读图。不过就不写。写完在 `~/pico-env-changes.log` 记一行旧 → 新。
   - 阅卷分组缺某个模型的渠道时，评分和转写在现有预算内重试同一模型，耗尽照实报错；二验保持原有失败处理，均不把聊天用的这个模型标坏（`mark_down`）。
   - 阅卷评分和转写一样，用阅卷那组名额（每把 key、每人各 16 个），不占聊天的 8 / 2。
