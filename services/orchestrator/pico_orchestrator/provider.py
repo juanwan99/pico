@@ -585,6 +585,23 @@ def _is_model_missing_error(exc: Exception) -> bool:
     return "404" in msg or ("model" in low and "not" in low) or "invalid_request" in low
 
 
+class ChannelClosed(str):
+    """The usual direct error text, tagged only for the caller's machine fields."""
+
+
+def direct_error(exc: Exception) -> str:
+    """Classify only the last attempt. _pump keeps the relay error as its cause."""
+    status = upstream.status_of(exc)
+    raw = str(exc.__cause__ or exc).lower()
+    if (
+        status == 429
+        or is_model_dead(raw)
+        or (status == 500 and ("do request failed" in raw or "do_request_failed" in raw))
+    ):
+        return ChannelClosed(str(exc))
+    return str(exc)
+
+
 # Thinking-off calls answer within seconds; a stall before the first byte is a
 # hung upstream, not a long think (#1195: a 385-token call sat 114 s on a 3600 s
 # read timeout). Thinking-on keeps the long read timeout (GPT can think 10 min).

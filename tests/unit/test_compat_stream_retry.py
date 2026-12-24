@@ -16,6 +16,9 @@ from httpx import ASGITransport, AsyncClient, Request, Response
 from openai import APIStatusError
 from pico_orchestrator import runtime, upstream
 from pico_orchestrator.run_types import RunResult
+from pico_orchestrator.teacher_text import GENERIC_RETRY
+from sqlalchemy import select
+from test_model_endpoint import _TINY_PNG_DATA_URL
 from test_upstream import _Chunks, _env, _relay, _Status
 
 
@@ -42,7 +45,7 @@ async def client(tmp_path, monkeypatch):
     get_settings.cache_clear()
 
 
-async def _chat(client, *, direct=False, token=None, model="pico-fast"):
+async def _chat(client, *, direct=False, token=None, model="pico-fast", stream=True):
     headers = {"X-Pico-Output": "json_only_no_files"} if direct else {}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -52,7 +55,7 @@ async def _chat(client, *, direct=False, token=None, model="pico-fast"):
         json={
             "model": model,
             "messages": [{"role": "user", "content": "写一份教案"}],
-            "stream": True,
+            "stream": stream,
         },
     )
 
@@ -89,6 +92,128 @@ def _assert_stream(
         expected.append(frame({"content": message}, pico_error=error["pico_error"]))
     expected.append(frame({}, "stop"))
     assert chunks == expected
+
+
+@pytest.fixture
+def ocr(client, monkeypatch, tmp_path):
+    _env(monkeypatch)
+    monkeypatch.setenv("PICO_GRADING_MODELS_PATH", str(tmp_path / "grading-models.json"))
+    monkeypatch.setenv("PICO_OCR_MODEL", "gemini-3.8-flash")
+
+    async def post(stream, member="m-a"):
+        token = issue_test_token(
+            school_id="school-a", membership_id=member,
+            scopes=["ai:run", SCHOOL_RUN_SCOPE, EXAM_GRADING_SCOPE],
+        )
+        content = [
+            {"type": "text", "text": "转写"},
+            {"type": "image_url", "image_url": {"url": _TINY_PNG_DATA_URL}},
+        ]
+        return await client.post(
+            "/v1/chat/completions",
+            headers={"X-Pico-Output": "json_only_no_files", "Authorization": f"Bearer {token}"},
+            json={
+                "model": "pico-ocr",
+                "messages": [{"role": "user", "content": content}],
+                "stream": stream,
+            },
+        )
+
+    return post
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "status, reason, http, code",
+    [
+        (429, "daily limit reached", 503, "channel_closed"),
+        (404, "No available channel for model gemini-3.8-flash", 503, "channel_closed"),
+        (503, "No available channel for model gemini-3.8-flash", 503, "channel_closed"),
+        (403, "insufficient_user_quota", 503, "channel_closed"),
+        (500, "upstream error: do request failed: timeout", 503, "channel_closed"),
+        (500, "do_request_failed", 503, "channel_closed"),
+        (504, "read timed out", 504, "upstream_timeout"),
+        (200, "", 502, "empty_output"),
+        (502, "bad gateway", 502, "upstream_error"),
+        (400, "invalid image", 502, "upstream_error"),
+        (400, "do_request_failed", 502, "upstream_error"),
+        (500, "upstream error: internal error", 502, "upstream_error"),
+        (503, "busy", 502, "upstream_error"),
+        (529, "overloaded", 502, "upstream_error"),
+    ],
+)
+async def test_ocr_failure(ocr, monkeypatch, stream, status, reason, http, code):
+    def answer(_model, _n):
+        if status == 200:
+            return _Chunks("")
+        raise _Status(status, reason)
+
+    calls = _relay(monkeypatch, answer)
+    response = await ocr(stream)
+    assert set(calls) == {"gemini-3.8-flash"}
+    if stream:
+        (chunk,) = [
+            json.loads(line[6:]) for line in response.text.splitlines() if '"pico_error"' in line
+        ]
+        fields = chunk["pico_error"]
+        message = chunk["choices"][0]["delta"]["content"].removeprefix("【错误】")
+        assert response.text.endswith("data: [DONE]\n\n")
+    else:
+        fields = response.json()["error"]
+        message = fields["message"]
+    if status in (429, 503, 529):
+        assert message == "Pico 这会儿忙，请稍后再试。不是你的问题写错。"
+    elif status == 404:
+        assert message == GENERIC_RETRY
+    elif status == 403:
+        assert message == "Pico 这会儿用不了，请稍后再试；一直这样请告诉学校管理员。不是你的问题写错。"
+    elif status == 500:
+        assert message == "这次没连上，请再发一次。一直这样请告诉学校管理员，不是你的问题写错。"
+    async with db_mod.session_factory()() as session:
+        (extra,) = await session.scalars(select(db_mod.UsageEventRow.extra_json))
+    usage = json.loads(extra)
+    assert (response.status_code, fields["code"], fields["retryable"]) == (
+        200 if stream and code != "channel_closed" else http, code, True
+    )
+    assert (usage["http_status"], usage["error_code"]) == (http, code)
+
+
+async def test_ocr_failure_only_last_attempt_per_member(ocr, monkeypatch):
+    second = iter([429, 429, 502])
+
+    def answer(_model, _n):
+        if upstream.CALLER.get().member == upstream.member_key("m-b"):
+            raise _Status(next(second), "request failed")
+        raise _Status(429, "daily limit reached")
+
+    _relay(monkeypatch, answer)
+    a, b = await asyncio.gather(ocr(False), ocr(False, "m-b"))
+    assert (a.status_code, a.json()["error"]["code"]) == (503, "channel_closed")
+    assert (b.status_code, b.json()["error"]["code"]) == (502, "upstream_error")
+    async with db_mod.session_factory()() as session:
+        rows = await session.scalars(select(db_mod.UsageEventRow))
+        assert {r.membership_id: json.loads(r.extra_json)["error_code"] for r in rows} == {
+            "m-a": "channel_closed", "m-b": "upstream_error",
+        }
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_switch_after_missing_channel(client, monkeypatch, stream):
+    _env(monkeypatch)
+
+    def answer(model, n):
+        if n == 1:
+            raise _Status(404, f"No available channel for model {model}")
+        return _Chunks("正常回答")
+
+    calls = _relay(monkeypatch, answer)
+    response = await _chat(client, direct=True, stream=stream)
+    assert calls == ["gemini-3.8-pro", "gemini-3.8-flash"]
+    if stream:
+        _assert_stream(response, waits=(0.0,))
+    else:
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "正常回答"
 
 
 @pytest.mark.parametrize(
