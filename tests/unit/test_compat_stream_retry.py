@@ -13,8 +13,8 @@ from app.openai_compat import EDU_SIDEBAR_MARK
 from app.rate_limit import get_chat_admission
 from app.settings import get_settings
 from httpx import ASGITransport, AsyncClient, Request, Response
-from openai import APIStatusError
-from pico_orchestrator import runtime, upstream
+from openai import APIConnectionError, APIStatusError
+from pico_orchestrator import provider, runtime, upstream
 from pico_orchestrator.run_types import RunResult
 from sqlalchemy import select
 from test_model_endpoint import _TINY_PNG_DATA_URL
@@ -98,6 +98,9 @@ def _assert_stream(
 @pytest.fixture
 def ocr(client, monkeypatch, tmp_path):
     _env(monkeypatch)
+    # Scale the first-byte limits from seconds to milliseconds (pico#2051).
+    monkeypatch.setattr(provider, "FIRST_BYTE_TIMEOUT_S", 0.060)
+    monkeypatch.setattr(provider, "TRANSCRIBE_FIRST_BYTE_TIMEOUT_S", 0.200, raising=False)
     monkeypatch.setenv("PICO_GRADING_MODELS_PATH", str(tmp_path / "grading-models.json"))
     monkeypatch.setenv("PICO_OCR_MODEL", "gemini-3.8-flash")
 
@@ -127,6 +130,21 @@ _DEADLINE = "Deadline expired before operation could complete."
 
 
 @pytest.mark.parametrize("stream", [False, True])
+async def test_ocr_waits_for_queued_first_text(ocr, monkeypatch, stream):
+    calls = _relay(monkeypatch, lambda _model, _n: _Chunks("转写成功", wait=0.150))
+    response = await ocr(stream)
+    assert calls == ["gemini-3.8-flash"]
+    if stream:
+        _assert_stream(response, text="转写成功", model="pico-ocr")
+    else:
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "转写成功"
+    async with db_mod.session_factory()() as session:
+        (extra,) = await session.scalars(select(db_mod.UsageEventRow.extra_json))
+    assert json.loads(extra)["calls"] == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     "status, reason, http, code",
     [
@@ -138,6 +156,8 @@ _DEADLINE = "Deadline expired before operation could complete."
         (500, "do_request_failed", 503, "channel_closed"),
         (504, "read timed out", 504, "upstream_timeout"),
         (504, _DEADLINE, 504, "upstream_timeout"),
+        (524, _DEADLINE, 504, "upstream_timeout"),
+        (None, "no first byte", 504, "upstream_timeout"),
         (200, "", 502, "empty_output"),
         (502, "bad gateway", 502, "upstream_error"),
         (502, _DEADLINE, 502, "upstream_error"),
@@ -150,6 +170,8 @@ _DEADLINE = "Deadline expired before operation could complete."
 )
 async def test_ocr_failure(ocr, monkeypatch, stream, status, reason, http, code):
     def answer(_model, _n):
+        if status is None:
+            return _Chunks("太迟", wait=0.300)
         if status == 200:
             return _Chunks("")
         # Keep the HTTP status out of the text, as with plain relay errors.
@@ -182,20 +204,29 @@ async def test_ocr_failure(ocr, monkeypatch, stream, status, reason, http, code)
         200 if stream and code != "channel_closed" else http, code, True
     )
     assert (usage["http_status"], usage["error_code"]) == (http, code)
+    if code == "upstream_timeout":
+        assert usage["status"] == "failed"
+        assert calls == ["gemini-3.8-flash"]
+        assert "pico_retry" not in response.text
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_ocr_retry_after_504(ocr, monkeypatch, stream):
+@pytest.mark.parametrize("status", [502, 503, 429, None])
+async def test_ocr_retries_non_timeout_errors(ocr, monkeypatch, stream, status):
+    monkeypatch.setattr(upstream, "RETRY_BACKOFF_S", (0.02, 0.06))
+
     def answer(_model, n):
-        if n == 1:
-            raise _Status(504, _DEADLINE)
+        if n < 3:
+            if status is None:
+                raise APIConnectionError(request=Request("POST", "/chat/completions"))
+            raise _Status(status, "request failed")
         return _Chunks("转写成功")
 
     calls = _relay(monkeypatch, answer)
     response = await ocr(stream)
-    assert calls == ["gemini-3.8-flash"] * 2
+    assert calls == ["gemini-3.8-flash"] * 3
     if stream:
-        _assert_stream(response, waits=(0.0,), text="转写成功", model="pico-ocr")
+        _assert_stream(response, waits=(0.02, 0.06), text="转写成功", model="pico-ocr")
     else:
         assert response.status_code == 200
         assert response.json()["choices"][0]["message"]["content"] == "转写成功"

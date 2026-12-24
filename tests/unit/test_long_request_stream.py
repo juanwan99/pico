@@ -579,9 +579,15 @@ async def test_score_lane_still_retries_after_its_first_byte_limit(
     assert calls["n"] == 3
 
 
+def test_first_byte_limits() -> None:
+    assert provider.FIRST_BYTE_TIMEOUT_S == 60
+    assert provider.SCORE_FIRST_BYTE_TIMEOUT_S == 120
+    assert provider.TRANSCRIBE_FIRST_BYTE_TIMEOUT_S == 200
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model", ["pico-fast", "pico-ocr"])
-async def test_non_score_lanes_keep_the_60_second_first_byte_limit(
+@pytest.mark.parametrize("model", ["pico-fast", "pico-ocr-verify"])
+async def test_chat_and_verify_keep_the_60_second_first_byte_limit(
     monkeypatch: pytest.MonkeyPatch, model: str,
 ) -> None:
     from pico_orchestrator.grading_models import grading_scope
@@ -592,7 +598,7 @@ async def test_non_score_lanes_keep_the_60_second_first_byte_limit(
     calls = {"n": 0}
     _delayed_client(monkeypatch, 0.08, calls)
 
-    scope = grading_scope("school-1") if model == "pico-ocr" else grading_scope(None)
+    scope = grading_scope("school-1") if model == "pico-ocr-verify" else grading_scope(None)
     with scope, pytest.raises(RuntimeError, match="first byte timeout"):
         _ = [p async for p in stream_chat("请求", model=model, thinking=False)]
     assert calls["n"] == 3
