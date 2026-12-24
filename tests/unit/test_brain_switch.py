@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import json
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("brain_switch", ROOT / "scripts" / "brain-switch.py")
@@ -95,17 +100,88 @@ def test_preflight_ocr_model_must_read_images(monkeypatch) -> None:
     assert bs.preflight("b", "k", "p", ["g"], ocr="o") is False
 
 
-def test_switch_rolls_back_when_api_does_not_come_up(monkeypatch, tmp_path) -> None:
-    """A new env pico-api cannot boot on must restore the backup, not exit mid-switch."""
+@pytest.fixture
+def switch_env(monkeypatch, tmp_path):
     env = tmp_path / ".env"
     env.write_text(
-        "DEEPSEEK_BASE_URL=http://127.0.0.1:3000/v1\nPICO_OPENAI_PROXY_KEY=t\nDEEPSEEK_MODEL=old\n",
+        "DEEPSEEK_BASE_URL=http://127.0.0.1:3000/v1\nPICO_OPENAI_PROXY_KEY=t\n"
+        "PICO_HOOK_SERVICE_TOKEN=hook\nDEEPSEEK_MODEL=old\n",
         encoding="utf-8",
     )
+    monkeypatch.setenv("PICO_SMOKE_TENANT", "drill:teacher")
     monkeypatch.setattr(bs, "PICO_ENV", env)
     monkeypatch.setattr(bs, "probe_key", lambda e: "k")
     monkeypatch.setattr(bs, "preflight", lambda *a, **k: True)
     monkeypatch.setattr(bs, "trail", lambda card, why: None)
+    monkeypatch.setattr(
+        bs.sys, "argv",
+        ["brain-switch", "--primary", "new", "--ocr", "o", "--card", "c", "--why", "w"],
+    )
+    return env
+
+
+@pytest.mark.parametrize("tenant,limit,reason", [
+    ("", 100, "PICO_SMOKE_TENANT"),
+    ("drill:teacher", "unreachable", "502"),
+    ("drill:teacher", "missing", "额度"),
+    ("drill:teacher", 0, "额度"),
+    ("drill:teacher", 99, "额度"),
+    ("drill:teacher", 100, ""),
+    ("drill:teacher", None, ""),
+])
+def test_switch_checks_smoke_allowance_before_writing(
+    switch_env, monkeypatch, capsys, tenant, limit, reason,
+) -> None:
+    if not tenant:
+        monkeypatch.delenv("PICO_SMOKE_TENANT")
+    original = switch_env.read_text()
+    calls = []
+
+    def request(req, timeout):
+        url = urlsplit(req.full_url)
+        if req.get_method() == "GET":
+            assert switch_env.read_text() == original
+            assert url.path == "/v1/internal/usage/allowance"
+            assert parse_qs(url.query) == {"school_id": ["drill"], "membership_id": ["teacher"]}
+            assert req.get_header("Authorization") == "Bearer hook"
+            calls.append("allowance")
+            if limit == "unreachable":
+                raise bs.urllib.error.HTTPError(req.full_url, 502, "unavailable", {}, None)
+            data = {"used_tokens_today": 99}
+            if limit != "missing":
+                data["allowance_tokens_today"] = limit
+        else:
+            assert url.path == "/v1/chat/completions"
+            assert req.get_header("Authorization") == "Bearer t"
+            calls.append(req.get_header("X-pico-membership-id"))
+            body = json.loads(req.data)
+            text = bs.TEXT_WANT if isinstance(body["messages"][0]["content"], str) else bs.IMAGE_WANT
+            data = {"choices": [{"message": {"content": text}}]}
+        return io.BytesIO(json.dumps(data).encode())
+
+    monkeypatch.setattr(bs.urllib.request, "urlopen", request)
+    monkeypatch.setattr(bs, "recreate_api", lambda: calls.append("recreate"))
+    if reason:
+        monkeypatch.setattr(bs, "preflight", lambda *a: pytest.fail("relay probed before allowance"))
+    result = bs.main()
+    out = capsys.readouterr().out
+    if reason:
+        assert result != 0 and "BLOCKED" in out and reason in out
+        assert switch_env.read_text() == original
+        assert not list(switch_env.parent.glob(".env.bak.*"))
+        assert calls == (["allowance"] if tenant else [])
+    else:
+        assert result == 0 and "SWITCHED" in out
+        assert calls == ["allowance", "recreate", tenant, tenant, tenant]
+        assert "DEEPSEEK_MODEL=new" in switch_env.read_text()
+
+
+def test_switch_rolls_back_when_api_does_not_come_up(monkeypatch, switch_env) -> None:
+    """A new env pico-api cannot boot on must restore the backup, not exit mid-switch."""
+    env = switch_env
+    monkeypatch.setattr(bs.urllib.request, "urlopen", lambda *a, **kw: io.BytesIO(
+        b'{"allowance_tokens_today": 100, "used_tokens_today": 0}'
+    ))
     calls: list[str] = []
 
     def recreate() -> None:
@@ -114,10 +190,6 @@ def test_switch_rolls_back_when_api_does_not_come_up(monkeypatch, tmp_path) -> N
             raise RuntimeError("pico-api not healthy after recreate")
 
     monkeypatch.setattr(bs, "recreate_api", recreate)
-    monkeypatch.setattr(
-        bs.sys, "argv",
-        ["brain-switch", "--primary", "new", "--ocr", "o", "--card", "c", "--why", "w"],
-    )
     assert bs.main() == 1
     assert "DEEPSEEK_MODEL=new" in calls[0] and "PICO_OCR_MODEL=o" in calls[0]
     assert "DEEPSEEK_MODEL=old" in env.read_text(encoding="utf-8")

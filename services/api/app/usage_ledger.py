@@ -53,7 +53,6 @@ BILLING_COLUMN_NAMES = frozenset(
 _FORMULA_EXTRA_KEYS = frozenset(
     {
         "points",
-        "millipoints",
         "rate",
         "scale",
         "formula",

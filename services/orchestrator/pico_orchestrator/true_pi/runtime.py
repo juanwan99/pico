@@ -1514,7 +1514,8 @@ async def _run_true_pi_once(
                     else:
                         tool_seen = cur_tool_key
                         tool_tokens = int(tm) if tm is not None else None
-                usage = ledger_usage(state) or {}
+                # Personal model calls stay on the ledger. School tools still count.
+                usage = {} if personal_turn else ledger_usage(state) or {}
                 spent_tokens = int(usage.get("total_tokens") or 0) + (tool_tokens or 0)
                 return spent_tokens >= spend_cap
 

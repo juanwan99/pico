@@ -1223,7 +1223,6 @@ async def _finalize_run(
                     "charge",
                     "amount",
                     "billing",
-                    "millipoints",
                     "rate",
                     "scale",
                     "formula",

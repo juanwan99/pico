@@ -1240,7 +1240,7 @@ async def test_run_tool_tokens_isolates_runs_and_tenants(ledger_db: Any) -> None
 
 @pytest.mark.asyncio
 async def test_spend_cap_edge_cases_and_personal_billing(ledger_db: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    """#1581: Unknown tools consume no tokens. The single-run cap covers all providers."""
+    """#1581: Personal model tokens stay on the ledger. School tools still count toward the cap."""
     from pico_orchestrator import provider
     from pico_orchestrator.true_pi import runtime as rt_mod
 
@@ -1254,8 +1254,9 @@ async def test_spend_cap_edge_cases_and_personal_billing(ledger_db: Any, monkeyp
     _assert_stop(ev_stop, "spend.stop", 14_500)
     cfg = provider.ProviderConfig(name="personal", base_url="https://personal.example/v1", api_key="k", model="gemini-3.8-flash")
     monkeypatch.setattr(rt_mod, "resolve_provider", lambda: cfg)
-    _, ev_free = await _run_cap("run-personal-llm", [(100_000, 20_000)], cap=10_000, max_seconds=1)
-    _assert_stop(ev_free, "spend.stop", 120_000)
+    result, ev_free = await _run_cap("run-personal-llm", [(100_000, 20_000)], cap=10_000, max_seconds=1)
+    _assert_stop(ev_free, "wall.stop")
+    assert result.token_usage["total_tokens"] == 120_000
     await _add_search("run-personal-tool", bill_to="school")  # 14,500 >= 10,000
     _, ev_tool = await _run_cap("run-personal-tool", [(100_000, 20_000)], cap=10_000)
     _assert_stop(ev_tool, "spend.stop", 14_500)

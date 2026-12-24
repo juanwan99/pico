@@ -58,10 +58,11 @@ const canonicalDigest = (table: object) => {
 // (everything in the old zh-Hans/en tables except the 28/10 dead Pico-only keys),
 // plus 19 shared-component strings (#1743) and two shared-link deletion messages (#1689);
 // zh-Hans then has 233 half-English backfill strings put fully into Chinese (#1808).
+// Both locales describe the personal endpoint's daily allowance exemption (#2046).
 const PRE_MIGRATION_ZH_ACTIVE_DIGEST =
-  '623df22cd4777ce1c985ef32002f870da9ff329083d1443eefc33cf8a93171ab';
+  '69189e5674447f1a249f488f270520834296b3c451e1aab72588d18d4ecef113';
 const PRE_MIGRATION_EN_ACTIVE_DIGEST =
-  '940f9562ed8f4b7f90650b6217fedcc6dbd4931fddd6665f85f151073788df2f';
+  '8218f29acc0ca42a1cdb75d151339f4b0f5bc3fe074a947bf0441d4871467b9c';
 
 describe('Pico i18n overlay', () => {
   afterEach(() => {
