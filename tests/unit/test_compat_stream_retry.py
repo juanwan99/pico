@@ -16,7 +16,6 @@ from httpx import ASGITransport, AsyncClient, Request, Response
 from openai import APIStatusError
 from pico_orchestrator import runtime, upstream
 from pico_orchestrator.run_types import RunResult
-from pico_orchestrator.teacher_text import GENERIC_RETRY
 from sqlalchemy import select
 from test_model_endpoint import _TINY_PNG_DATA_URL
 from test_upstream import _Chunks, _env, _relay, _Status
@@ -161,14 +160,12 @@ async def test_ocr_failure(ocr, monkeypatch, stream, status, reason, http, code)
     else:
         fields = response.json()["error"]
         message = fields["message"]
-    if status in (429, 503, 529):
+    if status in (404, 500) or "No available channel" in reason:
+        assert message == "AI 暂时连不上，请过一会儿再发一次。不是你的问题写错。"
+    elif status in (429, 503, 529):
         assert message == "Pico 这会儿忙，请稍后再试。不是你的问题写错。"
-    elif status == 404:
-        assert message == GENERIC_RETRY
     elif status == 403:
         assert message == "Pico 这会儿用不了，请稍后再试；一直这样请告诉学校管理员。不是你的问题写错。"
-    elif status == 500:
-        assert message == "这次没连上，请再发一次。一直这样请告诉学校管理员，不是你的问题写错。"
     async with db_mod.session_factory()() as session:
         (extra,) = await session.scalars(select(db_mod.UsageEventRow.extra_json))
     usage = json.loads(extra)
