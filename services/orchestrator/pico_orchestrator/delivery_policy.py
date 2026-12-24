@@ -45,8 +45,8 @@ _URL = re.compile(
     r"(?:https?://|www\.)" + _URL_CHARS + r"+|" + _BARE_HOST + "/" + _URL_CHARS + r"*",
     re.IGNORECASE,
 )
-# A new scheme starts another address. Only paired parentheses belong to the path.
-_TEACHER_CHAR = rf"(?:(?!https?://){_URL_CHARS})"
+# Split adjacent URLs at a comma or semicolon, keeping schemes inside paths and queries.
+_TEACHER_CHAR = rf"(?:(?![,;]https?://){_URL_CHARS})"
 _TEACHER_PART = rf"(?:{_TEACHER_CHAR}|\({_TEACHER_CHAR}*\))"
 _TEACHER_URL = re.compile(
     rf"https?://{_TEACHER_PART}+|{_BARE_HOST}(?::\d+)?(?:[/?#]{_TEACHER_PART}*)?",

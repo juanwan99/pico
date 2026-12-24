@@ -260,6 +260,10 @@ async def test_legacy_retry_before_first_model_keeps_material_out(web):
         ("https://a.cn/x,https://b.cn/y", ["https://a.cn/x", "https://b.cn/y"]),
         ("https://a.cn/x;HTTP://b.cn/y", ["https://a.cn/x", "HTTP://b.cn/y"]),
         (
+            "example.org/?url=HTTP://a.cn/x,https://b.cn/y",
+            [ROOT + "/?url=HTTP://a.cn/x", "https://b.cn/y"],
+        ),
+        (
             ROOT + "/wiki/Python_(programming_language)",
             [ROOT + "/wiki/Python_(programming_language)"],
         ),
@@ -268,6 +272,22 @@ async def test_legacy_retry_before_first_model_keeps_material_out(web):
 )
 def test_teacher_url_boundaries(text, expected):
     assert list(teacher_urls(text)) == expected
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+@pytest.mark.parametrize(
+    "prefix,embedded",
+    [
+        ("https://web.archive.org/web/2023/", "https://www.moe.gov.cn/a"),
+        ("https://a.cn/login?redirect=", "https://b.cn/x&k=1"),
+    ],
+)
+async def test_embedded_url_stays_in_teacher_address(web, tool, prefix, embedded):
+    url = prefix + embedded
+    with bound(web, await turn(), prompt=url) as open_url:
+        assert await open_url(tool, url)
+        await denied(web, open_url, tool, prefix)
+        await denied(web, open_url, tool, embedded)
 
 
 @pytest.mark.parametrize("tool", TOOLS)
