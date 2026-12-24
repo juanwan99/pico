@@ -61,9 +61,9 @@ async def _chat(client, *, direct=False, token=None, model="pico-fast", stream=T
 
 
 def _assert_stream(
-    response, *, waits=(), text="正常回答", failed=False, progress=None, model="pico-fast"
+    response, *, waits=(), text="正常回答", failed=False, progress=None, model="pico-fast", http=200
 ):
-    assert response.status_code == 200
+    assert response.status_code == http
     data = [line[6:] for line in response.text.splitlines() if line.startswith("data: ")]
     assert data[-1] == "[DONE]"
     chunks = [json.loads(line) for line in data[:-1]]
@@ -87,6 +87,8 @@ def _assert_stream(
         expected.append(frame({"content": text}))
     if failed:
         error = chunks[-2]
+        if http == 503:
+            assert error["pico_error"]["code"] == "channel_closed"
         message = error["choices"][0]["delta"]["content"]
         assert message.startswith("【错误】")
         expected.append(frame({"content": message}, pico_error=error["pico_error"]))
@@ -122,6 +124,9 @@ def ocr(client, monkeypatch, tmp_path):
     return post
 
 
+_DEADLINE = "Deadline expired before operation could complete."
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     "status, reason, http, code",
@@ -133,20 +138,24 @@ def ocr(client, monkeypatch, tmp_path):
         (500, "upstream error: do request failed: timeout", 503, "channel_closed"),
         (500, "do_request_failed", 503, "channel_closed"),
         (504, "read timed out", 504, "upstream_timeout"),
+        (504, _DEADLINE, 504, "upstream_timeout"),
         (200, "", 502, "empty_output"),
         (502, "bad gateway", 502, "upstream_error"),
+        (502, _DEADLINE, 502, "upstream_error"),
         (400, "invalid image", 502, "upstream_error"),
         (400, "do_request_failed", 502, "upstream_error"),
         (500, "upstream error: internal error", 502, "upstream_error"),
-        (503, "busy", 502, "upstream_error"),
-        (529, "overloaded", 502, "upstream_error"),
+        (503, "busy", 503, "channel_closed"),
+        (529, "overloaded", 503, "channel_closed"),
     ],
 )
 async def test_ocr_failure(ocr, monkeypatch, stream, status, reason, http, code):
     def answer(_model, _n):
         if status == 200:
             return _Chunks("")
-        raise _Status(status, reason)
+        # Keep the HTTP status out of the text, as with plain relay errors.
+        response = Response(status, text=reason, request=Request("POST", "/chat/completions"))
+        raise APIStatusError(reason, response=response, body=reason)
 
     calls = _relay(monkeypatch, answer)
     response = await ocr(stream)
@@ -178,6 +187,23 @@ async def test_ocr_failure(ocr, monkeypatch, stream, status, reason, http, code)
     assert (usage["http_status"], usage["error_code"]) == (http, code)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+async def test_ocr_retry_after_504(ocr, monkeypatch, stream):
+    def answer(_model, n):
+        if n == 1:
+            raise _Status(504, _DEADLINE)
+        return _Chunks("转写成功")
+
+    calls = _relay(monkeypatch, answer)
+    response = await ocr(stream)
+    assert calls == ["gemini-3.8-flash"] * 2
+    if stream:
+        _assert_stream(response, waits=(0.0,), text="转写成功", model="pico-ocr")
+    else:
+        assert response.status_code == 200
+        assert response.json()["choices"][0]["message"]["content"] == "转写成功"
+
+
 async def test_ocr_failure_only_last_attempt_per_member(ocr, monkeypatch):
     second = iter([429, 429, 502])
 
@@ -198,12 +224,16 @@ async def test_ocr_failure_only_last_attempt_per_member(ocr, monkeypatch):
 
 
 @pytest.mark.parametrize("stream", [False, True])
-async def test_chat_switch_after_missing_channel(client, monkeypatch, stream):
+@pytest.mark.parametrize(
+    "status, reason",
+    [(404, "No available channel for model gemini-3.8-pro"), (503, "busy"), (504, _DEADLINE)],
+)
+async def test_chat_switch_after_upstream_failure(client, monkeypatch, stream, status, reason):
     _env(monkeypatch)
 
-    def answer(model, n):
+    def answer(_model, n):
         if n == 1:
-            raise _Status(404, f"No available channel for model {model}")
+            raise _Status(status, reason)
         return _Chunks("正常回答")
 
     calls = _relay(monkeypatch, answer)
@@ -266,7 +296,8 @@ async def _check_direct_stream(client, monkeypatch, lane, outcomes, waits):
         upstream.RetryNotice(attempt, wait) for attempt, wait in enumerate(waits, 2)
     ]
     text = outcomes[-1] if isinstance(outcomes[-1], str) else ""
-    _assert_stream(response, waits=waits, text=text, failed=not text, model=lane)
+    http = 503 if outcomes[-1] in upstream.BUSY_STATUS else 200
+    _assert_stream(response, waits=waits, text=text, failed=not text, model=lane, http=http)
     return calls
 
 
