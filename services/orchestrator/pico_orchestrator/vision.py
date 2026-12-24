@@ -12,11 +12,14 @@ import re
 import threading
 from typing import Any
 
+from pico_orchestrator.grading_models import current_grading_school
+from pico_orchestrator.provider import (
+    DEFAULT_DEEPSEEK_VISION,
+    current_personal_provider,
+    is_deepseek_model,
+)
 from pico_orchestrator.run_types import RunCaps
 
-DEFAULT_DEEPSEEK_VISION = "deepseek-v4-flash-vision-exp"
-# DeepSeek official ids whose /models input_modalities include image (edu-core#3509)
-_DEEPSEEK_IMAGE_MODELS = frozenset({"deepseek-flash"})
 MAX_CHAT_IMAGES = 32
 _MAX_IMAGES = MAX_CHAT_IMAGES
 _MAX_IMAGE_BYTES = 8 * 1024 * 1024
@@ -39,26 +42,22 @@ _MIME_BY_EXT = {
 
 def model_accepts_image(model: str | None) -> bool:
     mid = (model or "").strip().lower()
-    if mid.startswith(("gpt-", "grok-", "gemini-")) or mid in _DEEPSEEK_IMAGE_MODELS:
+    if mid.startswith(("gpt-", "grok-", "gemini-")) or mid == DEFAULT_DEEPSEEK_VISION:
         return True
     return "vision" in mid or mid.endswith("-vl")
 
 
+def can_use_for_images(model: str | None) -> bool:
+    """School images use DeepSeek. Personal endpoints and grading keep their own model."""
+    return model_accepts_image(model) and (
+        is_deepseek_model(model)
+        or current_personal_provider() is not None
+        or current_grading_school() is not None
+    )
+
+
 def vision_model_for_images(current: str | None = None) -> str:
-    """``current`` when it reads images, else the first configured one that does.
-
-    ``deepseek-v4-flash-vision-exp`` has no New API channel: last resort only
-    (edu-core#3522).
-    """
-    if model_accepts_image(current):
-        return str(current).strip()
-    from pico_orchestrator.brain_ha import configured_fallbacks
-    from pico_orchestrator.provider import ocr_backend_model
-
-    for mid in (ocr_backend_model(), *configured_fallbacks()):
-        if model_accepts_image(mid):
-            return mid
-    return DEFAULT_DEEPSEEK_VISION
+    return str(current).strip() if can_use_for_images(current) else DEFAULT_DEEPSEEK_VISION
 
 
 def apply_images_to_caps(caps: RunCaps, images: list[dict[str, Any]]) -> RunCaps:

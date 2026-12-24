@@ -384,3 +384,28 @@ async def _check_compaction(stack, out: dict, scenario: Path, config: dict) -> N
     assert artifacts.keys() == expected.keys()
     for title, content in expected.items():
         assert await stack.content(artifacts[title]["id"]) == content
+
+
+async def test_retired_image_call_continues_with_chinese_result(tmp_path, stack_for):
+    """Pi rejects an unknown tool before gateway dispatch. Check the actual session receipt."""
+    reply = "这里画不了照片、插画，可以做结构图、统计图、网页图形。"
+    steps = [
+        {"kind": "tool", "calls": [{"name": "generate_image", "arguments": {"prompt": "插画"}}]},
+        {"kind": "text", "text": reply},
+    ]
+    (tmp_path / "script.jsonl").write_text("".join(json.dumps(s) + "\n" for s in steps))
+    stack = await stack_for(tmp_path)
+    out = await stack.run(CONVERSATION, "画一幅插画")
+    assert out["run"]["status"] == "succeeded"
+    assert reply in out["reply"] and not out["artifacts"]
+    assert stack.upstream_calls() == 2
+    results = [
+        message
+        for path in (tmp_path / "pi-sessions").rglob("*.jsonl")
+        for entry in map(json.loads, path.read_text().splitlines())
+        if (message := entry.get("message") or {}).get("toolName") == "generate_image"
+    ]
+    assert results and results[0]["isError"]
+    assert results[0]["content"][0]["text"] == reply
+    event = next(e for e in out["events"] if e["type"] == "tool.result")
+    assert event["payload"]["user_message"] == reply

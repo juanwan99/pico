@@ -171,10 +171,8 @@ def titles_from_tool_results(
         "edit_pptx_document",
         "edit_xlsx_document",
         "render_document",
-        "generate_image",
         "generate_diagram",
     }
-    image_tools = {"generate_image", "generate_diagram"}
     collected: list[tuple[str, str]] = []
     for name, value in tool_results:
         if name not in write_tools or not isinstance(value, dict):
@@ -192,7 +190,7 @@ def titles_from_tool_results(
         collected.append((name, title))
     has_office = any(_is_office_title(title) for _name, title in collected)
     for name, title in collected:
-        if has_office and (name in image_tools or _is_image_title(title)):
+        if has_office and (name == "generate_diagram" or _is_image_title(title)):
             continue
         out.append(title)
     return out

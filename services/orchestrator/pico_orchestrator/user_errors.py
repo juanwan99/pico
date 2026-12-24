@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from typing import NamedTuple
 
+from pico_orchestrator.brain_ha import is_channel_dead
 from pico_orchestrator.teacher_text import teacher_safe
 from pico_orchestrator.upstream import BUSY_TEXT
 
@@ -101,6 +102,7 @@ def wall_stop_teacher_text(*, max_seconds: int, has_deliverable: bool = False) -
 
 
 _WALL_TEXT = wall_stop_teacher_text(max_seconds=0)
+_MODEL_OFFLINE_TEXT = "AI 暂时连不上，请过一会儿再发一次。不是你的问题写错。"
 _WAIT_TEXT = "等了太久没有回应，请再发一次。不是你的问题写错。"
 _INPUT_TOO_LONG_TEXT = "输入过长。请缩短问题后重试；系统不会静默截断后继续执行。"
 _ASK_TIMEOUT_TEXT = "超时未选，没有继续。请再发一次。"
@@ -108,7 +110,7 @@ _TOKEN_CAP_TEXT = "本次回答超出长度上限。可点「再跑一次」，�
 _STREAM_CLOSED_TEXT = "执行中途断开，可能是服务维护或重启，请再试一次。"
 _CANCELLED_TEXT = "云端任务已停止。"
 # Tool timeout codes worded by their own branch in _map_error.
-_OWN_TIMEOUT_CODES = ("diagram.timeout", "image.timeout", "office.timeout")
+_OWN_TIMEOUT_CODES = ("diagram.timeout", "office.timeout")
 _SAME_STEP_TEXT = "Pico 卡在同一步、反复得到同样的结果，已停下。"
 _EMPTY_REPLY_TEXT = "这次没有生成可见回复。请再试一次。"
 _RUNTIME_ADMIN_TEXT = "Pico 这会儿用不了，请告诉学校管理员。"
@@ -288,16 +290,9 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         or "剩余额度" in text
     ):
         return "Pico 这会儿用不了，请稍后再试；一直这样请告诉学校管理员。不是你的问题写错。"
-    # New API relay could not reach its upstream (live 2026-09-11/12: the gateway
-    # box inherited a host proxy that reset every call). Not the teacher's input,
-    # not a first-byte timeout — say so, and point the admin at gateway egress.
-    if (
-        "do_request_failed" in low
-        or "do request failed" in low
-        or "new_api_error" in low
-        or "upstream error" in low
-    ):
-        return "这次没连上，请再发一次。一直这样请告诉学校管理员，不是你的问题写错。"
+    # A missing channel can itself be a 503. It is distinct from a busy channel.
+    if is_channel_dead(text) or text.startswith("模型不可用："):
+        return _MODEL_OFFLINE_TEXT
     if (
         "524" in low
         or "等首包" in text
@@ -348,47 +343,12 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         if c == "diagram.parse":
             return text or "这段结构图语法不对，我没画出来。"
         return text or "这次没能画出结构图。请稍后重试，不能假装画出来。"
-    # Image before generic「未配置」— never recommend SiliconFlow (owner rejected).
-    # Run-level code is often tool.write_failed with already-humanized copy; do not
-    # remap provider/runtime fails to ZHIPU_API_KEY unconfigured.
-    if (
-        c.startswith("image.")
-        or "不能编造" in text
-        or "出图" in text
-        or "硅基" in text
-    ):
-        if c == "image.timeout" or "超时" in text:
-            return "出图超时。请稍后重试，不能编造图片。"
-        if c == "image.provider_rejected" or "硅基流动已否决" in text:
-            return "这次没能出图。请稍后重试，不能编造图片。"
-        if (
-            c == "image.unconfigured"
-            or "尚未接通" in text
-            or ("zhipu_api_key" in low and ("未" in text or "写入" in text))
-            or ("gemini_api_key" in low and ("未" in text or "写入" in text))
-        ):
-            return "出图还没开通，请告诉学校管理员。不能编造图片。"
-        # image.provider / image.invalid / tool.write_failed with「没能出图」/ etc.
-        return "这次没能出图。请稍后重试，不能编造图片。"
     if c in ("office.timeout", "artifact.not_ooxml", "artifact.not_binary", "artifact.not_found") or (
         "找不到" in text and ("文件" in text or "原件" in text or "word" in low or "ppt" in low)
     ):
         if c == "office.timeout":
             return "改文档超时。请换更小的文件或稍后再试。"
         return "找不到可改的 Word/PPT 原件。请先在工作台上传后再改。"
-    if (
-        "no kimi_api_key" in low or "尚未配置" in text or "kimi_api_key" in low
-        or "no deepseek" in low
-        or "deepseek_api_key" in low
-        or "blocked s1" in low
-        or "api key" in low
-        or "authentication" in low
-        or "unauthorized" in low
-        or "401" in low
-        or "model.unconfigured" in low
-        or c in ("model.unconfigured", "model.unauthorized")
-    ):
-        return "Pico 这会儿用不了，请告诉学校管理员。不是你的问题写错。"
     if "rate limit" in low or "429" in low or c in ("rate_limit", "concurrency_limit"):
         if c == "concurrency_limit" or "concurrency" in low:
             return "当前对话繁忙（并发已满）。请稍后再试，或关闭其他进行中的任务。"
@@ -400,6 +360,26 @@ def _map_error(raw: str | None, *, code: str | None = None) -> str:
         or ("quota" in low and "exceed" in low)
     ):
         return "这会儿用的人多，请稍后再问，不要连点；不是你的问题写错。"
+    if (
+        "no kimi_api_key" in low or "尚未配置" in text or "kimi_api_key" in low
+        or "no deepseek" in low
+        or "deepseek_api_key" in low
+        or "blocked s1" in low
+        or "api key" in low
+        or "authentication" in low
+        or "unauthorized" in low
+        or "401" in low
+        or "model.unconfigured" in low
+        or c in ("model.unconfigured", "model.unauthorized")
+        or "do_request_failed" in low
+        or "do request failed" in low
+        or "new_api_error" in low
+        or "upstream error" in low
+        or ("connection error" in low and (
+            text.startswith("模型调用失败") or c == "true_pi.assistant_error"
+        ))
+    ):
+        return _MODEL_OFFLINE_TEXT
     if "empty model response" in low:
         return _EMPTY_REPLY_TEXT
     # Older runtime gates; no run writes these codes any more.

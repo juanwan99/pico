@@ -240,3 +240,21 @@ def test_read_only_principal_cannot_create_mobile_task(client):
     response = client.post("/v1/tasks", headers=headers, json={"prompt": "整理", "source": "mobile"})
     assert response.status_code == 403, response.text
     assert [task["id"] for task in _tasks(client, headers)] == ["old-task"]
+
+
+@pytest.mark.parametrize("skill", [None, "skill-deliverable"])
+def test_mobile_has_no_image_generator(client, skill):
+    from pico_orchestrator.capability_loading import resolve_visible_tools, visible_tools_env
+
+    body = {"prompt": "画结构图", "source": "mobile", "skill_id": skill}
+    run = client.post("/v1/tasks", headers=_headers(), json=body).json()["run"]
+
+    async def snapshot():
+        async with db.session_factory()() as session:
+            return run_service._run_skill_snapshot(await session.get(db.RunRow, run["id"]))
+
+    saved = client.portal.call(snapshot)
+    assert (saved or {}).get("id") == skill
+    visible = visible_tools_env(resolve_visible_tools((saved or {}).get("tools"))).split(",")
+    assert "generate_diagram" in visible
+    assert "generate_image" not in visible

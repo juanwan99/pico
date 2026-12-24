@@ -43,9 +43,9 @@ RELATED: AGENTS.md（协作入口）→ docs/DIRECTION-NOW.md（北极星）→ 
 | P0 | **用法 = Grok**：通用 LLM；老师的话是 user；系统纪律是 system，不得冒充人话；工具/材料/Skill 是挂载，模型自己决定调不调。没点名不交件。禁止读正文猜任务、force_agent 自动挂交付、把「必须交 N 个文件」焊进 user prompt。真源：DIRECTION-NOW §0-star |
 | P0b | **第一需求 = 长任务高质量跑完**（业主 2026-09-28 · #1090）。瓶颈 = harness。Pico 不自研 PDF/办公阅读核、不交件监工。附件进隔离工作区，模型自读自渲自检（「厚桥四层对检查的禁令」SUPERSEDED）。历史交 Pi 会话 + 官方 compaction，撤 Pico 截断。 |
 | P0c | **能力并列 · 禁焊死路径**（#744）：多项能力同时可被模型选用。禁止把「必须真图 / 必须某厂 / 必须某工具」写成唯一主路。先扎实能力，再优化编排。以后多源自动编排仍用上游 Pi，禁止自研第二编排核。 |
-| P0d | **专用动词是捷径，工作环境交成熟上游**（#919 · 业主 2026-09-28 放开 A/F）：天花板 = 隔离工作区里的成熟办公库 + 上游 Pi 内建工具。办公文档生成器 `generate_docx/pptx/xlsx_document`（spec→generate 快路）/ inspect / 按地址薄改是**已拆污染**（#952），禁止再当快路建设、禁止加厚 spec；生成网页 `generate_html_document`、生图 `generate_image`、画结构图 `generate_diagram` 是保留的常驻能力，不算待拆（业主 2026-12-15 收窄）。成熟文档 skill 可常驻；其余 Skill 仍只收窄，不得当权限裁剪器藏已承诺能力。文件、程序执行、依赖、进程生命周期交给隔离工作区容器（整个 Pi 在箱内）。Pico 保留身份授权、唯一账本、产品对象、交互与交付门闩。新能力先问哪段成熟方案接走职责。 |
+| P0d | **专用动词是捷径，工作环境交成熟上游**（#919 · 业主 2026-09-28 放开 A/F）：天花板 = 隔离工作区里的成熟办公库 + 上游 Pi 内建工具。办公文档生成器 `generate_docx/pptx/xlsx_document`（spec→generate 快路）/ inspect / 按地址薄改是**已拆污染**（#952），禁止再当快路建设、禁止加厚 spec；生成网页 `generate_html_document`、画结构图 `generate_diagram` 是保留的常驻能力，不算待拆（业主 2026-12-24 收窄）。成熟文档 skill 可常驻；其余 Skill 仍只收窄，不得当权限裁剪器藏已承诺能力。文件、程序执行、依赖、进程生命周期交给隔离工作区容器（整个 Pi 在箱内）。Pico 保留身份授权、唯一账本、产品对象、交互与交付门闩。新能力先问哪段成熟方案接走职责。 |
 | P0e | **办公与编程并列**（业主 2026-09-06 + 2026-09-28 + 2026-09-30）：Word / Excel / HTML / PPT 是主场景；编程等复杂任务同样要连续跑完，整体对标 Codex / Claude Code。天花板 = 隔离工作区真跑 python-docx / openpyxl / python-pptx + 文档 skill 工艺 + 上游 Pi 内建 read/write/edit/bash。不要自制通用 jail。不要 Pi 市场办公包。**生产机（有 New API 钥 / Pico 库 / edu 库）宿主 shell 仍禁。密钥不进执行机。** 专用执行机（无钥无库）用普通 Docker 或裸机，不要虚拟沙箱；搬机前同机保留 gVisor。工作区容器全出网（禁内网/宿主/云元数据）。隔离容器内完整 Python + 办公库是天花板执行层，不算 bash、不算自制 jail。Pico 不维护 import 白名单 / AST jail。执行与 pico-api 进程分离；部署不杀在飞；中断用 Pi `--session` 续跑。撤墙钟熔断，只留成本/用量帽。 |
-| P0f | **模型与计量上游 = New API**（业主 2026-09-08）：聊天、出图、以及后续要统计/计费的模型调用只打 New API（现网 `127.0.0.1:3000`，槽位名可仍是 `DEEPSEEK_*` / `PICO_IMAGE_GATEWAY_*`）。渠道、密钥、轮询、账号管理在 New API。Pico 只记 `usage_events` 并派生积分。钱在 edu-core，只拉 Pico export 的 `points`，禁止再乘，禁止 edu 另接厂牌直连当第二账。禁止为 DeepSeek/Kimi/Claude/Grok 再造直连核。对外身份只叫 Pico。知识库 = Meili 挂载（chunk 级）；**embedding / rerank 只准经 New API**，禁止 Pico 自选厂牌。本仓不写 edu。 |
+| P0f | **模型与计量上游 = New API**（业主 2026-09-08）：聊天以及后续要统计/计费的模型调用只打 New API（现网 `127.0.0.1:3000`，槽位名可仍是 `DEEPSEEK_*`）。渠道、密钥、轮询、账号管理在 New API。Pico 只记 `usage_events` 并派生积分。钱在 edu-core，只拉 Pico export 的 `points`，禁止再乘，禁止 edu 另接厂牌直连当第二账。禁止为 DeepSeek/Kimi/Claude/Grok 再造直连核。对外身份只叫 Pico。知识库 = Meili 挂载（chunk 级）；**embedding / rerank 只准经 New API**，禁止 Pico 自选厂牌。本仓不写 edu。 |
 | P1 | Pico = **任务型 AI 工作台（Web）** 底座（对话 + 办事 + 产物 + 唯一 AI 账本 + 控制面）；办事程度类 WorkBuddy（六条）。P1 不得压过 P0。办事 = 办公文件与编程等复杂任务并列。 |
 | P2 | **不是** 网盘 / 教务 SaaS / 成绩主库 / 自托管大模型默认 / Dify 门脸终局 / 场景考卷对标 / 定向猜任务的办公机器人 |
 | P3 | 用户成功 = 公网登录 → 开放派活 → 多步过程可见 → 真产物 → 能停、能找回、同会话可改 → 状态诚实 |
@@ -59,7 +59,7 @@ RELATED: AGENTS.md（协作入口）→ docs/DIRECTION-NOW.md（北极星）→ 
 | A1 | 壳 | LibreChat |
 | A2 | 控制面+账本 | 仅 Pico（Task/Run/Event/Artifact/Change…） |
 | A3 | 编排运行时 | **默认唯一：真 Pi RPC**（`health.default_runtime=pi-true` · `run_true_pi_agent`）。hosted `pico_orchestrator.pi_runtime` = 事故回滚（`PICO_HOSTED_LOOP=1`），不是产品默认 |
-| A4 | 模型 | **统一走 New API**。现网聊天脑 = New API `openai-responses`（模型名见 EXPERIENCE §34）。出图走同一 New API 的 Gemini 渠道。槽位名可仍是 `DEEPSEEK_*`。对外身份只叫 Pico。Kimi 密钥 = 可选后备，非叙事。禁止「DeepSeek 聊天核」当现网。禁止再为厂牌直连再造核 |
+| A4 | 模型 | **统一走 New API**。聊天和非阅卷看图使用 DeepSeek。只有阅卷认手写用 Gemini。照片和插画生成已停用（#2044）。槽位名为 `DEEPSEEK_*`。对外身份只叫 Pico。禁止为厂牌直连再造核 |
 
 ### 1.3 编排名实（关键）
 
@@ -140,9 +140,9 @@ edu-cloud→ 现网服役/对账（非本仓工作区）
 | 项 | 摘要 |
 |----|------|
 | 编排默认 | 真 Pi（`health.default_runtime=pi-true` · `PICO_TRUE_PI_DEFAULT=1`）。核以生产 tip 为准 |
-| 模型默认 | New API `openai-responses`（EXPERIENCE §34）。槽位名仍 `DEEPSEEK_*`。出图同一 New API。Meili = chunk 关键词挂载；hybrid 等 New API embedding 渠道 live |
+| 模型默认 | New API `deepseek-flash`，槽位名 `DEEPSEEK_*`。Meili = chunk 关键词挂载；hybrid 等 New API embedding 渠道 live |
 | 计量 | Pico `usage_events` + 派生积分；edu 拉 export。渠道管理在 New API。Pico 不做钱 |
-| 办公写路径 | 天花板 = 隔离 `sandbox_office_lib`。办公文档生成器 `generate_docx/pptx/xlsx_document` / inspect = 已拆（#952）；生成网页 / 生图 / 结构图常驻。老师聊天选路见 #944。**执行后端现状：独立无网办公容器，完整 Python + 成熟办公库；API 只作调用与产物门闩，不再用进程内受限解释器隔离**（#959 / #964；`services/orchestrator/pico_orchestrator/office/sandbox_lib.py:165`、`services/orchestrator/pico_orchestrator/office/sandbox_lib.py:262`；`docker-compose.host.yml:242`）。与 WHAT-IS-PICO §4.2 的隔离办公库条目一致 |
+| 办公写路径 | 天花板 = 隔离 `sandbox_office_lib`。办公文档生成器 `generate_docx/pptx/xlsx_document` / inspect = 已拆（#952）；生成网页 / 结构图常驻。老师聊天选路见 #944。**执行后端现状：独立无网办公容器，完整 Python + 成熟办公库；API 只作调用与产物门闩，不再用进程内受限解释器隔离**（#959 / #964；`services/orchestrator/pico_orchestrator/office/sandbox_lib.py:165`、`services/orchestrator/pico_orchestrator/office/sandbox_lib.py:262`；`docker-compose.host.yml:242`）。与 WHAT-IS-PICO §4.2 的隔离办公库条目一致 |
 | 遗产 | hosted `pi_runtime`、Kimi Agent 模块仍在仓内，flag 开启才走 |
 | 自研环 | 仍删除；不得回流 |
 

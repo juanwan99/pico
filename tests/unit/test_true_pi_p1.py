@@ -295,12 +295,12 @@ def test_bridge_allowlist_is_thin() -> None:
     assert "render_document" not in ALLOWED_GATEWAY_TOOLS
     assert "inspect_document" not in ALLOWED_GATEWAY_TOOLS
     assert "verify_document" not in ALLOWED_GATEWAY_TOOLS
-    assert "generate_image" in ALLOWED_GATEWAY_TOOLS
+    assert "generate_image" not in ALLOWED_GATEWAY_TOOLS
     assert "generate_diagram" in ALLOWED_GATEWAY_TOOLS
     assert "sandbox_pptx_lib" not in ALLOWED_GATEWAY_TOOLS
     # #975: one sidebar-only hand that stages left-page proposals; never executes.
     assert "propose_page_mutation" in ALLOWED_GATEWAY_TOOLS
-    assert len(ALLOWED_GATEWAY_TOOLS) == 38  # Includes enter_workspace (#1522); − school catalog / run_pack (#1813) + edu_save_to_field (#1979)
+    assert len(ALLOWED_GATEWAY_TOOLS) == 37  # Image generation retired (#2044)
 
 
 def test_shadow_diff_flags_false_green() -> None:
@@ -387,6 +387,10 @@ async def test_tool_server_denies_bash() -> None:
         assert status == 403
         assert payload.get("ok") is False
         assert payload.get("code") == "tool.not_allowlisted"
+
+        status, payload = await post("generate_image")
+        assert status == 403 and payload["code"] == "tool.not_allowlisted"
+        assert payload["error"] == "这里画不了照片、插画，可以做结构图、统计图、网页图形。"
 
         search_status, search_payload = await post("web_search")
         assert search_status == 400

@@ -23,7 +23,6 @@ const ALLOWED = [
   "generate_html_document",
   "sandbox_office_lib",
   "read_office_skill",
-  "generate_image",
   "generate_diagram",
   "verify_html_document",
   "web_search",
@@ -288,6 +287,12 @@ export default function (pi: ExtensionAPI) {
   };
   pi.on("before_agent_start", async () => { resetBatch(); });
   pi.on("message_end", async (event) => {
+    // Pi rejects an old tool name before dispatch. Give the next model turn the explanation.
+    const message = event.message;
+    if (message.role === "toolResult" && message.isError && message.toolName === "generate_image") {
+      const text = "这里画不了照片、插画，可以做结构图、统计图、网页图形。";
+      return { message: { ...message, content: [{ type: "text" as const, text }] } };
+    }
     const msg = event.message as { role?: string; content?: unknown };
     if (msg.role !== "assistant") return;
     resetBatch();
@@ -416,30 +421,10 @@ export default function (pi: ExtensionAPI) {
     ),
   );
 
-
-
-
-
-
-
-
-
-  registerTool(
-    pi,
-    "generate_image",
-    "Create one png/jpg via the configured HTTPS image API. To place it inside Word/PPT, follow the picture steps from read_office_skill. To place it inside HTML, set img src to pico-artifact:<id>. Do not paste base64. Do not also hand it to the teacher as a separate download when it is already inside the file. Never invent pixels on failure.",
-    Type.Object(
-      {
-        prompt: Type.String(),
-        title: Type.Optional(Type.String()),
-      },
-      { additionalProperties: true },
-    ),
-  );
   registerTool(
     pi,
     "generate_diagram",
-    "Draw one structure diagram (flowchart, sequence, org) from mermaid source into a PNG Artifact. Sibling of generate_image — they do not veto each other. kind=d2 is not wired. Never invent a diagram on failure. To place it in Word/PPT, follow the picture steps from read_office_skill. Do not also hand it to the teacher as a separate download when it is already inside the file.",
+    "Draw one structure diagram (flowchart, sequence, org) from mermaid source into a PNG Artifact. 老师要照片、插画时如实说这里画不了，可以做结构图、统计图、网页图形。kind=d2 is not wired. Never invent a diagram on failure. To place it in Word/PPT, follow the picture steps from read_office_skill. Do not also hand it to the teacher as a separate download when it is already inside the file.",
     Type.Object(
       {
         source: Type.String(),

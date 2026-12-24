@@ -59,7 +59,7 @@ def test_titles_from_tool_results() -> None:
 def test_titles_hide_sidecar_images_when_office_file_exists() -> None:
     titles = titles_from_tool_results(
         [
-            ("generate_image", {"title": "决策会封面图.jpg", "artifact_id": "img-1"}),
+            ("workspace_write_file", {"title": "决策会封面图.jpg", "artifact_id": "img-1"}),
             ("generate_diagram", {"title": "传导图.png", "artifact_id": "img-2"}),
             ("generate_pptx_document", {"title": "办公尺752.pptx", "artifact_id": "deck-1"}),
         ]
@@ -67,7 +67,7 @@ def test_titles_hide_sidecar_images_when_office_file_exists() -> None:
     assert titles == ["办公尺752.pptx"]
     images_only = titles_from_tool_results(
         [
-            ("generate_image", {"title": "示意图.jpg", "artifact_id": "img-1"}),
+            ("workspace_write_file", {"title": "示意图.jpg", "artifact_id": "img-1"}),
         ]
     )
     assert images_only == ["示意图.jpg"]

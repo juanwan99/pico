@@ -670,13 +670,13 @@ def test_gateway_allowlist_includes_web_pair() -> None:
     assert "render_document" not in ALLOWED_GATEWAY_TOOLS
     assert "inspect_document" not in ALLOWED_GATEWAY_TOOLS
     assert "verify_document" not in ALLOWED_GATEWAY_TOOLS
-    assert "generate_image" in ALLOWED_GATEWAY_TOOLS
+    assert "generate_image" not in ALLOWED_GATEWAY_TOOLS
     assert "generate_diagram" in ALLOWED_GATEWAY_TOOLS
     assert "sandbox_pptx_lib" not in ALLOWED_GATEWAY_TOOLS
     assert "sandbox_office_lib" in ALLOWED_GATEWAY_TOOLS
     assert "bash" not in ALLOWED_GATEWAY_TOOLS
     assert "kb_search" in ALLOWED_GATEWAY_TOOLS
-    assert len(ALLOWED_GATEWAY_TOOLS) == 38  # 24 + 7 AI-hands verbs (#1207) + back/hover/tabs (#1217) + fill_form/file_upload (#1219) + page_file/page_fn (#1242) + edu query (edu-core#5147) + enter_workspace (#1522) − school catalog / run_pack (#1813) + edu_save_to_field (#1979)
+    assert len(ALLOWED_GATEWAY_TOOLS) == 37  # Image generation retired (#2044)
 
 
 def test_attach_teacher_sources_footer() -> None:

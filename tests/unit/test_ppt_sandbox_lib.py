@@ -9,7 +9,6 @@ from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
 
 import pytest
 
@@ -144,7 +143,7 @@ def test_allowlist_has_ceiling_not_bash() -> None:
     schemas = {s["function"]["name"] for s in openai_tool_schemas(gw)}
     assert "sandbox_pptx_lib" not in schemas
     assert "sandbox_office_lib" in schemas
-    assert len(ALLOWED_GATEWAY_TOOLS) == 38  # 24 + 7 AI-hands verbs (#1207) + back/hover/tabs (#1217) + fill_form/file_upload (#1219) + page_file/page_fn (#1242) + edu query (edu-core#5147) + enter_workspace (#1522) − school catalog / run_pack (#1813) + edu_save_to_field (#1979)
+    assert len(ALLOWED_GATEWAY_TOOLS) == 37  # Image generation retired (#2044)
     assert "generate_diagram" in ALLOWED_GATEWAY_TOOLS
     assert workbench_tool_step_line("sandbox_office_lib") == "正在沙箱写办公文件"
     assert workbench_tool_result_line("sandbox_office_lib", ok=True) == "已沙箱写出办公文件"
@@ -322,19 +321,11 @@ def test_empty_shell_fail_closed() -> None:
 
 @pytest.mark.asyncio
 async def test_complex_image_then_sandbox_deck_has_media() -> None:
-    """Complex task: generate_image → sandbox_office_lib kind=pptx → zip media + inspect."""
+    """Existing image → sandbox_office_lib kind=pptx → zip media + inspect."""
     store = MemoryArtifactStore()
     gw = build_default_gateway(store)
     owner = P()
-
-    async def fake_image(_prompt: str, **_kw: object) -> tuple[bytes, str, None]:
-        return ONE_PNG, "png", None
-
-    with patch(
-        "pico_orchestrator.tools_builtin.generate_image_with_usage",
-        fake_image,
-    ):
-        pictured = await gw.invoke(owner, "generate_image", {"prompt": "示意图"})
+    pictured = await store.write(owner, title="原图.png", content=ONE_PNG, kind="png")
     aid = pictured["artifact_id"]
     assert aid
 

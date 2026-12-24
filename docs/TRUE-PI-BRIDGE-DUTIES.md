@@ -36,7 +36,7 @@ v9（观察回执）：写/改/打开工具回 `observation`（落地事实，�
 现行原则（2026-09-28 · #1090）：
 - 办公天花板 = 隔离工作区成熟办公库 + 上游 Pi 内建 read/write/edit/bash
 - generate_docx/pptx/xlsx_document / sandbox_pptx_lib / inspect / verify / edit / render = 已从网关拆除，不是 EXTENDED 别名
-- generate_html_document / generate_image / generate_diagram = 常驻 CORE（业主 2026-12-15）
+- generate_html_document / generate_diagram = 常驻 CORE。照片、插画生成已停用（#2044）。
 - publish_* = EXTENDED 失败关闭，不进默认 CORE
 - 禁宿主 shell / 未登记 MCP / 自研 tool_search。「禁 bash / 任意 FS」SUPERSEDED（箱内打开）
 - 工作区容器全出网（禁内网/宿主/元数据）；密钥不进容器

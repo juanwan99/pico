@@ -299,3 +299,18 @@ def test_workspace_batch_includes_real_memory_results(tmp_path, enter_first, fai
         if message["toolName"].startswith("memory_"):
             assert not message["isError"]
             assert "Lesson preference: use tables." in message["content"][0]["text"]
+
+
+@pytest.mark.skipif(not _node_strips_types(), reason="needs node >= 22.18")
+@pytest.mark.parametrize("sidebar", [False, True], ids=["workbench", "sidebar"])
+@pytest.mark.parametrize("skill", [None, "skill-deliverable", "skill-engineering-delivery"])
+def test_no_image_generator(tmp_path, sidebar, skill):
+    from pico_orchestrator.skill_policy import snapshot_for_skill
+
+    allowed = (snapshot_for_skill(skill) or {}).get("tools")
+    if sidebar:
+        allowed = edu_sidebar_tool_ceiling(allowed)
+    visible = visible_tools_env(resolve_visible_tools(allowed))
+    (active,) = _bridge(tmp_path, [["start", []]], visible)
+    assert "generate_diagram" in active
+    assert "generate_image" not in active

@@ -339,7 +339,7 @@ def test_failed_status_carries_retryable_and_owner(code: str, retryable: bool, o
         assert payload["user_message"]
 
 
-@pytest.mark.parametrize("code", [None, "image.timeout"])
+@pytest.mark.parametrize("code", [None, "diagram.timeout"])
 def test_unregistered_or_missing_code_adds_no_guess(code: str | None) -> None:
     payload = ue.enrich_fail_payload({"status": "failed", "code": code, "reason": "boom"})
     assert "retryable" not in payload and "owner" not in payload
@@ -973,8 +973,10 @@ def test_cancelled_status_carries_code_flags_and_teacher_words() -> None:
     assert ue.enrich_fail_payload({"status": "cancelled"}) == {"status": "cancelled"}
 
 
-def test_relay_refused_key_points_at_admin_even_without_401_in_the_words() -> None:
-    assert "管理员" in ue.user_message_for_error("无效的令牌", code="model.unauthorized")
+def test_relay_refused_key_without_401_in_the_words() -> None:
+    assert ue.user_message_for_error("无效的令牌", code="model.unauthorized") == (
+        "AI 暂时连不上，请过一会儿再发一次。不是你的问题写错。"
+    )
 
 
 def _cancelled_flags(payload: dict[str, Any]) -> None:
@@ -1095,3 +1097,36 @@ async def test_crash_after_cancel_carries_code(ledger: Any) -> None:
     (failed,) = await _statuses(ledger, crashed)
     assert failed["status"] == "failed" and "code" not in failed
     assert "retryable" not in failed and "owner" not in failed
+
+
+@pytest.mark.parametrize("error", [
+    "OpenAI API error (503): no available channel for model deepseek-flash",
+    "OpenAI API error (401): invalid api key",
+    "OpenAI API error (500): upstream error: do_request_failed",
+    "Connection error.",
+])
+async def test_workbench_deepseek_outage(monkeypatch, error):
+    from pico_orchestrator.true_pi import runtime
+
+    monkeypatch.delenv("PICO_BRAIN_FALLBACKS", raising=False)
+    attempts, events = [], []
+    run_once = runtime._run_true_pi_once
+
+    async def offline(**kwargs):
+        attempts.append(kwargs["caps"].backend_model)
+        kwargs["transport"] = FakeTransport(scripted=_error_turn(error), assistant_text="")
+        return await run_once(**kwargs)
+
+    async def emit(kind, payload):
+        events.append((kind, payload))
+
+    monkeypatch.setattr(runtime, "_run_true_pi_once", offline)
+    result = await run_true_pi_agent(
+        prompt="整理文档", principal=Principal(), emit=emit, is_cancelled=_not_cancelled,
+        caps=RunCaps(backend_model="deepseek-flash"),
+    )
+    assert result.status == "failed"
+    assert attempts == ["deepseek-flash"]
+    status = [p for k, p in events if k == "run.status"][-1]
+    assert status["status"] == "failed"
+    assert status["user_message"] == "AI 暂时连不上，请过一会儿再发一次。不是你的问题写错。"

@@ -13,7 +13,7 @@ import httpx
 from openai import APIConnectionError, AsyncOpenAI
 
 from pico_orchestrator import upstream
-from pico_orchestrator.brain_ha import is_model_dead
+from pico_orchestrator.brain_ha import is_channel_dead, is_model_dead
 from pico_orchestrator.grading_models import (
     current_grading_school,
     get_pinned_verify_model,
@@ -26,7 +26,7 @@ from pico_orchestrator.user_errors import PERSONAL_ENDPOINT_ERROR_TAG
 
 DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-flash"
 DEFAULT_DEEPSEEK_REASONER = "deepseek-reasoner"
-DEFAULT_DEEPSEEK_VISION = "deepseek-v4-flash-vision-exp"
+DEFAULT_DEEPSEEK_VISION = "deepseek-flash"
 # Owner-named Vertex Gemini chat id. Do not silently pin 2.5-flash/pro.
 DEFAULT_GEMINI_FLASH = "gemini-3.8-flash"
 DEFAULT_DEEPSEEK_BASE = "https://api.deepseek.com/v1"
@@ -1050,7 +1050,7 @@ async def stream_chat(
                 raise RuntimeError(
                     f"{provider.name} 密钥无效或未授权，请检查服务端 API Key。"
                 ) from e
-            if _is_model_missing_error(e):
+            if is_channel_dead(msg) or _is_model_missing_error(e):
                 raise RuntimeError(
                     f"模型不可用：{mid}。请检查 DEEPSEEK_MODEL / KIMI_MODEL。"
                 ) from e
@@ -1065,9 +1065,14 @@ async def stream_chat(
 
     def _direct_candidates(primary: str) -> list[str]:
         from pico_orchestrator.brain_ha import brain_candidates
-        from pico_orchestrator.vision import model_accepts_image
+        from pico_orchestrator.vision import can_use_for_images, vision_model_for_images
 
-        return [m for m in brain_candidates(primary) if not images or model_accepts_image(m)]
+        if not images:
+            return brain_candidates(primary)
+        return [
+            m for m in brain_candidates(vision_model_for_images(primary))
+            if can_use_for_images(m)
+        ]
 
     # Same New API, next model when the primary's channel is down (#1248).
     # Grading scores (#1643), transcription (#1630), and verification (#1502) stay on their

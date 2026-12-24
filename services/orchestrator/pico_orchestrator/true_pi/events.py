@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from pico_orchestrator.gateway import retired_tool_message
 from pico_orchestrator.sandbox_session_event import (
     SANDBOX_BROWSER_TOOLS,
     public_tool_args,
@@ -374,7 +375,9 @@ async def map_event(
         state.event_kinds.append("tool.result")
         err_text = str(result.get("error") or "") if failed else ""
         err_code = result.get("code") if isinstance(result.get("code"), str) else None
-        user_message = user_message_for_error(err_text, code=err_code) if failed else None
+        user_message = None
+        if failed:
+            user_message = retired_tool_message(name) or user_message_for_error(err_text, code=err_code)
         payload = {
             "tool": name,
             "ok": not failed,

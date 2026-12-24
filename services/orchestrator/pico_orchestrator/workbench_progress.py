@@ -28,7 +28,6 @@ WRITE_TOOLS = frozenset(
         "edit_pptx_document",
         "edit_xlsx_document",
         "render_document",
-        "generate_image",
         "generate_diagram",
         "workspace_output",
     }

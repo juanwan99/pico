@@ -790,16 +790,7 @@ async def test_exam_busy_gemini_moves_to_deepseek(monkeypatch: pytest.MonkeyPatc
     _env(monkeypatch, fallbacks="deepseek-flash,grok-4.6")
     calls = _gemini_fails(monkeypatch, lambda: _Status(429, "Resource exhausted. quota"))
     picked: dict = {}
-    page = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "读这页"},
-                {"type": "image", "mime": "image/png", "data_b64": "iVBORw0KGgo="},
-            ],
-        }
-    ]
-    assert await ex.model_complete(page, thinking=True, model_out=picked) == "好"
+    assert await ex.model_complete([{"role": "user", "content": "读题"}], thinking=True, model_out=picked) == "好"
     assert calls == [("chat", "gemini-3.8-pro")] * 2 + [("chat", "deepseek-flash")]
     assert picked == {"model": "deepseek-flash"}
     assert not brain_ha.is_down("gemini-3.8-pro")
@@ -838,34 +829,6 @@ async def test_exam_deepseek_backup_gets_its_own_thinking_wire(monkeypatch: pyte
     assert ds["model"] == "deepseek-flash"
     assert ds["extra_body"] == {"thinking": {"type": "enabled"}}
     assert "google" in str(bodies[0]["extra_body"])
-
-
-@pytest.mark.asyncio
-async def test_exam_image_page_skips_a_backup_that_cannot_see(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A text-only backup is never sent a page image."""
-    ex = _extract()
-    _env(monkeypatch, fallbacks="deepseek-chat,gpt-5.6-sol")
-    calls = _gemini_fails(monkeypatch, lambda: _Status(403, "suspended"))
-    page = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": "读这页"},
-                {"type": "image", "mime": "image/png", "data_b64": "iVBORw0KGgo="},
-            ],
-        }
-    ]
-    assert await ex.model_complete(page) == "好"
-    assert calls == [("chat", "gemini-3.8-pro"), ("responses", "gpt-5.6-sol")]
-
-    # Only a text backup left: a dead Gemini fails the page, no blind call.
-    _env(monkeypatch, fallbacks="deepseek-chat")
-    calls = _gemini_fails(monkeypatch, lambda: _Status(403, "suspended"))
-    with pytest.raises(_Status):
-        await ex.model_complete(page)
-    assert calls == [("chat", "gemini-3.8-pro")]
 
 
 @pytest.mark.asyncio
@@ -1046,3 +1009,39 @@ async def test_stop_snapshot_closes_proxy_dispatch(monkeypatch, status, hop):
     finally:
         disconnect.set()
         await pending
+
+
+@pytest.mark.parametrize("fallbacks", [None, "", "deepseek-flash"])
+def test_deepseek_only(monkeypatch, fallbacks):
+    from pico_orchestrator.vision import vision_model_for_images
+
+    _env(monkeypatch, fallbacks=fallbacks or "")
+    if fallbacks is None:
+        monkeypatch.delenv("PICO_BRAIN_FALLBACKS")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
+    monkeypatch.setenv("PICO_OCR_MODEL", "gemini-3.8-flash")
+    assert brain_ha.brain_candidates("deepseek-flash") == ["deepseek-flash"]
+    assert brain_ha.brain_candidates("deepseek-flash", long_session=True) == ["deepseek-flash"]
+    assert vision_model_for_images("deepseek-v4-pro") == "deepseek-flash"
+
+
+@pytest.mark.parametrize("fallbacks", [None, "", "deepseek-flash", "gemini-3.8-flash,gpt-5.6-sol"])
+async def test_exam_images_only_use_deepseek(monkeypatch, fallbacks):
+    _env(monkeypatch, fallbacks=fallbacks or "")
+    if fallbacks is None:
+        monkeypatch.delenv("PICO_BRAIN_FALLBACKS")
+    monkeypatch.setenv("PICO_OCR_MODEL", "gemini-3.8-flash")
+    monkeypatch.setenv("PICO_EXAM_READ_MODEL", "deepseek-v4-pro")
+    ex = _extract()
+    calls = []
+
+    async def once(provider, cfg, mid, messages, sent, **kwargs):
+        calls.append(mid)
+        sent[0] += 1
+        raise _Status(401, "invalid api key")
+
+    monkeypatch.setattr(ex, "_complete_once", once)
+    page = [{"role": "user", "content": [{"type": "image", "mime": "image/png", "data_b64": "YQ=="}]}]
+    with pytest.raises(_Status):
+        await ex.model_complete(page)
+    assert calls == ["deepseek-flash"]

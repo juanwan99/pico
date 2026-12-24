@@ -718,7 +718,6 @@ def test_sidebar_box_conditions_and_durable_tenant_marker(tmp_path, monkeypatch)
         "runner_off",
         "history_upgrade",
         "history_files",
-        "image_png",
         "image_jpg",
         "image_diagram",
         "image_previous",
@@ -789,7 +788,7 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
         "late_upgrade",
     } or (mode.startswith("image_") and mode != "image_previous_files")
     previous_image = mode in {
-        "image_previous", "image_read", "image_previous_files",
+        "image_jpg", "image_previous", "image_read", "image_previous_files",
         "image_deleted", "image_blank_history", "image_title_suffix",
     }
     persisted = mode.startswith("history_") or previous_image
@@ -828,7 +827,6 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
     store = _Store()
     picture = b"original picture bytes"
     image_kind = "jpg" if mode == "image_jpg" else "png"
-    image_tool = "generate_diagram" if mode == "image_diagram" else "generate_image"
     if mode.startswith("image_"):
         import base64
 
@@ -873,7 +871,7 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
                     principal, title=f"picture.{image_kind}", content=picture, kind=image_kind
                 )
 
-            gw.register(ToolSpec(image_tool, "Test image", generate))
+            gw.register(ToolSpec("generate_diagram", "Test image", generate))
             return gw
 
         monkeypatch.setattr(rt, "build_default_gateway", gateway)
@@ -955,8 +953,9 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
             assert ("enter_workspace" in visible) == (not boxed and mode != "runner_off")
             assert ("--no-builtin-tools" in self.spawn_command()) == (not boxed)
             assert ("propose_page_mutation" in visible) == (mode != "no_affordances")
+            assert "generate_image" not in visible
             if mode != "lesson":
-                assert {"web_search", "web_fetch", "generate_image", "sandbox_browser_open"} <= set(
+                assert {"web_search", "web_fetch", "generate_diagram", "sandbox_browser_open"} <= set(
                     visible
                 )
             script = [{"type": "agent_start"}, {"type": "turn_start"}]
@@ -972,7 +971,7 @@ async def test_sidebar_transport_and_single_upgrade(mode, failure, tmp_path, mon
                         made = await client.post(
                             self.tool_url + "/v1/tool",
                             headers=headers,
-                            json={"tool": image_tool, "arguments": {}},
+                            json={"tool": "generate_diagram", "arguments": {}},
                         )
                         assert made.status_code == 200
                     if mode == "image_read":

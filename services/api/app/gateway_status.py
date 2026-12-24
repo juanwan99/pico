@@ -12,7 +12,6 @@ from urllib.request import Request, urlopen
 logger = logging.getLogger(__name__)
 
 NEW_API_STATUS = "http://127.0.0.1:3000/api/status"
-NEW_API_MODELS = "http://127.0.0.1:3000/v1/models"
 SUB2API_HEALTH = "http://127.0.0.1:8081/health"
 SUB2API_LOGIN = "http://127.0.0.1:8081/api/v1/auth/login"
 SUB2API_MONITORS = "http://127.0.0.1:8081/api/v1/admin/channel-monitors"
@@ -100,30 +99,6 @@ def _brain_snapshot() -> dict:
         "slot": "DEEPSEEK_*",
         "expected_via": "new_api",
     }
-
-
-def _new_api_models() -> list[str]:
-    key = (os.environ.get("PICO_IMAGE_GATEWAY_KEY") or "").strip()
-    if not key:
-        return []
-    code, body = _probe_json(
-        NEW_API_MODELS,
-        headers={"Authorization": "Bearer " + key},
-    )
-    if code != 200 or not isinstance(body, dict):
-        return []
-    rows = body.get("data")
-    if not isinstance(rows, list):
-        return []
-    ids: list[str] = []
-    for row in rows:
-        if isinstance(row, dict):
-            mid = str(row.get("id") or "").strip()
-            if mid and mid not in ids:
-                ids.append(mid)
-        if len(ids) >= 24:
-            break
-    return ids
 
 
 def _admin_api_key() -> str | None:
@@ -319,7 +294,6 @@ def gateway_status() -> dict:
             "bind": "0.0.0.0:3000",
             "intended_bind": "127.0.0.1:3000",
             "role": "pipe",
-            "models": _new_api_models(),
             **_probe(NEW_API_STATUS),
         },
         "sub2api": {

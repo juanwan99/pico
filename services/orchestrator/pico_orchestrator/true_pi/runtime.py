@@ -2577,10 +2577,9 @@ async def _workspace_image_files(
     for name, result in results:
         if name == "workspace_read_file":
             result = result.get("artifact") or {}
-            if (result.get("kind") not in _PIXEL_READ_KINDS
-                    and _row_suffix(result.get("title")) not in _PIXEL_READ_EXTS):
-                continue
-        elif name not in {"generate_image", "generate_diagram"}:
+        # Old sessions also have image receipts from tools no longer registered.
+        if (result.get("kind") not in _PIXEL_READ_KINDS
+                and _row_suffix(result.get("title")) not in _PIXEL_READ_EXTS):
             continue
         artifact_id = result.get("artifact_id")
         if not artifact_id:

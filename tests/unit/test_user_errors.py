@@ -15,9 +15,12 @@ user_message_for_error = _mod.user_message_for_error
 enrich_fail_payload = _mod.enrich_fail_payload
 
 
+OUTAGE = "AI 暂时连不上，请过一会儿再发一次。不是你的问题写错。"
+
+
 def test_no_key_message():
     msg = user_message_for_error("BLOCKED S1: no KIMI_API_KEY or DEEPSEEK_API_KEY")
-    assert "管理员" in msg
+    assert msg == OUTAGE
     assert "BLOCKED" not in msg
     assert "KEY" not in msg
 
@@ -81,7 +84,6 @@ def test_enrich_rpc_timeout_preserves_deliverable_hint(has_deliverable):
     ("raw", "code", "expected"),
     [
         ("mermaid render", "diagram.timeout", "结构图超时。请稍后重试，不能假装画出结构图。"),
-        ("image request", "image.timeout", "出图超时。请稍后重试，不能编造图片。"),
         ("office command", "office.timeout", "改文档超时。请换更小的文件或稍后再试。"),
     ],
 )
@@ -232,52 +234,9 @@ def test_stream_terminated_english_is_human_with_rerun_cta() -> None:
         assert "something went wrong" not in msg.lower()
 
 
-def test_image_unconfigured_not_model_key() -> None:
-    msg = user_message_for_error(
-        "出图尚未接通。请管理员在主机写入 GEMINI_API_KEY"
-        "（或 PICO_IMAGE_GATEWAY_URL + PICO_IMAGE_GATEWAY_KEY）后重试，不能编造图片。",
-        code="image.unconfigured",
-    )
-    assert "不能编造" in msg
-    assert "DEEPSEEK" not in msg
-    assert "SILICONFLOW" not in msg
-
-
-def test_image_provider_run_fail_not_blamed_on_missing_zhipu() -> None:
-    """Live bug 2026-08-27: tool returned image.provider; run failed as
-    tool.write_failed with already-humanized「这次没能出图」; enrich remapped
-    that copy to「ZHIPU_API_KEY 尚未接通」because code was not image.*.
-    """
-    from pico_orchestrator.user_errors import enrich_fail_payload
-
-    human = "这次没能出图。请稍后重试，不能编造图片。"
-    # Direct remap with run-level code (what enrich_fail_payload does).
-    msg = user_message_for_error(human, code="tool.write_failed")
-    assert "ZHIPU" not in msg
-    assert "尚未接通" not in msg
-    assert "没能出图" in msg
-
-    payload = enrich_fail_payload(
-        {
-            "status": "failed",
-            "reason": human,
-            "code": "tool.write_failed",
-            "runtime": "pi-true",
-        }
-    )
-    assert "ZHIPU" not in payload["user_message"]
-    assert "尚未接通" not in payload["user_message"]
-    assert "没能出图" in payload["user_message"]
-
-
-def test_image_siliconflow_rejected_copy() -> None:
-    msg = user_message_for_error(
-        "出图提供商硅基流动已否决，不再调用。请使用 Gemini 或智谱出图，不能编造图片。",
-        code="image.provider_rejected",
-    )
-    assert "没能出图" in msg
-    assert "Gemini" not in msg and "智谱" not in msg and "硅基" not in msg
-    assert "SILICONFLOW" not in msg
+@pytest.mark.parametrize("raw", ["do_request_failed", "new_api_error", "upstream error"])
+def test_model_unreachable(raw):
+    assert user_message_for_error(raw) == OUTAGE
 
 
 def test_new_api_quota_is_not_blamed_on_gateway_egress() -> None:
@@ -371,7 +330,7 @@ def test_overloaded_with_landed_file_points_at_results() -> None:
 def test_key_copy_names_no_plumbing() -> None:
     msg = user_message_for_error("401 unauthorized", code="model.unconfigured")
     assert "New API" not in msg
-    assert "管理员" in msg
+    assert msg == OUTAGE
     assert "KIMI_API_KEY" not in msg
     assert "DEEPSEEK_API_KEY" not in msg
 
@@ -504,9 +463,9 @@ def test_fixed_code_copy_ignores_misleading_raw(code, expected_part, raw):
     assert "时间上限" not in msg and "21600" not in msg
 
 
-def test_model_unconfigured_still_points_at_admin_without_a_classified_reason():
+def test_model_unconfigured_without_a_classified_reason():
     for raw in ("first token stall after 25s", "True Pi requires DEEPSEEK_API_KEY"):
-        assert "管理员" in user_message_for_error(raw, code="model.unconfigured")
+        assert user_message_for_error(raw, code="model.unconfigured") == OUTAGE
 
 
 def test_wall_timeout_by_words_only_without_a_registered_code():

@@ -2,8 +2,7 @@
 
 Every request Pico sends to New API goes through here: direct chat
 (``provider.stream_chat``), Pi steps through the run proxy (``ws_proxy_router``,
-``llm_pass_router``), embeddings / rerank (``meili_kb``) and images
-(``image_generate``). The rules live in one place:
+``llm_pass_router``), and embeddings / rerank (``meili_kb``). The rules live in one place:
 
 * **Budget.** One logical call sends at most ``CALL_BUDGET`` requests, counting
   the first attempt, retries, and model switches together.

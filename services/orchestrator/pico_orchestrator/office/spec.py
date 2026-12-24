@@ -283,7 +283,7 @@ def _parse_block(item: Any, *, kind: Kind) -> Block:
     if btype == "image":
         aid = _opt_str(item.get("artifact_id") or item.get("image_artifact_id"))
         if not aid:
-            raise ValueError("image 需要 artifact_id（先 generate_image）。")
+            raise ValueError("请提供已有图片的 artifact_id。")
         return Block(type="image", artifact_id=aid, text=str(item.get("text") or "").strip())
     if btype == "page_break":
         return Block(type="page_break")

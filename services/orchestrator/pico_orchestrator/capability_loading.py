@@ -19,8 +19,8 @@ from pico_orchestrator.true_pi.config import ALLOWED_GATEWAY_TOOLS
 # Office ceiling is sandbox_office_lib (full Python in the pico-office
 # container). The office spec generators (generate_docx/pptx/xlsx_document),
 # inspect/edit/render and the parse-only sandbox_workspace_exec are
-# unregistered (#952, not EXTENDED aliases). generate_html_document,
-# generate_image and generate_diagram below stay always-on.
+# unregistered (#952, not EXTENDED aliases). generate_html_document
+# and generate_diagram below stay always-on.
 # sandbox_browser_open / sandbox_document_open are pane doors, not a PDF kernel.
 CORE_VISIBLE_TOOLS: tuple[str, ...] = (
     "workspace_list_files",
@@ -29,7 +29,6 @@ CORE_VISIBLE_TOOLS: tuple[str, ...] = (
     "generate_html_document",
     "sandbox_office_lib",
     "read_office_skill",
-    "generate_image",
     "generate_diagram",
     "web_search",
     "web_fetch",

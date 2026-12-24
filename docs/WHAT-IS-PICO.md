@@ -35,7 +35,7 @@ TRUTH: 本页「是/不是/现状/目标」；代码与 DEPLOYED/TEST REPORT 可
 | **品类** | **通用 LLM**（用法对齐 Grok）+ 任务型工作台壳（对话 + 可挂载工具办事 + 产物账本）；办公与编程等复杂任务并列（业主 2026-09-30 · TRUTH-FREEZE P0e）；办事程度对标 WorkBuddy 六条；不做代码 IDE，不碰生产机宿主 shell，不自制 jail |
 | **用户** | 教师/管理者等（学校场景）；可从 edu-core 带票免登进工作台 |
 | **壳** | **`apps/librechat`（MIT）** 中文工作台；禁止回潮 web/nextchat/workbench；禁止拆闭源 WorkBuddy |
-| **智能** | **统一 New API**（现网聊天 = `openai-responses`，出图 = 同一网关 Gemini 渠道；见 EXPERIENCE §34；槽位名仍 `DEEPSEEK_*` / `PICO_IMAGE_GATEWAY_*`）。对外身份只叫 Pico。禁止厂牌直连再造核 |
+| **智能** | **统一 New API**。聊天和非阅卷看图使用 DeepSeek，只有阅卷认手写用 Gemini。对外身份只叫 Pico。禁止厂牌直连再造核 |
 | **编排** | **默认真 Pi RPC**（`health.default_runtime=pi-true`）；hosted `pi_runtime` / Kimi Agent = 遗产回滚 |
 | **过程真源** | **Pico 唯一 AI 账本**：Task / Run / Event / Artifact / Change(S7)… |
 | **计量** | New API 管渠道/密钥/统计；Pico 记 `usage_events` 并派生积分；**不做钱** |
@@ -100,7 +100,7 @@ Pico 是一个 AI、一套本事，在学校里坐三个位置；不按本事大
 ```text
 编排 = 上游真 Pi RPC（默认唯一 multi-step）
      + Pico 账本 / 白名单 / S7 / 停止·重试控制面
-模型 = New API（聊天 openai-responses · 出图同一网关；槽位 DEEPSEEK_*）
+模型 = New API（聊天用 DeepSeek，阅卷认手写用 Gemini）
 计量 = New API 管渠道；Pico 记用量；edu 只认 export（本仓不写 edu）
 办公天花板 = 隔离面真跑 python-docx / openpyxl / python-pptx
 generate_* / spec = 快路，不是天花板
@@ -113,14 +113,14 @@ hosted pi_runtime / Kimi Agent = 遗产回滚，非产品默认
 
 > **真源：** TRUTH-FREEZE **v3.1** + DIRECTION-NOW §0-star v1.6。  
 > 旧 v1.0「唯一核 = Kimi Agent / 禁 Pi」**已作废**。  
-> 旧「默认 = hosted `pi_runtime` / DeepSeek 聊天核」**不是现网**。  
+> 旧「默认 = hosted `pi_runtime`」**不是现网**。
 > `run_agent_loop` **从未**是产品目标；已移除，**禁止**复活为终局叙事。  
 > `docs/ARCHITECTURE.md`（旧稿曾写 Kimi 目标）与 `docs/OVERALL-ARCHITECTURE.md`（7 月点池草案）**不是现网**。
 
 ```text
 编排默认：真 Pi（health.default_runtime=pi-true）   ✅ 现网（须以生产 tip 核）
-模型默认：New API openai-responses（§34）          ✅ 现网脑；对外只叫 Pico
-出图：同一 New API Gemini 渠道                      ✅ 现网
+模型默认：通过 New API 使用 deepseek-flash            对外只叫 Pico
+照片、插画生成已停用（#2044）                       结构图和已有图片仍可用
 Meili                                              ✅ 挂载；hybrid + New API embed/rerank（#1006）· Pico 不自选厂牌
 计量：Pico usage_events → 积分；edu 认 export       ✅ 合同；本仓不写 edu
 Kimi Agent / hosted pi_runtime                    ⚠️ 遗产回滚 · 非默认（PICO_HOSTED_LOOP / PICO_KIMI_AGENT_RUNTIME）
@@ -131,7 +131,6 @@ HTML 仍 generate_html_document                    ⚠️ 捷径还在；不是�
 「目标/长期是自研环」                              ❌ 污染 · 禁止
 「唯一目标仍是 Kimi Agent」                        ❌ 过期 v1.0 · 禁止再写
 「hosted pi_runtime 是产品默认」                   ❌ 过期 · 禁止再写
-「DeepSeek 是现网聊天核」                          ❌ 过期叙事 · 禁止再写
 「Pico/edu 再直连厂牌做第二套计费」                ❌ 违法 · LAW §2.14 / P0f
 ```
 

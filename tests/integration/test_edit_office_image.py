@@ -1,4 +1,4 @@
-"""Workbench edit-original + image download (real OOXML, mocked HTTPS)."""
+"""Workbench edit-original + image download (real OOXML and ledger)."""
 
 from __future__ import annotations
 
@@ -16,13 +16,9 @@ sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
 from app.main import app
 from pico_orchestrator.artifact_types import is_valid_ooxml_package
+from pico_orchestrator.sandbox_s2 import encode_rgb_png
 
-ONE_PNG = (
-    b"\x89PNG\r\n\x1a\n"
-    b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
-    b"\x00\x00\x00\x0cIDATx\x9cc``\x00\x00\x00\x04\x00\x01\xa3\x0a\x0d\xe4"
-    b"\x00\x00\x00\x00IEND\xaeB`\x82"
-)
+ONE_PNG = encode_rgb_png(2, 2, b"abc" * 4)
 
 
 @pytest.fixture()
@@ -41,10 +37,10 @@ def client(tmp_path, monkeypatch):
         yield test_client
 
 
-def _headers(client: TestClient) -> dict[str, str]:
+def _headers(client: TestClient, member="member-a") -> dict[str, str]:
     response = client.post(
         "/v1/dev/token",
-        json={"school_id": "school-a", "membership_id": "member-a"},
+        json={"school_id": "school-a", "membership_id": member},
     )
     assert response.status_code == 200, response.text
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
@@ -179,48 +175,51 @@ def test_upload_edit_pptx_download(client) -> None:
     assert deck.slides[1].shapes.title.text.strip() == "第二页还在"
 
 
-def test_generate_image_siliconflow_key_rejected(client, monkeypatch) -> None:
-    monkeypatch.setenv("SILICONFLOW_API_KEY", "test-key-not-a-secret")
-    monkeypatch.delenv("ZHIPU_API_KEY", raising=False)
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-    monkeypatch.delenv("PICO_IMAGE_GATEWAY_URL", raising=False)
-    monkeypatch.delenv("PICO_IMAGE_GATEWAY_KEY", raising=False)
-    headers = _headers(client)
-    created = _invoke(
-        client,
-        headers,
-        "generate_image",
-        {"prompt": "分数的初步认识课堂示意图", "title": "分数.png"},
-    )
-    assert created.status_code == 400, created.text
-    detail = created.json().get("detail") or {}
-    message = detail.get("message") if isinstance(detail, dict) else str(detail)
-    assert "没能出图" in str(message)
-    assert "SILICONFLOW_API_KEY" not in str(message)
-    assert "artifact_id" not in created.text
+def test_retired_image_tool_is_denied_in_chinese(client):
+    response = _invoke(client, _headers(client), "generate_image", {"prompt": "插画"})
+    assert response.status_code == 400
+    detail = response.json()["detail"]
+    assert detail["code"] == "tool.not_allowlisted"
+    assert detail["message"] == "这里画不了照片、插画，可以做结构图、统计图、网页图形。"
 
 
-def test_generate_image_no_key_no_artifact(client, monkeypatch) -> None:
-    monkeypatch.delenv("SILICONFLOW_API_KEY", raising=False)
-    monkeypatch.delenv("ZHIPU_API_KEY", raising=False)
-    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
-    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
-    monkeypatch.delenv("PICO_IMAGE_GATEWAY_URL", raising=False)
-    monkeypatch.delenv("PICO_IMAGE_GATEWAY_KEY", raising=False)
+def test_old_picture_open_download_and_embed_with_upload(client):
+    from zipfile import ZipFile
+
+    from app.artifact_store import LedgerArtifactStore
+    from app.auth import decode_token
+    from app.db import session_factory
+
     headers = _headers(client)
-    created = _invoke(
-        client,
-        headers,
-        "generate_image",
-        {"prompt": "分数的初步认识课堂示意图"},
-    )
-    assert created.status_code == 400
-    detail = created.json().get("detail") or {}
-    if isinstance(detail, dict):
-        message = detail.get("message") or ""
-    else:
-        message = str(detail)
-    assert "不能编造" in message
-    assert "SILICONFLOW" not in message
-    assert "artifact_id" not in created.text
+    other = _headers(client, "member-b")
+
+    async def old_picture():
+        owner = decode_token(headers["Authorization"].split()[1])
+        return await LedgerArtifactStore(session_factory()).write(
+            owner, title="旧图.png", content=ONE_PNG, kind="png"
+        )
+
+    old = client.portal.call(old_picture)
+    for url in (f"/v1/artifacts/{old['artifact_id']}/content", old["download_path"]):
+        opened = client.get(url, headers=headers)
+        assert opened.status_code == 200 and opened.content == ONE_PNG
+        assert client.get(url, headers=other).status_code == 404
+    upload = client.post("/v1/files", headers=headers, json={
+        "filename": "上传.png", "content_b64": base64.b64encode(ONE_PNG).decode(),
+    })
+    assert upload.status_code == 200
+    for image_id in (old["artifact_id"], upload.json()["id"]):
+        doc = _invoke(client, headers, "sandbox_office_lib", {
+            "kind": "docx", "title": "带图.docx", "image_artifact_ids": [image_id],
+            "source": (
+                "from docx import Document\n"
+                "doc = Document()\n"
+                "doc.add_paragraph('本次教研活动围绕课堂提问开展。各组讨论学生回答的特点，并在下周五前提交本组课堂观察记录。配图如下。')\n"
+                "doc.add_picture(IMAGE_PATHS[0])\n"
+                "save_doc(doc)"
+            ),
+        })
+        assert doc.status_code == 200, doc.text
+        data = client.get(doc.json()["result"]["download_path"], headers=headers)
+        with ZipFile(io.BytesIO(data.content)) as package:
+            assert package.read("word/media/image1.png") == ONE_PNG

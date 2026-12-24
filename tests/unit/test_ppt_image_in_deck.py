@@ -1,6 +1,6 @@
-"""T-PPT-IMAGE-IN-DECK: generate_image → generate_pptx_document has a real picture.
+"""T-PPT-IMAGE-IN-DECK: Existing image → generate_pptx_document has a real picture.
 
-Complex path (must pass): fixture generate_image bytes → pptx with
+Complex path (must pass): stored image bytes → pptx with
 image_artifact_id → zip ``ppt/media/`` → inspect.images ≥ 1 → picture
 is not the old 3.2in postage stamp. Text-only PPT still lands clean.
 No spec fields added.
@@ -120,24 +120,11 @@ def _media_names(raw: bytes) -> list[str]:
 
 
 @pytest.mark.asyncio
-async def test_teacher_image_then_pptx_has_real_picture(monkeypatch) -> None:
-    """Complex: generate_image fixture → generate_pptx_document → zip + size."""
-
-    async def fake_image(prompt: str, **_kw: object) -> tuple[bytes, str, None]:
-        assert "图" in prompt or prompt
-        return FIXTURE_PNG, "png", None
-
-    monkeypatch.setattr(
-        "pico_orchestrator.tools_builtin.generate_image_with_usage", fake_image
-    )
+async def test_teacher_image_then_pptx_has_real_picture() -> None:
     store = MemoryArtifactStore(run_id="run-deck")
     gw = build_default_gateway(store, register_unregistered_office=True)
     owner = P("school-a", "member-a", ["ai:run"])
-    pictured = await gw.invoke(
-        owner,
-        "generate_image",
-        {"prompt": "画一张课堂示意图", "title": "示意图.png"},
-    )
+    pictured = await store.write(owner, title="示意图.png", content=FIXTURE_PNG, kind="png")
     image_id = pictured["artifact_id"]
     assert image_id
     deck = await gw.invoke(

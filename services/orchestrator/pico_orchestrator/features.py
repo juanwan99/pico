@@ -22,7 +22,6 @@ ALLOWANCE_CLAIM = "allowance_points_today"
 # Gateway tools → the switch that must be on. Tools not listed are always allowed.
 FEATURE_BY_TOOL: dict[str, str] = {
     "kb_search": "kb",
-    "generate_image": "image",
     "generate_diagram": "image",
     "generate_html_document": "office",
     "sandbox_office_lib": "office",

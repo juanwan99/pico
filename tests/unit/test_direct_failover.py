@@ -104,7 +104,7 @@ def _client(calls: list, *, responses_error: str, chat_error: str | None = None,
 
 
 @pytest.mark.asyncio
-async def test_image_call_falls_to_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_image_call_uses_deepseek_even_with_old_model_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     # deepseek-chat cannot read the image, so it is skipped, not tried.
     _setup(monkeypatch, "deepseek-chat,gemini-3.8-flash")
     calls: list = []
@@ -120,11 +120,23 @@ async def test_image_call_falls_to_gemini(monkeypatch: pytest.MonkeyPatch) -> No
         )
     ]
     assert out == ["ok"]
-    assert [kind for kind, _ in calls] == ["responses", "chat"]
-    gemini = calls[1][1]
-    assert gemini["model"] == "gemini-3.8-flash"
-    assert "thinking" not in gemini["extra_body"]
-    assert finish["model"] == "gemini-3.8-flash"
+    assert [kw["model"] for _, kw in calls] == ["deepseek-flash"]
+    assert finish["model"] == "deepseek-flash"
+
+
+@pytest.mark.asyncio
+async def test_image_outage_does_not_use_old_foreign_backup(monkeypatch):
+    _setup(monkeypatch, "deepseek-chat,gemini-3.8-flash,gpt-5.6-sol")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
+    calls = []
+    monkeypatch.setattr(
+        "pico_orchestrator.provider.AsyncOpenAI",
+        _client(calls, responses_error=AIPROXY_400, chat_error="no available channel"),
+    )
+    image = {"type": "image", "data": "YQ==", "mimeType": "image/png"}
+    with pytest.raises(RuntimeError):
+        [p async for p in stream_chat("看图", model="pico-fast", images=[image])]
+    assert [kw["model"] for _, kw in calls] == ["deepseek-flash"]
 
 
 @pytest.mark.asyncio

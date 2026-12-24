@@ -8,7 +8,6 @@ from app.gateway_status import gateway_status
 
 def test_gateway_status_is_manager_not_frontend(monkeypatch) -> None:
     monkeypatch.setattr("app.gateway_status._probe", lambda url, timeout=2.0, headers=None: {"ok": True, "http": 200})
-    monkeypatch.setattr("app.gateway_status._new_api_models", lambda: ["gpt-5.6-sol"])
     monkeypatch.setattr(
         "app.gateway_status._sub2api_login_state",
         lambda: {
@@ -31,7 +30,7 @@ def test_gateway_status_is_manager_not_frontend(monkeypatch) -> None:
     assert body["dify"] == "retired"
     assert body["brain"]["via"] == "new_api"
     assert body["brain"]["model"] == "gpt-5.6-sol"
-    assert body["new_api"]["models"] == ["gpt-5.6-sol"]
+    assert "models" not in body["new_api"]
     assert body["sub2api"]["account_ui"] == "https://workbench.aivia.asia"
     assert body["sub2api"]["tailnet_ui"] == body["sub2api"]["account_ui"]
     assert "token" not in str(body).lower()
@@ -42,7 +41,6 @@ def test_gateway_status_is_manager_not_frontend(monkeypatch) -> None:
 
 def test_gateway_brain_flags_aiproxy_direct(monkeypatch) -> None:
     monkeypatch.setattr("app.gateway_status._probe", lambda url, timeout=2.0, headers=None: {"ok": True, "http": 200})
-    monkeypatch.setattr("app.gateway_status._new_api_models", list)
     monkeypatch.setattr(
         "app.gateway_status._sub2api_login_state",
         lambda: {
@@ -105,7 +103,6 @@ def test_login_reads_monitors_and_strips_secrets(monkeypatch) -> None:
     monkeypatch.setenv("SUB2API_ADMIN_PASSWORD", "super-secret-password")
     monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:3000/v1")
     monkeypatch.setattr("app.gateway_status._probe", lambda url, timeout=2.0, headers=None: {"ok": True, "http": 200})
-    monkeypatch.setattr("app.gateway_status._new_api_models", list)
     timeline = [{"status": "operational", "checked_at": "t", "secret": "leak", "latency_ms": 12}] * 200
 
     def fake_probe_json(url, timeout=2.0, headers=None, method="GET", payload=None):
@@ -182,7 +179,6 @@ def test_admin_api_key_uses_x_api_key_not_password_login(monkeypatch) -> None:
     monkeypatch.setenv("SUB2API_ADMIN_PASSWORD", "super-secret-password")
     monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:3000/v1")
     monkeypatch.setattr("app.gateway_status._probe", lambda url, timeout=2.0, headers=None: {"ok": True, "http": 200})
-    monkeypatch.setattr("app.gateway_status._new_api_models", list)
     login_calls = {"n": 0}
 
     def fake_probe_json(url, timeout=2.0, headers=None, method="GET", payload=None):
@@ -216,7 +212,6 @@ def test_password_login_requires_2fa_marks_needs_auth(monkeypatch) -> None:
     monkeypatch.setenv("SUB2API_ADMIN_PASSWORD", "super-secret-password")
     monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:3000/v1")
     monkeypatch.setattr("app.gateway_status._probe", lambda url, timeout=2.0, headers=None: {"ok": True, "http": 200})
-    monkeypatch.setattr("app.gateway_status._new_api_models", list)
 
     def fake_probe_json(url, timeout=2.0, headers=None, method="GET", payload=None):
         if url.endswith("/auth/login"):
@@ -237,7 +232,6 @@ def test_admin_accounts_423_is_compliance_not_fake_success(monkeypatch) -> None:
     monkeypatch.setenv("SUB2API_ADMIN_EMAIL", "owner@example.com")
     monkeypatch.setenv("SUB2API_ADMIN_PASSWORD", "super-secret-password")
     monkeypatch.setattr("app.gateway_status._probe", lambda url, timeout=2.0, headers=None: {"ok": True, "http": 200})
-    monkeypatch.setattr("app.gateway_status._new_api_models", list)
 
     def fake_probe_json(url, timeout=2.0, headers=None, method="GET", payload=None):
         url = url.partition("?")[0]
