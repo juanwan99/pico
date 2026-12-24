@@ -120,38 +120,28 @@ def test_requests_name_their_road_and_share_a_prompt_cache() -> None:
 
 
 @pytest.mark.asyncio
-async def test_direct_requests_carry_user_and_prompt_cache_key(
+async def test_direct_requests_carry_user(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test")
-    monkeypatch.setenv("DEEPSEEK_MODEL", "gpt-5.6-sol")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
     monkeypatch.setenv("DEEPSEEK_BASE_URL", "http://127.0.0.1:3000/v1")
     monkeypatch.setenv("PICO_MODEL_PROVIDER", "deepseek")
     monkeypatch.delenv("KIMI_API_KEY", raising=False)
     provider._CLIENTS.clear()
     seen: list[dict] = []
 
-    class _Events:
-        def __init__(self) -> None:
-            self.items = [SimpleNamespace(type="response.output_text.delta", delta="好")]
-
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            if self.items:
-                return self.items.pop(0)
-            raise StopAsyncIteration
+    async def chunks():
+        choice = SimpleNamespace(delta=SimpleNamespace(content="好"))
+        yield SimpleNamespace(choices=[choice])
 
     async def create(**kwargs):
         seen.append(kwargs)
-        return _Events()
+        return chunks()
 
-    monkeypatch.setattr(
-        "pico_orchestrator.provider.AsyncOpenAI",
-        lambda **_kw: SimpleNamespace(responses=SimpleNamespace(create=create)),
-    )
+    chat = SimpleNamespace(completions=SimpleNamespace(create=create))
+    monkeypatch.setattr(provider, "AsyncOpenAI", lambda **_kw: SimpleNamespace(chat=chat))
     out = [p async for p in provider.stream_chat("hi", system="你是 Pico", model="pico-fast")]
     assert "".join(out) == "好"
     assert seen[0]["user"] == "pico-direct"
-    assert seen[0]["prompt_cache_key"] == upstream.cache_key(seen[0]["instructions"])
+    assert seen[0]["model"] == "deepseek-flash"
