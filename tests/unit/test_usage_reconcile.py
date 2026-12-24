@@ -501,6 +501,7 @@ def test_page_check_per_teacher_and_total() -> None:
             {"membership_id": "m1", "used_tokens": 100, "calls": 5},
             {"membership_id": "m2", "used_tokens": 0, "calls": 1},
         ],
+        "public_total": {"total_tokens": 0, "calls": 0},
         "school_total": {"total_tokens": 100, "calls": 6},
     }
     assert ur.page_check(page, ledger, 0.01)["ok"] is True
@@ -508,6 +509,72 @@ def test_page_check_per_teacher_and_total() -> None:
     got = ur.page_check(page, ledger, 0.01)
     assert got["ok"] is False and got["teachers_off"][0]["membership_id"] == "m1"
     assert ur.beijing_month_bounds("2026-12")[1].isoformat() == "2026-12-31T16:00:00+00:00"
+
+
+def test_page_splits_member_and_school_for_the_same_teacher() -> None:
+    teacher = {"school_id": "s1", "membership_id": "m1", "kind": "llm"}
+    rows = [
+        {**teacher, "total_tokens": 10, "extra": {"bill_to": "member", "calls": 2}},
+        {**teacher, "total_tokens": 20, "extra": {}},
+        {**teacher, "total_tokens": 70, "extra": {"bill_to": "school", "calls": 4}},
+    ]
+    page = {
+        "teachers": [{"membership_id": "m1", "used_tokens": 30, "calls": 3}],
+        "public_total": {"total_tokens": 70, "calls": 4},
+        "school_total": {"total_tokens": 100, "calls": 7},
+    }
+    ledger = ur.ledger_month_by_member(rows, "s1")
+    assert ur.page_check(page, ledger, 0.01)["ok"] is True
+    page["school_total"] = {"total_tokens": 30, "calls": 3}
+    got = ur.page_check(page, ledger, 0.01)
+    assert got["ok"] is False
+    assert got["ledger_total"] == {"tokens": 100, "calls": 7}
+
+
+def test_page_excludes_personal_endpoint_from_teacher_and_school() -> None:
+    rows = [{
+        "school_id": "s1", "membership_id": "m1", "kind": "llm", "total_tokens": 90,
+        "extra": {"bill_to": "personal", "calls": 3},
+    }]
+    page = {
+        "teachers": [{"membership_id": "m1", "used_tokens": 0, "calls": 0}],
+        "public_total": {"total_tokens": 0, "calls": 0},
+        "school_total": {"total_tokens": 0, "calls": 0},
+    }
+    got = ur.page_check(page, ur.ledger_month_by_member(rows, "s1"), 0.01)
+    assert got["ok"] is True
+    assert got["ledger_total"] == {"tokens": 0, "calls": 0}
+
+
+@pytest.mark.parametrize(("tokens", "calls", "ok"), [
+    (100, 100, True), (99, 99, True), (98, 100, False), (100, 98, False),
+])
+def test_page_only_school_checks_public_even_when_school_total_matches(tokens, calls, ok) -> None:
+    rows = [
+        {"school_id": school, "membership_id": member, "kind": "llm", "total_tokens": n,
+         "extra": {"bill_to": "school", "calls": n}}
+        for school, member, n in [("s1", "m1", 40), ("s1", "m2", 60), ("s2", "m3", 80)]
+    ]
+    page = {
+        "teachers": [],
+        "public_total": {"total_tokens": tokens, "calls": calls},
+        "school_total": {"total_tokens": 100, "calls": 100},
+    }
+    got = ur.page_check(page, ur.ledger_month_by_member(rows, "s1"), 0.01)
+    assert got["ok"] is ok
+    assert got["public_total"]["page"] == {"tokens": tokens, "calls": calls}
+    assert got["public_total"]["ledger"] == {"tokens": 100, "calls": 100}
+
+
+def test_page_missing_public_total_fails_even_for_empty_month() -> None:
+    page = {"teachers": [], "school_total": {"total_tokens": 0, "calls": 0}}
+    ledger = ur.ledger_month_by_member([], "s1")
+    got = ur.page_check(page, ledger, 0.01)
+    assert got["ok"] is False
+    assert got["public_total"]["page"] is None
+    assert got["public_total"]["ledger"] == {"tokens": 0, "calls": 0}
+    page["public_total"] = {"total_tokens": 0, "calls": 0}
+    assert ur.page_check(page, ledger, 0.01)["ok"] is True
 
 
 def _at(sec: float) -> datetime:
