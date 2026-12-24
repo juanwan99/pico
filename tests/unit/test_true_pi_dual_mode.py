@@ -388,6 +388,10 @@ def test_pi_wire_deepseek_backup_behind_new_api() -> None:
     wire = {"openai_brain": False, "openai_overlay": True}
     assert pi_wire("deepseek-flash", thinking_on=False, **wire) == ("openai-completions", "low")
     assert pi_wire("deepseek-flash", thinking_on=True, **wire) == ("openai-completions", "high")
+    # A sidebar turn names medium (pico#1974); an explicit off still wins; GPT keeps its lane level.
+    assert pi_wire("deepseek-flash", thinking_on=False, named_level="medium", **wire)[1] == "medium"
+    assert pi_wire("deepseek-flash", thinking_on=False, thinking_override=False, named_level="medium", **wire)[1] == "off"
+    assert pi_wire("gpt-6.2-sol", thinking_on=False, named_level="medium", **wire)[1] == "low"
     doc = true_pi_models_document(
         provider="openai",
         model="deepseek-flash",
@@ -485,9 +489,9 @@ async def test_request_thinking_runtime_wire(
     if entry == "sidebar":
         thinking_on = False
     level = "off" if effort in {"none", "off"} else "high" if thinking_on else "low"
-    if effort in {"low", "medium", "high"} and model.startswith("gemini"):
-        level = effort  # edu-core#11560: a named level is Gemini's level, the sidebar's too
-    # Full argv snapshot: no field / GPT / DeepSeek must remain byte-for-byte stable.
+    if effort in {"low", "medium", "high"} and not model.startswith("gpt"):
+        level = effort  # edu-core#11560 / pico#1974: a named level is the model's level, the sidebar's too
+    # Full argv snapshot: no field / GPT must remain byte-for-byte stable.
     assert transport.spawn_command() == [
         "pi", "--mode", "rpc", "--no-builtin-tools", "--no-context-files",
         "--no-extensions", "--session-dir", str(tmp_path), "--provider", "openai",
@@ -519,7 +523,8 @@ async def test_request_thinking_runtime_wire(
         # off is deliberately absent from its enabled-level map.
         assert model_entry["compat"]["thinkingFormat"] == "deepseek"
         assert "off" not in model_entry["thinkingLevelMap"]
-        assert receipts == [level]
+        # DeepSeek has no medium: it runs as high, and the receipt says so.
+        assert receipts == ["high" if level == "medium" else level]
         assert model_entry["thinkingLevelMap"] == {
             "minimal": "low", "low": "low", "medium": "high",
             "high": "high", "xhigh": "max",
