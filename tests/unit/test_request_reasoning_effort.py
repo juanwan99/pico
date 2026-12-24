@@ -97,8 +97,22 @@ def test_named_level_reaches_gemini() -> None:
     assert thinking_extra_body("gemini-3.8-flash", thinking=False, effort="none")["reasoning_effort"] == "low"
     assert thinking_extra_body("gemini-3.8-flash", thinking=True, effort=None)["reasoning_effort"] == "high"
     assert thinking_extra_body("gemini-3.8-flash", thinking=True, effort="banana")["reasoning_effort"] == "high"
-    # DeepSeek only has on / off.
-    assert thinking_extra_body("deepseek-flash", thinking=True, effort="medium") == {"thinking": {"type": "enabled"}}
+
+
+def test_named_level_reaches_deepseek(monkeypatch: pytest.MonkeyPatch) -> None:
+    """pico#1974: with no level on the wire DeepSeek thinks at its default (high), so a named low ran as high."""
+    # As a backup under a Gemini primary, then as the lane's own model.
+    for model, primary in (("deepseek-flash", "gemini-3.8-flash"), ("pico-fast", "deepseek-flash")):
+        monkeypatch.setenv("DEEPSEEK_MODEL", primary)
+        for level in ("low", "medium", "HIGH"):
+            assert thinking_extra_body(model, thinking=True, effort=level) == {
+                "thinking": {"type": "enabled"},
+                "reasoning_effort": level.lower(),
+            }
+        # Off stays off; no or unknown level keeps DeepSeek's own default.
+        assert thinking_extra_body(model, thinking=False, effort="none") == {"thinking": {"type": "disabled"}}
+        for level in (None, "banana"):
+            assert thinking_extra_body(model, thinking=True, effort=level) == {"thinking": {"type": "enabled"}}
 
 
 def test_pi_deep_lane_and_non_flash_do_not_pin_budget_zero() -> None:
