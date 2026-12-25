@@ -1,0 +1,37 @@
+# Third-Party Notices
+
+This repository incorporates or adapts the following third-party open-source software and assets. Each component retains its original copyright notice and license terms in the corresponding directory.
+
+## 1. LibreChat (`apps/librechat/`)
+- **Upstream**: https://github.com/danny-avila/LibreChat (`v0.8.7`)
+- **License**: MIT License (see `apps/librechat/LICENSE`)
+- **Copyright**: `Copyright (c) 2026 LibreChat`
+- **Adaptation boundary**: Pico embeds LibreChat as an upstream workbench frontend/backend layer and restricts modifications to authentication/gateway integration, configuration, and custom branding assets (`weiyuji-mark.svg`, favicon/PWA icons). Third-party provider icons referenced by upstream UI code (`apps/librechat/client/src/hooks/Endpoint/UnknownIcon.tsx`, `apps/librechat/api/app/clients/tools/manifest.json`) remain upstream assets for build compatibility and are not advertised as Pico features; unused Bing brand PNGs (`bingai.png`, `bingai-jb.png`) have been removed.
+
+## 2. Zoo Animal Avatars (`apps/librechat/client/public/assets/zoo-animals/`)
+- **Upstream**: https://github.com/zoo-js/zoo
+- **License**: MIT License (see `apps/librechat/client/public/assets/zoo-animals/LICENSE.txt`)
+- **Adaptation boundary**: Static generic animal PNG avatars only; trademarked characters (such as Pikachu and Totoro) are excluded.
+
+## 3. Browser Extension (`apps/browser-extension/`)
+- **Upstream**: https://github.com/microsoft/playwright (`packages/extension`, v0.7.0, commit `61be99fb36d639fb774436f3b1a95d86c9069261`)
+- **License**: Apache License 2.0 (see `apps/browser-extension/LICENSE` and `apps/browser-extension/NOTICE`), containing code derived from Puppeteer (Apache License 2.0) and `apps/browser-extension/src/ui/colors.css` (`Copyright (c) 2021 GitHub Inc.`, MIT License)
+- **Copyright**: `Copyright (c) Microsoft Corporation`
+- **Adaptation boundary**: Thin fork documented in `apps/browser-extension/UPSTREAM.md` (removes upstream public key / all-sites host permissions, adds configurable WSS origin and one-time session ticket authentication; transport, ownership, tab grouping, and CDP policy semantics remain upstream).
+
+## 4. Pi Coding Agent Plan Mode (`services/true_pi_bridge/vendor/pi-0.73.1/plan-mode/`)
+- **Upstream**: `@mariozechner/pi-coding-agent@0.73.1` (`examples/extensions/plan-mode/`, https://github.com/badlogic/pi-mono)
+- **License**: MIT License (see `services/true_pi_bridge/vendor/pi-0.73.1/plan-mode/LICENSE`)
+- **Copyright**: `Copyright (c) 2025 Mario Zechner`
+- **Adaptation boundary**: Thin adapter documented in `services/true_pi_bridge/vendor/pi-0.73.1/plan-mode/SOURCE.txt` (remaps tool allowlists to the Pico gateway, uses plain-text status over RPC, and adds `plan_step_done`).
+
+## 5. Pi Memory Extension (`services/true_pi_bridge/vendor/pi-mem-1.2.0/`)
+- **Upstream**: `@askjo/pi-mem@1.2.0`
+- **License**: MIT License (see `services/true_pi_bridge/vendor/pi-mem-1.2.0/LICENSE`)
+- **Copyright**: `Copyright (c) 2026 jo-inc`
+- **Adaptation boundary**: Thin adapter documented in `services/true_pi_bridge/vendor/pi-mem-1.2.0/SOURCE.txt` (scopes `PI_MEMORY_DIR` per membership and omits TUI/git autocommit hooks).
+
+## 6. Pico CSS (`services/orchestrator/pico_orchestrator/agent_assets/vendor/picocss/`)
+- **Upstream**: `@picocss/pico` (`2.1.1`, https://github.com/picocss/pico)
+- **License**: MIT License (see `services/orchestrator/pico_orchestrator/agent_assets/vendor/picocss/LICENSE.md` and `NOTICE.md`)
+- **Adaptation boundary**: Vendored classless stylesheet inlined for self-contained HTML artifact rendering without external CDN loads.
