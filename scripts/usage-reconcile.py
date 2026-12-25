@@ -17,6 +17,7 @@ unknown token 单独列，不当 0。偏差门槛默认 1%。
 答案抽取一天两千次调用没进账，按 run 窗口对齐时它们在窗外、不进头条，就这样藏住了）。
 token 和调用数两项偏差都 ≤ 门槛才 ok。聊天行带 extra.calls（这轮上游回了 2xx 的请求数，edu-core#4350）
 就直接用；窗口里有不带的旧行才退回按 run 窗口对齐（run_join，平时只作参考）。
+收文件、联网工具、沙箱和个人接口不经 New API，按入口单列在 spend.non_gateway_calls。
 窗口两头默认往前挪到没有请求在跑的空当（网关调用 use_time 段 + Pico run 段，前后各留 20 秒）：
 一轮的账本行记在跑完那刻，它的网关调用却分在两边，切在中间就差一截（edu-core#4350）；--no-snap 不挪。
 
@@ -361,6 +362,21 @@ def na_row_tokens(row: dict[str, Any]) -> int:
     return int(row.get("prompt_tokens") or 0) + int(row.get("completion_tokens") or 0)
 
 
+def _non_gateway_key(row: dict[str, Any]) -> str | None:
+    """Only ledger entries known to bypass New API. Unknown tokens alone prove nothing."""
+    match row:
+        # edu_kb_ingest.post_kb_ingest and usage_hook.emit_search_usage store tool names.
+        case {"kind": "api", "model": "kb-ingest-file"} | {
+            "kind": "search", "model": "web_search" | "web_fetch"
+        }:
+            return row["model"]
+        case {"kind": "sandbox"}:
+            return "sandbox"
+        case {"kind": "llm", "extra": {"bill_to": "personal"}}:
+            return "personal"
+    return None
+
+
 def join_newapi_to_llm_runs(
     pico_rows: list[dict[str, Any]],
     runs: dict[str, dict[str, Any]],
@@ -375,7 +391,7 @@ def join_newapi_to_llm_runs(
     """
     windows: list[dict[str, Any]] = []
     for row in pico_rows:
-        if str(row.get("kind") or "") != "llm":
+        if str(row.get("kind") or "") != "llm" or _non_gateway_key(row):
             continue
         rid = str(row.get("run_id") or "").strip()
         if not rid:
@@ -583,7 +599,11 @@ def books_by_model(
     comparable_ok: list[bool] = []
     for name in sorted(set(pico_by) | set(na_by)):
         lane = model_lane(name)
-        pico = pico_token_book(pico_by.get(name, []))
+        rows = pico_by.get(name, [])
+        if name in na_by:
+            # A personal endpoint can use the same model name as the gateway.
+            rows = [r for r in rows if not _non_gateway_key(r)]
+        pico = pico_token_book(rows)
         newapi = newapi_token_book(na_by[name]) if name in na_by else None
         token_dev = (
             deviation(pico["total_tokens"], newapi["total_tokens"])
@@ -655,7 +675,14 @@ def spend_check(
     windows. Other rows carry ``extra.calls`` (one per upstream request when absent).
     """
     na_chat = [r for r in newapi_rows if model_lane(r.get("model_name")) == "chat"]
-    pico_chat = [r for r in pico_rows if model_lane(r.get("model")) == "chat"]
+    pico_chat = []
+    non_gateway_calls: dict[str, int] = defaultdict(int)
+    for row in pico_rows:
+        key = _non_gateway_key(row)
+        if key:
+            non_gateway_calls[key] += _ledger_calls(row)
+        elif model_lane(row.get("model")) == "chat":
+            pico_chat.append(row)
     llm_chat = [r for r in pico_chat if str(r.get("kind") or "") == "llm"]
     own = bool(llm_chat) and all(_own_calls(r) is not None for r in llm_chat)
     joined = bool(run_join and run_join.get("joined")) and not own
@@ -684,7 +711,7 @@ def spend_check(
     na_tokens = sum(rec["newapi_tokens"] for rec in by_model.values())
     token_dev = deviation(pico_tokens, na_tokens)
     call_dev = deviation(pico_calls, len(na_chat))
-    return {
+    report = {
         "ok": token_dev <= threshold and call_dev <= threshold,
         "pico_tokens": pico_tokens,
         "newapi_tokens": na_tokens,
@@ -695,6 +722,9 @@ def spend_check(
         "calls_from": "ledger" if not joined else "run_join",
         "by_model": {name: dict(rec) for name, rec in sorted(by_model.items())},
     }
+    if non_gateway_calls:
+        report["non_gateway_calls"] = dict(sorted(non_gateway_calls.items()))
+    return report
 
 
 _BJ = timedelta(hours=8)
