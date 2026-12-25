@@ -14,6 +14,7 @@ from typing import Annotated, Any
 from anyio import CancelScope
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from openai import APIStatusError, OpenAIError
 from pico_orchestrator import upstream
 from pico_orchestrator.edu_sidebar import (
     SIDEBAR_PROPOSE_HINT,
@@ -24,10 +25,13 @@ from pico_orchestrator.edu_sidebar import (
 from pico_orchestrator.gateway import ToolError as ChannelToolError
 from pico_orchestrator.grading_models import enter_grading
 from pico_orchestrator.provider import (
+    STUDENT_MODEL,
     ChannelClosed,
     UpstreamTimeout,
     direct_error,
     personal_provider_scope,
+    student_completion,
+    student_provider,
 )
 from pico_orchestrator.run_types import RunResult
 from pico_orchestrator.sse_keepalive import (
@@ -39,6 +43,7 @@ from pico_orchestrator.sse_keepalive import (
 )
 from pico_orchestrator.true_pi.events import EMPTY_RESPONSE_ERROR
 from pico_orchestrator.usage_hook import entry_of, use_entry_of
+from pico_orchestrator.usage_parse import parse_usage_blob, usage_extra_bits
 from pico_orchestrator.user_errors import (
     FAIL_CODES,
     OWNER_MODEL,
@@ -53,6 +58,7 @@ from app import json_only_replay
 from app.auth import (
     EXAM_GRADING_SCOPE,
     LEGACY_PROXY_MEMBERSHIP_ID,
+    STUDENT_SCOPE,
     Principal,
     decode_token,
     enforce_feature,
@@ -569,6 +575,12 @@ def _title_completion_payload(
     prompt: str,
 ) -> dict[str, Any]:
     del prompt
+    return _completion_payload(completion_id, created, model, title, "stop")
+
+
+def _completion_payload(
+    completion_id: str, created: int, model: str, text: str, finish: str
+) -> dict[str, Any]:
     return {
         "id": completion_id,
         "object": "chat.completion",
@@ -577,8 +589,8 @@ def _title_completion_payload(
         "choices": [
             {
                 "index": 0,
-                "message": {"role": "assistant", "content": title},
-                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": finish,
             }
         ],
     }
@@ -624,7 +636,9 @@ def _last_user_teacher_input(messages: list[ChatMessage]) -> tuple[str, tuple[st
     return "", ()
 
 
-def _history_for_agent(messages: list[ChatMessage]) -> list[dict[str, Any]]:
+def _history_for_agent(
+    messages: list[ChatMessage], *, preserve_text: bool = False
+) -> list[dict[str, Any]]:
     """Prior turns only (exclude the latest user message — runner appends it)."""
     if not messages:
         return []
@@ -636,7 +650,9 @@ def _history_for_agent(messages: list[ChatMessage]) -> list[dict[str, Any]]:
     for m in trimmed[-20:]:  # cap context
         if m.role not in ("user", "assistant"):
             continue
-        text = _strip_pico_markers(_content_text(m.content)).strip()
+        text = _content_text(m.content)
+        if not preserve_text:
+            text = _strip_pico_markers(text).strip()
         if text:
             out.append({"role": m.role, "content": text})
     return out
@@ -1869,6 +1885,128 @@ async def chat_steer(
     return JSONResponse({"steered": True}, status_code=202)
 
 
+def _student_text_only(body: ChatCompletionRequest, raw: dict) -> bool:
+    # Pydantic drops extra fields such as top-level files and assistant tool_calls.
+    if (
+        body.stream
+        or body.tools
+        or body.allowed_tools
+        or raw.keys() - ChatCompletionRequest.model_fields.keys()
+        or not body.messages
+        or body.messages[-1].role != "user"
+    ):
+        return False
+    for msg, original in zip(body.messages, raw["messages"], strict=True):
+        if msg.role not in ("system", "user", "assistant") or original.keys() - {"role", "content"}:
+            return False
+        if isinstance(msg.content, list) and any(
+            not isinstance(part, str)
+            and not (isinstance(part, dict) and part.get("type") == "text")
+            for part in msg.content
+        ):
+            return False
+    return bool(_content_text(body.messages[-1].content).strip())
+
+
+def _student_failure(status: int, usage: dict | None = None) -> JSONResponse:
+    busy = status == 429
+    error = {
+        "code": "rate_limit" if busy else "student_unavailable",
+        "message": "请求繁忙，请稍后再试。" if busy else "学生问答暂时不可用。",
+    }
+    return JSONResponse({"error": error, **({"usage": usage} if usage else {})}, status_code=status)
+
+
+async def _student_chat(
+    body: ChatCompletionRequest, principal: Principal, settings: Settings
+) -> dict | JSONResponse:
+    from app.usage_ledger import record_usage_event
+
+    if body.model is not None and body.model != STUDENT_MODEL:
+        raise HTTPException(422, detail="student chat requires " + STUDENT_MODEL)
+    cfg = student_provider()
+    if cfg is None:
+        return _student_failure(503)
+    try:
+        rate = require_rate(kind="llm", model=cfg.model)
+    except ChannelToolError as exc:
+        logger.warning("student channel unavailable: %s", exc.code)
+        return _student_failure(503)
+
+    completion_id = f"chatcmpl-{uuid.uuid4().hex[:24]}"
+    status = 503
+    parsed = None
+    text = None
+    try:
+        with upstream.caller_scope(
+            conversation_id=None,
+            run_id=completion_id,
+            membership_id=f"{principal.school_id}:{principal.membership_id}",
+        ):
+            result = await student_completion(
+                cfg,
+                _content_text(body.messages[-1].content),
+                system=_client_system_from_messages(body.messages),
+                history=_history_for_agent(body.messages, preserve_text=True),
+                max_tokens=_effective_max_tokens(
+                    body.max_tokens, settings.pico_run_short_max_tokens, json_only=True
+                ),
+            )
+        parsed = parse_usage_blob(getattr(result, "usage", None))
+        choices = getattr(result, "choices", None)
+        if choices:
+            text = getattr(getattr(choices[0], "message", None), "content", None)
+            if (
+                parsed
+                and not parsed.get("estimated")
+                and isinstance(text, str)
+                and isinstance(json.loads(text), (dict, list))
+            ):
+                status = 200
+    except upstream.UpstreamBusy as exc:
+        logger.info("student queue full: %s", exc)
+        return _student_failure(429)
+    except APIStatusError as exc:
+        logger.warning("student upstream HTTP %s", exc.status_code)
+        status = 429 if exc.status_code == 429 else 503
+        # The SDK's exc.body unwraps error, discarding its sibling usage.
+        try:
+            parsed = parse_usage_blob(exc.response.json())
+        except ValueError:
+            logger.warning("student upstream returned a non-JSON error")
+    except (OpenAIError, TimeoutError, ValueError) as exc:
+        logger.warning("student upstream unavailable: %s", type(exc).__name__)
+
+    usage = {}
+    if parsed and not parsed.get("estimated"):
+        usage = {
+            k: parsed[k]
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+            if k in parsed
+        }
+    extra = {"channel_id": rate.id, **usage_extra_bits(parsed)}
+    if status != 200:
+        extra.update(status="failed", http_status=status)
+    row = await record_usage_event(
+        school_id=principal.school_id,
+        membership_id=principal.membership_id,
+        kind="llm",
+        model=cfg.model,
+        source="student",
+        bill_to=payer_for(principal),
+        entry=entry_of(principal),
+        extra=extra,
+        **usage,
+    )
+    if status != 200:
+        return _student_failure(status, usage)
+    if row is None:
+        return _student_failure(503, usage)
+    payload = _completion_payload(completion_id, int(time.time()), cfg.model, text, "stop")
+    payload["usage"] = usage
+    return payload
+
+
 @router.post("/v1/chat/completions")
 async def chat_completions(
     body: ChatCompletionRequest,
@@ -1886,6 +2024,14 @@ async def chat_completions(
     import re
 
     principal = _principal_from_auth(authorization, settings)
+    if STUDENT_SCOPE in principal.scopes:
+        if (
+            not is_json_only_propose(None, output_header=x_pico_output)
+            or _request_plan_on(body, x_pico_plan)
+            or not _student_text_only(body, await request.json())
+        ):
+            raise HTTPException(403, detail="student chat requires non-streaming text-only JSON")
+        return await _student_chat(body, principal, settings)
     from pico_orchestrator.vision import (
         conversation_images,
         last_user_images,
@@ -2435,19 +2581,7 @@ async def chat_completions(
             mutations: Any,
             proposal_call: Any = None,
         ) -> dict[str, Any]:
-            payload: dict[str, Any] = {
-                "id": completion_id,
-                "object": "chat.completion",
-                "created": created,
-                "model": model,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": text},
-                        "finish_reason": finish or "stop",
-                    }
-                ],
-            }
+            payload = _completion_payload(completion_id, created, model, text, finish or "stop")
             usage = _compat_usage_payload(prompt, text, usage_blob)
             if usage:
                 payload["usage"] = usage

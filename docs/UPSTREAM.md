@@ -5,6 +5,7 @@ Pico 发给 New API 的每一个请求都走 `services/orchestrator/pico_orchest
 | 出口 | 走法 |
 |---|---|
 | 直连对话（侧栏、管家 json_only） | `provider.stream_chat` → `upstream.race` |
+| 学生一问一答 | `provider.student_completion` → `provider.call_once`，每次只发一个请求 |
 | 试卷读题（答案卷、逐页做题） | `extract.model_complete` → `provider.call_once`。带图页用 DeepSeek，不借阅卷认手写的模型 |
 | Pi 智能体每一步（沙箱） | pi-runner → `ws_proxy_router`（`/internal/ws-proxy/l/…`）→ `upstream.race`；带附件的 GPT 再经 `llm_pass_router`，只发一次（请求头 `x-pico-door: raced`） |
 | Pi 智能体每一步（没有沙箱） | Pi 进程 → `llm_pass_router` → `upstream.race`（不再直连 New API） |
@@ -52,11 +53,24 @@ Pico 发给 New API 的每一个请求都走 `services/orchestrator/pico_orchest
   - brain 换模型时看的是这条记录（`should_failover(..., relay=...)`）。有备用时，上游只回 403 也会换模型；本机 proxy 自己回的 403（`proxy.no_run` / `auth.denied`）不会。
 - **在途去重**（复审 #1259）：管家用同一个 json_only 信封重发时，如果第一次还在算，就等那一次的结果（响应头 `X-Pico-Replay: inflight`），不再起第二次模型调用。
 
-## 四把 token（New API）
+## 学生一问一答（#2062）
+
+学校后端用 `scopes: ["ai:run", "ai:student"]` 的票调 `POST /v1/chat/completions`。
+票上带 `school_id`、`student_id`、`entry` 和 `bill: "school"`，不带 `membership_id`。
+请求头用 `X-Pico-Output: json_only_no_files`，只发文本消息，关闭流式，不带工具和文件。
+`model` 可省略，指定时只接受 `deepseek-flash`。每次提问独立调用，不回放、不合并。
+
+学生与老师共用聊天限流配置，分开计数。学生走 `DEEPSEEK_BASE_URL` 指向的 New API，
+只用学生令牌，不换模型。限流或排队满返回 429。缺令牌、上游故障、超时、缺实际用量或无有效 JSON
+返回 503，`error.code` 为 `student_unavailable`。有实际用量时，成功和失败都在响应顶层带
+`usage`，账本按 `student-<student_id>` 记到学校，随 export 导出，老师统计不计入。
+
+## 五把 token（New API）
 
 | token | 环境变量 | 谁用 |
 |---|---|---|
 | 正式 | `DEEPSEEK_API_KEY` | 对话、Pi、托管循环（阅卷令牌没设时也走它） |
+| 学生 | `PICO_STUDENT_API_KEY` | 学生一问一答，留空时该通道不可用 |
 | 阅卷 pico-grading | `PICO_GRADING_API_KEY`（分组 `grading`） | edu AI 阅卷的转写、评分；`grading-model.py` 预检 |
 | 知识库 pico-kb | `PICO_KB_API_KEY`（没设就用正式的） | Meili 嵌入、rerank |
 | 探针 pico-probe | `PICO_PROBE_API_KEY` | `brain-switch.py` 预检、`model_hello.py`、`kb-eval.py`、`true-pi-live-smoke.py` |

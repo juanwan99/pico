@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 
 import httpx
 from openai import APIConnectionError, AsyncOpenAI
+from openai.types.chat import ChatCompletion
 
 from pico_orchestrator import upstream
 from pico_orchestrator.brain_ha import is_channel_dead, is_model_dead
@@ -28,6 +29,7 @@ from pico_orchestrator.user_errors import PERSONAL_ENDPOINT_ERROR_TAG
 DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-flash"
 DEFAULT_DEEPSEEK_REASONER = "deepseek-reasoner"
 DEFAULT_DEEPSEEK_VISION = "deepseek-flash"
+STUDENT_MODEL = "deepseek-flash"
 # Owner-named Vertex Gemini chat id. Do not silently pin 2.5-flash/pro.
 DEFAULT_GEMINI_FLASH = "gemini-3.8-flash"
 DEFAULT_DEEPSEEK_BASE = "https://api.deepseek.com/v1"
@@ -284,6 +286,15 @@ def _deepseek_config() -> ProviderConfig | None:
         model=os.environ.get("DEEPSEEK_MODEL", DEFAULT_DEEPSEEK_MODEL).strip()
         or DEFAULT_DEEPSEEK_MODEL,
     )
+
+
+def student_provider() -> ProviderConfig | None:
+    """Student Q&A uses only its own New API token, independent of teacher routing."""
+    key = os.environ.get("PICO_STUDENT_API_KEY", "").strip()
+    base = os.environ.get("DEEPSEEK_BASE_URL", "").strip()
+    if not key or not base or base.rstrip("/") == DEFAULT_DEEPSEEK_BASE:
+        return None
+    return ProviderConfig(name="deepseek", api_key=key, base_url=base, model=STUDENT_MODEL)
 
 
 def _kimi_config() -> ProviderConfig | None:
@@ -681,6 +692,27 @@ async def call_once[T](
         relaunch=upstream.worth_retry,
     )
     return result
+
+
+async def student_completion(
+    cfg: ProviderConfig, prompt: str, *, system: str, history: list[dict], max_tokens: int
+) -> ChatCompletion:
+    client = _llm_client(cfg)
+    return await call_once(
+        cfg,
+        "student",
+        lambda: client.chat.completions.create(
+            model=cfg.model,
+            messages=_messages_for_chat(prompt, history=history, system=system),
+            max_tokens=max_tokens,
+            stream=False,
+            response_format={"type": "json_object"},
+            extra_body=thinking_extra_body(cfg.model, thinking=False),
+            user=upstream.caller("student"),
+            timeout=FIRST_BYTE_TIMEOUT_S,
+        ),
+        budget=1,
+    )
 
 
 def _responses_input_from_messages(
