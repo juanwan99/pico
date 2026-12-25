@@ -269,7 +269,7 @@ jobs:
           [
             {"name": "playwright-mock", "cwd": "apps/librechat", "env": {"E2E_CHROMIUM_CHANNEL": "chrome"}, "steps": [{
               "name": "Workbench composer and uploads (mock, including P5 agent upload)",
-              "cmd": "npx playwright test --config=e2e/playwright.config.mock.ts --reporter=list --retries=0 pico-ux-plus-attach pico-ux-composer-type-icon pico-ux-visual-chat"
+              "cmd": "npx playwright test --config=e2e/playwright.config.mock.ts --reporter=list --retries=0 pico-ux-plus-attach pico-ux-composer-type-icon pico-ux-visual-chat pico-ux-workbench-preview"
             }]},
             {"name": "jest-suites", "steps": [
               {"name": "Client jest (Pico target suite)", "cwd": "apps/librechat/client", "env": {"NODE_ENV": "development", "NODE_OPTIONS": "--max-old-space-size=4096"}, "cmd": [
