@@ -6,7 +6,7 @@ This repository incorporates or adapts the following third-party open-source sof
 - **Upstream**: https://github.com/danny-avila/LibreChat (`v0.8.7`)
 - **License**: MIT License (see `apps/librechat/LICENSE`)
 - **Copyright**: `Copyright (c) 2026 LibreChat`
-- **Adaptation boundary**: Pico embeds LibreChat as an upstream workbench frontend/backend layer and restricts modifications to authentication/gateway integration, configuration, and custom branding assets (`weiyuji-mark.svg`, favicon/PWA icons). Third-party provider icons referenced by upstream UI code (`apps/librechat/client/src/hooks/Endpoint/UnknownIcon.tsx`, `apps/librechat/api/app/clients/tools/manifest.json`) remain upstream assets for build compatibility and are not advertised as Pico features; unused Bing brand PNGs (`bingai.png`, `bingai-jb.png`) have been removed.
+- **Adaptation boundary**: Pico embeds LibreChat as the workbench UI/API layer and maintains thin Pico integration call sites across composer/input, messages/streams, chat/projects/sidebar views, routes/styles/i18n overlays, server API/auth/gateway integration, configuration, and custom branding assets (`weiyuji-mark.svg`, favicon/PWA icons); the complete file-level modification ledger is recorded in `apps/librechat/UPSTREAM.md`. Third-party provider icons referenced by upstream UI code (`apps/librechat/client/src/hooks/Endpoint/UnknownIcon.tsx`, `apps/librechat/api/app/clients/tools/manifest.json`) remain upstream assets for build compatibility and are not advertised as Pico features; unused Bing brand PNGs (`bingai.png`, `bingai-jb.png`) have been removed.
 
 ## 2. Zoo Animal Avatars (`apps/librechat/client/public/assets/zoo-animals/`)
 - **Upstream**: https://github.com/zoo-js/zoo
