@@ -374,6 +374,9 @@ services:
       CREDS_IV: ${LIBRECHAT_CREDS_IV:?set LIBRECHAT_CREDS_IV}
       JWT_SECRET: ${LIBRECHAT_JWT_SECRET:?set LIBRECHAT_JWT_SECRET}
       JWT_REFRESH_SECRET: ${LIBRECHAT_JWT_REFRESH_SECRET:?set LIBRECHAT_JWT_REFRESH_SECRET}
+      PICO_WORKBENCH_READONLY: ${PICO_WORKBENCH_READONLY:-0}
+      PICO_WORKBENCH_NEW_URL: ${PICO_WORKBENCH_NEW_URL:-https://desk.weiyuji.com}
+      PICO_WORKBENCH_ARCHIVE_UNTIL: ${PICO_WORKBENCH_ARCHIVE_UNTIL:-2027-01-24}
       # set true once if password was changed wrongly:
       # PICO_SEED_DEMO_RESET_PASSWORD: "true"
     volumes:
@@ -381,6 +384,8 @@ services:
       # inject seed without rebuilding image
       - ./apps/librechat/api/server/index.js:/app/api/server/index.js:ro
       - ./apps/librechat/api/server/services/picoSeedDemoUser.js:/app/api/server/services/picoSeedDemoUser.js:ro
+      - ./apps/librechat/api/server/middleware/picoReadOnlyArchive.js:/app/api/server/middleware/picoReadOnlyArchive.js:ro
+      - ./apps/librechat/api/server/routes/eduSso.js:/app/api/server/routes/eduSso.js:ro
       - librechat_images:/app/client/public/images
       - librechat_uploads:/app/uploads
       - librechat_logs:/app/logs
