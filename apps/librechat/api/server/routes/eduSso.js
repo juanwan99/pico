@@ -6,6 +6,7 @@ const { logger } = require('@librechat/data-schemas');
 const { findUser, createUser, getUserById, updateUser, getConvo } = require('~/models');
 const { setAuthTokens } = require('~/server/services/AuthService');
 const { importTaskConversations } = require('~/server/services/picoTaskConversation');
+const { isReadOnlyArchiveEnabled } = require('~/server/middleware/picoReadOnlyArchive');
 const { picoBase, picoHeaders } = require('./pico');
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -110,11 +111,13 @@ async function consumeTicket(ticket, fetchImpl = fetch) {
 /** Opened from a finished sidebar task: turn it into its conversation first, then land there. */
 async function landingPath(user, conversationId) {
   if (!conversationId) return '/c/new';
-  try {
-    await importTaskConversations({ base: picoBase(), headers: picoHeaders({ user }), user, conversationId });
-  } catch (err) {
-    // The teacher is signed in either way, and an earlier sync may already have made it.
-    logger.error('[edu-sso] task conversation import failed', err);
+  if (!isReadOnlyArchiveEnabled()) {
+    try {
+      await importTaskConversations({ base: picoBase(), headers: picoHeaders({ user }), user, conversationId });
+    } catch (err) {
+      // The teacher is signed in either way, and an earlier sync may already have made it.
+      logger.error('[edu-sso] task conversation import failed', err);
+    }
   }
   if (await getConvo(user.id, conversationId)) return `/c/${conversationId}`;
   logger.warn('[edu-sso] conversation is not in the workbench yet', conversationId);
