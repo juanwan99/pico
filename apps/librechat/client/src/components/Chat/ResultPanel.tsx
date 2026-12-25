@@ -21,6 +21,7 @@ import { cn } from '~/utils';
 import {
   classifyArtifactPreview,
   clampResultPaneWidth,
+  htmlPreviewSrcDoc,
   humanArtifactActionError,
   latestUserOpenOfficeIntent,
   latestUserOpenWebsiteIntent,
@@ -735,7 +736,7 @@ export default function ResultPanel({
     const kind = previewKind(artifact, blob.type);
     setPreviewArtifact(artifact);
     if (kind === 'html') {
-      setPreviewHtml(await readBlobText(blob, artifact.body));
+      setPreviewHtml(htmlPreviewSrcDoc(await readBlobText(blob, artifact.body)));
       setView('overview');
       return;
     }

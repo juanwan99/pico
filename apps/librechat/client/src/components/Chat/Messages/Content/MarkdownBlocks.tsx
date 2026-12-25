@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import type { PluggableList } from 'unified';
 import type { ElementType } from 'react';
 import { ArtifactProvider, CodeBlockProvider } from '~/Providers';
+import { markdownUrlTransform } from './MarkdownComponents';
 import { splitMarkdownIntoBlocks } from './splitMarkdown';
 
 type SharedProps = {
@@ -41,6 +42,7 @@ const MarkdownBlock = memo(
             remarkPlugins={remarkPlugins}
             /** @ts-ignore */
             rehypePlugins={rehypePlugins}
+            urlTransform={markdownUrlTransform}
             components={components}
           >
             {content}

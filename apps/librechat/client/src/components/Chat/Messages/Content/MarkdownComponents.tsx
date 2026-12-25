@@ -1,4 +1,5 @@
 import React, { memo, useMemo, useRef, useEffect } from 'react';
+import { defaultUrlTransform, type UrlTransform } from 'react-markdown';
 import { useRecoilValue } from 'recoil';
 import { useToastContext } from '@librechat/client';
 import { PermissionTypes, Permissions, apiBaseUrl } from 'librechat-data-provider';
@@ -268,6 +269,12 @@ export const table: React.ElementType = memo(function MarkdownTable({ children }
 });
 table.displayName = 'MarkdownTable';
 
+// Keep react-markdown's URL filtering for links and all other attributes.
+export const markdownUrlTransform: UrlTransform = (url, key, node) =>
+  node.tagName === 'img' && key === 'src' && /^(data|blob):/i.test(url)
+    ? url
+    : defaultUrlTransform(url);
+
 type TImageProps = {
   src?: string;
   alt?: string;
@@ -283,21 +290,22 @@ export const img: React.ElementType = memo(function MarkdownImage({
   className,
   style,
 }: TImageProps) {
-  // Get the base URL from the API endpoints
-  const baseURL = apiBaseUrl();
-
-  // If src starts with /images/, prepend the base URL
-  const fixedSrc = useMemo(() => {
-    if (!src) return src;
-
-    // If it's already an absolute URL or doesn't start with /images/, return as is
-    if (src.startsWith('http') || src.startsWith('data:') || !src.startsWith('/images/')) {
-      return src;
+  const fixedSrc = src?.startsWith('/images/') ? `${apiBaseUrl()}${src}` : src;
+  if (fixedSrc) {
+    const url = document.createElement('a');
+    url.href = fixedSrc;
+    if (
+      url.origin !== window.location.origin &&
+      url.protocol !== 'data:' &&
+      url.protocol !== 'blob:'
+    ) {
+      return (
+        <a href={url.href} target="_blank" rel="noopener noreferrer">
+          {alt?.trim() || '查看图片'}
+        </a>
+      );
     }
-
-    // Prepend base URL to the image path
-    return `${baseURL}${src}`;
-  }, [src, baseURL]);
+  }
 
   return <img src={fixedSrc} alt={alt} title={title} className={className} style={style} />;
 });
