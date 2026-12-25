@@ -277,6 +277,99 @@ def test_unknown_run_spend_is_gated() -> None:
     assert report["spend"]["by_model"]["gpt-5.6-sol"]["pico_unknown_rows"] == 1
 
 
+@pytest.mark.parametrize(("recorded", "files", "ok"), [
+    (52, 4, True),
+    (48, 4, False),  # Four file receipts must not cover four missing chat calls.
+    (52, 0, True),
+    (48, 0, False),
+])
+def test_spend_separates_ingest_from_gateway_calls(recorded, files, ok) -> None:
+    # Hold tokens constant so only the call count can trip the gate.
+    pico_rows = [
+        {"kind": "llm", "model": "deepseek-flash", "membership_id": f"m{i}",
+         "total_tokens": 2600, "extra": {"calls": recorded // 2}, "idempotency_key": f"llm:{i}"}
+        for i in range(2)
+    ] + [
+        {"kind": "api", "source": "kb_ingest", "model": "kb-ingest-file",
+         "membership_id": f"m{i % 2}", "tokens_unknown": True, "idempotency_key": f"kb_ingest:{i}"}
+        for i in range(files)
+    ]
+    newapi_rows = [{"model_name": "deepseek-flash", "prompt_tokens": 100} for _ in range(52)]
+    report = ur.reconcile(
+        pico_book=ur.pico_token_book(pico_rows),
+        newapi_book=ur.newapi_token_book(newapi_rows),
+        export_vs_ledger=None,
+        pico_rows=pico_rows,
+        newapi_rows=newapi_rows,
+    )
+    spend = report["spend"]
+    assert report["ok"] is spend["ok"] is ok
+    assert report["threshold"] == 0.01
+    assert spend["pico_tokens"] == spend["newapi_tokens"] == 5200
+    assert spend["pico_calls"] == recorded and spend["newapi_calls"] == 52
+    assert spend["call_deviation"] == (52 - recorded) / 52
+    assert set(spend["by_model"]) == {"deepseek-flash"}
+    assert report["pico"]["unknown"] == files
+    if files:
+        assert spend["non_gateway_calls"] == {"kb-ingest-file": files}
+        assert report["by_model"]["kb-ingest-file"]["pico"]["events"] == files
+    else:
+        assert "non_gateway_calls" not in spend
+
+
+def test_spend_separates_tools_and_personal_endpoint_from_same_gateway_model() -> None:
+    pico_rows = [
+        {"kind": "search", "source": tool, "model": tool, "tokens_unknown": True,
+         "idempotency_key": f"search:{tool}"}
+        for tool in ("web_search", "web_fetch")
+    ] + [
+        {"kind": "sandbox", "source": "sandbox", "tokens_unknown": True, "idempotency_key": "s"},
+        {"kind": "llm", "model": "deepseek-flash", "total_tokens": 30,
+         "extra": {"bill_to": "personal", "calls": 2}, "idempotency_key": "llm:own"},
+        {"kind": "api", "source": "exam_super_import", "model": "deepseek-flash",
+         "total_tokens": 100, "extra": {"calls": 1}, "idempotency_key": "exam_super_import:1"},
+    ]
+    newapi_rows = [{"model_name": "deepseek-flash", "prompt_tokens": 100}]
+    report = ur.reconcile(
+        pico_book=ur.pico_token_book(pico_rows),
+        newapi_book=ur.newapi_token_book(newapi_rows),
+        export_vs_ledger=None,
+        pico_rows=pico_rows,
+        newapi_rows=newapi_rows,
+    )
+    assert report["ok"] is True
+    assert report["pico"]["total_tokens"] == 130
+    assert report["spend"]["pico_tokens"] == 100
+    assert report["spend"]["pico_calls"] == 1
+    assert report["spend"]["non_gateway_calls"] == {
+        "web_search": 1, "web_fetch": 1, "sandbox": 1, "personal": 2,
+    }
+
+
+def test_personal_run_window_cannot_claim_missing_gateway_call() -> None:
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    pico_rows = [
+        {"kind": "llm", "model": "deepseek-flash", "run_id": "own",
+         "created_at": now.isoformat(), "extra": {"bill_to": "personal"}},
+        {"kind": "llm", "model": "deepseek-flash", "run_id": "old",
+         "created_at": (now - timedelta(hours=1)).isoformat()},
+    ]
+    newapi_rows = [{"model_name": "deepseek-flash", "created_at": int(now.timestamp())}]
+    joined = ur.join_newapi_to_llm_runs(pico_rows, {}, newapi_rows)
+    assert joined["assigned_events"] == 0
+    assert not ur.spend_check(pico_rows, newapi_rows, joined, ur.THRESHOLD)["ok"]
+
+
+def test_spend_without_gateway_activity() -> None:
+    empty = ur.spend_check([], [], None, ur.THRESHOLD)
+    assert empty["ok"] and empty["pico_calls"] == empty["newapi_calls"] == 0
+    assert "non_gateway_calls" not in empty
+    ingest = {"kind": "api", "model": "kb-ingest-file", "tokens_unknown": True}
+    assert ur.spend_check([ingest], [], None, ur.THRESHOLD) == {
+        **empty, "non_gateway_calls": {"kb-ingest-file": 1},
+    }
+
+
 def test_spend_counts_rows_outside_runs_by_their_calls() -> None:
     """答案抽取不是 run：一次请求一行，extra.calls 记它向上游发了几次（edu-core#4331）。"""
     pico_rows = [
