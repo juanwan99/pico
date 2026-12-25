@@ -6,7 +6,7 @@ import supersub from 'remark-supersub';
 import ReactMarkdown from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import type { PluggableList } from 'unified';
-import { code, codeNoExecution, a, p, img, table } from './MarkdownComponents';
+import { code, codeNoExecution, a, p, img, table, markdownUrlTransform } from './MarkdownComponents';
 import { CodeBlockProvider, ArtifactProvider } from '~/Providers';
 import MarkdownErrorBoundary from './MarkdownErrorBoundary';
 import { langSubset, remarkApproxTilde } from '~/utils';
@@ -30,6 +30,7 @@ const MarkdownLite = memo(
         <ArtifactProvider>
           <CodeBlockProvider>
             <ReactMarkdown
+              urlTransform={markdownUrlTransform}
               remarkPlugins={[
                 remarkApproxTilde,
                 /** @ts-ignore */

@@ -14,7 +14,11 @@ import {
   isBookkeepingArtifact,
   primaryDeliverables,
 } from '~/utils/picoLatestArtifacts';
-import { humanArtifactActionError, stashPendingPreviewId } from '~/utils/picoOpenInPane';
+import {
+  htmlPreviewSrcDoc,
+  humanArtifactActionError,
+  stashPendingPreviewId,
+} from '~/utils/picoOpenInPane';
 import { cn } from '~/utils';
 import PicoListBar, {
   PicoFilterEmpty,
@@ -166,7 +170,7 @@ export default function MainDeliveryStrip({
       if (isHtml(a) || /text\/html/i.test(blob.type || '')) {
         const text = await blob.text();
         setPreviewTitle(displayName(a));
-        setPreviewHtml(text);
+        setPreviewHtml(htmlPreviewSrcDoc(text));
         return;
       }
       if (isImage(a) || /image\//i.test(blob.type || '')) {

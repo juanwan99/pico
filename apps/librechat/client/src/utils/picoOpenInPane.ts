@@ -293,6 +293,18 @@ export function latestUserOpenWebsiteIntent(
   return null;
 }
 
+// Match the HTML preview response in get_artifact_content. The iframe supplies the sandbox.
+const HTML_PREVIEW_CSP =
+  "default-src 'none'; img-src data:; style-src 'unsafe-inline'; " +
+  "script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; " +
+  "frame-ancestors 'none'; sandbox allow-scripts";
+
+export function htmlPreviewSrcDoc(html: string): string {
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}">`;
+  // Only HTML whitespace can precede the doctype. Other text starts the body before the CSP.
+  return html.replace(/^(?:\uFEFF?[ \t\n\f\r]*<!doctype\s+html\b[^>]*>)?/i, `$&${meta}`);
+}
+
 export async function readBlobText(blob: Blob, inline?: string): Promise<string> {
   if (typeof inline === 'string') {
     return inline;

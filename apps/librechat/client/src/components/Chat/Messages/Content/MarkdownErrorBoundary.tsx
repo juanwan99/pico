@@ -4,7 +4,7 @@ import supersub from 'remark-supersub';
 import ReactMarkdown from 'react-markdown';
 import rehypeHighlight from 'rehype-highlight';
 import type { PluggableList } from 'unified';
-import { code, codeNoExecution, a, p, table } from './MarkdownComponents';
+import { code, codeNoExecution, a, p, img, table, markdownUrlTransform } from './MarkdownComponents';
 import { langSubset, remarkApproxTilde } from '~/utils';
 import { CodeBlockProvider } from '~/Providers';
 
@@ -60,6 +60,7 @@ class MarkdownErrorBoundary extends React.Component<
       return (
         <CodeBlockProvider>
           <ReactMarkdown
+            urlTransform={markdownUrlTransform}
             remarkPlugins={[
               remarkApproxTilde,
               /** @ts-ignore */
@@ -73,6 +74,7 @@ class MarkdownErrorBoundary extends React.Component<
                 code: codeExecution ? code : codeNoExecution,
                 a,
                 p,
+                img,
                 table,
               } as {
                 [nodeType: string]: React.ElementType;
