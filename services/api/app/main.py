@@ -25,6 +25,8 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 from starlette.background import BackgroundTask
+from starlette.datastructures import Headers
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 _ROOT = Path(__file__).resolve().parents[3]
 _ORCH = _ROOT / "services" / "orchestrator"
@@ -43,6 +45,7 @@ except ImportError:
 import app.workbench_daily as workbench_daily  # noqa: PLR0402
 from app import chat_mask_route, conversations_route, run_seen, run_service, task_create, usage_page
 from app.auth import (
+    STUDENT_SCOPE,
     Principal,
     issue_test_token,
     payer_for,
@@ -80,7 +83,7 @@ from app.llm_pass_router import router as llm_pass_router
 from app.model_endpoint import router as model_endpoint_router
 from app.my_files import router as my_files_router
 from app.openai_compat import router as openai_compat_router
-from app.rate_limit import ChatRateLimitMiddleware, get_chat_admission
+from app.rate_limit import ChatAdmission, ChatRateLimitMiddleware, _principal, get_chat_admission
 from app.settings import Settings, get_settings
 from app.ws_proxy_router import router as ws_proxy_router
 
@@ -227,6 +230,40 @@ async def _stop_background(_app: FastAPI, owns_background: bool) -> None:
     )
 
 
+class _TicketAdmission:
+    """Gate student tickets before routing, including public and future endpoints."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.chat = CORSMiddleware(
+            ChatRateLimitMiddleware(app),
+            allow_origins=get_settings().cors_origin_list or ["*"],
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+        self.student = ChatRateLimitMiddleware(app)
+        # Same limits, separate counters even for the school's concurrency cap.
+        self.student.admission = ChatAdmission()
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        principal = (
+            _principal(scope, get_settings()) if scope["type"] in ("http", "websocket") else None
+        )
+        if principal is None or STUDENT_SCOPE not in principal.scopes:
+            await self.chat(scope, receive, send)
+        elif scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 4403})
+        elif (
+            scope["method"] == "POST"
+            and scope["path"] == "/v1/chat/completions"
+            and not Headers(scope=scope).get("content-type", "").lower().startswith("multipart/")
+        ):
+            await self.student(scope, receive, send)
+        else:
+            denied = JSONResponse({"detail": "student chat only"}, status_code=403)
+            await denied(scope, receive, send)
+
+
 app = FastAPI(
     title="Pico API",
     version="0.4.0",
@@ -234,15 +271,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-_settings = get_settings()
-app.add_middleware(ChatRateLimitMiddleware)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_settings.cors_origin_list or ["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(_TicketAdmission)
 app.include_router(openai_compat_router)
 app.include_router(edu_files_router)
 app.include_router(edu_kb_ingest_router)

@@ -26,7 +26,7 @@ from sqlalchemy import and_, case, func, or_, select, text, tuple_, union
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.auth import Principal
+from app.auth import STUDENT_PREFIX, Principal
 from app.db import RunRow, TaskRow, UsageEventRow, new_id, session_factory
 
 logger = logging.getLogger(__name__)
@@ -843,7 +843,8 @@ async def owner_usage_today(session: AsyncSession) -> dict[str, Any]:
     start, end = shanghai_day_bounds_utc()
     today = _beijing_day(start)
     q = select(UsageEventRow).where(
-        UsageEventRow.created_at >= start, UsageEventRow.created_at < end
+        ~UsageEventRow.membership_id.startswith(STUDENT_PREFIX),
+        UsageEventRow.created_at >= start, UsageEventRow.created_at < end,
     )
     rows = list(await session.scalars(q))
     groups = _rollup(rows, lambda row: row.kind)
@@ -1349,6 +1350,13 @@ async def school_month_usage(
         ),
         else_=1,
     )
+    # Student Q&A remains in the school export, outside both teacher breakdowns.
+    month_filter = (
+        UsageEventRow.school_id == principal.school_id,
+        ~UsageEventRow.membership_id.startswith(STUDENT_PREFIX),
+        UsageEventRow.created_at >= start,
+        UsageEventRow.created_at < end,
+    )
     q = (
         select(
             UsageEventRow.membership_id,
@@ -1361,11 +1369,7 @@ async def school_month_usage(
             func.sum(UsageEventRow.total_tokens),
             func.sum(case((UsageEventRow.tokens_unknown, 1), else_=0)),
         )
-        .where(
-            UsageEventRow.school_id == principal.school_id,
-            UsageEventRow.created_at >= start,
-            UsageEventRow.created_at < end,
-        )
+        .where(*month_filter)
         .group_by(UsageEventRow.membership_id, bill, UsageEventRow.kind)
         .order_by(UsageEventRow.membership_id, bill, UsageEventRow.kind)
     )
@@ -1387,11 +1391,7 @@ async def school_month_usage(
     entry = func.coalesce(func.json_extract(extra, "$.entry"), "unknown")
     eq = (
         select(entry, func.count(), func.sum(calls), func.sum(UsageEventRow.total_tokens))
-        .where(
-            UsageEventRow.school_id == principal.school_id,
-            UsageEventRow.created_at >= start,
-            UsageEventRow.created_at < end,
-        )
+        .where(*month_filter)
         .group_by(entry)
         .order_by(entry)
     )

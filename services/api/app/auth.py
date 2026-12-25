@@ -31,6 +31,8 @@ SCHOOL_RUN_SCOPE = "ai:school-run"
 # which edu opens with the same ticket, not through Pico.
 STEWARD_PUBLIC_SCOPE = "ai:steward-public"
 STEWARD_PUBLIC_MEMBERSHIP_ID = "steward-public"
+STUDENT_SCOPE = "ai:student"
+STUDENT_PREFIX = "student-"
 # Edu exam marking (transcribe / score / rubric) on its own channel: the chat
 # rate limiter lets it straight through; edu caps its own concurrency per task.
 # Owner 11-01「阅卷不能限速」.
@@ -44,6 +46,7 @@ REGISTERED_SCOPES = frozenset(
         "ai:admin",
         SCHOOL_RUN_SCOPE,
         STEWARD_PUBLIC_SCOPE,
+        STUDENT_SCOPE,
         EXAM_GRADING_SCOPE,
     }
     | FEATURE_SCOPES
@@ -64,7 +67,7 @@ _MEMBER_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 
 def bill_to_from_scopes(scopes: list[str] | None) -> str:
     """Payer tag for usage_events. Token scope only — request body cannot raise to school."""
-    if SCHOOL_RUN_SCOPE in (scopes or []) or STEWARD_PUBLIC_SCOPE in (scopes or []):
+    if {SCHOOL_RUN_SCOPE, STEWARD_PUBLIC_SCOPE, STUDENT_SCOPE}.intersection(scopes or []):
         return BILL_TO_SCHOOL
     return BILL_TO_MEMBER
 
@@ -238,13 +241,16 @@ def _require_entry_and_bill(data: dict[str, Any], scopes: list[str]) -> None:
     """Every ticket names its feature (``entry``) and its bill; the bill must match the scopes.
 
     edu-core#5598: no more inferring the payer from scopes or defaulting to the member.
-    school / grading need ``ai:school-run``; only grading carries ``ai:exam-grading``;
+    Outside student Q&A, school / grading need ``ai:school-run``;
     the patrol (``ai:steward-public``) never bills a member.
     """
     problem = ""
     bill = data.get("bill")
     if not valid_entry(data.get("entry")):
         problem = "entry must be <place>.<source> from edu's AI feature table"
+    elif STUDENT_SCOPE in scopes:
+        if bill != BILL_TO_SCHOOL:
+            problem = "ai:student requires bill school"
     elif bill not in BILL_CLAIMS:
         problem = "bill must be member | school | grading"
     elif (
@@ -282,7 +288,20 @@ def _principal_from_claims(data: dict[str, Any]) -> Principal:
             },
         )
     has_membership = isinstance(membership_id, str) and bool(membership_id.strip())
-    if STEWARD_PUBLIC_SCOPE in scopes:
+    if STUDENT_SCOPE in scopes:
+        student_id = data.get("student_id")
+        if (
+            "membership_id" in data
+            or not isinstance(student_id, str)
+            or not _MEMBER_RE.fullmatch(student_id)
+            or sorted(scopes) != ["ai:run", STUDENT_SCOPE]
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail={"code": "auth.invalid", "message": "invalid student ticket"},
+            )
+        membership_id = STUDENT_PREFIX + student_id
+    elif STEWARD_PUBLIC_SCOPE in scopes:
         # A person's ticket never carries the patrol scope, and the patrol
         # ticket never carries a person (edu verifyPicoStewardPublic agrees).
         if has_membership:
