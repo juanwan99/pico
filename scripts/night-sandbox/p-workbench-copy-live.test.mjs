@@ -36,7 +36,7 @@ test('daily and manual entries use the same drill command', () => {
     ? 'p-workbench-ask-late-live' : 'p-workbench-i18n-live';
   assert.equal(command, daily.find(line => line.startsWith(shell + ' · '))
     .split(' · ')[2].replace(shell, name));
-  assert.ok(read('AGENTS.md').includes(command.replace(' --out /out', '')));
+  assert.ok(read('docs/ACCEPTANCE-DAILY.md').includes(command.replace(' --out /out', '')));
 });
 
 test('copy matches the Chinese locale truth and the old mixed strings are gone', () => {

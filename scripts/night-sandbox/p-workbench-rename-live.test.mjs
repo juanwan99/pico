@@ -35,7 +35,7 @@ test('daily and manual entries use the same drill command, ahead of the long ask
   assert.equal(card, '#1815');
   assert.equal(command, daily.find(line => line.startsWith('p-workbench-ui-live · '))
     .split(' · ')[2].replace('p-workbench-ui-live', name));
-  assert.ok(read('AGENTS.md').includes(command.replace(' --out /out', '')));
+  assert.ok(read('docs/ACCEPTANCE-DAILY.md').includes(command.replace(' --out /out', '')));
 });
 
 test('menu and input labels match the Chinese UI the drill teacher sees', () => {

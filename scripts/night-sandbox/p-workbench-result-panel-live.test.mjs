@@ -25,13 +25,13 @@ function assertResultPanelRegistration(dailyText, agentsText) {
 
 test('手动与每日命令一致，归属 #1683', () => {
   const dailyText = readFileSync(new URL('../acceptance-daily.txt', import.meta.url), 'utf8');
-  const agentsText = readFileSync(new URL('../../AGENTS.md', import.meta.url), 'utf8');
+  const agentsText = readFileSync(new URL('../../docs/ACCEPTANCE-DAILY.md', import.meta.url), 'utf8');
   assertResultPanelRegistration(dailyText, agentsText);
 });
 
 test('登记校验反例：缺失、多登记、归属不符、与手动命令不一致均须 FAIL', () => {
   const dailyText = readFileSync(new URL('../acceptance-daily.txt', import.meta.url), 'utf8');
-  const agentsText = readFileSync(new URL('../../AGENTS.md', import.meta.url), 'utf8');
+  const agentsText = readFileSync(new URL('../../docs/ACCEPTANCE-DAILY.md', import.meta.url), 'utf8');
   const targetLine = dailyText.split('\n').find(line => line.startsWith('p-workbench-result-panel-live · '));
   assert.ok(targetLine);
   const manualCmd = targetLine.split(' · ')[2].replace(' --out /out', '');
