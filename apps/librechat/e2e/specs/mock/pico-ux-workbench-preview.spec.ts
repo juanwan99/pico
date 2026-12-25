@@ -71,7 +71,7 @@ async function checkLinks(page: Page, remote: string[][]) {
     const link = links.nth(i);
     await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
     const [popup] = await Promise.all([page.waitForEvent('popup'), link.click()]);
-    expect(popup.url()).toBe(url);
+    await popup.waitForURL(url);
     expect(remote.splice(0)).toEqual([[url, 'document']]);
     await popup.close();
   }
