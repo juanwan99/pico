@@ -10,7 +10,7 @@ test('daily #1799 and the manual command use the same drill teacher as the workb
   const cmd = daily.find(line => line.startsWith('p-workbench-ui-live · ')).split(' · ')[2]
     .replace('p-workbench-ui-live', name);
   assert.deepEqual(daily.filter(line => line.startsWith(name + ' · ')), [name + ' · #1799 · ' + cmd]);
-  assert.ok(read('AGENTS.md').includes(cmd.replace(' --out /out', '')));
+  assert.ok(read('docs/ACCEPTANCE-DAILY.md').includes(cmd.replace(' --out /out', '')));
 });
 
 // The broken page shows the notices but loses drafts and saves, misreports empty results,

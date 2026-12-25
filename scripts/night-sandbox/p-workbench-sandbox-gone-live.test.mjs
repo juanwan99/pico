@@ -20,7 +20,7 @@ test('每日整跑和手动命令均登记演练校入口，拒绝普通账号',
   const line = manifest.split('\n').find(line => line.startsWith('p-workbench-sandbox-gone-live · #1746 · '));
   assert.ok(line?.endsWith(' --out /out'));
   const command = line.split(' · ')[2].replace(' --out /out', '');
-  assert.ok(readFileSync(new URL('../../AGENTS.md', import.meta.url), 'utf8').includes(command));
+  assert.ok(readFileSync(new URL('../../docs/ACCEPTANCE-DAILY.md', import.meta.url), 'utf8').includes(command));
   const run = spawnSync(process.execPath, [fileURLToPath(entry), '--base-url', base,
     '--edu-login', 'teacher', '--edu-school', 'other'], { encoding: 'utf8', env: {} });
   assert.equal(run.status, 1);

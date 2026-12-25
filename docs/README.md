@@ -50,6 +50,8 @@ FREEZE: docs/TRUTH-FREEZE.md v3.1
 | 0 | **[LAW-NO-SELF-BUILD-THIN-ADAPTER.md](./LAW-NO-SELF-BUILD-THIN-ADAPTER.md)** | 禁止自研 |
 | 0 | **[ADR-CAPABILITY-LOADING.md](./ADR-CAPABILITY-LOADING.md)** | 能力加载纪律（少常驻 · Skill 渐进披露 · 禁自研选工具核）· 不当在飞 |
 | 0 | **[EXPERIENCE.md](./EXPERIENCE.md)** | 经验唯一 · 按域 · 派发点名 ≤3 · 不是产品规格 |
+| — | [ACCEPTANCE-DAILY.md](./ACCEPTANCE-DAILY.md) | 每日整跑登记、手动验收命令与离线反例 |
+| — | [GATES-AND-RELEASE.md](./GATES-AND-RELEASE.md) | 提审与合入、发版退出码、纯文档 PR 与制卡解析回归 |
 | — | [TOOLING-CATALOG.md](./TOOLING-CATALOG.md) | 已归档旧工具表，仅供查阅 · 在用脚本以 `scripts/` 现物和 AGENTS.md 登记为准 |
 | — | **[ADR-OFFICE-DOC-PIPELINE.md](./ADR-OFFICE-DOC-PIPELINE.md)** | 办公文档选型 · **spec 不是天花板**（v1.4 压过 8-26「spec 是真源」）· 不当在飞 |
 | — | [MEMORY-RESET.md](./MEMORY-RESET.md) | 考古错误记忆 · 不当经验真源 |

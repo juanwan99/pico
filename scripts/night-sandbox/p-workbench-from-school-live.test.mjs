@@ -27,7 +27,7 @@ test('daily and manual entries use the same drill command', () => {
   assert.equal(card, '#1983/#1994');
   assert.equal(command, daily.find(line => line.startsWith('p-workbench-ui-live · '))
     .split(' · ')[2].replace('p-workbench-ui-live', name));
-  assert.ok(read('AGENTS.md').includes(command.replace(' --out /out', '')));
+  assert.ok(read('docs/ACCEPTANCE-DAILY.md').includes(command.replace(' --out /out', '')));
 });
 
 test('the attachment line is the one the import writes', () => {
