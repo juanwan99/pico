@@ -483,7 +483,7 @@ def test_run_parallel_isolation_failure_and_workflow_spec(tmp_path: Path, monkey
     assert _run_parallel([{"name": "nobin", "cwd": "dir_a", "steps": [{"name": "s", "cmd": ["__no_such_pico_ci_bin__"]}]}], repo).returncode == 127
 
     yml = (ROOT / ".github/workflows/ci.yml").read_text("utf-8")
-    assert _load_mod(ROOT / "scripts/accept-precheck.py").required_ci_entries(yml) == ({"pico-ux-plus-attach", "pico-ux-composer-type-icon", "pico-ux-visual-chat"}, {"p-workbench-continue-local.mjs"})
+    assert _load_mod(ROOT / "scripts/accept-precheck.py").required_ci_entries(yml) == ({"pico-ux-plus-attach", "pico-ux-composer-type-icon", "pico-ux-visual-chat", "pico-ux-workbench-preview"}, {"p-workbench-continue-local.mjs"})
     lanes = json.loads(re.search(r"run-parallel --spec - <<'PICO_SUITE_EOF'\n(.*?)\n\s*PICO_SUITE_EOF", yml, re.DOTALL).group(1))
     assert len(lanes) == 2
     seen_cwds, cmds = set(), []
@@ -493,5 +493,5 @@ def test_run_parallel_isolation_failure_and_workflow_spec(tmp_path: Path, monkey
         seen_cwds |= lane_cwds
         cmds.extend(s["cmd"] if isinstance(s["cmd"], str) else " ".join(s["cmd"]) for s in lane["steps"])
     joined = "\n".join(cmds)
-    for tok in ("e2e/playwright.config.mock.ts", "--retries=0", "pico-ux-plus-attach", "pico-ux-composer-type-icon", "pico-ux-visual-chat", "src/hooks/Pico/", "src/components/Projects/__tests__/ProjectWorkspace", r"Pico/usePicoTaskLedger\.cancel|picoSandboxSession\.test", "server/routes/pico.test|server/services/picoSteer.test|server/services/picoChatMask.test|server/services/picoTaskConversation.test"):
+    for tok in ("e2e/playwright.config.mock.ts", "--retries=0", "pico-ux-plus-attach", "pico-ux-composer-type-icon", "pico-ux-visual-chat", "pico-ux-workbench-preview", "src/hooks/Pico/", "src/components/Projects/__tests__/ProjectWorkspace", r"Pico/usePicoTaskLedger\.cancel|picoSandboxSession\.test", "server/routes/pico.test|server/services/picoSteer.test|server/services/picoChatMask.test|server/services/picoTaskConversation.test"):
         assert tok in joined, tok
