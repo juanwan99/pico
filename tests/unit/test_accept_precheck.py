@@ -7,6 +7,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/accept-precheck.py"
 CI_BASE = (
     "jobs:\n  product-ui:\n    name: product-ui-librechat-shell\n    steps: []\n"
@@ -44,6 +46,26 @@ def _run(tmp: Path, repo: Path, head: str, prs: list[dict], md: str = "# #1815\n
     (tmp / "tip.json").write_text(tip if isinstance(tip, str) else json.dumps({"ok": True, "git_sha": head} if tip is None else tip), "utf-8")
     env = {k: v for k, v in os.environ.items() if k != "ACCEPT_PRECHECK_DAILY_DIR"} | {"AP_ACCEPT_HEAD": head, "AP_ACCEPT_PRS": str(tmp / "prs.json"), "AP_ACCEPT_CARD_MD": str(tmp / "CARD.md"), "AP_ACCEPT_CARD": f"https://example.test/issues/{card}", "ACCEPT_PRECHECK_GIT_DIR": str(repo), "ACCEPT_PRECHECK_TIP_JSON": str(tmp / "tip.json")} | ({"ACCEPT_PRECHECK_DAILY_DIR": str(ddir)} if ddir is not None else {})
     return subprocess.run([sys.executable, "-I", str(SCRIPT)], capture_output=True, text=True, env=env, check=False)
+
+
+@pytest.mark.parametrize(("gates", "expected"), [
+    (None, "custom-e2e.sh"),
+    ("E2E-EXTRA: bash scripts/new-e2e.sh\n", "new-e2e.sh"),
+    ("", None),
+])
+def test_precheck_reads_gates_at_accept_head(tmp_path: Path, gates: str | None, expected: str | None) -> None:
+    repo = tmp_path / "repo"
+    subprocess.check_call(["git", "init", "-q", "-b", "main", str(repo)])
+    files = {"AGENTS.md": AGENTS}
+    if gates is not None:
+        files[".ap-gates"] = gates
+    head = _commit(repo, files, "accepted")
+    tip = _commit(repo, {".ap-gates": "E2E-EXTRA: bash scripts/later.sh\n", "AGENTS.md": "index\n"}, "later")
+    prs = [_pr(1, head, "2026-12-20T08:00:00Z")]
+    result = _run(tmp_path, repo, head, prs, _md(1815, "E2E: E2E-EXTRA"), tip={"ok": True, "git_sha": tip})
+    assert result.returncode == (1 if expected else 0), result.stdout + result.stderr
+    if expected:
+        assert f"非冒烟 E2E {expected} 缺合入后通过证据" in result.stdout
 
 
 def test_precheck_matrix_and_review_regressions(tmp_path: Path) -> None:

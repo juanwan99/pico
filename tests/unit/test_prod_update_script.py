@@ -1301,7 +1301,7 @@ def _ship_runtime(tmp_path: Path) -> Path:
 
 def _run_ship(production: Path, bin_dir: Path) -> subprocess.CompletedProcess[str]:
     ship = next(
-        line for line in (ROOT / "AGENTS.md").read_text().splitlines() if line.startswith("SHIP:")
+        line for line in (ROOT / ".ap-gates").read_text().splitlines() if line.startswith("SHIP:")
     )
     return _run_deploy(production, "", bin_dir, [BASH, "-c", ship.removeprefix("SHIP:")])
 

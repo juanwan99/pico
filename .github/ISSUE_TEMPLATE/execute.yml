@@ -25,7 +25,7 @@ body:
     id: acceptance
     attributes:
       label: 验收
-      description: 逐条可核对，含反例（全量、多人、定稿后再改、空状态、换角色）。命中 AGENTS.md 的 E2E-PATHS 时写明 E2E 命令。
+      description: 逐条可核对，含反例（全量、多人、定稿后再改、空状态、换角色）。命中 .ap-gates 的 E2E-PATHS 时写明 E2E 命令。
       placeholder: |
         - [ ] 正例：
         - [ ] 反例：
