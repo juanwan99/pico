@@ -33,6 +33,7 @@ from pico_orchestrator.tools_builtin import build_default_gateway, openai_tool_s
 from pico_orchestrator.usage_hook import (
     bind_usage_context,
     entry_of,
+    field_id_of,
     is_search_tool,
     reset_usage_context,
 )
@@ -558,6 +559,7 @@ async def run_pi_agent(
                     bill_to=getattr(principal, "bill_to", None),
                     scopes=getattr(principal, "scopes", None),
                     entry=entry_of(principal),
+                    field_id=field_id_of(principal),
                 )
                 try:
                     result = await gateway.invoke(principal, name, arguments)

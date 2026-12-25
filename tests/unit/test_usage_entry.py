@@ -155,3 +155,24 @@ async def test_rollups_by_entry(usage_db) -> None:
     assert by["sidebar.propose"]["event_count"] == 2
     assert by["sidebar.propose"]["total_tokens"] == 10
     assert by["exam.grading"]["event_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_use_entry_of_resets_field_id_on_switch() -> None:
+    from pico_orchestrator.usage_hook import current_usage_field_id
+
+    fid = "550e8400-e29b-41d4-a716-446655440000"
+
+    async def switch() -> tuple[str | None, str | None]:
+        use_entry_of(
+            SimpleNamespace(
+                bill_to="school",
+                raw={"entry": "sidebar.propose", "field_id": fid},
+            )
+        )
+        first = current_usage_field_id()
+        use_entry_of(SimpleNamespace(raw={"entry": "sidebar.propose"}))
+        second = current_usage_field_id()
+        return first, second
+
+    assert await asyncio.create_task(switch()) == (fid, None)
