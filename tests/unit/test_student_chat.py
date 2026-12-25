@@ -168,6 +168,52 @@ async def test_student_chat_and_teacher_totals(api, monkeypatch):
     assert await teacher_totals() == before
 
 
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({}, id="force-agent-off"),
+        pytest.param(
+            {"web_search": False, "allowed_tools": [], "reasoning_effort": "none"},
+            id="tools-off",
+        ),
+    ],
+)
+async def test_pico_json_request(api, options):
+    # picoJson sends forceAgent: false through picoChatCompletions.
+    messages = [{"role": "system", "content": "请用 JSON 回答。"}, ASK]
+    response = await api.ask(
+        model="deepseek-flash",
+        messages=messages,
+        stream=False,
+        force_agent=False,
+        **options,
+    )
+    assert response.status_code == 200, response.text
+    (call,) = api.calls
+    assert call["messages"] == messages
+    assert not call.get("tools") and not call["stream"]
+    assert "force_agent" not in call and "web_search" not in call
+    assert response.json()["choices"][0]["message"]["content"] == ANSWER
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(r'{"answer":"面积是 \pi r^2"}', id="latex"),
+        pytest.param('```json\n' + r'{"answer":"\sqrt{2}"}' + '\n```', id="fenced-latex"),
+        pytest.param(f"```\n[{ANSWER}]\n```", id="fenced-array"),
+    ],
+)
+async def test_student_answer_for_edu_parser(api, answer):
+    api.answer = answer
+    response = await api.ask()
+    assert response.status_code == 200, response.text
+    assert response.json()["choices"][0]["message"]["content"] == answer
+    (row,) = await events()
+    assert "status" not in row["extra"]
+    assert {k: row[k] for k in USAGE} == response.json()["usage"] == USAGE
+
+
 @pytest.mark.parametrize("model", ["pico-fast", "grok-4.6", "pico-ocr"])
 async def test_wrong_model_never_sent(api, model):
     assert (await api.ask(model=model)).status_code == 422
@@ -175,7 +221,7 @@ async def test_wrong_model_never_sent(api, model):
 
 
 @pytest.mark.parametrize(
-    "failure", ["no-key", "connect", "timeout", "queue", 500, 429, "empty", "bad-json"]
+    "failure", ["no-key", "connect", "timeout", "queue", 500, 429, "empty", "bad-json", "text"]
 )
 async def test_unavailable_or_busy(api, failure, monkeypatch):
     api.usage = None
@@ -191,8 +237,8 @@ async def test_unavailable_or_busy(api, failure, monkeypatch):
         api.status = (
             httpx.ConnectError("offline") if failure == "connect" else httpx.ReadTimeout("slow")
         )
-    elif failure in ("empty", "bad-json"):
-        api.answer = " " if failure == "empty" else '{"answer":'
+    elif failure in ("empty", "bad-json", "text"):
+        api.answer = {"empty": " ", "bad-json": '{"answer":', "text": "暂时无法回答"}[failure]
         api.usage = USAGE
     else:
         api.status = failure
@@ -254,10 +300,18 @@ async def test_only_chat_route_open(api):
         {"stream": True},
         {"pico_plan": True},
         {"metadata": {"pico_plan": True}},
+        {"force_agent": True},
+        {"web_search": True},
         {"functions": [{"name": "search"}]},
+        {"function_call": {"name": "search"}},
+        {"tool_choice": "required"},
+        {"tool_calls": [{"id": "t"}]},
         {"tools": [{"type": "function"}]},
         {"allowed_tools": ["web_search"]},
         {"files": ["f"]},
+        {"file_ids": ["f"]},
+        {"attachments": ["f"]},
+        {"image_urls": ["a"]},
         {"messages": [{**ASK, "attachments": ["f"]}]},
         {"messages": [{**ASK, "files": ["f"]}]},
         {"messages": [{**ASK, "image_urls": ["a"]}]},

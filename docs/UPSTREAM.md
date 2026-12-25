@@ -58,10 +58,13 @@ Pico 发给 New API 的每一个请求都走 `services/orchestrator/pico_orchest
 学校后端用 `scopes: ["ai:run", "ai:student"]` 的票调 `POST /v1/chat/completions`。
 票上带 `school_id`、`student_id`、`entry` 和 `bill: "school"`，不带 `membership_id`。
 请求头用 `X-Pico-Output: json_only_no_files`，只发文本消息，关闭流式，不带工具和文件。
+共用发送函数可以带 `force_agent: false`。
 `model` 可省略，指定时只接受 `deepseek-flash`。每次提问独立调用，不回放、不合并。
 
 学生与老师共用聊天限流配置，分开计数。学生走 `DEEPSEEK_BASE_URL` 指向的 New API，
-只用学生令牌，不换模型。限流或排队满返回 429。缺令牌、上游故障、超时、缺实际用量或无有效 JSON
+只用学生令牌，不换模型。Pico 只检查回复是否有 JSON 对象或数组的外层括号，保留原文，
+由学校后端的 `parsePicoJsonObject` 处理代码块和公式转义。
+限流或排队满返回 429。缺令牌、上游故障、超时、缺实际用量、回复为空或缺少外层括号时
 返回 503，`error.code` 为 `student_unavailable`。有实际用量时，成功和失败都在响应顶层带
 `usage`，账本按 `student-<student_id>` 记到学校，随 export 导出，老师统计不计入。
 

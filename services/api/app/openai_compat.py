@@ -1886,12 +1886,16 @@ async def chat_steer(
 
 
 def _student_text_only(body: ChatCompletionRequest, raw: dict) -> bool:
-    # Pydantic drops extra fields such as top-level files and assistant tool_calls.
+    # Pydantic drops extra fields. Check tool/file inputs without rejecting
+    # unrelated options sent by edu's shared chat client.
+    tool_fields = ("functions", "function_call", "tool_choice", "tool_calls", "web_search")
+    file_fields = ("files", "file_ids", "attachments", "image_urls")
     if (
         body.stream
         or body.tools
         or body.allowed_tools
-        or raw.keys() - ChatCompletionRequest.model_fields.keys()
+        or raw.get("force_agent")
+        or any(raw.get(key) for key in tool_fields + file_fields)
         or not body.messages
         or body.messages[-1].role != "user"
     ):
@@ -1920,6 +1924,8 @@ def _student_failure(status: int, usage: dict | None = None) -> JSONResponse:
 async def _student_chat(
     body: ChatCompletionRequest, principal: Principal, settings: Settings
 ) -> dict | JSONResponse:
+    import re
+
     from app.usage_ledger import record_usage_event
 
     if body.model is not None and body.model != STUDENT_MODEL:
@@ -1960,7 +1966,12 @@ async def _student_chat(
                 parsed
                 and not parsed.get("estimated")
                 and isinstance(text, str)
-                and isinstance(json.loads(text), (dict, list))
+                # edu's parsePicoJsonObject handles fences and unescaped LaTeX.
+                and re.fullmatch(
+                    r"(?:```(?:json)?\s*)?(?:\{.*\}|\[.*\])(?:\s*```)?",
+                    text.strip(),
+                    re.IGNORECASE | re.DOTALL,
+                )
             ):
                 status = 200
     except upstream.UpstreamBusy as exc:
