@@ -26,7 +26,12 @@ from pico_orchestrator.pi_runtime import _WRITE_TOOLS
 from pico_orchestrator.sandbox_session_event import SANDBOX_BROWSER_TOOLS
 from pico_orchestrator.true_pi import runner
 from pico_orchestrator.true_pi.config import ALLOWED_GATEWAY_TOOLS
-from pico_orchestrator.usage_hook import bind_usage_context, entry_of, reset_usage_context
+from pico_orchestrator.usage_hook import (
+    bind_usage_context,
+    entry_of,
+    field_id_of,
+    reset_usage_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +388,7 @@ class ToolServer:
             scopes=getattr(self.principal, "scopes", None),
             emit=self.emit,
             entry=entry_of(self.principal),
+            field_id=field_id_of(self.principal),
             tool_results=self.trusted_results,
         )
         try:

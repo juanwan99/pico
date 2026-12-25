@@ -15,6 +15,7 @@ from typing import Any
 
 from pico_orchestrator import upstream
 from pico_orchestrator.grading_models import LANE_TAG, current_grading_school
+from pico_orchestrator.usage_hook import current_usage_field_id, valid_field_id
 from pico_orchestrator.usage_parse import (
     add_usage,
     billed_model_id,
@@ -357,6 +358,10 @@ def _resolve_entry() -> str:
     return current_usage_entry()
 
 
+def _resolve_field_id() -> str | None:
+    return current_usage_field_id()
+
+
 async def record_usage_event(
     *,
     school_id: str,
@@ -375,6 +380,7 @@ async def record_usage_event(
     idempotency_key: str | None = None,
     bill_to: str | None = None,
     entry: str | None = None,
+    field_id: str | None = None,
 ) -> UsageEventRow | None:
     """Persist one usage row. Never raises to the caller (Run path stays up)."""
     try:
@@ -395,6 +401,7 @@ async def record_usage_event(
             idempotency_key=idempotency_key,
             bill_to=bill_to,
             entry=entry,
+            field_id=field_id,
         )
     except Exception:
         logger.exception("usage_events write failed; run path continues")
@@ -419,6 +426,7 @@ async def _record_usage_event_inner(
     idempotency_key: str | None,
     bill_to: str | None = None,
     entry: str | None = None,
+    field_id: str | None = None,
 ) -> UsageEventRow | None:
     kind_n = (kind or "").strip().lower()
     if kind_n not in USAGE_KINDS:
@@ -435,6 +443,12 @@ async def _record_usage_event_inner(
     extra_clean["bill_to"] = _resolve_bill_to(bill_to)
     # edu-core#5288: entry comes from the ticket (or tool bind), never from the caller's extra.
     extra_clean["entry"] = entry or _resolve_entry()
+    # edu-core#12144: department field_id comes from the school ticket / bind, never caller extra.
+    extra_clean.pop("field_id", None)
+    if extra_clean["bill_to"] == "school":
+        resolved_field_id = valid_field_id(field_id) or _resolve_field_id()
+        if resolved_field_id:
+            extra_clean["field_id"] = resolved_field_id
     model_n = (model or "").strip() or None
     if is_ui_lane(model_n):
         extra_clean.setdefault("ui_model", model_n)

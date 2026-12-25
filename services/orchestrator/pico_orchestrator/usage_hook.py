@@ -50,10 +50,19 @@ ENTRY_WORKBENCH_PROXY = "workbench.web"
 ENTRY_WORKBENCH_AUTOMATION = "workbench.automation"
 _ENTRY_RE = re.compile(r"^(workbench|sidebar|brain|exam)\.[a-z0-9][a-z0-9-]{0,39}$")
 _ENTRY: ContextVar[str | None] = ContextVar("pico_usage_entry", default=None)
+# edu-core#12144: optional department field_id on school/grading tickets.
+_FIELD_ID_RE = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+)
+_FIELD_ID: ContextVar[str | None] = ContextVar("pico_usage_field_id", default=None)
 
 
 def valid_entry(raw: Any) -> str | None:
     return raw if isinstance(raw, str) and _ENTRY_RE.fullmatch(raw) else None
+
+
+def valid_field_id(raw: Any) -> str | None:
+    return raw if isinstance(raw, str) and _FIELD_ID_RE.fullmatch(raw) else None
 
 
 def entry_of(principal: Any) -> str:
@@ -66,9 +75,18 @@ def entry_of(principal: Any) -> str:
     return valid_entry(raw.get("entry")) or ENTRY_UNKNOWN
 
 
+def field_id_of(principal: Any) -> str | None:
+    """Department field_id of a school-billed principal, else None."""
+    if getattr(principal, "bill_to", None) != "school":
+        return None
+    raw = getattr(principal, "raw", None) or {}
+    return valid_field_id(raw.get("field_id"))
+
+
 def use_entry_of(principal: Any) -> Any:
-    """Tag this request / task's usage rows with the principal's entry. Returns the principal."""
+    """Tag this request / task's usage rows with the principal's entry & field_id. Returns the principal."""
     _ENTRY.set(entry_of(principal))
+    _FIELD_ID.set(field_id_of(principal))
     return principal
 
 
@@ -78,6 +96,17 @@ def current_usage_entry() -> str:
     if bind is not None and bind.entry:
         return bind.entry
     return _ENTRY.get() or ENTRY_UNKNOWN
+
+
+def current_usage_field_id() -> str | None:
+    """Department field_id for a usage row: tool bind first, then the request's principal."""
+    bind = _BIND.get()
+    if bind is not None:
+        if bind.bill_to != "school":
+            return None
+        if bind.field_id:
+            return bind.field_id
+    return _FIELD_ID.get()
 
 
 def bill_to_from_scopes(scopes: Any) -> str:
@@ -100,6 +129,7 @@ class UsageBind:
     bill_to: str = "member"
     emit: Any = None
     entry: str | None = None
+    field_id: str | None = None
     tool_results: list[tuple[str, dict[str, Any]]] | None = None
 
 
@@ -118,6 +148,7 @@ def bind_usage_context(
     scopes: Any = None,
     emit: Any = None,
     entry: str | None = None,
+    field_id: str | None = None,
     tool_results: list[tuple[str, dict[str, Any]]] | None = None,
 ) -> object:
     """Set request-scoped identity for search/fetch emits. Returns a token to reset."""
@@ -135,6 +166,7 @@ def bind_usage_context(
             bill_to=payer,
             emit=emit,
             entry=valid_entry(entry) or _ENTRY.get(),
+            field_id=(valid_field_id(field_id) or _FIELD_ID.get()) if payer == "school" else None,
             tool_results=tool_results,
         )
     )

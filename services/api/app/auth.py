@@ -18,7 +18,7 @@ from pico_orchestrator.features import (
     allowance_tokens,
     feature_enabled,
 )
-from pico_orchestrator.usage_hook import use_entry_of, valid_entry
+from pico_orchestrator.usage_hook import use_entry_of, valid_entry, valid_field_id
 
 from app.settings import Settings, get_settings
 
@@ -124,6 +124,7 @@ def issue_test_token(
     settings: Settings | None = None,
     entry: str = "sidebar.test",
     bill: str | None = None,
+    field_id: str | None = None,
 ) -> str:
     """Phase 1 test issuer — same claim shape as edu Phase 3 issuer (entry + bill, #5598)."""
     s = settings or get_settings()
@@ -148,6 +149,8 @@ def issue_test_token(
         "entry": entry,
         "bill": bill,
     }
+    if field_id is not None:
+        payload["field_id"] = field_id
     return jwt.encode(payload, s.pico_jwt_secret, algorithm="HS256")
 
 
@@ -259,6 +262,13 @@ def _require_entry_and_bill(data: dict[str, Any], scopes: list[str]) -> None:
         or (STEWARD_PUBLIC_SCOPE in scopes and bill == "member")
     ):
         problem = f"bill {bill} does not match scopes"
+    if not problem:
+        field_id = data.get("field_id")
+        if field_id is not None:
+            if bill not in ("school", "grading"):
+                problem = "field_id is only allowed on school or grading bills"
+            elif not valid_field_id(field_id):
+                problem = "field_id must be a lowercase UUID"
     if problem:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
