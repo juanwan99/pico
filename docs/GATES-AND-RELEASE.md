@@ -9,11 +9,13 @@
 
 ## 发版与退出码
 
-指定版本运行 `PICO_DEPLOY_SHA=<40位> bash /opt/pico/scripts/prod-update.sh`。用 `curl -fsS https://pico.aivia.asia/api/pico/tip` 核对版本。
+指定版本运行 `PICO_DEPLOY_SHA=<40位> bash /opt/pico/scripts/prod-update.sh`。传入主干旧 SHA 会回滚到该版本。用 `curl -fsS https://pico.aivia.asia/api/pico/tip` 核对版本。
 
 失败非零退出：`scripts/prod-update.sh` 与 `scripts/prod-update.impl.sh` 均开启 `set -euo pipefail`；发版锁等待 1800 秒超时（exit 5）、参数/SHA 异常（exit 2/3）、镜像/运行前提异常（exit 13/15）、健康检查/监听/UI/冒烟失败（exit 4/5/6/7/8/16）均非零退出。`ssh` 原样传回远端命令的非零退出码，`ap-land` 会停在 `ship` 且不起验收。
 
-## 纯文档 PR（常规发版路径）
+## 纯文档 PR
+
+合入后由 `AGENTS.md` 的 `SHIP:` 用 `--latest` 发版。仅改 `docs/` 且通过非镜像快速路径检查时，脚本更新发版凭据并跑冒烟，无需重启。下段只适用于走常规蓝绿切换的情况。
 
 纯文档 PR 现状：合了就部，docs 也部。上述命令部署 `origin/main`，`prod-update.impl.sh` 要求 `/health` 与 `/api/pico/tip` 的 `git_sha` 与该 SHA 严格一致（`PICO_SMOKE_EXPECT_SHA`）；现行脚本会走蓝绿无停机切换刷新 `pico-api` 服务，包含 `edu-accept-lock` 排队与等待 `inflight_runs` 排空（超时按现行脚本继续切换）。按 agent-policy#492，暂不做纯文档跳过重启，不另造发版机制。
 
