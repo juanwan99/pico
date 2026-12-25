@@ -37,11 +37,4 @@
 
 ## E2E 过门登记
 
-[过门与发版](docs/GATES-AND-RELEASE.md) · 命中路径附 `E2E: <命令> → <结果> @<环境>`。ap-check 机读，每条独占一行。
-
-E2E-PATHS: services/api/app/ services/orchestrator/ services/true_pi_bridge/ scripts/prod-update.sh scripts/prod-update.impl.sh scripts/e2e-smoke.sh scripts/apply-gateway-nginx.sh docker-compose.host.yml Dockerfile.pico-api.true-pi Dockerfile.pico-api librechat.yaml .github/workflows/
-E2E-SMOKE: bash scripts/e2e-smoke.sh --prod
-PR-CHECK: { [ -d .venv ] || python3.12 -m venv .venv; } && . .venv/bin/activate && pip install -q -r requirements-dev.txt && ruff check services tests scripts && python scripts/catch_guard.py "$AP_PR_BASE"
-PR-CHECK: . .venv/bin/activate && t=$( { grep -E '^tests/unit/test_[A-Za-z0-9_]+\.py$' "$AP_PR_FILES"; sed -E '/\.md$/d; s#.*/##; s/\..*$//; s/-/_/g; /^(__init__|index|main|package)?$/d; s#.*#tests/unit/test_&*.py#' "$AP_PR_FILES"; } | while read -r p; do ls $p 2>/dev/null || :; done | sort -u) && if [ -n "$t" ]; then pytest -q -n 4 --dist loadfile $t; else echo '单测：没有改到的，也没有同名的（交给 CI）'; fi
-ACCEPT-PRECHECK: main=$(git ls-remote origin refs/heads/main | cut -f1) && git fetch -q --no-write-fetch-head origin "$main" "$AP_ACCEPT_HEAD" && git show "$main:scripts/accept-precheck.py" | python3 -I -
-SHIP: bootstrap=$(gh api 'repos/juanwan99/pico/contents/scripts/prod-update.sh?ref=main' -H 'Accept: application/vnd.github.raw') && printf '%s\n' "$bootstrap" | ssh -S none -o ServerAliveInterval=30 -o ServerAliveCountMax=6 ecs 'bash -s -- --latest'
+机读配置见 [`.ap-gates`](.ap-gates)，流程见[过门与发版](docs/GATES-AND-RELEASE.md)。命中路径附 `E2E: <命令> → <结果> @<环境>`。

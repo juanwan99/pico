@@ -134,8 +134,8 @@ def daily_ok(repo: str, ddir: str | None, name: str, oid: str) -> bool:
     return False
 
 
-def non_smoke_e2e(agents: str, body: str) -> list[str]:
-    reg = {k: os.path.basename(m.group(0)) for k, cmd in re.findall(r"(?m)^(E2E-[A-Z0-9_-]+):[ \t]*(.+)$", agents) if k not in {"E2E-PATHS", "E2E-SMOKE"} and (m := SCRIPT_RE.search(cmd))}
+def non_smoke_e2e(gates: str, body: str) -> list[str]:
+    reg = {k: os.path.basename(m.group(0)) for k, cmd in re.findall(r"(?m)^(E2E-[A-Z0-9_-]+):[ \t]*(.+)$", gates) if k not in {"E2E-PATHS", "E2E-SMOKE"} and (m := SCRIPT_RE.search(cmd))}
     e2e_re, depth, want = re.compile(r"^\s*(?:[-*]\s+)?(?:\*\*)?E2E\b[^:：\n]{0,20}[:：]"), None, []
     for line in body.splitlines():
         if h := re.match(r"(#{1,6})\s", line):
@@ -309,7 +309,10 @@ def run_precheck() -> int:
         for name, (cut, oid, sc) in sorted(targets.items()):
             p = comment_ok(cmts, cut, (name, sc)) or daily_ok(repo, ddir, name, oid)
             (ok if p else miss).append(f"浏览器检查 {name} {'已登记且有合入后通过证据' if p else '缺合入后现网通过证据'}")
-    for sc in non_smoke_e2e(git_show(repo, head, "AGENTS.md", required=True) or "", body):
+    gates = git_show(repo, head, ".ap-gates")
+    if gates is None:
+        gates = git_show(repo, head, "AGENTS.md", required=True) or ""
+    for sc in non_smoke_e2e(gates, body):
         (ok if (p := comment_ok(cmts, latest, (sc,), e2e=True)) else miss).append(f"非冒烟 E2E {sc} {'有合入后通过证据' if p else '缺合入后通过证据'}")
     print("\n".join([*(f"  ✓ {x}" for x in ok), *(f"  ✗ {x}" for x in miss)]))
     return (print(f"自检未过（缺 {len(miss)} 项）：{'；'.join(miss)}") or 1) if miss else (print("自检通过：仅允许进入独立验收，不签 PASS") or 0)
