@@ -87,6 +87,7 @@ def test_production_allows_deepseek_flash_brain_and_ocr_lane() -> None:
     _assert_model_allowed("openAI/deepseek-flash", settings)
     _assert_model_allowed("pico-ocr", settings)
     _assert_model_allowed("pico-ocr-verify", settings)
+    _assert_model_allowed("pico-rubric", settings)
     with pytest.raises(HTTPException):
         _assert_model_allowed("gemini-3.8-flash", settings)
     with pytest.raises(HTTPException):

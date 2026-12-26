@@ -71,8 +71,8 @@ class RateCard:
             # A lane name or no name: price the lane's real backend (#1173).
             backend = _lane_backend(want_model)
             hit = self.find(kind=kind, model=backend, channel_id=channel_id) if backend else None
-            if want_model.lower() == "pico-ocr-verify":
-                # pico#1502: never mask an unpriced verify backend behind the legacy gpt-5.6-sol tag.
+            if want_model.lower() in {"pico-ocr-verify", "pico-rubric"}:
+                # Marking lanes must fail closed when their resolved backend is unpriced.
                 return hit
             return hit or self.find(kind=kind, model=_LEGACY_LANE_MODEL, channel_id=channel_id)
         if want_id:
@@ -97,7 +97,10 @@ class RateCard:
 
 _CARD: RateCard | None = None
 _LANES = frozenset(
-    {"pico-fast", "pico-deep", "pico-ocr", "pico-ocr-verify", "pico-agent", "pico"}
+    {
+        "pico-fast", "pico-deep", "pico-ocr", "pico-ocr-verify", "pico-rubric",
+        "pico-agent", "pico",
+    }
 )
 # What a lane priced as before the brain moved to Gemini; last resort only.
 _LEGACY_LANE_MODEL = "gpt-5.6-sol"
@@ -107,9 +110,11 @@ def _lane_backend(lane: str) -> str | None:
     from pico_orchestrator.provider import (
         OCR_LANE,
         OCR_VERIFY_LANE,
+        RUBRIC_LANE,
         ocr_backend_model,
         ocr_verify_backend_model,
         product_backend_model,
+        rubric_backend_model,
     )
 
     low = lane.lower()
@@ -117,6 +122,8 @@ def _lane_backend(lane: str) -> str | None:
         return ocr_backend_model() or None
     if low == OCR_VERIFY_LANE:
         return ocr_verify_backend_model() or None
+    if low == RUBRIC_LANE:
+        return rubric_backend_model() or None
     return product_backend_model(deep=low == "pico-deep") or None
 
 

@@ -6,14 +6,15 @@ Owner 11-02「阅卷需要单列，至于用哪个模型 我需要灵活可方�
 - the relay key is ``PICO_GRADING_API_KEY`` (New API token ``pico-grading``,
   group ``grading``: which channels answer marking is set there, not here);
   unset = the chat key, as before;
-- ``pico-ocr`` (handwriting transcription) → the ``ocr`` model, ``pico-ocr-verify``
-  (formula secondary check, pico#1502) → the ``verify`` model, every other lane
+- ``pico-ocr`` (handwriting transcription) → the ``ocr`` model,
+  ``pico-ocr-verify`` (formula secondary check, pico#1502) → the ``verify`` model,
+  ``pico-rubric`` (rubric generation) → the ``rubric`` model, every other lane
   (scoring) → the ``score`` model, from ``data/grading-models.json``::
 
-      {"default": {"ocr": "gemini-3.8-flash", "score": "deepseek-flash", "verify": "gpt-6.2-sol"},
+      {"default": {"ocr": "gemini-3.8-flash", "score": "deepseek-flash", "verify": "gpt-6.2-sol", "rubric": "gemini-3.8-flash"},
        "schools": {"<school_id>": {"score": "gemini-3.8-flash"}}}
 
-  Missing file / key = today's models (``PICO_OCR_MODEL`` / the brain). The file
+  Missing file / key = today's models (``PICO_RUBRIC_MODEL`` / ``PICO_OCR_MODEL`` / the brain). The file
   is re-read when it changes: switching needs no restart
   (``scripts/grading-model.py`` writes it after a preflight).
 """
@@ -117,7 +118,7 @@ def _pick(data: dict, school_id: str | None, role: str) -> str:
 
 
 def grading_model(role: str, school_id: str | None = None) -> str:
-    """``role`` = ``ocr`` | ``score`` | ``verify``; "" = no override (today's model)."""
+    """Return an override for ``ocr`` | ``score`` | ``verify`` | ``rubric``."""
     return _pick(load_config(), school_id, role)
 
 

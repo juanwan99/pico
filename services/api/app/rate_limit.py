@@ -133,7 +133,8 @@ def parse_chat_caps_json(raw: str) -> dict[str, dict[str, int]]:
 # 400-sheet batch neither waits on the chat cap nor eats a teacher's chat slots.
 OCR_LANE = "pico-ocr"
 OCR_VERIFY_LANE = "pico-ocr-verify"
-OCR_LANES = frozenset({OCR_LANE, OCR_VERIFY_LANE})
+RUBRIC_LANE = "pico-rubric"
+OCR_LANES = frozenset({OCR_LANE, OCR_VERIFY_LANE, RUBRIC_LANE})
 OCR_KEY_SUFFIX = ":" + OCR_LANE
 
 

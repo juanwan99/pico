@@ -3,7 +3,8 @@
 
 Owner 11-02「阅卷需要单列，至于用哪个模型 我需要灵活可方便切换」. Marking tickets
 (``ai:exam-grading``) read ``data/grading-models.json`` inside pico-api on each call:
-``ocr`` = handwriting transcription (lane ``pico-ocr``), ``score`` = scoring.
+``ocr`` = handwriting transcription (lane ``pico-ocr``), ``score`` = scoring,
+``rubric`` = rubric generation (lane ``pico-rubric``).
 Marking scores once (owner 11-05「不搞双评」): the old ``score2`` key is ignored and
 dropped on the next write.
 
@@ -45,7 +46,7 @@ API = os.environ.get("PICO_GRADING_API_CONTAINER", "")
 CONFIG = "/app/data/grading-models.json"
 LOCK = Path("/tmp/pico-grading-models.lock")
 TRAIL = Path.home() / "pico-env-changes.log"
-ROLES = ("ocr", "score", "verify")
+ROLES = ("ocr", "score", "verify", "rubric")
 
 
 def _brain_switch():
@@ -108,6 +109,7 @@ def env_defaults(env: dict[str, str]) -> dict[str, str]:
         "ocr": env.get("PICO_OCR_MODEL", ""),
         "score": env.get("DEEPSEEK_MODEL", ""),
         "verify": env.get("PICO_OCR_VERIFY_MODEL") or env.get("DEEPSEEK_MODEL", ""),
+        "rubric": env.get("PICO_RUBRIC_MODEL") or env.get("PICO_OCR_MODEL", "") or env.get("DEEPSEEK_MODEL", ""),
     }
 
 
@@ -116,10 +118,15 @@ def effective(data: dict, school: str | None, env: dict[str, str]) -> dict[str, 
     layers = [data.get("default") or {}]
     if school:
         layers.append((data.get("schools") or {}).get(school) or {})
+    rubric_configured = False
     for layer in layers:
         for role in ROLES:
             if str(layer.get(role) or "").strip():
                 base[role] = str(layer[role]).strip()
+                if role == "rubric":
+                    rubric_configured = True
+    if school and not rubric_configured:
+        base["rubric"] = base["ocr"] or base["score"]
     return base
 
 
@@ -216,7 +223,7 @@ def preflight(base: str, key: str, changes: dict[str, str], long_only: frozenset
             ok = False
             continue
         row = {"image": _probe_model(role, base, key, model, bs.image_content(bs.IMAGE_ASK), bs.IMAGE_WANT)}
-        if role == "score":
+        if role in {"score", "rubric"}:
             row["text"] = _probe_model(role, base, key, model, bs.TEXT_ASK, bs.TEXT_WANT)
         print(json.dumps({"preflight": role, "model": model, **row}, ensure_ascii=False), flush=True)
         if not all(r["ok"] for r in row.values()):
@@ -278,6 +285,7 @@ def main() -> int:
             p.add_argument("--ocr", default="", help="handwriting transcription model")
             p.add_argument("--score", default="", help="scoring model")
             p.add_argument("--verify", default="", help="formula secondary verification model")
+            p.add_argument("--rubric", default="", help="rubric generation model")
             p.add_argument("--dry-run", action="store_true", help="preflight only, write nothing")
         p.add_argument("--card", required=True)
         p.add_argument("--why", required=True)
@@ -299,7 +307,7 @@ def main() -> int:
     else:
         changes = {r: getattr(args, r).strip() for r in ROLES if getattr(args, r).strip()}
         if not changes:
-            print("set 要 --ocr / --score / --verify")
+            print("set 要 --ocr / --score / --verify / --rubric")
             return 2
         base, key = env.get("DEEPSEEK_BASE_URL", ""), env.get("PICO_GRADING_API_KEY", "")
         if not base or not key:

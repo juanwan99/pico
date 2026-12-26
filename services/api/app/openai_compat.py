@@ -403,8 +403,8 @@ def _assert_model_allowed(model: str, settings: Settings) -> None:
         return
     if product_surface.intersection(allowed) and normalized in deepseek_aliases:
         return
-    # pico-ocr / pico-ocr-verify: handwriting transcription & formula verify lanes, edu exam marking only (edu-core#3522, pico#1502).
-    if normalized in {"pico-fast", "pico-deep", "pico-ocr", "pico-ocr-verify"} and {
+    # Exam marking lanes: handwriting, formula verification, and rubric generation.
+    if normalized in {"pico-fast", "pico-deep", "pico-ocr", "pico-ocr-verify", "pico-rubric"} and {
         "pico-fast",
         "pico-deep",
     }.intersection(allowed):
@@ -2468,12 +2468,12 @@ async def chat_completions(
     )
     if native_files and not json_only:
         use_direct = False
-    # pico#1502: grading ticket asking for pico-ocr-verify always runs direct, even without X-Pico-Output.
-    verify_direct = (
+    # Exam grading lanes always run direct, even without X-Pico-Output.
+    grading_direct = (
         EXAM_GRADING_SCOPE in principal.scopes
-        and _normalized_model(model).lower() == "pico-ocr-verify"
+        and _normalized_model(model).lower() in {"pico-ocr-verify", "pico-rubric"}
     )
-    if verify_direct:
+    if grading_direct:
         use_direct = True
     mark_turn_writers(
         _turn_has_tools(
@@ -2629,7 +2629,7 @@ async def chat_completions(
         if use_direct:
             system = (
                 client_system
-                if verify_direct and client_system
+                if grading_direct and client_system
                 else (
                     sidebar_system
                     if (json_only or edu_sidebar) and sidebar_system
@@ -2914,7 +2914,7 @@ async def chat_completions(
         )
         if native_files and not json_only:
             use_direct = False
-        if verify_direct:
+        if grading_direct:
             use_direct = True
         mark_turn_writers(
             _turn_has_tools(
@@ -2939,7 +2939,7 @@ async def chat_completions(
             )
             system = (
                 client_system
-                if verify_direct and client_system
+                if grading_direct and client_system
                 else (
                     sidebar_system
                     if (json_only or edu_sidebar) and sidebar_system
