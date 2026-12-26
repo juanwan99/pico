@@ -1406,6 +1406,61 @@ async def test_token_service_record_dsh_entries(client, school):
     }
 
 
+async def test_token_service_record_optional_field_id(client):
+    base = {
+        "school_id": "school-a",
+        "membership_id": "m1",
+        "conversation_id": "conv-field",
+        "kind": "llm",
+        "model": "deepseek-chat",
+        "prompt_tokens": 10,
+        "cached_tokens": 0,
+        "completion_tokens": 2,
+        "total_tokens": 12,
+        "entry": "sidebar.lesson-chat",
+        "bill_to": "school",
+    }
+
+    async def record(**changes):
+        return await client.post(
+            "/v1/internal/usage/record",
+            headers=_SERVICE,
+            json={**base, **changes},
+        )
+
+    field_a = "550e8400-e29b-41d4-a716-446655440000"
+    field_b = "6ba7b810-9dad-11d1-80b4-00c04fd430c8"
+    first = await record(call_id="field-a", field_id=field_a)
+    assert first.status_code == 200, first.text
+    replay = await record(call_id="field-a", field_id=field_a)
+    assert replay.status_code == 200 and replay.json() == first.json()
+    second = await record(call_id="field-b", membership_id="m2", field_id=field_b)
+    assert second.status_code == 200, second.text
+    omitted = await record(call_id="field-omitted")
+    assert omitted.status_code == 200, omitted.text
+    null = await record(call_id="field-null", field_id=None)
+    assert null.status_code == 200, null.text
+    member = await record(call_id="field-member", bill_to="member", field_id=None)
+    assert member.status_code == 200, member.text
+
+    exported = (await client.get("/v1/internal/usage/export", headers=_SERVICE)).json()["events"]
+    by_id = {event["id"]: event for event in exported}
+    assert by_id[first.json()["id"]]["extra"]["field_id"] == field_a
+    assert by_id[second.json()["id"]]["extra"]["field_id"] == field_b
+    assert by_id[second.json()["id"]]["membership_id"] == "m2"
+    assert "field_id" not in by_id[omitted.json()["id"]]["extra"]
+    assert "field_id" not in by_id[null.json()["id"]]["extra"]
+    assert "field_id" not in by_id[member.json()["id"]]["extra"]
+
+    for index, field_id in enumerate(("", field_a.upper(), "dept-math")):
+        bad = await record(call_id=f"field-bad-{index}", field_id=field_id)
+        assert bad.status_code == 422
+        assert bad.json()["detail"]["code"] == "usage.invalid"
+    bad_bill = await record(call_id="field-bad-bill", bill_to="member", field_id=field_a)
+    assert bad_bill.status_code == 422
+    assert bad_bill.json()["detail"]["code"] == "usage.invalid"
+
+
 @pytest.mark.parametrize("door", ["mobile", "retry", "web", "sidebar"])
 async def test_token_gate_before_new_run(client, school, monkeypatch, door):
     from app import run_service
