@@ -22,6 +22,7 @@ def test_effective_layers_school_over_default_over_env() -> None:
         "ocr": "gemini-3.8-flash",
         "score": "deepseek-flash",
         "verify": "deepseek-flash",
+        "rubric": "gemini-3.8-flash",
     }
     data = {
         "default": {"score": "grok-x", "verify": "gpt-6.2-sol"},
@@ -32,6 +33,17 @@ def test_effective_layers_school_over_default_over_env() -> None:
     assert gm.effective(data, "fengxi", ENV)["score"] == "grok-x"
     assert gm.effective(data, "fengxi", ENV)["verify"] == "gpt-6.2-sol"
     assert gm.effective(data, None, ENV)["ocr"] == "gemini-3.8-flash"
+
+
+def test_rubric_effective_falls_back_to_ocr_env() -> None:
+    env = {**ENV, "PICO_RUBRIC_MODEL": "gemini-rubric-env"}
+    assert gm.effective({}, "g26", env)["rubric"] == "gemini-rubric-env"
+    assert gm.effective({}, None, env)["rubric"] == "gemini-rubric-env"
+    data = {"schools": {"g26": {"ocr": "gemini-school-ocr"}}}
+    assert gm.effective(data, "g26", env)["rubric"] == "gemini-school-ocr"
+    env["PICO_RUBRIC_MODEL"] = ""
+    env.pop("PICO_OCR_MODEL")
+    assert gm.effective({}, "g26", env)["rubric"] == "deepseek-flash"
 
 
 def test_write_drops_retired_score2(monkeypatch) -> None:
@@ -57,6 +69,17 @@ def test_score_model_must_answer_text_and_read_images(monkeypatch) -> None:
     assert gm.preflight("b", "k", {"score": "m"}, frozenset()) is False
     monkeypatch.setattr(gm.bs, "relay_probe", _fake({("m", "text"): True, ("m", "image"): True}))
     assert gm.preflight("b", "k", {"score": "m"}, frozenset()) is True
+
+
+def test_rubric_model_must_answer_text_and_read_images(monkeypatch) -> None:
+    monkeypatch.setattr(
+        gm.bs, "relay_probe", _fake({("m", "text"): True, ("m", "image"): False})
+    )
+    assert gm.preflight("b", "k", {"rubric": "m"}, frozenset()) is False
+    monkeypatch.setattr(
+        gm.bs, "relay_probe", _fake({("m", "text"): True, ("m", "image"): True})
+    )
+    assert gm.preflight("b", "k", {"rubric": "m"}, frozenset()) is True
 
 
 def test_ocr_model_needs_images_only_and_long_session_models_are_refused(monkeypatch) -> None:

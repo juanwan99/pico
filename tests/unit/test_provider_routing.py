@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "services" / "orchestrator"))
 
 from pico_orchestrator.provider import (
     DEFAULT_DEEPSEEK_MODEL,
+    RUBRIC_LANE,
     owned_by_for_model,
     resolve_model_id,
     resolve_provider,
@@ -444,6 +445,18 @@ def test_ocr_lane_without_env_follows_fast_lane(
     assert ocr_verify_backend_model() == "gpt-6.2-sol"
     monkeypatch.delenv("PICO_OCR_VERIFY_MODEL")
     assert ocr_verify_backend_model() == "deepseek-flash"
+
+
+def test_rubric_lane_follows_rubric_then_ocr_env(deepseek_brain_gemini_ocr: None, monkeypatch) -> None:
+    from pico_orchestrator.provider import rubric_backend_model
+
+    monkeypatch.setenv("PICO_RUBRIC_MODEL", "gemini-rubric")
+    cfg = resolve_provider_for_model(RUBRIC_LANE)
+    assert cfg is not None
+    assert resolve_model_id(RUBRIC_LANE, cfg) == "gemini-rubric"
+    assert runtime_policy_for_model(RUBRIC_LANE)["backend_model"] == "gemini-rubric"
+    monkeypatch.delenv("PICO_RUBRIC_MODEL")
+    assert rubric_backend_model() == "gemini-3.8-flash"
 
 
 def test_exam_read_model_keeps_personal_provider_model(monkeypatch: pytest.MonkeyPatch) -> None:

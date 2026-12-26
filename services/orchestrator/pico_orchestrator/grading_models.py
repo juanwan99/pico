@@ -6,14 +6,15 @@ Owner 11-02「阅卷需要单列，至于用哪个模型 我需要灵活可方�
 - the relay key is ``PICO_GRADING_API_KEY`` (New API token ``pico-grading``,
   group ``grading``: which channels answer marking is set there, not here);
   unset = the chat key, as before;
-- ``pico-ocr`` (handwriting transcription) → the ``ocr`` model, ``pico-ocr-verify``
-  (formula secondary check, pico#1502) → the ``verify`` model, every other lane
+- ``pico-ocr`` (handwriting transcription) → the ``ocr`` model,
+  ``pico-ocr-verify`` (formula secondary check, pico#1502) → the ``verify`` model,
+  ``pico-rubric`` (rubric generation) → the ``rubric`` model, every other lane
   (scoring) → the ``score`` model, from ``data/grading-models.json``::
 
-      {"default": {"ocr": "gemini-3.8-flash", "score": "deepseek-flash", "verify": "gpt-6.2-sol"},
+      {"default": {"ocr": "gemini-3.8-flash", "score": "deepseek-flash", "verify": "gpt-6.2-sol", "rubric": "gemini-3.8-flash"},
        "schools": {"<school_id>": {"score": "gemini-3.8-flash"}}}
 
-  Missing file / key = today's models (``PICO_OCR_MODEL`` / the brain). The file
+  Missing file / key = today's models (``PICO_RUBRIC_MODEL`` / ``PICO_OCR_MODEL`` / the brain). The file
   is re-read when it changes: switching needs no restart
   (``scripts/grading-model.py`` writes it after a preflight).
 """
@@ -37,6 +38,8 @@ LANE_TAG = "grading"
 _grading_school: ContextVar[str | None] = ContextVar("pico_grading_school", default=None)
 # Per-request pinned verify model so require_rate and stream_chat share one resolution (pico#1502).
 _pinned_verify_model: ContextVar[str | None] = ContextVar("pico_pinned_verify_model", default=None)
+# Per-request pinned rubric model so rate checks and stream calls share one resolution.
+_pinned_rubric_model: ContextVar[str | None] = ContextVar("pico_pinned_rubric_model", default=None)
 
 
 def enter_grading(school_id: str | None) -> None:
@@ -47,6 +50,7 @@ def enter_grading(school_id: str | None) -> None:
     """
     _grading_school.set(school_id)
     _pinned_verify_model.set(None)
+    _pinned_rubric_model.set(None)
 
 
 def get_pinned_verify_model() -> str | None:
@@ -57,6 +61,14 @@ def pin_verify_model(model_id: str | None) -> None:
     _pinned_verify_model.set(model_id)
 
 
+def get_pinned_rubric_model() -> str | None:
+    return _pinned_rubric_model.get()
+
+
+def pin_rubric_model(model_id: str | None) -> None:
+    _pinned_rubric_model.set(model_id)
+
+
 @contextmanager
 def grading_scope(school_id: str | None):
     if school_id is None:
@@ -64,9 +76,11 @@ def grading_scope(school_id: str | None):
         return
     token = _grading_school.set(school_id)
     vtok = _pinned_verify_model.set(None)
+    rtok = _pinned_rubric_model.set(None)
     try:
         yield
     finally:
+        _pinned_rubric_model.reset(rtok)
         _pinned_verify_model.reset(vtok)
         _grading_school.reset(token)
 
@@ -117,7 +131,7 @@ def _pick(data: dict, school_id: str | None, role: str) -> str:
 
 
 def grading_model(role: str, school_id: str | None = None) -> str:
-    """``role`` = ``ocr`` | ``score`` | ``verify``; "" = no override (today's model)."""
+    """Return an override for ``ocr`` | ``score`` | ``verify`` | ``rubric``."""
     return _pick(load_config(), school_id, role)
 
 

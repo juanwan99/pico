@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -16,8 +17,10 @@ from pico_orchestrator import brain_ha
 from pico_orchestrator.grading_models import current_grading_school, grading_model, grading_scope
 from pico_orchestrator.provider import (
     OCR_LANE,
+    RUBRIC_LANE,
     resolve_model_id,
     resolve_provider_for_model,
+    rubric_backend_model,
     runtime_policy_for_model,
     thinking_extra_body,
 )
@@ -36,11 +39,16 @@ def relay(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     return path
 
 
+_NEXT_MTIME = 0.0
+
+
 def _write(path: Path, data: dict) -> None:
+    global _NEXT_MTIME
     path.write_text(json.dumps(data), encoding="utf-8")
     # mtime granularity: make each write visibly newer
     st = path.stat()
-    os.utime(path, (st.st_atime, st.st_mtime + 1 + len(data.get("schools", {}))))
+    _NEXT_MTIME = max(st.st_mtime + 1 + len(data.get("schools", {})), _NEXT_MTIME + 1, time.time())
+    os.utime(path, (st.st_atime, _NEXT_MTIME))
 
 
 def _lanes() -> tuple[str, str]:
@@ -80,6 +88,89 @@ def test_switch_takes_effect_without_restart_and_per_school(relay: Path) -> None
         assert _lanes() == ("gemini-3.8-flash", "deepseek-flash")
     # chat never reads the marking file
     assert _lanes() == ("gemini-3.8-flash", "deepseek-flash")
+
+
+def test_rubric_lane_uses_school_override_then_ocr_fallback_and_stays_scoped(
+    relay: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PICO_RUBRIC_MODEL", "gemini-rubric-env")
+    _write(
+        relay,
+        {
+            "default": {"ocr": "gemini-ocr", "rubric": "gemini-rubric-default"},
+            "schools": {"g26": {"rubric": "gemini-rubric-school"}},
+        },
+    )
+    with grading_scope("g26"):
+        cfg = resolve_provider_for_model(RUBRIC_LANE)
+        assert cfg is not None and cfg.api_key == "sk-grading"
+        assert rubric_backend_model() == "gemini-rubric-school"
+        assert resolve_model_id(RUBRIC_LANE, cfg) == "gemini-rubric-school"
+        assert runtime_policy_for_model(RUBRIC_LANE)["thinking"] is False
+    with grading_scope("fengxi"):
+        assert rubric_backend_model() == "gemini-rubric-default"
+    _write(relay, {"default": {"ocr": "gemini-ocr"}})
+    with grading_scope("fengxi"):
+        assert rubric_backend_model() == "gemini-ocr"
+    # A chat request cannot read school/default rubric overrides.
+    cfg = resolve_provider_for_model(RUBRIC_LANE)
+    assert cfg is not None and cfg.api_key == "sk-chat"
+    assert resolve_model_id(RUBRIC_LANE, cfg) == "gemini-rubric-env"
+
+
+def test_rubric_lane_pins_model_across_a_mid_request_hot_switch(
+    relay: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PICO_RUBRIC_MODEL", "gemini-rubric-env")
+    _write(relay, {"default": {"rubric": "gemini-rubric-before"}})
+    with grading_scope("g26"):
+        cfg = resolve_provider_for_model(RUBRIC_LANE)
+        assert cfg is not None
+        assert resolve_model_id(RUBRIC_LANE, cfg) == "gemini-rubric-before"
+        _write(relay, {"default": {"rubric": "gemini-rubric-after"}})
+        assert resolve_model_id(RUBRIC_LANE, cfg) == "gemini-rubric-before"
+
+
+@pytest.mark.asyncio
+async def test_rubric_lane_keeps_the_standard_first_byte_limit(
+    relay: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+    from types import SimpleNamespace
+
+    from pico_orchestrator import provider
+
+    monkeypatch.setenv("PICO_RUBRIC_MODEL", "gemini-3.8-flash")
+    monkeypatch.setattr(provider, "FIRST_BYTE_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(provider, "SCORE_FIRST_BYTE_TIMEOUT_S", 0.25)
+    calls = {"n": 0}
+
+    class _DelayedStream:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(0.03)
+            return SimpleNamespace(
+                usage=None,
+                choices=[SimpleNamespace(delta=SimpleNamespace(content="ok"), finish_reason="stop")],
+            )
+
+        async def close(self):
+            return None
+
+    class _Client:
+        class chat:
+            class completions:
+                @staticmethod
+                async def create(**_kwargs):
+                    calls["n"] += 1
+                    return _DelayedStream()
+
+    monkeypatch.setattr(provider, "_llm_client", lambda _cfg: _Client())
+    with grading_scope("school-1"), pytest.raises(RuntimeError, match="first byte timeout"):
+        _ = [p async for p in provider.stream_chat("细则", model=RUBRIC_LANE)]
+    assert calls["n"] == 3
 
 
 def test_broken_file_keeps_last_good_models(relay: Path) -> None:
@@ -368,8 +459,11 @@ async def _drain(gen) -> list[str]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("role", "lane"), [("ocr", OCR_LANE), ("score", "pico-fast"),
-                                           ("score", "pico-deep")])
+@pytest.mark.parametrize(
+    ("role", "lane"),
+    [("ocr", OCR_LANE), ("score", "pico-fast"), ("score", "pico-deep"),
+     ("rubric", RUBRIC_LANE)],
+)
 async def test_grading_uses_school_config_despite_mark_down_and_hot_switch(
     relay: Path, monkeypatch: pytest.MonkeyPatch, role: str, lane: str,
 ) -> None:
@@ -402,7 +496,12 @@ async def test_grading_uses_school_config_despite_mark_down_and_hot_switch(
     monkeypatch.setattr(provider, "_llm_client", client)
     for school in ("g26", "fengxi"):
         with grading_scope(school):
-            assert await _drain(provider.stream_chat("阅卷", model=lane)) == ["ok"]
+            finish: dict[str, object] = {}
+            assert await _drain(provider.stream_chat("阅卷", model=lane, finish_out=finish)) == ["ok"]
+            if lane == RUBRIC_LANE:
+                assert finish["model"] == (
+                    "gemini-3.6-flash" if school == "g26" else "gemini-3.8-flash"
+                )
     _write(relay, {"default": {role: "gemini-3.6-flash"}})
     with grading_scope("fengxi"):
         assert await _drain(provider.stream_chat("阅卷", model=lane)) == ["ok"]

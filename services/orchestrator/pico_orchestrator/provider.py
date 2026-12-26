@@ -213,6 +213,7 @@ def product_backend_model(*, deep: bool) -> str:
 
 OCR_LANE = "pico-ocr"
 OCR_VERIFY_LANE = "pico-ocr-verify"
+RUBRIC_LANE = "pico-rubric"
 
 
 def ocr_backend_model() -> str:
@@ -260,6 +261,34 @@ def ocr_verify_backend_model() -> str:
     if cfg is not None and (cfg.model or "").strip():
         return cfg.model.strip()
     return product_backend_model(deep=False)
+
+
+def rubric_backend_model() -> str:
+    """Rubric generation lane: rubric override, then OCR/Gemini fallbacks."""
+    cfg = resolve_provider()
+    if cfg is not None and cfg.name == PERSONAL_PROVIDER_NAME:
+        return cfg.model
+    school = current_grading_school()
+    if school is not None:
+        from pico_orchestrator.grading_models import get_pinned_rubric_model, pin_rubric_model
+
+        pinned = get_pinned_rubric_model()
+        if pinned:
+            return pinned
+        chosen = (
+            grading_model("rubric", school)
+            or grading_model("ocr", school)
+            or (os.environ.get("PICO_RUBRIC_MODEL") or "").strip()
+            or (os.environ.get("PICO_OCR_MODEL") or "").strip()
+            or product_backend_model(deep=False)
+        )
+        pin_rubric_model(chosen)
+        return chosen
+    return (
+        (os.environ.get("PICO_RUBRIC_MODEL") or "").strip()
+        or (os.environ.get("PICO_OCR_MODEL") or "").strip()
+        or product_backend_model(deep=False)
+    )
 
 
 def exam_read_model() -> str:
@@ -395,6 +424,8 @@ def resolve_model_id(requested: str | None, cfg: ProviderConfig) -> str:
             return ocr_backend_model()
         if low == OCR_VERIFY_LANE:
             return ocr_verify_backend_model()
+        if low == RUBRIC_LANE:
+            return rubric_backend_model()
         return cfg.model
 
     bare = _bare_model(requested)
@@ -412,6 +443,8 @@ def resolve_model_id(requested: str | None, cfg: ProviderConfig) -> str:
             return ocr_backend_model()
         if bare == OCR_VERIFY_LANE:
             return ocr_verify_backend_model()
+        if bare == RUBRIC_LANE:
+            return rubric_backend_model()
         # Kimi / other labels remounted onto DeepSeek → use product default
         return cfg.model
 
@@ -442,6 +475,8 @@ def runtime_policy_for_model(model: str | None) -> dict[str, object]:
         backend = fallback = ocr_backend_model()
     elif low == OCR_VERIFY_LANE:
         backend = fallback = ocr_verify_backend_model()
+    elif low == RUBRIC_LANE:
+        backend = fallback = rubric_backend_model()
     else:
         backend = product_backend_model(deep=deep)
         fallback = product_backend_model(deep=bool(gpt_brain or deep))
@@ -1021,17 +1056,23 @@ async def stream_chat(
     transcribe_lane = (
         _bare_model(model).lower() == OCR_LANE and cfg.name != PERSONAL_PROVIDER_NAME
     )
+    rubric_lane = (
+        _bare_model(model).lower() == RUBRIC_LANE and cfg.name != PERSONAL_PROVIDER_NAME
+    )
     queued_ocr = transcribe_lane or (verify_lane and cfg.name != PERSONAL_PROVIDER_NAME)
     score_lane = (
         current_grading_school() is not None
         and cfg.name != PERSONAL_PROVIDER_NAME
         and not verify_lane
         and not transcribe_lane
+        and not rubric_lane
     )
-    fixed_model = verify_lane or transcribe_lane or score_lane
-    effective_thinking = lane_thinking if (verify_lane and thinking is None) else thinking
+    fixed_model = verify_lane or transcribe_lane or rubric_lane or score_lane
+    effective_thinking = (
+        lane_thinking if ((verify_lane or rubric_lane) and thinking is None) else thinking
+    )
     ocr_lane = (
-        _bare_model(model).lower() in {OCR_LANE, OCR_VERIFY_LANE}
+        _bare_model(model).lower() in {OCR_LANE, OCR_VERIFY_LANE, RUBRIC_LANE}
         or current_grading_school() is not None
     )
 
@@ -1144,16 +1185,19 @@ async def stream_chat(
         ]
 
     # Same New API, next model when the primary's channel is down (#1248).
-    # Grading scores (#1643), transcription (#1630), and verification (#1502) stay on their
-    # configured model, ignoring brain_candidates / mark_down and long-session models.
+    # Grading scores (#1643), transcription (#1630), verification (#1502), and rubric
+    # generation stay on their configured model, ignoring brain_candidates / mark_down.
     models = [model_id]
-    if score_lane and finish_out is not None:
+    if (score_lane or rubric_lane) and finish_out is not None:
         finish_out["model"] = model_id
     if fixed_model:
         from pico_orchestrator.brain_ha import long_session_models
 
         if model_id in long_session_models():
-            label = "公式二验" if verify_lane else "阅卷评分" if score_lane else "阅卷转写"
+            label = (
+                "公式二验" if verify_lane else "阅卷细则" if rubric_lane else
+                "阅卷评分" if score_lane else "阅卷转写"
+            )
             raise RuntimeError(f"模型调用失败：{model_id} 只给多轮会话用，不能用于{label}")
     elif cfg.name == "deepseek" and uses_new_api_openai_overlay(cfg):
         from pico_orchestrator.brain_ha import long_session_models
@@ -1228,7 +1272,7 @@ async def stream_chat(
             retry_verify = (
                 verify_lane and provider.name != PERSONAL_PROVIDER_NAME and auth_or_missing
             )
-            retry_same_model = transcribe_lane or score_lane or retry_verify
+            retry_same_model = transcribe_lane or rubric_lane or score_lane or retry_verify
             if not retry_same_model and (is_model_dead(text) or verdict == "switch"):
                 dead.add(mid)
                 # The marking token has its own channels: its gap says nothing about chat's.
@@ -1268,6 +1312,6 @@ async def stream_chat(
     finally:
         with suppress(Exception):
             await pieces.aclose()
-    if finish_out is not None and (mid != model_id or verify_lane):
-        # Always report answering model on backup failover or verify lane (covers hot-switch).
+    if finish_out is not None and (mid != model_id or verify_lane or rubric_lane):
+        # Always report the answering model on backup failover or fixed marking lanes.
         finish_out["model"] = mid
