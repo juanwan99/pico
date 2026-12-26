@@ -1594,6 +1594,12 @@ _EMPTY_OUTPUT = "empty model output"
 # Thinking spent the whole max_tokens and wrote nothing (finish = length): the same
 # prompt will spend it again, so callers must not resend it as-is (edu-core#5941).
 _EXHAUSTED_OUTPUT = "empty model output: thinking used the whole token budget"
+# Upstream safety filter cut off the reply mid-stream or before output (pico#2077).
+_CONTENT_FILTER_OUTPUT = "model output blocked by upstream content_filter"
+
+
+def _is_content_filter_finish(finish: str | None) -> bool:
+    return str(finish or "").strip().lower() in ("content_filter", "safety")
 
 
 def _empty_output_error(finish: str | None, usage: dict[str, Any] | None, max_tokens: int) -> str:
@@ -1603,11 +1609,21 @@ def _empty_output_error(finish: str | None, usage: dict[str, Any] | None, max_to
     return _EXHAUSTED_OUTPUT if finish == "length" and spent >= max_tokens else _EMPTY_OUTPUT
 
 
+def _direct_output_error(
+    text: str, finish: str | None, usage: dict[str, Any] | None, max_tokens: int
+) -> str | None:
+    if _is_content_filter_finish(finish):
+        return _CONTENT_FILTER_OUTPUT
+    return None if text.strip() else _empty_output_error(finish, usage, max_tokens)
+
+
 def _failure_code(error: str | None, *, status: str, empty: bool = False) -> tuple[int, str, bool]:
     """(http, code, retryable) for a turn that did not succeed — reply body and usage row share it."""
     low = str(error or "").lower()
     if status == "cancelled":
         return 409, "run_cancelled", False
+    if error == _CONTENT_FILTER_OUTPUT:
+        return 502, "content_filter", False
     if error == _EXHAUSTED_OUTPUT:
         return 502, "output_exhausted", False
     if (
@@ -1655,6 +1671,8 @@ def _pico_error_extra(
 
 
 def _failure_message(error: str | None, run_code: str | None = None) -> str:
+    if error == _CONTENT_FILTER_OUTPUT:
+        return "内容触发上游安全审查，模型未输出完整结果。"
     if error == _EXHAUSTED_OUTPUT:
         return "模型把这次的额度都用在推理上，没写出内容；原样再问也一样。"
     if run_code:
@@ -2716,8 +2734,11 @@ async def chat_completions(
                 except Exception as e:  # noqa: BLE001
                     text, error = "", direct_error(e)
                 else:
-                    error = None if text.strip() else _empty_output_error(
-                        direct_finish.get("finish_reason"), direct_usage, effective_max_tokens
+                    error = _direct_output_error(
+                        text,
+                        direct_finish.get("finish_reason"),
+                        direct_usage,
+                        effective_max_tokens,
                     )
                 status = "failed" if error is not None else "succeeded"
                 run = await _finalize_run(
@@ -2987,8 +3008,11 @@ async def chat_completions(
                             parts.append(piece)
                             yield chunk({"content": piece})
                 text = "".join(parts)
-                empty_error = None if text.strip() else _empty_output_error(
-                    stream_finish.get("finish_reason"), stream_usage, effective_max_tokens
+                empty_error = _direct_output_error(
+                    text,
+                    stream_finish.get("finish_reason"),
+                    stream_usage,
+                    effective_max_tokens,
                 )
                 run = await _finalize_run(
                     run_id,
