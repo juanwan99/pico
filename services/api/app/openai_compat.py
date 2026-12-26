@@ -398,7 +398,7 @@ def _assert_model_allowed(model: str, settings: Settings) -> None:
     normalized = _normalized_model(model)
     allowed = {_normalized_model(item) for item in settings.allowed_model_list}
     product_surface = {"pico-fast", "pico-deep", "pico-agent", "pico"}
-    deepseek_aliases = {"deepseek-v4-flash", "deepseek-chat", "deepseek-reasoner"}
+    deepseek_aliases = {"deepseek-flash", "deepseek-v4-flash", "deepseek-chat", "deepseek-reasoner"}
     if normalized in allowed:
         return
     if product_surface.intersection(allowed) and normalized in deepseek_aliases:

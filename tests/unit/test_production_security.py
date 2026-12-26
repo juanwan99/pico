@@ -83,6 +83,8 @@ def test_production_allows_deepseek_flash_brain_and_ocr_lane() -> None:
     asks for the pico-ocr lane. A bare model id still is not allowed."""
     settings = _valid_production(deepseek_model="deepseek-flash")
     settings.validate_production()
+    _assert_model_allowed("deepseek-flash", settings)
+    _assert_model_allowed("openAI/deepseek-flash", settings)
     _assert_model_allowed("pico-ocr", settings)
     _assert_model_allowed("pico-ocr-verify", settings)
     with pytest.raises(HTTPException):
