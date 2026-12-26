@@ -24,7 +24,7 @@ export const test = base.extend<{ env: any, user: User, connect: any, connectCDP
     const contents = new Map<string, string>();
     const tickets = new Set<string>();
     const sockets = new Map<string, WebSocket>();
-    const state = { requests: 0, upgrades: 0, cookies: '', method: '' };
+    const state = { requests: 0, upgrades: 0, cookies: '', method: '', ticketMode: '' };
     const handler = (req: any, res: any) => {
       if (req.url?.startsWith('/browser-connect')) {
         state.requests++; state.cookies = req.headers.cookie || ''; state.method = req.method;
@@ -37,9 +37,11 @@ export const test = base.extend<{ env: any, user: User, connect: any, connectCDP
         }
         const ticket = randomUUID(); tickets.add(ticket);
         const host = req.headers.host!;
-        const relay = `wss://${host}/v1/browser-bridge/ws?ticket=${ticket}`;
+        const relay = `wss://${host}/v1/browser-bridge/ws`;
+        const returnedState = state.ticketMode === 'wrong-state' ? 'wrong' : query.get('state') || '';
+        const ticketPart = state.ticketMode === 'missing-ticket' ? '' : `&ticket=${ticket}`;
         res.statusCode = 302;
-        res.setHeader('Location', `/browser-connect#state=${encodeURIComponent(query.get('state') || '')}&ticket=${ticket}&relay=${encodeURIComponent(relay)}`);
+        res.setHeader('Location', `/browser-connect#state=${encodeURIComponent(returnedState)}${ticketPart}&relay=${encodeURIComponent(relay)}`);
         res.end();
       } else if (req.url === '/login') {
         res.setHeader('Set-Cookie', 'session=teacher; Secure; HttpOnly; SameSite=None');

@@ -18,7 +18,7 @@
 import React, { useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Button, PageHeader, TabItem } from './tabItem';
-import { serviceUrl } from './service';
+import { serviceUrl, validRelay } from './service';
 
 import type { PageMessage, SessionStatus } from '../types';
 
@@ -51,6 +51,7 @@ const ManageApp: React.FC = () => {
     setBusy(true);
     setMessage('');
     let ticketTabId: number | undefined;
+    let cleanupTicketListeners = () => {};
     try {
       const service = new URL(address.trim());
       if (service.protocol !== 'https:')
@@ -59,21 +60,27 @@ const ManageApp: React.FC = () => {
       setAddress(service.origin);
       const stateBytes = crypto.getRandomValues(new Uint8Array(16));
       const state = Array.from(stateBytes, byte => byte.toString(16).padStart(2, '0')).join('');
+      let inspectTicketUrl: ((rawUrl: string) => void) | undefined;
       const returnedPromise = new Promise<{ ticket: string, relay?: string }>((resolve, reject) => {
         let done = false;
+        const cleanup = () => {
+          chrome.tabs.onUpdated.removeListener(updated);
+          chrome.tabs.onRemoved.removeListener(removed);
+        };
+        cleanupTicketListeners = cleanup;
         const finish = (error?: Error, value?: { ticket: string, relay?: string }) => {
           if (done) return;
           done = true;
-          chrome.tabs.onUpdated.removeListener(updated);
-          chrome.tabs.onRemoved.removeListener(removed);
+          cleanup();
           error ? reject(error) : resolve(value!);
         };
-        const updated = (tabId: number, change: chrome.tabs.OnUpdatedInfo) => {
-          if (tabId !== ticketTabId || !change.url) return;
+        const handleUrl = (rawUrl: string) => {
           try {
-            const url = new URL(change.url);
-            if (url.origin === service.origin && url.pathname === '/login')
+            const url = new URL(rawUrl);
+            if (url.origin === service.origin && url.pathname === '/login') {
+              ticketTabId = undefined;
               return finish(new Error('请先登录服务，再回来点连接。'));
+            }
             if (url.origin !== service.origin || url.pathname !== '/browser-connect' || !url.hash) return;
             const fragment = new URLSearchParams(url.hash.slice(1));
             if (fragment.get('state') !== state) return finish(new Error('签票状态不匹配。'));
@@ -86,6 +93,11 @@ const ManageApp: React.FC = () => {
             finish(new Error('签票回传地址无效。'));
           }
         };
+        inspectTicketUrl = handleUrl;
+        const updated = (tabId: number, change: chrome.tabs.OnUpdatedInfo) => {
+          if (tabId !== ticketTabId || !change.url) return;
+          handleUrl(change.url);
+        };
         const removed = (tabId: number) => {
           if (tabId === ticketTabId) finish(new Error('签票页已关闭。'));
         };
@@ -96,14 +108,16 @@ const ManageApp: React.FC = () => {
       ticketTabId = ticketTab.id;
       if (ticketTabId === undefined)
         throw new Error('无法打开签票页。');
+      const currentTab = await chrome.tabs.get(ticketTabId);
+      if (currentTab.url) inspectTicketUrl?.(currentTab.url);
       const returned = await returnedPromise;
       await chrome.tabs.remove(ticketTabId);
       const relay = new URL(returned.relay || (() => {
         const fallback = new URL('/v1/browser-bridge/ws', service);
         fallback.protocol = 'wss:';
-        fallback.searchParams.set('ticket', returned.ticket);
         return fallback.href;
       })());
+      relay.searchParams.set('ticket', returned.ticket);
       const url = new URL(chrome.runtime.getURL('connect.html'));
       url.search = new URLSearchParams({ mcpRelayUrl: relay.href, protocolVersion: '3', tabGroupTitle: '助手', client: JSON.stringify({ name: '助手' }) }).toString();
       await chrome.tabs.create({ url: url.href });
@@ -112,19 +126,8 @@ const ManageApp: React.FC = () => {
         await chrome.tabs.remove(ticketTabId).catch(() => undefined);
       setMessage(String(error));
     } finally {
+      cleanupTicketListeners();
       setBusy(false);
-    }
-  };
-
-  const validRelay = (raw: string, service: URL): boolean => {
-    try {
-      const relay = new URL(raw);
-      const local = ['localhost', '127.0.0.1', '[::1]'].includes(service.hostname);
-      const host = relay.hostname === service.hostname || relay.hostname.endsWith(`.${service.hostname}`);
-      const protocol = local ? ['ws:', 'wss:'].includes(relay.protocol) : relay.protocol === 'wss:';
-      return protocol && host;
-    } catch {
-      return false;
     }
   };
 

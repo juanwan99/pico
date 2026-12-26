@@ -62,6 +62,7 @@ class ExternalBrowserRuntime:
 
     def __init__(self) -> None:
         self._pages: dict[tuple[str, str], _ManagedPage] = {}
+        self._page_locks: dict[tuple[str, str], asyncio.Lock] = {}
         self._sweep_task: asyncio.Task[None] | None = None
 
     def start(self) -> None:
@@ -108,50 +109,52 @@ class ExternalBrowserRuntime:
 
     async def _page_for(self, principal: Principal) -> _ManagedPage:
         key = self._key(principal)
-        record = registry.connection_for(*key, kind="browser")
-        if record is None or record.state != "connected":
-            raise _tool_error("not_connected", "浏览器扩展尚未连接")
-        managed = self._pages.get(key)
-        if managed is not None and managed.connection_id == record.connection_id:
-            managed.touched_at = asyncio.get_running_loop().time()
-            if managed.page.state == "stopped":
+        lock = self._page_locks.setdefault(key, asyncio.Lock())
+        async with lock:
+            record = registry.connection_for(*key, kind="browser")
+            if record is None or record.state != "connected":
+                raise _tool_error("not_connected", "浏览器扩展尚未连接")
+            managed = self._pages.get(key)
+            if managed is not None and managed.connection_id == record.connection_id:
+                managed.touched_at = asyncio.get_running_loop().time()
+                if managed.page.state != "stopped":
+                    return managed
                 self._pages.pop(key, None)
-            else:
-                return managed
-        if managed is not None:
-            await self._release(key, managed, "replaced")
+                await managed.page.close()
+            elif managed is not None:
+                await self._release(key, managed, "replaced")
 
-        from sandbox_worker.external_browser import connect_external_browser
+            from sandbox_worker.external_browser import connect_external_browser
 
-        async def on_disconnect(_reason: str) -> None:
-            current = self._pages.get(key)
-            if current is not None and current.connection_id == record.connection_id:
-                self._pages.pop(key, None)
-                if current.page.state != "stopped":
+            async def on_disconnect(_reason: str) -> None:
+                current = self._pages.get(key)
+                if current is not None and current.connection_id == record.connection_id:
+                    self._pages.pop(key, None)
                     await current.page.close()
 
-        page = await connect_external_browser(
-            self._bridge_url(record.connection_id),
-            headers={
-                "x-pico-runner-token": runner_token(),
-                "x-pico-school-id": key[0],
-                "x-pico-membership-id": key[1],
-            },
-            on_disconnect=on_disconnect,
-        )
-        current_record = registry.connection_for(*key, kind="browser")
-        if (
-            current_record is None
-            or current_record.state != "connected"
-            or current_record.connection_id != record.connection_id
-        ):
-            await page.close()
-            raise _tool_error("not_connected", "浏览器扩展已断开，请重新连接")
-        managed = _ManagedPage(page, record.connection_id, asyncio.get_running_loop().time())
-        self._pages[key] = managed
-        if record.engine is not None:
-            registry.set_disconnect_callback(record.connection_id, record.engine, on_disconnect)
-        return managed
+            page = await connect_external_browser(
+                self._bridge_url(record.connection_id),
+                headers={
+                    "x-pico-runner-token": runner_token(),
+                    "x-pico-school-id": key[0],
+                    "x-pico-membership-id": key[1],
+                },
+                on_disconnect=on_disconnect,
+            )
+            current_record = registry.connection_for(*key, kind="browser")
+            if (
+                current_record is None
+                or current_record.state != "connected"
+                or current_record.connection_id != record.connection_id
+                or page.state == "stopped"
+            ):
+                await page.close()
+                raise _tool_error("not_connected", "浏览器扩展已断开，请重新连接")
+            managed = _ManagedPage(page, record.connection_id, asyncio.get_running_loop().time())
+            self._pages[key] = managed
+            if record.engine is not None:
+                registry.set_disconnect_callback(record.connection_id, record.engine, on_disconnect)
+            return managed
 
     async def _audit(
         self,
@@ -228,31 +231,40 @@ class ExternalBrowserRuntime:
                     raise ToolError("tool.invalid_arguments", "index 必须是数字") from exc
                 result = {"tabs": await page.tabs(str(arguments.get("action") or "list"), index)}
             elif op == "navigate":
-                await page.navigate(str(arguments.get("url") or "")); result = {"url": page.url}
+                await page.navigate(str(arguments.get("url") or ""))
+                result = {"url": page.url}
             elif op == "navigate_back":
-                await page.navigate_back(); result = {"url": page.url}
+                await page.navigate_back()
+                result = {"url": page.url}
             elif op == "click":
-                await page.click_ref(str(arguments.get("ref") or ""), double=bool(arguments.get("double_click"))); result = {"ok": True}
+                await page.click_ref(str(arguments.get("ref") or ""), double=bool(arguments.get("double_click")))
+                result = {"ok": True}
             elif op == "hover":
-                await page.hover_ref(str(arguments.get("ref") or "")); result = {"ok": True}
+                await page.hover_ref(str(arguments.get("ref") or ""))
+                result = {"ok": True}
             elif op == "type":
-                await page.type_ref(str(arguments.get("ref") or ""), str(arguments.get("text") or ""), submit=bool(arguments.get("submit")), slowly=bool(arguments.get("slowly"))); result = {"ok": True}
+                await page.type_ref(str(arguments.get("ref") or ""), str(arguments.get("text") or ""), submit=bool(arguments.get("submit")), slowly=bool(arguments.get("slowly")))
+                result = {"ok": True}
             elif op == "select_option":
                 values = arguments.get("values")
-                await page.select_ref(str(arguments.get("ref") or ""), values if isinstance(values, list) else [values]); result = {"ok": True}
+                await page.select_ref(str(arguments.get("ref") or ""), values if isinstance(values, list) else [values])
+                result = {"ok": True}
             elif op == "fill_form":
                 fields = arguments.get("fields")
                 if not isinstance(fields, list):
                     raise ToolError("tool.invalid_arguments", "fields 必须是列表")
-                await page.fill_form(fields); result = {"ok": True}
+                await page.fill_form(fields)
+                result = {"ok": True}
             elif op == "press_key":
-                await page.press_key(str(arguments.get("key") or "")); result = {"ok": True}
+                await page.press_key(str(arguments.get("key") or ""))
+                result = {"ok": True}
             elif op == "wait_for":
                 try:
                     seconds = float(arguments.get("seconds") or arguments.get("time") or 0)
                 except (TypeError, ValueError) as exc:
                     raise ToolError("tool.invalid_arguments", "seconds 必须是数字") from exc
-                await page.wait_for(text=str(arguments.get("text") or ""), text_gone=str(arguments.get("text_gone") or ""), seconds=seconds); result = {"ok": True}
+                await page.wait_for(text=str(arguments.get("text") or ""), text_gone=str(arguments.get("text_gone") or ""), seconds=seconds)
+                result = {"ok": True}
             else:
                 raise ToolError("tool.not_allowlisted", f"Tool not allowlisted: {name}")
         except ToolError as exc:
@@ -270,11 +282,14 @@ class ExternalBrowserRuntime:
         if record is None or record.state != "connected":
             out = {"connected": False, "state": "disconnected"}
             await self._audit(principal, connection_id="", operation="status", mode="disconnected", ok=True)
-        else:
-            state = managed.page.state if managed is not None else "observing"
-            url = managed.page.url if managed is not None else ""
+        elif managed is not None and managed.connection_id == record.connection_id and managed.page.state != "stopped":
+            state = managed.page.state
+            url = managed.page.url
             out = {"connected": True, "connection_id": record.connection_id, "state": state, "url": url}
             await self._audit(principal, connection_id=record.connection_id, operation="status", mode=state, url=url, ok=True)
+        else:
+            out = {"connected": True, "connection_id": record.connection_id, "state": "observing", "url": ""}
+            await self._audit(principal, connection_id=record.connection_id, operation="status", mode="observing", ok=True)
         if emit_usage:
             await self._usage(principal, "external_browser_status", ok=True)
         return out

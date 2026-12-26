@@ -19,7 +19,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Button, ListItem, PageHeader, TabItem } from './tabItem';
-import { serviceUrl } from './service';
+import { serviceUrl, validRelay } from './service';
 import * as icons from './icons';
 
 import type { CandidateGroup, Candidates, PageMessage, Selection, SessionOptions } from '../types';
@@ -57,14 +57,9 @@ async function relayUrlError(relayUrl: string | null): Promise<string | undefine
     return '缺少中转地址。';
   try {
     const relay = new URL(relayUrl);
-    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(relay.hostname);
     const configured = await serviceUrl();
-    if (configured) {
-      const service = new URL(configured);
-      const sameHost = relay.hostname === service.hostname || relay.hostname.endsWith(`.${service.hostname}`);
-      const protocolOk = relay.protocol === 'wss:' || (loopback && relay.protocol === 'ws:');
-      if (sameHost && protocolOk && (loopback || relay.port === service.port || (!relay.port && !service.port))) return;
-    }
+    if (['localhost', '127.0.0.1', '[::1]'].includes(relay.hostname) && ['ws:', 'wss:'].includes(relay.protocol)) return;
+    if (configured && validRelay(relayUrl, new URL(configured))) return;
     return '拒绝连接：仅允许本机或已配置服务地址的加密连接。';
   } catch (e) {
     return `中转地址无效：${String(e)}`;

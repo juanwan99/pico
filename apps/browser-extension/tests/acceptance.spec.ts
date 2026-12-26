@@ -14,18 +14,25 @@ async function configure(env: any, login = true) {
   await expect(env.manage.getByLabel('服务地址')).toHaveValue(env.origin);
 }
 async function request(env: any) {
-  const pending = env.context.waitForEvent('page', (p: any) => p.url().includes('/connect.html'));
+  let initialUrl = '';
+  const pending = env.context.waitForEvent('page', (p: any) => {
+    if (!p.url().includes('/connect.html')) return false;
+    initialUrl = p.url();
+    return true;
+  });
   await env.manage.getByRole('button', { name: '连接', exact: true }).click();
-  return await pending;
+  return { page: await pending, initialUrl };
 }
 async function approve(env: any, user: any, pick: any) {
-  const page = await request(env);
-  const query = new URL(page.url()).searchParams;
+  const { page, initialUrl } = await request(env);
+  const query = new URL(initialUrl).searchParams;
   expect(query.get('protocolVersion')).toBe('3');
   expect(query.get('tabGroupTitle')).toBe('助手');
   expect(query.has('token')).toBe(false);
   const relay = new URL(query.get('mcpRelayUrl')!);
   expect(relay.origin).toBe(env.origin.replace('https:', 'wss:'));
+  expect(relay.searchParams.get('ticket')).toBeTruthy();
+  await expect.poll(() => page.url()).toBe(`chrome-extension://${extensionId}/connect.html`);
   if (env.capture) await page.screenshot({ path: test.info().outputPath('02-picker.png'), fullPage: true });
   const ticket = relay.searchParams.get('ticket')!;
   await user.allow(page, pick);
@@ -72,17 +79,39 @@ test('401 opens login, asks teacher to log in, never opens relay', async ({ env 
   await configure(env, false);
   const pending = env.context.waitForEvent('page', (p: any) => p.url() === env.origin + '/login');
   await env.manage.getByRole('button', { name: '连接', exact: true }).click();
-  await pending;
+  const login = await pending;
+  await expect(login).toHaveTitle('Login');
   await expect(env.manage.getByRole('alert')).toContainText('请先登录');
   expect(env.state.requests).toBe(1); expect(env.state.upgrades).toBe(0);
 });
 
+for (const mode of ['wrong-state', 'missing-ticket']) test(`${mode} ticket response is refused`, async ({ env }) => {
+  await configure(env);
+  env.state.ticketMode = mode;
+  const pending = env.context.waitForEvent('page', (p: any) => p.url().includes('/browser-connect?state='));
+  await env.manage.getByRole('button', { name: '连接', exact: true }).click();
+  await pending;
+  await expect(env.manage.getByRole('alert')).toContainText(mode === 'wrong-state' ? '状态不匹配' : '未返回连接票');
+  expect(env.state.upgrades).toBe(0);
+  env.state.ticketMode = '';
+});
+
+test('closing the ticket page resets the connect button', async ({ env }) => {
+  await configure(env);
+  const pending = env.context.waitForEvent('page', (p: any) => p.url().includes('/browser-connect?state='));
+  await env.manage.getByRole('button', { name: '连接', exact: true }).click();
+  const ticket = await pending;
+  await ticket.goto('about:blank');
+  await ticket.close();
+  await expect(env.manage.getByRole('button', { name: '连接', exact: true })).toBeEnabled();
+});
+
 for (const reason of ['invalid', 'expired']) test(`${reason} ticket fails once without refreshing or reconnecting`, async ({ env, user }) => {
   await user.openTab('Teacher'); await configure(env);
-  const page = await request(env);
+  const { page, initialUrl } = await request(env);
   if (reason === 'expired') env.expire();
   else {
-    const url = new URL(page.url());
+    const url = new URL(initialUrl);
     const relay = new URL(url.searchParams.get('mcpRelayUrl')!);
     relay.searchParams.set('ticket', 'invalid'); url.searchParams.set('mcpRelayUrl', relay.href);
     await page.goto(url.href);
@@ -104,12 +133,13 @@ test('unconfigured hosts and insecure remote relay are refused; token cannot byp
     await expect(page.locator('.status-banner.error')).toContainText('拒绝');
     expect(env.sockets.size).toBe(0); await page.close();
   }
-  const page = await request(env);
-  await page.goto(page.url() + '&token=unused&resumeSession=true');
-  await expect(page.getByRole('button', { name: '允许连接', exact: true })).toBeVisible();
+  const ticket = await request(env);
+  await ticket.page.goto(ticket.initialUrl + '&token=unused&resumeSession=true');
+  await expect(ticket.page.getByRole('button', { name: '允许连接', exact: true })).toBeVisible();
   expect(env.state.upgrades).toBe(0);
   await expect(env.manage.locator('.auth-token-code')).toHaveCount(0);
 });
+
 
 test('empty state requires explicit approval, concurrent connections keep separate tab ownership', async ({ env, user }) => {
   await configure(env);
