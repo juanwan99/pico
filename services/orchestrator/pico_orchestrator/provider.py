@@ -270,13 +270,20 @@ def rubric_backend_model() -> str:
         return cfg.model
     school = current_grading_school()
     if school is not None:
-        return (
+        from pico_orchestrator.grading_models import get_pinned_rubric_model, pin_rubric_model
+
+        pinned = get_pinned_rubric_model()
+        if pinned:
+            return pinned
+        chosen = (
             grading_model("rubric", school)
             or grading_model("ocr", school)
             or (os.environ.get("PICO_RUBRIC_MODEL") or "").strip()
             or (os.environ.get("PICO_OCR_MODEL") or "").strip()
             or product_backend_model(deep=False)
         )
+        pin_rubric_model(chosen)
+        return chosen
     return (
         (os.environ.get("PICO_RUBRIC_MODEL") or "").strip()
         or (os.environ.get("PICO_OCR_MODEL") or "").strip()
@@ -1061,7 +1068,9 @@ async def stream_chat(
         and not rubric_lane
     )
     fixed_model = verify_lane or transcribe_lane or rubric_lane or score_lane
-    effective_thinking = lane_thinking if (verify_lane and thinking is None) else thinking
+    effective_thinking = (
+        lane_thinking if ((verify_lane or rubric_lane) and thinking is None) else thinking
+    )
     ocr_lane = (
         _bare_model(model).lower() in {OCR_LANE, OCR_VERIFY_LANE, RUBRIC_LANE}
         or current_grading_school() is not None
@@ -1176,10 +1185,10 @@ async def stream_chat(
         ]
 
     # Same New API, next model when the primary's channel is down (#1248).
-    # Grading scores (#1643), transcription (#1630), and verification (#1502) stay on their
-    # configured model, ignoring brain_candidates / mark_down and long-session models.
+    # Grading scores (#1643), transcription (#1630), verification (#1502), and rubric
+    # generation stay on their configured model, ignoring brain_candidates / mark_down.
     models = [model_id]
-    if score_lane and finish_out is not None:
+    if (score_lane or rubric_lane) and finish_out is not None:
         finish_out["model"] = model_id
     if fixed_model:
         from pico_orchestrator.brain_ha import long_session_models
@@ -1303,6 +1312,6 @@ async def stream_chat(
     finally:
         with suppress(Exception):
             await pieces.aclose()
-    if finish_out is not None and (mid != model_id or verify_lane):
-        # Always report answering model on backup failover or verify lane (covers hot-switch).
+    if finish_out is not None and (mid != model_id or verify_lane or rubric_lane):
+        # Always report the answering model on backup failover or fixed marking lanes.
         finish_out["model"] = mid

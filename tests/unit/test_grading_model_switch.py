@@ -37,7 +37,7 @@ def test_effective_layers_school_over_default_over_env() -> None:
 
 def test_rubric_effective_falls_back_to_ocr_env() -> None:
     env = {**ENV, "PICO_RUBRIC_MODEL": "gemini-rubric-env"}
-    assert gm.effective({}, "g26", env)["rubric"] == "gemini-3.8-flash"
+    assert gm.effective({}, "g26", env)["rubric"] == "gemini-rubric-env"
     assert gm.effective({}, None, env)["rubric"] == "gemini-rubric-env"
     data = {"schools": {"g26": {"ocr": "gemini-school-ocr"}}}
     assert gm.effective(data, "g26", env)["rubric"] == "gemini-school-ocr"

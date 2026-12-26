@@ -118,15 +118,25 @@ def effective(data: dict, school: str | None, env: dict[str, str]) -> dict[str, 
     layers = [data.get("default") or {}]
     if school:
         layers.append((data.get("schools") or {}).get(school) or {})
-    rubric_configured = False
+    file_ocr = ""
+    file_rubric = ""
     for layer in layers:
         for role in ROLES:
-            if str(layer.get(role) or "").strip():
-                base[role] = str(layer[role]).strip()
-                if role == "rubric":
-                    rubric_configured = True
-    if school and not rubric_configured:
-        base["rubric"] = base["ocr"] or base["score"]
+            value = str(layer.get(role) or "").strip()
+            if not value:
+                continue
+            base[role] = value
+            if role == "ocr":
+                file_ocr = value
+            elif role == "rubric":
+                file_rubric = value
+    if not file_rubric:
+        base["rubric"] = (
+            file_ocr
+            or env.get("PICO_RUBRIC_MODEL", "").strip()
+            or env.get("PICO_OCR_MODEL", "").strip()
+            or base["score"]
+        )
     return base
 
 
