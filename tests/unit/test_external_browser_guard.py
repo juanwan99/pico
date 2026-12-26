@@ -588,21 +588,31 @@ async def test_detached_focus_requires_teacher(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_password_fill_traceback_masks_call_log(monkeypatch):
+async def test_password_fill_is_rejected_without_echoing_secret():
     ext, _, _, page = base._make_ext()
     page.elements["e1"]["type"] = "password"
     ext.begin_control()
     await ext.snapshot()
     password = "Synthetic&Fill1691"
 
-    async def failed(self, text, **kwargs):
-        raise RuntimeError(f"fill failed: {text} {html.escape(text)}")
-
-    monkeypatch.setattr(base.FakeLocator, "fill", failed)
     with pytest.raises(ToolError) as err:
         await ext.type_ref("e1", password, submit=False)
-    assert err.value.code == "external_browser.action_failed"
+    assert err.value.code == "external_browser.password_forbidden"
     assert "Synthetic" not in "".join(traceback.format_exception(err.value))
+
+
+@pytest.mark.asyncio
+async def test_external_browser_refuses_password_field_filling() -> None:
+    ext, _, _, page = base._make_ext()
+    page.elements["e1"]["type"] = "password"
+    ext.begin_control()
+    await ext.snapshot()
+
+    with pytest.raises(ToolError) as err:
+        await ext.type_ref("e1", "secret", submit=False)
+
+    assert err.value.code == "external_browser.password_forbidden"
+    assert not [action for action in page.actions if action[0] == "fill"]
 
 
 @pytest.mark.asyncio
@@ -656,20 +666,15 @@ async def test_unreadable_chooser_origin_hands_off_before_set_files(monkeypatch,
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("batch", [True, False])
-async def test_cached_password_typed_before_form_disappears(batch):
+async def test_existing_password_is_masked_without_filling():
     ext, _, _, page = base._make_ext()
     page.elements["e1"]["type"] = "password"
+    page.passwords = ["TypedSecret1691"]
     ext.begin_control()
     await ext.snapshot()
-    secret = "TypedSecret1691"
-    if batch:
-        await ext.fill_form([{"ref": "e1", "value": secret}])
-    else:
-        await ext.type_ref("e1", secret, submit=False)
-    page.snapshot_text = f"- text: {secret}"
+    page.snapshot_text = "- text: TypedSecret1691"
     snap = await ext.snapshot()
-    assert secret not in snap and SECRET_MASK in snap
+    assert "TypedSecret1691" not in snap and SECRET_MASK in snap
 
 
 @pytest.mark.asyncio
@@ -1291,7 +1296,7 @@ async def test_review_typed_password_normalized_after_form_removed():
     ext.begin_control()
     await ext.snapshot()
     page.elements["e1"]["type"] = "password"
-    await ext.type_ref("e1", "  one   two  ", submit=False)
+    page.passwords = ["  one   two  "]
     page.snapshot_text = "- text: one two"
     assert "one two" not in await ext.snapshot()
 

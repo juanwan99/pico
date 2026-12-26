@@ -19,7 +19,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Button, ListItem, PageHeader, TabItem } from './tabItem';
-import { serviceUrl } from './service';
+import { serviceUrl, validRelay } from './service';
 import * as icons from './icons';
 
 import type { CandidateGroup, Candidates, PageMessage, Selection, SessionOptions } from '../types';
@@ -54,17 +54,15 @@ function sessionOptions(): SessionOptions {
 
 async function relayUrlError(relayUrl: string | null): Promise<string | undefined> {
   if (!relayUrl)
-    return 'Missing mcpRelayUrl parameter in URL.';
+    return '缺少中转地址。';
   try {
     const relay = new URL(relayUrl);
-    if ((relay.hostname === '127.0.0.1' || relay.hostname === '[::1]') && ['ws:', 'wss:'].includes(relay.protocol))
-      return;
     const configured = await serviceUrl();
-    if (configured && relay.protocol === 'wss:' && relay.origin === configured.replace(/^https:/, 'wss:'))
-      return;
+    if (['localhost', '127.0.0.1', '[::1]'].includes(relay.hostname) && ['ws:', 'wss:'].includes(relay.protocol)) return;
+    if (configured && validRelay(relayUrl, new URL(configured))) return;
     return '拒绝连接：仅允许本机或已配置服务地址的加密连接。';
   } catch (e) {
-    return `Invalid mcpRelayUrl parameter in URL: ${relayUrl}. ${e}`;
+    return `中转地址无效：${String(e)}`;
   }
 }
 
@@ -77,7 +75,7 @@ function protocolVersionError(): Status | undefined {
   if (options.protocolVersion > Math.max(...SUPPORTED_PROTOCOL_VERSIONS))
     return { type: 'error', versionMismatch: { extensionVersion: chrome.runtime.getManifest().version } };
   if (options.protocolVersion < Math.min(...SUPPORTED_PROTOCOL_VERSIONS))
-    return { type: 'error', message: 'The client uses an unsupported protocol version. Update Playwright MCP or CLI to the latest version.' };
+    return { type: 'error', message: '连接协议版本不受支持，请更新连接端。' };
 }
 
 const ConnectApp: React.FC = () => {
@@ -89,13 +87,14 @@ const ConnectApp: React.FC = () => {
     setCandidates(null);
     const response = await chrome.runtime.sendMessage<PageMessage>({ type: 'connect', options, selection }).catch(e => ({ error: String(e) }));
     if (response?.success)
-      setStatus({ type: 'connected', message: `"${options.clientName}" connected.` });
+      setStatus({ type: 'connected', message: `“${options.clientName}”已连接。` });
     else
       setStatus({ type: 'error', message: `连接失败：${response?.error || options.clientName}` });
   }, []);
 
   useEffect(() => {
     const start = async () => {
+      history.replaceState(null, '', chrome.runtime.getURL('connect.html'));
       const relayUrl = params.get('mcpRelayUrl');
       const urlError = await relayUrlError(relayUrl);
       if (urlError) {
@@ -127,7 +126,7 @@ const ConnectApp: React.FC = () => {
   return (
     <div className='page'>
       <PageHeader>
-        <a className='page-header-link' href='manage.html' target='_blank' rel='noreferrer'>Manage clients</a>
+        <a className='page-header-link' href='manage.html' target='_blank' rel='noreferrer'>管理连接</a>
       </PageHeader>
       <div className='card'>
         {status && <StatusBanner status={status} />}
@@ -137,19 +136,19 @@ const ConnectApp: React.FC = () => {
             <div className='warning-banner'>
               {icons.alert()}
               <div>
-                连接后，助手可操作你选中的标签页或标签组，也能读取浏览器配置级的 Cookie。
+                连接后，助手可操作你选中的标签页或标签组，也能读取浏览器配置级的登录信息。
                 每次连接都需要你手动确认。可在管理页断开连接。
               </div>
             </div>
 
             {candidates && <>
               <div className='muted'>
-                Select one tab group or some tabs for the client.
-                {options.tabGroup && <> You can drag more tabs into the tab group of the client later.</>}
+                请选择一个标签组或若干标签。
+                {options.tabGroup && <> 之后也可以把更多标签拖入该连接的标签组。</>}
               </div>
               {candidates.groups.length > 0 && (
                 <div>
-                  <h2 className='list-title'>Tab groups</h2>
+                  <h2 className='list-title'>标签组</h2>
                   <div className='list'>
                     {candidates.groups.map(group => (
                       <GroupItem
@@ -164,7 +163,7 @@ const ConnectApp: React.FC = () => {
               )}
               {candidates.tabs.length > 0 && (
                 <div>
-                  <h2 className='list-title'>Tabs</h2>
+                  <h2 className='list-title'>标签页</h2>
                   <div className='list'>
                     {candidates.tabs.map(tab => (
                       <TabItem
@@ -184,7 +183,7 @@ const ConnectApp: React.FC = () => {
         {candidates && (
           <div className='card-footer'>
             <div className='muted'>{selectionSummary(selection)}</div>
-            <Button variant='primary' onClick={() => connect(selection)}>Allow</Button>
+            <Button variant='primary' onClick={() => connect(selection)}>允许连接</Button>
           </div>
         )}
       </div>
@@ -194,11 +193,11 @@ const ConnectApp: React.FC = () => {
 
 function selectionSummary(selection: Selection): string {
   if (selection.groupId !== undefined)
-    return '1 tab group selected.';
+    return '已选择 1 个标签组。';
   const count = selection.tabIds?.length ?? 0;
   if (count)
-    return count === 1 ? '1 tab selected.' : `${count} tabs selected.`;
-  return 'Nothing selected. The client gets a new blank tab.';
+    return count === 1 ? '已选择 1 个标签页。' : `已选择 ${count} 个标签页。`;
+  return '未选择标签，连接端会得到一个空白标签页。';
 }
 
 // The colors that Chrome uses for tab groups.
@@ -218,8 +217,8 @@ const GroupItem: React.FC<{ group: CandidateGroup, checked: boolean, onClick: ()
   return (
     <ListItem
       icon={<span className='tab-favicon group-dot' style={{ backgroundColor: GROUP_COLORS[group.color] }} />}
-      title={group.title || 'Unnamed group'}
-      subtitle={`Tab group, ${group.tabs.length === 1 ? '1 tab' : `${group.tabs.length} tabs`}`}
+      title={group.title || '未命名标签组'}
+      subtitle={`标签组，${group.tabs.length === 1 ? '1 个标签页' : `${group.tabs.length} 个标签页`}`}
       checked={checked}
       onClick={onClick}
     />
@@ -227,15 +226,7 @@ const GroupItem: React.FC<{ group: CandidateGroup, checked: boolean, onClick: ()
 };
 
 const VersionMismatchError: React.FC<{ extensionVersion: string }> = ({ extensionVersion }) => {
-  const readmeUrl = 'https://github.com/microsoft/playwright/blob/main/packages/extension/README.md';
-  const chromeWebStoreUrl = 'https://chromewebstore.google.com/detail/playwright-extension/mmlmfjhmonkocbjadbfplnigmagldckm';
-  return (
-    <div>
-      Playwright client trying to connect requires newer extension version (current version: {extensionVersion}).{' '}
-      Update <a href={chromeWebStoreUrl} target='_blank' rel='noopener noreferrer'>Playwright Extension</a> from the Chrome Web Store to the latest version.{' '}
-      See <a href={readmeUrl} target='_blank' rel='noopener noreferrer'>installation instructions</a> for more details.
-    </div>
-  );
+  return <div>连接端需要更新扩展版本（当前版本：{extensionVersion}）。</div>;
 };
 
 const StatusBanner: React.FC<{ status: Status }> = ({ status }) => {

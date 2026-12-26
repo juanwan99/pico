@@ -245,6 +245,8 @@ class ExternalBrowserPage(ExternalBrowserSession):
         await self._run(self._sel(loc, values), page, "下拉框选项选不进去", frame=frame)
     async def type_ref(self, ref: str, text: str, *, submit: bool, slowly: bool = False) -> None:
         page, loc, info, frame = await self._prepare_ref(ref)
+        if info.get("type") == "password":
+            raise _eb("password_forbidden", "外部浏览器禁止填写密码框")
         if submit and (step := high_risk_submit(info)):
             raise self._wait_human(step)
         t = loc.locator(_b.EDIT_HOST_XPATH) if info.get("inside_editable") else loc
@@ -278,6 +280,8 @@ class ExternalBrowserPage(ExternalBrowserSession):
             try:
                 page, loc, info, frame = await self._prepare_ref(ref)
                 tag, kind, role = (str(info.get(k) or "").lower() for k in ("tag", "type", "role"))
+                if kind == "password":
+                    raise _eb("password_forbidden", "外部浏览器禁止填写密码框")
                 if tag == "input" and kind == "file":
                     raise self._wait_human("上传文件")
                 chk = kind in {"checkbox", "radio"} or role in _b.CHECK_ROLES

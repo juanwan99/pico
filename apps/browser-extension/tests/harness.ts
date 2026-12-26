@@ -182,7 +182,7 @@ export class User {
     if (pick.offered)
       await expect(connectPage.locator('.tab-item .tab-title')).toHaveText(pick.offered);
     if (pick.group)
-      await row(pick.group).filter({ hasText: 'Tab group' }).click();
+      await row(pick.group).filter({ hasText: '标签组' }).click();
     for (const title of pick.tabs ?? [])
       await row(title).getByRole('checkbox').check();
     await clickAllow(connectPage);

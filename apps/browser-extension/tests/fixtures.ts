@@ -13,7 +13,7 @@ export let extensionId = '';
 export { expect };
 export async function clickAllow(page: Page) {
   // Upstream closes the connect page after approval; wait for that completion too.
-  await page.getByRole('button', { name: 'Allow', exact: true }).click().catch(error => { if (!page.isClosed()) throw error; });
+  await page.getByRole('button', { name: '允许连接', exact: true }).click().catch(error => { if (!page.isClosed()) throw error; });
 }
 export function waitForConnectPage(context: BrowserContext) {
   return context.waitForEvent('page', p => p.url().includes('/connect.html'));
@@ -24,16 +24,43 @@ export const test = base.extend<{ env: any, user: User, connect: any, connectCDP
     const contents = new Map<string, string>();
     const tickets = new Set<string>();
     const sockets = new Map<string, WebSocket>();
-    const state = { requests: 0, upgrades: 0, cookies: '', method: '' };
+    const state = { requests: 0, upgrades: 0, cookies: '', method: '', ticketMode: '' };
     const handler = (req: any, res: any) => {
-      if (req.url === '/v1/browser-bridge/ticket') {
+      if (req.url?.startsWith('/browser-connect')) {
+        const parsed = new URL(req.url, 'https://service.test');
+        if (!parsed.searchParams.has('state')) {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.end('<title>Browser Connect</title>');
+          return;
+        }
         state.requests++; state.cookies = req.headers.cookie || ''; state.method = req.method;
-        res.setHeader('Access-Control-Allow-Origin', `chrome-extension://${extensionId}`);
-        res.setHeader('Access-Control-Allow-Credentials', 'true');
-        res.setHeader('Content-Type', 'application/json');
-        res.statusCode = state.cookies.includes('session=teacher') ? 200 : 401;
+        if (!state.cookies.includes('session=teacher')) {
+          res.statusCode = 302;
+          res.setHeader('Location', '/login');
+          res.end();
+          return;
+        }
+        if (state.ticketMode === 'hold') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.end('<title>Waiting Ticket</title>');
+          return;
+        }
         const ticket = randomUUID(); tickets.add(ticket);
-        res.end(JSON.stringify({ ticket, expires_in: 60 }));
+        const host = req.headers.host!;
+        const relay = state.ticketMode === 'bad-relay'
+          ? 'wss://other.test/v1/browser-bridge/ws'
+          : state.ticketMode === 'loopback-relay'
+            ? 'ws://127.0.0.1:9999/v1/browser-bridge/ws'
+            : state.ticketMode === 'insecure-relay'
+              ? `ws://${host}/v1/browser-bridge/ws`
+              : `wss://${host}/v1/browser-bridge/ws`;
+        const returnedState = state.ticketMode === 'wrong-state' ? 'wrong' : parsed.searchParams.get('state') || '';
+        const ticketPart = state.ticketMode === 'missing-ticket' ? '' : `&ticket=${ticket}`;
+        res.statusCode = 302;
+        res.setHeader('Location', `/browser-connect#state=${encodeURIComponent(returnedState)}${ticketPart}&relay=${encodeURIComponent(relay)}`);
+        res.end();
       } else if (req.url === '/login') {
         res.setHeader('Set-Cookie', 'session=teacher; Secure; HttpOnly; SameSite=None');
         res.end('<title>Login</title>');
