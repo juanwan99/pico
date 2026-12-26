@@ -139,6 +139,14 @@ class ExternalBrowserRuntime:
             },
             on_disconnect=on_disconnect,
         )
+        current_record = registry.connection_for(*key, kind="browser")
+        if (
+            current_record is None
+            or current_record.state != "connected"
+            or current_record.connection_id != record.connection_id
+        ):
+            await page.close()
+            raise _tool_error("not_connected", "浏览器扩展已断开，请重新连接")
         managed = _ManagedPage(page, record.connection_id, asyncio.get_running_loop().time())
         self._pages[key] = managed
         if record.engine is not None:

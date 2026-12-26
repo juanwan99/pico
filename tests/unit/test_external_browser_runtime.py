@@ -47,6 +47,48 @@ async def test_unconnected_tool_has_stable_error() -> None:
     assert exc.value.code == "external_browser.not_connected"
 
 
+@pytest.mark.asyncio
+async def test_connection_drop_during_cdp_attach_does_not_leave_page_managed(monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    import app.external_browser_runtime as runtime_module
+    from app.external_browser_runtime import ExternalBrowserRuntime
+    from pico_orchestrator.gateway import ToolError
+    from sandbox_worker import external_browser
+
+    runtime = ExternalBrowserRuntime()
+    record = SimpleNamespace(connection_id="connection-a", state="connected", engine=None)
+    calls = 0
+
+    def connection_for(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return record if calls == 1 else None
+
+    class FakePage:
+        state = "observing"
+        close_calls = 0
+
+        async def close(self):
+            self.close_calls += 1
+
+    page = FakePage()
+    monkeypatch.setenv("PICO_API_PORT", "18765")
+    monkeypatch.setattr(runtime_module.registry, "connection_for", connection_for)
+    monkeypatch.setattr(external_browser, "connect_external_browser", lambda *args, **kwargs: _resolved(page))
+
+    with pytest.raises(ToolError) as exc:
+        await runtime._page_for(_principal())
+
+    assert exc.value.code == "external_browser.not_connected"
+    assert page.close_calls == 1
+    assert runtime._pages == {}
+
+
+async def _resolved(value):
+    return value
+
+
 def _principal():
     from types import SimpleNamespace
 
