@@ -42,6 +42,8 @@ try:
 except ImportError:
     pass
 
+from pico_orchestrator.usage_hook import ENTRY_WORKBENCH_AUTOMATION, ENTRY_WORKBENCH_PROXY
+
 import app.workbench_daily as workbench_daily  # noqa: PLR0402
 from app import chat_mask_route, conversations_route, run_seen, run_service, task_create, usage_page
 from app.auth import (
@@ -777,16 +779,23 @@ class UsageRecord(BaseModel):
     bill_to: str
 
 
+DSH_USAGE_ENTRIES = frozenset(
+    {
+        ENTRY_WORKBENCH_PROXY,
+        ENTRY_WORKBENCH_AUTOMATION,
+        "workbench.mobile",
+        "sidebar.propose",
+        "sidebar.handoff",
+        "sidebar.lesson-chat",
+    }
+)
+
+
 @app.post("/v1/internal/usage/record", dependencies=[Depends(require_service_token)])
 async def usage_record(body: UsageRecord) -> dict:
-    from pico_orchestrator.usage_hook import ENTRY_WORKBENCH_AUTOMATION, ENTRY_WORKBENCH_PROXY
-
     from app.usage_ledger import BILL_TO, record_usage_event
 
-    if (
-        body.entry not in (ENTRY_WORKBENCH_PROXY, ENTRY_WORKBENCH_AUTOMATION)
-        or body.bill_to not in BILL_TO
-    ):
+    if body.entry not in DSH_USAGE_ENTRIES or body.bill_to not in BILL_TO:
         raise HTTPException(422, detail={"code": "usage.invalid", "message": "用量入口或账别有误"})
     row = await record_usage_event(
         **body.model_dump(exclude={"call_id", "conversation_id", "cached_tokens"}),

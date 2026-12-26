@@ -1312,6 +1312,100 @@ async def test_token_service_record(client, school, monkeypatch):
     assert (await record(call_id="c5")).status_code >= 500
 
 
+async def test_token_service_record_dsh_entries(client, school):
+    async def record(**changes):
+        return await client.post(
+            "/v1/internal/usage/record",
+            headers=_SERVICE,
+            json={**_RECORD, **changes},
+        )
+
+    # 无记录成员空状态
+    assert (await client.get(_ALLOWANCE.replace("m1", "m2"), headers=_SERVICE)).json() == {
+        "used_tokens_today": 0,
+        "allowance_tokens_today": None,
+    }
+    # 新入口同样受服务令牌强校验
+    for bad_auth in ({}, {"Authorization": "Bearer wrong"}):
+        denied = await client.post(
+            "/v1/internal/usage/record",
+            headers=bad_auth,
+            json={**_RECORD, "call_id": "c-unauth", "entry": "sidebar.lesson-chat", "bill_to": "school"},
+        )
+        assert denied.status_code == 401
+
+    expected = [
+        ("c-web", "workbench.web", "member", "school-a", "m1", 10),
+        ("c-auto", "workbench.automation", "member", "school-a", "m1", 20),
+        ("c-mobile", "workbench.mobile", "member", "school-a", "m1", 30),
+        ("c-propose", "sidebar.propose", "member", "school-a", "m1", 40),
+        ("c-handoff", "sidebar.handoff", "member", "school-a", "m1", 50),
+        ("c-lesson", "sidebar.lesson-chat", "school", "school-a", "m1", 500),
+        ("c-other-member", "sidebar.propose", "member", "school-a", "m2", 70),
+        ("c-other-school", "sidebar.propose", "member", "school-b", "m1", 80),
+    ]
+    ids = {}
+    for call_id, entry, bill_to, school_id, membership_id, tokens in expected:
+        resp = await record(
+            call_id=call_id,
+            entry=entry,
+            bill_to=bill_to,
+            school_id=school_id,
+            membership_id=membership_id,
+            prompt_tokens=tokens,
+            cached_tokens=0,
+            completion_tokens=0,
+            total_tokens=tokens,
+        )
+        assert resp.status_code == 200, (entry, resp.text)
+        ids[call_id] = resp.json()["id"]
+
+    # 幂等重放不重复写账
+    replay = await record(
+        call_id="c-lesson",
+        entry="sidebar.lesson-chat",
+        bill_to="school",
+        prompt_tokens=500,
+        cached_tokens=0,
+        completion_tokens=0,
+        total_tokens=500,
+    )
+    assert replay.status_code == 200 and replay.json()["id"] == ids["c-lesson"]
+
+    # 未登记 / 越权入口与非法 bill_to 一律 422 拒收
+    for bad_entry in ("", "unregistered", "workbench.unregistered", "exam.score", "hack.me"):
+        bad = await record(call_id=f"bad-{bad_entry}", entry=bad_entry)
+        assert bad.status_code == 422, bad_entry
+        assert bad.json()["detail"]["code"] == "usage.invalid"
+    assert (await record(call_id="bad-bill", entry="sidebar.propose", bill_to="grading")).status_code == 422
+
+    # 导出按学校隔离，原样带出 entry / bill_to / source="dsh"
+    exported_a = (
+        await client.get("/v1/internal/usage/export?school_id=school-a", headers=_SERVICE)
+    ).json()["events"]
+    assert len(exported_a) == 7
+    by_id = {ev["id"]: ev for ev in exported_a}
+    for call_id, entry, bill_to, school_id, membership_id, tokens in expected:
+        if school_id != "school-a":
+            continue
+        ev = by_id[ids[call_id]]
+        assert ev["source"] == "dsh"
+        assert ev["membership_id"] == membership_id
+        assert ev["total_tokens"] == tokens
+        assert ev["extra"]["entry"] == entry
+        assert ev["extra"]["bill_to"] == bill_to
+
+    # 公账 sidebar.lesson-chat (500) 不计入 m1 个人当日已用额度（10+20+30+40+50 = 150），且成员/学校互不串账
+    assert (await client.get(_ALLOWANCE, headers=_SERVICE)).json() == {
+        "used_tokens_today": 150,
+        "allowance_tokens_today": 90,
+    }
+    assert (await client.get(_ALLOWANCE.replace("m1", "m2"), headers=_SERVICE)).json() == {
+        "used_tokens_today": 70,
+        "allowance_tokens_today": None,
+    }
+
+
 @pytest.mark.parametrize("door", ["mobile", "retry", "web", "sidebar"])
 async def test_token_gate_before_new_run(client, school, monkeypatch, door):
     from app import run_service
