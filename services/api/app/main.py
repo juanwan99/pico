@@ -777,6 +777,7 @@ class UsageRecord(BaseModel):
     total_tokens: int | None = Field(ge=0)
     entry: str
     bill_to: str
+    field_id: str | None = None
 
 
 DSH_USAGE_ENTRIES = frozenset(
@@ -793,10 +794,19 @@ DSH_USAGE_ENTRIES = frozenset(
 
 @app.post("/v1/internal/usage/record", dependencies=[Depends(require_service_token)])
 async def usage_record(body: UsageRecord) -> dict:
+    from pico_orchestrator.usage_hook import valid_field_id
+
     from app.usage_ledger import BILL_TO, record_usage_event
 
     if body.entry not in DSH_USAGE_ENTRIES or body.bill_to not in BILL_TO:
         raise HTTPException(422, detail={"code": "usage.invalid", "message": "用量入口或账别有误"})
+    if body.field_id is not None and (
+        body.bill_to != "school" or valid_field_id(body.field_id) is None
+    ):
+        raise HTTPException(
+            422,
+            detail={"code": "usage.invalid", "message": "field_id 仅适用于学校公账且必须是小写 UUID"},
+        )
     row = await record_usage_event(
         **body.model_dump(exclude={"call_id", "conversation_id", "cached_tokens"}),
         extra={"conversation_id": body.conversation_id, "cached_tokens": body.cached_tokens},
