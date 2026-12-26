@@ -50,28 +50,81 @@ const ManageApp: React.FC = () => {
   const connect = async () => {
     setBusy(true);
     setMessage('');
+    let ticketTabId: number | undefined;
     try {
-      const service = new URL(await serviceUrl());
-      const response = await fetch(new URL('/v1/browser-bridge/ticket', service), {
-        method: 'POST', credentials: 'include',
+      const service = new URL(address.trim());
+      if (service.protocol !== 'https:')
+        throw new Error('服务地址须使用 HTTPS。');
+      await chrome.storage.local.set({ serviceUrl: service.origin });
+      setAddress(service.origin);
+      const stateBytes = crypto.getRandomValues(new Uint8Array(16));
+      const state = Array.from(stateBytes, byte => byte.toString(16).padStart(2, '0')).join('');
+      const returnedPromise = new Promise<{ ticket: string, relay?: string }>((resolve, reject) => {
+        let done = false;
+        const finish = (error?: Error, value?: { ticket: string, relay?: string }) => {
+          if (done) return;
+          done = true;
+          chrome.tabs.onUpdated.removeListener(updated);
+          chrome.tabs.onRemoved.removeListener(removed);
+          error ? reject(error) : resolve(value!);
+        };
+        const updated = (tabId: number, change: chrome.tabs.OnUpdatedInfo) => {
+          if (tabId !== ticketTabId || !change.url) return;
+          try {
+            const url = new URL(change.url);
+            if (url.origin === service.origin && url.pathname === '/login')
+              return finish(new Error('请先登录服务，再回来点连接。'));
+            if (url.origin !== service.origin || url.pathname !== '/browser-connect' || !url.hash) return;
+            const fragment = new URLSearchParams(url.hash.slice(1));
+            if (fragment.get('state') !== state) return finish(new Error('签票状态不匹配。'));
+            const ticket = (fragment.get('ticket') || '').trim();
+            if (!ticket) return finish(new Error('签票页未返回连接票。'));
+            const relay = (fragment.get('relay') || '').trim() || undefined;
+            if (relay && !validRelay(relay, service)) return finish(new Error('中转地址不符合安全规则。'));
+            finish(undefined, { ticket, relay });
+          } catch {
+            finish(new Error('签票回传地址无效。'));
+          }
+        };
+        const removed = (tabId: number) => {
+          if (tabId === ticketTabId) finish(new Error('签票页已关闭。'));
+        };
+        chrome.tabs.onUpdated.addListener(updated);
+        chrome.tabs.onRemoved.addListener(removed);
       });
-      if (response.status === 401) {
-        await chrome.tabs.create({ url: new URL('/login', service).href });
-        throw new Error('请先登录服务，再回来点连接。');
-      }
-      if (!response.ok)
-        throw new Error(`取连接票失败（${response.status}）。`);
-      const { ticket } = await response.json();
-      const relay = new URL('/v1/browser-bridge/ws', service);
-      relay.protocol = 'wss:';
-      relay.searchParams.set('ticket', ticket);
+      const ticketTab = await chrome.tabs.create({ url: `${service.origin}/browser-connect?state=${encodeURIComponent(state)}` });
+      ticketTabId = ticketTab.id;
+      if (ticketTabId === undefined)
+        throw new Error('无法打开签票页。');
+      const returned = await returnedPromise;
+      await chrome.tabs.remove(ticketTabId);
+      const relay = new URL(returned.relay || (() => {
+        const fallback = new URL('/v1/browser-bridge/ws', service);
+        fallback.protocol = 'wss:';
+        fallback.searchParams.set('ticket', returned.ticket);
+        return fallback.href;
+      })());
       const url = new URL(chrome.runtime.getURL('connect.html'));
       url.search = new URLSearchParams({ mcpRelayUrl: relay.href, protocolVersion: '3', tabGroupTitle: '助手', client: JSON.stringify({ name: '助手' }) }).toString();
       await chrome.tabs.create({ url: url.href });
     } catch (error) {
+      if (ticketTabId !== undefined)
+        await chrome.tabs.remove(ticketTabId).catch(() => undefined);
       setMessage(String(error));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const validRelay = (raw: string, service: URL): boolean => {
+    try {
+      const relay = new URL(raw);
+      const local = ['localhost', '127.0.0.1', '[::1]'].includes(service.hostname);
+      const host = relay.hostname === service.hostname || relay.hostname.endsWith(`.${service.hostname}`);
+      const protocol = local ? ['ws:', 'wss:'].includes(relay.protocol) : relay.protocol === 'wss:';
+      return protocol && host;
+    } catch {
+      return false;
     }
   };
 

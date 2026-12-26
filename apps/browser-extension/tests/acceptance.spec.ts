@@ -31,7 +31,7 @@ async function approve(env: any, user: any, pick: any) {
   await user.allow(page, pick);
   await expect.poll(() => env.sockets.has(ticket)).toBe(true);
   const browser = await chromium.connectOverCDP(env.prefix.replace('http:', 'ws:') + '/client?ticket=' + ticket);
-  expect(env.state.method).toBe('POST');
+  expect(env.state.method).toBe('GET');
   expect(env.state.cookies).toContain('session=teacher');
   return browser;
 }
@@ -88,7 +88,7 @@ for (const reason of ['invalid', 'expired']) test(`${reason} ticket fails once w
     await page.goto(url.href);
   }
   await page.locator('.tab-item').filter({ hasText: 'Teacher' }).getByRole('checkbox').check();
-  await page.getByRole('button', { name: 'Allow', exact: true }).click();
+  await page.getByRole('button', { name: '允许连接', exact: true }).click();
   await expect(page.locator('.status-banner.error')).toContainText('连接失败');
   // A second render and a later management action must not obtain another ticket.
   await env.manage.reload();
@@ -106,7 +106,7 @@ test('unconfigured hosts and insecure remote relay are refused; token cannot byp
   }
   const page = await request(env);
   await page.goto(page.url() + '&token=unused&resumeSession=true');
-  await expect(page.getByRole('button', { name: 'Allow', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '允许连接', exact: true })).toBeVisible();
   expect(env.state.upgrades).toBe(0);
   await expect(env.manage.locator('.auth-token-code')).toHaveCount(0);
 });

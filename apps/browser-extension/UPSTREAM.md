@@ -26,6 +26,13 @@ Modifications for #1640:
   fixtures with `tests/fixtures.ts`; the fake ticket server explicitly allows
   credentialed CORS from the test extension. `tests/protocol.spec.ts` is copied verbatim.
 - `playwright.config.ts`, `tests/acceptance.spec.ts`: local Chromium acceptance.
+- `.gitignore`: keeps build and Playwright output local.
+
+Step 3a changes use the service `/browser-connect` fragment handoff. The
+management page validates the HTTPS service origin, checks the returned state,
+ticket and optional WSS relay, then opens the manual tab picker. The picker
+clears its one-time URL with `history.replaceState` and keeps all connection
+approval in the teacher's explicit click.
 
 Transport, ownership, grouping, CDP policy and disconnect logic are unchanged.
 When the final tab closes the server receives `Target.detachedFromTarget`; upstream

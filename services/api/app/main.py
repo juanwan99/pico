@@ -76,6 +76,13 @@ from app.edu_school import router as edu_school_router
 from app.edu_sso import router as edu_sso_router
 from app.exam_answer_extract import router as exam_answer_extract_router
 from app.exam_super_import import router as exam_super_import_router
+from app.external_browser_runtime import (
+    external_browser_runtime,
+    register_external_browser_tools,
+)
+from app.external_browser_runtime import (
+    router as external_browser_router,
+)
 from app.gateway_status import account_soft_action, gateway_status
 from app.html_pages import router as html_pages_router
 from app.kb_rebuild import log_rebuild_result, rebuild_materials
@@ -149,6 +156,7 @@ async def lifespan(_app: FastAPI):
     get_settings().validate_production()
     _sync_settings_to_environ()
     await init_db()
+    external_browser_runtime.start()
     factory = run_service.session_factory()
     path = lock_path("background")
     owner_lock = None
@@ -197,6 +205,7 @@ async def lifespan(_app: FastAPI):
                 takeover.cancel()
                 with suppress(asyncio.CancelledError):
                     await takeover
+                await external_browser_runtime.close_all()
                 await _stop_background(_app, owner_lock is not None)
     finally:
         if owner_lock is not None:
@@ -285,6 +294,7 @@ app.include_router(html_pages_router)
 app.include_router(llm_pass_router)
 app.include_router(ws_proxy_router)
 app.include_router(browser_bridge_router)
+app.include_router(external_browser_router)
 app.include_router(desk_bridge_router)
 app.include_router(usage_page.router)
 app.include_router(workbench_daily.router)
@@ -907,6 +917,7 @@ async def list_tools(
     from pico_orchestrator.tools_builtin import build_default_gateway
 
     gw = build_default_gateway()
+    register_external_browser_tools(gw, external_browser_runtime)
     return {"tools": gw.list_tools(), "school_id": principal.school_id}
 
 
@@ -938,6 +949,7 @@ async def invoke_tool(
     from app.db import session_factory
 
     gw = build_default_gateway(LedgerArtifactStore(session_factory()))
+    register_external_browser_tools(gw, external_browser_runtime)
     from pico_orchestrator.usage_hook import bind_usage_context, reset_usage_context
 
     token = bind_usage_context(

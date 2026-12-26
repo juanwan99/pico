@@ -13,7 +13,7 @@ export let extensionId = '';
 export { expect };
 export async function clickAllow(page: Page) {
   // Upstream closes the connect page after approval; wait for that completion too.
-  await page.getByRole('button', { name: 'Allow', exact: true }).click().catch(error => { if (!page.isClosed()) throw error; });
+  await page.getByRole('button', { name: '允许连接', exact: true }).click().catch(error => { if (!page.isClosed()) throw error; });
 }
 export function waitForConnectPage(context: BrowserContext) {
   return context.waitForEvent('page', p => p.url().includes('/connect.html'));
@@ -26,14 +26,21 @@ export const test = base.extend<{ env: any, user: User, connect: any, connectCDP
     const sockets = new Map<string, WebSocket>();
     const state = { requests: 0, upgrades: 0, cookies: '', method: '' };
     const handler = (req: any, res: any) => {
-      if (req.url === '/v1/browser-bridge/ticket') {
+      if (req.url?.startsWith('/browser-connect')) {
         state.requests++; state.cookies = req.headers.cookie || ''; state.method = req.method;
-        res.setHeader('Access-Control-Allow-Origin', `chrome-extension://${extensionId}`);
-        res.setHeader('Access-Control-Allow-Credentials', 'true');
-        res.setHeader('Content-Type', 'application/json');
-        res.statusCode = state.cookies.includes('session=teacher') ? 200 : 401;
+        const query = new URL(req.url, 'https://service.test').searchParams;
+        if (!state.cookies.includes('session=teacher')) {
+          res.statusCode = 302;
+          res.setHeader('Location', '/login');
+          res.end();
+          return;
+        }
         const ticket = randomUUID(); tickets.add(ticket);
-        res.end(JSON.stringify({ ticket, expires_in: 60 }));
+        const host = req.headers.host!;
+        const relay = `wss://${host}/v1/browser-bridge/ws?ticket=${ticket}`;
+        res.statusCode = 302;
+        res.setHeader('Location', `/browser-connect#state=${encodeURIComponent(query.get('state') || '')}&ticket=${ticket}&relay=${encodeURIComponent(relay)}`);
+        res.end();
       } else if (req.url === '/login') {
         res.setHeader('Set-Cookie', 'session=teacher; Secure; HttpOnly; SameSite=None');
         res.end('<title>Login</title>');

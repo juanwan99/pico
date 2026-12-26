@@ -38,6 +38,19 @@ _SANDBOX_TOOLS = frozenset(
         "sandbox_browser_press_key",
         "sandbox_browser_wait_for",
         "sandbox_document_open",
+        "external_browser_status",
+        "external_browser_snapshot",
+        "external_browser_screenshot",
+        "external_browser_tabs",
+        "external_browser_navigate",
+        "external_browser_navigate_back",
+        "external_browser_click",
+        "external_browser_hover",
+        "external_browser_type",
+        "external_browser_select_option",
+        "external_browser_fill_form",
+        "external_browser_press_key",
+        "external_browser_wait_for",
     }
 )
 
