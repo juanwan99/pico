@@ -951,3 +951,58 @@ async def test_direct_deepseek_outage(client, monkeypatch, status, reason):
     assert set(calls) == {"deepseek-flash"}
     text = error["choices"][0]["delta"]["content"]
     assert text.removeprefix("【错误】") == "AI 暂时连不上，请过一会儿再发一次。不是你的问题写错。"
+
+
+@pytest.mark.parametrize("partial", ['{"text": "半截截断', ""])
+@pytest.mark.parametrize("finish_reason", ["content_filter", "SAFETY"])
+async def test_direct_content_filter_fails_with_non_retryable_code(
+    client, monkeypatch, partial, finish_reason
+):
+    async def filtered_stream(_prompt, *, usage_out, finish_out, **_kwargs):
+        finish_out["finish_reason"] = finish_reason
+        usage_out["prompt_tokens"] = 120
+        usage_out["completion_tokens"] = 40
+        if partial:
+            yield partial
+
+    monkeypatch.setattr(provider, "stream_chat", filtered_stream)
+
+    non_stream = await _chat(client, direct=True, stream=False)
+    assert non_stream.status_code == 502
+    assert _machine_fields(non_stream) == {
+        "code": "content_filter",
+        "retryable": False,
+        "owner": "model_upstream",
+    }
+    assert "安全审查" in non_stream.json()["error"]["message"]
+
+    streamed = await _chat(client, direct=True, stream=True)
+    assert streamed.status_code == 200
+    chunks = _error_chunks(streamed)
+    assert len(chunks) == 1
+    assert chunks[0]["pico_error"] == {
+        "code": "content_filter",
+        "retryable": False,
+        "owner": "model_upstream",
+    }
+    assert _sse_payloads(streamed)[-1]["choices"][0]["finish_reason"] == finish_reason
+    async with db_mod.session_factory()() as session:
+        runs = (await session.scalars(select(db_mod.RunRow))).all()
+        assert len(runs) == 2
+        assert all(r.status == "failed" for r in runs)
+        extras = [json.loads(x) for x in (await session.scalars(select(db_mod.UsageEventRow.extra_json))).all()]
+        assert len(extras) == 2
+        assert all(e["error_code"] == "content_filter" and e["http_status"] == 502 for e in extras)
+
+
+async def test_direct_length_with_text_still_returns_finish_reason(client, monkeypatch):
+    async def length_stream(_prompt, *, usage_out, finish_out, **_kwargs):
+        finish_out["finish_reason"] = "length"
+        usage_out["completion_tokens"] = 200
+        yield '{"text": "truncated"}'
+
+    monkeypatch.setattr(provider, "stream_chat", length_stream)
+    resp = await _chat(client, direct=True, stream=False)
+    assert resp.status_code == 200
+    assert resp.json()["choices"][0]["finish_reason"] == "length"
+
