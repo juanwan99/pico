@@ -15,10 +15,20 @@ async function configure(env: any, login = true) {
 }
 async function request(env: any) {
   let initialUrl = '';
-  const pending = env.context.waitForEvent('page', (p: any) => {
-    if (!p.url().includes('/connect.html')) return false;
-    initialUrl = p.url();
-    return true;
+  const pending = new Promise<any>(resolve => {
+    const onPage = (p: any) => {
+      const check = (url: string) => {
+        if (!url.includes('/connect.html')) return;
+        initialUrl = url;
+        env.context.off('page', onPage);
+        p.off('framenavigated', onNav);
+        resolve(p);
+      };
+      const onNav = (frame: any) => { if (frame === p.mainFrame()) check(frame.url()); };
+      p.on('framenavigated', onNav);
+      check(p.url());
+    };
+    env.context.on('page', onPage);
   });
   await env.manage.getByRole('button', { name: '连接', exact: true }).click();
   return { page: await pending, initialUrl };
@@ -85,25 +95,50 @@ test('401 opens login, asks teacher to log in, never opens relay', async ({ env 
   expect(env.state.requests).toBe(1); expect(env.state.upgrades).toBe(0);
 });
 
-for (const mode of ['wrong-state', 'missing-ticket']) test(`${mode} ticket response is refused`, async ({ env }) => {
+for (const [mode, expectedAlert] of [
+  ['wrong-state', '状态不匹配'],
+  ['missing-ticket', '未返回连接票'],
+  ['bad-relay', '不符合安全规则'],
+  ['loopback-relay', '不符合安全规则'],
+  ['insecure-relay', '不符合安全规则'],
+] as const) test(`${mode} ticket response is refused`, async ({ env }) => {
   await configure(env);
   env.state.ticketMode = mode;
-  const pending = env.context.waitForEvent('page', (p: any) => p.url().includes('/browser-connect?state='));
-  await env.manage.getByRole('button', { name: '连接', exact: true }).click();
-  await pending;
-  await expect(env.manage.getByRole('alert')).toContainText(mode === 'wrong-state' ? '状态不匹配' : '未返回连接票');
-  expect(env.state.upgrades).toBe(0);
-  env.state.ticketMode = '';
+  try {
+    await env.manage.getByRole('button', { name: '连接', exact: true }).click();
+    await expect(env.manage.getByRole('alert')).toContainText(expectedAlert);
+    expect(env.state.requests).toBe(1);
+    expect(env.state.upgrades).toBe(0);
+  } finally {
+    env.state.ticketMode = '';
+  }
 });
 
 test('closing the ticket page resets the connect button', async ({ env }) => {
   await configure(env);
-  const pending = env.context.waitForEvent('page', (p: any) => p.url().includes('/browser-connect?state='));
-  await env.manage.getByRole('button', { name: '连接', exact: true }).click();
-  const ticket = await pending;
-  await ticket.goto('about:blank');
-  await ticket.close();
-  await expect(env.manage.getByRole('button', { name: '连接', exact: true })).toBeEnabled();
+  env.state.ticketMode = 'hold';
+  try {
+    const pending = env.context.waitForEvent('page');
+    await env.manage.getByRole('button', { name: '连接', exact: true }).click();
+    const ticket = await pending;
+    await ticket.waitForURL(/\/browser-connect\?state=/);
+    await ticket.close();
+    await expect(env.manage.getByRole('alert')).toContainText('签票页已关闭');
+    await expect(env.manage.getByRole('button', { name: '连接', exact: true })).toBeEnabled();
+  } finally {
+    env.state.ticketMode = '';
+  }
+});
+
+test('connecting with unsaved address saves it before opening ticket page', async ({ env }) => {
+  const login = await env.context.newPage();
+  await login.goto(env.origin + '/login');
+  await login.close();
+  await env.manage.getByLabel('服务地址').fill(env.origin);
+  const { page } = await request(env);
+  await page.close();
+  await env.manage.reload();
+  await expect(env.manage.getByLabel('服务地址')).toHaveValue(env.origin);
 });
 
 for (const reason of ['invalid', 'expired']) test(`${reason} ticket fails once without refreshing or reconnecting`, async ({ env, user }) => {

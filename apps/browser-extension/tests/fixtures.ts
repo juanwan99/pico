@@ -27,18 +27,36 @@ export const test = base.extend<{ env: any, user: User, connect: any, connectCDP
     const state = { requests: 0, upgrades: 0, cookies: '', method: '', ticketMode: '' };
     const handler = (req: any, res: any) => {
       if (req.url?.startsWith('/browser-connect')) {
+        const parsed = new URL(req.url, 'https://service.test');
+        if (!parsed.searchParams.has('state')) {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.end('<title>Browser Connect</title>');
+          return;
+        }
         state.requests++; state.cookies = req.headers.cookie || ''; state.method = req.method;
-        const query = new URL(req.url, 'https://service.test').searchParams;
         if (!state.cookies.includes('session=teacher')) {
           res.statusCode = 302;
           res.setHeader('Location', '/login');
           res.end();
           return;
         }
+        if (state.ticketMode === 'hold') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.end('<title>Waiting Ticket</title>');
+          return;
+        }
         const ticket = randomUUID(); tickets.add(ticket);
         const host = req.headers.host!;
-        const relay = `wss://${host}/v1/browser-bridge/ws`;
-        const returnedState = state.ticketMode === 'wrong-state' ? 'wrong' : query.get('state') || '';
+        const relay = state.ticketMode === 'bad-relay'
+          ? 'wss://other.test/v1/browser-bridge/ws'
+          : state.ticketMode === 'loopback-relay'
+            ? 'ws://127.0.0.1:9999/v1/browser-bridge/ws'
+            : state.ticketMode === 'insecure-relay'
+              ? `ws://${host}/v1/browser-bridge/ws`
+              : `wss://${host}/v1/browser-bridge/ws`;
+        const returnedState = state.ticketMode === 'wrong-state' ? 'wrong' : parsed.searchParams.get('state') || '';
         const ticketPart = state.ticketMode === 'missing-ticket' ? '' : `&ticket=${ticket}`;
         res.statusCode = 302;
         res.setHeader('Location', `/browser-connect#state=${encodeURIComponent(returnedState)}${ticketPart}&relay=${encodeURIComponent(relay)}`);

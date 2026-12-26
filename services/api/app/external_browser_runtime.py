@@ -42,12 +42,11 @@ def _tool_error(code: str, message: str) -> ToolError:
 
 
 def _page_location(url: str) -> dict[str, str]:
+    from sandbox_worker.external_browser_guard import origin_of
+
     parsed = urlsplit(str(url or ""))
-    source = ""
-    if parsed.scheme in {"http", "https"} and parsed.netloc:
-        source = f"{parsed.scheme}://{parsed.netloc}"
     path = (parsed.path or "/")[:256]
-    return {"source": source, "path": path}
+    return {"source": origin_of(url), "path": path}
 
 
 @dataclass

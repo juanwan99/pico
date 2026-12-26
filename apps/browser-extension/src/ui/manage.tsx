@@ -180,7 +180,7 @@ const ManageApp: React.FC = () => {
           <div className='card-header'>
             <div>
               <h2 className='card-title'>{connection.clientName}</h2>
-              <div className='muted'>{connection.tabs.length === 1 ? '1 tab' : `${connection.tabs.length} tabs`}</div>
+              <div className='muted'>{`${connection.tabs.length} 个标签页`}</div>
             </div>
             <Button variant='default' onClick={() => disconnect(connection.id)}>断开</Button>
           </div>
