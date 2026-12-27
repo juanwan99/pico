@@ -266,13 +266,11 @@ _FIX_PAIR_RE = re.compile(r"[“\"「]([^”\"」]{1,12})[”\"」]\s*改为\s*[
 _VISION_MISS_RE = re.compile(r"未收到|没有收到.*图|看不到.*图|无法查看|无法看到|未提供图")
 _SECTION_HEADING_RE = re.compile(r"^\s*(?:第?[一二三四五六七八九十百]+(?:部分|节)|[一二三四五六七八九十百]+[、.．])")
 _SECTION_INSTRUCTION_RE = re.compile(
-    r"本题共|共\s*\d+\s*小题|每小题|满分|在每小题给出的|从每题所给的|选出最佳选项|作答说明|答题说明"
-)
-_SECTION_INSTRUCTION_TAIL_RE = re.compile(
-    r"(?:本题共\s*\d+\s*小题|每小题[^。！？]*|满分\s*\d+\s*分|有多项符合题目要求|选出最佳选项)[^。！？]*(?:[。！？][）)]?|[）)])\s*$"
+    r"本题共|共\s*\d+\s*小题|每小题|满分|在每小题给出的|从每题所给的|选出最佳选项|"
+    r"作答说明|答题说明|解答应|文字说明|证明过程|演算步骤|评分|有多项符合|得\s*\d*\s*分"
 )
 _CLOSED_MATERIAL_RANGE_RE = re.compile(
-    r"(?:完成|回答|解答|作答|做完)\s*第?\s*\d+\s*(?:[~～\-—至到]\s*)\d+\s*题"
+    r"(?:完成|回答|解答|作答|做完)\s*第?\s*(\d+)\s*(?:[~～\-—至到]\s*)(\d+)\s*题"
 )
 
 
@@ -562,18 +560,66 @@ def _normalize_figures(raw: Any, *, page: int | None) -> list[dict[str, Any]]:
     return out
 
 
+def _strip_outer_parentheses(text: str) -> str:
+    pairs = {"（": "）", "(": ")", "［": "］", "[": "]"}
+    value = text.strip()
+    while len(value) >= 2 and value[0] in pairs and value[-1] == pairs[value[0]]:
+        depth = 0
+        closes = pairs[value[0]]
+        balanced = True
+        for pos, char in enumerate(value):
+            if char == value[0]:
+                depth += 1
+            elif char == closes:
+                depth -= 1
+                if depth == 0 and pos != len(value) - 1:
+                    balanced = False
+                    break
+        if not balanced or depth != 0:
+            break
+        value = value[1:-1].strip()
+    return value
+
+
+def _section_instruction_clause(clause: str) -> bool:
+    compact = re.sub(r"\s+", "", _strip_outer_parentheses(clause))
+    if not compact:
+        return True
+    if re.search(r"(?:材料(?:[一二三四五六七八九十\d]+)?|原文|正文)\s*[:：]", compact):
+        return False
+    range_match = _CLOSED_MATERIAL_RANGE_RE.search(compact)
+    if range_match and compact[range_match.end() :].lstrip(" ：:，,；;"):
+        return False
+    if re.search(
+        r"阅读(?:下面|下列)[^，,。！？]*[，,](?!\s*(?:完成|回答|从每题|选出|根据|请|按))",
+        compact,
+    ):
+        return False
+    if re.search(r"[:：]\s*[^）)\s]", compact):
+        return False
+    if _SECTION_INSTRUCTION_RE.search(compact):
+        return True
+    if _SECTION_HEADING_RE.match(compact):
+        return bool(re.search(r"(?:题|阅读|作文|写作|填空|解答|运用|实验)$", compact))
+    return False
+
+
 def _is_section_instruction(text: str) -> bool:
-    """Recognize a bare section heading/instruction, while retaining actual passages."""
-    compact = re.sub(r"\s+", "", text)
-    if len(compact) > 240 or "\n" in text or not _SECTION_HEADING_RE.search(text):
+    """Keep only clauses that are section headings or generic scoring instructions."""
+    value = _strip_outer_parentheses(text)
+    clauses = [
+        c
+        for c in re.split(r"[。\n！？]+", value)
+        if re.sub(r"[\s（）()【】\[\]]", "", c)
+    ]
+    if not clauses or not _SECTION_HEADING_RE.match(_strip_outer_parentheses(clauses[0])):
         return False
-    if not _SECTION_INSTRUCTION_RE.search(text):
-        return False
-    if re.search(r"(?:材料(?:[一二三四五六七八九十\d]+)?|原文|正文)\s*[:：]", text):
-        return False
-    if re.search(r"）\s*[^\s（(阅读从在有第]", text):
-        return False
-    return bool(_SECTION_INSTRUCTION_TAIL_RE.search(text))
+    return all(_section_instruction_clause(clause) for clause in clauses)
+
+
+def _closed_range_end(text: str) -> int | None:
+    match = _CLOSED_MATERIAL_RANGE_RE.search(text)
+    return int(match.group(2)) if match else None
 
 
 def _normalize_material(raw: dict[str, Any], *, page: int | None) -> dict[str, Any] | None:
@@ -634,6 +680,7 @@ def collect_materials(
                             None,
                         ),
                         "_last_claimed": max(item["material_for"], default=None),
+                        "_max_no": _closed_range_end(item["material"]),
                     }
                     out.append(mat)
                     if key:
@@ -644,10 +691,11 @@ def collect_materials(
                             prior["material_for"] = [
                                 n for n in prior["material_for"] if n not in item["material_for"]
                             ]
-                    can_continue = (
-                        not _CLOSED_MATERIAL_RANGE_RE.search(item["material"])
-                        and batch_last is not None
-                        and max(item["material_for"], default=-1) == batch_last
+                    if mat.get("_max_no") is None:
+                        mat["_max_no"] = _closed_range_end(mat["material"])
+                    can_continue = mat.get("_max_no") is None and (
+                        batch_last is None
+                        or max(item["material_for"], default=-1) >= batch_last
                     )
                     open_mat = mat if can_continue else None
                 else:
@@ -658,6 +706,8 @@ def collect_materials(
                     if open_mat is not None and num not in seen_q:
                         section = item.get("section")
                         if (
+                            open_mat.get("_max_no") is not None and num > open_mat["_max_no"]
+                        ) or (
                             open_mat.get("_section")
                             and section
                             and section != open_mat["_section"]
@@ -679,7 +729,7 @@ def collect_materials(
             q = by_no.get(n)
             if q is not None and (q.get("material_id") is None or mat.get("_explicit")):
                 q["material_id"] = mat["id"]
-        for key in ("_explicit", "_section", "_last_claimed"):
+        for key in ("_explicit", "_section", "_last_claimed", "_max_no"):
             mat.pop(key, None)
     return out
 
