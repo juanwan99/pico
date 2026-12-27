@@ -74,6 +74,8 @@ def test_prompts_come_from_skill_md():
     assert "看不见题干的题" in solve["system"] and "不要输出" in solve["system"]
     assert "只做本页看得见题干的题" in solve["user_page"]
     assert "必须按表逐题作答" not in solve["user_page"]
+    paper = ex.load_prompts(task="paper")
+    assert "（共两节…）」）只放 section" in paper["user_page"]
 
 
 def test_structure_keeps_items_without_answers():
@@ -1214,6 +1216,204 @@ def test_paper_material_reread_on_two_pages_is_one_material():
     result = ex._finish("pages", [p1, p2], [{"ok": True}] * 2, [], "", {}, {})
     assert len(result["materials"]) == 1
     assert result["materials"][0]["material"] == "驯鹿之语（上）\n驯鹿之语（下）"
+
+
+def test_paper_material_open_for_cross_page_reading_questions():
+    p1 = _paper_page(
+        1,
+        [
+            {"kind": "material", "material_for": [24], "material": "阅读 B 篇", "section": "阅读理解"},
+            {"number": 24, "section": "阅读理解", "type": "single_choice", "stem": "甲"},
+        ],
+    )
+    p2 = _paper_page(
+        2,
+        [
+            *[
+                {"number": n, "section": "阅读理解", "type": "single_choice", "stem": str(n)}
+                for n in (25, 26, 27)
+            ],
+            {"kind": "material", "material_for": [28], "material": "阅读 C 篇", "section": "阅读理解"},
+            {"number": 28, "section": "阅读理解", "type": "single_choice", "stem": "戊"},
+        ],
+    )
+    p3 = _paper_page(
+        3,
+        [
+            *[
+                {"number": n, "section": "阅读理解", "type": "single_choice", "stem": str(n)}
+                for n in (29, 30, 31)
+            ]
+        ],
+    )
+    result = ex._finish("pages", [p1, p2, p3], [{"ok": True}] * 3, [], "", {}, {}, task="paper")
+    by_no = {q["number"]: q["material_id"] for q in result["questions"]}
+    assert by_no == {24: "M1", 25: "M1", 26: "M1", 27: "M1", 28: "M2", 29: "M2", 30: "M2", 31: "M2"}
+
+
+def test_paper_closed_material_range_does_not_continue_to_next_question():
+    p1 = _paper_page(
+        1,
+        [
+            {"kind": "material", "material_for": [1, 2, 3], "material": "阅读下面的文字，完成 1~3 题。", "section": "阅读"},
+            *[{"number": n, "section": "阅读", "type": "single_choice", "stem": str(n)} for n in (1, 2, 3)],
+        ],
+    )
+    p2 = _paper_page(2, [{"number": 4, "section": "阅读", "type": "single_choice", "stem": "4"}])
+    result = ex._finish("pages", [p1, p2], [{"ok": True}] * 2, [], "", {}, {}, task="paper")
+    by_no = {q["number"]: q["material_id"] for q in result["questions"]}
+    assert by_no[1] == by_no[2] == by_no[3] == "M1" and by_no[4] is None
+
+
+def test_paper_closed_range_survives_reread_without_range_text():
+    p1 = _paper_page(
+        1,
+        [
+            {"kind": "material", "material_for": [1, 2, 3], "material": "阅读下面的文字，完成 1~3 题。", "section": "阅读"},
+            *[{"number": n, "section": "阅读", "type": "single_choice", "stem": str(n)} for n in (1, 2, 3)],
+        ],
+    )
+    p2 = _paper_page(
+        2,
+        [
+            {"kind": "material", "material_for": [1, 2, 3], "material": "材料续页", "section": "阅读"},
+            {"number": 3, "section": "阅读", "type": "single_choice", "stem": "3"},
+        ],
+    )
+    p3 = _paper_page(3, [{"number": 4, "section": "阅读", "type": "single_choice", "stem": "4"}])
+    result = ex._finish("pages", [p1, p2, p3], [{"ok": True}] * 3, [], "", {}, {}, task="paper")
+    by_no = {q["number"]: q["material_id"] for q in result["questions"]}
+    assert by_no[1] == by_no[2] == by_no[3] == "M1" and by_no[4] is None
+
+
+def test_paper_closed_range_with_empty_material_for_does_not_cross_limit():
+    p1 = _paper_page(
+        1,
+        [
+            {"kind": "material", "material_for": [], "material": "阅读下面的文字，完成 1~3 题。", "section": "阅读"},
+            *[{"number": n, "section": "阅读", "type": "single_choice", "stem": str(n)} for n in (1, 2, 3)],
+        ],
+    )
+    p2 = _paper_page(2, [{"number": 4, "section": "阅读", "type": "single_choice", "stem": "4"}])
+    result = ex._finish("pages", [p1, p2], [{"ok": True}] * 2, [], "", {}, {}, task="paper")
+    by_no = {q["number"]: q["material_id"] for q in result["questions"]}
+    assert by_no[1] == by_no[2] == by_no[3] == "M1" and by_no[4] is None
+
+
+def test_paper_closed_range_partial_declaration_continues_to_range_end_only():
+    p1 = _paper_page(
+        1,
+        [
+            {"kind": "material", "material_for": [1, 2], "material": "阅读下面的文字，完成 1~3 题。", "section": "阅读"},
+            *[{"number": n, "section": "阅读", "type": "single_choice", "stem": str(n)} for n in (1, 2)],
+        ],
+    )
+    p2 = _paper_page(
+        2,
+        [
+            {"number": 3, "section": "阅读", "type": "single_choice", "stem": "3"},
+            {"number": 4, "section": "阅读", "type": "single_choice", "stem": "4"},
+        ],
+    )
+    result = ex._finish("pages", [p1, p2], [{"ok": True}] * 2, [], "", {}, {}, task="paper")
+    by_no = {q["number"]: q["material_id"] for q in result["questions"]}
+    assert by_no[1] == by_no[2] == by_no[3] == "M1" and by_no[4] is None
+
+
+def test_paper_material_at_page_tail_continues_when_first_declared_question_is_next_page():
+    p1 = _paper_page(
+        1,
+        [
+            *[{"number": n, "section": "阅读理解", "type": "single_choice", "stem": str(n)} for n in (21, 22, 23)],
+            {"kind": "material", "material_for": [24], "material": "阅读 B 篇", "section": "阅读理解"},
+        ],
+    )
+    p2 = _paper_page(
+        2,
+        [
+            *[{"number": n, "section": "阅读理解", "type": "single_choice", "stem": str(n)} for n in (24, 25, 26, 27)],
+            {"kind": "material", "material_for": [28], "material": "阅读 C 篇", "section": "阅读理解"},
+            {"number": 28, "section": "阅读理解", "type": "single_choice", "stem": "28"},
+        ],
+    )
+    p3 = _paper_page(3, [{"number": n, "section": "阅读理解", "type": "single_choice", "stem": str(n)} for n in (29, 30, 31)])
+    result = ex._finish("pages", [p1, p2, p3], [{"ok": True}] * 3, [], "", {}, {}, task="paper")
+    by_no = {q["number"]: q["material_id"] for q in result["questions"]}
+    assert all(by_no[n] == "M1" for n in (24, 25, 26, 27))
+    assert all(by_no[n] == "M2" for n in (28, 29, 30, 31))
+
+
+def test_paper_section_instruction_filter_handles_multiline_and_keeps_poem_material():
+    raw = [
+        {"kind": "material", "material": "第二部分 阅读（共两节，满分 50 分）\n第一节（共 15 小题，每小题 2 分）\n阅读下列短文，从每题所给的 A、B、C、D 四个选项中选出最佳选项。"},
+        {"kind": "material", "material": "三、解答题（本题共 4 小题，共 32 分。解答应写出文字说明、证明过程或演算步骤。）"},
+        {"kind": "material", "material": "二、古代诗歌阅读（本题共 2 小题，9 分）阅读下面这首唐诗，完成 15~16 题：春眠不觉晓，处处闻啼鸟。夜来风雨声，花落知多少。"},
+    ]
+    items = ex.items_from_model_text(json.dumps(raw, ensure_ascii=False), page=1, task="paper")
+    assert len(items) == 1
+    assert "春眠不觉晓" in items[0]["material"]
+
+
+def test_paper_material_open_stops_when_section_changes():
+    p1 = _paper_page(
+        1,
+        [
+            {"kind": "material", "material_for": [35], "material": "阅读文章", "section": "阅读理解"},
+            {"number": 35, "section": "阅读理解", "type": "single_choice", "stem": "35"},
+        ],
+    )
+    p2 = _paper_page(2, [{"number": 36, "section": "七选五", "type": "single_choice", "stem": "36"}])
+    result = ex._finish("pages", [p1, p2], [{"ok": True}] * 2, [], "", {}, {}, task="paper")
+    assert result["questions"][0]["material_id"] == "M1"
+    assert result["questions"][1]["material_id"] is None
+
+
+def test_paper_material_open_stops_on_question_number_gap():
+    p1 = _paper_page(
+        1,
+        [
+            {"kind": "material", "material_for": [24], "material": "阅读文章", "section": "阅读"},
+            {"number": 24, "section": "阅读", "type": "single_choice", "stem": "24"},
+        ],
+    )
+    p2 = _paper_page(2, [{"number": 26, "section": "阅读", "type": "single_choice", "stem": "26"}])
+    result = ex._finish("pages", [p1, p2], [{"ok": True}] * 2, [], "", {}, {}, task="paper")
+    assert result["questions"][1]["material_id"] is None
+
+
+def test_paper_explicit_material_for_corrects_open_material_claim():
+    p1 = _paper_page(
+        1,
+        [
+            {"kind": "material", "material_for": [24], "material": "旧材料", "section": "阅读"},
+            {"number": 24, "section": "阅读", "type": "single_choice", "stem": "24"},
+        ],
+    )
+    p2 = _paper_page(
+        2,
+        [
+            {"number": 25, "section": "阅读", "type": "single_choice", "stem": "25"},
+            {"kind": "material", "material_for": [25, 26], "material": "新材料", "section": "阅读"},
+            {"number": 26, "section": "阅读", "type": "single_choice", "stem": "26"},
+        ],
+    )
+    result = ex._finish("pages", [p1, p2], [{"ok": True}] * 2, [], "", {}, {}, task="paper")
+    by_no = {q["number"]: q["material_id"] for q in result["questions"]}
+    assert by_no[24] == "M1" and by_no[25] == by_no[26] == "M2"
+    assert result["materials"][0]["material_for"] == [24]
+
+
+def test_paper_filters_section_instructions_but_keeps_real_materials():
+    raw = [
+        {"kind": "material", "material": "二、多选题（本题共 3 小题，每小题 6 分，共 18 分。在每小题给出的选项中，有多项符合题目要求。）"},
+        {"kind": "material", "material": "第二部分 阅读（共两节，满分 50 分）第一节（共 15 小题）阅读下列短文，从每题所给的 A、B、C、D 四个选项中选出最佳选项。"},
+        {"kind": "material", "material": "阅读下面的文字，完成 1~3 题。\n材料一：春天来了，河水开始解冻，村庄里传来鸟鸣。"},
+        {"kind": "material", "material": "二、多选题（本题共 3 小题）[图]" , "figures": [{"box_2d": [100, 100, 300, 300]}]},
+    ]
+    items = ex.items_from_model_text(json.dumps(raw, ensure_ascii=False), page=1, task="paper")
+    assert len(items) == 2
+    assert items[0]["material"].startswith("阅读下面的文字")
+    assert items[1]["figures"]
 
 
 def test_paper_material_continuation_after_unread_page_is_dropped():

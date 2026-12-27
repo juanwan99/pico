@@ -264,6 +264,14 @@ _SUB_MARK_RE = re.compile(r"[（(]\s*(\d{1,2})\s*[）)]|(?<![\w.+\-*/^])(\d{1,2}
 # 改错题「“X”改为“Y”」: the model read the printed wrong word as the right one when X == Y.
 _FIX_PAIR_RE = re.compile(r"[“\"「]([^”\"」]{1,12})[”\"」]\s*改为\s*[“\"「]([^”\"」]{1,12})[”\"」]")
 _VISION_MISS_RE = re.compile(r"未收到|没有收到.*图|看不到.*图|无法查看|无法看到|未提供图")
+_SECTION_HEADING_RE = re.compile(r"^\s*(?:第?[一二三四五六七八九十百]+(?:部分|节)|[一二三四五六七八九十百]+[、.．])")
+_SECTION_INSTRUCTION_RE = re.compile(
+    r"本题共|共\s*\d+\s*小题|每小题|满分|在每小题给出的|从每题所给的|选出最佳选项|"
+    r"作答说明|答题说明|解答应|文字说明|证明过程|演算步骤|评分|有多项符合|得\s*\d*\s*分"
+)
+_CLOSED_MATERIAL_RANGE_RE = re.compile(
+    r"(?:完成|回答|解答|作答|做完)\s*第?\s*(\d+)\s*(?:[~～\-—至到]\s*)(\d+)\s*题"
+)
 
 
 def count_sub_marks(text: str | None) -> int:
@@ -552,11 +560,75 @@ def _normalize_figures(raw: Any, *, page: int | None) -> list[dict[str, Any]]:
     return out
 
 
+def _strip_outer_parentheses(text: str) -> str:
+    pairs = {"（": "）", "(": ")", "［": "］", "[": "]"}
+    value = text.strip()
+    while len(value) >= 2 and value[0] in pairs and value[-1] == pairs[value[0]]:
+        depth = 0
+        closes = pairs[value[0]]
+        balanced = True
+        for pos, char in enumerate(value):
+            if char == value[0]:
+                depth += 1
+            elif char == closes:
+                depth -= 1
+                if depth == 0 and pos != len(value) - 1:
+                    balanced = False
+                    break
+        if not balanced or depth != 0:
+            break
+        value = value[1:-1].strip()
+    return value
+
+
+def _section_instruction_clause(clause: str) -> bool:
+    compact = re.sub(r"\s+", "", _strip_outer_parentheses(clause))
+    if not compact:
+        return True
+    if re.search(r"(?:材料(?:[一二三四五六七八九十\d]+)?|原文|正文)\s*[:：]", compact):
+        return False
+    range_match = _CLOSED_MATERIAL_RANGE_RE.search(compact)
+    if range_match and compact[range_match.end() :].lstrip(" ：:，,；;"):
+        return False
+    if re.search(
+        r"阅读(?:下面|下列)[^，,。！？]*[，,](?!\s*(?:完成|回答|从每题|选出|根据|请|按))",
+        compact,
+    ):
+        return False
+    if re.search(r"[:：]\s*[^）)\s]", compact):
+        return False
+    if _SECTION_INSTRUCTION_RE.search(compact):
+        return True
+    if _SECTION_HEADING_RE.match(compact):
+        return bool(re.search(r"(?:题|阅读|作文|写作|填空|解答|运用|实验)$", compact))
+    return False
+
+
+def _is_section_instruction(text: str) -> bool:
+    """Keep only clauses that are section headings or generic scoring instructions."""
+    value = _strip_outer_parentheses(text)
+    clauses = [
+        c
+        for c in re.split(r"[。\n！？]+", value)
+        if re.sub(r"[\s（）()【】\[\]]", "", c)
+    ]
+    if not clauses or not _SECTION_HEADING_RE.match(_strip_outer_parentheses(clauses[0])):
+        return False
+    return all(_section_instruction_clause(clause) for clause in clauses)
+
+
+def _closed_range_end(text: str) -> int | None:
+    match = _CLOSED_MATERIAL_RANGE_RE.search(text)
+    return int(match.group(2)) if match else None
+
+
 def _normalize_material(raw: dict[str, Any], *, page: int | None) -> dict[str, Any] | None:
     """Shared 材料 (passage / poem / data) is its own item; it never rides on one question."""
     text = _text(raw.get("material", raw.get("text")))
     figures = _normalize_figures(raw.get("figures"), page=page)
     if not text and not figures:
+        return None
+    if text and not figures and _is_section_instruction(text):
         return None
     return {
         "kind": "material",
@@ -584,7 +656,10 @@ def collect_materials(
     by_key: dict[tuple[int, ...], dict[str, Any]] = {}
     open_mat: dict[str, Any] | None = None
     seen_q: set[int] = set()
+    by_no = {q["number"]: q for q in questions}
     for batch in batches:
+        batch_numbers = [i["number"] for i in batch if not is_material(i) and i["number"] > 0]
+        batch_last = max(batch_numbers, default=None)
         for item in batch:
             if is_material(item):
                 key = tuple(item["material_for"])
@@ -592,31 +667,70 @@ def collect_materials(
                 if same is not None:
                     same["material"] = _merge_text(same["material"], item["material"])
                     same["figures"] = same["figures"] + item["figures"]
-                    open_mat = None
-                    continue
-                mat = {
-                    "id": f"M{len(out) + 1}",
-                    "material_for": list(item["material_for"]),
-                    "material": item["material"],
-                    "figures": list(item["figures"]),
-                }
-                out.append(mat)
+                    mat = same
+                else:
+                    mat = {
+                        "id": f"M{len(out) + 1}",
+                        "material_for": list(item["material_for"]),
+                        "material": item["material"],
+                        "figures": list(item["figures"]),
+                        "_explicit": bool(key),
+                        "_section": next(
+                            (by_no[n].get("section") for n in item["material_for"] if by_no.get(n)),
+                            None,
+                        ),
+                        "_last_claimed": max(item["material_for"], default=None),
+                        "_max_no": _closed_range_end(item["material"]),
+                    }
+                    out.append(mat)
+                    if key:
+                        by_key[key] = mat
                 if key:
-                    by_key[key] = mat
-                open_mat = None if key else mat
+                    for prior in out:
+                        if prior is not mat:
+                            prior["material_for"] = [
+                                n for n in prior["material_for"] if n not in item["material_for"]
+                            ]
+                    mat["_max_no"] = _closed_range_end(mat["material"])
+                    max_declared = max(item["material_for"], default=-1)
+                    max_no = mat.get("_max_no")
+                    can_continue = (max_no is None or max_declared < max_no) and (
+                        batch_last is None or max_declared >= batch_last
+                    )
+                    open_mat = mat if can_continue else None
+                else:
+                    open_mat = mat
             else:
                 num = item["number"]
-                if open_mat is not None and num > 0 and num not in seen_q:
-                    open_mat["material_for"].append(num)
                 if num > 0:
+                    if open_mat is not None and num not in seen_q:
+                        section = item.get("section")
+                        if (
+                            open_mat.get("_max_no") is not None and num > open_mat["_max_no"]
+                        ) or (
+                            open_mat.get("_section")
+                            and section
+                            and section != open_mat["_section"]
+                        ):
+                            open_mat = None
+                        elif num not in open_mat["material_for"]:
+                            last_claimed = open_mat.get("_last_claimed")
+                            if last_claimed is not None and num != last_claimed + 1:
+                                open_mat = None
+                            else:
+                                open_mat["material_for"].append(num)
+                                open_mat["_last_claimed"] = num
+                                if not open_mat.get("_section") and section:
+                                    open_mat["_section"] = section
                     seen_q.add(num)
-    by_no = {q["number"]: q for q in questions}
     for mat in out:
         mat["material_for"] = sorted(set(mat["material_for"]))
         for n in mat["material_for"]:
             q = by_no.get(n)
-            if q is not None and q.get("material_id") is None:
+            if q is not None and (q.get("material_id") is None or mat.get("_explicit")):
                 q["material_id"] = mat["id"]
+        for key in ("_explicit", "_section", "_last_claimed", "_max_no"):
+            mat.pop(key, None)
     return out
 
 
