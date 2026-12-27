@@ -74,6 +74,8 @@ def test_prompts_come_from_skill_md():
     assert "看不见题干的题" in solve["system"] and "不要输出" in solve["system"]
     assert "只做本页看得见题干的题" in solve["user_page"]
     assert "必须按表逐题作答" not in solve["user_page"]
+    paper = ex.load_prompts(task="paper")
+    assert "（共两节…）」）只放 section" in paper["user_page"]
 
 
 def test_structure_keeps_items_without_answers():
@@ -1293,6 +1295,26 @@ def test_paper_closed_range_with_empty_material_for_does_not_cross_limit():
         ],
     )
     p2 = _paper_page(2, [{"number": 4, "section": "阅读", "type": "single_choice", "stem": "4"}])
+    result = ex._finish("pages", [p1, p2], [{"ok": True}] * 2, [], "", {}, {}, task="paper")
+    by_no = {q["number"]: q["material_id"] for q in result["questions"]}
+    assert by_no[1] == by_no[2] == by_no[3] == "M1" and by_no[4] is None
+
+
+def test_paper_closed_range_partial_declaration_continues_to_range_end_only():
+    p1 = _paper_page(
+        1,
+        [
+            {"kind": "material", "material_for": [1, 2], "material": "阅读下面的文字，完成 1~3 题。", "section": "阅读"},
+            *[{"number": n, "section": "阅读", "type": "single_choice", "stem": str(n)} for n in (1, 2)],
+        ],
+    )
+    p2 = _paper_page(
+        2,
+        [
+            {"number": 3, "section": "阅读", "type": "single_choice", "stem": "3"},
+            {"number": 4, "section": "阅读", "type": "single_choice", "stem": "4"},
+        ],
+    )
     result = ex._finish("pages", [p1, p2], [{"ok": True}] * 2, [], "", {}, {}, task="paper")
     by_no = {q["number"]: q["material_id"] for q in result["questions"]}
     assert by_no[1] == by_no[2] == by_no[3] == "M1" and by_no[4] is None

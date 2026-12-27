@@ -691,11 +691,11 @@ def collect_materials(
                             prior["material_for"] = [
                                 n for n in prior["material_for"] if n not in item["material_for"]
                             ]
-                    if mat.get("_max_no") is None:
-                        mat["_max_no"] = _closed_range_end(mat["material"])
-                    can_continue = mat.get("_max_no") is None and (
-                        batch_last is None
-                        or max(item["material_for"], default=-1) >= batch_last
+                    mat["_max_no"] = _closed_range_end(mat["material"])
+                    max_declared = max(item["material_for"], default=-1)
+                    max_no = mat.get("_max_no")
+                    can_continue = (max_no is None or max_declared < max_no) and (
+                        batch_last is None or max_declared >= batch_last
                     )
                     open_mat = mat if can_continue else None
                 else:
